@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"sync"
 	"time"
 )
 
@@ -20,26 +21,76 @@ type DeviceMailboxCleanupBroker interface {
 
 const maxDeviceMailboxCleanupBatch = 64
 
+type mailboxCleanupPosition struct {
+	DeviceEnvelopeKey
+	expiresAtMS int64
+}
+
+// DeviceMailboxCleanupSweep advances through a Relay generation even when
+// individual records cannot be cleaned. The zero value is ready to use.
+type DeviceMailboxCleanupSweep struct {
+	mu    sync.Mutex
+	scope FriendCodeScope
+	after mailboxCleanupPosition
+	end   mailboxCleanupPosition
+}
+
 // ReconcileDeviceMailbox releases charges only after confirmed broker absence.
 // The caller holds the current authority for the generation for the batch.
 // No SQLite transaction remains open during broker I/O.
 func ReconcileDeviceMailbox(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,
 	scope FriendCodeScope, now time.Time, batch int) (int, error) {
+	var sweep DeviceMailboxCleanupSweep
+	return sweep.Reconcile(ctx, db, broker, scope, now, batch)
+}
+
+// Reconcile processes at most one bounded batch and wraps to the start on the
+// next call after a sweep reaches the end.
+func (sweep *DeviceMailboxCleanupSweep) Reconcile(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,
+	scope FriendCodeScope, now time.Time, batch int) (int, error) {
 	if db == nil || broker == nil || !scope.valid() || now.UnixMilli() <= 0 || batch < 1 || batch > maxDeviceMailboxCleanupBatch {
 		return 0, ErrDeviceEnvelopeUnavailable
 	}
-	keys, err := mailboxCleanupCandidates(ctx, db, scope, now, batch)
+	sweep.mu.Lock()
+	defer sweep.mu.Unlock()
+	if sweep.scope != scope {
+		sweep.scope = scope
+		sweep.after = mailboxCleanupPosition{}
+		sweep.end = mailboxCleanupPosition{}
+	}
+	if sweep.end.expiresAtMS == 0 {
+		err := db.QueryRowContext(ctx, `
+			SELECT sender_id, sender_device_id, envelope_id, expires_at_ms
+			  FROM relay_device_mailbox
+			 WHERE relay_id = ? AND generation_id = ?
+			 ORDER BY expires_at_ms DESC, sender_id DESC, sender_device_id DESC, envelope_id DESC
+			 LIMIT 1`, scope.RelayID, scope.GenerationID).
+			Scan(&sweep.end.SenderID, &sweep.end.SenderDeviceID, &sweep.end.EnvelopeID, &sweep.end.expiresAtMS)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	candidates, err := mailboxCleanupCandidates(ctx, db, scope, now, sweep.after, sweep.end, batch)
 	if err != nil {
 		return 0, err
 	}
+	if len(candidates) == 0 {
+		sweep.after = mailboxCleanupPosition{}
+		sweep.end = mailboxCleanupPosition{}
+		return 0, nil
+	}
 	var completed int
 	var failures []error
-	for _, key := range keys {
+	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
 			break
 		}
-		changed, err := reconcileMailboxRecord(ctx, db, broker, scope, now, key)
+		changed, err := reconcileMailboxRecord(ctx, db, broker, scope, now, candidate.DeviceEnvelopeKey)
+		sweep.after = candidate
 		if err != nil {
 			failures = append(failures, err)
 		}
@@ -51,9 +102,9 @@ func ReconcileDeviceMailbox(ctx context.Context, db *sql.DB, broker DeviceMailbo
 }
 
 func mailboxCleanupCandidates(ctx context.Context, db *sql.DB, scope FriendCodeScope, now time.Time,
-	batch int) ([]DeviceEnvelopeKey, error) {
+	after, end mailboxCleanupPosition, batch int) ([]mailboxCleanupPosition, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT m.sender_id, m.sender_device_id, m.envelope_id
+		SELECT m.sender_id, m.sender_device_id, m.envelope_id, m.expires_at_ms
 		  FROM relay_device_mailbox AS m
 		  LEFT JOIN relay_device_mailbox_ack AS a
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
@@ -61,21 +112,25 @@ func mailboxCleanupCandidates(ctx context.Context, db *sql.DB, scope FriendCodeS
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		 WHERE m.relay_id = ? AND m.generation_id = ?
 		   AND (m.expires_at_ms <= ? OR (a.envelope_id IS NOT NULL AND d.envelope_id IS NULL))
+		   AND (m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id) > (?, ?, ?, ?)
+		   AND (m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id) <= (?, ?, ?, ?)
 		 ORDER BY m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id
-		 LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(), batch)
+		 LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(),
+		after.expiresAtMS, after.SenderID, after.SenderDeviceID, after.EnvelopeID,
+		end.expiresAtMS, end.SenderID, end.SenderDeviceID, end.EnvelopeID, batch)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	keys := make([]DeviceEnvelopeKey, 0, batch)
+	candidates := make([]mailboxCleanupPosition, 0, batch)
 	for rows.Next() {
-		var key DeviceEnvelopeKey
-		if err := rows.Scan(&key.SenderID, &key.SenderDeviceID, &key.EnvelopeID); err != nil {
+		var candidate mailboxCleanupPosition
+		if err := rows.Scan(&candidate.SenderID, &candidate.SenderDeviceID, &candidate.EnvelopeID, &candidate.expiresAtMS); err != nil {
 			return nil, err
 		}
-		keys = append(keys, key)
+		candidates = append(candidates, candidate)
 	}
-	return keys, rows.Err()
+	return candidates, rows.Err()
 }
 
 func reconcileMailboxRecord(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,

@@ -155,9 +155,9 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 
 // reconcile is a host maintenance operation. The HTTP mailbox only records
 // the recipient ACK and never waits for the broker to delete it.
-func (mailbox relayDeviceMailbox) reconcile(ctx context.Context, batch int) (int, error) {
+func (mailbox relayDeviceMailbox) reconcile(ctx context.Context, sweep *relaypolicy.DeviceMailboxCleanupSweep, batch int) (int, error) {
 	cleaner, ok := mailbox.broker.(relaypolicy.DeviceMailboxCleanupBroker)
-	if !ok || mailbox.gate == nil {
+	if !ok || mailbox.gate == nil || sweep == nil {
 		return 0, errRelayDirectRouteDenied
 	}
 	gate := mailbox.gate
@@ -174,7 +174,7 @@ func (mailbox relayDeviceMailbox) reconcile(ctx context.Context, batch int) (int
 	}); err != nil {
 		return 0, err
 	}
-	return relaypolicy.ReconcileDeviceMailbox(held, gate.authority.db, cleaner, gate.authority.scope, gate.clock(), batch)
+	return sweep.Reconcile(held, gate.authority.db, cleaner, gate.authority.scope, gate.clock(), batch)
 }
 
 func earlierRelayDeadline(left, right time.Time) time.Time {

@@ -421,3 +421,55 @@ func TestDeviceMailboxCleanupBatchesOnlyItsRelayAndGeneration(t *testing.T) {
 	otherRelay.charges(t, 1, int64(len(f.envelope.Ciphertext)))
 	otherGeneration.charges(t, 1, int64(len(f.envelope.Ciphertext)))
 }
+
+func TestDeviceMailboxCleanupSweepAdvancesPastConflictsAndWraps(t *testing.T) {
+	f := newDeviceMailboxFixture(t)
+	f.limits.MaxReservations = 4
+	broker := &deviceCleanupBroker{}
+	first := f.envelope
+	first.EnvelopeID = "a-first"
+	second := first
+	second.EnvelopeID = "b-second"
+	firstRow := cleanupTestPublish(t, f, broker, first)
+	cleanupTestPublish(t, f, broker, second)
+	firstKey := deviceEnvelopeBrokerKey(f.scope, firstRow.DeviceEnvelopeKey)
+	exact := broker.records[firstKey]
+	conflicting := exact
+	conflicting.CiphertextDigest[0] ^= 1
+	broker.records[firstKey] = conflicting
+	f.now = first.ExpiresAt
+
+	var sweep DeviceMailboxCleanupSweep
+	reconcile := func(wantCount int, wantErr error) {
+		t.Helper()
+		count, err := sweep.Reconcile(t.Context(), f.db, broker, f.scope, f.now, 1)
+		if count != wantCount || !errors.Is(err, wantErr) {
+			t.Fatalf("reconciled %d, %v; want %d, %v", count, err, wantCount, wantErr)
+		}
+	}
+	reconcile(0, ErrDeviceEnvelopeBrokerConflict)
+	arrival := second
+	arrival.EnvelopeID = "c-arrived-during-sweep"
+	arrival.ExpiresAt = f.now.Add(time.Second)
+	arrivalRow := cleanupTestPublish(t, f, broker, arrival)
+	cleanupTestAcknowledge(t, f, arrivalRow)
+	reconcile(1, nil)
+	f.charges(t, 2, firstRow.CiphertextBytes+arrivalRow.CiphertextBytes)
+	if len(broker.deletes) != 1 || broker.deletes[0].key == firstKey {
+		t.Fatal("conflicting earlier record prevented progress or was deleted")
+	}
+	broker.records[firstKey] = exact
+	reconcile(0, nil) // The arrival falls beyond the current sweep.
+	reconcile(1, nil)
+	f.charges(t, 1, arrivalRow.CiphertextBytes)
+	if len(broker.deletes) != 2 || broker.deletes[1].key != firstKey {
+		t.Fatal("sweep did not return to the earlier record after its conflict cleared")
+	}
+	reconcile(1, nil)
+	f.charges(t, 1, arrivalRow.CiphertextBytes)
+	var released int
+	if err := f.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM relay_device_mailbox_released").Scan(&released); err != nil ||
+		released != 1 || len(broker.records) != 0 {
+		t.Fatalf("arrival should retain one released receipt and no broker payload: %d, %v", released, err)
+	}
+}
