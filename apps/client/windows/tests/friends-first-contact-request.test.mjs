@@ -132,6 +132,9 @@ function transport(setup) {
         },
       },
       readSenderCard() { return senderCard; },
+      readSenderSignalProof({ local: sender, rosterHead }) {
+        return { profileId: sender.profileId, deviceId: sender.deviceId, rosterHead };
+      },
       createSealer({ preKeyProof, device: selected, route: selectedRoute }) {
         assert.equal(preKeyProof, signedPreKey);
         assert.deepEqual(selected, device);
@@ -156,9 +159,11 @@ function transport(setup) {
               requestId: intent.proof.requestId, friendCode: intent.friendCode });
             return hasPreKey ? signedPreKey : null;
           },
-          async submitFriendRequest(args, { withSend }) {
+          async submitDeviceFriendRequest(args, { withSend }) {
             await withSend(() => { counts.submit++; });
             assert.equal(args.recipientId, intent.peerProfileId);
+            assert.equal(args.recipientDeviceId, intent.peerDeviceId);
+            assert.deepEqual(args.senderProof, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: id(8) });
             assert.equal(args.requestId, intent.proof.requestId);
             assert.equal(args.friendCode, intent.friendCode);
             assert.equal(args.expiresAtMs, intent.admissionExpiresAtMs);

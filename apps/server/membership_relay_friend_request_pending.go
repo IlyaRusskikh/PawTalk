@@ -40,8 +40,15 @@ func (mailbox relayDeviceMailbox) discoverFriendRequests(ctx context.Context, bi
 			return err
 		}
 		now := gate.clock()
-		rows, continuation, err := relaypolicy.ListPublishedFriendRequests(ctx, tx, gate.authority.scope,
-			now, session.Claim.ProfileID, session.GrantID, after)
+		var rows []relaypolicy.FriendRequestInboxItem
+		var continuation *relaypolicy.FriendRequestInboxKey
+		if mailbox.signalPreKeys != nil {
+			rows, continuation, err = relaypolicy.ListPublishedFriendRequestsForDevice(ctx, tx, gate.authority.scope,
+				now, session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, after)
+		} else {
+			rows, continuation, err = relaypolicy.ListPublishedFriendRequests(ctx, tx, gate.authority.scope,
+				now, session.Claim.ProfileID, session.GrantID, after)
+		}
 		if err != nil {
 			return err
 		}

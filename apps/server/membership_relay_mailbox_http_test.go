@@ -275,7 +275,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 		if !slices.Equal(transitions, want) || !runtime.authorityUncertain || prepared.Revision != head.Revision+1 {
 			t.Fatalf("expected finalized issuance, prekey publication and claim, first use and revocation, then an uncertain final operation: %v", transitions)
 		}
-		var codes, revoked, uses, reserved, published, direct, preKeys, claims int
+		var codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses int
 		err := fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_codes),
 			(SELECT count(*) FROM relay_friend_codes WHERE revoked_at_ms IS NOT NULL),
@@ -284,12 +284,14 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 			(SELECT count(*) FROM relay_friend_request_publications),
 			(SELECT count(*) FROM relay_device_mailbox),
 			(SELECT count(*) FROM relay_signal_prekey_publications WHERE grant_id=? AND device_id=? AND ec_prekey_id=2 AND pq_prekey_id=3),
-			(SELECT count(*) FROM relay_signal_prekey_claims WHERE requester_grant_id=? AND request_id=? AND ec_prekey_id=2)`,
-			recipientGrantID, recipientProof.Approval.WriterDevice, senderGrantID, envelopeID).
-			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims)
-		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || broker.gets != 2 {
-			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d reads=%d err=%v",
-				codes, revoked, uses, reserved, published, direct, preKeys, claims, broker.gets, err)
+			(SELECT count(*) FROM relay_signal_prekey_claims WHERE requester_grant_id=? AND request_id=? AND ec_prekey_id=2),
+			(SELECT count(*) FROM relay_friend_request_addresses WHERE requester_grant_id=? AND recipient_device_id=?)`,
+			recipientGrantID, recipientProof.Approval.WriterDevice, senderGrantID, envelopeID,
+			senderGrantID, recipientProof.Approval.WriterDevice).
+			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims, &addresses)
+		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
+			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d addresses=%d reads=%d err=%v",
+				codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses, broker.gets, err)
 		}
 		if failClaim {
 			var stored int
@@ -300,13 +302,16 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 				t.Fatalf("failed FINALIZE did not retain the prepared claim: %d, %v", stored, err)
 			}
 		}
-		tx := fixture.tx(t)
-		defer tx.Rollback()
-		if _, err := tx.ExecContext(ctx, "DELETE FROM relay_signal_prekey_claims"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := authority.current(ctx, tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
-			t.Fatalf("omitting a finalized claim did not change verified authority: %v", err)
+		for _, remove := range []string{"DELETE FROM relay_signal_prekey_claims", "DELETE FROM relay_friend_request_addresses"} {
+			tx := fixture.tx(t)
+			if _, err := tx.ExecContext(ctx, remove); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			_, err := authority.current(ctx, tx)
+			if rollbackErr := tx.Rollback(); rollbackErr != nil || !errors.Is(err, errRelayServerAuthorityMismatch) {
+				t.Fatalf("omitting a finalized request binding did not change verified authority: %v, %v", err, rollbackErr)
+			}
 		}
 		return
 	}

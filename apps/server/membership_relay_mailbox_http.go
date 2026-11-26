@@ -105,7 +105,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"codeId"}
 	case "submitFriend":
 		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
-	case "fetchFriend":
+	case "submitDeviceFriend":
+		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode",
+			"expiresAtMs", "ciphertext", "rosterHead", "signalPublicKey", "signature"}
+	case "fetchFriend", "getFriendIdentity":
 		expected = []string{"senderId", "requestId"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
@@ -317,8 +320,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
 		})
 	}
-	if request.op == "submitFriend" {
-		if mailbox.friendRequests == nil || !validHexID(request.recipientID, 64) || !validHexID(request.requestID, 64) ||
+	if request.op == "submitFriend" || request.op == "submitDeviceFriend" {
+		if (request.op == "submitDeviceFriend" && !validHexID(request.recipientDeviceID, 64)) ||
+			mailbox.friendRequests == nil || !validHexID(request.recipientID, 64) || !validHexID(request.requestID, 64) ||
 			request.expiresAtMS <= 0 || len(request.friendCode) != base64.RawURLEncoding.EncodedLen(32) {
 			return errRelaySessionDenied
 		}
@@ -327,7 +331,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return err
 		}
 		accepted, err := mailbox.submitFriendRequest(ctx, binding, credential, relayFriendRequestSubmission{
-			RecipientID: request.recipientID, RequestID: request.requestID, FriendCode: request.friendCode,
+			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID,
+			RequestID: request.requestID, FriendCode: request.friendCode,
+			RosterHead: request.rosterHead, SignalPublicKey: request.signalPublicKey, Signature: request.signature,
 			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: ciphertext,
 		})
 		if err != nil {
@@ -338,12 +344,18 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			ExpiresAtMS int64  `json:"expiresAtMs"`
 		}{Sequence: strconv.FormatUint(accepted.Sequence, 10), ExpiresAtMS: accepted.ExpiresAt.UnixMilli()})
 	}
+	if request.op == "getFriendIdentity" {
+		return mailbox.friendRequestSender(ctx, binding, credential, request.senderID, request.requestID,
+			func(handoff context.Context, sender relayFriendRequestSenderProof) error {
+				return relayMailboxHandoff(handoff, controller, func() error { return reply(sender) })
+			})
+	}
 	if request.op == "fetchFriend" {
 		if mailbox.friendRequests == nil || !validHexID(request.senderID, 64) || !validHexID(request.requestID, 64) {
 			return errRelaySessionDenied
 		}
 		return mailbox.gate.dispatchBoundFriendRequest(ctx, mailbox.broker, binding, credential, request.senderID, request.requestID,
-			func(handoff context.Context, ciphertext []byte, expires time.Time) error {
+			mailbox.signalPreKeys != nil, func(handoff context.Context, ciphertext []byte, expires time.Time) error {
 				if len(ciphertext) == 0 || len(ciphertext) > relayMailboxCiphertextLimit {
 					return errRelaySessionDenied
 				}

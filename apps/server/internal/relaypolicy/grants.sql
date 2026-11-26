@@ -91,6 +91,25 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_reservations (
 CREATE INDEX IF NOT EXISTS relay_friend_request_recipient
     ON relay_friend_request_reservations(relay_id, generation_id, recipient_id, requester_id, request_id);
 
+CREATE TABLE IF NOT EXISTS relay_friend_request_addresses (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    recipient_device_id TEXT NOT NULL CHECK (length(recipient_device_id) = 64),
+    requester_device_id TEXT NOT NULL CHECK (length(requester_device_id) = 64),
+    requester_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    sender_signal_proof TEXT NOT NULL CHECK (length(CAST(sender_signal_proof AS BLOB)) BETWEEN 2 AND 1024
+        AND json_valid(sender_signal_proof) AND json_type(sender_signal_proof) = 'object'),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
+        REFERENCES relay_friend_request_reservations(relay_id, generation_id, requester_id, request_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS relay_friend_request_device_recipient
+    ON relay_friend_request_addresses(relay_id, generation_id, recipient_id, recipient_device_id, requester_id, request_id);
+
 CREATE TABLE IF NOT EXISTS relay_friend_request_publications (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

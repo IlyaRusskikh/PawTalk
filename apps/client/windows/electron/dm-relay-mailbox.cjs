@@ -11,6 +11,7 @@ const maxControlBytes = 4096;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
 const maxSignalIdentityBytes = 1024;
+const maxFriendSenderBytes = 8192 + maxSignalIdentityBytes;
 const requestTimeoutMs = 5000;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
@@ -141,6 +142,57 @@ function signalIdentityProof(proof) {
   if (version !== 1 || !hex(profileId) || !hex(deviceId) || !hex(rosterHead)
       || !base64url(signalPublicKey, 33) || !base64url(signature, 64)) return null;
   return { version, profileId, deviceId, rosterHead, signalPublicKey, signature };
+}
+
+function friendRequestBody(input, profileId, beforeSend, withSend) {
+  const { recipientId, requestId, friendCode, expiresAtMs, ciphertext } = input ?? {};
+  if (!hex(recipientId) || recipientId === profileId || !hex(requestId) || !base64url(friendCode, 32)
+    || !timestamp(expiresAtMs) || !Buffer.isBuffer(ciphertext) || !ciphertext.length
+    || ciphertext.length > maxCiphertextBytes || !validSendGuards(beforeSend, withSend)) {
+    throw mailboxError('INVALID');
+  }
+  return { recipientId, requestId, friendCode, expiresAtMs, ciphertext: ciphertext.toString('base64') };
+}
+
+function validSendGuards(beforeSend, withSend) {
+  return withSend === undefined
+    ? beforeSend === undefined || typeof beforeSend === 'function'
+    : beforeSend === undefined && typeof withSend === 'function';
+}
+
+function friendRequestSenderFrom(reply, senderId) {
+  const proof = isShape(reply, ['proof', 'roster']) ? signalIdentityProof(reply.proof) : null;
+  if (!proof || proof.profileId !== senderId) throw mailboxError('PROTOCOL');
+  const { roster } = reply;
+  if (!isShape(roster, ['version', 'root', 'approval', 'record']) || roster.version !== 2
+    || !base64url(roster.root, 32)) throw mailboxError('PROTOCOL');
+  const { approval, record } = roster;
+  if (!isShape(approval, ['writerDevice', 'writerKey', 'afterRevision', 'afterDigest', 'formerAuthority', 'validUntilMs', 'signature'])
+    || !hex(approval.writerDevice) || !base64url(approval.writerKey, 32)
+    || !Number.isSafeInteger(approval.afterRevision) || approval.afterRevision < 0
+    || !(approval.afterRevision === 0
+      ? approval.afterDigest === '' && approval.formerAuthority === ''
+      : hex(approval.afterDigest) && hex(approval.formerAuthority))
+    || !timestamp(approval.validUntilMs) || !base64url(approval.signature, 64)
+    || !isShape(record, ['revision', 'predecessor', 'expiresAtMs', 'devices', 'signature'])
+    || !timestamp(record.revision) || record.revision <= approval.afterRevision
+    || !(record.revision === 1 ? record.predecessor === '' : hex(record.predecessor))
+    || !timestamp(record.expiresAtMs) || record.expiresAtMs > approval.validUntilMs
+    || !base64url(record.signature, 64) || !Array.isArray(record.devices)
+    || record.devices.length === 0 || record.devices.length > 10) throw mailboxError('PROTOCOL');
+  let previous = '';
+  for (const device of record.devices) {
+    if (!isShape(device, ['deviceId', 'deviceKey']) || !hex(device.deviceId)
+      || device.deviceId <= previous || !base64url(device.deviceKey, 32)) throw mailboxError('PROTOCOL');
+    previous = device.deviceId;
+    Object.freeze(device);
+  }
+  if (!record.devices.some(device => device.deviceId === proof.deviceId)) throw mailboxError('PROTOCOL');
+  Object.freeze(record.devices);
+  Object.freeze(record);
+  Object.freeze(approval);
+  // These public facts still require roster and signature verification.
+  return Object.freeze({ proof: Object.freeze(proof), roster: Object.freeze(roster) });
 }
 
 function acknowledgementFrom(reply) {
@@ -385,16 +437,33 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async submitFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
-      const { recipientId, requestId, friendCode, expiresAtMs, ciphertext } = input ?? {};
-      if (!hex(recipientId) || recipientId === selected.profileId || !hex(requestId) || !base64url(friendCode, 32)
-        || !timestamp(expiresAtMs) || !Buffer.isBuffer(ciphertext) || !ciphertext.length
-        || ciphertext.length > maxCiphertextBytes || (beforeSend !== undefined && typeof beforeSend !== 'function') ||
-        (withSend !== undefined && (typeof withSend !== 'function' || beforeSend !== undefined))) {
+      const body = friendRequestBody(input, selected.profileId, beforeSend, withSend);
+      return serial(() => ({ op: 'submitFriend', ...body }), reply => friendRequestAcceptanceFrom(reply, body.expiresAtMs),
+        undefined, beforeSend, operationSignal, withSend);
+    },
+    async submitDeviceFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      const { recipientDeviceId, senderProof } = input ?? {};
+      const proof = signalIdentityProof(senderProof);
+      if (!hex(recipientDeviceId) || !proof || proof.profileId !== selected.profileId
+        || proof.deviceId !== selected.deviceId || proof.rosterHead !== selected.rosterHead) {
         throw mailboxError('INVALID');
       }
-      return serial(() => ({ op: 'submitFriend', recipientId, requestId, friendCode, expiresAtMs,
-        ciphertext: ciphertext.toString('base64') }), reply => friendRequestAcceptanceFrom(reply, expiresAtMs),
-      undefined, beforeSend, operationSignal, withSend);
+      const { recipientId, requestId, friendCode, expiresAtMs, ciphertext } =
+        friendRequestBody(input, selected.profileId, beforeSend, withSend);
+      const { rosterHead, signalPublicKey, signature } = proof;
+      return serial(() => ({ op: 'submitDeviceFriend', recipientId, recipientDeviceId, requestId,
+        friendCode, expiresAtMs, ciphertext, rosterHead, signalPublicKey, signature }),
+      reply => friendRequestAcceptanceFrom(reply, expiresAtMs), undefined, beforeSend, operationSignal, withSend);
+    },
+    async fetchFriendRequestSender(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      const { senderId, requestId } = input ?? {};
+      if (!hex(senderId) || senderId === selected.profileId || !hex(requestId) || !validSendGuards(beforeSend, withSend)) {
+        throw mailboxError('INVALID');
+      }
+      return serial(() => ({ op: 'getFriendIdentity', senderId, requestId }), reply => friendRequestSenderFrom(reply, senderId),
+        maxFriendSenderBytes, beforeSend, operationSignal, withSend);
     },
     async fetchFriendRequest(input, { signal: operationSignal } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

@@ -36,6 +36,7 @@ type BrokerFriendRequest struct {
 type friendRequestPublication struct {
 	recipient string
 	grantID   string
+	address   FriendRequestAddress
 	size      int64
 	digest    [sha256.Size]byte
 	expiresMS int64
@@ -78,6 +79,10 @@ func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendC
 	if row.expiresMS > grantExpiry {
 		return friendRequestPublication{}, ErrFriendRequestJournal
 	}
+	row.address, err = readFriendRequestAddress(ctx, tx, scope, requesterID, requestID, row.recipient)
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
 	row.digest = [sha256.Size]byte(digest)
 	return row, nil
 }
@@ -119,7 +124,8 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 	if err != nil {
 		return 0, err
 	}
-	if row.recipient != envelope.RecipientID || row.size != int64(len(envelope.Ciphertext)) {
+	if row.recipient != envelope.RecipientID || row.size != int64(len(envelope.Ciphertext)) ||
+		row.address != envelope.address() {
 		return 0, ErrFriendRequestConflict
 	}
 	ciphertext := bytes.Clone(envelope.Ciphertext)

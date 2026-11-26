@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -18,9 +20,10 @@ type relayFriendRequestPolicy struct {
 }
 
 type relayFriendRequestSubmission struct {
-	RecipientID, RequestID, FriendCode string
-	ExpiresAt                          time.Time
-	Ciphertext                         []byte
+	RecipientID, RecipientDeviceID, RequestID, FriendCode string
+	RosterHead, SignalPublicKey, Signature                string
+	ExpiresAt                                             time.Time
+	Ciphertext                                            []byte
 }
 
 type relayFriendRequestAccepted struct {
@@ -36,6 +39,10 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 	policy := mailbox.friendRequests
 	if binding == [32]byte{} || mailbox.gate == nil || mailbox.broker == nil || policy == nil ||
 		policy.maxTTL <= 0 || !validHexID(input.RecipientID, 64) || !validHexID(input.RequestID, 64) {
+		return relayFriendRequestAccepted{}, errRelaySessionDenied
+	}
+	addressed := input.RecipientDeviceID != ""
+	if addressed != (mailbox.signalPreKeys != nil) || (addressed && !validHexID(input.RecipientDeviceID, 64)) {
 		return relayFriendRequestAccepted{}, errRelaySessionDenied
 	}
 	gate := mailbox.gate
@@ -68,22 +75,44 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			return relaypolicy.ErrFriendCodeUnavailable
 		}
 		var recipientHead string
-		var recipientRosterUntil time.Time
-		if mailbox.signalPreKeys != nil {
+		var rosterUntil time.Time
+		var senderProof string
+		if addressed {
 			roster, err := loadRelayRoster(ctx, tx, gate.authority.scope, input.RecipientID)
 			if err != nil {
 				return err
 			}
-			if roster.quarantined || roster.proof.Record.ExpiresMS <= now.UnixMilli() {
+			if roster.quarantined || roster.proof.Record.ExpiresMS <= now.UnixMilli() ||
+				!slices.ContainsFunc(roster.proof.Record.Devices, func(device relayRosterDevice) bool {
+					return device.DeviceID == input.RecipientDeviceID
+				}) {
 				return errRelaySessionDenied
 			}
 			recipientHead = roster.head
-			recipientRosterUntil = time.UnixMilli(roster.proof.Record.ExpiresMS)
+			sender, err := loadRelayRoster(ctx, tx, gate.authority.scope, session.Claim.ProfileID)
+			if err != nil {
+				return err
+			}
+			if input.RosterHead != session.Claim.RosterHead {
+				return errRelaySessionDenied
+			}
+			proof := relaySignalIdentityProof{Version: 1, ProfileID: session.Claim.ProfileID, DeviceID: session.Claim.DeviceID,
+				RosterHead: input.RosterHead, SignalPublicKey: input.SignalPublicKey, Signature: input.Signature}
+			if err := verifyRelaySignalIdentity(proof, sender, now); err != nil {
+				return err
+			}
+			encoded, err := json.Marshal(proof)
+			if err != nil {
+				return err
+			}
+			senderProof = string(encoded)
+			rosterUntil = time.UnixMilli(min(roster.proof.Record.ExpiresMS, sender.proof.Record.ExpiresMS))
 		}
 		envelope = relaypolicy.FriendRequestEnvelope{RequesterID: session.Claim.ProfileID,
 			RequesterDeviceID: session.Claim.DeviceID, RequesterGrantID: session.GrantID,
 			RequirePreKeyClaim: mailbox.signalPreKeys != nil, RecipientRosterHead: recipientHead,
-			RecipientID: input.RecipientID, RequestID: input.RequestID,
+			RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
+			RequestID: input.RequestID, SenderSignalProof: senderProof,
 			QueueExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
 		admitted, err = relaypolicy.ReserveFriendRequest(ctx, tx, gate.authority.scope, now,
 			input.FriendCode, policy.limits, envelope)
@@ -94,8 +123,8 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			return relaypolicy.ErrFriendRequestConflict
 		}
 		publishUntil = earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), admitted.ExpiresAt)
-		if !recipientRosterUntil.IsZero() {
-			publishUntil = earlierRelayDeadline(publishUntil, recipientRosterUntil)
+		if !rosterUntil.IsZero() {
+			publishUntil = earlierRelayDeadline(publishUntil, rosterUntil)
 		}
 		if !gate.clock().Before(publishUntil) || !gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {
 			return errRelaySessionDenied

@@ -104,7 +104,14 @@ func (fixture relayResetTestFixture) seedPreKeyClaim(ctx context.Context, tx *sq
 	if err != nil || !result.Inserted {
 		return fmt.Errorf("seed prekey claim: inserted=%t, err=%v", result.Inserted, err)
 	}
-	return nil
+	_, err = relaypolicy.ReserveFriendRequest(ctx, tx, fixture.scope, fixture.now, b64.EncodeToString(secret[:]),
+		relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64, MaxReservedBytes: 128, MaxReservations: 2},
+		relaypolicy.FriendRequestEnvelope{RequesterID: senderID, RequesterDeviceID: strings.Repeat("f", 64),
+			RequesterGrantID: senderGrant, RecipientID: fixture.claim.ProfileID, RecipientDeviceID: fixture.claim.DeviceID,
+			RecipientRosterHead: fixture.claim.RosterHead, RequirePreKeyClaim: true, RequestID: strings.Repeat("9", 64),
+			SenderSignalProof: `{"fixture":"authenticated-before-reset"}`,
+			QueueExpiresAt:    fixture.now.Add(time.Minute), Ciphertext: []byte("fixture-only addressed ciphertext")})
+	return err
 }
 
 func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retained bool) {
@@ -114,9 +121,10 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 		count int
 	}{
 		{"relay_admission_grants", 3}, {"relay_community_memberships", 1}, {"relay_membership_revocations", 1},
-		{"relay_friend_codes", 2}, {"relay_friend_code_uses", 1}, {"relay_friend_request_reservations", 1},
+		{"relay_friend_codes", 2}, {"relay_friend_code_uses", 2}, {"relay_friend_request_reservations", 2},
 		{"relay_friend_request_publications", 1}, {"relay_session_rosters", 1},
 		{relaypolicy.SignalPreKeyPublicationTable, 1}, {relaypolicy.SignalPreKeyClaimTable, 1},
+		{relaypolicy.FriendRequestAddressTable, 1},
 	} {
 		if !retained {
 			tc.count = 0

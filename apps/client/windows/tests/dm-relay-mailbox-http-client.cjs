@@ -77,19 +77,26 @@ async function main() {
       const issued = await recipient.issueFriendCode(codeId);
       assert(issued.expiresAtMs > expiresAtMs);
       await assert.rejects(sibling.issueFriendCode(codeId), deny);
-      const first = { recipientId: submission.recipientId, requestId: envelopeId,
-        friendCode: issued.friendCode, expiresAtMs, ciphertext };
+      const senderProof = signFriendsSignalIdentityProof({
+        profileId: fixture.sender.expected.profileId, deviceId: fixture.sender.expected.deviceId,
+        rosterHead: fixture.sender.expected.rosterHead,
+        signalPublicKey: Buffer.concat([Buffer.of(0x05), Buffer.alloc(32, 0x43)]).toString('base64url'), devicePrivateKey: senderKey,
+      });
+      const first = { recipientId: submission.recipientId, recipientDeviceId: submission.recipientDeviceId,
+        requestId: envelopeId, friendCode: issued.friendCode, expiresAtMs, ciphertext, senderProof };
       const target = { senderId: key.senderId, requestId: envelopeId };
       const empty = { items: [], nextCursor: null };
       assert.deepEqual(await recipient.pendingFriendRequests(), empty);
       assert.deepEqual(await sender.pendingFriendRequests(), empty);
       await assert.rejects(recipient.fetchFriendRequest(target), deny);
-      await assert.rejects(recipient.submitFriendRequest(first), deny);
-      await assert.rejects(sender.submitFriendRequest({ ...first, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
-      await assert.rejects(sender.submitFriendRequest({ ...first, recipientId: 'd'.repeat(64) }), deny);
+      await assert.rejects(recipient.fetchFriendRequestSender(target), deny);
+      await assert.rejects(sender.submitFriendRequest(first), deny);
+      await assert.rejects(recipient.submitDeviceFriendRequest(first), deny);
+      await assert.rejects(sender.submitDeviceFriendRequest({ ...first, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
+      await assert.rejects(sender.submitDeviceFriendRequest({ ...first, recipientId: 'd'.repeat(64) }), deny);
       const claim = { recipientId: first.recipientId, recipientDeviceId: submission.recipientDeviceId,
         requestId: first.requestId, friendCode: first.friendCode };
-      await assert.rejects(sender.submitFriendRequest(first), deny);
+      await assert.rejects(sender.submitDeviceFriendRequest(first), deny);
       await assert.rejects(foreign.claimSignalPreKey(claim), deny);
       await assert.rejects(sender.claimSignalPreKey({ ...claim, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
       assert.equal(await sender.claimSignalPreKey(claim), null);
@@ -114,28 +121,38 @@ async function main() {
       assert.deepEqual(await sender.claimSignalPreKey(claim), proof);
       assert.deepEqual(await sender.claimSignalPreKey(claim), proof);
       await assert.rejects(sender.claimSignalPreKey({ ...claim, requestId: 'b'.repeat(64) }), deny);
-      const accepted = await sender.submitFriendRequest(first);
+      await assert.rejects(sender.submitDeviceFriendRequest({ ...first,
+        recipientDeviceId: fixture.sibling.expected.deviceId }), deny);
+      await assert.rejects(sender.submitDeviceFriendRequest({ ...first, senderProof: {
+        ...senderProof, signature: Buffer.alloc(64).toString('base64url'),
+      } }), deny);
+      const accepted = await sender.submitDeviceFriendRequest(first);
       assert.deepEqual(accepted, { sequence: '41', expiresAtMs });
       await assert.rejects(sender.claimSignalPreKey(claim), deny);
-      assert.deepEqual(await sender.submitFriendRequest(first), accepted);
-      await assert.rejects(sender.submitFriendRequest({ ...first, ciphertext: Buffer.from('changed') }), deny);
-      await assert.rejects(sender.submitFriendRequest({ ...first, requestId: 'c'.repeat(64) }), deny);
+      assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
+      await assert.rejects(sender.submitDeviceFriendRequest({ ...first, ciphertext: Buffer.from('changed') }), deny);
+      await assert.rejects(sender.submitDeviceFriendRequest({ ...first, requestId: 'c'.repeat(64) }), deny);
       await assert.rejects(sender.fetchFriendRequest(target), { code: 'DM_RELAY_MAILBOX_INVALID' });
       await assert.rejects(sender.submit(submission), deny);
       await assert.rejects(foreign.fetchFriendRequest(target), deny);
       await assert.rejects(foreign.revokeFriendCode(codeId), deny);
       await assert.rejects(recipient.revokeFriendCode('2'.repeat(64)), deny);
-      assert.deepEqual(await sender.submitFriendRequest(first), accepted);
+      assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
       await recipient.revokeFriendCode(codeId);
       await sibling.revokeFriendCode(codeId);
-      await assert.rejects(sender.submitFriendRequest(first), deny);
+      await assert.rejects(sender.submitDeviceFriendRequest(first), deny);
       assert.deepEqual(await foreign.pendingFriendRequests(), empty);
       const pending = { items: [{ ...target, expiresAtMs }], nextCursor: null };
       assert.deepEqual(await recipient.pendingFriendRequests(), pending);
-      assert.deepEqual(await sibling.pendingFriendRequests(), pending);
+      assert.deepEqual(await sibling.pendingFriendRequests(), empty);
+      await assert.rejects(sibling.fetchFriendRequest(target), deny);
+      await assert.rejects(sibling.fetchFriendRequestSender(target), deny);
+      await assert.rejects(foreign.fetchFriendRequestSender(target), deny);
+      const metadata = await recipient.fetchFriendRequestSender(target);
+      assert.deepEqual(metadata.proof, senderProof);
+      assert.equal(metadata.roster.version, 2);
+      assert(metadata.roster.record.devices.some(device => device.deviceId === senderProof.deviceId));
       assert.deepEqual(await recipient.fetchFriendRequest(target), { ciphertext, expiresAtMs });
-      // The current request queue is profile-addressed, unlike the DM mailbox.
-      assert.deepEqual(await sibling.fetchFriendRequest(target), { ciphertext, expiresAtMs });
       if (fixture.failClaim) {
         const another = await recipient.issueFriendCode('9'.repeat(64));
         await recipient.publishSignalPreKey(signFriendsSignalPreKeyProof({ ...preKeyFields, ecPreKeyId: 5, pqPreKeyId: 6 }));

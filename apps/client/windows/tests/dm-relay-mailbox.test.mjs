@@ -230,6 +230,124 @@ test('friend request scope, target, and bearer validation precede any network se
   assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
 });
 
+function friendSenderFacts() {
+  const proof = signalProof(friendReference.senderId, address.senderDeviceId, hexId('7'));
+  const deviceKey = Buffer.alloc(32, 3).toString('base64url');
+  return {
+    proof,
+    roster: {
+      version: 2,
+      root: Buffer.alloc(32, 4).toString('base64url'),
+      approval: {
+        writerDevice: proof.deviceId, writerKey: deviceKey, afterRevision: 0, afterDigest: '',
+        formerAuthority: '', validUntilMs: friendRequest.expiresAtMs, signature,
+      },
+      record: {
+        revision: 1, predecessor: '', expiresAtMs: friendRequest.expiresAtMs,
+        devices: [{ deviceId: proof.deviceId, deviceKey }], signature,
+      },
+    },
+  };
+}
+
+test('addressed friend request snapshots its device proof and receives separate public sender facts', async t => {
+  const facts = friendSenderFacts();
+  const acceptance = { sequence: '7', expiresAtMs: friendRequest.expiresAtMs - 500 };
+  const relay = await fixture(t, (input, response, reply) => {
+    switch (input.op) {
+      case 'submitDeviceFriend':
+        reply(response, 200, acceptance);
+        return true;
+      case 'getFriendIdentity':
+        reply(response, 200, facts);
+        return true;
+      default:
+        return false;
+    }
+  }, undefined, { scopes: 3 });
+  const mailbox = await relay.open();
+  const { profileId, deviceId, rosterHead } = relay.expected;
+  const senderProof = signalProof(profileId, deviceId, rosterHead);
+  const { signalPublicKey, signature: senderSignature } = senderProof;
+  const recipientDeviceId = destination.recipientDeviceId;
+  const ciphertext = Buffer.from(bytes);
+  const accepted = mailbox.submitDeviceFriendRequest({ ...friendRequest, recipientDeviceId, ciphertext, senderProof }, {
+    withSend(start) {
+      senderProof.signalPublicKey = 'mutated';
+      senderProof.rosterHead = 'mutated';
+      ciphertext.fill(0);
+      start();
+    },
+  });
+  assert.deepEqual(await accepted, acceptance);
+  const sender = await mailbox.fetchFriendRequestSender(friendReference);
+  assert.deepEqual(sender, facts);
+  assert.throws(() => { sender.roster.record.devices[0].deviceKey = 'mutated'; }, TypeError);
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'submitDeviceFriend', ...friendRequest, recipientDeviceId, ciphertext: bytes.toString('base64'),
+      rosterHead, signalPublicKey, signature: senderSignature },
+    { op: 'getFriendIdentity', ...friendReference },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('addressed friend request rejects invalid device proofs and scope before traffic', async t => {
+  const sender = await fixture(t, undefined, undefined, { scopes: 1 });
+  const outbound = await sender.open();
+  const { profileId, deviceId, rosterHead } = sender.expected;
+  const senderProof = signalProof(profileId, deviceId, rosterHead);
+  const submission = { ...friendRequest, recipientDeviceId: destination.recipientDeviceId, senderProof };
+  for (const input of [
+    { ...submission, recipientDeviceId: hexId('A') },
+    { ...submission, senderProof: { ...senderProof, rosterHead: hexId('0') } },
+    { ...submission, senderProof: { ...senderProof, deviceId: hexId('0') } },
+    { ...submission, senderProof: { ...senderProof, profileId: hexId('0') } },
+    { ...submission, senderProof: { ...senderProof, root: token } },
+  ]) await assert.rejects(outbound.submitDeviceFriendRequest(input), invalid);
+  await assert.rejects(outbound.submitDeviceFriendRequest(submission, {
+    beforeSend() {}, withSend() {},
+  }), invalid);
+  await assert.rejects(outbound.fetchFriendRequestSender(friendReference), denied);
+  assert.deepEqual(sender.seen.map(({ op }) => op), ['begin', 'finish']);
+  const receiver = await fixture(t, undefined, undefined, { scopes: 2 });
+  const inbound = await receiver.open();
+  await assert.rejects(inbound.submitDeviceFriendRequest(submission), denied);
+  await assert.rejects(inbound.fetchFriendRequestSender({ ...friendReference, senderId: receiver.expected.profileId }), invalid);
+  await assert.rejects(inbound.fetchFriendRequestSender(friendReference, {
+    beforeSend() { throw new Error('synthetic revoked roster'); },
+  }), /revoked roster/);
+  assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('malformed first-contact sender facts close the mailbox without revealing peer-supplied details', async t => {
+  const facts = friendSenderFacts();
+  for (const [name, response] of [
+    ['wrong sender', { ...facts, proof: { ...facts.proof, profileId: hexId('7') } }],
+    ['sender device absent', { ...facts, proof: { ...facts.proof, deviceId: hexId('7') } }],
+    ['legacy roster', { ...facts, roster: { ...facts.roster, version: 1 } }],
+    ['extra roster field', { ...facts, roster: { ...facts.roster, credential: token } }],
+    ['extra nested field', { ...facts, roster: { ...facts.roster, approval: { ...facts.roster.approval, credential: token } } }],
+    ['unsafe deadline', { ...facts, roster: { ...facts.roster, record: { ...facts.roster.record, expiresAtMs: 2 ** 53 } } }],
+    ['oversized body', { ...facts, padding: token.repeat(400) }],
+  ]) {
+    await t.test(name, async child => {
+      const relay = await fixture(child, (input, replyTo, reply) => {
+        assert.deepEqual(input, { op: 'getFriendIdentity', ...friendReference });
+        reply(replyTo, 200, response);
+        return true;
+      }, undefined, { scopes: 2 });
+      const mailbox = await relay.open();
+      await assert.rejects(mailbox.fetchFriendRequestSender(friendReference), error => {
+        assert.equal(error.code, protocol.code);
+        assert.equal(error.message.includes(token), false);
+        return true;
+      });
+      await assert.rejects(mailbox.fetchFriendRequestSender(friendReference), closed);
+      assert.equal(relay.seen.length, 3);
+    });
+  }
+});
+
 test('friend code issuance sends only the attempt ID on the authenticated connection', async t => {
   const codeId = hexId('9');
   const issued = { friendCode: friendRequest.friendCode, expiresAtMs: friendRequest.expiresAtMs };

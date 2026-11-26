@@ -121,6 +121,7 @@ func TestRelayFriendRequestDeliveryDenialsBeforeRead(t *testing.T) {
 	}{
 		{"absent", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RequestID = "unknown-request" }, ErrFriendRequestDeliveryDenied},
 		{"unpublished", false, func(*testing.T, *deliveryTestFixture) {}, ErrFriendRequestNotPublished},
+		{"address required", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RequireAddress = true }, ErrFriendRequestDeliveryDenied},
 		{"wrong recipient", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RecipientID = "other-recipient" }, ErrFriendRequestDeliveryDenied},
 		{"wrong device", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RecipientDeviceID = "other-device" }, ErrFriendRequestDeliveryDenied},
 		{"old generation", true, func(_ *testing.T, f *deliveryTestFixture) { f.scope.GenerationID = "old-generation" }, ErrFriendRequestDeliveryDenied},

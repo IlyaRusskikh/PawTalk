@@ -150,6 +150,20 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendRequestAddressTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"addressed-friend-requests", `
+			SELECT json_array(requester_id,request_id,recipient_id,recipient_device_id,requester_device_id,
+				requester_grant_id,sender_signal_proof)
+			FROM main.relay_friend_request_addresses WHERE relay_id=? AND generation_id=?
+			ORDER BY requester_id,request_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

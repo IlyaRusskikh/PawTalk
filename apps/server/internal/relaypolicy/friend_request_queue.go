@@ -30,7 +30,9 @@ type FriendRequestEnvelope struct {
 	RequirePreKeyClaim  bool
 	RecipientRosterHead string
 	RecipientID         string
+	RecipientDeviceID   string
 	RequestID           string
+	SenderSignalProof   string
 	QueueExpiresAt      time.Time // trusted deadline capped by verified signed validity
 	Ciphertext          []byte
 }
@@ -42,7 +44,7 @@ type FriendRequestEnvelope struct {
 // leaving the broker adapter to reconcile the original ID before any publish.
 func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string, limits FriendRequestQueueLimits, envelope FriendRequestEnvelope) (FriendRequestAdmission, error) {
 	size := int64(len(envelope.Ciphertext))
-	if !scope.valid() || !validGrantID(envelope.RequesterID) || !validGrantID(envelope.RecipientID) ||
+	if tx == nil || !scope.valid() || !validGrantID(envelope.RequesterID) || !validGrantID(envelope.RecipientID) ||
 		!validGrantID(envelope.RequestID) || envelope.RequesterID == envelope.RecipientID ||
 		size <= 0 || limits.MaxEnvelopeBytes <= 0 || limits.MaxReservedBytes <= 0 || limits.MaxReservations <= 0 {
 		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
@@ -53,12 +55,30 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	if size > limits.MaxEnvelopeBytes {
 		return FriendRequestAdmission{}, ErrFriendRequestQueueFull
 	}
+	address := envelope.address()
+	addressed := address != (FriendRequestAddress{})
+	if addressed {
+		if !address.valid() {
+			return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+		}
+		if _, err := ActiveGrantExpiry(ctx, tx, now.UnixMilli(), envelope.RequesterID, address.RequesterGrantID); err != nil {
+			return FriendRequestAdmission{}, err
+		}
+		present, err := friendRequestAddressTablePresent(ctx, tx)
+		if err != nil {
+			return FriendRequestAdmission{}, err
+		}
+		if !present {
+			return FriendRequestAdmission{}, ErrFriendRequestJournal
+		}
+	}
 
 	admission, err := admitFriendRequest(ctx, tx, scope, now, bearer, FriendCodeUse{
 		RequesterID: envelope.RequesterID, RecipientID: envelope.RecipientID,
 		RequesterDeviceID: envelope.RequesterDeviceID, RequesterGrantID: envelope.RequesterGrantID,
-		RequirePreKeyClaim: envelope.RequirePreKeyClaim, RecipientRosterHead: envelope.RecipientRosterHead,
-		RequestID: envelope.RequestID, CiphertextDigest: sha256.Sum256(envelope.Ciphertext),
+		RequirePreKeyClaim: envelope.RequirePreKeyClaim || addressed, RecipientRosterHead: envelope.RecipientRosterHead,
+		RecipientDeviceID: address.RecipientDeviceID,
+		RequestID:         envelope.RequestID, CiphertextDigest: sha256.Sum256(envelope.Ciphertext),
 		QueueExpiresAt: envelope.QueueExpiresAt,
 	})
 	if err != nil {
@@ -76,6 +96,13 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 		}
 		if err != nil {
 			return FriendRequestAdmission{}, err
+		}
+		storedAddress, err := readFriendRequestAddress(ctx, tx, scope, envelope.RequesterID, envelope.RequestID, reservedRecipient)
+		if err != nil {
+			return FriendRequestAdmission{}, err
+		}
+		if storedAddress != address {
+			return FriendRequestAdmission{}, ErrFriendRequestConflict
 		}
 		return admission, nil
 	}
@@ -100,6 +127,11 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	}
 	if count != 1 {
 		return FriendRequestAdmission{}, ErrFriendRequestQueueFull
+	}
+	if addressed {
+		if err := insertFriendRequestAddress(ctx, tx, scope, envelope, address); err != nil {
+			return FriendRequestAdmission{}, err
+		}
 	}
 	return admission, nil
 }

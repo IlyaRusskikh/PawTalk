@@ -31,7 +31,7 @@ func (gate *relayAuthorityGate) dispatchFriendRequest(ctx context.Context, broke
 	if err != nil {
 		return err
 	}
-	return gate.dispatchBoundFriendRequest(ctx, broker, binding, credential, requesterID, requestID,
+	return gate.dispatchBoundFriendRequest(ctx, broker, binding, credential, requesterID, requestID, false,
 		func(ctx context.Context, ciphertext []byte, expires time.Time) error {
 			return writeRelayTLSFrame(ctx, conn, priorWriteDeadline, func(writer io.Writer) error {
 				return send(ctx, writer, ciphertext, expires)
@@ -42,7 +42,7 @@ func (gate *relayAuthorityGate) dispatchFriendRequest(ctx context.Context, broke
 // dispatchBoundFriendRequest accepts a binding derived from the connection by
 // the caller and keeps recipient authorization through the synchronous handoff.
 func (gate *relayAuthorityGate) dispatchBoundFriendRequest(ctx context.Context, broker relaypolicy.FriendRequestBrokerReader,
-	binding [32]byte, credential, requesterID, requestID string,
+	binding [32]byte, credential, requesterID, requestID string, requireAddress bool,
 	send func(context.Context, []byte, time.Time) error) error {
 	if gate == nil || gate.runtime == nil || broker == nil || send == nil || binding == [32]byte{} {
 		return errRelaySessionDenied
@@ -58,6 +58,7 @@ func (gate *relayAuthorityGate) dispatchBoundFriendRequest(ctx context.Context, 
 		delivery.target = relaypolicy.FriendRequestDeliveryTarget{
 			RequesterID: requesterID, RequestID: requestID,
 			RecipientID: session.Claim.ProfileID, RecipientDeviceID: session.Claim.DeviceID,
+			RequireAddress: requireAddress,
 		}
 		return nil
 	})

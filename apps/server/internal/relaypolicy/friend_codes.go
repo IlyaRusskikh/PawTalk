@@ -189,6 +189,7 @@ type FriendCodeUse struct {
 	RequirePreKeyClaim  bool
 	RecipientRosterHead string
 	RecipientID         string
+	RecipientDeviceID   string
 	RequestID           string
 	CiphertextDigest    [32]byte
 	QueueExpiresAt      time.Time // trusted queue horizon capped by verified signed validity
@@ -289,6 +290,7 @@ func verifyFriendRequestClaim(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 		), matching AS (
 			SELECT * FROM claims WHERE requester_id=:requester AND requester_device_id=:device
 				AND requester_grant_id=:grant AND request_id=:request AND recipient_id=:recipient
+				AND (:recipient_device='' OR recipient_device_id=:recipient_device)
 		)
 		SELECT EXISTS (SELECT 1 FROM claims), EXISTS (
 			SELECT 1 FROM matching m
@@ -302,6 +304,7 @@ func verifyFriendRequestClaim(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 		sql.Named("relay", scope.RelayID), sql.Named("generation", scope.GenerationID),
 		sql.Named("code", code.CodeID), sql.Named("requester", use.RequesterID), sql.Named("device", use.RequesterDeviceID),
 		sql.Named("grant", use.RequesterGrantID), sql.Named("request", use.RequestID), sql.Named("recipient", use.RecipientID),
+		sql.Named("recipient_device", use.RecipientDeviceID),
 		sql.Named("issuer", code.GrantID), sql.Named("head", use.RecipientRosterHead),
 		sql.Named("duplicate", duplicate), sql.Named("now", nowMS)).Scan(&claimed, &bound, &alternateCode)
 	if err != nil {

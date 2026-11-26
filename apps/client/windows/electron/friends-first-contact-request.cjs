@@ -44,10 +44,10 @@ async function queueFirstContactRequest({ storage, intent, now = Date.now }) {
   return saveFirstContactIntent({ storage, intent: snapshot });
 }
 
-function bindRoute(intent, route, device) {
+function bindRoute(intent, route, localRosterHead, device) {
   return createHash('sha256').update(signatureFrame('pawtalk-friends-first-contact-outbox-route-v1',
     intent.localDeviceId, intent.peerDeviceId, route.relayId, route.generationId, route.origin,
-    route.tlsFingerprint, device.rosterHead, device.deviceKey, intent.proof.signature,
+    route.tlsFingerprint, localRosterHead, device.rosterHead, device.deviceKey, intent.proof.signature,
     String(intent.issuedNotBeforeMs), String(intent.admissionExpiresAtMs),
     createHash('sha256').update(intent.friendCode).digest('hex'))).digest('hex');
 }
@@ -61,7 +61,7 @@ function staleAuthority() {
 // expiresAtMs, requireCurrent, signChallenge, release}. verifyPending may
 // only inspect local authorization while the roster lock is held.
 function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, readRosterProof,
-  readSenderCard, policy, maximumRequests, verifyPending, openMailbox = openRelayMailbox,
+  readSenderCard, readSenderSignalProof, policy, maximumRequests, verifyPending, openMailbox = openRelayMailbox,
   createSealer = createFirstContactSignalSealer, now = Date.now }) {
   const sender = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
   const pairs = new FriendsPairStore({ storage, localProfileId: sender.profileId });
@@ -102,12 +102,13 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       if (!id(lease?.rosterHead) || !time(lease.expiresAtMs) ||
           typeof lease.requireCurrent !== 'function' || typeof lease.signChallenge !== 'function' ||
           typeof lease.release !== 'function') return { status: 'route-unavailable' };
+      const localRosterHead = lease.rosterHead;
       const routeDeadline = Math.min(expiresAtMs, lease.expiresAtMs);
       const live = deadline => readTime() < deadline && lease.requireCurrent() === true;
       if (!live(routeDeadline)) return { status: 'authority-expired' };
       mailbox = await openMailbox({ origin: route.origin, expected: {
         relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
-        profileId: sender.profileId, deviceId: sender.deviceId, rosterHead: lease.rosterHead, scopes: requestSubmitScope,
+        profileId: sender.profileId, deviceId: sender.deviceId, rosterHead: localRosterHead, scopes: requestSubmitScope,
       }, async signChallenge(input) {
         if (!live(routeDeadline)) throw staleAuthority();
         const signed = await lease.signChallenge(input);
@@ -127,7 +128,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         return { status: 'device-unavailable' };
       }
       const deadline = Math.min(routeDeadline, device.expiresAtMs);
-      const routeBinding = bindRoute(intent, route, device);
+      const routeBinding = bindRoute(intent, route, localRosterHead, device);
       const packetArgs = { storage, scope, envelopeId: requestId, routeBinding, now: readTime };
 
       const sameDevice = current => current?.deviceId === device.deviceId && current.peerProfileId === peerProfileId &&
@@ -187,7 +188,11 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         return current !== null && current.expiresAtMs === packet.expiresAtMs &&
           current.ciphertext.equals(packet.ciphertext);
       });
-      const result = await mailbox.submitFriendRequest({ recipientId: peerProfileId, requestId,
+      const senderProof = await readSenderSignalProof({ local: sender, rosterHead: localRosterHead, signal });
+      if (!senderProof || senderProof.profileId !== sender.profileId || senderProof.deviceId !== sender.deviceId ||
+          senderProof.rosterHead !== localRosterHead) return { status: 'sender-proof-unavailable' };
+      const result = await mailbox.submitDeviceFriendRequest({ recipientId: peerProfileId,
+        recipientDeviceId: peerDeviceId, requestId, senderProof,
         friendCode: intent.friendCode, expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext }, { withSend: beforeSend, signal });
       await clearFirstContactIntent({ storage, intent });
       return { status: 'relay-accepted', requestId, expiresAtMs: result.expiresAtMs };

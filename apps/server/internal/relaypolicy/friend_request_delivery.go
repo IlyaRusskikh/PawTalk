@@ -23,6 +23,7 @@ type FriendRequestDeliveryTarget struct {
 	RequestID         string
 	RecipientID       string
 	RecipientDeviceID string
+	RequireAddress    bool
 }
 
 type FriendRequestRecipientAuthority struct {
@@ -76,7 +77,8 @@ func loadFriendRequestDelivery(ctx context.Context, db *sql.DB, gate FriendReque
 	if err != nil {
 		return friendRequestPublication{}, time.Time{}, err
 	}
-	if authority.GrantID != row.grantID {
+	if authority.GrantID != row.grantID ||
+		((target.RequireAddress || row.address.RecipientDeviceID != "") && row.address.RecipientDeviceID != target.RecipientDeviceID) {
 		return friendRequestPublication{}, time.Time{}, ErrFriendRequestDeliveryDenied
 	}
 	if row.sequence == 0 {
