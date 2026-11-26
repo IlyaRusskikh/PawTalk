@@ -63,6 +63,11 @@ function openState(previous, local, peer) {
   return previous;
 }
 
+export function isValidDMFriendshipState(previous, localProfileId, peerProfileId) {
+  return identifier(localProfileId) && identifier(peerProfileId) && localProfileId !== peerProfileId &&
+    previous !== null && openState(previous, localProfileId, peerProfileId) !== null;
+}
+
 function update(state, now, decision, change) {
   if (state.revision === Number.MAX_SAFE_INTEGER) return { decision: 'history-limit' };
   return { decision, nextState: { ...state, ...change, revision: state.revision + 1, changedAtMs: now } };

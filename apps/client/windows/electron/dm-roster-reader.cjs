@@ -129,6 +129,18 @@ class DMRosterReader {
     this.#checkpoints = checkpoints;
   }
 
+  async readCurrentDevice({ localProfileId, pinnedRoot, proof, deviceId, nowMs }) {
+    if (!positiveTime(nowMs) || !isHex(localProfileId, 64) || !isHex(deviceId, 64)) return null;
+    const roster = readVerifiedProof(pinnedRoot, proof);
+    if (!roster?.deviceEntries || roster.expiresAtMs <= nowMs) return null;
+    const device = roster.deviceEntries.find(entry => entry.deviceId === deviceId);
+    if (!device) return null;
+    const current = await this.#checkpoints.load({ localProfileId, pinnedRoot });
+    if (!current || current.quarantined || current.head.root !== pinnedRoot ||
+        !namesHead(roster, current.head.revision, current.head.digest)) return null;
+    return Object.freeze({ ...device, rosterHead: roster.checkpoint.digest, expiresAtMs: roster.expiresAtMs });
+  }
+
   async observe({ localProfileId, pinnedRoot, proof, headProof, predecessorProof, nowMs }) {
     if (!positiveTime(nowMs)) return { decision: 'invalid-time' };
     const scope = { localProfileId, pinnedRoot };

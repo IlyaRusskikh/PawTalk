@@ -12,6 +12,7 @@ const require = createRequire(import.meta.url);
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { readTrustedFriendsDevice } = require('../electron/friends-trusted-device.cjs');
 
 function keys() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -335,4 +336,171 @@ test('v2 normalizes native genesis markers and an explicit v1 successor cannot d
   const downgrade = { ...roster(f.root, f.next, oldAuthority, head), version: 1 };
   assert.deepEqual(await f.observe(downgrade, nativeProof), { decision: 'roster-downgrade' });
   assert.equal((await f.store.load(f.scope)).head.digest, head.digest);
+});
+
+test('current device reads the exact signed v2 key after a durable reopen without observing', async t => {
+  const f = await fixture(t);
+  const first = deviceEntry(f.first);
+  const other = deviceEntry(f.next);
+  const devices = [first, other].sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const proof = rosterV2(f.root, f.first, authorizeV2(f.root, first), null, devices);
+  const readStore = f.makeStore();
+  const reader = new DMRosterReader({
+    load: scope => readStore.load(scope),
+    observeVerified() { assert.fail('a current-device read attempted to observe a proof'); },
+  });
+  const request = { ...f.scope, proof, deviceId: other.deviceId, nowMs: 100 };
+
+  assert.equal(await reader.readCurrentDevice(request), null);
+  assert.equal(await readStore.load(f.scope), null);
+  assert.equal((await f.observe(proof)).decision, 'accepted');
+  const before = await readStore.load(f.scope);
+  const found = await reader.readCurrentDevice(request);
+  assert.deepEqual(found, { ...other, rosterHead: proof.digest, expiresAtMs: proof.record.expiresAtMs });
+  assert.equal(Object.isFrozen(found), true);
+
+  assert.equal(await reader.readCurrentDevice({ ...request, deviceId: deviceEntry(keys()).deviceId }), null);
+  assert.equal(await reader.readCurrentDevice({ ...request, localProfileId: 'b'.repeat(64) }), null);
+  assert.equal(await reader.readCurrentDevice({ ...request, pinnedRoot: keys().publicKey }), null);
+  assert.equal(await reader.readCurrentDevice({ ...request, nowMs: proof.record.expiresAtMs }), null);
+  const tampered = { ...proof, record: { ...proof.record, signature: Buffer.alloc(64).toString('base64url') } };
+  assert.equal(await reader.readCurrentDevice({ ...request, proof: tampered }), null);
+  assert.deepEqual(await readStore.load(f.scope), before);
+
+  const storageError = new Error('synthetic unavailable checkpoint store');
+  const unavailable = new DMRosterReader({ async load() { throw storageError; } });
+  await assert.rejects(unavailable.readCurrentDevice(request), error => error === storageError);
+});
+
+test('current-device reads do not advance on a newer proof or authorize from a stale or quarantined head', async t => {
+  const f = await fixture(t);
+  const writerDevice = deviceEntry(f.first);
+  const removed = deviceEntry(f.next);
+  const authority = authorizeV2(f.root, writerDevice);
+  const genesisDevices = [writerDevice, removed].sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const genesis = rosterV2(f.root, f.first, authority, null, genesisDevices);
+  const next = rosterV2(f.root, f.first, authority, genesis);
+  const fork = rosterV2(f.root, f.first, authority, genesis, genesisDevices);
+  const reader = new DMRosterReader(f.makeStore());
+  const read = (proof, deviceId) => reader.readCurrentDevice({ ...f.scope, proof, deviceId, nowMs: 100 });
+
+  assert.equal((await f.observe(genesis)).decision, 'accepted');
+  assert.equal(await read(next, writerDevice.deviceId), null);
+  assert.equal((await f.store.load(f.scope)).head.digest, genesis.digest);
+  assert.equal((await f.observe(next, genesis)).decision, 'accepted');
+  assert.equal(await read(genesis, removed.deviceId), null);
+  assert.equal(await read(next, removed.deviceId), null);
+  assert.equal(await read(fork, writerDevice.deviceId), null);
+  assert.equal((await f.store.load(f.scope)).quarantined, false, 'reads cannot mark an unobserved fork');
+
+  assert.equal((await f.observe(fork, next, genesis)).decision, 'conflict');
+  assert.equal((await f.store.load(f.scope)).quarantined, true);
+  assert.equal(await read(next, writerDevice.deviceId), null);
+});
+
+test('an exact durable v1 head stays inspection-only for device key reads', async t => {
+  const f = await fixture(t);
+  const proof = { ...f.genesis, version: 1 };
+  assert.equal((await f.observe(proof)).decision, 'accepted');
+  const reader = new DMRosterReader(f.makeStore());
+  assert.equal(await reader.readCurrentDevice({ ...f.scope, proof, deviceId: f.first.id, nowMs: 100 }), null);
+  assert.equal((await f.store.load(f.scope)).head.digest, proof.digest);
+});
+
+test('trusted Friends lookup rechecks the current protected pair and signed device window', async t => {
+  const f = await fixture(t);
+  const device = deviceEntry(f.first);
+  const proof = rosterV2(f.root, f.first, authorizeV2(f.root, device));
+  assert.equal((await f.observe(proof)).decision, 'accepted');
+  const rosters = new DMRosterReader(f.makeStore());
+  const localProfileId = f.scope.localProfileId;
+  const peerProfileId = 'b'.repeat(64);
+  const trusted = Object.freeze({ peerRoot: f.scope.pinnedRoot, pair: Object.freeze({
+    revision: 3, blocked: false, friendSinceMs: 50, changedAtMs: 50,
+  }) });
+  const signal = new AbortController().signal;
+
+  function lookup({ readPair, readProof, nowMs = () => 100 }) {
+    return readTrustedFriendsDevice({
+      rosters, localProfileId, peerProfileId, deviceId: device.deviceId, nowMs, signal,
+      pairs: { readPair(local, peer) {
+        assert.equal(local, localProfileId);
+        assert.equal(peer, peerProfileId);
+        return readPair();
+      } },
+      readRosterProof(input) {
+        assert.deepEqual(input, { localProfileId, peerProfileId, pinnedRoot: trusted.peerRoot, signal });
+        return readProof();
+      },
+    });
+  }
+
+  await t.test('current friend receives the exact signed key and pair revision', async () => {
+    const operations = [];
+    const result = await lookup({
+      async readPair() { operations.push('pair'); return trusted; },
+      async readProof() { operations.push('proof'); return proof; },
+    });
+    assert.deepEqual(operations, ['pair', 'proof', 'pair']);
+    assert.deepEqual(result, { ...device, rosterHead: proof.digest, expiresAtMs: proof.record.expiresAtMs,
+      peerProfileId, pairRevision: trusted.pair.revision });
+    assert.equal(Object.isFrozen(result), true);
+  });
+
+  await t.test('blocked and nonfriend pairs do not request a roster proof', async () => {
+    for (const change of [{ blocked: true }, { friendSinceMs: null }]) {
+      assert.equal(await lookup({
+        async readPair() { return { ...trusted, pair: { ...trusted.pair, ...change } }; },
+        readProof() { assert.fail('untrusted pair fetched a proof'); },
+      }), null);
+    }
+  });
+
+  await t.test('a backward wall clock does not extend trusted-device acceptance', async () => {
+    assert.equal(await lookup({
+      nowMs: () => 49,
+      async readPair() { return trusted; },
+      readProof() { assert.fail('backward clock fetched proof'); },
+    }), null);
+    let clock = 100;
+    assert.equal(await lookup({
+      nowMs: () => clock,
+      async readPair() { return trusted; },
+      async readProof() { clock = 99; return proof; },
+    }), null);
+  });
+
+  await t.test('a pair revision change during the pending proof invalidates the result', { timeout: 3000 }, async () => {
+    const readingProof = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    let current = trusted;
+    const pending = lookup({
+      async readPair() { return current; },
+      readProof() { readingProof.resolve(); return reply.promise; },
+    });
+    await readingProof.promise;
+    current = { ...trusted, pair: { ...trusted.pair, revision: trusted.pair.revision + 1 } };
+    reply.resolve(proof);
+    assert.equal(await pending, null);
+  });
+
+  await t.test('expiry during the final asynchronous pair check prevents key release', { timeout: 3000 }, async () => {
+    const checkingAgain = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    let clock = proof.record.expiresAtMs - 1;
+    let checks = 0;
+    const pending = lookup({
+      nowMs: () => clock,
+      readPair() {
+        if (++checks === 1) return trusted;
+        checkingAgain.resolve();
+        return reply.promise;
+      },
+      async readProof() { return proof; },
+    });
+    await checkingAgain.promise;
+    clock = proof.record.expiresAtMs;
+    reply.resolve(trusted);
+    assert.equal(await pending, null);
+  });
 });
