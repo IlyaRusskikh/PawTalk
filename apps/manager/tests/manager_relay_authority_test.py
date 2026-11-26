@@ -1058,6 +1058,7 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 save(self.authority.path, floor)
             original = self.authority.path.read_bytes() if floor is not None else None
             with (self.subTest(floor=floor), patch.object(self.manager.runtime, 'import_backup', side_effect=OSError('at import')) as load,
+                  self.authority.reset_runtime_lease(),
                   controller.lock(self.authority.lock_file, timeout=5)):
                 with self.assertRaisesRegex(OSError, 'at import'):
                     self.manager._restore_snapshot(meta, archive, resume=True)
@@ -1067,6 +1068,77 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 self.assertFalse(self.authority.path.exists())
             else:
                 self.assertEqual(self.authority.path.read_bytes(), original)
+
+    def test_live_reset_lease_denies_restore_before_quarantine_or_candidate_effects(self):
+        self.quarantined_reset_fixture()
+        self.stage_fixture_reset()
+        meta, archive, source = self.relay_restore_fixture()
+        protected_files = (self.authority.path, self.manager.state_file, self.manager.template,
+                           self.manager.etc / 'config.env', source)
+        original = {path: path.read_bytes() for path in protected_files}
+        with patch.object(controller, 'admin', return_value=False), self.assertRaises(PermissionError):
+            with self.authority.reset_runtime_lease():
+                self.fail('nonadministrator obtained a reset runtime lease')
+
+        with (self.authority.reset_runtime_lease(), controller.lock(self.authority.lock_file, timeout=0),
+              patch.object(self.manager.runtime, 'import_backup') as load,
+              patch.object(self.manager.runtime, 'start') as start):
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                self.manager._restore_snapshot(meta, archive, resume=True)
+            load.assert_not_called()
+            start.assert_not_called()
+        for path, expected in original.items():
+            self.assertEqual(path.read_bytes(), expected)
+        self.assertEqual(json.loads(self.authority.path.read_text())['authority']['reset']['phase'], 'ready')
+
+    def test_relay_restore_holds_reset_lease_through_candidate_success_and_releases_on_failure(self):
+        self.quarantined_reset_fixture()
+        self.stage_fixture_reset()
+        meta, archive, _source = self.relay_restore_fixture()
+        phases = []
+        real_atomic, real_config = controller.atomic, controller.write_config
+
+        def phase(name):
+            phases.append(name)
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with self.authority.reset_runtime_lease():
+                    self.fail(f'reset runtime was admitted during {name}')
+
+        def fail_import(_state, _candidate):
+            phase('failed import')
+            raise OSError('fixture import failed')
+
+        with (patch.object(self.manager.runtime, 'import_backup', side_effect=fail_import),
+              controller.lock(self.authority.lock_file, timeout=0)):
+            with self.assertRaisesRegex(OSError, 'fixture import failed'):
+                self.manager._restore_snapshot(meta, archive, resume=True)
+        with self.authority.reset_runtime_lease():
+            self.assertNotIn('reset', json.loads(self.authority.path.read_text())['authority'])
+
+        def replace_template(path, value):
+            phase('template')
+            real_atomic(path, value)
+
+        def replace_config(path, value):
+            phase('config')
+            real_config(path, value)
+
+        def save_state(path, value):
+            if path == self.manager.state_file:
+                phase('state')
+            save(path, value)
+
+        with (patch.object(self.manager.runtime, 'import_backup', side_effect=lambda *_: phase('import')),
+              patch.object(controller, 'atomic', side_effect=replace_template),
+              patch.object(controller, 'write_config', side_effect=replace_config),
+              patch.object(controller, 'save', side_effect=save_state),
+              patch.object(self.manager.runtime, 'start', side_effect=lambda *_: phase('start')),
+              patch.object(self.manager.runtime, 'healthy', side_effect=lambda *_: phase('healthy')),
+              controller.lock(self.authority.lock_file, timeout=0)):
+            self.manager._restore_snapshot(meta, archive, resume=True)
+        with self.authority.reset_runtime_lease():
+            self.assertTrue(json.loads(self.authority.path.read_text())['authority']['quarantined'])
+        self.assertEqual(phases, ['failed import', 'import', 'template', 'config', 'start', 'healthy', 'state'])
 
     def test_restore_validates_compatibility_and_rejects_invalid_quarantine_flags_before_import(self):
         self.provision()

@@ -255,6 +255,14 @@ class RelayRecoveryAuthority:
         self.directory = Path(directory)
         self.path = self.directory / FLOOR_FILE
         self.lock_file = self.directory / 'operation.lock'
+        self.reset_lock_file = self.directory / 'relay-reset-runtime.lock'
+
+    @contextmanager
+    def reset_runtime_lease(self):
+        """Fence a trusted reset runtime against restore without holding operation.lock."""
+        self._require_admin()
+        with lock(self.reset_lock_file, timeout=0):
+            yield
 
     def provision(self, generation, minimum_protocol, initial_head):
         """Set up an unused installation with an independently verified head."""
@@ -882,9 +890,17 @@ class Controller:
     def _restore_snapshot(self,meta,archive,*,resume):
         previous = meta['state']
         self.require_compatible_server(previous)
-        # This path runs under the caller's operation.lock. A qualified image
-        # can restore Community but does not prove this Relay data is current.
-        self.relay_recovery._quarantine_restore_locked()
+        floor = read_relay_recovery_floor(self.directory)
+        if floor is not None and floor['schema'] == 2:
+            # The caller holds operation.lock. Never wait for a reset runtime
+            # that may itself need operation.lock for authenticated IPC.
+            with self.relay_recovery.reset_runtime_lease():
+                self.relay_recovery._quarantine_restore_locked()
+                return self._import_snapshot(meta, archive, resume=resume)
+        return self._import_snapshot(meta, archive, resume=resume)
+
+    def _import_snapshot(self,meta,archive,*,resume):
+        previous = meta['state']
         restored = {**previous,'volume':previous['project']+'-restore-'+uuid.uuid4().hex[:12]}
         if self.state_file.exists() and self.state().get('relayRecoveryActivated', False) is not False:
             restored['relayRecoveryActivated'] = True
