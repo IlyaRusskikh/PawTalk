@@ -10,6 +10,7 @@ import inbox from '../electron/friends-first-contact-inbox.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
+import returnState from '../electron/friends-first-contact-return.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
@@ -18,12 +19,21 @@ const { commitFirstContactPacket } = inbox;
 const { FriendsPairStore } = pairs;
 const { planPrivateFriendProof } = service;
 const { preparePrivateFriendRequest } = requests;
+const { readFirstContactReturnFromTransaction } = returnState;
 const { friendsProfileIdForRoot } = identity;
 const { DMTransactionalState } = transactional;
 const namespace = 'friends-first-contact-inbox';
 const nowMs = 1_700_000_000_000;
 const day = 24 * 60 * 60 * 1000;
 const id = value => value.toString(16).padStart(64, '0');
+const returnRoute = Object.freeze({ relayId: id(15), generationId: id(16), origin: 'https://relay.pawtalk.net',
+  tlsFingerprint: id(17) });
+const peerSignalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 5)]).toString('base64url');
+
+function returnScope(input) {
+  return { direction: 'incoming', localProfileId: input.localProfileId, localDeviceId: input.localDeviceId,
+    peerProfileId: input.senderProfileId, requestId: input.requestId };
+}
 
 function rootKey() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -108,6 +118,7 @@ async function assertEmpty(storage, input) {
   await storage.transaction(async tx => {
     for (const item of ['session', 'ec-spent', 'pq-spent']) assert.equal(await tx.getState('fixture-native', item), null);
     assert.equal(await tx.getState(namespace, replayKey(input)), null);
+    assert.equal(await readFirstContactReturnFromTransaction(tx, returnScope(input), nowMs), null);
   });
 }
 
@@ -119,7 +130,8 @@ test('a delayed sender card authenticates the queued request and exact replay su
   let reopened;
   const spy = opener(input, packet);
   try {
-    assert.deepEqual(await commitFirstContactPacket({ ...input, storage: first.storage, openPacket: spy.openPacket }),
+    assert.deepEqual(await commitFirstContactPacket({ ...input, storage: first.storage, openPacket: spy.openPacket,
+      returnRoute, peerSignalPublicKey }),
       { status: 'committed', decision: 'pending' });
     assert.equal(spy.calls(), 1);
     assert.ok(spy.wiped());
@@ -137,6 +149,13 @@ test('a delayed sender card authenticates the queued request and exact replay su
     assert.equal(pair.pair.revision, 1);
     assert.equal(pair.pair.requests[0].expiresAtMs, input.expiresAtMs);
     await storage.transaction(async tx => {
+      const scope = returnScope(input);
+      assert.deepEqual(await readFirstContactReturnFromTransaction(tx, scope, nowMs), {
+        ...scope, peerDeviceId: input.senderDeviceId, peerRoot: input.senderRoot,
+        requestDigest: pair.pair.requests[0].requestDigest, expiresAtMs: input.expiresAtMs,
+        peerSignalPublicKey, route: returnRoute,
+      });
+      assert.equal(await readFirstContactReturnFromTransaction(tx, { ...scope, localDeviceId: id(8) }, nowMs), null);
       for (const item of ['session', 'ec-spent', 'pq-spent']) {
         assert.deepEqual(await tx.getState('fixture-native', item), Buffer.of(1));
       }
@@ -147,6 +166,18 @@ test('a delayed sender card authenticates the queued request and exact replay su
     unlinkSync(path);
     rmdirSync(directory);
   }
+});
+
+test('a legacy receipt still settles an exact replay without inventing return context', async t => {
+  const { packet, input } = fixture();
+  const { storage } = storeFixture(t, input.localProfileId);
+  const spy = opener(input, packet);
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket: spy.openPacket }),
+    { status: 'committed', decision: 'pending' });
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, returnRoute, peerSignalPublicKey,
+    openPacket() { assert.fail('a legacy receipt entered native decryption again'); } }), { status: 'duplicate' });
+  await storage.transaction(async tx => assert.equal(
+    await readFirstContactReturnFromTransaction(tx, returnScope(input), nowMs), null));
 });
 
 test('malformed or unauthorized decrypted packets roll back Signal state and wipe plaintext', async t => {
@@ -197,7 +228,8 @@ test('authority loss and late writer failure roll back all held state', async t 
 
   rejectReceipt();
   const fails = opener(input, packet);
-  await assert.rejects(commitFirstContactPacket({ ...input, storage, openPacket: fails.openPacket }), /receipt write failed/);
+  await assert.rejects(commitFirstContactPacket({ ...input, storage, openPacket: fails.openPacket,
+    returnRoute, peerSignalPublicKey }), /receipt write failed/);
   assert.ok(fails.wiped());
   await assertEmpty(storage, input);
   permitReceipt();

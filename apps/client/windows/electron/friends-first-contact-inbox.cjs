@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
@@ -74,11 +75,13 @@ function readReceipt(raw) {
 async function commitFirstContactPacket({
   storage, localProfileId, localRoot, localDeviceId, senderProfileId, senderDeviceId, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
+  returnRoute, peerSignalPublicKey,
 }) {
   if (![localProfileId, localDeviceId, senderProfileId, senderDeviceId, requestId].every(isId) ||
       localProfileId === senderProfileId || friendsProfileIdForRoot(localRoot) !== localProfileId ||
       friendsProfileIdForRoot(senderRoot) !== senderProfileId || !isTime(expiresAtMs) ||
       !Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes ||
+      ((returnRoute === undefined) !== (peerSignalPublicKey === undefined)) ||
       typeof openPacket !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function') {
     return { status: 'invalid-packet' };
   }
@@ -146,6 +149,11 @@ async function commitFirstContactPacket({
         transition.previous, transition.next)) {
         throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       }
+      if (returnRoute !== undefined && !await saveFirstContactReturnFromTransaction(tx, {
+        direction: 'incoming', localProfileId, localDeviceId, peerProfileId: senderProfileId, peerDeviceId: senderDeviceId,
+        requestId, requestDigest: request.requestDigest, expiresAtMs: consentExpiry, peerRoot: senderRoot,
+        peerSignalPublicKey, route: returnRoute,
+      })) throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest }));
       if (consentExpiry <= requireLive()) throw new RejectedFirstContactPacket({ status: 'authority-expired' });
       return { status: 'committed', decision: status };

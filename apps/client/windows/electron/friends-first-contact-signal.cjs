@@ -58,7 +58,7 @@ function createFirstContactSignalSealer({ api, local, device, route, preKeyProof
 
   // Main calls this only while its current route and roster lease is held.
   // Use the same writer for the session advance, ciphertext and request state.
-  return async function sealPacket({ tx, localProfileId, peerProfileId, envelopeId, proof, expiresAtMs }) {
+  async function sealPacket({ tx, localProfileId, peerProfileId, envelopeId, proof, expiresAtMs }) {
     const request = exactSnapshot(proof, requestFields);
     if (!request || localProfileId !== sender.profileId || peerProfileId !== preKey.profileId ||
         request.requestId !== envelopeId || !Number.isSafeInteger(expiresAtMs) ||
@@ -83,7 +83,8 @@ function createFirstContactSignalSealer({ api, local, device, route, preKeyProof
     } finally {
       plaintext.fill(0);
     }
-  };
+  }
+  return Object.freeze(Object.assign(sealPacket, { peerSignalPublicKey: preKey.signalPublicKey }));
 }
 
 module.exports = { createFirstContactSignalSealer };

@@ -8,7 +8,7 @@ import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
-const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
+const { openRelayMailbox, readAuthenticatedFriendRequestRoute } = require('../electron/dm-relay-mailbox.cjs');
 const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
@@ -126,7 +126,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     assert.equal(failure, undefined);
   });
   return {
-    seen, expected,
+    seen, expected, origin,
     counts: () => ({ connects, tlsOpened, signingCalls, maxActive }),
     async open(options = {}) {
       return openRelayMailbox({ origin, expected, async signChallenge(input) {
@@ -444,6 +444,25 @@ test('older Relays omit chain support and keep the existing session usable', asy
   await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), denied);
   assert.deepEqual(await mailbox.pendingFriendRequests(null), { items: [], nextCursor: null });
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'pendingFriend']);
+});
+
+test('an authenticated receive mailbox exports only its own pinned route', async t => {
+  const relay = await fixture(t, undefined, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  const scope = { profileId: relay.expected.profileId, deviceId: relay.expected.deviceId };
+  const route = readAuthenticatedFriendRequestRoute(mailbox, scope);
+  assert.deepEqual(route, { origin: relay.origin, relayId: relay.expected.relayId,
+    generationId: relay.expected.generationId, tlsFingerprint: relay.expected.fingerprint });
+  assert.equal(Object.isFrozen(route), true);
+  assert.equal(readAuthenticatedFriendRequestRoute({ ...mailbox }, scope), null);
+  assert.throws(() => readAuthenticatedFriendRequestRoute(mailbox, { ...scope, deviceId: hexId('9') }), denied);
+  assert.throws(() => readAuthenticatedFriendRequestRoute(mailbox, { ...scope, profileId: hexId('9') }), denied);
+  mailbox.close();
+  assert.throws(() => readAuthenticatedFriendRequestRoute(mailbox, scope), denied);
+
+  const sender = await fixture(t, undefined, undefined, { scopes: 1 });
+  const senderMailbox = await sender.open();
+  assert.throws(() => readAuthenticatedFriendRequestRoute(senderMailbox, sender.expected), denied);
 });
 
 test('first-contact roster chain requires receiver scope and an exact range before traffic', async t => {

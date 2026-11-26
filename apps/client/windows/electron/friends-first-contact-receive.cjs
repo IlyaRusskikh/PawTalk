@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
+const { readAuthenticatedFriendRequestRoute } = require('./dm-relay-mailbox.cjs');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
@@ -48,6 +49,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
   }
 
   requireLive();
+  const returnRoute = readAuthenticatedFriendRequestRoute(mailbox, receiver);
   const page = await mailbox.pendingFriendRequests(cursor, { signal, beforeSend: requireLive });
   requireLive();
   if (!Array.isArray(page?.items) || page.items.length > maximumPageItems ||
@@ -139,6 +141,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       return commitFirstContactPacket({ storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
         localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext,
         now: readTime, requireCurrent: () => live(deadline), policy, maximumRequests, authorizePending,
+        ...(returnRoute && { returnRoute, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
         async openPacket({ tx, address: pairAddress, ciphertext }) {
           if (ciphertext[0] !== api.CiphertextMessageType.PreKey) return null;
           return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);

@@ -9,6 +9,7 @@ const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction } = require('./friends-proof-outbox.cjs');
 const { createFirstContactSignalSealer } = require('./friends-first-contact-signal.cjs');
+const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { saveFirstContactIntent, loadFirstContactIntent, clearFirstContactIntent, readFirstContactIntentFromTransaction } =
   require('./friends-first-contact-intent.cjs');
 
@@ -168,7 +169,14 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
               if (!matchesIntent(await readFirstContactIntentFromTransaction(info.tx, intentKey)) || !live(deadline)) {
                 throw staleAuthority();
               }
-              return sealer(info);
+              const ciphertext = await sealer(info);
+              const saved = await saveFirstContactReturnFromTransaction(info.tx, {
+                direction: 'outgoing', localProfileId: sender.profileId, localDeviceId: sender.deviceId,
+                peerProfileId, peerDeviceId, peerRoot: pinnedRoot, peerSignalPublicKey: sealer.peerSignalPublicKey,
+                route, requestId, requestDigest: info.requestDigest, expiresAtMs: info.expiresAtMs,
+              });
+              if (!saved) throw new Error('Conflicting first-contact response route');
+              return ciphertext;
             }, input: {
               ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,
               maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: verifyPending,

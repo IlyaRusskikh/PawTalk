@@ -235,6 +235,16 @@ function requireDirectMailbox(mailbox, profileId, deviceId, operation) {
       !scope || (session.scopes & scope) !== scope) throw mailboxError('DENIED');
 }
 
+// A live receive session can identify the exact verified return route without
+// exposing the bearer, signing material or other routes on the profile.
+function readAuthenticatedFriendRequestRoute(mailbox, { profileId, deviceId }) {
+  const session = authenticated.get(mailbox);
+  if (!session) return null;
+  if (session.signal.aborted || session.profileId !== profileId || session.deviceId !== deviceId ||
+      !(session.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+  return session.route;
+}
+
 function senderAddress(input) {
   const { senderId, senderDeviceId, envelopeId } = input ?? {};
   if (![senderId, senderDeviceId, envelopeId].every(value => hex(value))) throw mailboxError('INVALID');
@@ -590,9 +600,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     close,
   });
-  authenticated.set(mailbox, { profileId: selected.profileId, deviceId: selected.deviceId,
+  const route = Object.freeze({ origin: target.origin, relayId: selected.relayId,
+    generationId: selected.generationId, tlsFingerprint: selected.fingerprint });
+  authenticated.set(mailbox, { profileId: selected.profileId, deviceId: selected.deviceId, route,
     scopes: selected.scopes, signal: lifetime.signal });
   return mailbox;
 }
 
-module.exports = { openRelayMailbox, requireDirectMailbox };
+module.exports = { openRelayMailbox, requireDirectMailbox, readAuthenticatedFriendRequestRoute };

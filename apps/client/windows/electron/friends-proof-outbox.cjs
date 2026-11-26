@@ -137,7 +137,7 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
     if (!await store.compareAndSetPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId,
       transition.previous, transition.next)) return { status: 'storage-conflict' };
     if (!live(commitDeadline)) throw new Error('Friends authority expired before sealing');
-    const ciphertext = await sealPacket({ tx, ...scope, envelopeId, proof, expiresAtMs });
+    const ciphertext = await sealPacket({ tx, ...scope, envelopeId, proof, requestDigest: request.requestDigest, expiresAtMs });
     if (!Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes) {
       throw new Error('Invalid encrypted Friends packet');
     }

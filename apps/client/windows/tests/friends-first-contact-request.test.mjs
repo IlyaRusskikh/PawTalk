@@ -9,6 +9,7 @@ import cardProtocol from '../electron/friends-contact-card.cjs';
 import firstContact from '../electron/friends-first-contact-request.cjs';
 import intentStore from '../electron/friends-first-contact-intent.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
+import returnStore from '../electron/friends-first-contact-return.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -17,11 +18,13 @@ const { preparePrivateContactCard } = cardProtocol;
 const { createFirstContactRequestWorker, queueFirstContactRequest } = firstContact;
 const { listFirstContactIntents, clearFirstContactIntent } = intentStore;
 const { FriendsPairStore } = pairStore;
+const { loadFirstContactReturn } = returnStore;
 const { preparePrivateFriendRequest } = requestProtocol;
 const { friendsProfileIdForRoot } = publicIdentity;
 const { DMTransactionalState } = transactional;
 const now = 1_700_000_000_000;
 const id = value => value.toString(16).padStart(64, '0');
+const peerSignalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 27)]).toString('base64url');
 
 function identity() {
   const keys = generateKeyPairSync('ed25519');
@@ -140,13 +143,14 @@ function transport(setup) {
         assert.equal(preKeyProof, signedPreKey);
         assert.deepEqual(selected, device);
         assert.deepEqual(selectedRoute, route);
-        return async ({ tx, envelopeId }) => {
+        const seal = async ({ tx, envelopeId }) => {
           counts.seal++;
           assert.equal(envelopeId, intent.proof.requestId);
           await tx.insertState('fixture-signal', 'prepared', Buffer.from('staged session'));
           if (failSeal) throw new Error('fixture sealer interrupted');
           return Buffer.from('exact fixture ciphertext');
         };
+        return Object.assign(seal, { peerSignalPublicKey });
       },
       async openMailbox({ origin, expected }) {
         assert.equal(origin, route.origin);
@@ -189,6 +193,8 @@ test('persisted waiting can resume and retries a lost Relay ACK with the exact s
   const setup = example();
   const { intent } = setup;
   const requestId = intent.proof.requestId;
+  const locatorScope = { direction: 'outgoing', localProfileId: intent.localProfileId,
+    localDeviceId: intent.localDeviceId, peerProfileId: intent.peerProfileId, requestId, nowMs: now + 1 };
   const directory = mkdtempSync(join(tmpdir(), 'pawtalk-first-contact-worker-'));
   const path = join(directory, 'test.sqlite');
   const relay = transport(setup);
@@ -200,12 +206,21 @@ test('persisted waiting can resume and retries a lost Relay ACK with the exact s
       requestId, peerProfileId: intent.peerProfileId, peerDeviceId: intent.peerDeviceId, expiresAtMs: intent.admissionExpiresAtMs,
     }]);
     assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+    assert.equal(await loadFirstContactReturn({ storage, ...locatorScope }), null);
     await storage.close();
     storage = openStorage(intent.localProfileId, path);
 
     relay.publish();
     relay.loseAck();
     await assert.rejects(relay.worker(storage).resume({ requestId }), /lost Relay acknowledgment/);
+    const locator = await loadFirstContactReturn({ storage, ...locatorScope });
+    const pair = await new FriendsPairStore({ storage, localProfileId: intent.localProfileId })
+      .readPair(intent.localProfileId, intent.peerProfileId);
+    assert.equal(locator.requestDigest, pair.pair.requests[0].requestDigest);
+    assert.equal(locator.peerSignalPublicKey, peerSignalPublicKey);
+    assert.equal(locator.peerDeviceId, intent.peerDeviceId);
+    assert.deepEqual(locator.route, setup.route);
+    assert.equal(Object.hasOwn(locator, 'friendCode'), false);
     assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), Buffer.from('staged session'));
     assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
     await storage.close();
@@ -218,6 +233,7 @@ test('persisted waiting can resume and retries a lost Relay ACK with the exact s
     assert.deepEqual(relay.packets, [Buffer.from('exact fixture ciphertext'), Buffer.from('exact fixture ciphertext')]);
     assert.deepEqual(relay.counts, { claim: 2, seal: 1, submit: 2, close: 3, release: 3 });
     assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
+    assert.deepEqual(await loadFirstContactReturn({ storage, ...locatorScope }), locator);
   } finally {
     await storage.close();
     unlinkSync(path);
