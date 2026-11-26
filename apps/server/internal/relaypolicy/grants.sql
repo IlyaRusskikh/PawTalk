@@ -87,3 +87,14 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_reservations (
     FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
         REFERENCES relay_friend_code_uses(relay_id, generation_id, requester_id, request_id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_friend_request_publications (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    broker_sequence INTEGER NOT NULL CHECK (broker_sequence > 0),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
+        REFERENCES relay_friend_request_reservations(relay_id, generation_id, requester_id, request_id)
+) STRICT;

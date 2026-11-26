@@ -1,0 +1,188 @@
+package relaypolicy
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"math"
+	"time"
+)
+
+var (
+	ErrFriendRequestBrokerConflict = errors.New("friend request broker record does not match reservation")
+	ErrFriendRequestBrokerMissing  = errors.New("stored friend request is missing from broker")
+	ErrFriendRequestBrokerPending  = errors.New("friend request broker acceptance unconfirmed")
+)
+
+// A broker lookup must report the actual stored digest, size and expiry, or an error if
+// their status is unknown. Nil with no error means definitively absent.
+// PutIfAbsent must atomically refuse an existing key without overwriting it.
+// A PutIfAbsent error can mean the broker stored the ciphertext before failing.
+type FriendRequestBroker interface {
+	Lookup(context.Context, string) (*BrokerFriendRequest, error)
+	PutIfAbsent(ctx context.Context, key string, ciphertext []byte, expiresAt time.Time) error
+}
+
+type BrokerFriendRequest struct {
+	Sequence         uint64
+	CiphertextBytes  int64
+	CiphertextDigest [32]byte
+	ExpiresAt        time.Time
+}
+
+type friendRequestPublication struct {
+	recipient string
+	grantID   string
+	size      int64
+	digest    [sha256.Size]byte
+	expiresMS int64
+	sequence  int64
+}
+
+func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
+	requesterID, requestID string) (friendRequestPublication, error) {
+	var row friendRequestPublication
+	var digest []byte
+	err := tx.QueryRowContext(ctx, `
+		SELECT r.recipient_id, c.issuer_grant_id, r.ciphertext_bytes, u.ciphertext_digest,
+		       u.expires_at_ms, COALESCE(p.broker_sequence, 0)
+		FROM relay_friend_request_reservations r
+		JOIN relay_friend_code_uses u USING (relay_id, generation_id, requester_id, request_id)
+		JOIN relay_friend_codes c ON c.relay_id = u.relay_id AND c.generation_id = u.generation_id
+			AND c.code_id = u.code_id AND c.recipient_id = r.recipient_id
+		LEFT JOIN relay_friend_request_publications p USING (relay_id, generation_id, requester_id, request_id)
+		WHERE r.relay_id = ? AND r.generation_id = ? AND r.requester_id = ? AND r.request_id = ?`,
+		scope.RelayID, scope.GenerationID, requesterID, requestID).
+		Scan(&row.recipient, &row.grantID, &row.size, &digest, &row.expiresMS, &row.sequence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return friendRequestPublication{}, ErrFriendRequestJournal
+	}
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	if row.size <= 0 || len(digest) != sha256.Size || row.sequence < 0 {
+		return friendRequestPublication{}, ErrFriendRequestJournal
+	}
+	if nowMS <= 0 || nowMS >= row.expiresMS {
+		return friendRequestPublication{}, ErrFriendCodeUnavailable
+	}
+	// Code expiry governs future admission. Publication of an already admitted
+	// request still depends on the exact backing grant and request deadline.
+	grantExpiry, err := friendCodeIssuerExpiry(ctx, tx, nowMS, row.recipient, row.grantID)
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	if row.expiresMS > grantExpiry {
+		return friendRequestPublication{}, ErrFriendRequestJournal
+	}
+	row.digest = [sha256.Size]byte(digest)
+	return row, nil
+}
+
+func loadFriendRequestPublication(ctx context.Context, db *sql.DB, scope FriendCodeScope, clock func() time.Time,
+	requesterID, requestID string) (friendRequestPublication, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	defer tx.Rollback()
+	row, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), requesterID, requestID)
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	return row, tx.Commit()
+}
+
+// PublishReservedFriendRequest publishes only after reading a committed
+// reservation. Its caller must hold current generation/policy authority and
+// serialize publication, deletion and reconciliation for this request. Broker
+// records are staged and must remain unavailable to recipients until the
+// publication commit and a fresh generation and grant check at delivery. No
+// SQLite writer remains open across broker calls. A committed sequence proves
+// broker storage only, and never recipient delivery.
+func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker FriendRequestBroker, scope FriendCodeScope,
+	clock func() time.Time, envelope FriendRequestEnvelope) (uint64, error) {
+	if !scope.valid() || db == nil || broker == nil || clock == nil || !validGrantID(envelope.RequesterID) ||
+		!validGrantID(envelope.RecipientID) || !validGrantID(envelope.RequestID) {
+		return 0, ErrFriendCodeUnavailable
+	}
+	row, err := loadFriendRequestPublication(ctx, db, scope, clock, envelope.RequesterID, envelope.RequestID)
+	if err != nil {
+		return 0, err
+	}
+	if row.recipient != envelope.RecipientID || row.size != int64(len(envelope.Ciphertext)) {
+		return 0, ErrFriendRequestConflict
+	}
+	ciphertext := bytes.Clone(envelope.Ciphertext)
+	digest := sha256.Sum256(ciphertext)
+	if row.digest != digest {
+		return 0, ErrFriendRequestConflict
+	}
+
+	keyDigest := sha256.Sum256([]byte("pawtalk-friend-request\x00" + scope.RelayID + "\x00" + scope.GenerationID +
+		"\x00" + envelope.RequesterID + "\x00" + envelope.RequestID))
+	key := hex.EncodeToString(keyDigest[:])
+	stored, err := broker.Lookup(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	if stored == nil {
+		if row.sequence != 0 {
+			return 0, ErrFriendRequestBrokerMissing
+		}
+		// Lookup may have blocked while a Community writer revoked the grant.
+		// Recheck committed local authority immediately before staging bytes.
+		current, err := loadFriendRequestPublication(ctx, db, scope, clock, envelope.RequesterID, envelope.RequestID)
+		if err != nil {
+			return 0, err
+		}
+		if current != row {
+			return 0, ErrFriendRequestJournal
+		}
+		putErr := broker.PutIfAbsent(ctx, key, ciphertext, time.UnixMilli(row.expiresMS))
+		stored, err = broker.Lookup(ctx, key)
+		if err != nil || stored == nil {
+			return 0, errors.Join(ErrFriendRequestBrokerPending, putErr, err)
+		}
+	}
+	if stored.Sequence == 0 || stored.Sequence > math.MaxInt64 || stored.CiphertextBytes != row.size ||
+		stored.CiphertextDigest != digest || stored.ExpiresAt.UnixMilli() != row.expiresMS {
+		return 0, ErrFriendRequestBrokerConflict
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	current, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), envelope.RequesterID, envelope.RequestID)
+	if err != nil {
+		return 0, err
+	}
+	sequence := int64(stored.Sequence)
+	existingSequence := current.sequence
+	current.sequence = row.sequence
+	if current != row || (row.sequence != 0 && existingSequence == 0) {
+		return 0, ErrFriendRequestJournal
+	}
+	if (row.sequence != 0 && row.sequence != sequence) || (existingSequence != 0 && existingSequence != sequence) {
+		return 0, ErrFriendRequestBrokerConflict
+	}
+	if existingSequence == 0 {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO relay_friend_request_publications
+				(relay_id, generation_id, requester_id, request_id, broker_sequence)
+			VALUES (?, ?, ?, ?, ?)`,
+			scope.RelayID, scope.GenerationID, envelope.RequesterID, envelope.RequestID, sequence)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return stored.Sequence, nil
+}
