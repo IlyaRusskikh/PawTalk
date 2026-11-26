@@ -4,12 +4,14 @@ import json
 import os
 import re
 import select
+import stat
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from .release import DIGEST, IMAGE, require_compatible_relay_server
+from .release import (DIGEST, IMAGE, read_relay_recovery_floor, require_compatible_relay_server,
+                      require_relay_recovery_artifact)
 
 
 def run(args, *, input=None, stdin=None, timeout=180, output=None):
@@ -31,6 +33,42 @@ def protected_host_identity(protected, command):
 
 RELAY_RUNTIME_MOUNT = '/run/pawtalk/relay-authority'
 _RELAY_SERVER_ID = 65532
+_RELAY_BINDING_PATTERNS = {
+    'project': r'pawtalk-[a-f0-9]{12}', 'relayId': r'[a-f0-9]{64}',
+    'generation': r'[a-f0-9]{64}', 'runtimeId': r'[a-f0-9]{32}',
+}
+
+
+def _relay_runtime_directory(run_directory):
+    path = Path(run_directory)
+    if (not path.is_absolute() or '..' in path.parts or '$' in str(path)
+            or not re.fullmatch(r'authority-[a-f0-9]{32}', path.name)):
+        raise ValueError('Invalid Relay runtime directory')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(path.parent, flags)
+    try:
+        parent = os.fstat(parent_fd)
+        if parent.st_uid != 0 or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise ValueError('Relay runtime parent must be private to root')
+        run_fd = os.open(path.name, flags, dir_fd=parent_fd)
+        try:
+            directory = os.fstat(run_fd)
+            if (directory.st_uid, directory.st_gid, stat.S_IMODE(directory.st_mode)) != (0, _RELAY_SERVER_ID, 0o750):
+                raise ValueError('Invalid Relay runtime directory ownership or permissions')
+            if set(os.listdir(run_fd)) != {'authority.sock', 'runtime.key'}:
+                raise ValueError('Invalid Relay runtime directory contents')
+            key = os.stat('runtime.key', dir_fd=run_fd, follow_symlinks=False)
+            authority = os.stat('authority.sock', dir_fd=run_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(key.st_mode) or key.st_size != 32
+                    or (key.st_uid, key.st_gid, stat.S_IMODE(key.st_mode)) != (0, _RELAY_SERVER_ID, 0o640)
+                    or not stat.S_ISSOCK(authority.st_mode)
+                    or (authority.st_uid, authority.st_gid, stat.S_IMODE(authority.st_mode)) != (0, _RELAY_SERVER_ID, 0o660)):
+                raise ValueError('Invalid Relay runtime socket or credential metadata')
+        finally:
+            os.close(run_fd)
+    finally:
+        os.close(parent_fd)
+    return path
 
 
 class RelayRuntimeProcess:
@@ -152,7 +190,7 @@ class Runtime:
         if not isinstance(state.get('project'),str) or not isinstance(state.get('volume'),str) or not re.fullmatch(r'pawtalk-[a-f0-9]{12}',state['project']) or not re.fullmatch(r'pawtalk-[a-f0-9]{12}(?:-restore-[a-f0-9]{12})?',state['volume']):
             raise ValueError('Unsafe managed project/volume')
 
-    def compose(self, state, config, *args):
+    def compose(self, state, config, *args, _override=None):
         image = self.pinned_image(state)
         if self.control is not None and args[0] in ('up', 'start', 'restart'):
             fenced = require_compatible_relay_server(self.control, state, windows=False)
@@ -166,8 +204,18 @@ class Runtime:
         # Config travels only through the child environment; never execute/source it.
         env = {'PATH':os.environ.get('PATH','/usr/bin:/bin'), 'HOME':os.environ.get('HOME','/root'),
                **config,'PAWTALK_IMAGE':image,'PAWTALK_DATA_VOLUME':state['volume']}
-        command = ['docker','compose','--project-name',state['project'],'--file',str(self.template),'--env-file','/dev/null',*args]
-        p = subprocess.run(command,env=env,capture_output=True,timeout=180)
+        command = ['docker','compose','--project-name',state['project'],'--file',str(self.template)]
+        options = {'env': env, 'capture_output': True, 'timeout': 180}
+        if _override is not None:
+            command.extend(('--file', '-'))
+            options['input'] = _override
+        command.extend(('--env-file', '/dev/null', *args))
+        try:
+            p = subprocess.run(command, **options)
+        except subprocess.TimeoutExpired:
+            if _override is None:
+                raise
+            raise RuntimeError('Compose Relay launch timed out; run pawtalkctl doctor') from None
         if p.returncode:
             raise RuntimeError('Compose command failed: '+args[0]+'; run pawtalkctl doctor')
         return p.stdout
@@ -241,11 +289,40 @@ class Runtime:
     def verify_image(self,state):
         run(['docker','image','inspect',state['image']])
 
-    def start(self,state,config):
+    def _check_managed_start(self, state, config):
         self.check_volume(state)
         if self.compose(state,config,'ps','-a','-q','server').strip():
             self.container(state,config) # Refuse replacing an unowned service.
+
+    def start(self,state,config):
+        self._check_managed_start(state, config)
         self.compose(state,config,'up','-d','--no-deps','server')
+
+    def start_relay(self, state, config, run_directory, binding):
+        """Recreate the managed Server with one host-owned Relay runtime mount."""
+        if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
+            raise ValueError('Relay Compose launch requires the local host Manager')
+        self.pinned_image(state)
+        if (type(binding) is not dict or binding.keys() != _RELAY_BINDING_PATTERNS.keys()
+                or any(not isinstance(binding[field], str) or not re.fullmatch(pattern, binding[field])
+                       for field, pattern in _RELAY_BINDING_PATTERNS.items())
+                or binding['project'] != state['project']):
+            raise ValueError('Invalid Relay Compose binding')
+        floor = read_relay_recovery_floor(self.control)
+        if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
+            raise ValueError('Missing matching Relay recovery authority')
+        require_relay_recovery_artifact(floor, state, windows=False)
+        path = _relay_runtime_directory(run_directory)
+        binding_json = json.dumps({field: binding[field] for field in _RELAY_BINDING_PATTERNS}, separators=(',', ':'))
+        override = {'services': {'server': {
+            'environment': {'PAWTALK_RELAY_HOST_BINDING': binding_json},
+            'volumes': [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
+                         'read_only': True, 'bind': {'create_host_path': False}}],
+        }}}
+        self._check_managed_start(state, config)
+        self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
+                     _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
+        return self.container(state, config)
 
     def project_exists(self,state,config):
         if not re.fullmatch(r'pawtalk-[a-f0-9]{12}',state['project']):

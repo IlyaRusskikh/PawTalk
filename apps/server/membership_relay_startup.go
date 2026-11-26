@@ -1,0 +1,102 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"os"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+const relayStartupBindingEnv = "PAWTALK_RELAY_HOST_BINDING"
+const relayStartupMaxAuthorityRows = 100_000
+
+func parseRelayStartupBinding(raw string) (relayHostBinding, error) {
+	var binding relayHostBinding
+	if len(raw) > 512 || json.Unmarshal([]byte(raw), &binding) != nil || !binding.valid() {
+		return relayHostBinding{}, errRelayHostObservationDenied
+	}
+	canonical, err := json.Marshal(binding)
+	if err != nil || string(canonical) != raw {
+		return relayHostBinding{}, errRelayHostObservationDenied
+	}
+	return binding, nil
+}
+
+func verifyRelayStartupAuthority(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	secret [32]byte, clock func() time.Time, observe exchangeRelayHostObservation) error {
+	if store == nil || !binding.valid() {
+		return errRelayHostObservationDenied
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	if !authority.valid() {
+		return errRelayHostObservationDenied
+	}
+	head, err := authority.readStartupHead(ctx)
+	if err != nil {
+		return err
+	}
+	proof, err := queryRelayHostObservation(ctx, binding, head, secret, clock, observe)
+	if err != nil {
+		return err
+	}
+	current, err := authority.readStartupHead(ctx)
+	if err != nil {
+		return err
+	}
+	if !proof.matches(binding, scope, current, clock()) {
+		return errRelayHostObservationDenied
+	}
+	return nil
+}
+
+func (authority relayAuthorityDatabase) readStartupHead(ctx context.Context) (relayHostAuthorityHead, error) {
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	defer tx.Rollback()
+	return authority.current(ctx, tx)
+}
+
+// Checks one launch without delaying Community readiness. The diagnostic is
+// not cached as permission for Relay requests.
+func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipStore) func() {
+	raw, present := os.LookupEnv(relayStartupBindingEnv)
+	if !present {
+		return func() {}
+	}
+	binding, err := parseRelayStartupBinding(raw)
+	if err != nil {
+		log.Print("DM Relay startup authority is unavailable.")
+		return func() {}
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer cancel()
+		retry := time.NewTicker(250 * time.Millisecond)
+		defer retry.Stop()
+		for checkCtx.Err() == nil {
+			if err := verifyConfiguredStandaloneRelayAuthority(checkCtx, store, binding); err == nil {
+				log.Print("DM Relay startup authority verified.")
+				return
+			}
+			select {
+			case <-checkCtx.Done():
+			case <-retry.C:
+			}
+		}
+		if ctx.Err() == nil && checkCtx.Err() == context.DeadlineExceeded {
+			log.Print("DM Relay startup authority is unavailable.")
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}

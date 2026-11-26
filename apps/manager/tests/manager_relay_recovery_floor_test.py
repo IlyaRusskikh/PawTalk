@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import json
 import os
 import subprocess
@@ -12,8 +13,12 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import native, release as recovery, runtime
+from pawtalk_manager import controller, native, release as recovery, runtime
 from pawtalk_manager.release import IMAGE
+
+
+requires_linux_root = unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'geteuid', lambda: -1)() == 0,
+                                         'Linux root is required for Relay Compose bootstrap')
 
 
 class RecoveryFloorTests(unittest.TestCase):
@@ -144,6 +149,130 @@ class RecoveryFloorTests(unittest.TestCase):
                     native.serve(self.root)
                 verify.assert_not_called()
                 spawn.assert_not_called()
+
+    @contextmanager
+    def relay_launch_fixture(self):
+        binding = {'runtimeId': '3' * 32, 'generation': '2' * 64, 'relayId': '1' * 64, 'project': self.project}
+        self.write_floor(schema=2, authority={'generation': binding['generation'], 'pending': None,
+                                              'committed': {'revision': 1, 'operation': '5' * 64, 'digest': '6' * 64}})
+        (self.control / recovery.RELAY_PROVISIONED_FILE).write_text(
+            json.dumps({'schema': 1, 'project': self.project}), encoding='utf-8')
+        runtime_root = self.root / 'ipc'
+        runtime_root.mkdir(mode=0o700)
+        authority = controller.RelayRecoveryAuthority(self.control)
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 2}, 'windows': {}}),
+              authority.runtime_socket(runtime_root, 65532) as (run_directory, _listener, secret)):
+            yield compose, run_directory, binding, secret
+
+    @requires_linux_root
+    def test_relay_start_attaches_one_readonly_stdin_override_and_resolves_owned_server(self):
+        config = {'PAWTALK_PUBLIC_IP': '203.0.113.10'}
+        before, after = 'a' * 64, 'b' * 64
+        inspected = []
+        launches = []
+        labels = {'io.pawtalk.managed': 'compose-v1', 'com.docker.compose.project': self.project}
+
+        def docker(args):
+            if args[:3] == ['docker', 'volume', 'inspect']:
+                self.assertEqual(args[-1], self.state['volume'])
+                return json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
+            self.assertEqual(args[:2], ['docker', 'inspect'])
+            inspected.append(args[-1])
+            return json.dumps([{'Id': args[-1], 'Config': {'Labels': labels}}]).encode()
+
+        def compose_run(args, **options):
+            if 'up' in args:
+                launches.append((args, options))
+                return SimpleNamespace(returncode=0, stdout=b'docker fixture output')
+            self.assertNotIn('input', options)
+            self.assertEqual(args[-4:], ['ps', '-a', '-q', 'server'])
+            identifier = after if launches else before
+            return SimpleNamespace(returncode=0, stdout=(identifier + '\n').encode())
+
+        with (self.relay_launch_fixture() as (compose, run_directory, binding, secret),
+              patch.object(runtime, 'run', side_effect=docker),
+              patch.object(runtime.subprocess, 'run', side_effect=compose_run)):
+            self.assertEqual(compose.start_relay(self.state, config, run_directory, binding)['Id'], after)
+        self.assertEqual(inspected, [before, after])
+        self.assertEqual(len(launches), 1)
+        command, options = launches[0]
+        self.assertEqual(command, ['docker', 'compose', '--project-name', self.project, '--file', str(compose.template),
+                                   '--file', '-', '--env-file', '/dev/null', 'up', '-d', '--no-deps', '--force-recreate', 'server'])
+        canonical = json.dumps({key: binding[key] for key in ('project', 'relayId', 'generation', 'runtimeId')}, separators=(',', ':'))
+        self.assertEqual(json.loads(options['input']), {'services': {'server': {
+            'environment': {'PAWTALK_RELAY_HOST_BINDING': canonical},
+            'volumes': [{'type': 'bind', 'source': str(run_directory), 'target': '/run/pawtalk/relay-authority',
+                         'read_only': True, 'bind': {'create_host_path': False}}],
+        }}})
+        self.assertEqual(options['env']['PAWTALK_IMAGE'], self.state['image'])
+        self.assertEqual(options['env']['PAWTALK_DATA_VOLUME'], self.state['volume'])
+        self.assertNotIn('PAWTALK_RELAY_HOST_BINDING', options['env'])
+        self.assertNotIn(secret, options['input'])
+        self.assertNotIn(secret.hex().encode(), options['input'])
+        self.assertEqual(config, {'PAWTALK_PUBLIC_IP': '203.0.113.10'})
+
+    @requires_linux_root
+    def test_relay_start_denies_unqualified_floor_binding_directory_and_unowned_resources(self):
+        with self.relay_launch_fixture() as (compose, directory, binding, _secret):
+            alias = directory.parent / ('authority-' + 'a' * 32)
+            alias.symlink_to(directory, target_is_directory=True)
+            with (patch.object(runtime, 'run') as docker, patch.object(runtime.subprocess, 'run') as compose_run):
+                for invalid in (dict(binding, project='pawtalk-' + 'f' * 12), dict(binding, generation='e' * 64),
+                                dict(binding, runtimeId='3' * 64), dict(binding, relayId='A' * 64), dict(binding, secret='fixture')):
+                    with self.assertRaises(ValueError):
+                        compose.start_relay(self.state, {}, directory, invalid)
+                for invalid in ('relative', alias, directory.parent / ('authority-' + 'b' * 32)):
+                    with self.assertRaises((ValueError, OSError)):
+                        compose.start_relay(self.state, {}, invalid, binding)
+                directory.chmod(0o770)
+                with self.assertRaisesRegex(ValueError, 'ownership or permissions'):
+                    compose.start_relay(self.state, {}, directory, binding)
+                directory.chmod(0o750)
+                with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
+                    with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                docker.assert_not_called()
+                compose_run.assert_not_called()
+            with (patch.object(runtime, 'run', return_value=b'[{"Labels":{}}]'), patch.object(compose, 'compose') as launch):
+                with self.assertRaisesRegex(ValueError, 'Volume ownership mismatch'):
+                    compose.start_relay(self.state, {}, directory, binding)
+                launch.assert_not_called()
+            owned_volume = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
+            with (patch.object(runtime, 'run', side_effect=[owned_volume, b'[{"Config":{"Labels":{}}}]']),
+                  patch.object(compose, 'compose', return_value=b'aaaaaaaaaaaa\n') as launch):
+                with self.assertRaisesRegex(ValueError, 'Container ownership mismatch'):
+                    compose.start_relay(self.state, {}, directory, binding)
+                self.assertTrue(all(call.args[-4:] == ('ps', '-a', '-q', 'server') for call in launch.call_args_list))
+
+    @requires_linux_root
+    def test_relay_start_never_reports_raw_compose_output_on_failure_or_timeout(self):
+        with self.relay_launch_fixture() as (compose, directory, binding, _secret):
+            for timeout in (False, True):
+                def respond(args, **_options):
+                    if 'up' not in args:
+                        return SimpleNamespace(returncode=0, stdout=b'')
+                    if timeout:
+                        raise subprocess.TimeoutExpired(args, 180, output=b'credential fixture', stderr=b'credential fixture')
+                    return SimpleNamespace(returncode=1, stdout=b'credential fixture', stderr=b'credential fixture')
+
+                with (self.subTest(timeout=timeout), patch.object(compose, 'check_volume'),
+                      patch.object(runtime.subprocess, 'run', side_effect=respond), self.assertRaises(RuntimeError) as error):
+                    compose.start_relay(self.state, {}, directory, binding)
+                self.assertNotIn('credential fixture', str(error.exception))
+
+    def test_stock_start_keeps_owned_room_preflight_and_unmodified_compose_command(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        with (patch.object(compose, 'check_volume') as check, patch.object(compose, 'container') as inspect,
+              patch.object(runtime.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=b'aaaaaaaaaaaa\n')) as launch):
+            compose.start(self.state, {})
+        check.assert_called_once_with(self.state)
+        inspect.assert_called_once_with(self.state, {})
+        self.assertEqual(launch.call_count, 2)
+        command = launch.call_args.args[0]
+        self.assertEqual(command, ['docker', 'compose', '--project-name', self.project, '--file', str(compose.template),
+                                   '--env-file', '/dev/null', 'up', '-d', '--no-deps', 'server'])
+        self.assertNotIn('input', launch.call_args.kwargs)
 
     def relay_process_fixture(self):
         self.write_floor()

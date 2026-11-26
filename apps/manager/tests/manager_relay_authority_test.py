@@ -1,6 +1,7 @@
 """Host authority transition tests with synthetic verified Server observations."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -426,6 +427,55 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                     child.kill()
                     child.wait(timeout=2)
                 child.stdin.close()
+
+    @requires_linux_root
+    def test_supervised_relay_launch_releases_operation_lock_and_rotates_credentials(self):
+        self.provision()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        launches = []
+        served = []
+        process = object()
+        relay_id = 'c' * 64
+
+        def start(state, config, run_directory, binding):
+            self.assertEqual(state['project'], self.project)
+            self.assertEqual(binding['generation'], self.generation)
+            self.assertEqual(binding['relayId'], relay_id)
+            self.assertTrue((run_directory / 'authority.sock').is_socket())
+            launches.append((run_directory, dict(binding), (run_directory / 'runtime.key').read_bytes()))
+
+        @contextmanager
+        def pin(state, config, run_directory):
+            self.assertEqual(launches[-1][0], run_directory)
+            yield process
+
+        def serve(listener, binding, secret, leased_process):
+            self.assertIs(leased_process, process)
+            self.assertEqual(binding, launches[-1][1])
+            self.assertEqual(secret, launches[-1][2])
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with controller.lock(self.manager.directory / 'relay-supervisor.lock', timeout=0):
+                    self.fail('a second supervisor acquired the running launch')
+            # A callback must be able to take the authority lock after launch.
+            with controller.lock(self.authority.lock_file, timeout=0.25):
+                served.append(binding['runtimeId'])
+
+        with patch.object(self.manager, 'config', return_value={}), patch.object(
+                self.manager.runtime, 'start_relay', side_effect=start, create=True) as started, patch.object(
+                    self.manager.runtime, 'relay_process', side_effect=pin), patch.object(
+                        self.authority, 'serve_runtime_process', side_effect=serve):
+            self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.assertEqual(started.call_count, 2)
+            self.authority.prepare(self.project, self.generation, self.first, self.next)
+            with self.assertRaisesRegex(ValueError, 'pending Relay checkpoint'):
+                self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.assertEqual(started.call_count, 2)
+        self.assertEqual(len(set(served)), 2)
+        self.assertNotEqual(launches[0][0], launches[1][0])
+        self.assertNotEqual(launches[0][2], launches[1][2])
+        self.assertEqual(list(runtime_root.iterdir()), [])
 
     @requires_linux_root
     def test_runtime_socket_bootstrap_private_layout_live_socket_and_fresh_runs(self):

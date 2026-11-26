@@ -77,6 +77,8 @@ func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive str
 }
 
 func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate) error {
+	stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
+	defer stopRelayCheck()
 	media, err := startStandaloneMedia(ctx, state)
 	if errors.Is(err, context.Canceled) {
 		return nil

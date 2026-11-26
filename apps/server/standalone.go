@@ -532,6 +532,8 @@ func standalone(args []string) error {
 		return fmt.Errorf("open membership store: %w", err)
 	}
 	defer store.db.Close()
+	stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, store)
+	defer stopRelayCheck()
 	media, err := startStandaloneMedia(ctx, state)
 	if errors.Is(err, context.Canceled) {
 		return nil

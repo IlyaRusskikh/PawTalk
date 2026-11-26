@@ -503,6 +503,31 @@ class Controller:
     def config(self):
         return read_config(self.etc/'config.env')
 
+    def serve_relay_authority(self, runtime_root, relay_id):
+        """Run one supervised Relay launch. A successor requires a fresh invocation."""
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux' or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}'):
+            raise ValueError('Invalid managed Linux Relay identity')
+        with (
+            lock(self.directory / 'relay-supervisor.lock', timeout=0),
+            self.relay_recovery.runtime_socket(runtime_root, 65532) as (run_directory, listener, secret),
+        ):
+            with lock(self.relay_recovery.lock_file, timeout=5):
+                state = read_relay_installation(self.directory)
+                floor = read_relay_recovery_floor(self.directory)
+                if state is None or floor is None or floor['schema'] != 2:
+                    raise ValueError('Relay recovery authority is not provisioned')
+                generation = floor['authority'].get('generation')
+                authority = self.relay_recovery._read(state['project'], generation, require_artifact=True)['authority']
+                if authority['pending'] is not None:
+                    raise ValueError('Resolve the pending Relay checkpoint before starting')
+                binding = {'project': state['project'], 'relayId': relay_id, 'generation': generation,
+                           'runtimeId': secrets.token_hex(16)}
+                config = self.config()
+                self.runtime.start_relay(state, config, run_directory, binding)
+            with self.runtime.relay_process(state, config, run_directory) as process:
+                self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
+
     def transaction(self,state,config,kind,*,resume=None):
         entry = dict(previous=state,config=config,kind=kind,phase='prepared',backup=None,
                      template=base64.b64encode(self.template.read_bytes()).decode())
