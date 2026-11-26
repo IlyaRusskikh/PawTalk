@@ -72,6 +72,28 @@ app.whenReady().then(async () => {
           start: input.selectionStart, end: input.selectionEnd };
       })()`), { readOnly: true, focused: true, start: 0, end: 64 },
       'the completed focused action selects the full public ID');
+
+      await text(main + ' button', english ? 'Copy profile ID' : 'Скопировать ID профиля');
+      assert.equal(await run('window.friendsFixture.copies.length'), 0, 'creation does not copy');
+      await run(`(() => {
+        const button = document.querySelector('${main} button');
+        button.focus();
+        button.click();
+        button.click();
+      })()`);
+      await until(`document.querySelector('${main} button').getAttribute('aria-disabled') === 'true'`);
+      assert.deepEqual(await run('window.friendsFixture.copies.map(copy => copy.text)'), [profileId]);
+      assert.equal(await run(`!!document.querySelector('${main} [role=status]')`), false,
+        'copy success requires completion of the clipboard operation');
+      await run('window.friendsFixture.rejectCopy(0)');
+      await text(main + ' [role=alert]', english ? 'Could not copy. Select the value and press Ctrl+C.' :
+        'Не удалось скопировать. Выделите значение и нажмите Ctrl+C.');
+      await run(`document.querySelector('${main} button').click()`);
+      await until('window.friendsFixture.copies.length === 2');
+      assert.equal(await run('window.friendsFixture.copies[1].text'), profileId);
+      await run('window.friendsFixture.resolveCopy(1)');
+      await text(main + ' [role=status]', english ? 'Copied to clipboard.' : 'Скопировано в буфер обмена.');
+      assert.equal(await run(`document.activeElement === document.querySelector('${main} button')`), true);
       assert.equal(await run('JSON.stringify(Object.entries(localStorage))'), storageBefore);
 
       await run("document.querySelector('.home-action-join').click(); document.querySelector('.home-action-create').click()");
@@ -90,6 +112,14 @@ app.whenReady().then(async () => {
     assert.equal(await run('window.friendsFixture.creates.length'), 0, 'an existing profile is only read');
     assert.equal(await run(`document.activeElement === document.querySelector('${main} input')`), false,
       'a read does not move focus');
+    assert.equal(await run('window.friendsFixture.copies.length'), 0, 'reading does not copy');
+
+    await load('en', 'no-copy');
+    await until('window.friendsFixture.reads.length === 1');
+    await run('window.friendsFixture.resolveRead(0, true)');
+    await until(`document.querySelector('${main} input')?.value === '${profileId}'`);
+    assert.equal(await run(`!!document.querySelector('${main} button')`), false,
+      'the profile remains selectable when the clipboard capability is unavailable');
 
     for (const mode of ['old', 'partial']) {
       await load('en', mode);
@@ -98,7 +128,7 @@ app.whenReady().then(async () => {
       await run("document.querySelector('.home-action-join').click(); document.querySelector('.home-action-create').click()");
       assert.deepEqual(await run('window.friendsFixture.actions'), ['join', 'host']);
     }
-    console.log('PASS mounted PawTalk Home Friends profile onboarding in RU/EN with synthetic IPC adapter');
+    console.log('PASS mounted PawTalk Home Friends profile onboarding and ID copy in RU/EN with synthetic IPC adapter');
     clearTimeout(watchdog);
     app.exit(0);
   } catch (error) {

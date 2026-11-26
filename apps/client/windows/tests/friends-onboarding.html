@@ -17,13 +17,16 @@
   const actions = [];
   const reads = [];
   const creates = [];
+  const copies = [];
   const read = () => new Promise((resolve, reject) => reads.push({ resolve, reject }));
   const create = () => new Promise((resolve, reject) => creates.push({ resolve, reject }));
+  const copy = text => new Promise((resolve, reject) => copies.push({ text, resolve, reject }));
   const profile = { profileId: 'a'.repeat(64) };
   window.desktop = {
     getLanguage: async () => parameters.get('lang'),
     ...(mode === 'old' ? {} : { getFriendsIdentity: read }),
     ...(mode === 'old' || mode === 'partial' ? {} : { createFriendsIdentity: create }),
+    ...(mode === '' ? { copyChatText: copy } : {}),
   };
 
   await initializeLanguage();
@@ -43,10 +46,13 @@
     actions,
     reads,
     creates,
+    copies,
     resolveRead: (index, exists) => reads[index].resolve(exists ? profile : null),
     rejectRead: (index, code) => reads[index].reject(new Error(code)),
     resolveCreate: index => creates[index].resolve(profile),
     rejectCreate: index => creates[index].reject(new Error('synthetic create failure')),
+    resolveCopy: index => copies[index].resolve(),
+    rejectCopy: index => copies[index].reject(new Error('synthetic copy failure')),
     setHosting(value) { hosting = value; render(); },
     setDisabled(value) { disabled = value; render(); },
   };

@@ -11,13 +11,16 @@ function storageUnavailable(error: unknown) {
   return error instanceof Error && error.message.includes('SECURE_STORAGE_UNAVAILABLE');
 }
 
-export function FriendsProfile({ load, create }: {
+export function FriendsProfile({ load, create, copy }: {
   load(): Promise<PublicFriendsIdentity | null>;
   create(): Promise<PublicFriendsIdentity>;
+  copy?(profileId: string): Promise<void>;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
   const createPending = useRef(false);
+  const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -54,6 +57,20 @@ export function FriendsProfile({ load, create }: {
     }
   }
 
+  async function copyProfile(profileId: string) {
+    if (!copy || copyPending.current) return;
+    copyPending.current = true;
+    setCopyStatus('copying');
+    try {
+      await copy(profileId);
+      setCopyStatus('copied');
+    } catch {
+      setCopyStatus('error');
+    } finally {
+      copyPending.current = false;
+    }
+  }
+
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
     <h2 id="home-friends-title">{t('Личный профиль PawTalk')}</h2>
     <div className="form-fields">
@@ -70,11 +87,21 @@ export function FriendsProfile({ load, create }: {
           onClick={event => void createProfile(event.currentTarget)}>
           {t(state.status === 'creating' ? 'Создаём личный профиль…' : 'Создать личный профиль')}
         </Button>}
-      {state.status === 'ready' && <label>
-        {t('ID профиля')}
-        <input ref={profileInput} value={state.profileId} readOnly
-          onFocus={event => event.currentTarget.select()}/>
-      </label>}
+      {state.status === 'ready' && <>
+        <label>
+          {t('ID профиля')}
+          <input ref={profileInput} value={state.profileId} readOnly
+            onFocus={event => event.currentTarget.select()}/>
+        </label>
+        {copy && <Button type="button" aria-disabled={copyStatus === 'copying' || undefined}
+          onClick={() => void copyProfile(state.profileId)}>
+          {t('Скопировать ID профиля')}
+        </Button>}
+        {copyStatus === 'copied' && <p role="status">{t('Скопировано в буфер обмена.')}</p>}
+        {copyStatus === 'error' && <p className="text-error" role="alert">
+          {t('Не удалось скопировать. Выделите значение и нажмите Ctrl+C.')}
+        </p>}
+      </>}
     </div>
   </section>;
 }
