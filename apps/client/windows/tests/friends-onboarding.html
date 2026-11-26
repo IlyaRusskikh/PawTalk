@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="UTF-8"><title>Friends profile fixture</title></head>
+<body>
+<div id="root" style="height:100vh;display:flex;flex-direction:column"></div>
+<script type="module">
+  import { createElement } from 'react';
+  import { createRoot } from 'react-dom/client';
+  import { HomeScreen } from '../src/HomeScreen';
+  import { initializeLanguage } from '../src/i18n';
+  import { applyTheme, defaultTheme, themePresets } from '../src/theme';
+  import '../src/style.css';
+  import '../src/interface.css';
+
+  const parameters = new URLSearchParams(location.search);
+  const mode = parameters.get('mode');
+  const actions = [];
+  const reads = [];
+  const creates = [];
+  const read = () => new Promise((resolve, reject) => reads.push({ resolve, reject }));
+  const create = () => new Promise((resolve, reject) => creates.push({ resolve, reject }));
+  const profile = { profileId: 'a'.repeat(64) };
+  window.desktop = {
+    getLanguage: async () => parameters.get('lang'),
+    ...(mode === 'old' ? {} : { getFriendsIdentity: read }),
+    ...(mode === 'old' || mode === 'partial' ? {} : { createFriendsIdentity: create }),
+  };
+
+  await initializeLanguage();
+  applyTheme(parameters.get('theme') === 'light' ? themePresets.at(-1) : defaultTheme);
+  const root = createRoot(document.getElementById('root'));
+  let hosting = false;
+  let disabled = false;
+
+  function render() {
+    root.render(createElement(HomeScreen, {
+      hosting, disabled, onJoin: () => actions.push('join'),
+      onHost: () => actions.push(hosting ? 'manage' : 'host'),
+    }));
+  }
+
+  window.friendsFixture = {
+    actions,
+    reads,
+    creates,
+    resolveRead: (index, exists) => reads[index].resolve(exists ? profile : null),
+    rejectRead: (index, code) => reads[index].reject(new Error(code)),
+    resolveCreate: index => creates[index].resolve(profile),
+    rejectCreate: index => creates[index].reject(new Error('synthetic create failure')),
+    setHosting(value) { hosting = value; render(); },
+    setDisabled(value) { disabled = value; render(); },
+  };
+  render();
+</script>
+</body>
+</html>
