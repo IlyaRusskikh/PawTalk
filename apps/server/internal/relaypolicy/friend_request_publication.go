@@ -43,7 +43,7 @@ type friendRequestPublication struct {
 }
 
 func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
-	requesterID, requestID string) (friendRequestPublication, error) {
+	requesterID, requestID, recipientID string) (friendRequestPublication, error) {
 	var row friendRequestPublication
 	var digest []byte
 	err := tx.QueryRowContext(ctx, `
@@ -54,8 +54,8 @@ func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendC
 		JOIN relay_friend_codes c ON c.relay_id = u.relay_id AND c.generation_id = u.generation_id
 			AND c.code_id = u.code_id AND c.recipient_id = r.recipient_id
 		LEFT JOIN relay_friend_request_publications p USING (relay_id, generation_id, requester_id, request_id)
-		WHERE r.relay_id = ? AND r.generation_id = ? AND r.requester_id = ? AND r.request_id = ?`,
-		scope.RelayID, scope.GenerationID, requesterID, requestID).
+		WHERE r.relay_id = ? AND r.generation_id = ? AND r.requester_id = ? AND r.request_id = ? AND (? = '' OR r.recipient_id = ?)`,
+		scope.RelayID, scope.GenerationID, requesterID, requestID, recipientID, recipientID).
 		Scan(&row.recipient, &row.grantID, &row.size, &digest, &row.expiresMS, &row.sequence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return friendRequestPublication{}, ErrFriendRequestJournal
@@ -82,14 +82,20 @@ func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendC
 	return row, nil
 }
 
+func friendRequestBrokerKey(scope FriendCodeScope, requesterID, requestID string) string {
+	digest := sha256.Sum256([]byte("pawtalk-friend-request\x00" + scope.RelayID + "\x00" + scope.GenerationID +
+		"\x00" + requesterID + "\x00" + requestID))
+	return hex.EncodeToString(digest[:])
+}
+
 func loadFriendRequestPublication(ctx context.Context, db *sql.DB, scope FriendCodeScope, clock func() time.Time,
-	requesterID, requestID string) (friendRequestPublication, error) {
+	requesterID, requestID, recipientID string) (friendRequestPublication, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return friendRequestPublication{}, err
 	}
 	defer tx.Rollback()
-	row, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), requesterID, requestID)
+	row, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), requesterID, requestID, recipientID)
 	if err != nil {
 		return friendRequestPublication{}, err
 	}
@@ -109,7 +115,7 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 		!validGrantID(envelope.RecipientID) || !validGrantID(envelope.RequestID) {
 		return 0, ErrFriendCodeUnavailable
 	}
-	row, err := loadFriendRequestPublication(ctx, db, scope, clock, envelope.RequesterID, envelope.RequestID)
+	row, err := loadFriendRequestPublication(ctx, db, scope, clock, envelope.RequesterID, envelope.RequestID, "")
 	if err != nil {
 		return 0, err
 	}
@@ -122,9 +128,7 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 		return 0, ErrFriendRequestConflict
 	}
 
-	keyDigest := sha256.Sum256([]byte("pawtalk-friend-request\x00" + scope.RelayID + "\x00" + scope.GenerationID +
-		"\x00" + envelope.RequesterID + "\x00" + envelope.RequestID))
-	key := hex.EncodeToString(keyDigest[:])
+	key := friendRequestBrokerKey(scope, envelope.RequesterID, envelope.RequestID)
 	stored, err := broker.Lookup(ctx, key)
 	if err != nil {
 		return 0, err
@@ -135,7 +139,7 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 		}
 		// Lookup may have blocked while a Community writer revoked the grant.
 		// Recheck committed local authority immediately before staging bytes.
-		current, err := loadFriendRequestPublication(ctx, db, scope, clock, envelope.RequesterID, envelope.RequestID)
+		current, err := loadFriendRequestPublication(ctx, db, scope, clock, envelope.RequesterID, envelope.RequestID, "")
 		if err != nil {
 			return 0, err
 		}
@@ -158,7 +162,7 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 		return 0, err
 	}
 	defer tx.Rollback()
-	current, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), envelope.RequesterID, envelope.RequestID)
+	current, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), envelope.RequesterID, envelope.RequestID, "")
 	if err != nil {
 		return 0, err
 	}
