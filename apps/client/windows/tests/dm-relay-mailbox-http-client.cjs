@@ -87,8 +87,36 @@ async function main() {
       await assert.rejects(recipient.submitFriendRequest(first), deny);
       await assert.rejects(sender.submitFriendRequest({ ...first, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
       await assert.rejects(sender.submitFriendRequest({ ...first, recipientId: 'd'.repeat(64) }), deny);
+      const claim = { recipientId: first.recipientId, recipientDeviceId: submission.recipientDeviceId,
+        requestId: first.requestId, friendCode: first.friendCode };
+      await assert.rejects(sender.submitFriendRequest(first), deny);
+      await assert.rejects(foreign.claimSignalPreKey(claim), deny);
+      await assert.rejects(sender.claimSignalPreKey({ ...claim, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
+      assert.equal(await sender.claimSignalPreKey(claim), null);
+      const { relayId, generationId, profileId, deviceId, rosterHead } = fixture.recipient.expected;
+      const publicKey = (tag, length, fill) => Buffer.concat([Buffer.of(tag), Buffer.alloc(length - 1, fill)]).toString('base64url');
+      const preKeyFields = {
+        relayId, generationId, profileId, deviceId, rosterHead, expiresAtMs, registrationId: 42,
+        signalPublicKey: publicKey(5, 33, 10),
+        signedPreKeyId: 1, signedPreKeyPublic: publicKey(5, 33, 11),
+        signedPreKeySignature: Buffer.alloc(64, 20).toString('base64url'),
+        ecPreKeyId: 2, ecPreKeyPublic: publicKey(5, 33, 12),
+        pqPreKeyId: 3, pqPreKeyPublic: publicKey(8, 1569, 13),
+        pqPreKeySignature: Buffer.alloc(64, 21).toString('base64url'),
+        classification: 'ordinary', devicePrivateKey: decodeKey(fixture.recipient),
+      };
+      const proof = signFriendsSignalPreKeyProof(preKeyFields);
+      await assert.rejects(recipient.publishSignalPreKey({ ...proof, registrationId: 43 }), deny);
+      await recipient.publishSignalPreKey(proof);
+      await recipient.publishSignalPreKey(proof);
+      const conflicting = signFriendsSignalPreKeyProof({ ...preKeyFields, pqPreKeyId: 4 });
+      await assert.rejects(recipient.publishSignalPreKey(conflicting), deny);
+      assert.deepEqual(await sender.claimSignalPreKey(claim), proof);
+      assert.deepEqual(await sender.claimSignalPreKey(claim), proof);
+      await assert.rejects(sender.claimSignalPreKey({ ...claim, requestId: 'b'.repeat(64) }), deny);
       const accepted = await sender.submitFriendRequest(first);
       assert.deepEqual(accepted, { sequence: '41', expiresAtMs });
+      await assert.rejects(sender.claimSignalPreKey(claim), deny);
       assert.deepEqual(await sender.submitFriendRequest(first), accepted);
       await assert.rejects(sender.submitFriendRequest({ ...first, ciphertext: Buffer.from('changed') }), deny);
       await assert.rejects(sender.submitFriendRequest({ ...first, requestId: 'c'.repeat(64) }), deny);
@@ -108,25 +136,13 @@ async function main() {
       assert.deepEqual(await recipient.fetchFriendRequest(target), { ciphertext, expiresAtMs });
       // The current request queue is profile-addressed, unlike the DM mailbox.
       assert.deepEqual(await sibling.fetchFriendRequest(target), { ciphertext, expiresAtMs });
-      const { relayId, generationId, profileId, deviceId, rosterHead } = fixture.recipient.expected;
-      const publicKey = (tag, length, fill) => Buffer.concat([Buffer.of(tag), Buffer.alloc(length - 1, fill)]).toString('base64url');
-      const preKeyFields = {
-        relayId, generationId, profileId, deviceId, rosterHead, expiresAtMs, registrationId: 42,
-        signalPublicKey: publicKey(5, 33, 10),
-        signedPreKeyId: 1, signedPreKeyPublic: publicKey(5, 33, 11),
-        signedPreKeySignature: Buffer.alloc(64, 20).toString('base64url'),
-        ecPreKeyId: 2, ecPreKeyPublic: publicKey(5, 33, 12),
-        pqPreKeyId: 3, pqPreKeyPublic: publicKey(8, 1569, 13),
-        pqPreKeySignature: Buffer.alloc(64, 21).toString('base64url'),
-        classification: 'ordinary', devicePrivateKey: decodeKey(fixture.recipient),
-      };
-      const proof = signFriendsSignalPreKeyProof(preKeyFields);
-      await assert.rejects(recipient.publishSignalPreKey({ ...proof, registrationId: 43 }), deny);
-      await recipient.publishSignalPreKey(proof);
-      await recipient.publishSignalPreKey(proof);
-      const conflicting = signFriendsSignalPreKeyProof({ ...preKeyFields, pqPreKeyId: 4 });
-      await assert.rejects(recipient.publishSignalPreKey(conflicting), deny);
-      await assert.rejects(recipient.issueFriendCode('9'.repeat(64)), deny);
+      if (fixture.failClaim) {
+        const another = await recipient.issueFriendCode('9'.repeat(64));
+        await recipient.publishSignalPreKey(signFriendsSignalPreKeyProof({ ...preKeyFields, ecPreKeyId: 5, pqPreKeyId: 6 }));
+        await assert.rejects(sender.claimSignalPreKey({ ...claim, friendCode: another.friendCode, requestId: '8'.repeat(64) }), deny);
+      } else {
+        await assert.rejects(recipient.issueFriendCode('9'.repeat(64)), deny);
+      }
       await assert.rejects(recipient.pendingFriendRequests(), deny);
       return;
     }

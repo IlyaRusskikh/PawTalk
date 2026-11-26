@@ -29,6 +29,9 @@ func TestRelayMailboxHTTPRejectsAmbiguousOperations(t *testing.T) {
 		`{"op":"publishPreKey","proof":{},"profileId":"foreign"}`,
 		`{"op":"publishPreKey","proof":{},"proof":{}}`,
 		`{"op":"publishPreKey"}`,
+		`{"op":"claimPreKey","recipientId":"p","recipientDeviceId":"d","requestId":"r","friendCode":"b","requesterId":"forged"}`,
+		`{"op":"claimPreKey","recipientId":"p","requestId":"r","friendCode":"b"}`,
+		`{"op":"claimPreKey","recipientId":"p","recipientDeviceId":"d","requestId":"r","friendCode":"b","friendCode":"c"}`,
 	} {
 		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); err == nil {
 			t.Fatalf("accepted malformed operation %s", body)

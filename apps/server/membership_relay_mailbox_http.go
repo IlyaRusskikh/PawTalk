@@ -109,6 +109,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "requestId"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
+	case "claimPreKey":
+		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode"}
 	case "publishPreKey":
 		expected = []string{"proof"}
 	case "publishIdentity":
@@ -276,6 +278,18 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}
 		return mailbox.discoverFriendRequests(ctx, binding, credential, after,
 			replyMailboxPage[relaypolicy.FriendRequestInboxKey, relayPendingFriendRequest](&handler.friendCursors, scope, controller, reply))
+	}
+	if request.op == "claimPreKey" {
+		return mailbox.claimSignalPreKey(ctx, binding, credential, relaySignalPreKeyRequest{
+			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID,
+			RequestID: request.requestID, FriendCode: request.friendCode,
+		}, func(handoff context.Context, proof *relaySignalPreKeyProof) error {
+			return relayMailboxHandoff(handoff, controller, func() error {
+				return reply(struct {
+					Proof *relaySignalPreKeyProof `json:"proof"`
+				}{Proof: proof})
+			})
+		})
 	}
 	if request.op == "publishPreKey" {
 		proof, err := readRelaySignalPreKeyProof(request.preKeyProof)

@@ -67,7 +67,22 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 		if now.UnixMilli() < started.UnixMilli() || !input.ExpiresAt.After(now) {
 			return relaypolicy.ErrFriendCodeUnavailable
 		}
+		var recipientHead string
+		var recipientRosterUntil time.Time
+		if mailbox.signalPreKeys != nil {
+			roster, err := loadRelayRoster(ctx, tx, gate.authority.scope, input.RecipientID)
+			if err != nil {
+				return err
+			}
+			if roster.quarantined || roster.proof.Record.ExpiresMS <= now.UnixMilli() {
+				return errRelaySessionDenied
+			}
+			recipientHead = roster.head
+			recipientRosterUntil = time.UnixMilli(roster.proof.Record.ExpiresMS)
+		}
 		envelope = relaypolicy.FriendRequestEnvelope{RequesterID: session.Claim.ProfileID,
+			RequesterDeviceID: session.Claim.DeviceID, RequesterGrantID: session.GrantID,
+			RequirePreKeyClaim: mailbox.signalPreKeys != nil, RecipientRosterHead: recipientHead,
 			RecipientID: input.RecipientID, RequestID: input.RequestID,
 			QueueExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
 		admitted, err = relaypolicy.ReserveFriendRequest(ctx, tx, gate.authority.scope, now,
@@ -79,6 +94,9 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			return relaypolicy.ErrFriendRequestConflict
 		}
 		publishUntil = earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), admitted.ExpiresAt)
+		if !recipientRosterUntil.IsZero() {
+			publishUntil = earlierRelayDeadline(publishUntil, recipientRosterUntil)
+		}
 		if !gate.clock().Before(publishUntil) || !gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {
 			return errRelaySessionDenied
 		}
@@ -88,7 +106,7 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, errRelayFriendRequestAlreadyReserved) {
+	if err != nil && (!errors.Is(err, errRelayFriendRequestAlreadyReserved) || gate.runtime.authorityUncertain) {
 		return relayFriendRequestAccepted{}, err
 	}
 	publish, cancel := context.WithTimeout(held, publishUntil.Sub(gate.clock()))

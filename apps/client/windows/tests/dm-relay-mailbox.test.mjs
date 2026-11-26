@@ -323,6 +323,80 @@ function ordinaryPreKeyProof() {
   };
 }
 
+const preKeyClaim = {
+  recipientId: destination.recipientId, recipientDeviceId: destination.recipientDeviceId,
+  requestId: friendRequest.requestId, friendCode: friendRequest.friendCode,
+};
+
+function claimedPreKeyProof() {
+  return { ...ordinaryPreKeyProof(), profileId: preKeyClaim.recipientId, deviceId: preKeyClaim.recipientDeviceId };
+}
+
+test('ordinary prekey claim sends the exact request and permits waiting on the pinned socket', async t => {
+  const proof = claimedPreKeyProof();
+  let next = null;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'claimPreKey') return false;
+    reply(response, 200, { proof: next });
+    next = proof;
+    return true;
+  }, undefined, { scopes: 1 });
+  const mailbox = await relay.open();
+  assert.equal(await mailbox.claimSignalPreKey({ ...preKeyClaim, senderId: hexId('0') }), null);
+  assert.deepEqual(await mailbox.claimSignalPreKey(preKeyClaim), proof);
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'claimPreKey', ...preKeyClaim },
+    { op: 'claimPreKey', ...preKeyClaim },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('ordinary prekey claim checks authorization and input before sending the bearer', async t => {
+  const receivingRelay = await fixture(t, undefined, undefined, { scopes: 2 });
+  await assert.rejects((await receivingRelay.open()).claimSignalPreKey(preKeyClaim), denied);
+  assert.equal(receivingRelay.seen.length, 2);
+
+  const sendingRelay = await fixture(t, undefined, undefined, { scopes: 1 });
+  const mailbox = await sendingRelay.open();
+  for (const input of [
+    { ...preKeyClaim, recipientId: sendingRelay.expected.profileId },
+    { ...preKeyClaim, recipientId: 'invalid' },
+    { ...preKeyClaim, recipientDeviceId: 'E'.repeat(64) },
+    { ...preKeyClaim, requestId: 'invalid' },
+    { ...preKeyClaim, friendCode: preKeyClaim.friendCode + '=' },
+  ]) await assert.rejects(mailbox.claimSignalPreKey(input), invalid);
+  await assert.rejects(mailbox.claimSignalPreKey(preKeyClaim, { beforeSend: true }), invalid);
+  const controller = new AbortController();
+  await assert.rejects(mailbox.claimSignalPreKey(preKeyClaim, {
+    signal: controller.signal,
+    async beforeSend() { controller.abort(); },
+  }), closed);
+  assert.equal(sendingRelay.seen.length, 2);
+});
+
+test('ordinary prekey claim closes the mailbox on an invalid proof or response', async t => {
+  const proof = claimedPreKeyProof();
+  for (const responseBody of [
+    { proof: null, extra: true },
+    {},
+    ...['relayId', 'generationId', 'profileId', 'deviceId'].map(field => ({
+      proof: { ...proof, [field]: hexId('f') },
+    })),
+    { proof: { ...proof, classification: 'last-resort' } },
+    { proof: { ...proof, pqPreKeyPublic: 'A'.repeat(4096) } },
+  ]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      if (input.op !== 'claimPreKey') return false;
+      reply(response, 200, responseBody);
+      return true;
+    }, undefined, { scopes: 1 });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.claimSignalPreKey(preKeyClaim), protocol);
+    await assert.rejects(mailbox.claimSignalPreKey(preKeyClaim), closed);
+    assert.equal(relay.seen.length, 3);
+  }
+});
+
 test('ordinary prekey publication uses the pinned recipient session and snapshots the proof before the guard', async t => {
   const relay = await fixture(t, (input, response, reply) => {
     if (input.op !== 'publishPreKey') return false;

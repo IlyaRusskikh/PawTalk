@@ -24,11 +24,15 @@ type FriendRequestQueueLimits struct {
 }
 
 type FriendRequestEnvelope struct {
-	RequesterID    string // authenticated by the isolated request endpoint
-	RecipientID    string
-	RequestID      string
-	QueueExpiresAt time.Time // trusted deadline capped by verified signed validity
-	Ciphertext     []byte
+	RequesterID         string // authenticated by the isolated request endpoint
+	RequesterDeviceID   string
+	RequesterGrantID    string
+	RequirePreKeyClaim  bool
+	RecipientRosterHead string
+	RecipientID         string
+	RequestID           string
+	QueueExpiresAt      time.Time // trusted deadline capped by verified signed validity
+	Ciphertext          []byte
 }
 
 // ReserveFriendRequest records only metadata. The caller must run this in an
@@ -52,6 +56,8 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 
 	admission, err := admitFriendRequest(ctx, tx, scope, now, bearer, FriendCodeUse{
 		RequesterID: envelope.RequesterID, RecipientID: envelope.RecipientID,
+		RequesterDeviceID: envelope.RequesterDeviceID, RequesterGrantID: envelope.RequesterGrantID,
+		RequirePreKeyClaim: envelope.RequirePreKeyClaim, RecipientRosterHead: envelope.RecipientRosterHead,
 		RequestID: envelope.RequestID, CiphertextDigest: sha256.Sum256(envelope.Ciphertext),
 		QueueExpiresAt: envelope.QueueExpiresAt,
 	})

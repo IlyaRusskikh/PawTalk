@@ -29,14 +29,18 @@ type relayMailboxHTTPClientDevice struct {
 }
 
 func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
-	testRelayMailboxNodeClientHTTPS(t, false)
+	testRelayMailboxNodeClientHTTPS(t, false, false)
 }
 
 func TestRelayFriendRequestNodeClientHTTPS(t *testing.T) {
-	testRelayMailboxNodeClientHTTPS(t, true)
+	testRelayMailboxNodeClientHTTPS(t, true, false)
 }
 
-func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
+func TestRelayPreKeyClaimFinalizeFailureNodeClientHTTPS(t *testing.T) {
+	testRelayMailboxNodeClientHTTPS(t, true, true)
+}
+
+func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -131,6 +135,10 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 	_, _, secret, _ := relayHostObservationFixture()
 	var prepared relayHostAuthorityHead
 	var transitions []string
+	failureStep := 11
+	if failClaim {
+		failureStep = 15
+	}
 	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef",
 		secret: secret, clock: time.Now, observe: func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
 			if request.Head != head {
@@ -154,8 +162,8 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 				if request.Successor != prepared {
 					return relayHostObservationResponse{}, errors.New("test Manager received an unprepared checkpoint")
 				}
-				if len(transitions) == 9 {
-					return relayHostObservationResponse{}, errors.New("test Manager cannot finalize the second issuance")
+				if len(transitions) == failureStep {
+					return relayHostObservationResponse{}, errors.New("test Manager cannot finalize the final operation")
 				}
 				head = prepared
 				prepared = relayHostAuthorityHead{}
@@ -179,7 +187,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 7 * 24 * time.Hour},
 		}
 		broker.beforePut = func() error {
-			if len(transitions) != 4 || transitions[3] != relayHostFinalize {
+			if len(transitions) != 8 || transitions[7] != relayHostFinalize {
 				return errors.New("request reached broker before Manager finalize")
 			}
 			var uses, reservations int
@@ -228,6 +236,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 	}
 	input, err := json.Marshal(struct {
 		Foreign     *relayMailboxHTTPClientDevice `json:"foreign,omitempty"`
+		FailClaim   bool                          `json:"failClaim,omitempty"`
 		Origin      string                        `json:"origin"`
 		CertPEM     string                        `json:"certPem"`
 		Sender      relayMailboxHTTPClientDevice  `json:"sender"`
@@ -238,7 +247,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		Ciphertext  []byte                        `json:"ciphertext"`
 	}{
 		Origin: testServer.URL, CertPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
-		Foreign: foreignDevice, Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
+		Foreign: foreignDevice, FailClaim: failClaim, Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
 		Sibling: device(recipientRoster, sibling, recipientScopes), EnvelopeID: envelopeID,
 		ExpiresAtMS: expires.UnixMilli(), Ciphertext: ciphertext,
 	})
@@ -258,12 +267,15 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
 	if friendRequest {
-		want := []string{relayHostPrepare, relayHostFinalize, relayHostPrepare, relayHostFinalize,
-			relayHostPrepare, relayHostFinalize, relayHostPrepare, relayHostFinalize, relayHostPrepare}
-		if !slices.Equal(transitions, want) || !runtime.authorityUncertain || prepared.Revision != head.Revision+1 {
-			t.Fatalf("expected finalized issuance, first use, revocation and prekey publication, then uncertain issuance: %v", transitions)
+		want := make([]string, 0, failureStep)
+		for range failureStep / 2 {
+			want = append(want, relayHostPrepare, relayHostFinalize)
 		}
-		var codes, revoked, uses, reserved, published, direct, preKeys int
+		want = append(want, relayHostPrepare)
+		if !slices.Equal(transitions, want) || !runtime.authorityUncertain || prepared.Revision != head.Revision+1 {
+			t.Fatalf("expected finalized issuance, prekey publication and claim, first use and revocation, then an uncertain final operation: %v", transitions)
+		}
+		var codes, revoked, uses, reserved, published, direct, preKeys, claims int
 		err := fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_codes),
 			(SELECT count(*) FROM relay_friend_codes WHERE revoked_at_ms IS NOT NULL),
@@ -271,11 +283,30 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 			(SELECT count(*) FROM relay_friend_request_reservations),
 			(SELECT count(*) FROM relay_friend_request_publications),
 			(SELECT count(*) FROM relay_device_mailbox),
-			(SELECT count(*) FROM relay_signal_prekey_publications WHERE grant_id=? AND device_id=? AND ec_prekey_id=2 AND pq_prekey_id=3)`,
-			recipientGrantID, recipientProof.Approval.WriterDevice).Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys)
-		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || broker.gets != 2 {
-			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d reads=%d err=%v",
-				codes, revoked, uses, reserved, published, direct, preKeys, broker.gets, err)
+			(SELECT count(*) FROM relay_signal_prekey_publications WHERE grant_id=? AND device_id=? AND ec_prekey_id=2 AND pq_prekey_id=3),
+			(SELECT count(*) FROM relay_signal_prekey_claims WHERE requester_grant_id=? AND request_id=? AND ec_prekey_id=2)`,
+			recipientGrantID, recipientProof.Approval.WriterDevice, senderGrantID, envelopeID).
+			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims)
+		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || broker.gets != 2 {
+			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d reads=%d err=%v",
+				codes, revoked, uses, reserved, published, direct, preKeys, claims, broker.gets, err)
+		}
+		if failClaim {
+			var stored int
+			err := fixture.store.db.QueryRowContext(ctx, `SELECT count(*) FROM relay_signal_prekey_claims
+				WHERE requester_grant_id=? AND request_id=? AND ec_prekey_id=5`,
+				senderGrantID, strings.Repeat("8", 64)).Scan(&stored)
+			if err != nil || stored != 1 {
+				t.Fatalf("failed FINALIZE did not retain the prepared claim: %d, %v", stored, err)
+			}
+		}
+		tx := fixture.tx(t)
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, "DELETE FROM relay_signal_prekey_claims"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := authority.current(ctx, tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+			t.Fatalf("omitting a finalized claim did not change verified authority: %v", err)
 		}
 		return
 	}

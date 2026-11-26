@@ -149,6 +149,26 @@ CREATE TABLE IF NOT EXISTS relay_signal_prekey_publications (
     UNIQUE (relay_id, generation_id, profile_id, device_id, pq_prekey_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_signal_prekey_claims (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    code_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL CHECK (length(requester_id) = 64),
+    requester_device_id TEXT NOT NULL CHECK (length(requester_device_id) = 64),
+    requester_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    request_id TEXT NOT NULL CHECK (length(request_id) = 64),
+    recipient_id TEXT NOT NULL CHECK (length(recipient_id) = 64 AND requester_id <> recipient_id),
+    recipient_device_id TEXT NOT NULL CHECK (length(recipient_device_id) = 64),
+    ec_prekey_id INTEGER NOT NULL,
+    PRIMARY KEY (relay_id, generation_id, code_id, recipient_device_id),
+    UNIQUE (relay_id, generation_id, recipient_id, recipient_device_id, ec_prekey_id),
+    UNIQUE (relay_id, generation_id, requester_id, request_id, recipient_device_id),
+    FOREIGN KEY (relay_id, generation_id, code_id)
+        REFERENCES relay_friend_codes(relay_id, generation_id, code_id),
+    FOREIGN KEY (relay_id, generation_id, recipient_id, recipient_device_id, ec_prekey_id)
+        REFERENCES relay_signal_prekey_publications(relay_id, generation_id, profile_id, device_id, ec_prekey_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_direct_route_permissions (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

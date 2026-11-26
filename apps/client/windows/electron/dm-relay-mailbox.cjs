@@ -398,6 +398,23 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       await serial(() => ({ op: 'publishIdentity', rosterHead, signalPublicKey, signature }),
         acknowledgementFrom, maxSignalIdentityBytes);
     },
+    async claimSignalPreKey(input, { signal: operationSignal, beforeSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      const { recipientId, recipientDeviceId, requestId, friendCode } = input ?? {};
+      if (![recipientId, recipientDeviceId, requestId].every(value => hex(value)) || recipientId === selected.profileId
+        || !base64url(friendCode, 32) || (beforeSend !== undefined && typeof beforeSend !== 'function')) {
+        throw mailboxError('INVALID');
+      }
+      return serial(() => ({ op: 'claimPreKey', recipientId, recipientDeviceId, requestId, friendCode }), reply => {
+        if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+        if (reply.proof === null) return null;
+        const proof = parseFriendsSignalPreKeyProof(reply.proof);
+        if (!proof || proof.relayId !== selected.relayId || proof.generationId !== selected.generationId
+          || proof.profileId !== recipientId || proof.deviceId !== recipientDeviceId) throw mailboxError('PROTOCOL');
+        // The caller still verifies the signature with the current recipient roster.
+        return proof;
+      }, maxControlBytes, beforeSend, operationSignal);
+    },
     async publishSignalPreKey(input, { signal: operationSignal, beforeSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       const proof = parseFriendsSignalPreKeyProof(input);

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -42,6 +43,9 @@ func (fixture relayResetTestFixture) seedOldAuthority(t *testing.T, communityPro
 		if err := seedRelayAuthoritySignalPreKey(ctx, tx, fixture.relaySessionTestFixture); err != nil {
 			return err
 		}
+		if err := fixture.seedPreKeyClaim(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_friend_request_publications
 			(relay_id, generation_id, requester_id, request_id, broker_sequence) VALUES (?, ?, ?, 'request', 41)`,
 			fixture.scope.RelayID, fixture.scope.GenerationID, strings.Repeat("e", 64)); err != nil {
@@ -74,16 +78,45 @@ func (fixture relayResetTestFixture) seedOldAuthority(t *testing.T, communityPro
 	return old
 }
 
+func (fixture relayResetTestFixture) seedPreKeyClaim(ctx context.Context, tx *sql.Tx) error {
+	senderID := strings.Repeat("e", 64)
+	senderGrant := "reset-prekey-sender"
+	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	if err := relaypolicy.IssueGrant(ctx, tx, fixture.now, policy, relaypolicy.GrantRequest{
+		ID: senderGrant, ProfileID: senderID, Source: relaypolicy.OperatorGrant, ExpiresAt: fixture.now.Add(time.Hour),
+	}); err != nil {
+		return err
+	}
+	secret := sha256.Sum256([]byte("fixture-only reset claim bearer"))
+	_, err := relaypolicy.RecordFriendCode(ctx, tx, fixture.scope, fixture.now,
+		relaypolicy.FriendCodeLimits{MaxStoredCodes: 4, MaxUsesPerCode: 1, MaxLifetime: time.Hour},
+		relaypolicy.FriendCodeIssue{CodeID: "reset-claim-code", RecipientID: fixture.claim.ProfileID,
+			IssuerGrantID: "issuer-grant", UseLimit: 1}, sha256.Sum256(secret[:]))
+	if err != nil {
+		return err
+	}
+	result, err := relaypolicy.ClaimSignalPreKey(ctx, tx, fixture.scope, fixture.now, relaypolicy.SignalPreKeyClaim{
+		RequesterID: senderID, RequesterDeviceID: strings.Repeat("f", 64), RequesterGrantID: senderGrant,
+		RecipientID: fixture.claim.ProfileID, RecipientDeviceID: fixture.claim.DeviceID,
+		RecipientRosterHead: fixture.claim.RosterHead, RequestID: strings.Repeat("9", 64),
+		FriendCode: b64.EncodeToString(secret[:]),
+	})
+	if err != nil || !result.Inserted {
+		return fmt.Errorf("seed prekey claim: inserted=%t, err=%v", result.Inserted, err)
+	}
+	return nil
+}
+
 func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retained bool) {
 	t.Helper()
 	for _, tc := range []struct {
 		table string
 		count int
 	}{
-		{"relay_admission_grants", 2}, {"relay_community_memberships", 1}, {"relay_membership_revocations", 1},
-		{"relay_friend_codes", 1}, {"relay_friend_code_uses", 1}, {"relay_friend_request_reservations", 1},
+		{"relay_admission_grants", 3}, {"relay_community_memberships", 1}, {"relay_membership_revocations", 1},
+		{"relay_friend_codes", 2}, {"relay_friend_code_uses", 1}, {"relay_friend_request_reservations", 1},
 		{"relay_friend_request_publications", 1}, {"relay_session_rosters", 1},
-		{relaypolicy.SignalPreKeyPublicationTable, 1},
+		{relaypolicy.SignalPreKeyPublicationTable, 1}, {relaypolicy.SignalPreKeyClaimTable, 1},
 	} {
 		if !retained {
 			tc.count = 0
