@@ -2,6 +2,8 @@
 
 const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } = require('node:crypto');
 const { signRelayDeviceChallenge } = require('./dm-relay-session.cjs');
+const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 
 const runningByCredentials = new WeakMap();
 const slotPrefix = 'pawtalk:friends:device:v1:';
@@ -91,6 +93,45 @@ class FriendsDeviceIdentity {
       if (key === null) throw failure('FRIENDS_DEVICE_REQUIRED', 'Friends device key is missing');
       return signRelayDeviceChallenge({
         socket, expected: selected, challenge: received, deviceKey: key, maxChallengeMs, maxClockSkewMs, clock,
+      });
+    });
+  }
+
+  async issueSignalIdentityProof({ profileId, deviceId, rosterProof, rosters, storage, api,
+    clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    return this.#use(profileId, async (_slot, key) => {
+      signal?.throwIfAborted();
+      const identity = key && publicIdentity(profileId, key);
+      if (identity?.deviceId !== deviceId || !identity) {
+        throw failure('FRIENDS_DEVICE_REQUIRED', 'Matching Friends device key is missing');
+      }
+      const current = await this.#friendsIdentity.get();
+      if (current?.profileId !== profileId) throw profileMismatch();
+      const input = { localProfileId: profileId, pinnedRoot: current.profileKey, proof: rosterProof, deviceId };
+      const now = clock();
+      const active = await rosters.readCurrentDevice({ ...input, nowMs: now });
+      signal?.throwIfAborted();
+      if (!active || active.deviceKey !== identity.deviceKey) {
+        throw failure('FRIENDS_DEVICE_ROSTER_REQUIRED', 'Current Friends device roster is required');
+      }
+      const signalPublicKey = await storage.transaction(tx => {
+        signal?.throwIfAborted();
+        return readDMLocalSignalPublicKey(api, tx, { profileId, deviceId });
+      });
+      signal?.throwIfAborted();
+      const confirmedAt = clock();
+      const confirmed = await rosters.readCurrentDevice({ ...input, nowMs: confirmedAt });
+      await this.#requireCurrentProfile(profileId);
+      const issuedAt = clock();
+      signal?.throwIfAborted();
+      if (!confirmed || confirmed.rosterHead !== active.rosterHead || confirmed.deviceKey !== active.deviceKey ||
+          !Number.isSafeInteger(confirmedAt) || confirmedAt < now || !Number.isSafeInteger(issuedAt) ||
+          issuedAt < confirmedAt || issuedAt >= confirmed.expiresAtMs) {
+        throw failure('FRIENDS_DEVICE_ROSTER_REQUIRED', 'Current Friends device roster is required');
+      }
+      return signFriendsSignalIdentityProof({
+        profileId, deviceId, rosterHead: confirmed.rosterHead, signalPublicKey, devicePrivateKey: key,
       });
     });
   }

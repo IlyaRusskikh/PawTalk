@@ -1,5 +1,7 @@
 'use strict';
 
+const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+
 const hexId = /^[a-f0-9]{64}$/;
 const maxWireBytes = 256 * 1024;
 const nativeDevice = 1;
@@ -65,6 +67,11 @@ async function requireMissing(tx, namespace, key) {
     bytes.fill(0);
     throw new Error('Signal state already exists');
   }
+}
+
+async function readDMLocalSignalPublicKey(api, tx, local) {
+  const privateKey = await readRecord(tx, 'identity-local', deviceName(local), api.PrivateKey, true);
+  return Buffer.from(privateKey.getPublicKey().serialize()).toString('base64url');
 }
 
 async function provisionDMSignalIdentity(tx, local, privateKey) {
@@ -154,7 +161,12 @@ function createDMSignalBinding({ api, local, peer }) {
       }
       async getSession(address) {
         requireRemote(address);
-        return readRecord(tx, 'session', peerRecord, api.SessionRecord);
+        const session = await readRecord(tx, 'session', peerRecord, api.SessionRecord);
+        if (session !== null) {
+          const pinned = await readRecord(tx, 'identity-peer', peerRecord, api.PublicKey, true);
+          if (!pinned.equals(remoteKey)) throw new Error('Signal identity changed');
+        }
+        return session;
       }
       async getExistingSessions(addresses) {
         const sessions = [];
@@ -273,4 +285,24 @@ function createDMSignalBinding({ api, local, peer }) {
   };
 }
 
-module.exports = { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys };
+// Only an authenticated application proof for this roster snapshot can
+// supply the peer key. Reject a conflicting stored pin before any fetch.
+async function createVerifiedFriendsSignalDelivery({ api, local, storage, device, proof, nowMs, signal }) {
+  signal?.throwIfAborted();
+  const peerProfileId = device?.peerProfileId;
+  if (peerProfileId === local?.profileId) return null;
+  const peer = verifyFriendsSignalIdentityProof({ api, proof, device, peerProfileId, nowMs });
+  if (!peer) return null;
+  const bind = createDMSignalBinding({ api, local, peer });
+  const peerRecord = deviceName(local) + ':' + deviceName(peer);
+  const accepted = await storage.transaction(async tx => {
+    signal?.throwIfAborted();
+    const pinned = await readRecord(tx, 'identity-peer', peerRecord, api.PublicKey);
+    return pinned === null || pinned.equals(peer.publicKey);
+  });
+  signal?.throwIfAborted();
+  return accepted ? storage.delivery(bind) : null;
+}
+
+module.exports = { createDMSignalBinding, createVerifiedFriendsSignalDelivery,
+  provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey };
