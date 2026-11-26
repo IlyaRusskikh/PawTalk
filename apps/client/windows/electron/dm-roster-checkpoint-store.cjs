@@ -73,8 +73,16 @@ class DMRosterCheckpointStore {
     const scope = rosterScope(input);
     const { root, revision, digest, predecessor } = input.checkpoint ?? {};
     const checkpoint = { root, revision, digest, predecessor };
+    // A proof reader can bind verification to the exact prior state it read.
+    const hasExpected = Object.hasOwn(input, 'expectedPrevious');
+    const expected = input.expectedPrevious;
+    const expectedRaw = hasExpected && expected !== null ? encode(scope, {
+      head: { root: expected?.head?.root, revision: expected?.head?.revision, digest: expected?.head?.digest },
+      quarantined: expected?.quarantined,
+    }) : null;
     return this.#run(scope, async () => {
       const current = await this.#read(scope);
+      if (hasExpected && current.raw !== expectedRaw) return { decision: 'stale-base' };
       const result = evaluateDMRosterCheckpoint({ pinnedRoot: scope.pinnedRoot, previous: current.state, checkpoint });
       if (result.nextState) {
         const change = { previous: current.raw, next: encode(scope, result.nextState), state: result.nextState };
