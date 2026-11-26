@@ -12,11 +12,12 @@ import (
 // DeviceMailboxCleanupBroker addresses one immutable broker record. Delete
 // must refuse a sequence belonging to a different key. ConfirmAbsent verifies
 // that no payload remains and that a stale or unsettled publish for this
-// reservation cannot later recreate it. A point-in-time lookup is insufficient.
+// exact reservation cannot later recreate it. A point-in-time lookup is
+// insufficient. A zero expected sequence means acceptance was never observed.
 type DeviceMailboxCleanupBroker interface {
 	Lookup(ctx context.Context, key string) (*BrokerFriendRequest, error)
 	Delete(ctx context.Context, key string, sequence uint64) error
-	ConfirmAbsent(ctx context.Context, key string, expiresAt time.Time) error
+	ConfirmAbsent(ctx context.Context, key string, expected BrokerFriendRequest) error
 }
 
 const maxDeviceMailboxCleanupBatch = 64
@@ -191,6 +192,9 @@ func mailboxCleanupRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 func ensureMailboxBrokerAbsence(ctx context.Context, broker DeviceMailboxCleanupBroker, scope FriendCodeScope,
 	row DeviceMailboxRecord) error {
 	key := deviceEnvelopeBrokerKey(scope, row.DeviceEnvelopeKey)
+	expected := BrokerFriendRequest{
+		Sequence: row.Sequence, CiphertextBytes: row.CiphertextBytes, CiphertextDigest: row.CiphertextDigest, ExpiresAt: row.ExpiresAt,
+	}
 	stored, err := broker.Lookup(ctx, key)
 	if err != nil {
 		return err
@@ -200,17 +204,18 @@ func ensureMailboxBrokerAbsence(ctx context.Context, broker DeviceMailboxCleanup
 	}
 	if stored != nil {
 		if stored.Sequence == 0 || stored.Sequence > math.MaxInt64 ||
-			(row.Sequence != 0 && stored.Sequence != row.Sequence) || stored.CiphertextBytes != row.CiphertextBytes ||
-			stored.CiphertextDigest != row.CiphertextDigest || !stored.ExpiresAt.Equal(row.ExpiresAt) {
+			(expected.Sequence != 0 && stored.Sequence != expected.Sequence) || stored.CiphertextBytes != expected.CiphertextBytes ||
+			stored.CiphertextDigest != expected.CiphertextDigest || !stored.ExpiresAt.Equal(expected.ExpiresAt) {
 			return ErrDeviceEnvelopeBrokerConflict
 		}
+		expected.Sequence = stored.Sequence
 		deleteErr := broker.Delete(ctx, key, stored.Sequence)
 		remaining, verifyErr := broker.Lookup(ctx, key)
 		if verifyErr != nil || remaining != nil || ctx.Err() != nil {
 			return errors.Join(ErrDeviceEnvelopeBrokerPending, deleteErr, verifyErr, ctx.Err())
 		}
 	}
-	if err := broker.ConfirmAbsent(ctx, key, row.ExpiresAt); err != nil {
+	if err := broker.ConfirmAbsent(ctx, key, expected); err != nil {
 		return errors.Join(ErrDeviceEnvelopeBrokerPending, err)
 	}
 	return ctx.Err()

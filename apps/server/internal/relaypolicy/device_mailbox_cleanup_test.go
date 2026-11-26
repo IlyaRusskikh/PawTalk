@@ -16,8 +16,8 @@ type deviceCleanupDelete struct {
 }
 
 type deviceCleanupAbsence struct {
-	key    string
-	expiry time.Time
+	key      string
+	expected BrokerFriendRequest
 }
 
 var errFixturePublicationUnsettled = errors.New("fixture publication can still complete")
@@ -34,8 +34,8 @@ type deviceCleanupBroker struct {
 	unsettled      map[string]bool
 }
 
-func (broker *deviceCleanupBroker) ConfirmAbsent(_ context.Context, key string, expiry time.Time) error {
-	broker.confirmed = append(broker.confirmed, deviceCleanupAbsence{key: key, expiry: expiry})
+func (broker *deviceCleanupBroker) ConfirmAbsent(_ context.Context, key string, expected BrokerFriendRequest) error {
+	broker.confirmed = append(broker.confirmed, deviceCleanupAbsence{key: key, expected: expected})
 	if _, exists := broker.records[key]; exists || broker.unsettled[key] {
 		return errFixturePublicationUnsettled
 	}
@@ -261,9 +261,16 @@ func TestDeviceMailboxCleanupWaitsForPublicationFenceAfterEmptyLookup(t *testing
 	if len(broker.deletes) != 1 || len(broker.confirmed) != 3 {
 		t.Fatal("successful retry issued an extra delete or missed the final fence confirmation")
 	}
-	for _, confirmation := range broker.confirmed {
-		if confirmation.key != key || !confirmation.expiry.Equal(row.ExpiresAt) {
-			t.Fatal("absence confirmation used a different key or changed the queue deadline")
+	// An absent, uncommitted publication has no known sequence. A matching
+	// payload observed and deleted in this call contributes its exact sequence.
+	for index, sequence := range []uint64{0, 41, 0} {
+		confirmation := broker.confirmed[index]
+		want := BrokerFriendRequest{Sequence: sequence, CiphertextBytes: row.CiphertextBytes,
+			CiphertextDigest: row.CiphertextDigest, ExpiresAt: row.ExpiresAt}
+		got := confirmation.expected
+		if confirmation.key != key || got.Sequence != want.Sequence || got.CiphertextBytes != want.CiphertextBytes ||
+			got.CiphertextDigest != want.CiphertextDigest || !got.ExpiresAt.Equal(want.ExpiresAt) {
+			t.Fatalf("absence confirmation %d used a different key or metadata: %+v, want %+v", index, got, want)
 		}
 	}
 }
