@@ -25,6 +25,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 var standalonePort = 18443
@@ -208,6 +210,18 @@ func rebindRoom(state *serverState, ip string) error {
 }
 
 func standalone(args []string) error {
+	if len(args) > 0 && args[0] == "relay-genesis-plan" {
+		if len(args) != 4 {
+			return errRelayServerAuthorityMismatch
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		head, err := planRelayGenesis(ctx, relaypolicy.FriendCodeScope{RelayID: args[1], GenerationID: args[2]}, args[3])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(head)
+	}
 	if len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		return errors.New("API 2 encryption is mandatory; manual E2EE options are unsupported")
 	}

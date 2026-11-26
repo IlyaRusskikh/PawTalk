@@ -38,6 +38,8 @@ _REQUEST_DOMAIN = 'pawtalk-relay-host-observation-request-v1'
 _RESPONSE_DOMAIN = 'pawtalk-relay-host-observation-response-v1'
 _TRANSITION_REQUEST_DOMAIN = 'pawtalk-relay-host-transition-request-v1'
 _TRANSITION_RESPONSE_DOMAIN = 'pawtalk-relay-host-transition-response-v1'
+_GENESIS_REQUEST_DOMAIN = 'pawtalk-relay-host-genesis-request-v1'
+_GENESIS_RESPONSE_DOMAIN = 'pawtalk-relay-host-genesis-response-v1'
 _BINDING_FIELDS = ('project', 'relayId', 'generation', 'runtimeId')
 _HOST_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'issuedAtMs', 'expiresAtMs', 'mac'}
 _OBSERVATION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'head'}
@@ -99,13 +101,13 @@ def _require_relay_host_mac(secret, domain, fields, mac, kind):
         raise ValueError(f'Invalid Relay {kind} request authentication')
 
 
-def _verify_relay_observation_request(binding, request, secret, now_ms):
+def _verify_relay_observation_request(binding, request, secret, now_ms, *, kind='observation', domain=_REQUEST_DOMAIN):
     scope, issued, expires = _relay_host_request_context(
-        binding, request, secret, now_ms, _OBSERVATION_REQUEST_FIELDS, 'observation')
+        binding, request, secret, now_ms, _OBSERVATION_REQUEST_FIELDS, kind)
     head = _relay_authority_head(request['head'])
     fields = (*scope, request['nonce'], str(head['revision']), head['operation'], head['digest'],
               str(issued), str(expires))
-    _require_relay_host_mac(secret, _REQUEST_DOMAIN, fields, request['mac'], 'observation')
+    _require_relay_host_mac(secret, domain, fields, request['mac'], kind)
     return scope, head, fields, expires - now_ms
 
 
@@ -184,7 +186,7 @@ def _read_relay_socket_request(connection, deadline):
     envelope = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
                           parse_constant=_reject_relay_socket_json_constant)
     if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
-            or envelope['operation'] not in ('observe', 'transition') or type(envelope['request']) is not dict):
+            or envelope['operation'] not in ('observe', 'transition', 'genesis') or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
     return envelope['operation'], envelope['request']
 
@@ -216,24 +218,33 @@ class RelayRecoveryAuthority:
             raise ValueError('Invalid Relay generation')
         initial = _relay_authority_head(initial_head)
         with lock(self.lock_file, timeout=5):
-            if read_relay_recovery_floor(self.directory) is not None:
-                raise ValueError('Relay recovery floor already exists')
-            installed = read_relay_installation(self.directory)
-            if installed is None or not isinstance(installed.get('project'), str):
-                raise ValueError('No managed Server installation for Relay provisioning')
-            if (read_relay_provisioning_marker(self.directory) is not None
-                    or installed.get('relayRecoveryActivated', False) is not False):
-                raise ValueError('Missing Relay recovery floor for an activated installation')
-            record = {
-                'schema': 2, 'project': installed['project'], 'minimumProtocol': minimum_protocol,
-                'authority': {'generation': generation, 'committed': initial, 'pending': None},
-            }
-            require_relay_recovery_artifact(record, installed, windows=WINDOWS)
-            # Persist the negative launch fence before creating the authority.
-            # An interrupted provision requires explicit recovery.
-            save(self.directory / RELAY_PROVISIONED_FILE, {'schema': 1, 'project': record['project']})
-            save(self.path, record)
-            return record['authority']
+            installed = self._unused_installation_locked()
+            return self._provision_locked(installed, generation, minimum_protocol, initial)
+
+    def _unused_installation_locked(self):
+        if read_relay_recovery_floor(self.directory) is not None:
+            raise ValueError('Relay recovery floor already exists')
+        installed = read_relay_installation(self.directory)
+        if installed is None or not isinstance(installed.get('project'), str):
+            raise ValueError('No managed Server installation for Relay provisioning')
+        if (read_relay_provisioning_marker(self.directory) is not None
+                or installed.get('relayRecoveryActivated', False) is not False):
+            raise ValueError('Missing Relay recovery floor for an activated installation')
+        return installed
+
+    def _provision_locked(self, installed, generation, minimum_protocol, initial, *, allow_genesis=False):
+        record = {
+            'schema': 2, 'project': installed['project'], 'minimumProtocol': minimum_protocol,
+            'authority': {'generation': generation, 'committed': initial, 'pending': None},
+        }
+        if allow_genesis:
+            record['authority']['genesisAvailable'] = True
+        require_relay_recovery_artifact(record, installed, windows=WINDOWS)
+        # Persist the negative launch fence before creating the authority.
+        # An interrupted provision requires explicit recovery.
+        save(self.directory / RELAY_PROVISIONED_FILE, {'schema': 1, 'project': record['project']})
+        save(self.path, record)
+        return record['authority']
 
     def snapshot(self, project, generation):
         return self._read(project, generation)['authority']
@@ -249,6 +260,8 @@ class RelayRecoveryAuthority:
 
     def _prepare_locked(self, record, current, proposed, *, require_live=None):
         authority = record['authority']
+        if authority.get('genesisAvailable') is True:
+            raise ValueError('Relay genesis has not been authorized')
         if authority['committed'] != current:
             raise ValueError('Relay authority checkpoint changed')
         if authority['pending'] is not None:
@@ -298,12 +311,41 @@ class RelayRecoveryAuthority:
             if _require_live is not None:
                 _require_live()
             authority = self._read(project, generation, require_artifact=True)['authority']
-            if authority['pending'] is not None or authority['committed'] != head:
+            if authority['pending'] is not None or authority['committed'] != head or authority.get('genesisAvailable') is True:
                 raise ValueError('Relay observation does not match the committed authority')
             mac = _relay_host_mac(secret, _RESPONSE_DOMAIN, fields)
             if _require_live is not None:
                 _require_live()
             _remaining_relay_host_window(deadline, 'observation')
+            return {'mac': mac}
+
+    def authorize_genesis_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None, _require_live=None):
+        """Durably spend the one-time authorization for installing the exact initial head."""
+        started = monotonic()
+        self._require_admin()
+        scope, head, fields, remaining_ms = _verify_relay_observation_request(
+            binding, request, secret, now_ms, kind='genesis', domain=_GENESIS_REQUEST_DOMAIN)
+        project, _, generation, _ = scope
+        deadline = started + remaining_ms / 1000
+        if _connection_deadline is not None:
+            deadline = min(deadline, _connection_deadline)
+        with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'genesis')):
+            _remaining_relay_host_window(deadline, 'genesis')
+            if _require_live is not None:
+                _require_live()
+            record = self._read(project, generation, require_artifact=True)
+            authority = record['authority']
+            if authority.get('genesisAvailable') is not True or authority['committed'] != head:
+                raise ValueError('Relay genesis authorization is unavailable for this head')
+            _remaining_relay_host_window(deadline, 'genesis')
+            if _require_live is not None:
+                _require_live()
+            del authority['genesisAvailable']
+            save(self.path, record)
+            mac = _relay_host_mac(secret, _GENESIS_RESPONSE_DOMAIN, fields)
+            if _require_live is not None:
+                _require_live()
+            _remaining_relay_host_window(deadline, 'genesis')
             return {'mac': mac}
 
     def transition_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None, _require_live=None):
@@ -347,7 +389,8 @@ class RelayRecoveryAuthority:
                 operation, request = _read_relay_socket_request(connection, deadline)
                 if _process is not None:
                     _process.require_live()
-                handler = self.observe_runtime if operation == 'observe' else self.transition_runtime
+                handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
+                           'genesis': self.authorize_genesis_runtime}[operation]
                 _remaining_relay_host_window(deadline, 'host exchange')
                 response = handler(binding, request, secret, time.time_ns() // 1_000_000, **options)
                 data = json.dumps(response, separators=(',', ':')).encode('utf-8')
@@ -460,13 +503,17 @@ class RelayRecoveryAuthority:
         if installed is None or installed.get('project') != project:
             raise ValueError('Relay recovery authority does not match the installed project')
         authority = record['authority']
-        if (set(authority) != {'generation', 'committed', 'pending'}
+        fields = {'generation', 'committed', 'pending'}
+        if (authority.keys() not in (fields, fields | {'genesisAvailable'})
                 or not isinstance(authority['generation'], str)
                 or not re.fullmatch(r'[a-f0-9]{64}', authority['generation'])):
             raise ValueError('Invalid Relay recovery authority')
         if record['project'] != project or authority['generation'] != generation:
             raise ValueError('Relay recovery authority belongs to a different installation or generation')
         committed = _relay_authority_head(authority['committed'])
+        if ('genesisAvailable' in authority and (authority['genesisAvailable'] is not True
+                or committed['revision'] != 1 or authority['pending'] is not None)):
+            raise ValueError('Invalid Relay genesis authorization state')
         if authority['pending'] is not None:
             _require_relay_successor(committed, _relay_authority_head(authority['pending']))
         if require_artifact:
@@ -503,6 +550,31 @@ class Controller:
     def config(self):
         return read_config(self.etc/'config.env')
 
+    def provision_relay_authority(self, relay_id, generation):
+        """Record the initial head derived by the current verified Server, without activating it."""
+        self.relay_recovery._require_admin()
+        if (sys.platform != 'linux' or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}')
+                or not _relay_observation_matches(generation, r'[a-f0-9]{64}')):
+            raise ValueError('Invalid managed Linux Relay identity or generation')
+        with lock(self.relay_recovery.lock_file, timeout=5):
+            installed = self.relay_recovery._unused_installation_locked()
+            qualification = {'schema': 1, 'project': installed['project'], 'minimumProtocol': 2}
+            require_relay_recovery_artifact(qualification, installed, windows=False)
+            operation = secrets.token_hex(32)
+            # This read-only exec only derives the Server head and never calls the host authority.
+            wire = self.runtime.relay_genesis_plan(installed, self.config(), relay_id, generation, operation)
+            if not isinstance(wire, bytes) or not 1 <= len(wire) <= _RELAY_HOST_SOCKET_LIMIT:
+                raise ValueError('Invalid Relay genesis plan')
+            try:
+                decoded = json.loads(wire.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                                     parse_constant=_reject_relay_socket_json_constant)
+                initial = _relay_authority_head(decoded)
+            except (ValueError, RecursionError):
+                raise ValueError('Invalid Relay genesis plan') from None
+            if initial['revision'] != 1 or initial['operation'] != operation:
+                raise ValueError('Relay genesis plan does not match the requested operation')
+            return self.relay_recovery._provision_locked(installed, generation, 2, initial, allow_genesis=True)
+
     def serve_relay_authority(self, runtime_root, relay_id):
         """Run one supervised Relay launch. A successor requires a fresh invocation."""
         self.relay_recovery._require_admin()
@@ -524,7 +596,9 @@ class Controller:
                 binding = {'project': state['project'], 'relayId': relay_id, 'generation': generation,
                            'runtimeId': secrets.token_hex(16)}
                 config = self.config()
-                self.runtime.start_relay(state, config, run_directory, binding)
+                committed = authority['committed']
+                bootstrap = {'genesis_operation': committed['operation']} if authority.get('genesisAvailable') is True else {}
+                self.runtime.start_relay(state, config, run_directory, binding, **bootstrap)
             with self.runtime.relay_process(state, config, run_directory) as process:
                 self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
 

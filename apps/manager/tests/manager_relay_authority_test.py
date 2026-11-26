@@ -35,9 +35,9 @@ def socket_frame(payload):
     return struct.pack('>I', len(payload)) + payload
 
 
-def observation_mac(secret, kind, request):
+def observation_mac(secret, kind, request, *, protocol='observation'):
     head = request['head']
-    fields = (f'pawtalk-relay-host-observation-{kind}-v1', request['project'], request['relayId'],
+    fields = (f'pawtalk-relay-host-{protocol}-{kind}-v1', request['project'], request['relayId'],
               request['generation'], request['runtimeId'], request['nonce'], str(head['revision']),
               head['operation'], head['digest'], str(request['issuedAtMs']), str(request['expiresAtMs']))
     return fixture_mac(secret, fields)
@@ -430,20 +430,23 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
 
     @requires_linux_root
     def test_supervised_relay_launch_releases_operation_lock_and_rotates_credentials(self):
-        self.provision()
+        relay_id = 'c' * 64
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(controller.secrets, 'token_hex', return_value=self.first['operation']),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', return_value=json.dumps(self.first).encode())):
+            self.manager.provision_relay_authority(relay_id, self.generation)
         runtime_root = self.root / 'run'
         runtime_root.mkdir(mode=0o700)
         launches = []
         served = []
         process = object()
-        relay_id = 'c' * 64
 
-        def start(state, config, run_directory, binding):
+        def start(state, config, run_directory, binding, **bootstrap):
             self.assertEqual(state['project'], self.project)
             self.assertEqual(binding['generation'], self.generation)
             self.assertEqual(binding['relayId'], relay_id)
             self.assertTrue((run_directory / 'authority.sock').is_socket())
-            launches.append((run_directory, dict(binding), (run_directory / 'runtime.key').read_bytes()))
+            launches.append((run_directory, dict(binding), (run_directory / 'runtime.key').read_bytes(), bootstrap))
 
         @contextmanager
         def pin(state, config, run_directory):
@@ -460,6 +463,11 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             # A callback must be able to take the authority lock after launch.
             with controller.lock(self.authority.lock_file, timeout=0.25):
                 served.append(binding['runtimeId'])
+            if len(served) == 1:
+                request = dict(binding, head=self.first, nonce='9' * 64, issuedAtMs=1000, expiresAtMs=6000)
+                request['mac'] = observation_mac(secret, 'request', request, protocol='genesis')
+                self.assertEqual(self.authority.authorize_genesis_runtime(binding, request, secret, 1000),
+                                 {'mac': observation_mac(secret, 'response', request, protocol='genesis')})
 
         with patch.object(self.manager, 'config', return_value={}), patch.object(
                 self.manager.runtime, 'start_relay', side_effect=start, create=True) as started, patch.object(
@@ -472,7 +480,13 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'pending Relay checkpoint'):
                 self.manager.serve_relay_authority(runtime_root, relay_id)
             self.assertEqual(started.call_count, 2)
-        self.assertEqual(len(set(served)), 2)
+            self.authority.finalize(self.project, self.generation, self.next)
+            self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.assertEqual(started.call_count, 3)
+        self.assertEqual(len(set(served)), 3)
+        self.assertEqual([launch[3] for launch in launches], [
+            {'genesis_operation': self.first['operation']}, {}, {},
+        ])
         self.assertNotEqual(launches[0][0], launches[1][0])
         self.assertNotEqual(launches[0][2], launches[1][2])
         self.assertEqual(list(runtime_root.iterdir()), [])
@@ -673,6 +687,158 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'already exists'):
             self.provision()
         self.assertEqual(self.authority.path.read_bytes(), original)
+
+    @requires_linux_root
+    def test_genesis_provision_reads_exact_plan_under_lock_then_creates_only_host_records(self):
+        relay_id = 'c' * 64
+        config = {'PAWTALK_PUBLIC_IP': '203.0.113.10'}
+        marker = self.manager.directory / release.RELAY_PROVISIONED_FILE
+        initial = dict(self.first, operation='d' * 64)
+        installed = self.manager.state_file.read_bytes()
+        order = []
+
+        def plan(state, current_config, relay, generation, operation):
+            self.assertEqual((state, current_config, relay, generation, operation),
+                             (self.installed, config, relay_id, self.generation, initial['operation']))
+            self.assertFalse(marker.exists())
+            self.assertFalse(self.authority.path.exists())
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with controller.lock(self.authority.lock_file, timeout=0):
+                    self.fail('planning ran without holding the host operation lock')
+            order.append('plan')
+            return json.dumps(initial).encode()
+
+        def write(path, value):
+            order.append(path.name)
+            save(path, value)
+
+        with (patch.object(self.manager, 'config', return_value=config),
+              patch.object(controller.secrets, 'token_hex', return_value=initial['operation']) as operation,
+              patch.object(controller, 'save', side_effect=write),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', side_effect=plan) as planner,
+              patch.object(self.manager.runtime, 'start_relay') as launch):
+            result = self.manager.provision_relay_authority(relay_id, self.generation)
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                self.manager.provision_relay_authority(relay_id, self.generation)
+            planner.assert_called_once()
+            operation.assert_called_once_with(32)
+            launch.assert_not_called()
+        self.assertEqual(order, ['plan', release.RELAY_PROVISIONED_FILE, release.FLOOR_FILE])
+        self.assertEqual(result, {'generation': self.generation, 'committed': initial, 'pending': None,
+                                  'genesisAvailable': True})
+        self.assertEqual(self.snapshot(), result)
+        self.assertEqual(self.manager.state_file.read_bytes(), installed)
+
+    @requires_linux_root
+    def test_genesis_provision_rejects_invalid_plan_or_failed_command_without_host_files(self):
+        relay_id = 'c' * 64
+        initial = dict(self.first, operation='d' * 64)
+        invalid = (b'', b'\xff', b' ' * 4097, b'[]', json.dumps(dict(initial, revision=True)).encode(),
+                   json.dumps(dict(initial, revision=2)).encode(), json.dumps(dict(initial, operation='e' * 64)).encode(),
+                   json.dumps(dict(initial, digest='Z' * 64)).encode(), json.dumps(dict(initial, extra='ignored')).encode(),
+                   b'{"revision":1,"revision":1,"operation":"' + initial['operation'].encode() +
+                   b'","digest":"' + initial['digest'].encode() + b'"}')
+        marker = self.manager.directory / release.RELAY_PROVISIONED_FILE
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(controller.secrets, 'token_hex', return_value=initial['operation']),
+              patch.object(self.manager.runtime, 'relay_genesis_plan') as plan):
+            for output in invalid:
+                plan.return_value = output
+                with self.assertRaisesRegex(ValueError, 'genesis plan'):
+                    self.manager.provision_relay_authority(relay_id, self.generation)
+                self.assertFalse(self.authority.path.exists())
+                self.assertFalse(marker.exists())
+            plan.side_effect = RuntimeError('fixture command failed')
+            with self.assertRaisesRegex(RuntimeError, 'fixture command failed'):
+                self.manager.provision_relay_authority(relay_id, self.generation)
+        self.assertFalse(self.authority.path.exists())
+        self.assertFalse(marker.exists())
+
+    @requires_linux_root
+    def test_genesis_provision_denies_unqualified_or_previously_active_installation_before_plan(self):
+        relay_id = 'c' * 64
+        with patch.object(self.manager.runtime, 'relay_genesis_plan') as plan:
+            with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
+                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                    self.manager.provision_relay_authority(relay_id, self.generation)
+            with patch.object(controller, 'admin', return_value=False), self.assertRaises(PermissionError):
+                self.manager.provision_relay_authority(relay_id, self.generation)
+            for relay, generation in (('c' * 32, self.generation), (relay_id, 'G' * 64)):
+                with self.assertRaisesRegex(ValueError, 'identity or generation'):
+                    self.manager.provision_relay_authority(relay, generation)
+            marker = self.manager.directory / release.RELAY_PROVISIONED_FILE
+            save(marker, {'schema': 1, 'project': self.project})
+            with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                self.manager.provision_relay_authority(relay_id, self.generation)
+            plan.assert_not_called()
+            self.assertFalse(self.authority.path.exists())
+
+    def genesis_request(self, head=None, **changes):
+        binding, request, secret = self.observation_request(head, **changes)
+        request['mac'] = observation_mac(secret, 'request', request, protocol='genesis')
+        return binding, request, secret
+
+    def explicit_genesis_fixture(self):
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(controller.secrets, 'token_hex', return_value=self.first['operation']),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', return_value=json.dumps(self.first).encode())):
+            self.manager.provision_relay_authority('a' * 64, self.generation)
+
+    @requires_linux_root
+    def test_genesis_authorization_is_exact_single_use_and_separate_from_observation(self):
+        self.explicit_genesis_fixture()
+        binding, ordinary, secret = self.observation_request()
+        _, wrong_head, _ = self.genesis_request(dict(self.first, digest='a' * 64))
+        for denied in (ordinary, wrong_head):
+            with self.assertRaises(ValueError):
+                self.authority.authorize_genesis_runtime(binding, denied, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'committed authority'):
+            self.authority.observe_runtime(binding, ordinary, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'genesis has not been authorized'):
+            self.apply_transition('prepare')
+        self.assertIs(self.snapshot()['genesisAvailable'], True)
+
+        now = time.time_ns() // 1_000_000
+        _, request, _ = self.genesis_request(issuedAtMs=now, expiresAtMs=now + 5000)
+        wire = socket_frame(json.dumps({'operation': 'genesis', 'request': request}).encode())
+        response = self.exchange_runtime_socket(wire, binding, secret)
+        self.assertGreater(len(response), 4)
+        self.assertEqual(struct.unpack('>I', response[:4])[0], len(response) - 4)
+        self.assertEqual(json.loads(response[4:]), {'mac': observation_mac(secret, 'response', request, protocol='genesis')})
+        self.assertNotIn('genesisAvailable', self.snapshot())
+        self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
+        self.assertEqual(self.authority.observe_runtime(binding, ordinary, secret, 1000),
+                         {'mac': observation_mac(secret, 'response', ordinary)})
+
+    @requires_linux_root
+    def test_genesis_authorization_does_not_reissue_after_ambiguous_host_save(self):
+        self.explicit_genesis_fixture()
+        binding, request, secret = self.genesis_request()
+
+        def save_then_error(path, record):
+            save(path, record)
+            raise OSError('synthetic reply lost after durable consume')
+
+        with patch.object(controller, 'save', side_effect=save_then_error):
+            with self.assertRaisesRegex(OSError, 'durable consume'):
+                self.authority.authorize_genesis_runtime(binding, request, secret, 1000)
+        self.assertNotIn('genesisAvailable', self.snapshot())
+        _, retry, _ = self.genesis_request(nonce='7' * 64)
+        with self.assertRaisesRegex(ValueError, 'genesis authorization is unavailable'):
+            self.authority.authorize_genesis_runtime(binding, retry, secret, 1000)
+
+    def test_genesis_authorization_raw_floor_has_no_bootstrap_and_invalid_flags_deny(self):
+        self.provision()
+        binding, request, secret = self.genesis_request()
+        with self.assertRaisesRegex(ValueError, 'genesis authorization is unavailable'):
+            self.authority.authorize_genesis_runtime(binding, request, secret, 1000)
+        record = json.loads(self.authority.path.read_text())
+        for committed, pending, flag in ((self.first, None, False), (self.first, None, 1),
+                                         (self.next, None, True), (self.first, self.next, True)):
+            record['authority'].update(committed=committed, pending=pending, genesisAvailable=flag)
+            save(self.authority.path, record)
+            with self.assertRaisesRegex(ValueError, 'genesis authorization state'):
+                self.snapshot()
 
     def test_provision_denies_unknown_artifact_or_missing_anchor_after_activation(self):
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):

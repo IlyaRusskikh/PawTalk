@@ -33,6 +33,10 @@ func (transport relayHostUnixTransport) observe(ctx context.Context, request rel
 	return transport.exchange(ctx, "observe", request)
 }
 
+func (transport relayHostUnixTransport) genesis(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+	return transport.exchange(ctx, "genesis", request)
+}
+
 func (transport relayHostUnixTransport) transition(ctx context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
 	return transport.exchange(ctx, "transition", request)
 }

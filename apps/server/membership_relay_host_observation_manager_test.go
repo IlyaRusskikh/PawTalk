@@ -58,18 +58,31 @@ authority = manager.relay_recovery
 
 with patch.object(controller, 'admin', return_value=True), patch.object(
         release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 2}, 'windows': {windows: 2}}):
-    if phase in ('clean', 'pending', 'advanced', 'provision'):
+    if phase in ('clean', 'pending', 'advanced', 'provision', 'genesis-provision'):
         manager.directory.mkdir(parents=True, exist_ok=True)
         save(manager.state_file, {'project': scope['project'], 'image': release.IMAGE + '@' + digest,
             'windows': {'sha256': windows}})
-        state = authority.provision(scope['generation'], 2, fixture['initial'])
+        if phase != 'genesis-provision':
+            state = authority.provision(scope['generation'], 2, fixture['initial'])
+        elif sys.platform == 'linux':
+            initial = fixture['initial']
+            with patch.object(manager, 'config', return_value={}), patch.object(
+                    manager.runtime, 'relay_genesis_plan', return_value=json.dumps(initial).encode()), patch.object(
+                        controller.secrets, 'token_hex', return_value=initial['operation']):
+                state = manager.provision_relay_authority(scope['relayId'], scope['generation'])
+        else:
+            with controller.lock(authority.lock_file, timeout=5):
+                installed = authority._unused_installation_locked()
+                state = authority._provision_locked(installed, scope['generation'], 2, fixture['initial'], allow_genesis=True)
     if phase in ('pending', 'advanced', 'prepare'):
         state = authority.prepare(scope['project'], scope['generation'], fixture['initial'], fixture['next'])
     if phase in ('advanced', 'finalize'):
         state = authority.finalize(scope['project'], scope['generation'], fixture['next'])
-    if phase in ('clean', 'pending', 'advanced', 'observe', 'transition'):
+    if phase in ('clean', 'pending', 'advanced', 'observe', 'transition', 'genesis'):
         try:
-            exchange = authority.transition_runtime if phase == 'transition' else authority.observe_runtime
+            exchange = {'transition': authority.transition_runtime, 'observe': authority.observe_runtime}.get(phase, authority.observe_runtime)
+            if phase == 'genesis':
+                exchange = authority.authorize_genesis_runtime
             proof = exchange(scope, fixture['request'], bytes.fromhex(fixture['key']), fixture['nowMs'])
         except (ValueError, PermissionError):
             print(json.dumps({'denied': True}))
@@ -428,4 +441,64 @@ func TestRelayAuthorityTransitionMatchesRealManager(t *testing.T) {
 			t.Fatalf("fresh Manager proof authorized earlier SQLite backup: %v", err)
 		}
 	})
+}
+
+func TestRelayGenesisInstallsOnlyAfterRealManagerProvision(t *testing.T) {
+	executable, source := relayManagerPython(t)
+	directory := t.TempDir()
+	fixture := newRelaySessionTestFixture(t)
+	binding := fixture.runtime(t, nil).hostBinding("pawtalk-123456789abc")
+	scope := fixture.scope
+	authority := startupRelayAuthority(fixture.store, binding)
+	operation := strings.Repeat("b", 64)
+	ctx := t.Context()
+	genesis, err := planRelayGenesis(ctx, scope, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := func() time.Time { return fixture.now }
+	secret := [32]byte{7, 8, 9}
+	exchange := func(phase string) exchangeRelayHostObservation {
+		return func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+			found, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+				map[string]any{"binding": binding, "phase": phase, "request": request,
+					"key": hex.EncodeToString(secret[:]), "nowMs": fixture.now.UnixMilli()})
+			if err == nil && found.Denied {
+				err = errRelayHostObservationDenied
+			}
+			return found.relayHostObservationResponse, err
+		}
+	}
+	initialize := func() error {
+		return verifyOrInitializeRelayStartup(ctx, fixture.store, binding, operation, secret, clock, exchange("observe"), exchange("genesis"))
+	}
+	if err := initialize(); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("empty host must not authorize genesis: %v", err)
+	}
+	if exists, err := authority.hasRelayGenesis(ctx); err != nil || exists {
+		t.Fatalf("denied initialization wrote a checkpoint: %v, %v", exists, err)
+	}
+	prepared, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+		map[string]any{"binding": binding, "phase": "genesis-provision", "initial": genesis})
+	if err != nil || prepared.Committed != genesis || prepared.Pending != nil {
+		t.Fatalf("real Manager failed to install the initial checkpoint: %+v, %v", prepared, err)
+	}
+	if err := initialize(); err != nil {
+		t.Fatalf("install genesis after host provisioning: %v", err)
+	}
+	if err := initialize(); err != nil {
+		t.Fatalf("retry the confirmed genesis: %v", err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, authority, genesis, nil)
+	expectRelayAuthorityGrantCount(t, fixture, 0)
+
+	restored := newRelaySessionTestFixture(t)
+	if err := verifyOrInitializeRelayStartup(ctx, restored.store, binding, operation, secret,
+		clock, exchange("observe"), exchange("genesis")); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("restoring an empty Server must not reissue the consumed permit: %v", err)
+	}
+	restoredAuthority := startupRelayAuthority(restored.store, binding)
+	if exists, err := restoredAuthority.hasRelayGenesis(ctx); err != nil || exists {
+		t.Fatalf("restored empty Server received authority: %v, %v", exists, err)
+	}
 }

@@ -164,6 +164,31 @@ class Runtime:
         container = self.container(state, config)['Id']
         return run(['docker', 'exec', container, '/pawtalk', 'serve', *args])
 
+    def relay_genesis_plan(self, state, config, relay_id, generation, operation):
+        """Read the genesis plan from the exact qualified running Server container."""
+        if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
+            raise ValueError('Relay genesis planning requires the local host Manager')
+        if any(not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value)
+               for value in (relay_id, generation, operation)):
+            raise ValueError('Invalid Relay genesis identity or operation')
+        image = self.pinned_image(state)
+        qualification = {'schema': 1, 'project': state['project'], 'minimumProtocol': 2}
+        require_relay_recovery_artifact(qualification, state, windows=False)
+        self.check_volume(state)
+        image_id = run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image]).decode().strip()
+        if not DIGEST.fullmatch(image_id):
+            raise ValueError('Unverified Relay Server image')
+        info = self.container(state, config)
+        container_id = info.get('Id')
+        current = info.get('State') or {}
+        data = [entry for entry in info.get('Mounts') or [] if entry.get('Destination') == '/data']
+        if (not isinstance(container_id, str) or not re.fullmatch(r'[a-f0-9]{64}', container_id)
+                or info.get('Image') != image_id or current.get('Running') is not True
+                or current.get('Restarting') is not False or current.get('Paused') is not False
+                or len(data) != 1 or data[0].get('Type') != 'volume' or data[0].get('Name') != state['volume']):
+            raise ValueError('Running Server does not match the qualified managed image and volume')
+        return run(['docker', 'exec', container_id, '/pawtalk', 'serve', 'relay-genesis-plan', relay_id, generation, operation])
+
     def migration_command(self,state,config,*args,archive=None):
         self.check_volume(state)
         volume = 'type=volume,source='+state['volume']+',target=/data'
@@ -298,7 +323,7 @@ class Runtime:
         self._check_managed_start(state, config)
         self.compose(state,config,'up','-d','--no-deps','server')
 
-    def start_relay(self, state, config, run_directory, binding):
+    def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None):
         """Recreate the managed Server with one host-owned Relay runtime mount."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay Compose launch requires the local host Manager')
@@ -312,10 +337,24 @@ class Runtime:
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
             raise ValueError('Missing matching Relay recovery authority')
         require_relay_recovery_artifact(floor, state, windows=False)
+        if genesis_operation is not None:
+            authority = floor['authority']
+            committed = authority.get('committed')
+            if (not isinstance(genesis_operation, str) or not re.fullmatch(r'[a-f0-9]{64}', genesis_operation)
+                    or authority.keys() != {'generation', 'committed', 'pending', 'genesisAvailable'}
+                    or authority['genesisAvailable'] is not True or authority['pending'] is not None
+                    or not isinstance(committed, dict) or committed.keys() != {'revision', 'operation', 'digest'}
+                    or type(committed['revision']) is not int or committed['revision'] != 1
+                    or committed['operation'] != genesis_operation or not isinstance(committed['digest'], str)
+                    or not re.fullmatch(r'[a-f0-9]{64}', committed['digest'])):
+                raise ValueError('Relay genesis operation does not match the committed host authority')
         path = _relay_runtime_directory(run_directory)
         binding_json = json.dumps({field: binding[field] for field in _RELAY_BINDING_PATTERNS}, separators=(',', ':'))
+        environment = {'PAWTALK_RELAY_HOST_BINDING': binding_json}
+        if genesis_operation is not None:
+            environment['PAWTALK_RELAY_GENESIS_OPERATION'] = genesis_operation
         override = {'services': {'server': {
-            'environment': {'PAWTALK_RELAY_HOST_BINDING': binding_json},
+            'environment': environment,
             'volumes': [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
                          'read_only': True, 'bind': {'create_host_path': False}}],
         }}}

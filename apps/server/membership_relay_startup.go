@@ -30,8 +30,7 @@ func verifyRelayStartupAuthority(ctx context.Context, store *membershipStore, bi
 	if store == nil || !binding.valid() {
 		return errRelayHostObservationDenied
 	}
-	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	authority := startupRelayAuthority(store, binding)
 	if !authority.valid() {
 		return errRelayHostObservationDenied
 	}
@@ -47,10 +46,15 @@ func verifyRelayStartupAuthority(ctx context.Context, store *membershipStore, bi
 	if err != nil {
 		return err
 	}
-	if !proof.matches(binding, scope, current, clock()) {
+	if !proof.matches(binding, authority.scope, current, clock()) {
 		return errRelayHostObservationDenied
 	}
 	return nil
+}
+
+func startupRelayAuthority(store *membershipStore, binding relayHostBinding) relayAuthorityDatabase {
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	return relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
 }
 
 func (authority relayAuthorityDatabase) readStartupHead(ctx context.Context) (relayHostAuthorityHead, error) {
@@ -70,7 +74,8 @@ func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipSt
 		return func() {}
 	}
 	binding, err := parseRelayStartupBinding(raw)
-	if err != nil {
+	operation := os.Getenv(relayStartupGenesisEnv)
+	if err != nil || (operation != "" && !validHexID(operation, 64)) {
 		log.Print("DM Relay startup authority is unavailable.")
 		return func() {}
 	}
@@ -82,7 +87,7 @@ func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipSt
 		retry := time.NewTicker(250 * time.Millisecond)
 		defer retry.Stop()
 		for checkCtx.Err() == nil {
-			if err := verifyConfiguredStandaloneRelayAuthority(checkCtx, store, binding); err == nil {
+			if err := verifyConfiguredStandaloneRelayAuthority(checkCtx, store, binding, operation); err == nil {
 				log.Print("DM Relay startup authority verified.")
 				return
 			}

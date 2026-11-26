@@ -261,6 +261,78 @@ class RecoveryFloorTests(unittest.TestCase):
                     compose.start_relay(self.state, {}, directory, binding)
                 self.assertNotIn('credential fixture', str(error.exception))
 
+    @requires_linux_root
+    def test_relay_genesis_plan_uses_exact_active_owned_container_and_only_read_command(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        image_id = 'sha256:' + '6' * 64
+        container_id = '5' * 64
+        relay, generation, operation = 'a' * 64, 'b' * 64, 'c' * 64
+        plan = json.dumps({'revision': 1, 'operation': operation, 'digest': 'd' * 64}).encode()
+        owned_volume = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
+        info = {
+            'Id': container_id, 'Image': image_id,
+            'Config': {'Labels': {'io.pawtalk.managed': 'compose-v1', 'com.docker.compose.project': self.project}},
+            'State': {'Running': True, 'Paused': False, 'Restarting': False},
+            'Mounts': [{'Destination': '/data', 'Type': 'volume', 'Name': self.state['volume']}],
+        }
+        with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 2}, 'windows': {}}),
+              patch.object(compose, 'compose', return_value=(container_id + '\n').encode()) as lookup,
+              patch.object(runtime, 'run', side_effect=[owned_volume, image_id.encode(), json.dumps([info]).encode(), plan]) as docker):
+            self.assertEqual(compose.relay_genesis_plan(self.state, {}, relay, generation, operation), plan)
+        lookup.assert_called_once_with(self.state, {}, 'ps', '-a', '-q', 'server')
+        self.assertEqual([call.args[0] for call in docker.call_args_list], [
+            ['docker', 'volume', 'inspect', self.state['volume']],
+            ['docker', 'image', 'inspect', '--format', '{{.Id}}', self.state['image']],
+            ['docker', 'inspect', container_id],
+            ['docker', 'exec', container_id, '/pawtalk', 'serve', 'relay-genesis-plan', relay, generation, operation],
+        ])
+
+    @requires_linux_root
+    def test_relay_genesis_plan_denies_unqualified_or_wrong_live_container_before_exec(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        image_id = 'sha256:' + '6' * 64
+        container_id = '5' * 64
+        info = {'Id': container_id, 'Image': image_id, 'State': {'Running': True, 'Paused': False, 'Restarting': False},
+                'Mounts': [{'Destination': '/data', 'Type': 'volume', 'Name': self.state['volume']}]}
+        scope = ('a' * 64, 'b' * 64, 'c' * 64)
+        with patch.object(runtime, 'run') as docker:
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                compose.relay_genesis_plan(self.state, {}, *scope)
+            docker.assert_not_called()
+        for changed in (dict(info, Image='sha256:' + '7' * 64), dict(info, State=dict(info['State'], Running=False)),
+                        dict(info, State=dict(info['State'], Restarting=True)), dict(info, Mounts=[]),
+                        dict(info, Mounts=[dict(info['Mounts'][0], Name='another')])):
+            with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 2}, 'windows': {}}),
+                  patch.object(compose, 'check_volume'), patch.object(compose, 'container', return_value=changed),
+                  patch.object(runtime, 'run', return_value=image_id.encode()) as docker):
+                with self.assertRaisesRegex(ValueError, 'qualified managed image and volume'):
+                    compose.relay_genesis_plan(self.state, {}, *scope)
+                docker.assert_called_once_with(['docker', 'image', 'inspect', '--format', '{{.Id}}', self.state['image']])
+
+    @requires_linux_root
+    def test_relay_start_genesis_option_requires_unspent_exact_host_floor(self):
+        with self.relay_launch_fixture() as (compose, directory, binding, _secret):
+            floor = json.loads(self.floor.read_text())
+            initial = floor['authority']['committed']
+            operation = initial['operation']
+            with (patch.object(compose, '_check_managed_start') as preflight,
+                  patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container')):
+                for authority in (dict(floor['authority']), dict(floor['authority'], genesisAvailable=False),
+                                  dict(floor['authority'], genesisAvailable=True, committed=dict(initial, revision=2)),
+                                  dict(floor['authority'], genesisAvailable=True, pending=dict(initial, revision=2)),
+                                  dict(floor['authority'], genesisAvailable=True, committed=dict(initial, operation='f' * 64))):
+                    self.floor.write_text(json.dumps(dict(floor, authority=authority)), encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'genesis operation'):
+                        compose.start_relay(self.state, {}, directory, binding, genesis_operation=operation)
+                preflight.assert_not_called()
+                launch.assert_not_called()
+                self.floor.write_text(json.dumps(dict(floor, authority=dict(floor['authority'], genesisAvailable=True))),
+                                      encoding='utf-8')
+                compose.start_relay(self.state, {}, directory, binding, genesis_operation=operation)
+                override = json.loads(launch.call_args.kwargs['_override'])
+                self.assertEqual(override['services']['server']['environment']['PAWTALK_RELAY_GENESIS_OPERATION'], operation)
+
     def test_stock_start_keeps_owned_room_preflight_and_unmodified_compose_command(self):
         compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
         with (patch.object(compose, 'check_volume') as check, patch.object(compose, 'container') as inspect,

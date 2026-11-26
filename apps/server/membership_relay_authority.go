@@ -148,12 +148,12 @@ func (authority relayAuthorityDatabase) installGenesis(ctx context.Context, tx *
 			SELECT 1 FROM relay_admission_grants
 			UNION ALL SELECT 1 FROM relay_community_memberships
 			UNION ALL SELECT 1 FROM relay_membership_revocations
-			UNION ALL SELECT 1 FROM relay_friend_codes WHERE relay_id=? AND generation_id=?
-			UNION ALL SELECT 1 FROM relay_friend_code_uses WHERE relay_id=? AND generation_id=?
-			UNION ALL SELECT 1 FROM relay_session_rosters WHERE relay_id=? AND generation_id=?
-		)`, authority.scope.RelayID, authority.scope.GenerationID,
-		authority.scope.RelayID, authority.scope.GenerationID,
-		authority.scope.RelayID, authority.scope.GenerationID).Scan(&existingAuthority)
+			UNION ALL SELECT 1 FROM relay_friend_codes
+			UNION ALL SELECT 1 FROM relay_friend_code_uses
+			UNION ALL SELECT 1 FROM relay_friend_request_reservations
+			UNION ALL SELECT 1 FROM relay_friend_request_publications
+			UNION ALL SELECT 1 FROM relay_session_rosters
+		)`).Scan(&existingAuthority)
 	if err != nil {
 		return err
 	}

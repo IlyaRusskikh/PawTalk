@@ -112,6 +112,22 @@ type exchangeRelayHostObservation func(context.Context, relayHostObservationRequ
 // secret. A unique request challenges the live Manager each time.
 func queryRelayHostObservation(ctx context.Context, binding relayHostBinding, head relayHostAuthorityHead,
 	secret [32]byte, clock func() time.Time, exchange exchangeRelayHostObservation) (verifiedRelayHostObservation, error) {
+	return queryRelayHostProof(ctx, binding, head, secret, clock, exchange,
+		"pawtalk-relay-host-observation-request-v1", "pawtalk-relay-host-observation-response-v1")
+}
+
+func queryRelayHostGenesis(ctx context.Context, binding relayHostBinding, head relayHostAuthorityHead,
+	secret [32]byte, clock func() time.Time, exchange exchangeRelayHostObservation) (verifiedRelayHostObservation, error) {
+	if head.Revision != 1 {
+		return verifiedRelayHostObservation{}, errRelayHostObservationDenied
+	}
+	return queryRelayHostProof(ctx, binding, head, secret, clock, exchange,
+		"pawtalk-relay-host-genesis-request-v1", "pawtalk-relay-host-genesis-response-v1")
+}
+
+func queryRelayHostProof(ctx context.Context, binding relayHostBinding, head relayHostAuthorityHead,
+	secret [32]byte, clock func() time.Time, exchange exchangeRelayHostObservation,
+	requestDomain, responseDomain string) (verifiedRelayHostObservation, error) {
 	if !binding.valid() || !head.valid() || secret == [32]byte{} || clock == nil || exchange == nil || ctx.Err() != nil {
 		return verifiedRelayHostObservation{}, errRelayHostObservationDenied
 	}
@@ -126,7 +142,7 @@ func queryRelayHostObservation(ctx context.Context, binding relayHostBinding, he
 	}
 	request := relayHostObservationRequest{relayHostBinding: binding, Nonce: nonce, Head: head,
 		IssuedAtMS: nowMS, ExpiresAtMS: nowMS + relayHostObservationMaxMillis}
-	mac, err := request.mac(secret, "pawtalk-relay-host-observation-request-v1")
+	mac, err := request.mac(secret, requestDomain)
 	if err != nil {
 		return verifiedRelayHostObservation{}, err
 	}
@@ -144,7 +160,7 @@ func queryRelayHostObservation(ctx context.Context, binding relayHostBinding, he
 	if err != nil {
 		return verifiedRelayHostObservation{}, errRelayHostObservationDenied
 	}
-	expected, err := request.mac(secret, "pawtalk-relay-host-observation-response-v1")
+	expected, err := request.mac(secret, responseDomain)
 	if err != nil || !hmac.Equal(proof, expected) {
 		return verifiedRelayHostObservation{}, errRelayHostObservationDenied
 	}
