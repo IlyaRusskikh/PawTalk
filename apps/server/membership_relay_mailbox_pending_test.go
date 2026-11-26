@@ -9,7 +9,7 @@ import (
 )
 
 func TestRelayInboxCursorBindingAndExpiry(t *testing.T) {
-	var cursors relayInboxCursors
+	var cursors relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
 	scope := relayInboxScope([32]byte{1}, "credential")
 	key := relaypolicy.DeviceEnvelopeKey{SenderID: "sender", SenderDeviceID: "sender-device", EnvelopeID: "envelope"}
 	token, err := cursors.issue(scope, key)
@@ -25,6 +25,10 @@ func TestRelayInboxCursorBindingAndExpiry(t *testing.T) {
 	}
 	if got, err := cursors.resolve(&token, scope); err != nil || got != key {
 		t.Fatal("valid cursor did not resolve")
+	}
+	var friendCursors relayInboxCursors[relaypolicy.FriendRequestInboxKey]
+	if _, err := friendCursors.resolve(&token, scope); !errors.Is(err, errRelaySessionDenied) {
+		t.Fatal("direct mailbox cursor resolved in the Friends request queue")
 	}
 	repeated, err := cursors.issue(scope, key)
 	if err != nil || repeated != token {

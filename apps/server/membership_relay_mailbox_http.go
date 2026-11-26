@@ -24,9 +24,10 @@ const (
 )
 
 type relayMailboxHTTPHandler struct {
-	mailbox      relayDeviceMailbox
-	slots        chan struct{}
-	inboxCursors relayInboxCursors
+	mailbox       relayDeviceMailbox
+	slots         chan struct{}
+	inboxCursors  relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	friendCursors relayInboxCursors[relaypolicy.FriendRequestInboxKey]
 }
 
 // The caller must register this only for a qualified, supervised Relay. Slots
@@ -103,7 +104,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
 	case "fetchFriend":
 		expected = []string{"senderId", "requestId"}
-	case "pending":
+	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
 	case "publishIdentity":
 		expected = []string{"rosterHead", "signalPublicKey", "signature"}
@@ -254,29 +255,22 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return errRelaySessionDenied
 	}
 	credential := strings.TrimPrefix(authorization[0], "Bearer ")
+	scope := relayInboxScope(binding, credential)
 	if request.op == "pending" {
-		scope := relayInboxScope(binding, credential)
 		after, err := handler.inboxCursors.resolve(request.cursor, scope)
 		if err != nil {
 			return err
 		}
 		return mailbox.discover(ctx, binding, credential, after,
-			func(handoff context.Context, items []relayPendingEnvelope, next *relaypolicy.DeviceEnvelopeKey) error {
-				var cursor *string
-				if next != nil {
-					token, err := handler.inboxCursors.issue(scope, *next)
-					if err != nil {
-						return err
-					}
-					cursor = &token
-				}
-				return relayMailboxHandoff(handoff, controller, func() error {
-					return reply(struct {
-						Items      []relayPendingEnvelope `json:"items"`
-						NextCursor *string                `json:"nextCursor"`
-					}{Items: items, NextCursor: cursor})
-				})
-			})
+			replyMailboxPage[relaypolicy.DeviceEnvelopeKey, relayPendingEnvelope](&handler.inboxCursors, scope, controller, reply))
+	}
+	if request.op == "pendingFriend" {
+		after, err := handler.friendCursors.resolve(request.cursor, scope)
+		if err != nil {
+			return err
+		}
+		return mailbox.discoverFriendRequests(ctx, binding, credential, after,
+			replyMailboxPage[relaypolicy.FriendRequestInboxKey, relayPendingFriendRequest](&handler.friendCursors, scope, controller, reply))
 	}
 	if request.op == "publishIdentity" {
 		if err := mailbox.publishSignalIdentity(ctx, binding, credential, request.rosterHead, request.signalPublicKey, request.signature); err != nil {
@@ -371,6 +365,26 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return reply(relayMailboxCiphertextReply{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
 		})
 	})
+}
+
+func replyMailboxPage[K comparable, T any](cursors *relayInboxCursors[K], scope relayInboxCursorScope,
+	controller *http.ResponseController, reply func(any) error) func(context.Context, []T, *K) error {
+	return func(handoff context.Context, items []T, next *K) error {
+		var cursor *string
+		if next != nil {
+			token, err := cursors.issue(scope, *next)
+			if err != nil {
+				return err
+			}
+			cursor = &token
+		}
+		return relayMailboxHandoff(handoff, controller, func() error {
+			return reply(struct {
+				Items      []T     `json:"items"`
+				NextCursor *string `json:"nextCursor"`
+			}{Items: items, NextCursor: cursor})
+		})
+	}
 }
 
 func relayMailboxHandoff(handoff context.Context, controller *http.ResponseController, write func() error) error {

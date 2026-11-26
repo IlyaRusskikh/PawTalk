@@ -91,18 +91,37 @@ function envelopeFrom(reply) {
   return { ciphertext: decoded, expiresAtMs: reply.expiresAtMs };
 }
 
-function pendingFrom(reply, cursor) {
+function validatePendingPage(reply, cursor) {
   if (!isShape(reply, ['items', 'nextCursor']) || !Array.isArray(reply.items)
       || reply.items.length > maxPendingPageItems
       || (reply.nextCursor !== null && (!hex(reply.nextCursor) || reply.nextCursor === cursor))) {
     throw mailboxError('PROTOCOL');
   }
+}
+
+function pendingFrom(reply, cursor) {
+  validatePendingPage(reply, cursor);
   let previous = '';
   for (const item of reply.items) {
     if (!isShape(item, ['senderId', 'senderDeviceId', 'envelopeId', 'expiresAtMs'])
         || !hex(item.senderId) || !hex(item.senderDeviceId) || !hex(item.envelopeId)
         || !timestamp(item.expiresAtMs)) throw mailboxError('PROTOCOL');
     const key = item.senderId + item.senderDeviceId + item.envelopeId;
+    if (key <= previous) throw mailboxError('PROTOCOL');
+    previous = key;
+  }
+  return reply;
+}
+
+function pendingFriendRequestsFrom(reply, cursor) {
+  validatePendingPage(reply, cursor);
+  let previous = '';
+  for (const item of reply.items) {
+    if (!isShape(item, ['senderId', 'requestId', 'expiresAtMs'])
+        || !hex(item.senderId) || !hex(item.requestId) || !timestamp(item.expiresAtMs)) {
+      throw mailboxError('PROTOCOL');
+    }
+    const key = item.senderId + item.requestId;
     if (key <= previous) throw mailboxError('PROTOCOL');
     previous = key;
   }
@@ -337,6 +356,14 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const { senderId, requestId } = input ?? {};
       if (!hex(senderId) || senderId === selected.profileId || !hex(requestId)) throw mailboxError('INVALID');
       return serial(() => ({ op: 'fetchFriend', senderId, requestId }), envelopeFrom, maxWireBytes, undefined, operationSignal);
+    },
+    async pendingFriendRequests(cursor = null, { signal: operationSignal, beforeSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if ((cursor !== null && !hex(cursor)) || (beforeSend !== undefined && typeof beforeSend !== 'function')) {
+        throw mailboxError('INVALID');
+      }
+      return serial(() => ({ op: 'pendingFriend', cursor }), reply => pendingFriendRequestsFrom(reply, cursor),
+        maxPendingPageBytes, beforeSend, operationSignal);
     },
     async pending(cursor = null) {
       if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');

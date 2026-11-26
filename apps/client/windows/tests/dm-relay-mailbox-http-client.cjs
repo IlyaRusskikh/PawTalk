@@ -75,6 +75,9 @@ async function main() {
       const first = { recipientId: submission.recipientId, requestId: envelopeId,
         friendCode: fixture.friendCode, expiresAtMs, ciphertext };
       const target = { senderId: key.senderId, requestId: envelopeId };
+      const empty = { items: [], nextCursor: null };
+      assert.deepEqual(await recipient.pendingFriendRequests(), empty);
+      assert.deepEqual(await sender.pendingFriendRequests(), empty);
       await assert.rejects(recipient.fetchFriendRequest(target), deny);
       await assert.rejects(recipient.submitFriendRequest(first), deny);
       await assert.rejects(sender.submitFriendRequest({ ...first, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
@@ -87,6 +90,10 @@ async function main() {
       await assert.rejects(sender.fetchFriendRequest(target), { code: 'DM_RELAY_MAILBOX_INVALID' });
       await assert.rejects(sender.submit(submission), deny);
       await assert.rejects(foreign.fetchFriendRequest(target), deny);
+      assert.deepEqual(await foreign.pendingFriendRequests(), empty);
+      const pending = { items: [{ ...target, expiresAtMs }], nextCursor: null };
+      assert.deepEqual(await recipient.pendingFriendRequests(), pending);
+      assert.deepEqual(await sibling.pendingFriendRequests(), pending);
       assert.deepEqual(await recipient.fetchFriendRequest(target), { ciphertext, expiresAtMs });
       // The current request queue is profile-addressed, unlike the DM mailbox.
       assert.deepEqual(await sibling.fetchFriendRequest(target), { ciphertext, expiresAtMs });

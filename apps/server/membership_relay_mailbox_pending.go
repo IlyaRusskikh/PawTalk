@@ -23,34 +23,35 @@ type relayInboxCursorScope struct {
 	credential [32]byte
 }
 
-type relayInboxCursor struct {
+type relayInboxCursor[K comparable] struct {
 	scope relayInboxCursorScope
-	key   relaypolicy.DeviceEnvelopeKey
+	key   K
 	until time.Time
 }
 
-type relayInboxCursors struct {
+type relayInboxCursors[K comparable] struct {
 	mu      sync.Mutex
-	entries map[string]relayInboxCursor
+	entries map[string]relayInboxCursor[K]
 }
 
-func (cursors *relayInboxCursors) resolve(token *string, scope relayInboxCursorScope) (relaypolicy.DeviceEnvelopeKey, error) {
+func (cursors *relayInboxCursors[K]) resolve(token *string, scope relayInboxCursorScope) (K, error) {
+	var zero K
 	if token == nil {
-		return relaypolicy.DeviceEnvelopeKey{}, nil
+		return zero, nil
 	}
 	if !validHexID(*token, 64) {
-		return relaypolicy.DeviceEnvelopeKey{}, errRelaySessionDenied
+		return zero, errRelaySessionDenied
 	}
 	cursors.mu.Lock()
 	defer cursors.mu.Unlock()
 	entry, ok := cursors.entries[*token]
 	if !ok || entry.scope != scope || !time.Now().Before(entry.until) {
-		return relaypolicy.DeviceEnvelopeKey{}, errRelaySessionDenied
+		return zero, errRelaySessionDenied
 	}
 	return entry.key, nil
 }
 
-func (cursors *relayInboxCursors) issue(scope relayInboxCursorScope, key relaypolicy.DeviceEnvelopeKey) (string, error) {
+func (cursors *relayInboxCursors[K]) issue(scope relayInboxCursorScope, key K) (string, error) {
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", err
@@ -59,7 +60,7 @@ func (cursors *relayInboxCursors) issue(scope relayInboxCursorScope, key relaypo
 	cursors.mu.Lock()
 	defer cursors.mu.Unlock()
 	if cursors.entries == nil {
-		cursors.entries = make(map[string]relayInboxCursor)
+		cursors.entries = make(map[string]relayInboxCursor[K])
 	}
 	now := time.Now()
 	oldestID := ""
@@ -79,7 +80,7 @@ func (cursors *relayInboxCursors) issue(scope relayInboxCursorScope, key relaypo
 	if len(cursors.entries) >= relayInboxMaxCursors {
 		delete(cursors.entries, oldestID)
 	}
-	cursors.entries[token] = relayInboxCursor{scope: scope, key: key, until: now.Add(relayInboxCursorTTL)}
+	cursors.entries[token] = relayInboxCursor[K]{scope: scope, key: key, until: now.Add(relayInboxCursorTTL)}
 	return token, nil
 }
 

@@ -88,6 +88,9 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_reservations (
         REFERENCES relay_friend_code_uses(relay_id, generation_id, requester_id, request_id)
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS relay_friend_request_recipient
+    ON relay_friend_request_reservations(relay_id, generation_id, recipient_id, requester_id, request_id);
+
 CREATE TABLE IF NOT EXISTS relay_friend_request_publications (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

@@ -205,6 +205,7 @@ test('friend request scope, target, and bearer validation precede any network se
   const sender = await fixture(t, undefined, undefined, { scopes: 1 });
   const outbound = await sender.open();
   await assert.rejects(outbound.fetchFriendRequest(friendReference), denied);
+  await assert.rejects(outbound.pendingFriendRequests(), denied);
   for (const input of [
     { ...friendRequest, friendCode: 'A'.repeat(42) + 'B' },
     { ...friendRequest, recipientId: sender.expected.profileId },
@@ -216,7 +217,61 @@ test('friend request scope, target, and bearer validation precede any network se
   const inbound = await receiver.open();
   await assert.rejects(inbound.submitFriendRequest(friendRequest), denied);
   await assert.rejects(inbound.fetchFriendRequest({ ...friendReference, senderId: receiver.expected.profileId }), invalid);
+  await assert.rejects(inbound.pendingFriendRequests('invalid'), invalid);
+  await assert.rejects(inbound.pendingFriendRequests(null, { beforeSend: true }), invalid);
   assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('pending friend requests use one authenticated connection and follow an empty continuation', async t => {
+  const cursor = hexId('b');
+  const first = { ...friendReference, expiresAtMs: friendRequest.expiresAtMs };
+  const second = { ...first, senderId: hexId('f'), requestId: hexId('0') };
+  const pages = new Map([
+    [null, { items: [], nextCursor: cursor }],
+    [cursor, { items: [first, second], nextCursor: null }],
+  ]);
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'pendingFriend') return false;
+    reply(response, 200, pages.get(input.cursor));
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  assert.deepEqual(await mailbox.pendingFriendRequests(), pages.get(null));
+  assert.deepEqual(await mailbox.pendingFriendRequests(cursor), pages.get(cursor));
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'pendingFriend', cursor: null },
+    { op: 'pendingFriend', cursor },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('pending friend request pages reject malformed items, ordering, and stuck cursors', async t => {
+  const cursor = hexId('b');
+  const first = { ...friendReference, expiresAtMs: friendRequest.expiresAtMs };
+  const second = { ...first, senderId: hexId('f') };
+  for (const responseBody of [
+    { items: [], nextCursor: cursor },
+    { items: [], nextCursor: 'invalid' },
+    { items: [], nextCursor: null, extra: true },
+    { items: [{ ...first, expiresAtMs: Number.MAX_SAFE_INTEGER + 1 }], nextCursor: null },
+    { items: [{ ...first, expiresAtMs: 0 }], nextCursor: null },
+    { items: [{ ...first, requestId: 'invalid' }], nextCursor: null },
+    { items: [{ ...first, ciphertext: 'YQ==' }], nextCursor: null },
+    { items: [first, first], nextCursor: null },
+    { items: [second, first], nextCursor: null },
+    { items: Array.from({ length: 17 }, (_, index) => ({
+      ...first, requestId: index.toString(16).padStart(64, '0'),
+    })), nextCursor: null },
+  ]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      if (input.op !== 'pendingFriend') return false;
+      reply(response, 200, responseBody);
+      return true;
+    }, undefined, { scopes: 2 });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.pendingFriendRequests(cursor), protocol);
+    await assert.rejects(mailbox.pendingFriendRequests(), closed);
+  }
 });
 
 test('a friend request acceptance cannot extend expiry or alter the strict response shape', async t => {
@@ -257,6 +312,19 @@ test('friend request cancellation during its asynchronous guard sends no bearer 
   release.resolve();
   await rejected;
   await assert.rejects(mailbox.fetchFriendRequest(friendReference, { signal: controller.signal }), closed);
+
+  const listEntered = Promise.withResolvers();
+  const listRelease = Promise.withResolvers();
+  const listController = new AbortController();
+  const listing = mailbox.pendingFriendRequests(null, {
+    signal: listController.signal,
+    beforeSend() { listEntered.resolve(); return listRelease.promise; },
+  });
+  const listingRejected = assert.rejects(listing, closed);
+  await listEntered.promise;
+  listController.abort();
+  listRelease.resolve();
+  await listingRejected;
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
   assert.deepEqual(await mailbox.fetchFriendRequest(friendReference),
     { ciphertext: bytes, expiresAtMs: friendRequest.expiresAtMs });
