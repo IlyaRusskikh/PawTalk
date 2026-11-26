@@ -1,16 +1,18 @@
 'use strict';
 
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { friendsProfileIdForRoot } = require('./friends-identity.cjs');
 const friendship = import('../../../../shared/dm-friendship.mjs');
 
 // Internal service boundary. Only the trusted transport or local signer may
-// supply the authenticated actor, clock, pins and request admission. The store
+// supply the authenticated actor, clock, scoped identity and request admission. The store
 // returns null only for a confirmed absent pair, and compares the exact read
 // state atomically before writing. Storage errors propagate without an ACK.
-// The caller must serialize pin and admission changes with this operation.
+// The first observed peer root must come from the exact validated contact
+// identity in scope. The caller serializes admission changes with this operation.
 // Result statuses are private and may reveal state about the pair.
 async function processPrivateFriendProof({
-  store, localProfileId, peerProfileId, actorProfileId, actorRoot,
+  store, localProfileId, localRoot, peerProfileId, observedPeerRoot, actorProfileId,
   nowMs, policy, maximumRequests, admission, authorizePending, type, proof,
 }) {
   if (localProfileId === peerProfileId
@@ -18,9 +20,24 @@ async function processPrivateFriendProof({
     return { status: 'identity-mismatch' };
   }
 
-  if (actorRoot === null || actorRoot === undefined) return { status: 'unconfirmed-actor' };
+  const derivedLocalId = friendsProfileIdForRoot(localRoot);
+  if (derivedLocalId === null || derivedLocalId !== localProfileId || typeof peerProfileId !== 'string'
+    || peerProfileId.length !== 64 || /[^0-9a-f]/.test(peerProfileId)) return { status: 'identity-mismatch' };
 
-  const previous = await store.readPair(localProfileId, peerProfileId);
+  const snapshot = await store.readPair(localProfileId, peerProfileId);
+  if (snapshot !== null && (friendsProfileIdForRoot(snapshot?.peerRoot) !== peerProfileId
+    || snapshot.peerTrust !== 'tofu' || snapshot.pair?.localProfileId !== localProfileId
+    || snapshot.pair.peerProfileId !== peerProfileId)) return { status: 'invalid-state' };
+
+  if (snapshot !== null && observedPeerRoot !== undefined && observedPeerRoot !== snapshot.peerRoot) {
+    return { status: 'pin-mismatch' };
+  }
+  const peerRoot = snapshot === null ? observedPeerRoot : snapshot.peerRoot;
+  if (peerRoot === undefined || peerRoot === null) return { status: 'unconfirmed-actor' };
+  if (friendsProfileIdForRoot(peerRoot) !== peerProfileId) return { status: 'identity-mismatch' };
+
+  const actorRoot = actorProfileId === localProfileId ? localRoot : peerRoot;
+  const previous = snapshot === null ? null : snapshot.pair;
   const { applyFriendshipEvent } = await friendship;
   let event;
   if (type === 'request') {
@@ -63,7 +80,9 @@ async function processPrivateFriendProof({
     }
   }
   if (outcome.nextState
-    && !await store.compareAndSetPair(localProfileId, peerProfileId, previous, outcome.nextState)) {
+    && !await store.compareAndSetPair(localProfileId, peerProfileId, snapshot, {
+      peerRoot, peerTrust: 'tofu', pair: outcome.nextState,
+    })) {
     return { status: 'storage-conflict' };
   }
   return { status: outcome.decision };

@@ -239,15 +239,15 @@ test('private verified request and acceptance survive reopening and contend on a
   try {
     for (const [local, peer] of [[sender, recipient], [recipient, sender]]) {
       const path = join(directory, local.id + '.db');
-      const context = { localProfileId: local.id, peerProfileId: peer.id, nowMs: input.nowMs,
+      const context = { localProfileId: local.id, localRoot: local.root, peerProfileId: peer.id, nowMs: input.nowMs,
         policy: 'community-members', maximumRequests: 8 };
       const expiresAtMs = input.nowMs + 100;
       const admission = { proofKind: 'targeted-friend-code', issuedNotBeforeMs: input.nowMs, expiresAtMs };
       const inbound = { ...context, type: 'request', proof: input.proof, admission,
-        actorRoot: sender.root, actorProfileId: sender.id };
+        observedPeerRoot: peer.root, actorProfileId: sender.id };
       let store = sqlitePairStore(path);
       try {
-        assert.deepEqual(await processPrivateFriendProof({ ...inbound, store, actorRoot: null }),
+        assert.deepEqual(await processPrivateFriendProof({ ...inbound, store, observedPeerRoot: undefined }),
           { status: 'unconfirmed-actor' });
         assert.deepEqual(await processPrivateFriendProof({ ...inbound, store, actorProfileId: recipient.id }),
           { status: 'identity-mismatch' });
@@ -259,7 +259,7 @@ test('private verified request and acceptance survive reopening and contend on a
         assert.deepEqual(await processPrivateFriendProof({
           ...inbound, store, admission: { ...admission, expiresAtMs: expiresAtMs + 1 },
         }), { status: 'duplicate' });
-        assert.equal(store.readPair(local.id, peer.id).requests[0].expiresAtMs, expiresAtMs);
+        assert.equal(store.readPair(local.id, peer.id).pair.requests[0].expiresAtMs, expiresAtMs);
       } finally {
         store.db.close();
       }
@@ -268,7 +268,7 @@ test('private verified request and acceptance survive reopening and contend on a
       try {
         const nowMs = input.nowMs + 5;
         const resolution = { ...context, nowMs, store, type: 'resolution',
-          actorRoot: recipient.root, actorProfileId: recipient.id,
+          actorProfileId: recipient.id,
           proof: signResolution(request, recipient, nowMs) };
         assert.deepEqual(await processPrivateFriendProof(resolution), { status: 'pending-admission-required' });
         assert.deepEqual(await processPrivateFriendProof({
@@ -277,7 +277,7 @@ test('private verified request and acceptance survive reopening and contend on a
         store.db.exec("CREATE TRIGGER reject_update BEFORE UPDATE ON pairs BEGIN SELECT RAISE(ABORT, 'test abort'); END;");
         const permitted = { ...resolution, authorizePending: pending => pending.requestId === request.requestId };
         await assert.rejects(processPrivateFriendProof(permitted), /test abort/);
-        assert.equal(store.readPair(local.id, peer.id).requests[0].status, 'pending');
+        assert.equal(store.readPair(local.id, peer.id).pair.requests[0].status, 'pending');
         store.db.exec('DROP TRIGGER reject_update;');
         assert.deepEqual(await processPrivateFriendProof(permitted), { status: 'friends' });
         assert.deepEqual(await processPrivateFriendProof(resolution), { status: 'duplicate' });
@@ -288,13 +288,72 @@ test('private verified request and acceptance survive reopening and contend on a
       const reopened = sqlitePairStore(path);
       try {
         const stored = reopened.readPair(local.id, peer.id);
-        assert.equal(stored.revision, 2);
-        assert.equal(stored.requests[0].status, 'accepted');
+        assert.equal(stored.peerRoot, peer.root);
+        assert.equal(stored.peerTrust, 'tofu');
+        assert.equal(stored.pair.revision, 2);
+        assert.equal(stored.pair.requests[0].status, 'accepted');
       } finally {
         reopened.db.close();
       }
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('first-contact root is pinned only with a valid admitted transition and survives a declined request', async () => {
+  const { sender, recipient, input } = fixture();
+  const { request } = await verifyPrivateFriendRequest(input);
+  const { processPrivateFriendProof } = service;
+  const store = sqlitePairStore(':memory:');
+  const local = recipient;
+  const peer = sender;
+  const nowMs = input.nowMs;
+  const context = { store, localProfileId: local.id, localRoot: local.root, peerProfileId: peer.id,
+    nowMs, policy: 'community-members', maximumRequests: 8 };
+  const inbound = { ...context, type: 'request', proof: input.proof, actorProfileId: peer.id,
+    observedPeerRoot: peer.root, admission: { issuedNotBeforeMs: nowMs,
+      expiresAtMs: nowMs + 100, proofKind: 'targeted-friend-code' } };
+  const expectedPair = () => store.readPair(local.id, peer.id);
+  try {
+    for (const [change, status] of [
+      [{ observedPeerRoot: local.root }, 'identity-mismatch'],
+      [{ localRoot: peer.root }, 'identity-mismatch'],
+      [{ peerProfileId: peer.id.toUpperCase() }, 'identity-mismatch'],
+      [{ proof: { ...inbound.proof, signature: 'A'.repeat(86) } }, 'invalid-signature'],
+      [{ policy: 'nobody' }, 'policy-denied'],
+      [{ admission: undefined }, 'admission-required'],
+    ]) {
+      assert.deepEqual(await processPrivateFriendProof({ ...inbound, ...change }), { status });
+      assert.equal(expectedPair(), null);
+    }
+
+    store.db.exec("CREATE TRIGGER reject_pin BEFORE INSERT ON pairs BEGIN SELECT RAISE(ABORT, 'test pin abort'); END;");
+    await assert.rejects(processPrivateFriendProof(inbound), /test pin abort/);
+    assert.equal(expectedPair(), null);
+    store.db.exec('DROP TRIGGER reject_pin;');
+
+    assert.deepEqual(await processPrivateFriendProof(inbound), { status: 'pending' });
+    const pending = expectedPair();
+    assert.equal(pending.peerRoot, peer.root);
+    assert.equal(pending.peerTrust, 'tofu');
+    assert.deepEqual(await processPrivateFriendProof({ ...inbound, observedPeerRoot: local.root }),
+      { status: 'pin-mismatch' });
+    assert.deepEqual(expectedPair(), pending);
+
+    const decline = signResolution(request, local, nowMs, { kind: 'decline' });
+    assert.deepEqual(await processPrivateFriendProof({
+      ...context, type: 'resolution', proof: decline, actorProfileId: local.id,
+    }), { status: 'declined' });
+    const declined = expectedPair();
+    assert.equal(declined.peerRoot, peer.root);
+    assert.equal(declined.pair.requests[0].status, 'declined');
+
+    store.db.prepare('UPDATE pairs SET state = ? WHERE local = ? AND peer = ?')
+      .run(JSON.stringify({ ...declined, peerRoot: local.root }), local.id, peer.id);
+    assert.deepEqual(await processPrivateFriendProof(inbound), { status: 'invalid-state' });
+    assert.equal(expectedPair().peerRoot, local.root);
+  } finally {
+    store.db.close();
   }
 });

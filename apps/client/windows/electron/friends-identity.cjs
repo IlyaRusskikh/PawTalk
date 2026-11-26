@@ -3,6 +3,13 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
 
+function friendsProfileIdForRoot(profileKey) {
+  if (typeof profileKey !== 'string' || profileKey.length !== 43) return null;
+  const bytes = Buffer.from(profileKey, 'base64url');
+  if (bytes.length !== 32 || bytes.toString('base64url') !== profileKey) return null;
+  return createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', profileKey)).digest('hex');
+}
+
 function rootPublicIdentity(encoded) {
   const invalid = () => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID' });
   if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(encoded)) throw invalid();
@@ -13,7 +20,7 @@ function rootPublicIdentity(encoded) {
     const key = createPrivateKey({ format: 'der', type: 'pkcs8', key: der });
     if (key.asymmetricKeyType !== 'ed25519') throw invalid();
     const profileKey = createPublicKey(key).export({ format: 'jwk' }).x;
-    const profileId = createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', profileKey)).digest('hex');
+    const profileId = friendsProfileIdForRoot(profileKey);
     return Object.freeze({ profileId, profileKey });
   } catch {
     throw invalid();
@@ -65,4 +72,4 @@ class FriendsIdentity {
   }
 }
 
-module.exports = { FriendsIdentity };
+module.exports = { FriendsIdentity, friendsProfileIdForRoot };

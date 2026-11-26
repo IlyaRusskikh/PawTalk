@@ -1,5 +1,6 @@
 const { createHash, createPublicKey, verify } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { friendsProfileIdForRoot } = require('./friends-identity.cjs');
 
 const maxRequestLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
@@ -40,7 +41,7 @@ async function verifyPrivateFriendRequest(input) {
     return { status: 'malformed' };
   }
 
-  const derivedSender = profileIdForRoot(senderRoot);
+  const derivedSender = friendsProfileIdForRoot(senderRoot);
   if (senderProfileId !== derivedSender || senderProfileId !== expectedSenderProfileId
     || recipientProfileId !== expectedRecipientProfileId || senderProfileId === recipientProfileId) {
     return { status: 'identity-mismatch' };
@@ -70,10 +71,6 @@ async function verifyPrivateFriendRequest(input) {
   };
 }
 
-function profileIdForRoot(root) {
-  return createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', root)).digest('hex');
-}
-
 // Verify a signed response against an authenticated request already selected by
 // the caller. The effective expiry comes from that request's durable state.
 async function verifyPrivateFriendResolution(input) {
@@ -96,7 +93,7 @@ async function verifyPrivateFriendResolution(input) {
 
   if (requestId !== request.requestId || requestDigest !== request.requestDigest) return { status: 'request-mismatch' };
   const expectedActor = kind === 'withdraw' ? request.senderProfileId : request.recipientProfileId;
-  if (actorProfileId !== expectedActor || actorProfileId !== profileIdForRoot(actorRoot)) {
+  if (actorProfileId !== expectedActor || actorProfileId !== friendsProfileIdForRoot(actorRoot)) {
     return { status: 'identity-mismatch' };
   }
   if (pinnedActorRoot !== null && actorRoot !== pinnedActorRoot) return { status: 'pin-mismatch' };
