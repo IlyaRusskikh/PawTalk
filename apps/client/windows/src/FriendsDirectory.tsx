@@ -105,12 +105,18 @@ export function FriendsDirectory({ kind, list, onClear, onOpen }: FriendsDirecto
       <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>
     </>}
     {view.status === 'ready' && <>
-      {rows.length > 0 && <ul className="friends-directory-rows">{rows.map(row => <li key={row.peerId}>
-        {kind === 'friends' && onOpen
-          ? <Button type="button" disabled={loadingMore} onClick={() => onOpen(row.peerId)}><bdi dir="ltr">{row.peerId}</bdi></Button>
-          : <bdi dir="ltr">{row.peerId}</bdi>}
-        {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
-      </li>)}</ul>}
+      {rows.length > 0 && <ul className="friends-directory-rows">{rows.map(row => {
+        const alias = kind === 'friends' && 'alias' in row ? row.alias : undefined;
+        const publicId = <bdi dir="ltr">{row.peerId}</bdi>;
+        const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
+        return <li key={row.peerId}>
+          {kind === 'friends' && onOpen
+            ? <Button type="button" disabled={loadingMore} onClick={() => onOpen(row.peerId)}>{label}</Button>
+            : label}
+          {alias && publicId}
+          {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
+        </li>;
+      })}</ul>}
       {!rows.length && view.nextCursor === null && <p role="status">
         {t(kind === 'friends' ? 'Подтверждённых друзей пока нет.' : 'Активных запросов пока нет.')}
       </p>}

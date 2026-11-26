@@ -254,8 +254,14 @@ test('directory scans only canonical pairs and pages past closed or expired stat
     mayRead: () => allowed, now: () => now + 2,
   });
   t.after(() => service.close());
+  const original = await setup.store.readPair(localId, accepted.id);
+  assert.deepEqual(await service.setContactAlias({ peerId: accepted.id, alias: '  Private nickname  ' }),
+    { status: 'updated', alias: 'Private nickname' });
+  assert.deepEqual(await setup.store.readPair(localId, accepted.id), original);
+  assert.deepEqual(await service.setContactAlias({ peerId: incoming.id, alias: 'Private name' }), { status: 'none' });
+  await setup.storage.transaction(tx => setup.store.writeAliasFromTransaction(tx, localId, incoming.id, 'Former friend'));
   assert.deepEqual(await service.friends({ cursor: null }),
-    { status: 'ready', rows: [{ peerId: accepted.id }], nextCursor: null });
+    { status: 'ready', rows: [{ peerId: accepted.id, alias: 'Private nickname' }], nextCursor: null });
   assert.deepEqual(await service.requests({ cursor: null }), {
     status: 'ready', rows: [
       { peerId: incoming.id, direction: 'incoming', expiresAtMs: expiry },

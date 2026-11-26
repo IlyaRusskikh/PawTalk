@@ -10,11 +10,13 @@ type FriendsHistoryPage = {
   items: { messageId: string; text: string; sequence: number | null }[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
-type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & { peerId: string })
+type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & { peerId: string; alias?: string })
+  | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
+type FriendsContactAliasResult = { status: 'updated'; alias: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsDirectoryRow = { peerId: string } | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
+type FriendsDirectoryRow = { peerId: string; alias?: string } | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -33,6 +35,7 @@ interface Window {
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;
     resumeFriendsConversation?(): Promise<FriendsOpenConversationPage>;
+    setFriendsContactAlias?(peerId: string, alias: string | null): Promise<FriendsContactAliasResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;

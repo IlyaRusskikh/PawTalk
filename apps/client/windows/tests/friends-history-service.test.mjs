@@ -357,9 +357,10 @@ test('an older native module without directory enumeration leaves history cursor
 });
 
 function conversationFixture(t) {
-  const storageRows = new Map();
+  let storageRows = new Map();
   let owner = profileId;
   let foreground = true;
+  const aliasWrite = t.mock.fn(async () => {});
   const now = 100_000;
   const page = t.mock.fn(async ({ cursor }) => ({ items: [item], nextCursor: cursor ? null : storageCursor }));
   const store = {
@@ -369,14 +370,24 @@ function conversationFixture(t) {
       const tx = {
         readIncomingHistory: page,
         async getState(namespace, key) { return rows.get(namespace + ':' + key) ?? null; },
-        async putState(namespace, key, value) { rows.set(namespace + ':' + key, Buffer.from(value)); },
+        async putState(namespace, key, value) {
+          rows.set(namespace + ':' + key, Buffer.from(value));
+          if (namespace === 'friends-contact-alias') await aliasWrite();
+        },
+        async removeState(namespace, key) { rows.delete(namespace + ':' + key); },
+        async listFriendsPairPeers(local, before, limit) {
+          const prefix = 'friends-pair:' + local + '.';
+          return [...rows.keys()].filter(key => key.startsWith(prefix))
+            .map(key => key.slice(prefix.length)).filter(key => !before || key < before)
+            .sort().reverse().slice(0, limit);
+        },
         async insertState(namespace, key, value) {
           assert.equal(await this.getState(namespace, key), null);
           await this.putState(namespace, key, value);
         },
       };
       const result = await callback(tx);
-      for (const [key, value] of rows) storageRows.set(key, value);
+      storageRows = rows;
       return result;
     },
     async close() {},
@@ -414,19 +425,21 @@ function conversationFixture(t) {
     }), true);
   }
   return {
-    start, peer, setFriend, page,
-    switchProfile() { owner = otherProfileId; },
+    start, peer, setFriend, page, aliasWrite,
+    switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
+    writeAliasRecord(peerId, record) { storageRows.set('friends-contact-alias:' + owner + '.' + peerId, record); },
   };
 }
 
-test('opening or resuming a conversation does not initialize missing protected storage', async t => {
+test('opening, resuming, or updating a contact does not initialize missing protected storage', async t => {
   const setup = fixture(t, {
     async openStore() { throw storageError('DM_STORAGE_UNINITIALIZED'); },
   });
   t.after(() => setup.service.close());
   assert.deepEqual(await setup.service.conversation({ peerId }), { status: 'storage-uninitialized' });
   assert.deepEqual(await setup.service.resumeConversation(), { status: 'storage-uninitialized' });
+  assert.deepEqual(await setup.service.setContactAlias({ peerId, alias: 'Alias' }), { status: 'storage-uninitialized' });
   assert.equal(setup.initializeStore.mock.callCount(), 0);
 });
 
@@ -512,3 +525,114 @@ test('invalidating an open conversation during its read suppresses the page and 
     assert.deepEqual(await service.conversation({ peerId: alice.id, cursor: initial.nextCursor }),
       { status: 'invalid-request' });
   });
+
+test('private aliases normalize once, survive a service restart, and are confined to confirmed contacts', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const input = { peerId: contact.id, alias: '  Jose\u0301 שלום 🐾  ' };
+  const alias = 'José שלום 🐾';
+  assert.deepEqual(await service.setContactAlias(input), { status: 'updated', alias });
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id, alias }]);
+  assert.equal((await service.conversation({ peerId: contact.id })).alias, alias);
+  assert.equal(Object.hasOwn(await service.read({ peerId: contact.id }), 'alias'), false);
+  await service.close();
+
+  const restarted = setup.start();
+  assert.equal((await restarted.resumeConversation()).alias, alias);
+  setup.switchProfile();
+  await setup.setFriend(contact, 10);
+  assert.deepEqual((await restarted.friends({})).rows, [{ peerId: contact.id }]);
+  assert.deepEqual(await restarted.setContactAlias({ ...input, alias: 'Other profile' }),
+    { status: 'updated', alias: 'Other profile' });
+  setup.switchProfile(profileId);
+  assert.equal((await restarted.resumeConversation()).alias, alias);
+  assert.deepEqual(await restarted.setContactAlias({ ...input, alias: null }), { status: 'updated', alias: null });
+  assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'alias'), false);
+  assert.deepEqual((await restarted.friends({})).rows, [{ peerId: contact.id }]);
+});
+
+test('alias requests strictly bound raw input and accept the 64-code-point NFC boundary', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  for (const alias of ['', '  ', '\tTab', 'Ends on newline\n', 'C1\u0085',
+    'Separator\u2028', 'Separator\u2029', 'Bidi\u202e', 'Bidi\u2067', '\uD800', ' 🐾'.repeat(65),
+    ' '.repeat(512) + 'A', undefined, 123]) {
+    assert.deepEqual(await service.setContactAlias({ peerId: contact.id, alias }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await service.setContactAlias({ peerId: contact.id, alias: 'Name', profileId }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await service.setContactAlias({ peerId: profileId, alias: 'Self' }), { status: 'invalid-request' });
+  assert.equal(setup.aliasWrite.mock.callCount(), 0);
+  assert.deepEqual(await service.setContactAlias({ peerId: contact.id, alias: '🐾'.repeat(64) }),
+    { status: 'updated', alias: '🐾'.repeat(64) });
+  assert.deepEqual(await service.setContactAlias({ peerId: contact.id, alias: 'e\u0301'.repeat(64) }),
+    { status: 'updated', alias: 'é'.repeat(64) });
+});
+
+for (const blocked of [true, false]) {
+  test(`a ${blocked ? 'blocked' : 'removed'} contact cannot update or reveal its existing alias`, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    const service = setup.start();
+    const input = { peerId: contact.id, alias: 'Nickname' };
+    assert.deepEqual(await service.setContactAlias(input), { status: 'none' });
+    await setup.setFriend(contact, 10);
+    assert.equal((await service.setContactAlias(input)).status, 'updated');
+    await setup.setFriend(contact, null, blocked);
+    assert.deepEqual(await service.setContactAlias({ ...input, alias: null }), { status: 'none' });
+    assert.deepEqual(await service.setContactAlias({ ...input, alias: 'Changed' }), { status: 'none' });
+    assert.deepEqual((await service.friends({})).rows, []);
+    assert.deepEqual(await service.conversation({ peerId: contact.id }), { status: 'none' });
+    await setup.setFriend(contact, 20);
+    assert.equal((await service.conversation({ peerId: contact.id })).alias, input.alias);
+  });
+}
+
+test('malformed stored aliases are omitted and can be replaced by an authorized contact update', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  for (const record of [Buffer.from([0xff]), Buffer.from(' e '), Buffer.from('e\u0301'), Buffer.alloc(257, 0x61)]) {
+    setup.writeAliasRecord(contact.id, record);
+    assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+    const conversation = await service.conversation({ peerId: contact.id });
+    assert.equal(conversation.status, 'ready');
+    assert.equal(Object.hasOwn(conversation, 'alias'), false);
+  }
+  assert.deepEqual(await service.setContactAlias({ peerId: contact.id, alias: 'Updated' }),
+    { status: 'updated', alias: 'Updated' });
+  assert.equal((await service.resumeConversation()).alias, 'Updated');
+});
+
+for (const reason of ['profile change', 'foreground revocation']) {
+  test(`an alias staged before ${reason} rolls back and returns no private data`, { timeout: 3000 }, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 10);
+    const service = setup.start();
+    const entered = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    setup.aliasWrite.mock.mockImplementationOnce(async () => {
+      entered.resolve();
+      await finish.promise;
+    });
+    const pending = service.setContactAlias({ peerId: contact.id, alias: 'Staged' });
+    await entered.promise;
+    try {
+      assert.deepEqual(await service.resumeConversation(), { status: 'busy' });
+      if (reason === 'profile change') setup.switchProfile();
+      else setup.setForeground(false);
+    } finally {
+      finish.resolve();
+    }
+    assert.deepEqual(await pending, { status: 'locked' });
+    setup.setForeground(true);
+    setup.switchProfile(profileId);
+    assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+  });
+}

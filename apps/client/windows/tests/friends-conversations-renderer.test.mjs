@@ -29,6 +29,7 @@ const contacts = [];
 const opens = [];
 const resumes = [];
 const requests = [];
+const aliases = [];
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -189,9 +190,11 @@ async function run() {
   await click(labels.more);
   const expiry = Date.now() + 400;
   (await request(requests, 1, ['directory-next'])).resolve({
-    status: 'ready', rows: [{ peerId, direction: 'incoming', expiresAtMs: expiry }], nextCursor: null,
+    status: 'ready', rows: [{ peerId, alias: 'Private request injection', direction: 'incoming', expiresAtMs: expiry }],
+    nextCursor: null,
   });
   await until(() => shown(peerId) && shown('Входящий запрос'), 'Pending request did not appear');
+  check(!shown('Private request injection') && !button('Изменить псевдоним'), 'Requests revealed a private alias');
   await until(() => !shown(peerId) && shown('Активных запросов пока нет.'), 'Expired request stayed visible');
   window.dispatchEvent(new Event('blur'));
   await click('Обновить список');
@@ -250,6 +253,94 @@ async function run() {
   staleResume.resolve({ ...history('f','Synthetic late resume'), peerId });
   await until(() => button(labels.open), 'Invalidated resume did not return to Friends');
   check(!shown('Synthetic late resume'), 'Stale resume revealed private history');
+
+  const originalAlias = 'Private test contact';
+  const editorLabel = 'Изменить псевдоним';
+  const clearLabel = 'Удалить псевдоним';
+  const dialog = () => document.querySelector('[role="dialog"], dialog[open]');
+  const aliasField = () => dialog()?.querySelector('input');
+  const editorButton = label => [...(dialog()?.querySelectorAll('button') ?? [])]
+    .find(element => element.textContent.trim() === label && !element.disabled);
+  function enterAlias(field, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  async function beginAliasEdit(value) {
+    await click(editorLabel);
+    const field = await until(aliasField, 'Private alias editor did not appear');
+    if (value !== undefined) enterAlias(field, value);
+    return field;
+  }
+  async function saveAlias(index, value) {
+    (await until(() => editorButton('Сохранить'), 'Private alias cannot be saved')).click();
+    return request(aliases, index, [peerId, value]);
+  }
+  window.desktop.setFriendsContactAlias = (...args) => deferred(aliases, args);
+  async function enterConfirmed(alias) {
+    showPage('profile');
+    await until(() => shown('Личный профиль PawTalk'), 'Previous private view did not unmount');
+    const resumeIndex = resumes.length;
+    const listIndex = contacts.length;
+    showPage('friends');
+    (await request(resumes, resumeIndex, [])).resolve({ status:'none' });
+    (await request(contacts, listIndex, [null])).resolve({
+      status:'ready', rows:[{ peerId, ...(alias === undefined ? {} : { alias }) }], nextCursor:null,
+    });
+    const choice = alias ?? peerId;
+    await until(() => button(choice) && shown(peerId), 'Confirmed list did not show the alias and full public ID');
+    const openIndex = opens.length;
+    await click(choice);
+    (await request(opens, openIndex, [peerId, null])).resolve({
+      status:'ready', peerId, ...(alias === undefined ? {} : { alias }), nextCursor:null, items:[],
+    });
+    await until(() => button(editorLabel) && shown(peerId), 'Confirmed conversation lost the edit action or full public ID');
+    if (alias !== undefined) check(shown(alias), 'Confirmed conversation did not show its private alias');
+  }
+
+  await enterConfirmed(originalAlias);
+  const field = await beginAliasEdit();
+  check(field.value === originalAlias, 'Editor did not open with the selected contact alias');
+  const updatedAlias = 'Private renamed contact';
+  enterAlias(field, updatedAlias);
+  (await saveAlias(0, updatedAlias)).resolve({ status:'updated', alias:updatedAlias });
+  await until(() => !dialog() && shown(updatedAlias) && shown(peerId), 'Successful alias edit did not refresh the conversation');
+  await beginAliasEdit();
+  (await until(() => editorButton(clearLabel), 'Missing clear action for an existing alias')).click();
+  (await request(aliases, 1, [peerId, null])).resolve({ status:'updated', alias:null });
+  await until(() => !dialog() && !shown(updatedAlias) && shown(peerId), 'Clearing an alias did not restore the public ID display');
+
+  const listIndex = lists.length;
+  const readIndex = reads.length;
+  await click('Друзья');
+  await openPeers(listIndex, [peerId]);
+  await click(peerId);
+  (await request(reads, readIndex, [peerId, null])).resolve({
+    ...history('a', 'Synthetic alias-free archive history'), alias: 'Private archive injection',
+  });
+  await until(() => shown('Synthetic alias-free archive history'), 'Alias-free archive did not open');
+  check(!shown('Private archive injection') && !shown(updatedAlias) && !button(editorLabel),
+    'Archive revealed a private alias or its editor');
+
+  for (const [index, trigger] of [
+    [2, () => window.dispatchEvent(new Event('blur'))],
+    [3, () => { for (const listener of listeners) listener(); }],
+  ]) {
+    await enterConfirmed(originalAlias);
+    const staleAlias = 'Stale private alias ' + index;
+    await beginAliasEdit(staleAlias);
+    const pendingAlias = await saveAlias(index, staleAlias);
+    trigger();
+    await until(() => !dialog() && !button(editorLabel) && !shown(originalAlias), 'Revocation left private alias/editor on screen');
+    window.dispatchEvent(new Event('focus'));
+    pendingAlias.resolve({ status:'updated', alias:staleAlias });
+    await delay(80);
+    check(!dialog() && !button(editorLabel) && !shown(staleAlias), 'A stale alias reply reopened private UI after focus');
+  }
+
+  await enterConfirmed(originalAlias);
+  await beginAliasEdit('Revoked friend edit');
+  (await saveAlias(4, 'Revoked friend edit')).resolve({ status:'none' });
+  await until(() => !dialog() && !button(editorLabel) && !shown(originalAlias), 'Ended friendship kept its private alias editor');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
 }
 

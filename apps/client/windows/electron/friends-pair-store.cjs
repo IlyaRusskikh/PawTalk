@@ -5,8 +5,20 @@ const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.m
 
 const version = 1;
 const namespace = 'friends-pair';
+const aliasNamespace = 'friends-contact-alias';
 const maxRecordBytes = 1024 * 1024;
+const maxAliasCodePoints = 64;
+const maxAliasInputUnits = 512;
 const isID = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+function normalizeContactAlias(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.length > maxAliasInputUnits ||
+      /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(value)) return undefined;
+  const alias = value.trim().normalize('NFC');
+  if (!alias || alias.length > maxAliasCodePoints * 2 || [...alias].length > maxAliasCodePoints) return undefined;
+  return alias;
+}
 
 function invalidPair() {
   return Object.assign(new Error('Invalid stored Friends pair'), { code: 'FRIENDS_PAIR_INVALID' });
@@ -87,6 +99,21 @@ class FriendsPairStore {
     return this.#storage.transaction(tx => this.readPairFromTransaction(tx, local, peer));
   }
 
+  async readAliasFromTransaction(tx, local, peer) {
+    const record = await tx.getState(aliasNamespace, this.#key(local, peer));
+    if (!Buffer.isBuffer(record) || record.length > maxAliasCodePoints * 4) return null;
+    const alias = record.toString('utf8');
+    if (normalizeContactAlias(alias) !== alias || !Buffer.from(alias, 'utf8').equals(record)) return null;
+    return alias;
+  }
+
+  async writeAliasFromTransaction(tx, local, peer, alias) {
+    const key = this.#key(local, peer);
+    if (alias === undefined || normalizeContactAlias(alias) !== alias) throw new Error('Invalid Friends contact alias');
+    if (alias === null) await tx.removeState(aliasNamespace, key);
+    else await tx.putState(aliasNamespace, key, Buffer.from(alias, 'utf8'));
+  }
+
   async listDirectory({ kind, cursor = null, limit, nowMs }) {
     const local = this.#localProfileId;
     if ((kind !== 'friends' && kind !== 'requests') || (cursor !== null && !isID(cursor)) ||
@@ -102,7 +129,10 @@ class FriendsPairStore {
         const { pair } = snapshot;
         if (pair.blocked || pair.changedAtMs > nowMs) continue;
         if (kind === 'friends') {
-          if (pair.friendSinceMs !== null) rows.push({ peerId });
+          if (pair.friendSinceMs !== null) {
+            const alias = await this.readAliasFromTransaction(tx, local, peerId);
+            rows.push(alias === null ? { peerId } : { peerId, alias });
+          }
           continue;
         }
         const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
@@ -131,4 +161,4 @@ class FriendsPairStore {
   }
 }
 
-module.exports = { FriendsPairStore };
+module.exports = { FriendsPairStore, normalizeContactAlias };

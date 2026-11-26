@@ -1,6 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { t } from './i18n';
+import { Modal } from './Modal';
 import { Button } from './ui/Button';
 
 export type FriendsHistoryAccess = {
@@ -8,31 +9,38 @@ export type FriendsHistoryAccess = {
   read(peerId: string, cursor: string | null): Promise<FriendsHistoryPage>;
   open?(peerId: string, cursor: string | null): Promise<FriendsOpenConversationPage>;
   resume?(): Promise<FriendsOpenConversationPage>;
+  setAlias?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactAlias']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
 
 type Page = { cursor: string | null; status: 'loading' | 'ready' | 'error' | 'uninitialized' };
 type ListView = Page & { kind: 'list'; peers: string[] };
-type HistoryView = Page & { kind: 'history' | 'conversation'; peerId: string; items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'] };
+type HistoryView = Page & { kind: 'history' | 'conversation'; peerId: string; alias?: string; items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'] };
 type View = ListView | HistoryView;
+type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 
 function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, open, resume, initialize, onClear, contacts }: FriendsHistoryAccess & {
+export function FriendsConversations({ list, read, open, resume, setAlias, initialize, onClear, contacts }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [checkingResume, setCheckingResume] = useState(Boolean(open && resume));
+  const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const archive = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
+  const aliasInput = useRef<HTMLInputElement>(null);
+  const aliasTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreAliasFocus = useRef(false);
   const request = useRef(0);
   const pending = useRef(false);
   const id = useId();
   const screen = view?.kind;
+  const editingAlias = aliasEditor !== null;
 
   useLayoutEffect(() => {
     let active = true;
@@ -40,7 +48,10 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
       request.current++;
       pending.current = false;
       restoreFocus.current = false;
+      restoreAliasFocus.current = false;
+      aliasTrigger.current = null;
       setCheckingResume(false);
+      setAliasEditor(null);
       setView(null);
     }
     function visibilityChanged() {
@@ -57,7 +68,8 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
           if (document.hidden || !document.hasFocus()) return;
           const page = await resume();
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
-            setView({ kind: 'conversation', peerId: page.peerId, items: page.items, cursor: page.nextCursor, status: 'ready' });
+            setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias,
+              items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
         } catch {
           // A failed resume leaves Friends available.
@@ -82,10 +94,22 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
     restoreFocus.current = false;
   }, [screen]);
 
+  useEffect(() => {
+    if (editingAlias) {
+      aliasInput.current?.focus();
+    } else {
+      if (restoreAliasFocus.current) aliasTrigger.current?.focus();
+      restoreAliasFocus.current = false;
+      aliasTrigger.current = null;
+    }
+  }, [editingAlias]);
+
   function close() {
     request.current++;
     pending.current = false;
     restoreFocus.current = true;
+    restoreAliasFocus.current = false;
+    setAliasEditor(null);
     setView(null);
   }
 
@@ -108,7 +132,7 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
       if (status === 'locked') setView(null);
       else if (status === 'identity-required') close();
       else if (status === 'busy') setView({ ...next, status: 'error' });
-      else if (next.kind === 'conversation') setView({ ...next, items: [], cursor: null, status: 'error' });
+      else if (next.kind === 'conversation') setView({ ...next, alias: undefined, items: [], cursor: null, status: 'error' });
       else setView(listView(status === 'storage-uninitialized' && initialize ? 'uninitialized' : 'error'));
     }
 
@@ -144,7 +168,8 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
           return;
         }
         const seen = new Set(next.items.map(item => item.messageId));
-        setView({ kind: next.kind, peerId: next.peerId,
+        const alias = next.kind === 'conversation' && 'alias' in page && typeof page.alias === 'string' ? page.alias : undefined;
+        setView({ kind: next.kind, peerId: next.peerId, alias,
           items: [...next.items, ...page.items.filter(item => !seen.has(item.messageId))],
           cursor: page.nextCursor, status: 'ready' });
       }
@@ -159,7 +184,48 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
     void load(listView('loading'));
   }
 
+  function closeAlias() {
+    restoreAliasFocus.current = true;
+    setAliasEditor(null);
+  }
+
+  async function saveAlias(value: string | null) {
+    if (!setAlias || !aliasEditor || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        pending.current || document.hidden || !document.hasFocus()) return;
+    pending.current = true;
+    const current = ++request.current;
+    setAliasEditor({ ...aliasEditor, status: 'saving' });
+    try {
+      const result = await setAlias(view.peerId, value);
+      if (current !== request.current) return;
+      if (document.hidden || !document.hasFocus()) {
+        setAliasEditor(null);
+        setView(null);
+      } else if (result.status === 'updated') {
+        setView({ ...view, alias: result.alias ?? undefined });
+        closeAlias();
+      } else if (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required') {
+        close();
+      } else {
+        setAliasEditor({ ...aliasEditor, status: 'error' });
+      }
+    } catch {
+      if (current === request.current && !document.hidden && document.hasFocus()) {
+        setAliasEditor({ ...aliasEditor, status: 'error' });
+      }
+    } finally {
+      if (current === request.current) pending.current = false;
+    }
+  }
+
   if (checkingResume) return <p role="status">{t('Загружаем историю…')}</p>;
+
+  const aliasDraft = aliasEditor?.draft ?? '';
+  const rawAliasTooLong = aliasDraft.length > 512;
+  const aliasValue = rawAliasTooLong ? '' : aliasDraft.normalize('NFC').trim();
+  const invalidAliasChars = !rawAliasTooLong && /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(aliasDraft);
+  const aliasTooLong = rawAliasTooLong || [...aliasValue].length > 64;
+  const savingAlias = aliasEditor?.status === 'saving';
 
   return <>
     {!view && contacts && <FriendsDirectory kind="friends" {...contacts} onOpen={open && (peerId => void load({
@@ -173,12 +239,19 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
         }}>{t('Личные диалоги')}</Button>}
       {view && <section id={id} aria-labelledby={id + '-title'}>
         <h3 id={id + '-title'} ref={heading} tabIndex={-1}>
-          {t(view.kind === 'list' ? 'Диалоги с входящими сообщениями' : 'Входящие сообщения')}
+          {view.kind === 'conversation' && view.alias
+            ? <bdi className="friends-conversation-alias">{view.alias}</bdi>
+            : t(view.kind === 'list' ? 'Диалоги с входящими сообщениями' : 'Входящие сообщения')}
         </h3>
         <div className="friends-conversations-actions">
           {view.kind === 'history' && <Button type="button" aria-disabled={view.status === 'loading' || undefined}
             onClick={showList}>{t('Назад к диалогам')}</Button>}
           <Button type="button" onClick={close}>{t(view.kind === 'conversation' && contacts ? 'Друзья' : 'Закрыть')}</Button>
+          {view.kind === 'conversation' && view.status === 'ready' && setAlias &&
+            <Button type="button" onClick={event => {
+              aliasTrigger.current = event.currentTarget;
+              setAliasEditor({ draft: view.alias ?? '', status: 'editing' });
+            }}>{t('Изменить псевдоним')}</Button>}
         </div>
         {view.kind === 'list' && view.peers.length > 0 && <ul className="friends-conversations-peers">
           {view.peers.map(peerId => <li key={peerId}>
@@ -207,6 +280,37 @@ export function FriendsConversations({ list, read, open, resume, initialize, onC
         {view.status === 'error' && <Button type="button" onClick={() => void load(view)}>{t('Повторить')}</Button>}
         {view.status !== 'error' && view.cursor !== null &&
           <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
+        {view.kind === 'conversation' && aliasEditor &&
+          <Modal title={t('Изменить псевдоним')}
+            error={aliasEditor.status === 'error' ? t('Не удалось сохранить псевдоним. Попробуйте ещё раз.') : undefined}
+            onClose={() => { if (!savingAlias) closeAlias(); }}>
+            <form aria-busy={savingAlias || undefined} onSubmit={event => {
+              event.preventDefault();
+              if (aliasValue && !aliasTooLong && !invalidAliasChars) void saveAlias(aliasValue);
+            }}>
+              <div className="form-fields">
+                <label>{t('Личный псевдоним')}
+                  <input ref={aliasInput} dir="auto" value={aliasEditor.draft} readOnly={savingAlias}
+                    autoComplete="off" spellCheck={false} aria-invalid={invalidAliasChars || aliasTooLong || undefined}
+                    aria-describedby={id + '-alias-length ' + id + '-alias-privacy'}
+                    onChange={event => setAliasEditor({ draft: event.target.value, status: 'editing' })}/>
+                </label>
+                <p id={id + '-alias-length'}>
+                  {t(invalidAliasChars ? 'Псевдоним содержит недопустимые символы.' : 'Псевдоним должен содержать от 1 до 64 символов.')}
+                </p>
+                <p id={id + '-alias-privacy'}>{t('Псевдоним виден только вам на этом устройстве.')}</p>
+              </div>
+              <div className="modal-actions">
+                {view.alias && <Button type="button" disabled={savingAlias} onClick={() => void saveAlias(null)}>
+                  {t('Удалить псевдоним')}
+                </Button>}
+                <Button type="button" disabled={savingAlias} onClick={closeAlias}>{t('Отмена')}</Button>
+                <Button type="submit" variant="primary" disabled={savingAlias || !aliasValue || aliasTooLong || invalidAliasChars}>
+                  {t('Сохранить')}
+                </Button>
+              </div>
+            </form>
+          </Modal>}
       </section>}
     </div>
   </>;

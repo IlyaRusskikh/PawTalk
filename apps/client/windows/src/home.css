@@ -59,12 +59,14 @@
 .friends-directory-rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
 .friends-directory-rows button { min-width: 0; max-width: 100%; white-space: normal; }
 .friends-directory-rows bdi { min-width: 0; overflow-wrap: anywhere; font-family: monospace; }
+.friends-directory-rows .friends-directory-alias { font-family: inherit; }
 .friends-directory-rows span { color: var(--muted); }
 .friends-conversations { margin-top: 16px; }
 .friends-conversations-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .friends-conversations-peers, .friends-conversations-messages { display: grid; gap: 8px; }
 .friends-conversations-peers { padding: 0; list-style: none; }
 .friends-conversations-peer, .friends-conversations-peers button { overflow-wrap: anywhere; font-family: monospace; }
+.friends-conversation-alias { overflow-wrap: anywhere; }
 .friends-conversations-peers button { max-width: 100%; white-space: normal; }
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
 @keyframes home-signal { from { transform: scaleY(.65); } to { transform: scaleY(1); } }

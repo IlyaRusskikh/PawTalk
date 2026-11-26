@@ -8,6 +8,7 @@ const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
 const contactsChannel = 'friends-contacts-list';
+const aliasChannel = 'friends-contact-alias-set';
 const requestsChannel = 'friends-requests-list';
 const initializeChannel = 'friends-storage-initialize';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
@@ -24,6 +25,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const lists = [];
   const directories = [];
   const conversations = [];
+  const aliasRequests = [];
   const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
@@ -60,6 +62,10 @@ function fixture(read = async () => page, mayReply = () => true) {
         directories.push(['friends', ...args]);
         return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
       },
+      async setContactAlias(...args) {
+        aliasRequests.push(args);
+        return { status: 'updated', alias: args[0].alias };
+      },
       async requests(...args) {
         directories.push(['requests', ...args]);
         return { status: 'ready', rows: [], nextCursor: null };
@@ -71,10 +77,11 @@ function fixture(read = async () => page, mayReply = () => true) {
     },
   });
   assert.deepEqual([...handlers.keys()], [channel, listChannel, openChannel, resumeChannel,
-    contactsChannel, requestsChannel, initializeChannel]);
+    contactsChannel, aliasChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, lists, starts, checks, denied, directories, conversations,
+    event, reads, lists, starts, checks, denied, directories, conversations, aliasRequests,
+    setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     open: (...args) => Promise.resolve().then(() => handlers.get(openChannel)(event, ...args)),
     resume: (...args) => Promise.resolve().then(() => handlers.get(resumeChannel)(event, ...args)),
     contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
@@ -175,4 +182,17 @@ test('confirmed conversation IPC fences open and resume replies and rejects extr
   assert.deepEqual(await resume(), { status: 'locked' });
   assert.deepEqual(conversations, [['open', request], ['resume']]);
   assert.deepEqual(checks, Array(7).fill(true));
+});
+
+test('contact alias IPC checks one argument and suppresses the private alias after revocation', async () => {
+  let allowed = true;
+  const { setAlias, aliasRequests, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId, alias: 'Contact alias' };
+  assert.deepEqual(await setAlias(), { status: 'invalid-request' });
+  assert.deepEqual(await setAlias(input, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await setAlias(input), { status: 'updated', alias: input.alias });
+  allowed = false;
+  assert.deepEqual(await setAlias(input), { status: 'locked' });
+  assert.deepEqual(aliasRequests, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
 });
