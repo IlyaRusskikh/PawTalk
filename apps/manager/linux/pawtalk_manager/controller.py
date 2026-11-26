@@ -5,8 +5,10 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
@@ -185,6 +188,13 @@ def _read_relay_socket_request(connection, deadline):
     return envelope['operation'], envelope['request']
 
 
+def _unlink_relay_runtime_entry(directory_fd, name):
+    try:
+        os.unlink(name, dir_fd=directory_fd)
+    except FileNotFoundError:
+        pass
+
+
 class RelayRecoveryAuthority:
     """Host record for one managed installation, outside the Server volume.
 
@@ -325,6 +335,69 @@ class RelayRecoveryAuthority:
                 connection.sendall(len(data).to_bytes(4, 'big') + data)
             except (OSError, ValueError, RecursionError):
                 return
+
+    @contextmanager
+    def runtime_socket(self, runtime_root, server_gid):
+        """Create one ephemeral Linux authority socket for the trusted launcher.
+
+        The launcher mounts this run directory read-only for Server. The
+        runtime root stays private to the host; this helper starts no process
+        and creates no session or backup.
+        """
+        if sys.platform != 'linux':
+            raise PermissionError('Relay runtime socket requires Linux')
+        self._require_admin()
+        if os.geteuid() != 0:
+            raise PermissionError('Relay runtime socket requires root')
+        if type(server_gid) is not int or not 0 <= server_gid < 2**32 - 1:
+            raise ValueError('Invalid Relay runtime group')
+
+        root = Path(runtime_root).absolute()
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as cleanup:
+            root_fd = os.open(root, directory_flags)
+            cleanup.callback(os.close, root_fd)
+            root_status = os.fstat(root_fd)
+            if root_status.st_uid != 0 or stat.S_IMODE(root_status.st_mode) != 0o700:
+                raise PermissionError('Relay runtime root must be private to root')
+
+            run_name = 'authority-' + secrets.token_hex(16)
+            os.mkdir(run_name, 0o700, dir_fd=root_fd)
+            cleanup.callback(os.rmdir, run_name, dir_fd=root_fd)
+            run_fd = os.open(run_name, directory_flags, dir_fd=root_fd)
+            cleanup.callback(os.close, run_fd)
+
+            secret = secrets.token_bytes(32)
+            if secret == bytes(32):
+                raise RuntimeError('Unable to create Relay runtime credential')
+            key_fd = os.open('runtime.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=run_fd)
+            cleanup.callback(_unlink_relay_runtime_entry, run_fd, 'runtime.key')
+            try:
+                if os.write(key_fd, secret) != len(secret):
+                    raise OSError('Unable to write Relay runtime credential')
+                os.fchown(key_fd, 0, server_gid)
+                os.fchmod(key_fd, 0o640)
+            finally:
+                os.close(key_fd)
+
+            cleanup.callback(_unlink_relay_runtime_entry, run_fd, 'authority.sock')
+            listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listener.bind(f'/proc/self/fd/{run_fd}/authority.sock')
+            socket_fd = os.open('authority.sock', os.O_PATH | os.O_NOFOLLOW, dir_fd=run_fd)
+            try:
+                if not stat.S_ISSOCK(os.fstat(socket_fd).st_mode):
+                    raise ValueError('Invalid Relay runtime socket entry')
+                socket_path = f'/proc/self/fd/{socket_fd}'
+                os.chown(socket_path, 0, server_gid)
+                os.chmod(socket_path, 0o660)
+            finally:
+                os.close(socket_fd)
+            listener.listen()
+
+            os.fchown(run_fd, 0, server_gid)
+            os.fchmod(run_fd, 0o750)
+            yield root / run_name, listener, secret
 
     def _read(self, project, generation, *, require_artifact=False):
         record = read_relay_recovery_floor(self.directory)

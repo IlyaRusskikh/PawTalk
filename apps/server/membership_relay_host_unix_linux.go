@@ -24,8 +24,9 @@ type relayHostUnixPeer struct {
 // This transport holds no runtime key. HMAC validation is performed separately
 // by the authority query against the launcher's provisioned runtime secret.
 type relayHostUnixTransport struct {
-	path string
-	peer relayHostUnixPeer
+	path        string
+	peer        relayHostUnixPeer
+	composeHost bool
 }
 
 func (transport relayHostUnixTransport) observe(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
@@ -38,7 +39,7 @@ func (transport relayHostUnixTransport) transition(ctx context.Context, request 
 
 func (transport relayHostUnixTransport) exchange(ctx context.Context, operation string, request any) (relayHostObservationResponse, error) {
 	denied := relayHostObservationResponse{}
-	if !filepath.IsAbs(transport.path) || transport.peer.pid <= 0 {
+	if !filepath.IsAbs(transport.path) || !transport.validPeerPolicy() {
 		return denied, errRelayHostObservationDenied
 	}
 	body, err := json.Marshal(struct {
@@ -88,6 +89,13 @@ func (transport relayHostUnixTransport) exchange(ctx context.Context, operation 
 		return denied, errRelayHostObservationDenied
 	}
 	return decodeRelayHostUnixReply(reply)
+}
+
+func (transport relayHostUnixTransport) validPeerPolicy() bool {
+	if transport.composeHost {
+		return transport.peer == (relayHostUnixPeer{})
+	}
+	return transport.peer.pid > 0
 }
 
 func (transport relayHostUnixTransport) matchesPeer(connection *net.UnixConn) bool {

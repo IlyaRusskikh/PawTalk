@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -129,4 +130,75 @@ func TestRelayHostUnixTransportAgainstManager(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Manager Unix fixture did not exit cleanly: %v, %s", err, diagnostics.String())
 	}
+}
+
+func TestRelayHostComposeTransportAcrossPIDNamespaces(t *testing.T) {
+	runtimeRoot, rendezvous := os.Getenv("PAWTALK_TEST_COMPOSE_RELAY_SOCKET"), os.Getenv("PAWTALK_TEST_COMPOSE_RELAY_RENDEZVOUS")
+	if runtimeRoot == "" && rendezvous == "" {
+		t.Skip("requires the opt-in two-container Relay host fixture")
+	}
+	if !filepath.IsAbs(runtimeRoot) || !filepath.IsAbs(rendezvous) || os.Getpid() != 1 || os.Geteuid() != 65532 || os.Getegid() != 65532 {
+		t.Fatal("the Server fixture must run as isolated PID 1 and UID/GID 65532")
+	}
+	if os.Getenv("PAWTALK_TEST_COMPOSE_RELAY_WRITABLE") == "1" {
+		if _, secret, err := newRelayComposeHostTransport(runtimeRoot); !errors.Is(err, errRelayHostObservationDenied) || secret != [32]byte{} {
+			t.Fatalf("writable runtime mount yielded access: %v", err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		data, err := os.ReadFile(rendezvous)
+		if err == nil {
+			var managerReady bool
+			if err := json.Unmarshal(data, &managerReady); err != nil || !managerReady {
+				t.Fatalf("invalid Manager rendezvous: %v", err)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("Manager did not publish its socket rendezvous")
+		case <-ticker.C:
+		}
+	}
+	transport, secret, err := newRelayComposeHostTransport(runtimeRoot)
+	if err != nil {
+		t.Fatalf("open read-only Manager runtime mount: %v", err)
+	}
+	binding, initial, _, _ := relayHostObservationFixture()
+	initial.Revision = 1
+	next := relayHostAuthorityHead{Revision: 2, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	observe := func(head relayHostAuthorityHead, key [32]byte, want error) {
+		t.Helper()
+		observation, err := queryRelayHostObservation(ctx, binding, head, key, time.Now, transport.observe)
+		if !errors.Is(err, want) || (want == nil && !observation.matches(binding, scope, head, time.Now())) ||
+			(want != nil && observation != (verifiedRelayHostObservation{})) {
+			t.Fatalf("cross-namespace observation = %v, want %v", err, want)
+		}
+	}
+	observe(initial, secret, nil)
+	var wrongKey [32]byte
+	if _, err := rand.Read(wrongKey[:]); err != nil || wrongKey == secret || wrongKey == ([32]byte{}) {
+		t.Fatal("unable to generate an independent test key")
+	}
+	observe(initial, wrongKey, errRelayHostObservationDenied)
+	// The Manager fixture refuses the third connection using a different host PID.
+	observe(initial, secret, errRelayHostObservationDenied)
+	if err := queryRelayHostTransition(ctx, binding, relayHostPrepare, initial, next, secret, time.Now, transport.transition); err != nil {
+		t.Fatalf("cross-namespace prepare: %v", err)
+	}
+	observe(initial, secret, errRelayHostObservationDenied)
+	if err := queryRelayHostTransition(ctx, binding, relayHostFinalize, initial, next, secret, time.Now, transport.transition); err != nil {
+		t.Fatalf("cross-namespace finalize: %v", err)
+	}
+	observe(next, secret, nil)
+	observe(initial, secret, errRelayHostObservationDenied)
 }

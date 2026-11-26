@@ -8,6 +8,7 @@ import json
 import hmac
 import os
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from pawtalk_manager.config import save
 
 requires_linux_peer = unittest.skipUnless(sys.platform == 'linux' and hasattr(socket, 'SO_PEERCRED'),
                                          'Linux Unix peer credentials are required')
+requires_linux_root = unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'geteuid', lambda: -1)() == 0,
+                                         'Linux root is required for the runtime socket permissions')
 
 
 def socket_frame(payload):
@@ -292,6 +295,102 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
               patch.object(self.authority, 'observe_runtime', return_value={'mac': 'a' * 64}) as observe):
             self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
             self.assertEqual(observe.call_args.kwargs, {'_connection_deadline': 15})
+
+    @requires_linux_root
+    def test_runtime_socket_bootstrap_private_layout_live_socket_and_fresh_runs(self):
+        runtime_root = self.root / 'ipc'
+        runtime_root.mkdir(mode=0o700)
+        server_gid = 65534
+
+        def expect_mode(path, kind, mode, gid):
+            info = path.lstat()
+            self.assertTrue(kind(info.st_mode))
+            self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (0, gid, mode))
+
+        with self.authority.runtime_socket(runtime_root, server_gid) as (run, listener, secret):
+            self.assertEqual(run.parent, runtime_root)
+            self.assertEqual({entry.name for entry in run.iterdir()}, {'authority.sock', 'runtime.key'})
+            self.assertEqual(stat.S_IMODE(runtime_root.stat().st_mode), 0o700)
+            expect_mode(run, stat.S_ISDIR, 0o750, server_gid)
+            expect_mode(run / 'runtime.key', stat.S_ISREG, 0o640, server_gid)
+            expect_mode(run / 'authority.sock', stat.S_ISSOCK, 0o660, server_gid)
+            self.assertEqual((run / 'runtime.key').read_bytes(), secret)
+            self.assertEqual(len(secret), 32)
+            self.assertNotEqual(secret, bytes(32))
+            listener.settimeout(2)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(2)
+                peer.connect(str(run / 'authority.sock'))
+                accepted, _ = listener.accept()
+                with accepted:
+                    peer.sendall(b'local fixture')
+                    self.assertEqual(accepted.recv(64), b'local fixture')
+        self.assertEqual(listener.fileno(), -1)
+        self.assertFalse(run.exists())
+        with self.authority.runtime_socket(runtime_root, server_gid) as (next_run, _, next_secret):
+            self.assertNotEqual(next_run, run)
+            self.assertNotEqual(next_secret, secret)
+        self.assertEqual(list(runtime_root.iterdir()), [])
+
+    @requires_linux_root
+    def test_runtime_socket_bootstrap_denies_bad_roots_or_existing_run(self):
+        runtime_root = self.root / 'ipc'
+        runtime_root.mkdir(mode=0o700)
+        alias = self.root / 'alias'
+        alias.symlink_to(runtime_root, target_is_directory=True)
+        with self.assertRaises(OSError), self.authority.runtime_socket(alias, 65534):
+            self.fail('symlink to private runtime root accepted')
+        with self.assertRaises(OSError), self.authority.runtime_socket(self.root / 'missing', 65534):
+            self.fail('missing runtime root accepted')
+        runtime_root.chmod(0o750)
+        with self.assertRaises(PermissionError), self.authority.runtime_socket(runtime_root, 65534):
+            self.fail('nonprivate runtime root accepted')
+        runtime_root.chmod(0o700)
+        os.chown(runtime_root, 65534, 65534)
+        with self.assertRaises(PermissionError), self.authority.runtime_socket(runtime_root, 65534):
+            self.fail('nonroot-owned runtime root accepted')
+        os.chown(runtime_root, 0, 0)
+        with patch.object(controller, 'admin', return_value=False), self.assertRaises(PermissionError):
+            with self.authority.runtime_socket(runtime_root, 65534):
+                self.fail('nonadministrator could create a runtime socket')
+        for gid in (True, -1, 2**32 - 1):
+            with self.subTest(gid=gid), self.assertRaises(ValueError), self.authority.runtime_socket(runtime_root, gid):
+                self.fail('invalid runtime group accepted')
+        self.assertEqual(list(runtime_root.iterdir()), [])
+
+        old_run = runtime_root / ('authority-' + 'a' * 32)
+        old_run.mkdir(mode=0o700)
+        marker = old_run / 'existing'
+        marker.write_bytes(b'old run fixture')
+        with patch.object(controller.secrets, 'token_hex', return_value='a' * 32):
+            with self.assertRaises(FileExistsError), self.authority.runtime_socket(runtime_root, 65534):
+                self.fail('existing runtime was reused')
+        self.assertEqual(marker.read_bytes(), b'old run fixture')
+        self.assertEqual(list(runtime_root.iterdir()), [old_run])
+
+    @requires_linux_root
+    def test_runtime_socket_bootstrap_cleans_partial_setup_and_launcher_failure(self):
+        runtime_root = self.root / 'ipc'
+        runtime_root.mkdir(mode=0o700)
+        fchmod = os.fchmod
+
+        def reject_publish(fd, mode):
+            if mode == 0o750:
+                raise OSError('synthetic publication failure')
+            return fchmod(fd, mode)
+
+        with patch.object(controller.os, 'fchmod', side_effect=reject_publish):
+            with self.assertRaisesRegex(OSError, 'publication failure'):
+                with self.authority.runtime_socket(runtime_root, 65534):
+                    self.fail('partially prepared runtime was yielded')
+        self.assertEqual(list(runtime_root.iterdir()), [])
+        with self.assertRaisesRegex(RuntimeError, 'launcher failed'):
+            with self.authority.runtime_socket(runtime_root, 65534) as (run, listener, _):
+                self.assertTrue(run.is_dir())
+                raise RuntimeError('synthetic launcher failed')
+        self.assertEqual(listener.fileno(), -1)
+        self.assertFalse(run.exists())
+        self.assertEqual(list(runtime_root.iterdir()), [])
 
     def test_runtime_observation_signs_only_exact_current_live_request(self):
         self.provision()
