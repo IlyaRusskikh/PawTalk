@@ -1,6 +1,7 @@
 'use strict';
 
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyPrivateContactCard } = require('./friends-contact-card.cjs');
 const { friendsProfileIdForRoot } = require('./friends-identity.cjs');
 const friendship = import('../../../../shared/dm-friendship.mjs');
 
@@ -8,11 +9,11 @@ const friendship = import('../../../../shared/dm-friendship.mjs');
 // supply the authenticated actor, clock, scoped identity and request admission. The store
 // returns null only for a confirmed absent pair, and compares the exact read
 // state atomically before writing. Storage errors propagate without an ACK.
-// The first observed peer root must come from the exact validated contact
-// identity in scope. The caller serializes admission changes with this operation.
+// The first peer root comes from a signed card for the exact scoped ID.
+// The caller serializes live admission changes with this operation.
 // Result statuses are private and may reveal state about the pair.
 async function processPrivateFriendProof({
-  store, localProfileId, localRoot, peerProfileId, observedPeerRoot, actorProfileId,
+  store, localProfileId, localRoot, peerProfileId, peerCard, maxCardLifetimeMs, actorProfileId,
   nowMs, policy, maximumRequests, admission, authorizePending, type, proof,
 }) {
   if (localProfileId === peerProfileId
@@ -29,12 +30,15 @@ async function processPrivateFriendProof({
     || snapshot.peerTrust !== 'tofu' || snapshot.pair?.localProfileId !== localProfileId
     || snapshot.pair.peerProfileId !== peerProfileId)) return { status: 'invalid-state' };
 
-  if (snapshot !== null && observedPeerRoot !== undefined && observedPeerRoot !== snapshot.peerRoot) {
-    return { status: 'pin-mismatch' };
+  let peerRoot = snapshot === null ? null : snapshot.peerRoot;
+  if (peerCard !== undefined) {
+    const result = verifyPrivateContactCard({
+      card: peerCard, expectedProfileId: peerProfileId, pinnedRoot: peerRoot, nowMs, maxLifetimeMs: maxCardLifetimeMs,
+    });
+    if (result.status !== 'verified-card') return { status: result.status };
+    peerRoot = result.identity.profileRoot;
   }
-  const peerRoot = snapshot === null ? observedPeerRoot : snapshot.peerRoot;
-  if (peerRoot === undefined || peerRoot === null) return { status: 'unconfirmed-actor' };
-  if (friendsProfileIdForRoot(peerRoot) !== peerProfileId) return { status: 'identity-mismatch' };
+  if (peerRoot === null) return { status: 'unconfirmed-actor' };
 
   const actorRoot = actorProfileId === localProfileId ? localRoot : peerRoot;
   const previous = snapshot === null ? null : snapshot.pair;
@@ -43,11 +47,17 @@ async function processPrivateFriendProof({
   if (type === 'request') {
     if (!Number.isSafeInteger(admission?.expiresAtMs) || admission.expiresAtMs <= nowMs
       || !Number.isSafeInteger(admission.issuedNotBeforeMs) || admission.issuedNotBeforeMs <= 0
-      || admission.issuedNotBeforeMs >= admission.expiresAtMs) return { status: 'admission-required' };
+      || admission.issuedNotBeforeMs >= admission.expiresAtMs
+      || !['targeted-friend-code', 'visible-community-member'].includes(admission.proofKind)) return { status: 'admission-required' };
+
+    const recipientProfileId = actorProfileId === localProfileId ? peerProfileId : localProfileId;
+    if (admission.senderProfileId !== actorProfileId || admission.recipientProfileId !== recipientProfileId) {
+      return { status: 'admission-mismatch' };
+    }
 
     const result = await verifyPrivateFriendRequest({
       proof, expectedSenderProfileId: actorProfileId,
-      expectedRecipientProfileId: actorProfileId === localProfileId ? peerProfileId : localProfileId,
+      expectedRecipientProfileId: recipientProfileId,
       pinnedSenderRoot: actorRoot, nowMs,
     });
     if (result.status !== 'verified') return { status: result.status };

@@ -1,6 +1,6 @@
-const { createHash, createPublicKey, verify } = require('node:crypto');
+const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
-const { friendsProfileIdForRoot } = require('./friends-identity.cjs');
+const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-identity.cjs');
 
 const maxRequestLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
@@ -10,15 +10,6 @@ function decodeCanonical(value, length) {
   if (typeof value !== 'string' || value.length !== Math.ceil(length * 4 / 3)) return null;
   const bytes = Buffer.from(value, 'base64url');
   return bytes.length === length && bytes.toString('base64url') === value ? bytes : null;
-}
-
-function verifies(root, bytes, signature) {
-  try {
-    const publicKey = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: root } });
-    return verify(null, bytes, publicKey, signature);
-  } catch {
-    return false;
-  }
 }
 
 // Private prototype transcript for main-process callers. Times are signed
@@ -52,7 +43,7 @@ async function verifyPrivateFriendRequest(input) {
     'pawtalk-friends-private-request-proof-prototype-v1',
     requestId, senderProfileId, senderRoot, recipientProfileId, String(issuedAtMs), String(expiresAtMs),
   );
-  if (!verifies(senderRoot, bytes, signature)) return { status: 'invalid-signature' };
+  if (!verifyFriendsRootSignature(senderRoot, bytes, signature)) return { status: 'invalid-signature' };
   if (nowMs < issuedAtMs) return { status: 'not-yet-valid' };
   if (nowMs >= expiresAtMs) return { status: 'expired' };
 
@@ -101,7 +92,7 @@ async function verifyPrivateFriendResolution(input) {
   const bytes = signatureFrame('pawtalk-friends-private-resolution-proof-prototype-v1',
     kind, requestId, requestDigest, request.senderProfileId, request.recipientProfileId,
     actorProfileId, actorRoot, String(issuedAtMs));
-  if (!verifies(actorRoot, bytes, signature)) return { status: 'invalid-signature' };
+  if (!verifyFriendsRootSignature(actorRoot, bytes, signature)) return { status: 'invalid-signature' };
   if (issuedAtMs < request.issuedAtMs) return { status: 'stale-resolution' };
   if (issuedAtMs > nowMs) return { status: 'not-yet-valid' };
   if (nowMs >= request.expiresAtMs) return { status: 'expired' };

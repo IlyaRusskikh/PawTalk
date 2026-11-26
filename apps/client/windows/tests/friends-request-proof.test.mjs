@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import verifier from '../electron/friends-request-proof.cjs';
 import service from '../electron/friends-proof-service.cjs';
+import contactCards from '../electron/friends-contact-card.cjs';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 
@@ -23,6 +24,23 @@ function identity() {
 function signedBytes(proof, domain = 'pawtalk-friends-private-request-proof-prototype-v1') {
   return signatureFrame(domain, proof.requestId, proof.senderProfileId, proof.senderRoot,
     proof.recipientProfileId, String(proof.issuedAtMs), String(proof.expiresAtMs));
+}
+
+const cardRoutes = [
+  { relayId: '1'.repeat(64), generationId: 'generation-1',
+    origin: 'https://relay-one.pawtalk.dev', tlsFingerprint: 'b'.repeat(64) },
+  { relayId: '2'.repeat(64), generationId: 'generation-2',
+    origin: 'https://relay-two.pawtalk.dev', tlsFingerprint: 'c'.repeat(64) },
+];
+
+function signCard(owner, nowMs, changes = {}, domain = 'pawtalk-friends-contact-card-prototype-v1') {
+  const card = { version: 1, profileId: owner.id, profileRoot: owner.root,
+    issuedAtMs: nowMs - 1, expiresAtMs: nowMs + day - 1, purpose: 'friend-request',
+    routes: cardRoutes, ...changes };
+  const frame = signatureFrame(domain, String(card.version), card.profileId, card.profileRoot,
+    String(card.issuedAtMs), String(card.expiresAtMs), card.purpose, String(card.routes.length),
+    ...card.routes.flatMap(route => [route.relayId, route.generationId, route.origin, route.tlsFingerprint]));
+  return { ...card, signature: sign(null, frame, owner.privateKey).toString('base64url') };
 }
 
 function fixture() {
@@ -242,15 +260,16 @@ test('private verified request and acceptance survive reopening and contend on a
       const context = { localProfileId: local.id, localRoot: local.root, peerProfileId: peer.id, nowMs: input.nowMs,
         policy: 'community-members', maximumRequests: 8 };
       const expiresAtMs = input.nowMs + 100;
-      const admission = { proofKind: 'targeted-friend-code', issuedNotBeforeMs: input.nowMs, expiresAtMs };
+      const admission = { proofKind: 'targeted-friend-code', issuedNotBeforeMs: input.nowMs, expiresAtMs,
+        senderProfileId: sender.id, recipientProfileId: recipient.id };
       const inbound = { ...context, type: 'request', proof: input.proof, admission,
-        observedPeerRoot: peer.root, actorProfileId: sender.id };
+        peerCard: signCard(peer, input.nowMs), maxCardLifetimeMs: day, actorProfileId: sender.id };
       let store = sqlitePairStore(path);
       try {
-        assert.deepEqual(await processPrivateFriendProof({ ...inbound, store, observedPeerRoot: undefined }),
+        assert.deepEqual(await processPrivateFriendProof({ ...inbound, store, peerCard: undefined }),
           { status: 'unconfirmed-actor' });
         assert.deepEqual(await processPrivateFriendProof({ ...inbound, store, actorProfileId: recipient.id }),
-          { status: 'identity-mismatch' });
+          { status: 'admission-mismatch' });
         const raced = await Promise.all([
           processPrivateFriendProof({ ...inbound, store }),
           processPrivateFriendProof({ ...inbound, store }),
@@ -312,17 +331,20 @@ test('first-contact root is pinned only with a valid admitted transition and sur
   const context = { store, localProfileId: local.id, localRoot: local.root, peerProfileId: peer.id,
     nowMs, policy: 'community-members', maximumRequests: 8 };
   const inbound = { ...context, type: 'request', proof: input.proof, actorProfileId: peer.id,
-    observedPeerRoot: peer.root, admission: { issuedNotBeforeMs: nowMs,
+    peerCard: signCard(peer, nowMs), maxCardLifetimeMs: day,
+    admission: { issuedNotBeforeMs: nowMs, senderProfileId: peer.id, recipientProfileId: local.id,
       expiresAtMs: nowMs + 100, proofKind: 'targeted-friend-code' } };
   const expectedPair = () => store.readPair(local.id, peer.id);
   try {
     for (const [change, status] of [
-      [{ observedPeerRoot: local.root }, 'identity-mismatch'],
+      [{ peerCard: signCard(local, nowMs) }, 'card-identity-mismatch'],
+      [{ admission: { ...inbound.admission, recipientProfileId: peer.id } }, 'admission-mismatch'],
       [{ localRoot: peer.root }, 'identity-mismatch'],
       [{ peerProfileId: peer.id.toUpperCase() }, 'identity-mismatch'],
       [{ proof: { ...inbound.proof, signature: 'A'.repeat(86) } }, 'invalid-signature'],
       [{ policy: 'nobody' }, 'policy-denied'],
       [{ admission: undefined }, 'admission-required'],
+      [{ admission: { ...inbound.admission, proofKind: 'unverified' } }, 'admission-required'],
     ]) {
       assert.deepEqual(await processPrivateFriendProof({ ...inbound, ...change }), { status });
       assert.equal(expectedPair(), null);
@@ -337,8 +359,8 @@ test('first-contact root is pinned only with a valid admitted transition and sur
     const pending = expectedPair();
     assert.equal(pending.peerRoot, peer.root);
     assert.equal(pending.peerTrust, 'tofu');
-    assert.deepEqual(await processPrivateFriendProof({ ...inbound, observedPeerRoot: local.root }),
-      { status: 'pin-mismatch' });
+    assert.deepEqual(await processPrivateFriendProof({ ...inbound, peerCard: signCard(local, nowMs) }),
+      { status: 'card-identity-mismatch' });
     assert.deepEqual(expectedPair(), pending);
 
     const decline = signResolution(request, local, nowMs, { kind: 'decline' });
@@ -356,4 +378,68 @@ test('first-contact root is pinned only with a valid admitted transition and sur
   } finally {
     store.db.close();
   }
+});
+
+test('a contact card binds identity, purpose and the ordered route declarations to its signature', () => {
+  const owner = identity();
+  const other = identity();
+  const nowMs = 1_700_000_000_000;
+  const card = signCard(owner, nowMs);
+  const { verifyPrivateContactCard } = contactCards;
+  const verify = (candidate, contexts = {}) => verifyPrivateContactCard({
+    card: candidate, expectedProfileId: owner.id, pinnedRoot: null, nowMs, maxLifetimeMs: day, ...contexts,
+  });
+  const verified = verify(card);
+  assert.equal(verified.status, 'verified-card');
+  assert.deepEqual(verified.identity, { profileId: owner.id, profileRoot: owner.root,
+    purpose: 'friend-request', routes: cardRoutes, trust: 'first-use' });
+  assert.ok(Object.isFrozen(verified.identity) && Object.isFrozen(verified.identity.routes));
+  assert.ok(verified.identity.routes.every(Object.isFrozen));
+  assert.equal(verify(card, { pinnedRoot: owner.root }).identity.trust, 'pinned');
+  assert.equal(verify(card, { expectedProfileId: other.id }).status, 'card-identity-mismatch');
+  assert.equal(verify({ ...card, profileRoot: other.root }).status, 'card-identity-mismatch');
+  for (const change of [
+    { issuedAtMs: card.issuedAtMs + 1 }, { expiresAtMs: card.expiresAtMs - 1 }, { purpose: 'identity-only' },
+    { routes: cardRoutes.slice().reverse() }, { routes: cardRoutes.slice(0, 1) },
+    ...Object.entries({
+      relayId: '3'.repeat(64), generationId: 'changed-generation',
+      tlsFingerprint: 'd'.repeat(64), origin: 'https://replaced.pawtalk.dev',
+    }).map(([key, value]) => ({ routes: [{ ...cardRoutes[0], [key]: value }, cardRoutes[1]] })),
+  ]) {
+    assert.equal(verify({ ...card, ...change }).status, 'invalid-card-signature');
+  }
+  assert.equal(verify(signCard(owner, nowMs, {}, 'unrelated-domain')).status, 'invalid-card-signature');
+  assert.equal(verify(card, { nowMs: card.expiresAtMs }).status, 'card-expired');
+  assert.equal(verify(card, { nowMs: card.issuedAtMs - 1 }).status, 'card-not-yet-valid');
+  assert.equal(verify(card, { maxLifetimeMs: day - 1 }).status, 'malformed-card');
+  assert.equal(verify({ ...card, bearer: 'must-not-enter-card' }).status, 'malformed-card');
+});
+
+test('signed cards with unsafe, ambiguous or excessive route declarations are rejected', () => {
+  const owner = identity();
+  const nowMs = 1_700_000_000_000;
+  const card = signCard(owner, nowMs);
+  const verify = candidate => contactCards.verifyPrivateContactCard({
+    card: candidate, expectedProfileId: owner.id, pinnedRoot: null, nowMs, maxLifetimeMs: day,
+  });
+  const first = cardRoutes[0];
+  for (const origin of [
+    'https://127.0.0.1', 'https://169.254.1.1', 'https://0x7f000001',
+    'https://relay-one.pawtalk.dev:443', 'https://Relay-one.pawtalk.dev',
+    'https://relay-one.pawtalk.dev/', 'https://relay-one.pawtalk.dev/dm', 'http://relay-one.pawtalk.dev',
+  ]) {
+    assert.equal(verify(signCard(owner, nowMs, { routes: [{ ...first, origin }] })).status, 'invalid-card-routes');
+  }
+  for (const routes of [
+    [first, { ...cardRoutes[1], relayId: first.relayId }],
+    [first, { ...cardRoutes[1], origin: first.origin }],
+    [{ ...first, secret: 'must-not-enter-a-route' }],
+    [{ ...first, tlsFingerprint: 'A'.repeat(64) }],
+    Array.from({ length: 9 }, (_, index) => ({ ...first,
+      relayId: String(index).repeat(64), origin: 'https://relay-' + index + '.pawtalk.dev' })),
+  ]) {
+    assert.equal(verify(signCard(owner, nowMs, { routes })).status, 'invalid-card-routes');
+  }
+  assert.deepEqual(verify(signCard(owner, nowMs, { purpose: 'identity-only', routes: [] })).identity.routes, []);
+  assert.equal(verify({ ...card, signature: card.signature.slice(1) + '=' }).status, 'malformed-card');
 });
