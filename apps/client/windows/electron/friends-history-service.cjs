@@ -21,11 +21,14 @@ const lastConversationSize = friendSinceOffset + 8;
 function readRequest(request, operation) {
   const addressed = operation === 'read' || operation === 'conversation';
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
-      Object.keys(request).some(key => key !== 'cursor' && (!addressed || key !== 'peerId'))) return null;
+      Reflect.ownKeys(request).some(key => key !== 'cursor' && (!addressed || key !== 'peerId') &&
+        (operation !== 'friends' || key !== 'hiddenOnly'))) return null;
   if (addressed && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
+  const hiddenOnly = Object.hasOwn(request, 'hiddenOnly');
+  if (hiddenOnly && request.hiddenOnly !== true) return null;
   const cursor = request.cursor === undefined ? null : request.cursor;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
-  return { peerId: addressed ? request.peerId : null, cursor };
+  return { peerId: addressed ? request.peerId : null, cursor, hiddenOnly };
 }
 
 function readContactUpdate(request, field) {
@@ -33,7 +36,7 @@ function readContactUpdate(request, field) {
       Reflect.ownKeys(request).length !== 2 || !Object.hasOwn(request, 'peerId') || !Object.hasOwn(request, field) ||
       typeof request.peerId !== 'string' || !profilePattern.test(request.peerId)) return null;
   const value = request[field];
-  if (field === 'favorite') return typeof value === 'boolean' ? { peerId: request.peerId, favorite: value, cursor: null } : null;
+  if (field !== 'alias') return typeof value === 'boolean' ? { peerId: request.peerId, [field]: value, cursor: null } : null;
   const alias = normalizeContactAlias(value);
   return alias === undefined ? null : { peerId: request.peerId, alias, cursor: null };
 }
@@ -236,6 +239,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const { friendSinceMs } = pair;
       if (seek && seek.friendSinceMs !== friendSinceMs) return { status: 'invalid-request' };
       if (!allowed(epoch)) return { status: 'locked' };
+      const hidden = await pairs.readHiddenFromTransaction(tx, profileId, peerId, friendSinceMs);
+      if (!allowed(epoch)) return { status: 'locked' };
+      if (hidden && resume) return { status: 'none' };
       const alias = await pairs.readAliasFromTransaction(tx, profileId, peerId);
       if (!allowed(epoch)) return { status: 'locked' };
       const favorite = await pairs.readFavoriteFromTransaction(tx, profileId, peerId);
@@ -260,6 +266,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const reply = { peerId, ...payload };
       if (alias !== null) reply.alias = alias;
       if (favorite) reply.favorite = true;
+      if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
       return { payload: reply, cursor, friendSinceMs, unread: snapshot, markThrough };
@@ -292,7 +299,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const scopedCursors = operation === 'search' ? searchCursors : cursors;
       const seek = request.cursor === null ? null : scopedCursors.get(request.cursor);
       if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation ||
-          seek.peerId !== request.peerId || (operation === 'search' && seek.searchKey !== request.searchKey))) {
+          seek.peerId !== request.peerId || (operation === 'search' && seek.searchKey !== request.searchKey) ||
+          (operation === 'friends' && seek.hiddenOnly !== request.hiddenOnly))) {
         return { status: 'invalid-request' };
       }
       const mark = operation === 'mark' ? readTokens.get(request.token) : null;
@@ -329,7 +337,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (operation === 'initialize') return { status: 'initialized' };
       const directory = operation === 'friends' || operation === 'requests';
-      const contactUpdate = operation === 'alias' || operation === 'favorite';
+      const contactUpdate = operation === 'alias' || operation === 'favorite' || operation === 'hidden';
       const resume = operation === 'resume';
       const conversation = operation === 'conversation' || resume;
       const search = operation === 'search';
@@ -337,10 +345,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const readAt = directory ? now() : null;
       let page;
       if (contactUpdate) {
-        page = await updateFriend(current.store, profileId, request.peerId, epoch, async (tx, pairs) => {
+        page = await updateFriend(current.store, profileId, request.peerId, epoch, async (tx, pairs, pair) => {
           if (operation === 'favorite') {
             await pairs.writeFavoriteFromTransaction(tx, profileId, request.peerId, request.favorite);
             return { status: 'updated', favorite: request.favorite };
+          }
+          if (operation === 'hidden') {
+            await pairs.writeHiddenFromTransaction(tx, profileId, request.peerId, pair.friendSinceMs, request.hidden);
+            return { status: 'updated', hidden: request.hidden };
           }
           await pairs.writeAliasFromTransaction(tx, profileId, request.peerId, request.alias);
           return { status: 'updated', alias: request.alias };
@@ -372,7 +384,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }));
       } else if (directory) {
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
-        page = await pairs.listDirectory({ ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch) });
+        page = await pairs.listDirectory({
+          ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch), hiddenOnly: request.hiddenOnly,
+        });
       } else if (operation === 'list') {
         page = await current.store.listIncomingConversations(options);
       } else {
@@ -401,6 +415,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           cursor, profileId, peerId: conversation ? payload.peerId : request.peerId,
           operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs, unread: projection.unread,
           searchKey: request.searchKey,
+          hiddenOnly: request.hiddenOnly,
         });
         if (scopedCursors.size > maxCursors) scopedCursors.delete(scopedCursors.keys().next().value);
       }
@@ -438,7 +453,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     let request;
     if (operation === 'initialize' || operation === 'resume') request = { peerId: null, cursor: null };
     else if (operation === 'badge-store') request = { cursor: null, canRead: input };
-    else if (operation === 'alias' || operation === 'favorite') request = readContactUpdate(input, operation);
+    else if (operation === 'alias' || operation === 'favorite' || operation === 'hidden') request = readContactUpdate(input, operation);
     else if (operation === 'draft') request = readDraftRequest(input);
     else if (operation === 'search') request = readSearchRequest(input);
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
@@ -523,8 +538,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: lease.profileId });
     const snapshot = await pairs.readBadgeSnapshot({ mayRead: mayScan, now });
     if (!snapshot || !mayScan()) return null;
+    const activityRevision = await lease.store.transaction(tx =>
+      mayScan() ? tx.readInboxActivityHead({ profileId: lease.profileId }) : null);
+    if (activityRevision === null || !mayScan()) return null;
     const confirmed = await readIdentity();
-    return mayScan() && confirmed?.profileId === lease.profileId ? snapshot : null;
+    return mayScan() && confirmed?.profileId === lease.profileId ? { ...snapshot, activityRevision } : null;
   }
 
   return Object.freeze({
@@ -537,6 +555,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     friends: input => read(input, 'friends'),
     setContactAlias: input => read(input, 'alias'),
     setContactFavorite: input => read(input, 'favorite'),
+    setContactHidden: input => read(input, 'hidden'),
     saveConversationDraft: input => read(input, 'draft'),
     requests: input => read(input, 'requests'),
     initialize: () => read(undefined, 'initialize'),
@@ -565,6 +584,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-contacts-list', 'friends', 1],
     ['friends-contact-alias-set', 'setContactAlias', 1],
     ['friends-contact-favorite-set', 'setContactFavorite', 1],
+    ['friends-contact-hidden-set', 'setContactHidden', 1],
     ['friends-requests-list', 'requests', 1],
     ['friends-storage-initialize', 'initialize', 0],
   ]) {

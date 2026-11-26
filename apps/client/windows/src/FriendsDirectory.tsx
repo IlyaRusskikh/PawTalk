@@ -4,36 +4,43 @@ import { t } from './i18n';
 import { Button } from './ui/Button';
 
 export type FriendsDirectoryAccess = {
-  list(cursor: string | null): Promise<FriendsDirectoryPage>;
+  list(cursor: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;
   onClear(callback: () => void): () => void;
+  onChanged?(callback: () => void): () => void;
 };
 
 type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
 
-export function FriendsDirectory({ kind, list, onClear, onOpen, unreadOnly, onUnreadOnlyChange }: FriendsDirectoryAccess & {
+export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unreadOnly, onUnreadOnlyChange,
+  hiddenOnly, refreshPaused = false }: FriendsDirectoryAccess & {
   kind: 'friends' | 'requests';
   onOpen?(peerId: string): void;
   unreadOnly?: boolean;
   onUnreadOnlyChange?(value: boolean): void;
+  hiddenOnly?: boolean;
+  refreshPaused?: boolean;
 }) {
   const [view, setView] = useState<View>({ status: 'locked' });
   const [loadingMore, setLoadingMore] = useState(false);
   const [now, setNow] = useState(Date.now);
   const generation = useRef(0);
   const pending = useRef(false);
+  const refreshQueued = useRef(false);
+  const refreshBlocked = useRef(refreshPaused);
+  const refreshForeground = useRef(false);
   const id = useId();
   const foreground = () => !document.hidden && document.hasFocus();
 
-  const load = useCallback(async (previous?: DirectoryPage) => {
+  const load = useCallback(async function load(previous?: DirectoryPage, refresh = false): Promise<void> {
     if (!foreground() || pending.current) return;
     const current = ++generation.current;
     pending.current = true;
-    if (previous) setLoadingMore(true);
+    if (previous || refresh) setLoadingMore(true);
     else setView({ status: 'loading' });
     try {
       const result = await list(previous?.nextCursor ?? null);
-      if (generation.current !== current || !foreground()) return;
+      if (generation.current !== current || !foreground() || refreshQueued.current && !refreshBlocked.current) return;
       if (result.status !== 'ready') {
         const status = result.status === 'locked' || result.status === 'storage-uninitialized' ? result.status : 'unavailable';
         setView({ status });
@@ -49,6 +56,10 @@ export function FriendsDirectory({ kind, list, onClear, onOpen, unreadOnly, onUn
       if (generation.current === current) {
         pending.current = false;
         setLoadingMore(false);
+        if (refreshQueued.current && !refreshBlocked.current && refreshForeground.current && foreground()) {
+          refreshQueued.current = false;
+          void load(undefined, true);
+        }
       }
     }
   }, [list]);
@@ -57,30 +68,56 @@ export function FriendsDirectory({ kind, list, onClear, onOpen, unreadOnly, onUn
     function clear() {
       generation.current++;
       pending.current = false;
+      refreshQueued.current = false;
       setLoadingMore(false);
       setView({ status: 'locked' });
     }
     function focus() {
-      if (foreground()) void load();
+      if (!foreground()) return;
+      refreshForeground.current = true;
+      void load();
+    }
+    function blur() {
+      refreshForeground.current = false;
+      clear();
     }
     function visibilityChanged() {
-      if (document.hidden) clear();
+      if (document.hidden) blur();
       else focus();
     }
     const unsubscribe = onClear(clear);
-    window.addEventListener('blur', clear);
+    window.addEventListener('blur', blur);
     window.addEventListener('focus', focus);
     document.addEventListener('visibilitychange', visibilityChanged);
     focus();
     return () => {
       generation.current++;
       pending.current = false;
+      refreshForeground.current = false;
+      refreshQueued.current = false;
       unsubscribe();
-      window.removeEventListener('blur', clear);
+      window.removeEventListener('blur', blur);
       window.removeEventListener('focus', focus);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [load, onClear]);
+
+  useLayoutEffect(() => onChanged?.(() => {
+    if (!refreshForeground.current || !foreground()) return;
+    if (pending.current || refreshBlocked.current) {
+      refreshQueued.current = true;
+      return;
+    }
+    void load(undefined, true);
+  }), [load, onChanged]);
+
+  useLayoutEffect(() => {
+    refreshBlocked.current = refreshPaused;
+    if (!refreshPaused && refreshQueued.current && !pending.current && refreshForeground.current && foreground()) {
+      refreshQueued.current = false;
+      void load(undefined, true);
+    }
+  }, [load, refreshPaused]);
 
   const rows = view.status === 'ready' ? view.rows.filter(row => !('expiresAtMs' in row) || row.expiresAtMs > now) : [];
   const visibleRows = unreadOnly ? rows.filter(row => 'unread' in row && (row.unread ?? 0) > 0) : rows;
@@ -138,7 +175,8 @@ export function FriendsDirectory({ kind, list, onClear, onOpen, unreadOnly, onUn
         {t(view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
       </p>}
       {!rows.length && !unreadOnly && view.nextCursor === null && <p role="status">
-        {t(kind === 'friends' ? 'Подтверждённых друзей пока нет.' : 'Активных запросов пока нет.')}
+        {t(kind === 'requests' ? 'Активных запросов пока нет.' :
+          hiddenOnly ? 'Скрытых диалогов пока нет.' : 'Подтверждённых друзей пока нет.')}
       </p>}
       {view.nextCursor !== null && <Button type="button" disabled={loadingMore} onClick={() => void load(view)}>
         {t('Показать ещё')}

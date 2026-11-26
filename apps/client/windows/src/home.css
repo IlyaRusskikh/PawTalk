@@ -72,6 +72,8 @@
 .home-friends-profile .ui-button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .home-friends-profile input { min-width: 0; font-family: monospace; }
 .friends-directory-rows { display: grid; gap: 8px; padding: 0; list-style: none; }
+.friends-hidden-toggle { margin-block-end: 12px; }
+.friends-hidden-toggle[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
 .friends-directory-rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
 .friends-directory-rows button { min-width: 0; max-width: 100%; white-space: normal; }
 .friends-directory-rows bdi { min-width: 0; overflow-wrap: anywhere; font-family: monospace; }

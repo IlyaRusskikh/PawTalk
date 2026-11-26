@@ -111,6 +111,40 @@ test('foreground polling refreshes at a request expiry and stops on revocation',
   assert.equal(reads, 2);
 });
 
+test('directory refresh observes new incoming activity even when displayed counts are capped', async t => {
+  let activityRevision = 10;
+  let allowed = true;
+  let changes = 0;
+  const published = [];
+  const monitor = createFriendsBadgeMonitor({
+    mayRead: () => allowed,
+    readSnapshot: async () => ({ ...message(100), activityRevision }),
+    publish: value => published.push(value),
+    onActivityChanged: () => changes++,
+  });
+  t.after(monitor.clear);
+  monitor.refresh();
+  await setImmediate();
+  assert.equal(changes, 1);
+  monitor.refresh();
+  await setImmediate();
+  assert.equal(changes, 1);
+
+  activityRevision = 11;
+  monitor.refresh();
+  await setImmediate();
+  assert.equal(changes, 2);
+  assert.deepEqual(published, [counts(100)]);
+  assert.deepEqual(monitor.get(), counts(100));
+
+  allowed = false;
+  activityRevision = 12;
+  monitor.refresh();
+  await setImmediate();
+  assert.equal(changes, 2);
+  assert.equal(monitor.get(), null);
+});
+
 test('badge snapshot IPC requires the authorized sender and zero arguments and exposes only counts', async t => {
   const monitor = createFriendsBadgeMonitor({
     mayRead: () => true,

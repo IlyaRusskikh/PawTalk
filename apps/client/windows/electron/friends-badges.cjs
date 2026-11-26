@@ -5,17 +5,19 @@ const maximumBadgeCount = 100;
 
 function validateSnapshot(snapshot) {
   if (snapshot === null) return null;
-  const { unreadMessages, incomingRequests, expiresAtMs } = snapshot;
+  const { unreadMessages, incomingRequests, expiresAtMs, activityRevision } = snapshot;
   if (![unreadMessages, incomingRequests].every(count =>
     Number.isInteger(count) && count >= 0 && count <= maximumBadgeCount) ||
-    (incomingRequests === 0 ? expiresAtMs !== null : !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0)) {
+    (incomingRequests === 0 ? expiresAtMs !== null : !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0) ||
+    (activityRevision !== undefined && (!Number.isSafeInteger(activityRevision) || activityRevision < 0))) {
     throw new Error('Invalid Friends badge snapshot');
   }
-  return { counts: { unreadMessages, incomingRequests }, expiresAtMs };
+  return { counts: { unreadMessages, incomingRequests }, expiresAtMs, activityRevision };
 }
 
-function createFriendsBadgeMonitor({ mayRead, readSnapshot, publish, now = Date.now }) {
+function createFriendsBadgeMonitor({ mayRead, readSnapshot, publish, onActivityChanged, now = Date.now }) {
   let snapshot = null;
+  let lastActivityRevision = 0;
   let generation = 0;
   let timer;
   let pending = false;
@@ -32,6 +34,10 @@ function createFriendsBadgeMonitor({ mayRead, readSnapshot, publish, now = Date.
     if (counts?.unreadMessages !== previous?.unreadMessages || counts?.incomingRequests !== previous?.incomingRequests) {
       publish(counts ?? null);
     }
+    if (next?.activityRevision > lastActivityRevision) {
+      lastActivityRevision = next.activityRevision;
+      onActivityChanged?.();
+    }
   }
 
   function expired(value) {
@@ -41,6 +47,7 @@ function createFriendsBadgeMonitor({ mayRead, readSnapshot, publish, now = Date.
   function clear() {
     generation++;
     pending = false;
+    lastActivityRevision = 0;
     clearTimeout(timer);
     replace(null);
   }

@@ -14,6 +14,7 @@ export type FriendsHistoryAccess = {
   markRead?: NonNullable<NonNullable<Window['desktop']>['markFriendsConversationRead']>;
   setAlias?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactAlias']>;
   setFavorite?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactFavorite']>;
+  setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   initialize?(): Promise<FriendsStorageInitialization>;
@@ -27,6 +28,7 @@ type HistoryView = Page & {
   peerId: string;
   alias?: string;
   favorite?: boolean;
+  hidden?: boolean;
   draft?: string;
   draftToken?: string;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
@@ -35,19 +37,21 @@ type HistoryView = Page & {
 };
 type View = ListView | HistoryView;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
+type ConversationPreference = 'favorite' | 'hidden';
 
 function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, saveDraft, search, initialize, onClear, contacts }: FriendsHistoryAccess & {
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search, initialize, onClear, contacts }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [checkingResume, setCheckingResume] = useState(Boolean(open && resume));
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const [hiddenOnly, setHiddenOnly] = useState(false);
   const [writingConversation, setWritingConversation] = useState(false);
-  const [favoriteError, setFavoriteError] = useState(false);
+  const [preferenceError, setPreferenceError] = useState<ConversationPreference | null>(null);
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
   const [searching, setSearching] = useState(false);
@@ -77,12 +81,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     directoryReads.current++;
     setReadingContacts(true);
     try {
-      return await listContacts(cursor);
+      return await (hiddenOnly ? listContacts(cursor, true) : listContacts(cursor));
     } finally {
       directoryReads.current--;
       if (mounted.current && directoryReads.current === 0) setReadingContacts(false);
     }
-  }, [listContacts]);
+  }, [hiddenOnly, listContacts]);
 
   useLayoutEffect(() => {
     let active = true;
@@ -97,7 +101,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       searchTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
-      setFavoriteError(false);
+      setPreferenceError(null);
       setSearchDialog(null);
       setView(null);
     }
@@ -115,7 +119,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (document.hidden || !document.hasFocus()) return;
           const page = await resume();
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
-            setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite,
+            setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -168,7 +172,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreAliasFocus.current = false;
     restoreSearchFocus.current = false;
     setAliasEditor(null);
-    setFavoriteError(false);
+    setPreferenceError(null);
     setSearchDialog(null);
     setView(null);
   }, []);
@@ -260,6 +264,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         const seen = new Set(next.items.map(item => item.messageId));
         const initialDraft = next.cursor === null && !next.draftToken && confirmed?.draftToken ? confirmed : undefined;
         setView({ kind: next.kind, peerId: next.peerId, alias: confirmed?.alias, favorite: confirmed?.favorite,
+          hidden: confirmed?.hidden,
           draftToken: next.draftToken ?? initialDraft?.draftToken, draft: next.draft ?? initialDraft?.draft,
           unreadFrom: next.unreadFrom ?? confirmed?.unreadFrom, readToken: confirmed?.readToken ?? next.readToken,
           items: [...next.items, ...page.items.filter(item => !seen.has(item.messageId))],
@@ -336,23 +341,29 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
-  async function toggleFavorite() {
-    if (!setFavorite || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
+  async function togglePreference(preference: ConversationPreference) {
+    const save = preference === 'favorite' ? setFavorite : setHidden;
+    if (!save || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     writeInFlight.current = true;
     const current = ++request.current;
     setWritingConversation(true);
-    setFavoriteError(false);
+    setPreferenceError(null);
     try {
-      const result = await setFavorite(view.peerId, !view.favorite);
+      const result = await save(view.peerId, !view[preference]);
       if (current !== request.current) return;
       if (document.hidden || !document.hasFocus()) setView(null);
-      else if (result.status === 'updated') setView({ ...view, favorite: result.favorite });
-      else if (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required') close();
-      else setFavoriteError(true);
+      else if (result.status === 'updated') {
+        if ('favorite' in result) setView({ ...view, favorite: result.favorite });
+        else {
+          setHiddenOnly(false);
+          close();
+        }
+      } else if (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required') close();
+      else setPreferenceError(preference);
     } catch {
-      if (current === request.current && !document.hidden && document.hasFocus()) setFavoriteError(true);
+      if (current === request.current && !document.hidden && document.hasFocus()) setPreferenceError(preference);
     } finally {
       writeInFlight.current = false;
       if (mounted.current) setWritingConversation(false);
@@ -370,9 +381,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const savingAlias = aliasEditor?.status === 'saving';
 
   return <>
+    {!view && contacts && setHidden && <Button type="button" className="friends-hidden-toggle" aria-pressed={hiddenOnly}
+      aria-disabled={writingConversation || searching || readingContacts || undefined}
+      onClick={() => {
+        if (!writeInFlight.current && !searchInFlight.current && !directoryReads.current) setHiddenOnly(value => !value);
+      }}>{t('Скрытые диалоги')}</Button>}
     {!view && contacts && (writingConversation || searching && !searchOpen) && <p role="status">{t('Загружаем список…')}</p>}
     {!view && contacts && !writingConversation && (!searching || searchOpen) && <FriendsDirectory kind="friends"
-      list={readContacts} onClear={contacts.onClear}
+      key={hiddenOnly ? 'hidden' : 'visible'} list={readContacts} onClear={contacts.onClear} onChanged={contacts.onChanged}
+      hiddenOnly={hiddenOnly} refreshPaused={searchOpen || searching}
       unreadOnly={markRead ? unreadOnly : undefined} onUnreadOnlyChange={markRead ? setUnreadOnly : undefined}
       onOpen={open && (peerId => void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' }))}/>}
     <div className="friends-conversations" ref={archive}>
@@ -399,8 +416,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openSearch(event.currentTarget, view.peerId)}>{t('Поиск в диалоге')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setFavorite &&
-            <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void toggleFavorite()}>
+            <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void togglePreference('favorite')}>
               {t(view.favorite ? 'Убрать из избранного' : 'Добавить в избранное')}
+            </Button>}
+          {view.kind === 'conversation' && view.status === 'ready' && setHidden &&
+            <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void togglePreference('hidden')}>
+              {t(view.hidden ? 'Вернуть в список друзей' : 'Скрыть диалог')}
             </Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setAlias &&
             <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={event => {
@@ -409,8 +430,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               setAliasEditor({ draft: view.alias ?? '', status: 'editing' });
             }}>{t('Изменить псевдоним')}</Button>}
         </div>
-        {view.kind === 'conversation' && favoriteError &&
-          <p className="text-error" role="alert">{t('Не удалось изменить избранное. Попробуйте ещё раз.')}</p>}
+        {view.kind === 'conversation' && preferenceError &&
+          <p className="text-error" role="alert">{t(preferenceError === 'favorite'
+            ? 'Не удалось изменить избранное. Попробуйте ещё раз.'
+            : 'Не удалось изменить видимость диалога. Попробуйте ещё раз.')}</p>}
         {view.kind === 'list' && view.peers.length > 0 && <ul className="friends-conversations-peers">
           {view.peers.map(peerId => <li key={peerId}>
             <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load({

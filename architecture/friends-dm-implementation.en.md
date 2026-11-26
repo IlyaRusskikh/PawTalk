@@ -242,6 +242,8 @@ The Friends list counts unique indexed incoming messages and can show only conve
 
 You can add or remove a favorite from a confirmed conversation. The Friends list places favorites first. Within each group, dialogs are ordered by their latest indexed incoming message in local commit order. Conversations without that index use a stable profile ID order. Older messages remain available in history. Favorites are stored in the encrypted profile on this device.
 
+You can hide a confirmed conversation from the Friends list and open or restore it from Hidden conversations. The local encrypted profile keeps its history, draft, favorites and read position. A newly saved incoming message returns the conversation to the Friends list while the friendship is confirmed and unblocked. The open Friends list refreshes when the client observes new incoming activity.
+
 A confirmed conversation can hold a local text draft in the shared formatting editor. Changes are saved to the encrypted profile, and clearing the field removes the saved draft. The last saved text returns when the same conversation is reopened. Drafts are scoped to the local profile and the current friendship. This editor currently prepares text for later use.
 
 Search in Paw checks the active profile’s saved incoming messages, including older archive records and former conversations. It can cover a single conversation or the entire local history. Matching is literal and case-insensitive. The app reads bounded pages from the encrypted store and shows excerpts. A page without matches may still have more history to search. The search stays on the device and uses the same protected access as history.

@@ -20,6 +20,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   peerId: string;
   alias?: string;
   favorite?: true;
+  hidden?: true;
   unreadFrom?: number;
   readToken?: string;
   draft?: string;
@@ -31,11 +32,13 @@ type FriendsContactAliasResult = { status: 'updated'; alias: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsContactFavoriteResult = { status: 'updated'; favorite: boolean }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
+type FriendsContactHiddenResult = { status: 'updated'; hidden: boolean }
+  | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true }
+type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true }
   | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -61,12 +64,14 @@ interface Window {
     markFriendsConversationRead?(token: string): Promise<FriendsConversationReadResult>;
     setFriendsContactAlias?(peerId: string, alias: string | null): Promise<FriendsContactAliasResult>;
     setFriendsContactFavorite?(peerId: string, favorite: boolean): Promise<FriendsContactFavoriteResult>;
+    setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
-    listFriendsContacts?(cursor?: string | null): Promise<FriendsDirectoryPage>;
+    listFriendsContacts?(cursor?: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     initializeFriendsStorage?(): Promise<FriendsStorageInitialization>;
     onFriendsHistoryCleared?(callback: () => void): () => void;
+    onFriendsDirectoryChanged?(callback: () => void): () => void;
     getFriendsBadges?(): Promise<FriendsBadgeCounts | null>;
     onFriendsBadgesChanged?(callback: (counts: FriendsBadgeCounts | null) => void): () => void;
     onMembershipServerEvent?(callback:(event:import('./membership').ServerEvent)=>void):()=>void;

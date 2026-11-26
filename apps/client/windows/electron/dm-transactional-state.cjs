@@ -40,11 +40,15 @@ function logicalMessageKey(address, messageId) {
   return 'message.' + [address.senderProfileId, address.recipientProfileId, messageId].map(identifier).join('.');
 }
 
+function activityHeadKey(profileId) {
+  return 'history-activity-head.' + profileId;
+}
+
 function inboxKeys({ recipientProfileId, senderProfileId }) {
   const pair = recipientProfileId + '.' + senderProfileId;
   return { head: 'history-head.' + pair, recent: 'history.' + pair + '.', order: 'history-order.' + pair + '.',
     legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair,
-    activityHead: 'history-activity-head.' + recipientProfileId, activity: 'history-activity.' + pair,
+    activityHead: activityHeadKey(recipientProfileId), activity: 'history-activity.' + pair,
     receivedAt: 'history-received-at.' + pair + '.' };
 }
 
@@ -273,6 +277,10 @@ function openTransaction(connection, profileId) {
         }
         return activity;
       });
+    },
+    readInboxActivityHead({ profileId: owner }) {
+      if (profileId === null || identifier(owner) !== profileId) throw new Error('Wrong DM inbox profile');
+      return run(() => readSequence(activityHeadKey(owner)));
     },
     markIncomingRead({ profileId: owner, peerId, through }) {
       const history = unreadKeys(owner, peerId);

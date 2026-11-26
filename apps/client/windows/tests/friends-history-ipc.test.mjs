@@ -13,6 +13,7 @@ const draftChannel = 'friends-conversation-draft-save';
 const contactsChannel = 'friends-contacts-list';
 const aliasChannel = 'friends-contact-alias-set';
 const favoriteChannel = 'friends-contact-favorite-set';
+const hiddenChannel = 'friends-contact-hidden-set';
 const requestsChannel = 'friends-requests-list';
 const initializeChannel = 'friends-storage-initialize';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
@@ -32,6 +33,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const conversations = [];
   const aliasRequests = [];
   const favoriteRequests = [];
+  const hiddenRequests = [];
   const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
@@ -84,6 +86,10 @@ function fixture(read = async () => page, mayReply = () => true) {
         favoriteRequests.push(args);
         return { status: 'updated', favorite: args[0].favorite };
       },
+      async setContactHidden(...args) {
+        hiddenRequests.push(args);
+        return { status: 'updated', hidden: args[0].hidden };
+      },
       async requests(...args) {
         directories.push(['requests', ...args]);
         return { status: 'ready', rows: [], nextCursor: null };
@@ -99,13 +105,14 @@ function fixture(read = async () => page, mayReply = () => true) {
     },
   });
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, listChannel, openChannel, resumeChannel, markChannel, draftChannel,
-    contactsChannel, aliasChannel, favoriteChannel, requestsChannel, initializeChannel]);
+    contactsChannel, aliasChannel, favoriteChannel, hiddenChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, searches, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests,
+    event, reads, searches, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests, hiddenRequests,
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
+    setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
     open: (...args) => Promise.resolve().then(() => handlers.get(openChannel)(event, ...args)),
     resume: (...args) => Promise.resolve().then(() => handlers.get(resumeChannel)(event, ...args)),
     mark: (...args) => Promise.resolve().then(() => handlers.get(markChannel)(event, ...args)),
@@ -246,6 +253,19 @@ test('contact favorite IPC authorizes the single request and suppresses the upda
   allowed = false;
   assert.deepEqual(await setFavorite(input), { status: 'locked' });
   assert.deepEqual(favoriteRequests, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('contact hidden IPC accepts one request and rechecks permission before revealing its result', async () => {
+  let allowed = true;
+  const { setHidden, hiddenRequests, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId, hidden: true };
+  assert.deepEqual(await setHidden(), { status: 'invalid-request' });
+  assert.deepEqual(await setHidden(input, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await setHidden(input), { status: 'updated', hidden: true });
+  allowed = false;
+  assert.deepEqual(await setHidden(input), { status: 'locked' });
+  assert.deepEqual(hiddenRequests, [[input], [input]]);
   assert.deepEqual(checks, Array(6).fill(true));
 });
 

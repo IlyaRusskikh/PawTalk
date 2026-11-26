@@ -34,6 +34,8 @@ const marks = [];
 const favorites = [];
 const draftSaves = [];
 const searches = [];
+const hiddenActions = [];
+const directoryListeners = new Set();
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -212,7 +214,7 @@ async function run() {
   await until(() => button('Обновить список'), 'Directory invalidation did not clear the view');
   check(!shown(secondPeer), 'An invalidated directory response appeared');
 
-  window.desktop.listFriendsContacts = cursor => deferred(contacts, [cursor]);
+  window.desktop.listFriendsContacts = (...args) => deferred(contacts, args);
   window.desktop.openFriendsConversation = (...args) => deferred(opens, args);
   window.desktop.resumeFriendsConversation = (...args) => deferred(resumes, args);
   function showPage(page) {
@@ -895,8 +897,132 @@ async function run() {
     await delay(70);
     check(!searchDialog() && !shown('Synthetic late private search result'), 'Privacy revoke allowed a late search result to reappear');
   }
+
+  window.desktop.setFriendsContactHidden = (...args) => deferred(hiddenActions, args);
+  window.desktop.onFriendsDirectoryChanged = callback => {
+    directoryListeners.add(callback);
+    return () => { directoryListeners.delete(callback); };
+  };
+  const publishDirectoryChange = () => { for (const callback of directoryListeners) callback(); };
+  const hiddenToggle = 'Скрытые диалоги';
+  const hideConversation = 'Скрыть диалог';
+  const restoreConversation = 'Вернуть в список друзей';
+  const emptyHiddenName = 'Hidden friend with no history';
+  const emptyHiddenPeerId = 'd'.repeat(64);
+  const emptyRestored = { peerId:emptyHiddenPeerId, alias:emptyHiddenName };
+  const hiddenTarget = { ...pinned, hidden:true };
+  const activeTarget = { ...pinned, unread:4 };
+  async function chooseHiddenList(rows) {
+    const index = contacts.length;
+    await click(hiddenToggle);
+    (await request(contacts, index, [null, true])).resolve(favoritePage(rows));
+    await until(() => button(hiddenToggle)?.getAttribute('aria-pressed') === 'true', 'Hidden mode did not become active');
+  }
+  async function toggleConversationHidden(targetPeer, hidden, action) {
+    const index = hiddenActions.length;
+    await click(action);
+    return request(hiddenActions, index, [targetPeer, hidden]);
+  }
+  async function showHiddenFixtureConversation(alias, owner, page) {
+    const index = opens.length;
+    await click(alias);
+    (await request(opens, index, [owner, null])).resolve(page);
+    await until(() => button(page.hidden ? restoreConversation : hideConversation), 'Confirmed history lacked visibility action');
+  }
+
+  await enterFriends([pinned, rankedPeer]);
+  await click('Только непрочитанные');
+  const authorizedDraft = initialDraftPage(reopenedToken, retryText);
+  await showHiddenFixtureConversation(originalAlias, peerId, authorizedDraft);
+  check(exactDraft(retryText) && button(removeFavorite), 'Opening visibility controls modified the draft or favorite');
+  const hide = await toggleConversationHidden(peerId, true, hideConversation);
+  const afterHide = contacts.length;
+  hide.resolve({ status:'updated', hidden:true });
+  (await request(contacts, afterHide, [null])).resolve(favoritePage([rankedPeer]));
+  await until(() => button(rankedAlias) && !button(originalAlias) && !draftEditor(), 'Hide left a dialog in the visible list');
+  check(button('Только непрочитанные')?.getAttribute('aria-pressed') === 'true', 'Hide reset the current unread filter');
+
+  await chooseHiddenList([hiddenTarget, { ...emptyRestored, hidden:true }]);
+  await until(() => button(originalAlias) && !button(emptyHiddenName), 'Hidden list did not retain the unread filter');
+  await click('Только непрочитанные');
+  await until(() => button(originalAlias) && button(emptyHiddenName), 'Hidden list did not display confirmed hidden rows');
+  check(favoriteBadge() && unreadBadge()?.textContent.trim() === '3', 'Hide reset the favorite or unread count');
+  await showHiddenFixtureConversation(emptyHiddenName, emptyHiddenPeerId, {
+    status:'ready', peerId:emptyHiddenPeerId, alias:emptyHiddenName, hidden:true, nextCursor:null, items:[],
+    draftToken:'fixture-empty-hidden-token',
+  });
+  check(shown('Сохранённых входящих сообщений пока нет.') && exactDraft(''), 'An empty hidden conversation lost access or composer');
+  const restore = await toggleConversationHidden(emptyHiddenPeerId, false, restoreConversation);
+  const afterRestore = contacts.length;
+  restore.resolve({ status:'updated', hidden:false });
+  (await request(contacts, afterRestore, [null])).resolve(favoritePage([rankedPeer, emptyRestored]));
+  await until(() => button(emptyHiddenName) && !button(originalAlias) && button(hiddenToggle)?.getAttribute('aria-pressed') !== 'true',
+    'Restore of an empty hidden conversation did not return to the normal Friends list');
+
+  await chooseHiddenList([hiddenTarget]);
+  await until(() => button(originalAlias), 'Hidden peer absent before wake event');
+  check(directoryListeners.size === 1, 'Friends directory wake listener was not registered exactly once');
+  const hiddenRefresh = contacts.length;
+  publishDirectoryChange();
+  const firstWakeRefresh = await request(contacts, hiddenRefresh, [null, true]);
+  publishDirectoryChange();
+  publishDirectoryChange();
+  check(contacts.length === hiddenRefresh + 1, 'Directory signals started concurrent hidden list reads');
+  firstWakeRefresh.resolve(favoritePage([hiddenTarget]));
+  (await request(contacts, hiddenRefresh + 1, [null, true])).resolve(favoritePage([]));
+  await until(() => shown('Скрытых диалогов пока нет.') && !button(originalAlias), 'Incoming wake did not refresh the current hidden list');
+  check(contacts.length === hiddenRefresh + 2, 'Overlapping signals did not coalesce into one fresh hidden list read');
+  const visibleRefresh = contacts.length;
+  await click(hiddenToggle);
+  (await request(contacts, visibleRefresh, [null])).resolve(favoritePage([activeTarget, rankedPeer, emptyRestored]));
+  await until(() => button(originalAlias) && favoriteBadge() && unreadBadge()?.textContent.trim() === '4',
+    'Woken friend lost favorite, alias, or updated unread count in the normal list');
+  await showHiddenFixtureConversation(originalAlias, peerId, authorizedDraft);
+  const beforeOpenSignal = contacts.length;
+  publishDirectoryChange();
+  await delay(60);
+  check(exactDraft(retryText) && button(removeFavorite) && contacts.length === beforeOpenSignal,
+    'Directory wake interrupted an open confirmed conversation');
+
+  const hiddenAgain = await toggleConversationHidden(peerId, true, hideConversation);
+  const beforeArchive = contacts.length;
+  hiddenAgain.resolve({ status:'updated', hidden:true });
+  (await request(contacts, beforeArchive, [null])).resolve(favoritePage([rankedPeer]));
+  await until(() => button(rankedAlias), 'Normal Friends list did not complete before archive');
+  const archivedHiddenList = lists.length;
+  const archivedHiddenRead = reads.length;
+  await openPeers(archivedHiddenList, [peerId]);
+  await click(peerId);
+  (await request(reads, archivedHiddenRead, [peerId, null])).resolve({ ...history('e', 'Synthetic hidden peer archive'), hidden:true });
+  await until(() => shown('Synthetic hidden peer archive'), 'Hidden conversation disappeared from archive');
+  check(!button(hideConversation) && !button(restoreConversation) && !button(hiddenToggle), 'Archive exposed Friends visibility controls');
+  const hiddenRequests = requests.length;
+  showPage('requests');
+  (await request(requests, hiddenRequests, [null])).resolve(favoritePage([
+    { peerId, direction:'incoming', expiresAtMs:Date.now() + 60_000, hidden:true },
+  ]));
+  await until(() => shown('Входящий запрос') && shown(peerId), 'Visibility filtering affected incoming Requests');
+  check(!button(hiddenToggle) && !button(hideConversation) && !button(restoreConversation), 'Requests exposed Friends visibility controls');
+
+  await enterFriends([rankedPeer]);
+  const pendingHidden = contacts.length;
+  await click(hiddenToggle);
+  const staleHidden = await request(contacts, pendingHidden, [null, true]);
+  const restoreFocusMethod = document.hasFocus;
+  document.hasFocus = () => false;
+  try {
+    window.dispatchEvent(new Event('blur'));
+    publishDirectoryChange();
+    staleHidden.resolve(favoritePage([hiddenTarget]));
+    await delay(70);
+    check(!button(originalAlias) && !shown(originalAlias) && !draftEditor() && contacts.length === pendingHidden + 1,
+      'Background directory signal or late hidden read exposed private rows');
+  } finally {
+    document.hasFocus = restoreFocusMethod;
+  }
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
+  check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');
   await runNavigationBadges();
 }
 

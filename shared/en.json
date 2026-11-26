@@ -1677,6 +1677,11 @@
   "Сохраните комплект восстановления в приватном месте. Он позволяет восстановить доступ владельца и ключи перенесённой истории.": "Save the recovery bundle in a private place. It restores owner access and the keys to migrated history.",
   "Добавить в избранное": "Add to favorites",
   "Убрать из избранного": "Remove from favorites",
+  "Скрытые диалоги": "Hidden conversations",
+  "Скрытых диалогов пока нет.": "No hidden conversations.",
+  "Скрыть диалог": "Hide conversation",
+  "Вернуть в список друзей": "Return to Friends list",
+  "Не удалось изменить видимость диалога. Попробуйте ещё раз.": "Could not change the conversation’s visibility. Try again.",
   "Не удалось изменить избранное. Попробуйте ещё раз.": "Could not update favorites. Try again.",
   "Избранное": "Favorites"
 }

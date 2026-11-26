@@ -645,7 +645,11 @@ function conversationFixture(t, onBadgeChanged) {
   const aliasWrite = t.mock.fn(async () => {});
   const markWrite = t.mock.fn(async () => {});
   const draftWrite = t.mock.fn(async () => {});
+  const hiddenWrite = t.mock.fn(async () => {});
   const scanPairs = t.mock.fn(async () => {});
+  const activityRead = t.mock.fn(async ({ profileId }) => {
+    return [...mailboxes].filter(([key]) => key.startsWith(profileId + '.')).reduce((total, [, value]) => total + value.head, 0);
+  });
   const now = 100_000;
   const page = t.mock.fn(async ({ profileId, peerId, cursor, limit }) => {
     const mailbox = mailboxes.get(profileId + '.' + peerId);
@@ -663,6 +667,13 @@ function conversationFixture(t, onBadgeChanged) {
       const tx = {
         readIncomingHistory: page,
         async readConversationActivity() { return 0; },
+        readInboxActivityHead: activityRead,
+        async listIncomingConversations({ profileId, cursor, limit }) {
+          const prefix = profileId + '.';
+          const peers = [...mailboxes.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+            .filter(peerId => !cursor || peerId < cursor).sort().reverse();
+          return { peers: peers.slice(0, limit), nextCursor: peers.length > limit ? peers[limit - 1] : null };
+        },
         async readIncomingUnread({ profileId, peerId }) {
           const key = profileId + '.' + peerId;
           return { head: mailboxes.get(key)?.head ?? 0, readThrough: rows.get('read:' + key) ?? 0 };
@@ -679,6 +690,7 @@ function conversationFixture(t, onBadgeChanged) {
           rows.set(namespace + ':' + key, Buffer.from(value));
           if (namespace === 'friends-contact-alias') await aliasWrite();
           if (namespace === 'friends-conversation-draft') await draftWrite(value);
+          if (namespace === 'friends-contact-hidden') await hiddenWrite(value);
         },
         async removeState(namespace, key) { rows.delete(namespace + ':' + key); },
         async listFriendsPairPeers(local, before, limit) {
@@ -734,7 +746,7 @@ function conversationFixture(t, onBadgeChanged) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, scanPairs, openStore, store,
+    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, scanPairs, activityRead, openStore, store,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
     writeAliasRecord(peerId, record) { storageRows.set('friends-contact-alias:' + owner + '.' + peerId, record); },
@@ -776,7 +788,7 @@ test('badge scanning reuses a live store and leaves the active slot available to
     const archive = service.read({ peerId: contact.id });
     scanDone.resolve();
     assert.equal((await archive).status, 'ready');
-    assert.deepEqual(await scan, { unreadMessages: 3, incomingRequests: 0, expiresAtMs: null });
+    assert.deepEqual(await scan, { unreadMessages: 3, incomingRequests: 0, expiresAtMs: null, activityRevision: 3 });
     assert.equal(setup.openStore.mock.callCount(), 1);
   });
 
@@ -807,7 +819,9 @@ for (const revoke of [false, true]) {
       const invalidated = revoke ? service.invalidate() : undefined;
       opened.resolve();
       assert.equal((await history).status, revoke ? 'locked' : 'ready');
-      assert.deepEqual(await badge, revoke ? null : { unreadMessages: 0, incomingRequests: 0, expiresAtMs: null });
+      assert.deepEqual(await badge, revoke ? null : {
+        unreadMessages: 0, incomingRequests: 0, expiresAtMs: null, activityRevision: 0,
+      });
       await invalidated;
       assert.equal(setup.openStore.mock.callCount(), 1);
       if (revoke) assert.equal(setup.page.mock.callCount(), 0);
@@ -1007,6 +1021,128 @@ test('private favorites only project for confirmed contacts, survive restart, an
   assert.equal((await restarted.conversation({ peerId: alice.id })).favorite, true);
   assert.deepEqual(await restarted.setContactFavorite({ ...input, favorite: false }), { status: 'updated', favorite: false });
   assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'favorite'), false);
+});
+
+test('hiding a chat changes directory and auto-resume only until a newer indexed inbound message', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setMailbox(contact.id, 2);
+  const service = setup.start();
+  assert.deepEqual(await service.setContactHidden({ peerId: contact.id, hidden: 'true' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setContactHidden({ peerId: contact.id, hidden: true, profileId }), { status: 'invalid-request' });
+  const open = await service.conversation({ peerId: contact.id });
+  assert.deepEqual(await service.setContactFavorite({ peerId: contact.id, favorite: true }),
+    { status: 'updated', favorite: true });
+  assert.deepEqual(await service.saveConversationDraft({ peerId: contact.id, text: 'saved draft', token: open.draftToken }),
+    { status: 'saved' });
+  assert.deepEqual(await service.setContactHidden({ peerId: contact.id, hidden: true }),
+    { status: 'updated', hidden: true });
+  assert.deepEqual((await service.friends({})).rows, []);
+  assert.deepEqual((await service.friends({ hiddenOnly: true })).rows, [
+    { peerId: contact.id, favorite: true, hidden: true, unread: 2 },
+  ]);
+  assert.deepEqual(await service.resumeConversation(), { status: 'none' });
+  assert.deepEqual(await service.readBadgeSnapshot(() => true), {
+    unreadMessages: 2, incomingRequests: 0, expiresAtMs: null, activityRevision: 2,
+  });
+  assert.equal((await service.read({ peerId: contact.id })).items.length, 2);
+  assert.equal((await service.search({ peerId: null, query: 'fixture', cursor: null })).items.length, 2);
+  const explicit = await service.conversation({ peerId: contact.id });
+  assert.equal(explicit.hidden, true);
+  assert.equal(explicit.draft, 'saved draft');
+  assert.equal(explicit.favorite, true);
+  assert.deepEqual(await service.markConversationRead(explicit.readToken), { status: 'marked' });
+  assert.equal((await service.friends({ hiddenOnly: true })).rows[0].hidden, true);
+
+  await service.close();
+  const restarted = setup.start();
+  assert.deepEqual(await restarted.resumeConversation(), { status: 'none' });
+  setup.setMailbox(contact.id, 3);
+  assert.deepEqual((await restarted.friends({ hiddenOnly: true })).rows, []);
+  assert.deepEqual((await restarted.friends({})).rows, [{ peerId: contact.id, favorite: true, unread: 1 }]);
+  const resumed = await restarted.resumeConversation();
+  assert.equal(resumed.status, 'ready');
+  assert.equal(Object.hasOwn(resumed, 'hidden'), false);
+  assert.equal(resumed.draft, 'saved draft');
+});
+
+test('hidden preference can be cleared and is scoped to the local profile and friendship incarnation', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const set = hidden => service.setContactHidden({ peerId: contact.id, hidden });
+  assert.deepEqual(await set(true), { status: 'updated', hidden: true });
+  setup.switchProfile();
+  await setup.setFriend(contact, 10);
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+  setup.switchProfile(profileId);
+  assert.deepEqual((await service.friends({})).rows, []);
+  assert.deepEqual(await set(false), { status: 'updated', hidden: false });
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+
+  assert.deepEqual(await set(true), { status: 'updated', hidden: true });
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await set(false), { status: 'none' });
+  assert.deepEqual((await service.friends({ hiddenOnly: true })).rows, []);
+  await setup.setFriend(contact, 20);
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+});
+
+test('Friends cursor is bound to hidden mode and the mode accepts only explicit true', async t => {
+  const setup = conversationFixture(t);
+  const service = setup.start();
+  const peers = Array.from({ length: 26 }, setup.peer);
+  for (const contact of peers) await setup.setFriend(contact, 10);
+  for (const contact of peers.slice(13)) {
+    assert.deepEqual(await service.setContactHidden({ peerId: contact.id, hidden: true }), { status: 'updated', hidden: true });
+  }
+  assert.deepEqual(await service.friends({ hiddenOnly: false }), { status: 'invalid-request' });
+  assert.deepEqual(await service.requests({ hiddenOnly: true }), { status: 'invalid-request' });
+  const visible = await service.friends({});
+  const hidden = await service.friends({ hiddenOnly: true });
+  assert.match(visible.nextCursor, /^[a-f0-9]{32}$/);
+  assert.match(hidden.nextCursor, /^[a-f0-9]{32}$/);
+  assert.ok(visible.rows.every(row => !Object.hasOwn(row, 'hidden')));
+  assert.ok(hidden.rows.every(row => row.hidden === true));
+  assert.deepEqual(await service.friends({ hiddenOnly: true, cursor: visible.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.friends({ cursor: hidden.nextCursor }), { status: 'invalid-request' });
+  assert.equal((await service.friends({ hiddenOnly: true, cursor: hidden.nextCursor })).rows.length, 1);
+});
+
+test('a hide staged before foreground revocation rolls back', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  setup.hiddenWrite.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  const pending = service.setContactHidden({ peerId: contact.id, hidden: true });
+  await entered.promise;
+  const revoked = service.invalidate();
+  released.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await revoked;
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+});
+
+test('the private badge activity revision is rechecked before returning a snapshot', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  let permit = true;
+  setup.activityRead.mock.mockImplementationOnce(async () => {
+    permit = false;
+    return 10;
+  });
+  assert.equal(await service.readBadgeSnapshot(() => permit), null);
+  assert.equal(setup.activityRead.mock.callCount(), 1);
 });
 
 test('drafts preserve exact private text, survive a restart, and project only for the initial page', async t => {

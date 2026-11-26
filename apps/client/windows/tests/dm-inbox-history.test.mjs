@@ -100,14 +100,17 @@ test('trusted inbox commits give each peer a local profile-wide activity order w
   const store = new DMTransactionalState(connection, profileId);
   t.after(() => store.close());
   const activity = peer => store.transaction(tx => tx.readConversationActivity({ profileId, peerId: peer }));
+  const activityHead = () => store.transaction(tx => tx.readInboxActivityHead({ profileId }));
   const append = (tx, peer, envelopeId, payload) =>
     tx.saveIncoming({ ...address(envelopeId), senderProfileId: peer }, payload);
 
   assert.equal(await activity(otherPeer), 0);
+  assert.equal(await activityHead(), 0);
   await store.transaction(tx => append(tx, peerId, id('5'), state(id('a'), 'first')));
   await store.transaction(tx => append(tx, otherPeer, id('6'), state(id('a'), 'other peer')));
   assert.equal(await activity(peerId), 1);
   assert.equal(await activity(otherPeer), 2);
+  assert.equal(await activityHead(), 2);
 
   await store.transaction(tx => append(tx, peerId, id('7'), state(id('a'), 'first')));
   assert.equal(await activity(peerId), 1);
@@ -120,6 +123,8 @@ test('trusted inbox commits give each peer a local profile-wide activity order w
   await store.transaction(tx => append(tx, peerId, id('8'), state(id('b'), 'committed')));
   assert.equal(await activity(peerId), 3);
   assert.equal(await activity(otherPeer), 2);
+  assert.equal(await activityHead(), 3);
+  await assert.rejects(store.transaction(tx => tx.readInboxActivityHead({ profileId: otherProfile })), /Wrong DM inbox profile/);
   await assert.rejects(store.transaction(tx => tx.readConversationActivity({ profileId: otherProfile, peerId })),
     /Wrong DM unread profile or peer/);
 });

@@ -124,6 +124,11 @@ function configureFriendsHistory(identity, documentUrl) {
         if (!contents.isDestroyed()) contents.send('friends-badges-changed', counts);
       } catch { /* Navigation or shutdown can replace the renderer. */ }
     },
+    onActivityChanged() {
+      try {
+        if (!contents.isDestroyed()) contents.send('friends-directory-changed');
+      } catch { /* Navigation or shutdown can replace the renderer. */ }
+    },
   });
   const history = createFriendsHistoryService({
     readIdentity: () => identity.get(),

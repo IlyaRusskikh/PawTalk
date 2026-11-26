@@ -9,6 +9,10 @@ const namespace = 'friends-pair';
 const aliasNamespace = 'friends-contact-alias';
 const favoriteNamespace = 'friends-contact-favorite';
 const favoriteRecord = Buffer.from([1]);
+const hiddenNamespace = 'friends-contact-hidden';
+const hiddenVersion = 1;
+const hiddenHeadOffset = 1 + 8;
+const hiddenRecordSize = hiddenHeadOffset + 8;
 const draftNamespace = 'friends-conversation-draft';
 const draftVersion = 1;
 const draftHeaderSize = 1 + 8;
@@ -154,6 +158,33 @@ class FriendsPairStore {
     else await tx.removeState(favoriteNamespace, key);
   }
 
+  async readHiddenFromTransaction(tx, local, peer, friendSinceMs) {
+    const record = await tx.getState(hiddenNamespace, this.#key(local, peer));
+    if (!Buffer.isBuffer(record) || record.length !== hiddenRecordSize || record[0] !== hiddenVersion ||
+        record.readBigUInt64BE(1) !== BigInt(friendSinceMs)) return false;
+    const hideHead = Number(record.readBigUInt64BE(hiddenHeadOffset));
+    if (!Number.isSafeInteger(hideHead)) return false;
+    const { head } = await tx.readIncomingUnread({ profileId: local, peerId: peer });
+    return head <= hideHead;
+  }
+
+  async writeHiddenFromTransaction(tx, local, peer, friendSinceMs, hidden) {
+    const key = this.#key(local, peer);
+    if (typeof hidden !== 'boolean' || !Number.isSafeInteger(friendSinceMs) || friendSinceMs <= 0) {
+      throw new Error('Invalid Friends hidden state');
+    }
+    if (!hidden) {
+      await tx.removeState(hiddenNamespace, key);
+      return;
+    }
+    const { head } = await tx.readIncomingUnread({ profileId: local, peerId: peer });
+    const record = Buffer.alloc(hiddenRecordSize);
+    record[0] = hiddenVersion;
+    record.writeBigUInt64BE(BigInt(friendSinceMs), 1);
+    record.writeBigUInt64BE(BigInt(head), hiddenHeadOffset);
+    await tx.putState(hiddenNamespace, key, record);
+  }
+
   async readDraftFromTransaction(tx, local, peer, friendSinceMs) {
     const record = await tx.getState(draftNamespace, this.#key(local, peer));
     if (!Buffer.isBuffer(record) || record.length <= draftHeaderSize ||
@@ -181,19 +212,20 @@ class FriendsPairStore {
     await tx.putState(draftNamespace, key, record);
   }
 
-  async #readConfirmedRank(tx, peerId, nowMs) {
+  async #readConfirmedRank(tx, peerId, nowMs, hiddenOnly) {
     const local = this.#localProfileId;
     const snapshot = await this.readPairFromTransaction(tx, local, peerId);
     if (!snapshot) throw invalidPair();
     const { pair } = snapshot;
     if (pair.blocked || pair.friendSinceMs === null || pair.changedAtMs > nowMs) return null;
+    if (await this.readHiddenFromTransaction(tx, local, peerId, pair.friendSinceMs) !== hiddenOnly) return null;
     const favorite = await this.readFavoriteFromTransaction(tx, local, peerId);
     const activity = await tx.readConversationActivity({ profileId: local, peerId });
     if (!Number.isSafeInteger(activity) || activity < 0) throw invalidPair();
     return { favorite, activity, peerId };
   }
 
-  async #listConfirmed({ cursor, limit, nowMs, mayRead }) {
+  async #listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly }) {
     const local = this.#localProfileId;
     const ranked = [];
     let before = '';
@@ -203,7 +235,7 @@ class FriendsPairStore {
         const peers = await tx.listFriendsPairPeers(local, before, pairBatchSize + 1);
         for (const peerId of peers.slice(0, pairBatchSize)) {
           if (!readAllowed(mayRead)) return null;
-          const rank = await this.#readConfirmedRank(tx, peerId, nowMs);
+          const rank = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly);
           if (!rank || (cursor && compareRank(rank, cursor) <= 0) ||
               (ranked.length > limit && compareRank(rank, ranked.at(-1)) >= 0)) continue;
           ranked.push(rank);
@@ -226,12 +258,13 @@ class FriendsPairStore {
         for (const rank of selected.slice(offset, offset + pairBatchSize)) {
           if (!readAllowed(mayRead)) break;
           const { peerId } = rank;
-          const current = await this.#readConfirmedRank(tx, peerId, nowMs);
+          const current = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly);
           if (!current || compareRank(current, rank) !== 0) continue;
           const alias = await this.readAliasFromTransaction(tx, local, peerId);
           const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
           const row = { peerId };
           if (rank.favorite) row.favorite = true;
+          if (hiddenOnly) row.hidden = true;
           if (alias !== null) row.alias = alias;
           if (head > readThrough) row.unread = head - readThrough;
           rows.push(row);
@@ -243,13 +276,14 @@ class FriendsPairStore {
     return { rows, nextCursor: ranked.length > limit ? ranked[limit - 1] : null };
   }
 
-  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true }) {
+  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false }) {
     const validCursor = cursor === null || (kind === 'friends' ? validRank(cursor) : isID(cursor));
     if ((kind !== 'friends' && kind !== 'requests') || !validCursor ||
-        !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0) {
+        !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0 ||
+        typeof hiddenOnly !== 'boolean' || (hiddenOnly && kind !== 'friends')) {
       throw invalidPair();
     }
-    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead });
+    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly });
     const local = this.#localProfileId;
     return this.#storage.transaction(async tx => {
       const peers = await tx.listFriendsPairPeers(local, cursor ?? '', limit + 1);
