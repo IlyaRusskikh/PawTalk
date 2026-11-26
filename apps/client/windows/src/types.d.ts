@@ -5,6 +5,11 @@ interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?:
 interface PublicFriendsIdentity { profileId: string; }
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
+type FriendsHistoryPage = {
+  status: 'ready';
+  items: { messageId: string; text: string; sequence: number | null }[];
+  nextCursor: string | null;
+} | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -17,6 +22,8 @@ interface Window {
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
+    readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
+    onFriendsHistoryCleared?(callback: () => void): () => void;
     onMembershipServerEvent?(callback:(event:import('./membership').ServerEvent)=>void):()=>void;
     onMembershipLiveStatus?(callback:(event:{serverId:string;live:boolean})=>void):()=>void;
     onMembershipProtectedEvent?(callback:(event:import('./membership').ProtectedServerEvent)=>void):()=>void;

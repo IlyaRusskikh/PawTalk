@@ -7,6 +7,7 @@ const { MembershipClient } = require('./membership-client.cjs');
 const { MembershipLinks } = require('./membership-links.cjs');
 const memberFetch=require('./membership-transport.cjs').membershipTransport(session,(...args)=>net.fetch(...args));
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { localInvitation, verifyInvitation, serverCertificate, connectionError } = require('./connection.cjs');
 const { X509Certificate } = require('node:crypto');
 const { externalLinkHandler } = require('./external-links.cjs');
@@ -18,6 +19,9 @@ const { HostCheck } = require('./host-check.cjs');
 const { HostError, hostResult } = require('./host-errors.cjs');
 const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
+const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
+const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
+const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { contactCardLifetimeMs, inspectContactCard, serializeContactCard } = require('./friends-contact-exchange.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
@@ -40,6 +44,7 @@ let updateRooms;
 let startup;
 let language = 'ru';
 let credentials;
+let friendsHistory;
 let membershipClient,membershipLinks,membershipIPC;
 const voiceSignal=new (require('./voice-signal.cjs').VoiceSignal)();
 let pendingInvitation = '';
@@ -84,6 +89,57 @@ function restoreAudio() { clearTimeout(duckTimer); try { native?.setDucking(1); 
 function authorized(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Unauthorized IPC');
 }
+
+function configureFriendsHistory(identity, documentUrl) {
+  const keyProvider = new DMStorageKeyProvider({ root: path.join(app.getPath('userData'), 'messenger'), safeStorage });
+  const nativePath = app.isPackaged
+    ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
+    : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
+  const contents = win.webContents;
+  let documentReady = false;
+  let screenLocked = false;
+  let suspended = false;
+  const history = createFriendsHistoryService({
+    readIdentity: () => identity.get(),
+    openStore: profileId => {
+      if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
+      return openDMTransactionalState({ keyProvider, native: require(nativePath), profileId });
+    },
+    mayRead: () => {
+      if (process.platform !== 'win32' || quitting || suspended || screenLocked || !documentReady ||
+          !win || win.isDestroyed() || contents.isDestroyed() || win.webContents !== contents ||
+          !win.isVisible() || win.isMinimized() || !win.isFocused()) return false;
+      const idleState = powerMonitor.getSystemIdleState(1);
+      return idleState === 'active' || idleState === 'idle';
+    },
+  });
+  function revokeHistory() {
+    void history.invalidate();
+    try {
+      if (!contents.isDestroyed()) contents.send('friends-history-cleared');
+    } catch {
+      // A crashed or replaced renderer has no history view left to clear.
+    }
+  }
+  function revokeDocument() {
+    documentReady = false;
+    revokeHistory();
+  }
+  for (const event of ['blur', 'hide', 'minimize', 'close']) win.on(event, revokeHistory);
+  contents.on('did-start-navigation', details => {
+    if (details.isMainFrame && !details.isSameDocument) revokeDocument();
+  });
+  contents.on('did-finish-load', () => { documentReady = contents.getURL() === documentUrl; });
+  contents.on('render-process-gone', revokeDocument);
+  contents.on('destroyed', revokeDocument);
+  powerMonitor.on('lock-screen', () => { screenLocked = true; revokeHistory(); });
+  powerMonitor.on('unlock-screen', () => { screenLocked = false; });
+  powerMonitor.on('suspend', () => { suspended = true; revokeHistory(); });
+  powerMonitor.on('resume', () => { suspended = false; });
+  registerFriendsHistoryIPC({ ipcMain, authorized, history });
+  return history;
+}
+
 function registerIPC(friendsIdentity) {
   for (const method of ['get', 'create']) {
     ipcMain.handle(`friends-identity-${method}`, async (event, ...args) => {
@@ -398,7 +454,10 @@ else {
     win.webContents.on('will-navigate', event => event.preventDefault());
     win.webContents.on('render-process-gone', restoreAudio);
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
-    registerIPC(new FriendsIdentity(credentials));
+    const friendsIdentity = new FriendsIdentity(credentials);
+    const appDocument = path.join(__dirname, '../dist/index.html');
+    friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href);
+    registerIPC(friendsIdentity);
     if (showOnLaunch) win.show();
     membershipIPC.start();
     if (native) {
@@ -413,16 +472,20 @@ else {
     tray.on('double-click', () => win.show());
     powerMonitor.on('suspend', () => { restoreAudio(); membershipIPC?.suspend();send('suspend', true); void hostCheck.cancel(); if (hosting.starting) hosting.cancelled = true; else void hosting.stop(t("Комната закрыта: компьютер перешёл в сон")); });
     powerMonitor.on('lock-screen', () => { restoreAudio(); send('ptt', false); });
-    if (devURL) await win.loadURL(devURL); else await win.loadFile(path.join(__dirname, '../dist/index.html'));
+    if (devURL) await win.loadURL(devURL); else await win.loadFile(appDocument);
     await confirmUpdateStarted(path.join(app.getPath('userData'), 'updates'), app.getVersion(), app.getPath('exe'));
     if (updatePreferences.enabled && app.isPackaged) void updater?.check();
   });
   let hostShutdown = false;
   app.on('before-quit', event => {
     quitting = true; membershipIPC?.stop();restoreAudio(); native?.shutdown(); globalShortcut.unregisterAll();
+    const historyClosed = friendsHistory?.close();
     if (hosting && !hostShutdown) {
       event.preventDefault(); hostShutdown = true;
-      void (async () => { await hostCheck.cancel(); while (hosting.starting) await new Promise(resolve => setTimeout(resolve, 100)); await hosting.stop(); await membershipClient?.diagnostics?.close(); })().finally(() => app.quit());
+      void (async () => { await hostCheck.cancel(); while (hosting.starting) await new Promise(resolve => setTimeout(resolve, 100)); await hosting.stop(); await membershipClient?.diagnostics?.close(); })().finally(async () => {
+        await historyClosed;
+        app.quit();
+      });
     }
   });
   app.on('window-all-closed', () => { if (quitting) app.quit(); });

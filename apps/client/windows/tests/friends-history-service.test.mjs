@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import history from '../electron/friends-history-service.cjs';
+
+const { createFriendsHistoryService } = history;
+const id = character => character.repeat(64);
+const profileId = id('a');
+const otherProfileId = id('b');
+const peerId = id('c');
+const otherPeerId = id('d');
+const messageId = id('e');
+const item = { messageId, text: 'Private fixture message', sequence: 2 };
+const storageCursor = { phase: 'recent', before: '0000000000000002' };
+
+function fixture(t, overrides = {}) {
+  let identity = { profileId };
+  let allowed = true;
+  const store = {
+    readIncomingHistory: t.mock.fn(async () => ({ items: [item], nextCursor: null })),
+    close: t.mock.fn(async () => {}),
+  };
+  const openStore = t.mock.fn(overrides.openStore ?? (async () => store));
+  const mayRead = t.mock.fn(overrides.mayRead ?? (() => allowed));
+  const service = createFriendsHistoryService({
+    openStore,
+    mayRead,
+    readIdentity: overrides.readIdentity ?? (async () => identity),
+  });
+  return {
+    service,
+    store,
+    openStore,
+    mayRead,
+    deny() { allowed = false; },
+    changeProfile() { identity = { profileId: otherProfileId }; },
+  };
+}
+
+test('permission revoked while opening closes the handle without reading history', { timeout: 3000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const setup = fixture(t, {
+    async openStore() {
+      entered.resolve();
+      await release.promise;
+      return setup.store;
+    },
+  });
+  t.after(() => setup.service.close());
+
+  const pending = setup.service.read({ peerId, cursor: null });
+  await entered.promise;
+  setup.deny();
+  release.resolve();
+
+  assert.deepEqual(await pending, { status: 'locked' });
+  assert.equal(setup.store.readIncomingHistory.mock.callCount(), 0);
+  assert.equal(setup.store.close.mock.callCount(), 1);
+});
+
+test('identity and storage absence produce status only', async t => {
+  const noIdentity = fixture(t, { readIdentity: async () => null });
+  t.after(() => noIdentity.service.close());
+  assert.deepEqual(await noIdentity.service.read({ peerId, cursor: null }), { status: 'identity-required' });
+  assert.equal(noIdentity.openStore.mock.callCount(), 0);
+
+  const noStore = fixture(t, { openStore: async () => null });
+  t.after(() => noStore.service.close());
+  assert.deepEqual(await noStore.service.read({ peerId, cursor: null }), { status: 'unavailable' });
+  assert.equal(noStore.openStore.mock.callCount(), 1);
+
+  const uninitialized = fixture(t, {
+    async openStore() {
+      throw Object.assign(new Error('synthetic storage path'), { code: 'DM_STORAGE_UNINITIALIZED' });
+    },
+  });
+  t.after(() => uninitialized.service.close());
+  assert.deepEqual(await uninitialized.service.read({ peerId }), { status: 'storage-uninitialized' });
+});
+
+test('a second read is busy and a changed identity suppresses the completed storage page', { timeout: 3000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const setup = fixture(t);
+  t.after(() => setup.service.close());
+  setup.store.readIncomingHistory.mock.mockImplementation(async () => {
+    entered.resolve();
+    await release.promise;
+    return { items: [item], nextCursor: storageCursor };
+  });
+
+  const pending = setup.service.read({ peerId, cursor: null });
+  await entered.promise;
+  try {
+    assert.deepEqual(await setup.service.read({ peerId: otherPeerId, cursor: null }), { status: 'busy' });
+    setup.changeProfile();
+  } finally {
+    release.resolve();
+  }
+
+  assert.deepEqual(await pending, { status: 'locked' });
+  assert.equal(setup.store.close.mock.callCount(), 1);
+});
+
+test('invalidation fences pending reads before asynchronous cleanup finishes', { timeout: 3000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const setup = fixture(t);
+  t.after(() => setup.service.close());
+  setup.store.readIncomingHistory.mock.mockImplementation(async () => {
+    entered.resolve();
+    await release.promise;
+    return { items: [item], nextCursor: storageCursor };
+  });
+
+  const pending = setup.service.read({ peerId, cursor: null });
+  await entered.promise;
+  const invalidated = setup.service.invalidate();
+  release.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await invalidated;
+  assert.equal(setup.store.close.mock.callCount(), 1);
+  assert.equal(setup.openStore.mock.callCount(), 1);
+});
+
+test('a failed store close fences subsequent reads and prevents reopening', async t => {
+  const { service, store, openStore } = fixture(t);
+  store.close.mock.mockImplementation(async () => { throw new Error('synthetic close error'); });
+
+  assert.equal((await service.read({ peerId, cursor: null })).status, 'ready');
+  await Promise.allSettled([service.invalidate()]);
+  assert.deepEqual(await service.read({ peerId, cursor: null }), { status: 'unavailable' });
+  assert.equal(openStore.mock.callCount(), 1);
+  assert.equal(store.close.mock.callCount(), 1);
+  await Promise.allSettled([service.close()]);
+});
+
+test('opaque cursors are peer and profile scoped and results expose only public fields', async t => {
+  const { service, store, openStore, changeProfile } = fixture(t);
+  t.after(() => service.close());
+  store.readIncomingHistory.mock.mockImplementation(async ({ cursor }) => ({
+    items: [{ ...item, receipt: Buffer.from('synthetic receipt'), privateMetadata: true }],
+    nextCursor: cursor === null ? storageCursor : null,
+  }));
+
+  const first = await service.read({ peerId, cursor: null });
+  const second = await service.read({ peerId: otherPeerId, cursor: null });
+  for (const result of [first, second]) {
+    assert.deepEqual(Object.keys(result).sort(), ['items', 'nextCursor', 'status']);
+    assert.equal(result.status, 'ready');
+    assert.deepEqual(result.items, [item]);
+    assert.match(result.nextCursor, /^[0-9a-f]{32}$/);
+  }
+  assert.notEqual(first.nextCursor, second.nextCursor);
+  assert.deepEqual(openStore.mock.calls[0].arguments, [profileId]);
+  assert.deepEqual(store.readIncomingHistory.mock.calls.map(call => call.arguments), [
+    [{ profileId, peerId, cursor: null, limit: 25 }],
+    [{ profileId, peerId: otherPeerId, cursor: null, limit: 25 }],
+  ]);
+
+  assert.deepEqual(await service.read({ peerId: otherPeerId, cursor: first.nextCursor }), { status: 'invalid-request' });
+  assert.equal(store.readIncomingHistory.mock.callCount(), 2);
+  assert.deepEqual(await service.read({ peerId, cursor: first.nextCursor }),
+    { status: 'ready', items: [item], nextCursor: null });
+  assert.deepEqual(store.readIncomingHistory.mock.calls[2].arguments,
+    [{ profileId, peerId, cursor: storageCursor, limit: 25 }]);
+
+  changeProfile();
+  assert.deepEqual(await service.read({ peerId: otherPeerId, cursor: second.nextCursor }), { status: 'invalid-request' });
+  assert.equal(store.readIncomingHistory.mock.callCount(), 3);
+});
+
+test('invalid read parameters do not open a database and close permanently revokes reads', async t => {
+  const { service, store, openStore } = fixture(t);
+  for (const input of [
+    null, [], {}, { peerId: id('A'), cursor: null }, { peerId, cursor: null, limit: 80 },
+    { peerId, cursor: storageCursor }, { peerId, cursor: '' },
+    { peerId, cursor: 'F'.repeat(32) }, { peerId, cursor: '1'.repeat(32) },
+  ]) {
+    assert.deepEqual(await service.read(input), { status: 'invalid-request' });
+  }
+  assert.equal(openStore.mock.callCount(), 0);
+  assert.equal(store.readIncomingHistory.mock.callCount(), 0);
+  await service.close();
+  assert.deepEqual(await service.read({ peerId, cursor: null }), { status: 'unavailable' });
+  assert.equal(openStore.mock.callCount(), 0);
+});

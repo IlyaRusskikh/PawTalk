@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import historyService from '../electron/friends-history-service.cjs';
+
+const { registerFriendsHistoryIPC } = historyService;
+const channel = 'friends-history-read';
+const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
+const page = Object.freeze({
+  status: 'ready',
+  items: Object.freeze([{ messageId: 'b'.repeat(64), text: 'synthetic private history', sequence: 1 }]),
+  nextCursor: null,
+});
+
+function fixture(read = async () => page, mayReply = () => true) {
+  const handlers = new Map();
+  const reads = [];
+  const checks = [];
+  const denied = new Error('Unauthorized IPC');
+  const event = { allowed: true };
+  registerFriendsHistoryIPC({
+    ipcMain: { handle(name, handler) {
+      assert.equal(handlers.has(name), false);
+      handlers.set(name, handler);
+    } },
+    authorized(sender) {
+      assert.equal(sender, event, 'both checks must authorize the same invoker');
+      checks.push(sender.allowed);
+      if (!sender.allowed) throw denied;
+    },
+    history: {
+      guardReply: () => mayReply,
+      read(...args) {
+        reads.push(args);
+        return read(...args);
+      },
+    },
+  });
+  assert.deepEqual([...handlers.keys()], [channel]);
+  const handler = handlers.get(channel);
+  return {
+    event, reads, checks, denied,
+    invoke: (...args) => Promise.resolve().then(() => handler(event, ...args)),
+  };
+}
+
+test('the history handler forwards only its single request after authorizing the invoker', async () => {
+  const { invoke, reads, checks } = fixture();
+  assert.deepEqual(await invoke(request), page);
+  assert.deepEqual(reads, [[request]]);
+  assert.deepEqual(checks, [true, true]);
+});
+
+test('missing or extra history arguments never reach the private history service', async () => {
+  const { invoke, reads } = fixture();
+  const invalid = { status: 'invalid-request' };
+  assert.deepEqual(await invoke(), invalid);
+  assert.deepEqual(await invoke(request, { profileId: 'c'.repeat(64) }), invalid);
+  assert.deepEqual(await invoke(request, undefined), invalid);
+  assert.deepEqual(reads, []);
+});
+
+test('an unauthorized sender cannot start a history read', async () => {
+  const { event, invoke, reads, checks, denied } = fixture();
+  event.allowed = false;
+  await assert.rejects(invoke(request), error => error === denied);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(checks, [false]);
+});
+
+test('a sender losing authority during the await cannot receive the already loaded history', { timeout: 3000 }, async () => {
+  const entered = Promise.withResolvers();
+  const loaded = Promise.withResolvers();
+  const { event, invoke, reads, checks, denied } = fixture(() => {
+    entered.resolve();
+    return loaded.promise;
+  });
+  const pending = invoke(request);
+  const rejection = assert.rejects(pending, error => error === denied);
+  await entered.promise;
+  assert.deepEqual(reads, [[request]]);
+  assert.deepEqual(checks, [true]);
+  event.allowed = false;
+  loaded.resolve(page);
+  await rejection;
+  assert.deepEqual(reads, [[request]]);
+  assert.deepEqual(checks, [true, false]);
+});
+
+test('a revoked epoch with the same authorized frame cannot receive a ready page', async () => {
+  const { invoke, checks } = fixture(async () => page, () => false);
+  assert.deepEqual(await invoke(request), { status: 'locked' });
+  assert.deepEqual(checks, [true, true]);
+});
