@@ -18,6 +18,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, onClear, 
   const input = useRef<HTMLTextAreaElement>(null);
   const active = useRef(false);
   const generation = useRef(0);
+  const previousToken = useRef(token);
   const id = useId();
 
   useLayoutEffect(() => {
@@ -39,6 +40,14 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, onClear, 
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [onClear]);
+
+  useLayoutEffect(() => {
+    if (previousToken.current === token) return;
+    previousToken.current = token;
+    generation.current++;
+    if (initialText !== text) setStatus('error');
+    else setStatus(text ? 'saved' : 'idle');
+  }, [initialText, text, token]);
 
   async function persist(next: string) {
     if (!active.current || document.hidden || !document.hasFocus() || next.length > draftLimit) return;

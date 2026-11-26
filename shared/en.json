@@ -927,6 +927,8 @@
   "Редактировать сообщение": "Edit message",
   "Сохраняем…": "Saving…",
   "Удалить сообщение?": "Delete message?",
+  "Сообщение будет удалено только из истории на этом устройстве.": "The message will be removed from history on this device only.",
+  "Не удалось удалить сообщение. Попробуйте ещё раз.": "Could not delete the message. Try again.",
   "Сообщение будет удалено у всех участников.": "The message will be deleted for everyone.",
   "Удаляем…": "Deleting…",
   "Расширенные настройки голоса": "Advanced voice settings",

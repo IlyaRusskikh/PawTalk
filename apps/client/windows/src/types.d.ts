@@ -15,6 +15,7 @@ type FriendsHistorySearchPage = {
   items: { peerId: string; messageId: string; sequence: number | null; text: string; receivedAtMs?: number }[];
   nextCursor: string | null;
 } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsHistoryRemoveResult = { status: 'removed' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean };
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
@@ -57,6 +58,7 @@ interface Window {
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
+    removeFriendsHistoryMessage?(peerId: string, messageId: string): Promise<FriendsHistoryRemoveResult>;
     searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
       filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;

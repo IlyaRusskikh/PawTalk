@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Icon } from './Controls';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor } from './FriendsDraftEditor';
 import { FriendsHistorySearch } from './FriendsHistorySearch';
@@ -17,6 +18,7 @@ export type FriendsHistoryAccess = {
   setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
+  removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -38,13 +40,33 @@ type HistoryView = Page & {
 type View = ListView | HistoryView;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
+type Removal = { messageId: string; text: string; status: 'confirm' | 'removing' | 'refreshing' | 'error' };
+type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
 
 function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search, initialize, onClear, contacts }: FriendsHistoryAccess & {
+function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage, { status: 'ready' }>,
+  confirmed?: ConfirmedHistoryPage): HistoryView {
+  const firstPage = previous.cursor === null;
+  const items = firstPage ? [] : previous.items;
+  const seen = new Set(items.map(item => item.messageId));
+  return {
+    ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
+    draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
+    draft: firstPage ? (confirmed?.draftToken ? confirmed.draft : undefined) : previous.draft,
+    unreadFrom: firstPage ? confirmed?.unreadFrom : previous.unreadFrom ?? confirmed?.unreadFrom,
+    readToken: firstPage ? confirmed?.readToken : confirmed?.readToken ?? previous.readToken,
+    items: [...items, ...page.items.filter(item => !seen.has(item.messageId))],
+    cursor: page.nextCursor, status: 'ready',
+  };
+}
+
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search,
+  removeMessage, initialize, onClear, contacts, runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
+  runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [checkingResume, setCheckingResume] = useState(Boolean(open && resume));
@@ -54,6 +76,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [preferenceError, setPreferenceError] = useState<ConversationPreference | null>(null);
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
+  const [removal, setRemoval] = useState<Removal | null>(null);
   const [searching, setSearching] = useState(false);
   const [readingContacts, setReadingContacts] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -64,6 +87,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const restoreAliasFocus = useRef(false);
   const searchTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreSearchFocus = useRef(false);
+  const removalTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreRemovalFocus = useRef(false);
   const request = useRef(0);
   const pending = useRef(false);
   const writeInFlight = useRef(false);
@@ -74,6 +99,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const screen = view?.kind;
   const editingAlias = aliasEditor !== null;
   const searchOpen = searchDialog !== null;
+  const removalOpen = removal !== null;
   const listContacts = contacts?.list;
 
   const readContacts = useCallback(async (cursor: string | null): Promise<FriendsDirectoryPage> => {
@@ -99,10 +125,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       aliasTrigger.current = null;
       restoreSearchFocus.current = false;
       searchTrigger.current = null;
+      restoreRemovalFocus.current = false;
+      removalTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
       setPreferenceError(null);
       setSearchDialog(null);
+      setRemoval(null);
       setView(null);
     }
     function visibilityChanged() {
@@ -165,20 +194,32 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     searchTrigger.current = null;
   }, [searchOpen]);
 
+  useEffect(() => {
+    if (removalOpen) return;
+    if (restoreRemovalFocus.current) {
+      if (removalTrigger.current?.isConnected) removalTrigger.current.focus();
+      else heading.current?.focus();
+    }
+    restoreRemovalFocus.current = false;
+    removalTrigger.current = null;
+  }, [removalOpen]);
+
   const close = useCallback(() => {
     request.current++;
     pending.current = false;
     restoreFocus.current = true;
     restoreAliasFocus.current = false;
     restoreSearchFocus.current = false;
+    restoreRemovalFocus.current = false;
     setAliasEditor(null);
     setPreferenceError(null);
     setSearchDialog(null);
+    setRemoval(null);
     setView(null);
   }, []);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || searchOpen || searching ||
+    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const token = view.readToken;
@@ -205,7 +246,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [close, editingAlias, markRead, searchOpen, searching, view, writingConversation]);
+  }, [close, editingAlias, markRead, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -261,14 +302,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           showFailure(page.status);
           return;
         }
-        const seen = new Set(next.items.map(item => item.messageId));
-        const initialDraft = next.cursor === null && !next.draftToken && confirmed?.draftToken ? confirmed : undefined;
-        setView({ kind: next.kind, peerId: next.peerId, alias: confirmed?.alias, favorite: confirmed?.favorite,
-          hidden: confirmed?.hidden,
-          draftToken: next.draftToken ?? initialDraft?.draftToken, draft: next.draft ?? initialDraft?.draft,
-          unreadFrom: next.unreadFrom ?? confirmed?.unreadFrom, readToken: confirmed?.readToken ?? next.readToken,
-          items: [...next.items, ...page.items.filter(item => !seen.has(item.messageId))],
-          cursor: page.nextCursor, status: 'ready' });
+        setView(updatedHistory(next, page, confirmed));
       }
     } catch {
       if (mayDisplay()) showFailure('unavailable');
@@ -371,6 +405,62 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  function closeRemoval() {
+    restoreRemovalFocus.current = true;
+    setRemoval(null);
+  }
+
+  async function removeFromHistory() {
+    if (!removeMessage || !removal || !view || view.kind === 'list' || view.status !== 'ready' ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    pending.current = true;
+    writeInFlight.current = true;
+    const current = ++request.current;
+    const mayDisplay = () => current === request.current && !document.hidden && document.hasFocus();
+    let refreshed: HistoryView | undefined;
+    setWritingConversation(true);
+    setRemoval({ ...removal, status: 'removing' });
+    try {
+      await runConversationOperation(async () => {
+        const result = await removeMessage(view.peerId, removal.messageId);
+        if (!mayDisplay()) return;
+        if (result.status === 'locked' || result.status === 'identity-required') {
+          close();
+          return;
+        }
+        if (result.status !== 'removed' && result.status !== 'none') {
+          setRemoval({ ...removal, status: 'error' });
+          return;
+        }
+        refreshed = { ...view, cursor: null, readToken: undefined, items: view.items.filter(item => item.messageId !== removal.messageId) };
+        setView({ ...refreshed, status: 'loading' });
+        setRemoval({ ...removal, text: '', status: 'refreshing' });
+        const confirmedPage = view.kind === 'conversation' ? await open?.(view.peerId, null) : undefined;
+        const page = view.kind === 'conversation' ? confirmedPage : await read(view.peerId, null);
+        if (!mayDisplay()) return;
+        const confirmed = confirmedPage?.status === 'ready' ? confirmedPage : undefined;
+        if (!page || page.status === 'none' || page.status === 'locked' || page.status === 'identity-required' ||
+            (confirmed && confirmed.peerId !== view.peerId)) {
+          close();
+          return;
+        }
+        setView(page.status === 'ready' ? updatedHistory(refreshed, page, confirmed) : { ...refreshed, status: 'error' });
+        closeRemoval();
+      });
+    } catch {
+      if (mayDisplay()) {
+        if (refreshed) {
+          setView({ ...refreshed, status: 'error' });
+          closeRemoval();
+        } else setRemoval({ ...removal, status: 'error' });
+      }
+    } finally {
+      writeInFlight.current = false;
+      if (mounted.current) setWritingConversation(false);
+      if (current === request.current) pending.current = false;
+    }
+  }
+
   if (checkingResume) return <p role="status">{t('Загружаем историю…')}</p>;
 
   const aliasDraft = aliasEditor?.draft ?? '';
@@ -449,6 +539,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               return <li key={item.messageId} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 <bdi dir="auto">{item.text}</bdi>
+                {removeMessage && view.status === 'ready' && <button type="button" className="icon-button friends-message-remove"
+                  aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')} aria-haspopup="dialog"
+                  aria-disabled={writingConversation || searching || undefined} onClick={event => {
+                    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+                    removalTrigger.current = event.currentTarget;
+                    setRemoval({ messageId: item.messageId, text: item.text, status: 'confirm' });
+                  }}><Icon name="trash" size={16}/></button>}
               </li>;
             })}
           </ol>}
@@ -469,7 +566,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <Button type="button" aria-disabled={view.status === 'loading' || writingConversation || searching || undefined}
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
-          <FriendsDraftEditor key={view.peerId + ':' + view.draftToken} peerId={view.peerId} token={view.draftToken}
+          <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} onClear={onClear} onUnavailable={close}/>}
         {view.kind === 'conversation' && aliasEditor &&
           <Modal title={t('Изменить псевдоним')}
@@ -505,6 +602,19 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       </section>}
       {searchDialog && <FriendsHistorySearch peerId={searchDialog.peerId} search={searchHistory}
         onClear={onClear} onClose={closeSearch} onUnavailable={close}/>}
+      {removal && <Modal title={t('Удалить сообщение')} className="friends-message-removal"
+        onClose={() => { if (!writingConversation) closeRemoval(); }}
+        error={removal.status === 'error' ? t('Не удалось удалить сообщение. Попробуйте ещё раз.') : undefined}>
+        {removal.status === 'refreshing' ? <p role="status">{t('Загружаем историю…')}</p> : <>
+          <p>{t('Сообщение будет удалено только из истории на этом устройстве.')}</p>
+          <blockquote className="friends-message-removal-preview" dir="auto">{removal.text}</blockquote>
+        </>}
+        <div className="modal-actions">
+          <Button autoFocus type="button" disabled={writingConversation} onClick={closeRemoval}>{t('Отмена')}</Button>
+          <Button variant="danger" type="button" disabled={writingConversation}
+            onClick={() => void removeFromHistory()}>{t('Удалить')}</Button>
+        </div>
+      </Modal>}
     </div>
   </>;
 }

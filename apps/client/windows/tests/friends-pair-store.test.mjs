@@ -425,7 +425,7 @@ test('badge scans use one time, count only eligible incoming requests and confir
     { owner: setup.local.id, before: '', limit: 13 },
     { owner: setup.local.id, before: peers[11].id, limit: 13 },
   ]);
-  assert.ok(setup.reads.every(key => /^(state\.friends-pair\.|history-head\.|history-read\.)/.test(key)));
+  assert.ok(setup.reads.every(key => /^(state\.friends-pair\.|history-head\.|history-read\.|history-deleted-index\.)/.test(key)));
 
   setup.scans.length = 0;
   let allowed = true;

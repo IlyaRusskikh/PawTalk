@@ -1,6 +1,7 @@
 'use strict';
 
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { createHash } = require('node:crypto');
 
 const activeStore = new AsyncLocalStorage();
 const ownedConnections = new WeakSet();
@@ -49,7 +50,12 @@ function inboxKeys({ recipientProfileId, senderProfileId }) {
   return { head: 'history-head.' + pair, recent: 'history.' + pair + '.', order: 'history-order.' + pair + '.',
     legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair,
     activityHead: activityHeadKey(recipientProfileId), activity: 'history-activity.' + pair,
-    receivedAt: 'history-received-at.' + pair + '.' };
+    receivedAt: 'history-received-at.' + pair + '.', deleted: 'history-deleted.' + pair + '.',
+    indexedDeletion: 'history-deleted-index.' + pair };
+}
+
+function contentDigest(content) {
+  return createHash('sha256').update(content).digest();
 }
 
 function sequenceNumber(value) {
@@ -164,7 +170,8 @@ function openTransaction(connection, profileId) {
         const value = await read(key, 64 + maxEnvelopeBytes, 65);
         if (!value) return null;
         const messageId = value.subarray(0, 32).toString('hex');
-        if (!await read(logicalMessageKey(scope, messageId), maxTextBytes)) throw new Error('Orphaned DM receipt');
+        if (!await read(logicalMessageKey(scope, messageId), maxTextBytes) &&
+            !await read(inboxKeys(scope).deleted + messageId, 32, 32)) throw new Error('Orphaned DM receipt');
         return {
           messageId,
           digest: value.subarray(32, 64).toString('hex'),
@@ -187,7 +194,10 @@ function openTransaction(connection, profileId) {
       return run(async () => {
         if (await connection.get('out.' + reverse) !== null) throw new Error('DM incoming envelope reserved for a receipt');
         const existing = await read(logical, maxTextBytes);
-        if (existing !== null) {
+        const deleted = await read(history.deleted + messageId, 32, 32);
+        if (deleted !== null) {
+          if (existing !== null || !deleted.equals(contentDigest(content))) throw new Error('Conflicting DM logical message');
+        } else if (existing !== null) {
           if (!existing.equals(content)) throw new Error('Conflicting DM logical message');
         } else {
           await connection.put(logical, content, true);
@@ -214,25 +224,33 @@ function openTransaction(connection, profileId) {
         await connection.put(key, record, true);
       });
     },
-    readIncomingHistory({ profileId: owner, peerId, cursor = null, limit = 25, includeReceivedAt = false }) {
+    readIncomingHistory({
+      profileId: owner, peerId, cursor = null, limit = 25, includeReceivedAt = false, includeCoverage = false,
+    }) {
       if (!hasInboxHistory || identifier(owner) !== profileId) throw new Error('DM inbox history unavailable');
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM history page size');
       if (typeof includeReceivedAt !== 'boolean') throw new TypeError('Invalid DM history date option');
+      if (typeof includeCoverage !== 'boolean') throw new TypeError('Invalid DM history coverage option');
       const scope = { senderProfileId: identifier(peerId), recipientProfileId: owner };
       const history = inboxKeys(scope);
       const { phase, before } = historyCursor(cursor);
       return run(async () => {
         const items = [];
+        const page = { items, nextCursor: null };
+        if (includeCoverage) page.coverage = [];
         if (phase === 'recent') {
           const recent = await list(history.recent, before, limit + 1, true);
           for (const [key, value] of recent.slice(0, limit)) {
             const messageId = value.toString('hex');
-            const content = await read(logicalMessageKey(scope, messageId), maxTextBytes);
             const order = await read(history.order + messageId, 8, 8);
             const sequence = sequenceNumber(key);
-            if (content === null || order === null || sequence !== sequenceNumber(order.readBigUInt64BE())) {
+            if (order === null || sequence !== sequenceNumber(order.readBigUInt64BE())) {
               throw new Error('Invalid DM history reference');
             }
+            if (includeCoverage) page.coverage.push(sequence);
+            if (await read(history.deleted + messageId, 32, 32)) continue;
+            const content = await read(logicalMessageKey(scope, messageId), maxTextBytes);
+            if (content === null) throw new Error('Invalid DM history reference');
             const item = { messageId, text: historyText(content), sequence };
             if (includeReceivedAt) {
               const receivedAtMs = await readSequence(history.receivedAt + messageId);
@@ -241,12 +259,16 @@ function openTransaction(connection, profileId) {
             }
             items.push(item);
           }
-          if (recent.length > limit) return { items, nextCursor: { phase: 'recent', before: recent[limit - 1][0] } };
+          if (recent.length > limit) {
+            page.nextCursor = { phase: 'recent', before: recent[limit - 1][0] };
+            return page;
+          }
         }
         const remaining = limit - items.length;
         const legacyBefore = phase === 'legacy' ? before : '';
         const legacy = await list(history.legacy, legacyBefore, remaining + 1, false);
         for (const [messageId, content] of legacy.slice(0, remaining)) {
+          if (await read(history.deleted + messageId, 32, 32)) continue;
           const order = await read(history.order + messageId, 8, 8);
           if (order === null) {
             items.push({ messageId, text: historyText(content), sequence: null });
@@ -256,17 +278,54 @@ function openTransaction(connection, profileId) {
             if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
           }
         }
-        return {
-          items,
-          nextCursor: legacy.length > remaining
-            ? { phase: 'legacy', before: remaining === 0 ? legacyBefore : legacy[remaining - 1][0] }
-            : null,
-        };
+        if (legacy.length > remaining) {
+          page.nextCursor = { phase: 'legacy', before: remaining === 0 ? legacyBefore : legacy[remaining - 1][0] };
+        }
+        return page;
+      });
+    },
+    removeIncomingHistory({ profileId: owner, peerId, messageId }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = logicalMessageKey({ recipientProfileId: owner, senderProfileId: peerId }, messageId);
+      return run(async () => {
+        const deletedKey = history.deleted + messageId;
+        const deleted = await read(deletedKey, 32, 32);
+        const content = await read(logical, maxTextBytes);
+        if (content === null) return deleted !== null;
+        if (deleted !== null) throw new Error('Conflicting DM logical message');
+        const order = await readSequence(history.order + messageId);
+        if (order > 0) {
+          if (typeof connection.countIncomingUnread !== 'function') {
+            throw Object.assign(new Error('DM indexed deletion unavailable'), { code: 'DM_HISTORY_REMOVE_UNAVAILABLE' });
+          }
+          const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
+          if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
+        }
+        await connection.put(deletedKey, contentDigest(content), true);
+        await connection.remove(logical);
+        await connection.remove(history.receivedAt + messageId);
+        if (order > 0) await connection.put(history.indexedDeletion, Buffer.from([1]), false);
+        return true;
       });
     },
     readIncomingUnread({ profileId: owner, peerId }) {
       const history = unreadKeys(owner, peerId);
-      return run(() => readInboxProgress(history));
+      return run(async () => {
+        const progress = await readInboxProgress(history);
+        const indexedDeletion = await read(history.indexedDeletion, 1, 1);
+        if (indexedDeletion === null) return progress;
+        if (indexedDeletion[0] !== 1 || typeof connection.countIncomingUnread !== 'function') {
+          throw new Error('DM unread count unavailable');
+        }
+        const { head, readThrough } = progress;
+        const { count, firstSequence } = await connection.countIncomingUnread(owner, peerId, readThrough);
+        if (!Number.isSafeInteger(count) || count < 0 || count > head - readThrough ||
+            (count === 0 ? firstSequence !== null :
+              !Number.isSafeInteger(firstSequence) || firstSequence <= readThrough || count > head - firstSequence + 1)) {
+          throw new Error('Invalid DM unread count');
+        }
+        return { ...progress, unread: count, firstUnread: firstSequence };
+      });
     },
     readConversationActivity({ profileId: owner, peerId }) {
       const history = unreadKeys(owner, peerId);

@@ -35,6 +35,7 @@ const favorites = [];
 const draftSaves = [];
 const searches = [];
 const hiddenActions = [];
+const removals = [];
 const directoryListeners = new Set();
 const initializations = [];
 const listeners = new Set();
@@ -107,6 +108,7 @@ async function run() {
   await click(labels.retry);
   (await request(reads,1,[peerId,null])).resolve(history('d','Synthetic newest message',historyCursor));
   await until(() => shown('Synthetic newest message'), 'History did not mount');
+  check(!profile().querySelector('.friends-message-remove'), 'Message removal was exposed without its bridge');
   await click(labels.more);
   (await request(reads,2,[peerId,historyCursor])).resolve(history('e','Synthetic older message'));
   await until(() => shown('Synthetic older message') && shown('Synthetic newest message'), 'History paging lost messages');
@@ -1020,6 +1022,87 @@ async function run() {
   } finally {
     document.hasFocus = restoreFocusMethod;
   }
+  window.desktop.removeFriendsHistoryMessage = (...args) => deferred(removals, args);
+  await enterFriends([{ peerId }]);
+  const removeOpen = opens.length;
+  await click(peerId);
+  const removable = history('d', 'Synthetic message to remove').items[0];
+  const remaining = { ...history('e', 'Synthetic message to keep').items[0], sequence:2 };
+  (await request(opens, removeOpen, [peerId, null])).resolve({
+    status:'ready', peerId, items:[remaining, removable], nextCursor:null, unreadFrom:1,
+    draft:'Durable draft', draftToken:'remove-draft-token',
+  });
+  const removeButton = text => [...profile().querySelectorAll('.friends-conversations-messages li')]
+    .find(row => row.textContent.includes(text))?.querySelector('.friends-message-remove');
+  const removalDialog = () => profile()?.querySelector('dialog.friends-message-removal[open]');
+  const modalButton = label => [...(removalDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === label && !control.disabled);
+  const removeTrigger = await until(() => removeButton(removable.text), 'Confirmed message lacked a removal action');
+  removeTrigger.click();
+  const cancelRemoval = await until(() => modalButton('Отмена'), 'Removal dialog did not offer cancellation');
+  check(removalDialog().textContent.includes('Сообщение будет удалено только из истории на этом устройстве.') &&
+    removals.length === 0, 'Opening removal dialog sent a mutation or omitted local-only scope');
+  cancelRemoval.click();
+  await until(() => !removalDialog() && document.activeElement === removeTrigger, 'Cancel did not restore message action focus');
+  check(shown(removable.text), 'Cancel removed a message');
+
+  const unsavedDraft = 'Unsaved text retained through local removal';
+  const draftBeforeRemove = draftSaves.length;
+  editDraft(unsavedDraft);
+  (await request(draftSaves, draftBeforeRemove, [peerId, unsavedDraft, 'remove-draft-token'])).resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось сохранить черновик.'), 'Unsaved draft setup failed');
+  removeTrigger.click();
+  (await until(() => modalButton('Удалить'), 'Removal confirmation missing')).click();
+  (await request(removals, 0, [peerId, removable.messageId])).resolve({ status:'unavailable' });
+  await until(() => removalDialog()?.textContent.includes('Не удалось удалить сообщение. Попробуйте ещё раз.'),
+    'Removal failure lost its message or lacked a retry status');
+  check(shown(removable.text) && opens.length === removeOpen + 1, 'Removal failure changed the displayed history');
+  modalButton('Удалить').click();
+  (await request(removals, 1, [peerId, removable.messageId])).resolve({ status:'removed' });
+  (await request(opens, removeOpen + 1, [peerId, null])).resolve({
+    status:'ready', peerId, items:[remaining], nextCursor:null, unreadFrom:2, readToken:'replacement-read-token',
+    draft:'Durable draft', draftToken:'replacement-draft-token',
+  });
+  await until(() => !removalDialog() && !shown(removable.text) && shown(remaining.text) &&
+    document.activeElement?.textContent === 'Входящие сообщения', 'Success did not refresh from page one or restore history focus');
+  check(draftEditor()?.value === unsavedDraft && draftSaves.length === draftBeforeRemove + 1,
+    'History refresh discarded or automatically submitted the unsaved draft');
+  await until(() => animationFrames.size && unreadBoundary()?.closest('li')?.textContent.includes(remaining.text),
+    'Removing the first unread row did not restore the new unread boundary');
+  const markAfterRemove = marks.length;
+  repaint();
+  (await request(marks, markAfterRemove, ['replacement-read-token'])).resolve({ status:'marked' });
+  await click('Повторить');
+  (await request(draftSaves, draftBeforeRemove + 1, [peerId, unsavedDraft, 'replacement-draft-token'])).resolve({ status:'saved' });
+  await until(savedDraft, 'Retry after refresh did not save with the replacement token');
+
+  await enterFriends([]);
+  const archiveRemoveList = lists.length;
+  const archiveRemoveRead = reads.length;
+  await openPeers(archiveRemoveList, [secondPeer]);
+  await click(secondPeer);
+  const archivedMessage = history('f', 'Synthetic former-friend message');
+  (await request(reads, archiveRemoveRead, [secondPeer, null])).resolve(archivedMessage);
+  (await until(() => removeButton(archivedMessage.items[0].text), 'Former-friend message lacked local removal')).click();
+  (await until(() => modalButton('Удалить'), 'Archive confirmation missing')).click();
+  (await request(removals, 2, [secondPeer, archivedMessage.items[0].messageId])).resolve({ status:'removed' });
+  (await request(reads, archiveRemoveRead + 1, [secondPeer, null])).resolve({ status:'ready', items:[], nextCursor:null });
+  await until(() => !removalDialog() && shown('Сохранённых входящих сообщений пока нет.') &&
+    !shown(archivedMessage.items[0].text), 'Empty former-friend history did not refresh');
+
+  await enterFriends([{ peerId }]);
+  const staleRemoveOpen = opens.length;
+  await click(peerId);
+  (await request(opens, staleRemoveOpen, [peerId, null])).resolve({ ...history('d', 'Synthetic late removal'), peerId });
+  (await until(() => removeButton('Synthetic late removal'), 'Missing late removal setup')).click();
+  (await until(() => modalButton('Удалить'), 'Missing late removal confirmation')).click();
+  const staleRemoval = await request(removals, 3, [peerId, 'd'.repeat(64)]);
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !removalDialog() && !shown('Synthetic late removal'), 'Blur retained removal preview or private history');
+  staleRemoval.resolve({ status:'removed' });
+  await delay(70);
+  check(opens.length === staleRemoveOpen + 1 && !removalDialog() && !shown('Synthetic late removal'),
+    'A late removal rebound to the cleared view');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');

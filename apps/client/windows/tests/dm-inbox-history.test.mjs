@@ -57,6 +57,15 @@ function memoryHistoryConnection(records = new Map()) {
         .sort(([a], [b]) => sortedDescending(a, b))
         .slice(0, limit);
     },
+    async countIncomingUnread(owner, peer, afterSequence) {
+      assert.ok(pending, 'unread count requires the transaction');
+      const pair = owner + '.' + peer + '.';
+      const prefix = 'history.' + pair;
+      const sequences = [...pending]
+        .filter(([key, messageId]) => key.startsWith(prefix) && !pending.has('history-deleted.' + pair + messageId.toString('hex')))
+        .map(([key]) => Number(key.slice(prefix.length))).filter(sequence => sequence > afterSequence);
+      return { count: sequences.length, firstSequence: sequences.length ? Math.min(...sequences) : null };
+    },
     async commit() {
       assert.ok(pending);
       this.records = pending;
@@ -277,6 +286,100 @@ test('incoming read progress is monotone, profile and peer scoped, and excludes 
   reopenedConnection.records.set(key, corrupt);
   await assert.rejects(reopened.transaction(tx => tx.readIncomingUnread(scope)), /Invalid DM read progress/);
   await reopened.close();
+});
+
+test('indexed deletion preserves physical receipts, chronology and coverage without reinstalling the body on replay', async t => {
+  const connection = memoryHistoryConnection();
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const scope = { profileId, peerId };
+  const first = state(id('a'), 'retained receipt for first');
+  const middle = state(id('b'), 'this message remains');
+  const latest = state(id('c'), 'retained receipt for last');
+  const firstAddress = address(id('1'));
+  const latestAddress = address(id('3'));
+  await store.transaction(async tx => {
+    await tx.saveIncoming(firstAddress, first);
+    await tx.saveIncoming(address(id('2')), middle);
+    await tx.saveIncoming(latestAddress, latest);
+  });
+  const remove = messageId => store.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId }));
+  const progress = () => store.transaction(tx => tx.readIncomingUnread(scope));
+  assert.equal(await remove(latest.messageId), true);
+  assert.equal(await remove(first.messageId), true);
+  assert.equal(await remove(first.messageId), true);
+  assert.equal(await remove(id('7')), false);
+  assert.deepEqual(await progress(), { head: 3, readThrough: 0, unread: 1, firstUnread: 2 });
+  const pair = profileId + '.' + peerId + '.';
+  const tomb = connection.records.get('history-deleted.' + pair + latest.messageId);
+  assert.ok(tomb?.equals(createHash('sha256').update(legacyBody(latest.text)).digest()), 'fixed SHA-256 body tombstone');
+  assert.equal(connection.records.has(legacyKey(profileId, peerId, latest.messageId)), false);
+  assert.equal(connection.records.has('history-received-at.' + pair + latest.messageId), false);
+  assert.equal(connection.records.has('history-order.' + pair + latest.messageId), true);
+  assert.equal(await store.transaction(tx => tx.readInboxActivityHead({ profileId })), 3);
+
+  const readPage = cursor => store.transaction(tx => tx.readIncomingHistory({
+    ...scope, cursor, limit: 1, includeCoverage: true,
+  }));
+  const page = await readPage(null);
+  assert.deepEqual(page, { items: [], nextCursor: { phase: 'recent', before: '0000000000000003' }, coverage: [3] });
+  const pageTwo = await readPage(page.nextCursor);
+  assert.deepEqual(pageTwo.items.map(row => row.messageId), [middle.messageId]);
+  assert.deepEqual(pageTwo.coverage, [2]);
+  const pageThree = await readPage(pageTwo.nextCursor);
+  assert.deepEqual(pageThree, { items: [], nextCursor: null, coverage: [1] });
+  assert.deepEqual((await collect(store, { ...scope, limit: 1 })).items.map(row => row.messageId), [middle.messageId]);
+
+  const duplicateAddress = address(id('4'), id('d'));
+  const physicalReceipt = Buffer.from('second physical receipt fixture');
+  await store.transaction(tx => tx.saveIncoming(duplicateAddress, { ...latest, receipt: physicalReceipt }));
+  assert.deepEqual((await store.transaction(tx => tx.getIncoming(duplicateAddress))).receipt, physicalReceipt);
+  assert.deepEqual((await store.transaction(tx => tx.getIncoming(latestAddress))).receipt, receipt);
+  await assert.rejects(store.transaction(tx => tx.saveIncoming(address(id('5')), { ...latest, text: 'different body' })),
+    /Conflicting DM logical message/);
+  assert.deepEqual(await progress(), { head: 3, readThrough: 0, unread: 1, firstUnread: 2 });
+  assert.equal(await store.transaction(tx => tx.readInboxActivityHead({ profileId })), 3);
+  assert.equal(connection.records.has(legacyKey(profileId, peerId, latest.messageId)), false);
+});
+
+test('legacy deletion needs no native unread counter, whereas indexed deletion fails cleanly without one', async t => {
+  const prior = state(id('a'), 'legacy history body');
+  const indexed = state(id('b'), 'indexed history body');
+  const connection = memoryHistoryConnection(new Map([[legacyKey(profileId, peerId, prior.messageId), legacyBody(prior.text)]]));
+  delete connection.countIncomingUnread;
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const scope = { profileId, peerId };
+  const oldAddress = address(id('1'));
+  await store.transaction(async tx => {
+    await tx.saveIncoming(oldAddress, prior);
+    await tx.saveIncoming(address(id('2')), indexed);
+  });
+  const remove = messageId => store.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId }));
+  await assert.rejects(remove(indexed.messageId), { code: 'DM_HISTORY_REMOVE_UNAVAILABLE' });
+  assert.equal(connection.records.has(legacyKey(profileId, peerId, indexed.messageId)), true);
+  assert.equal(connection.records.has('history-deleted.' + profileId + '.' + peerId + '.' + indexed.messageId), false);
+  assert.equal(await remove(prior.messageId), true);
+  assert.deepEqual((await collect(store, { ...scope, limit: 1 })).items.map(row => row.messageId), [indexed.messageId]);
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)), { head: 1, readThrough: 0 });
+  assert.deepEqual((await store.transaction(tx => tx.getIncoming(oldAddress))).receipt, receipt);
+});
+
+test('rolling back an indexed deletion leaves the body, receipt and unread progress intact', async t => {
+  const connection = memoryHistoryConnection();
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const scope = { profileId, peerId };
+  const incoming = state(id('a'), 'rollback fixture');
+  const sender = address(id('1'));
+  await store.transaction(tx => tx.saveIncoming(sender, incoming));
+  await assert.rejects(store.transaction(async tx => {
+    assert.equal(await tx.removeIncomingHistory({ ...scope, messageId: incoming.messageId }), true);
+    throw new Error('synthetic interrupted delete');
+  }), /synthetic interrupted delete/);
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)), { head: 1, readThrough: 0 });
+  assert.deepEqual((await store.readIncomingHistory(scope)).items.map(row => row.messageId), [incoming.messageId]);
+  assert.deepEqual((await store.transaction(tx => tx.getIncoming(sender))).receipt, receipt);
 });
 
 test('rollback discards the history index and exact legacy text replay keeps its old row', async () => {

@@ -5,6 +5,7 @@ import historyService from '../electron/friends-history-service.cjs';
 const { registerFriendsHistoryIPC } = historyService;
 const channel = 'friends-history-read';
 const searchChannel = 'friends-history-search';
+const removeChannel = 'friends-history-remove';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
@@ -28,6 +29,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const handlers = new Map();
   const reads = [];
   const searches = [];
+  const removals = [];
   const lists = [];
   const directories = [];
   const conversations = [];
@@ -102,14 +104,19 @@ function fixture(read = async () => page, mayReply = () => true) {
         searches.push(args);
         return { ...page, items: page.items.map(item => ({ ...item, peerId: request.peerId })) };
       },
+      async remove(...args) {
+        removals.push(args);
+        return { status: 'removed' };
+      },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, searchChannel, listChannel, openChannel, resumeChannel, markChannel, draftChannel,
+  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, listChannel, openChannel, resumeChannel, markChannel, draftChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, searches, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests, hiddenRequests,
+    event, reads, searches, removals, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests, hiddenRequests,
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
+    remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
@@ -142,6 +149,19 @@ test('search IPC accepts one request and guards its ready snippet results', asyn
   allowed = false;
   assert.deepEqual(await search(input), { status: 'locked' });
   assert.deepEqual(searches, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('local removal IPC accepts one request and guards completion against foreground revocation', async () => {
+  let allowed = true;
+  const { remove, removals, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId, messageId: page.items[0].messageId };
+  assert.deepEqual(await remove(), { status: 'invalid-request' });
+  assert.deepEqual(await remove(input, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await remove(input), { status: 'removed' });
+  allowed = false;
+  assert.deepEqual(await remove(input), { status: 'locked' });
+  assert.deepEqual(removals, [[input], [input]]);
   assert.deepEqual(checks, Array(6).fill(true));
 });
 

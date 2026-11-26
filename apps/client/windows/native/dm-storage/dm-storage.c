@@ -18,6 +18,7 @@ enum {
     inbox_page_limit = 41,
     inbox_peer_page_limit = 40,
     inbox_history_value_length = 32,
+    inbox_sequence_length = 16,
     inbox_legacy_value_limit = 64 * 1024,
     path_limit = 32760,
 };
@@ -427,6 +428,79 @@ static bool profile_component(napi_env env, napi_value value, char encoded[inbox
         copied == *length && inbox_digits(encoded, copied, true);
 }
 
+static napi_value count_incoming_unread(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    char owner[inbox_profile_length + 1], peer[inbox_profile_length + 1];
+    size_t length;
+    double after;
+    const sqlite3_int64 max_sequence = INT64_C(9007199254740991);
+    if (!arguments(env, callback, 3, values, &receiver) ||
+        !profile_component(env, values[0], owner, &length, false) ||
+        !profile_component(env, values[1], peer, &length, false) ||
+        memcmp(owner, peer, inbox_profile_length) == 0 ||
+        napi_get_value_double(env, values[2], &after) != napi_ok ||
+        !(after >= 0 && after <= (double) max_sequence) || after != (sqlite3_int64) after) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+
+    char lower[inbox_prefix_length + inbox_sequence_length], upper[inbox_prefix_length];
+    memcpy(lower, "history.", inbox_namespace_length);
+    memcpy(lower + inbox_namespace_length, owner, inbox_profile_length);
+    lower[inbox_sender_prefix_length - 1] = '.';
+    memcpy(lower + inbox_sender_prefix_length, peer, inbox_profile_length);
+    lower[inbox_prefix_length - 1] = '.';
+    memcpy(upper, lower, sizeof(upper));
+    upper[inbox_prefix_length - 1] = '/';
+
+    sqlite3_int64 sequence = (sqlite3_int64) after;
+    for (size_t end = sizeof(lower); end > inbox_prefix_length; sequence /= 10)
+        lower[--end] = (char) ('0' + sequence % 10);
+
+    static const char tombstone_namespace[] = "history-deleted.";
+    char tombstone_prefix[sizeof(tombstone_namespace) - 1 + inbox_prefix_length - inbox_namespace_length];
+    memcpy(tombstone_prefix, tombstone_namespace, sizeof(tombstone_namespace) - 1);
+    memcpy(tombstone_prefix + sizeof(tombstone_namespace) - 1, lower + inbox_namespace_length,
+        inbox_prefix_length - inbox_namespace_length);
+
+    // The range uses the existing key order. Check matching records even when a
+    // tombstone is present so malformed data cannot silently undercount unread.
+    static const char query[] =
+        "SELECT count(*) FILTER (WHERE deleted.record_key IS NULL), "
+        "min(CAST(substr(inbox.record_key,-16) AS INTEGER)) FILTER (WHERE deleted.record_key IS NULL), "
+        "coalesce(max(length(CAST(inbox.record_key AS BLOB)) <> ?4 "
+        "OR length(substr(inbox.record_key,-16)) <> 16 OR substr(inbox.record_key,-16) GLOB '*[^0-9]*' "
+        "OR CAST(substr(inbox.record_key,-16) AS INTEGER) > ?6 OR length(inbox.value) <> ?5 "
+        "OR (deleted.record_key IS NOT NULL AND length(deleted.value) <> ?5)), 0) "
+        "FROM dm_storage_records AS inbox LEFT JOIN dm_storage_records AS deleted "
+        "ON deleted.record_key = ?3 || CASE WHEN length(inbox.value) = ?5 THEN lower(hex(inbox.value)) END "
+        "WHERE inbox.record_key COLLATE BINARY > ?1 AND inbox.record_key COLLATE BINARY < ?2";
+    sqlite3_stmt *statement = NULL;
+    int rc = prepare_record(handle->db, query, lower, sizeof(lower), &statement);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(statement, 2, upper, sizeof(upper), SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(statement, 3, tombstone_prefix, sizeof(tombstone_prefix), SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(statement, 4, sizeof(lower));
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(statement, 5, inbox_history_value_length);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(statement, 6, max_sequence);
+    if (rc == SQLITE_OK) rc = sqlite3_step(statement);
+
+    sqlite3_int64 count = -1, first = 0;
+    if (rc == SQLITE_ROW && sqlite3_column_type(statement, 0) == SQLITE_INTEGER && sqlite3_column_int(statement, 2) == 0) {
+        count = sqlite3_column_int64(statement, 0);
+        if (sqlite3_column_type(statement, 1) == SQLITE_INTEGER) first = sqlite3_column_int64(statement, 1);
+        rc = sqlite3_step(statement);
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK || rc != SQLITE_DONE || count < 0 || count > max_sequence ||
+        (count == 0 ? first != 0 : first <= (sqlite3_int64) after || first > max_sequence)) return database_error(env);
+
+    napi_value result, unread, first_sequence;
+    const napi_status first_status = count > 0 ? napi_create_double(env, (double) first, &first_sequence)
+        : napi_get_null(env, &first_sequence);
+    if (first_status != napi_ok || napi_create_double(env, (double) count, &unread) != napi_ok ||
+        napi_create_object(env, &result) != napi_ok || napi_set_named_property(env, result, "count", unread) != napi_ok ||
+        napi_set_named_property(env, result, "firstSequence", first_sequence) != napi_ok) return database_error(env);
+    return result;
+}
+
 static int seek_inbox_key(sqlite3_stmt *statement, const char *lower, int lower_length,
                           const char *upper, int upper_length, char *sender) {
     int rc = sqlite3_bind_text(statement, 1, lower, lower_length, SQLITE_TRANSIENT);
@@ -682,6 +756,7 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
         { .utf8name = "rollback", .method = rollback },
         { .utf8name = "get", .method = get },
         { .utf8name = "listInbox", .method = list_inbox },
+        { .utf8name = "countIncomingUnread", .method = count_incoming_unread },
         { .utf8name = "listInboxPeers", .method = list_inbox_peers },
         { .utf8name = "listFriendsPairPeers", .method = list_friends_pair_peers },
         { .utf8name = "put", .method = put },

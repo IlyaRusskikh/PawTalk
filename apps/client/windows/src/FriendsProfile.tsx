@@ -33,7 +33,8 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
-    setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, searchFriendsHistory, onFriendsDirectoryChanged,
+    setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, searchFriendsHistory, removeFriendsHistoryMessage,
+    onFriendsDirectoryChanged,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
@@ -47,7 +48,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
           markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite, setHidden: setFriendsContactHidden,
           saveDraft: saveFriendsDraft,
-          search: searchFriendsHistory, onClear: onFriendsHistoryCleared } : undefined,
+          search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
 }
@@ -224,6 +225,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
         search={searchHistory ? search : undefined}
+        runConversationOperation={runConversationOperation}
         contacts={directory && { list: directory.contacts, onClear: directory.onClear, onChanged: directory.onChanged }}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;

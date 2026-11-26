@@ -248,6 +248,8 @@ A confirmed conversation can hold a local text draft in the shared formatting ed
 
 Search in Paw checks the active profile’s saved incoming messages, including older archive records and former conversations. It can cover a single conversation or the entire local history. Matching is literal and case-insensitive. The app reads bounded pages from the encrypted store and shows excerpts. A page without matches may still have more history to search. The search stays on the device and uses the same protected access as history.
 
+You can remove an individual incoming message from this device’s history, including from the archive. The encrypted inbox retains a digest so duplicate delivery can be recognized after removal. Removed messages are skipped in history and search and omitted from unread counts. The action applies to the local profile on this device.
+
 The history search can be narrowed by sender ID, local received dates or the presence of an HTTP or HTTPS link in the text. Date ranges use the device’s calendar. The client records the local received time when a new incoming message is committed. Older messages without that time remain searchable without a date filter.
 
 The Paw badge adds unread direct messages and active incoming friend requests. The Requests tab shows only incoming requests. The main process refreshes these counts from protected local storage in small batches. Opening the window and marking a conversation as read trigger a refresh. On Windows, unread direct messages also contribute to the existing taskbar badge. Private counts clear when the window loses protected access. Community notifications retain their existing count and behavior.

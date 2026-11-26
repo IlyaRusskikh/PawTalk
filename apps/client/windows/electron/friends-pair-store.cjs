@@ -261,12 +261,12 @@ class FriendsPairStore {
           const current = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly);
           if (!current || compareRank(current, rank) !== 0) continue;
           const alias = await this.readAliasFromTransaction(tx, local, peerId);
-          const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
+          const { head, readThrough, unread = head - readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
           const row = { peerId };
           if (rank.favorite) row.favorite = true;
           if (hiddenOnly) row.hidden = true;
           if (alias !== null) row.alias = alias;
-          if (head > readThrough) row.unread = head - readThrough;
+          if (unread > 0) row.unread = unread;
           rows.push(row);
         }
       });
@@ -321,8 +321,10 @@ class FriendsPairStore {
           const { pair } = snapshot;
           if (pair.blocked || pair.changedAtMs > nowMs) continue;
           if (pair.friendSinceMs !== null && totals.unreadMessages < badgeCountCap) {
-            const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
-            totals.unreadMessages += Math.min(badgeCountCap - totals.unreadMessages, head - readThrough);
+            const { head, readThrough, unread = head - readThrough } = await tx.readIncomingUnread({
+              profileId: local, peerId,
+            });
+            totals.unreadMessages += Math.min(badgeCountCap - totals.unreadMessages, unread);
           } else if (pair.friendSinceMs === null && totals.incomingRequests < badgeCountCap) {
             const request = pair.requests.find(row => row.status === 'pending' && row.recipientProfileId === local &&
               row.expiresAtMs > nowMs);
