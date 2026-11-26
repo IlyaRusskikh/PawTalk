@@ -39,6 +39,11 @@ func newRelayMailboxHTTPHandler(mailbox relayDeviceMailbox, maxInFlight int) htt
 	return &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight)}
 }
 
+type relayMailboxCiphertextReply struct {
+	Ciphertext  []byte `json:"ciphertext"`
+	ExpiresAtMS int64  `json:"expiresAtMs"`
+}
+
 type relayMailboxHTTPRequest struct {
 	op, profileID, deviceID, rosterHead  string
 	scopes                               relayRequestScope
@@ -50,6 +55,7 @@ type relayMailboxHTTPRequest struct {
 	digest                               string
 	cursor                               *string
 	signalPublicKey                      string
+	requestID, friendCode                string
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -60,7 +66,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
-		"signalPublicKey": &request.signalPublicKey,
+		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -93,6 +99,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"nonce", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "submitFriend":
+		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
+	case "fetchFriend":
+		expected = []string{"senderId", "requestId"}
 	case "pending":
 		expected = []string{"cursor"}
 	case "publishIdentity":
@@ -113,6 +123,18 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		}
 	}
 	return request, nil
+}
+
+func decodeRelayMailboxCiphertext(encoded string) ([]byte, error) {
+	if len(encoded) > base64.StdEncoding.EncodedLen(relayMailboxCiphertextLimit) {
+		return nil, errRelaySessionDenied
+	}
+	ciphertext, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(ciphertext) == 0 || len(ciphertext) > relayMailboxCiphertextLimit ||
+		base64.StdEncoding.EncodeToString(ciphertext) != encoded {
+		return nil, errRelaySessionDenied
+	}
+	return ciphertext, nil
 }
 
 func writeRelayMailboxHTTP(w http.ResponseWriter, status int, value any) error {
@@ -262,18 +284,51 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}
 		return reply(map[string]bool{"ok": true})
 	}
+	if request.op == "submitFriend" {
+		if mailbox.friendRequests == nil || !validHexID(request.recipientID, 64) || !validHexID(request.requestID, 64) ||
+			request.expiresAtMS <= 0 || len(request.friendCode) != base64.RawURLEncoding.EncodedLen(32) {
+			return errRelaySessionDenied
+		}
+		ciphertext, err := decodeRelayMailboxCiphertext(request.ciphertext)
+		if err != nil {
+			return err
+		}
+		accepted, err := mailbox.submitFriendRequest(ctx, binding, credential, relayFriendRequestSubmission{
+			RecipientID: request.recipientID, RequestID: request.requestID, FriendCode: request.friendCode,
+			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: ciphertext,
+		})
+		if err != nil {
+			return err
+		}
+		return reply(struct {
+			Sequence    string `json:"sequence"`
+			ExpiresAtMS int64  `json:"expiresAtMs"`
+		}{Sequence: strconv.FormatUint(accepted.Sequence, 10), ExpiresAtMS: accepted.ExpiresAt.UnixMilli()})
+	}
+	if request.op == "fetchFriend" {
+		if mailbox.friendRequests == nil || !validHexID(request.senderID, 64) || !validHexID(request.requestID, 64) {
+			return errRelaySessionDenied
+		}
+		return mailbox.gate.dispatchBoundFriendRequest(ctx, mailbox.broker, binding, credential, request.senderID, request.requestID,
+			func(handoff context.Context, ciphertext []byte, expires time.Time) error {
+				if len(ciphertext) == 0 || len(ciphertext) > relayMailboxCiphertextLimit {
+					return errRelaySessionDenied
+				}
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(relayMailboxCiphertextReply{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
+				})
+			})
+	}
 	if !validHexID(request.envelopeID, 64) {
 		return errRelaySessionDenied
 	}
 	if request.op == "submit" {
-		if !validHexID(request.recipientID, 64) || !validHexID(request.recipientDeviceID, 64) || request.expiresAtMS <= 0 ||
-			len(request.ciphertext) > base64.StdEncoding.EncodedLen(relayMailboxCiphertextLimit) {
+		if !validHexID(request.recipientID, 64) || !validHexID(request.recipientDeviceID, 64) || request.expiresAtMS <= 0 {
 			return errRelaySessionDenied
 		}
-		bytes, err := base64.StdEncoding.Strict().DecodeString(request.ciphertext)
-		if err != nil || len(bytes) == 0 || len(bytes) > relayMailboxCiphertextLimit ||
-			base64.StdEncoding.EncodeToString(bytes) != request.ciphertext {
-			return errRelaySessionDenied
+		bytes, err := decodeRelayMailboxCiphertext(request.ciphertext)
+		if err != nil {
+			return err
 		}
 		sequence, err := mailbox.submit(ctx, binding, credential, relayDeviceSubmission{
 			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID, EnvelopeID: request.envelopeID,
@@ -313,10 +368,7 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	return mailbox.dispatch(ctx, binding, credential, key, func(handoff context.Context, ciphertext []byte, expires time.Time) error {
 		return relayMailboxHandoff(handoff, controller, func() error {
-			return reply(struct {
-				Ciphertext  []byte `json:"ciphertext"`
-				ExpiresAtMS int64  `json:"expiresAtMs"`
-			}{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
+			return reply(relayMailboxCiphertextReply{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
 		})
 	})
 }

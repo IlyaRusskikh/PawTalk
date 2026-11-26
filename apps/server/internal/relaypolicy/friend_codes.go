@@ -19,7 +19,9 @@ var (
 )
 
 const DefaultFriendCodeLifetime = 7 * 24 * time.Hour
-const maxFriendRequestLifetime = 30 * 24 * time.Hour
+
+// MaxFriendRequestLifetime caps the queue lifetime independently of a code's lifetime.
+const MaxFriendRequestLifetime = 30 * 24 * time.Hour
 
 // FriendCodeScope is the live Relay identity selected by the trusted server
 // adapter. Restored or quarantined generations must never be passed here.
@@ -200,7 +202,7 @@ func admitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, 
 		return FriendRequestAdmission{}, err
 	}
 
-	expiry := min(queueExpiry, issuerExpiry, now.Add(maxFriendRequestLifetime).UnixMilli())
+	expiry := min(queueExpiry, issuerExpiry, now.Add(MaxFriendRequestLifetime).UnixMilli())
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO relay_friend_code_uses (relay_id, generation_id, code_id, requester_id, request_id,
 			ciphertext_digest, expires_at_ms)

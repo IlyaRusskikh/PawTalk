@@ -187,10 +187,18 @@ func (gate *relayAuthorityGate) change(ctx context.Context, operation string, mu
 	fence := gate.runtime.store.relayEffectFence()
 	fence.Lock()
 	defer fence.Unlock()
-	predecessor, observation, err := gate.observeCurrent(ctx)
+	_, observation, err := gate.observeCurrent(ctx)
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	return gate.changeObserved(ctx, observation, operation, mutate)
+}
+
+// changeObserved runs only while the caller holds the room effect fence.
+// Stay fenced through any subsequent effect that depends on the new head.
+func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation verifiedRelayHostObservation,
+	operation string, mutate relayAuthorityMutation) (relayHostAuthorityHead, error) {
+	predecessor := observation.head
 	successor, err := gate.authority.plan(ctx, predecessor, operation, mutate)
 	if err != nil {
 		return relayHostAuthorityHead{}, err

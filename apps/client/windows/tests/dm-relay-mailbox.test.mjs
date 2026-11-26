@@ -171,6 +171,97 @@ test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', a
   assert.equal(relay.seen.length, 5);
 });
 
+const friendRequest = {
+  recipientId: destination.recipientId,
+  requestId: address.envelopeId,
+  friendCode: Buffer.alloc(32, 6).toString('base64url'),
+  expiresAtMs: destination.expiresAtMs,
+  ciphertext: bytes,
+};
+const friendReference = { senderId: address.senderId, requestId: address.envelopeId };
+
+test('friend request submission and fetch use exact fields on the authenticated mailbox', async t => {
+  const expiry = friendRequest.expiresAtMs - 1000;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'submitFriend') reply(response, 200, { sequence: '9223372036854775807', expiresAtMs: expiry });
+    else if (input.op === 'fetchFriend') reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs: expiry });
+    else return false;
+    return true;
+  }, undefined, { scopes: 3 });
+  const mailbox = await relay.open();
+  const source = Buffer.from(bytes);
+  const accepted = mailbox.submitFriendRequest({ ...friendRequest, ciphertext: source, senderId: hexId('0') });
+  source.fill(0);
+  assert.deepEqual(await accepted, { sequence: '9223372036854775807', expiresAtMs: expiry });
+  assert.deepEqual(await mailbox.fetchFriendRequest(friendReference), { ciphertext: bytes, expiresAtMs: expiry });
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'submitFriend', ...friendRequest, ciphertext: bytes.toString('base64') },
+    { op: 'fetchFriend', ...friendReference },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('friend request scope, target, and bearer validation precede any network send', async t => {
+  const sender = await fixture(t, undefined, undefined, { scopes: 1 });
+  const outbound = await sender.open();
+  await assert.rejects(outbound.fetchFriendRequest(friendReference), denied);
+  for (const input of [
+    { ...friendRequest, friendCode: 'A'.repeat(42) + 'B' },
+    { ...friendRequest, recipientId: sender.expected.profileId },
+    { ...friendRequest, requestId: 'invalid' },
+  ]) await assert.rejects(outbound.submitFriendRequest(input), invalid);
+  assert.deepEqual(sender.seen.map(({ op }) => op), ['begin', 'finish']);
+
+  const receiver = await fixture(t, undefined, undefined, { scopes: 2 });
+  const inbound = await receiver.open();
+  await assert.rejects(inbound.submitFriendRequest(friendRequest), denied);
+  await assert.rejects(inbound.fetchFriendRequest({ ...friendReference, senderId: receiver.expected.profileId }), invalid);
+  assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('a friend request acceptance cannot extend expiry or alter the strict response shape', async t => {
+  for (const responseBody of [
+    { sequence: '1', expiresAtMs: friendRequest.expiresAtMs + 1 },
+    { sequence: '0', expiresAtMs: friendRequest.expiresAtMs },
+    { sequence: '1', expiresAtMs: friendRequest.expiresAtMs, delivered: true },
+  ]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      if (input.op !== 'submitFriend') return false;
+      reply(response, 200, responseBody);
+      return true;
+    }, undefined, { scopes: 3 });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.submitFriendRequest(friendRequest), protocol);
+    await assert.rejects(mailbox.fetchFriendRequest(friendReference), closed);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'submitFriend']);
+  }
+});
+
+test('friend request cancellation during its asynchronous guard sends no bearer or packet', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'fetchFriend') return false;
+    reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs: friendRequest.expiresAtMs });
+    return true;
+  }, undefined, { scopes: 3 });
+  const mailbox = await relay.open();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const controller = new AbortController();
+  const pending = mailbox.submitFriendRequest(friendRequest, {
+    signal: controller.signal,
+    beforeSend() { entered.resolve(); return release.promise; },
+  });
+  const rejected = assert.rejects(pending, closed);
+  await entered.promise;
+  controller.abort();
+  release.resolve();
+  await rejected;
+  await assert.rejects(mailbox.fetchFriendRequest(friendReference, { signal: controller.signal }), closed);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  assert.deepEqual(await mailbox.fetchFriendRequest(friendReference),
+    { ciphertext: bytes, expiresAtMs: friendRequest.expiresAtMs });
+});
+
 test('a framed denial stays generic and does not prevent a following operation', async t => {
   const relay = await fixture(t, (input, response, reply) => {
     if (input.op !== 'fetch') return false;

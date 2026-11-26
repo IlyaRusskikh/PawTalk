@@ -18,11 +18,12 @@ import (
 )
 
 type relayFriendRequestTestBroker struct {
-	record *relaypolicy.BrokerFriendRequest
-	key    string
-	bytes  []byte
-	gets   int
-	before func()
+	record    *relaypolicy.BrokerFriendRequest
+	key       string
+	bytes     []byte
+	gets      int
+	before    func()
+	beforePut func() error
 }
 
 func (broker *relayFriendRequestTestBroker) Lookup(_ context.Context, key string) (*relaypolicy.BrokerFriendRequest, error) {
@@ -33,6 +34,11 @@ func (broker *relayFriendRequestTestBroker) Lookup(_ context.Context, key string
 }
 
 func (broker *relayFriendRequestTestBroker) PutIfAbsent(_ context.Context, key string, ciphertext []byte, expires time.Time) error {
+	if broker.beforePut != nil {
+		if err := broker.beforePut(); err != nil {
+			return err
+		}
+	}
 	if broker.record != nil {
 		return errors.New("broker record already exists")
 	}

@@ -70,6 +70,28 @@ async function main() {
       recipientId: fixture.recipient.expected.profileId, recipientDeviceId: fixture.recipient.expected.deviceId,
       envelopeId, expiresAtMs, ciphertext
     };
+    if (fixture.friendCode) {
+      const foreign = await open(fixture.foreign);
+      const first = { recipientId: submission.recipientId, requestId: envelopeId,
+        friendCode: fixture.friendCode, expiresAtMs, ciphertext };
+      const target = { senderId: key.senderId, requestId: envelopeId };
+      await assert.rejects(recipient.fetchFriendRequest(target), deny);
+      await assert.rejects(recipient.submitFriendRequest(first), deny);
+      await assert.rejects(sender.submitFriendRequest({ ...first, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
+      await assert.rejects(sender.submitFriendRequest({ ...first, recipientId: 'd'.repeat(64) }), deny);
+      const accepted = await sender.submitFriendRequest(first);
+      assert.deepEqual(accepted, { sequence: '41', expiresAtMs });
+      assert.deepEqual(await sender.submitFriendRequest(first), accepted);
+      await assert.rejects(sender.submitFriendRequest({ ...first, ciphertext: Buffer.from('changed') }), deny);
+      await assert.rejects(sender.submitFriendRequest({ ...first, requestId: 'c'.repeat(64) }), deny);
+      await assert.rejects(sender.fetchFriendRequest(target), { code: 'DM_RELAY_MAILBOX_INVALID' });
+      await assert.rejects(sender.submit(submission), deny);
+      await assert.rejects(foreign.fetchFriendRequest(target), deny);
+      assert.deepEqual(await recipient.fetchFriendRequest(target), { ciphertext, expiresAtMs });
+      // The current request queue is profile-addressed, unlike the DM mailbox.
+      assert.deepEqual(await sibling.fetchFriendRequest(target), { ciphertext, expiresAtMs });
+      return;
+    }
     const { profileId, deviceId, rosterHead } = fixture.sender.expected;
     const signalPublicKey = Buffer.concat([Buffer.of(0x05), Buffer.alloc(32, 0x43)]).toString('base64url');
     const proof = signFriendsSignalIdentityProof({

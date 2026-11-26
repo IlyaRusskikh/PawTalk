@@ -31,10 +31,26 @@ func (gate *relayAuthorityGate) dispatchFriendRequest(ctx context.Context, broke
 	if err != nil {
 		return err
 	}
+	return gate.dispatchBoundFriendRequest(ctx, broker, binding, credential, requesterID, requestID,
+		func(ctx context.Context, ciphertext []byte, expires time.Time) error {
+			return writeRelayTLSFrame(ctx, conn, priorWriteDeadline, func(writer io.Writer) error {
+				return send(ctx, writer, ciphertext, expires)
+			})
+		})
+}
+
+// dispatchBoundFriendRequest accepts a binding derived from the connection by
+// the caller and keeps recipient authorization through the synchronous handoff.
+func (gate *relayAuthorityGate) dispatchBoundFriendRequest(ctx context.Context, broker relaypolicy.FriendRequestBrokerReader,
+	binding [32]byte, credential, requesterID, requestID string,
+	send func(context.Context, []byte, time.Time) error) error {
+	if gate == nil || gate.runtime == nil || broker == nil || send == nil || binding == [32]byte{} {
+		return errRelaySessionDenied
+	}
 	delivery := &relayFriendRequestDelivery{gate: gate, binding: binding, credential: credential}
 	// Check the independent host proof before accessing the broker. The
 	// handoff will repeat this observation after broker I/O.
-	err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestReceive)
 		if err != nil {
 			return err
@@ -49,11 +65,7 @@ func (gate *relayAuthorityGate) dispatchFriendRequest(ctx context.Context, broke
 		return err
 	}
 	return relaypolicy.DispatchPublishedFriendRequest(ctx, gate.authority.db, broker, delivery, gate.authority.scope,
-		gate.clock, delivery.target, func(ctx context.Context, ciphertext []byte, expires time.Time) error {
-			return writeRelayTLSFrame(ctx, conn, priorWriteDeadline, func(writer io.Writer) error {
-				return send(ctx, writer, ciphertext, expires)
-			})
-		})
+		gate.clock, delivery.target, send)
 }
 
 func writeRelayTLSFrame(ctx context.Context, conn *tls.Conn, priorWriteDeadline time.Time,

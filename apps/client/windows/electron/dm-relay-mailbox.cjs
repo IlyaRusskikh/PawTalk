@@ -17,6 +17,7 @@ const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issued
 const signalIdentityFields = ['version', 'profileId', 'deviceId', 'rosterHead', 'signalPublicKey', 'signature'];
 const authenticated = new WeakMap();
 const directScopes = Object.freeze({ send: 4, receive: 8 });
+const friendRequestScopes = Object.freeze({ submit: 1, receive: 2 });
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function mailboxError(reason) {
@@ -60,12 +61,21 @@ function credentialFrom(reply) {
   return token;
 }
 
-function sequenceFrom(reply) {
-  const sequence = reply?.sequence;
-  if (!isShape(reply, ['sequence']) || typeof sequence !== 'string' || sequence.length > 19
-    || !/^[1-9]/.test(sequence) || /[^0-9]/.test(sequence)
-    || BigInt(sequence) > 9223372036854775807n) throw mailboxError('PROTOCOL');
+function requireSequence(sequence) {
+  if (typeof sequence !== 'string' || sequence.length > 19 || !/^[1-9]/.test(sequence)
+    || /[^0-9]/.test(sequence) || BigInt(sequence) > 9223372036854775807n) throw mailboxError('PROTOCOL');
   return sequence;
+}
+
+function sequenceFrom(reply) {
+  if (!isShape(reply, ['sequence'])) throw mailboxError('PROTOCOL');
+  return requireSequence(reply.sequence);
+}
+
+function friendRequestAcceptanceFrom(reply, requestedExpiry) {
+  if (!isShape(reply, ['sequence', 'expiresAtMs']) || !timestamp(reply.expiresAtMs)
+    || reply.expiresAtMs > requestedExpiry) throw mailboxError('PROTOCOL');
+  return { sequence: requireSequence(reply.sequence), expiresAtMs: reply.expiresAtMs };
 }
 
 function envelopeFrom(reply) {
@@ -237,7 +247,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   socket.once('close', close);
   signal?.addEventListener('abort', close, { once: true });
 
-  async function exchange(payload, parse, maxBytes = maxControlBytes, authorize = true) {
+  async function exchange(payload, parse, maxBytes = maxControlBytes, authorize = true, operationSignal) {
     if (lifetime.signal.aborted || !socket.writable || (authorize && !credential)) throw mailboxError('CLOSED');
     const body = Buffer.from(JSON.stringify(payload), 'utf8');
     if (body.length > maxWireBytes) throw mailboxError('INVALID');
@@ -245,9 +255,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (authorize) headers.Authorization = 'Bearer ' + credential;
     try {
       const reply = await new Promise((resolve, reject) => {
+        const signals = [lifetime.signal, AbortSignal.timeout(requestTimeoutMs)];
+        if (operationSignal) signals.push(operationSignal);
         const request = https.request(url, {
           method: 'POST', agent, headers, maxHeaderSize: 8192,
-          signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(requestTimeoutMs)]),
+          signal: AbortSignal.any(signals),
         }, response => readMailboxResponse(response, socket, maxBytes, resolve, reject));
         request.once('socket', actual => {
           if (actual !== socket) request.destroy(mailboxError('CLOSED'));
@@ -265,17 +277,19 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     }
   }
 
-  function serial(build, parse, maxBytes, beforeSend) {
-    if (lifetime.signal.aborted) throw mailboxError('CLOSED');
+  function serial(build, parse, maxBytes, beforeSend, operationSignal) {
+    if (operationSignal !== undefined && !(operationSignal instanceof AbortSignal)) throw mailboxError('INVALID');
+    if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
     if (pending >= maxPendingCalls) throw mailboxError('BUSY');
     const payload = build();
     pending++;
     // The guard runs after earlier operations, immediately before the
     // authenticated write. A local revocation does not poison the connection.
     const current = tail.then(async () => {
-      if (lifetime.signal.aborted) throw mailboxError('CLOSED');
+      if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
       if (beforeSend) await beforeSend();
-      return exchange(payload, parse, maxBytes);
+      if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
+      return exchange(payload, parse, maxBytes, true, operationSignal);
     }).finally(() => { pending--; });
     tail = current.catch(() => {});
     return current;
@@ -305,6 +319,24 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async fetch(input, beforeSend) {
       return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, beforeSend);
+    },
+    async submitFriendRequest(input, { signal: operationSignal, beforeSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      const { recipientId, requestId, friendCode, expiresAtMs, ciphertext } = input ?? {};
+      if (!hex(recipientId) || recipientId === selected.profileId || !hex(requestId) || !base64url(friendCode, 32)
+        || !timestamp(expiresAtMs) || !Buffer.isBuffer(ciphertext) || !ciphertext.length
+        || ciphertext.length > maxCiphertextBytes || (beforeSend !== undefined && typeof beforeSend !== 'function')) {
+        throw mailboxError('INVALID');
+      }
+      return serial(() => ({ op: 'submitFriend', recipientId, requestId, friendCode, expiresAtMs,
+        ciphertext: ciphertext.toString('base64') }), reply => friendRequestAcceptanceFrom(reply, expiresAtMs),
+      undefined, beforeSend, operationSignal);
+    },
+    async fetchFriendRequest(input, { signal: operationSignal } = {}) {
+      if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      const { senderId, requestId } = input ?? {};
+      if (!hex(senderId) || senderId === selected.profileId || !hex(requestId)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'fetchFriend', senderId, requestId }), envelopeFrom, maxWireBytes, undefined, operationSignal);
     },
     async pending(cursor = null) {
       if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');

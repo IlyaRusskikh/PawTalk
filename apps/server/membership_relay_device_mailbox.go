@@ -32,11 +32,12 @@ type relayDeviceBroker interface {
 }
 
 type relayDeviceMailbox struct {
-	gate      *relayAuthorityGate
-	broker    relayDeviceBroker
-	limits    relaypolicy.FriendRequestQueueLimits
-	maxTTL    time.Duration // trusted operator policy
-	authorize authorizeRelayDirectRoute
+	gate           *relayAuthorityGate
+	broker         relayDeviceBroker
+	limits         relaypolicy.FriendRequestQueueLimits
+	maxTTL         time.Duration // trusted operator policy
+	authorize      authorizeRelayDirectRoute
+	friendRequests *relayFriendRequestPolicy
 }
 
 type relayDeviceSubmission struct {
