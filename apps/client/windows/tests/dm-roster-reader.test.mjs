@@ -504,3 +504,39 @@ test('trusted Friends lookup rechecks the current protected pair and signed devi
     assert.equal(await pending, null);
   });
 });
+
+test('a roster transition waits until protected device work releases the same scope', { timeout: 3000 }, async t => {
+  const f = await fixture(t);
+  const writer = deviceEntry(f.first);
+  const removed = deviceEntry(f.next);
+  const authority = authorizeV2(f.root, writer);
+  const initial = rosterV2(f.root, f.first, authority, null,
+    [writer, removed].sort((left, right) => left.deviceId.localeCompare(right.deviceId)));
+  const changed = rosterV2(f.root, f.first, authority, initial);
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+  const reader = new DMRosterReader(f.makeStore());
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const request = { ...f.scope, proof: initial, deviceId: removed.deviceId, nowMs: 100 };
+  const work = reader.useCurrentDevice(request, async device => {
+    assert.equal(device.deviceId, removed.deviceId);
+    entered.resolve();
+    await release.promise;
+    return 'committed';
+  });
+  await entered.promise;
+  let updated = false;
+  const observation = f.observe(changed, initial).then(result => {
+    updated = true;
+    return result;
+  });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(updated, false);
+  } finally {
+    release.resolve();
+  }
+  assert.equal(await work, 'committed');
+  assert.equal((await observation).decision, 'accepted');
+  assert.equal(await reader.useCurrentDevice(request, () => assert.fail('revoked device entered protected work')), null);
+});

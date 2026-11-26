@@ -65,8 +65,14 @@ class DMRosterCheckpointStore {
   }
 
   async load(input) {
+    return this.useCurrent(input, state => state);
+  }
+
+  // Only protected main-process operations use this gate. A holder must not
+  // perform network I/O or reenter this checkpoint scope.
+  async useCurrent(input, action) {
     const scope = rosterScope(input);
-    return this.#run(scope, async () => (await this.#read(scope)).state);
+    return this.#run(scope, async () => action((await this.#read(scope)).state));
   }
 
   async observeVerified(input) {

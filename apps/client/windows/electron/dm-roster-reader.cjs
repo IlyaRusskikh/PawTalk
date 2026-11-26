@@ -129,16 +129,35 @@ class DMRosterReader {
     this.#checkpoints = checkpoints;
   }
 
-  async readCurrentDevice({ localProfileId, pinnedRoot, proof, deviceId, nowMs }) {
+  async readCurrentDevice(input) {
+    const lookup = this.#lookupDevice(input);
+    if (!lookup) return null;
+    return lookup.project(await this.#checkpoints.load(lookup.scope));
+  }
+
+  async useCurrentDevice(input, action) {
+    const lookup = this.#lookupDevice(input);
+    if (!lookup) return null;
+    return this.#checkpoints.useCurrent(lookup.scope, current => {
+      const device = lookup.project(current);
+      return device === null ? null : action(device);
+    });
+  }
+
+  #lookupDevice({ localProfileId, pinnedRoot, proof, deviceId, nowMs }) {
     if (!positiveTime(nowMs) || !isHex(localProfileId, 64) || !isHex(deviceId, 64)) return null;
     const roster = readVerifiedProof(pinnedRoot, proof);
     if (!roster?.deviceEntries || roster.expiresAtMs <= nowMs) return null;
     const device = roster.deviceEntries.find(entry => entry.deviceId === deviceId);
     if (!device) return null;
-    const current = await this.#checkpoints.load({ localProfileId, pinnedRoot });
-    if (!current || current.quarantined || current.head.root !== pinnedRoot ||
-        !namesHead(roster, current.head.revision, current.head.digest)) return null;
-    return Object.freeze({ ...device, rosterHead: roster.checkpoint.digest, expiresAtMs: roster.expiresAtMs });
+    return {
+      scope: { localProfileId, pinnedRoot },
+      project(current) {
+        if (!current || current.quarantined || current.head.root !== pinnedRoot ||
+            !namesHead(roster, current.head.revision, current.head.digest)) return null;
+        return Object.freeze({ ...device, rosterHead: roster.checkpoint.digest, expiresAtMs: roster.expiresAtMs });
+      },
+    };
   }
 
   async observe({ localProfileId, pinnedRoot, proof, headProof, predecessorProof, nowMs }) {

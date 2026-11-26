@@ -77,12 +77,14 @@ class FriendsPairStore {
     return local + '.' + peer;
   }
 
-  async readPair(local, peer) {
+  async readPairFromTransaction(tx, local, peer) {
     const key = this.#key(local, peer);
-    return this.#storage.transaction(async tx => {
-      const record = await tx.getState(namespace, key);
-      return record === null ? null : decode(record, local, peer);
-    });
+    const record = await tx.getState(namespace, key);
+    return record === null ? null : decode(record, local, peer);
+  }
+
+  async readPair(local, peer) {
+    return this.#storage.transaction(tx => this.readPairFromTransaction(tx, local, peer));
   }
 
   async compareAndSetPair(local, peer, previous, next) {

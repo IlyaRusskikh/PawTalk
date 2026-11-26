@@ -18,15 +18,15 @@ function requireLiveExpiry(expiresAtMs) {
   }
 }
 
-async function fetchExact(mailbox, reference, expiresAtMs) {
+async function fetchExact(mailbox, reference, expiresAtMs, beforeSend) {
   requireLiveExpiry(expiresAtMs);
-  const packet = await mailbox.fetch(reference);
+  const packet = await mailbox.fetch(reference, beforeSend);
   if (packet.expiresAtMs !== expiresAtMs) throw new Error('DM envelope expiry differs from the addressed transfer');
   requireLiveExpiry(expiresAtMs);
   return packet.ciphertext;
 }
 
-function receiptPublisher(mailbox, target, expiresAtMs) {
+function receiptPublisher(mailbox, target, expiresAtMs, beforeSend) {
   if (mailbox != null) requireDirectMailbox(mailbox, target.recipientProfileId, target.recipientDeviceId, 'send');
   return async (_address, ciphertext) => {
     requireDirectMailbox(mailbox, target.recipientProfileId, target.recipientDeviceId, 'send');
@@ -34,7 +34,7 @@ function receiptPublisher(mailbox, target, expiresAtMs) {
     await mailbox.submit({
       recipientId: target.senderProfileId, recipientDeviceId: target.senderDeviceId,
       envelopeId: target.envelopeId, expiresAtMs, ciphertext,
-    });
+    }, beforeSend);
   };
 }
 
@@ -123,9 +123,13 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       const peer = await resolvePeer({
         senderProfileId: target.senderProfileId, senderDeviceId: target.senderDeviceId,
         recipientProfileId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
-      }, signal, async () => {
+      }, signal, async requirePeerCurrent => {
         requireCurrent();
-        const proof = await inbox.fetchSignalIdentity(referenceAddress);
+        const proof = await inbox.fetchSignalIdentity(referenceAddress, async () => {
+          requireCurrent();
+          await requirePeerCurrent?.();
+          requireCurrent();
+        });
         requireCurrent();
         return proof;
       });
@@ -134,20 +138,25 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         summary.skipped++;
         continue;
       }
-      const { storage, receiptRoute } = peer;
+      const { storage, receiptRoute, requireCurrent: requirePeerCurrent } = peer;
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
-      const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs);
+      const beforeSend = async () => {
+        requireCurrent();
+        await requirePeerCurrent?.();
+        requireCurrent();
+        requireLiveExpiry(reference.expiresAtMs);
+      };
+      const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs, beforeSend);
       requireCurrent();
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, signal, requireCurrent });
       committed = true;
       requireCurrent();
 
       if (result.kind === 'text') {
-        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs);
+        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, beforeSend);
         await publish(target, result.receipt);
       }
-      requireCurrent();
-      await inbox.acknowledge(referenceAddress, createHash('sha256').update(ciphertext).digest('hex'));
+      await inbox.acknowledge(referenceAddress, createHash('sha256').update(ciphertext).digest('hex'), beforeSend);
       summary.processed++;
     } catch {
       requireCurrent();

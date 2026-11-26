@@ -512,13 +512,13 @@ const messageText = 'Loopback device mailbox fixture';
 const recipientClaims = { profileId: transfer.recipientProfileId, deviceId: transfer.recipientDeviceId };
 const senderClaims = { profileId: transfer.senderProfileId, deviceId: transfer.senderDeviceId };
 
-function deliveryStore(side, events) {
-  let durable = { incoming: null, outgoing: { ciphertext: bytes, receiptDigest: null } };
+function deliveryStore(side, events, { discoveredText = false } = {}) {
+  let durable = { incoming: null, outgoing: discoveredText ? null : { ciphertext: bytes, receiptDigest: null } };
   return {
     failCommit: false,
     durable: () => durable,
     async transaction(callback) {
-      const staged = { ...durable, outgoing: { ...durable.outgoing } };
+      const staged = { ...durable, outgoing: durable.outgoing && { ...durable.outgoing } };
       const result = await callback({
         getIncoming(target) {
           assert.deepEqual(target, transfer);
@@ -540,7 +540,10 @@ function deliveryStore(side, events) {
           staged.incoming = record;
         },
         getOutgoing(target) {
-          assert.deepEqual(target, transfer);
+          assert.deepEqual(target, discoveredText ? {
+            envelopeId: transfer.envelopeId, senderProfileId: transfer.recipientProfileId, senderDeviceId: transfer.recipientDeviceId,
+            recipientProfileId: transfer.senderProfileId, recipientDeviceId: transfer.senderDeviceId,
+          } : transfer);
           return staged.outgoing;
         },
         decryptReceipt(target, ciphertext) {
@@ -908,4 +911,146 @@ test('the page lease is rechecked before fetching even if its abort timer has no
   }), /lease expired/);
   assert.equal(controller.signal.aborted, false);
   assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }]);
+});
+
+test('pair revocation or worker lease loss stops the next Relay effect', async t => {
+  for (const [phase, loseLease] of [
+    ['fetch', false], ['publish', false], ['acknowledge', false], ['publish', true], ['acknowledge', true],
+  ]) {
+    await t.test(`${loseLease ? 'worker lease' : 'pair'} before ${phase}`, async child => {
+      const expiresAtMs = Date.now() + 60_000;
+      const storage = deliveryStore('recipient', [], { discoveredText: true });
+      const inbox = await deliveryMailbox(child, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+        if (input.op === 'pending') reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+        else {
+          assert.deepEqual(input, { op: 'fetch', ...address });
+          reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+        }
+        return true;
+      });
+      const receipt = await deliveryMailbox(child, { ...recipientClaims, scopes: 4 });
+      let revoked = false;
+      let leaseCurrent = true;
+      const outcome = processRelayInboxPage({
+        inbox: inbox.mailbox, local: recipientClaims, mayProceed: () => leaseCurrent,
+        async resolvePeer() {
+          return { storage, receiptRoute: receipt.mailbox, async requireCurrent() {
+            await Promise.resolve();
+            if (phase === 'fetch' || (phase === 'publish' && storage.durable().incoming !== null)
+                || (phase === 'acknowledge' && receipt.requests().length > 0)) {
+              revoked = true;
+              if (loseLease) {
+                leaseCurrent = false;
+                return;
+              }
+              throw new Error('synthetic revoked pair');
+            }
+          } };
+        },
+      });
+      const committed = phase !== 'fetch';
+      if (loseLease) await assert.rejects(outcome, /lease expired/);
+      else assert.deepEqual(await outcome, {
+        processed: 0, deferred: Number(committed), skipped: 0, failed: Number(!committed), nextCursor: null,
+      });
+      assert.ok(revoked);
+      assert.deepEqual(storage.durable().incoming, committed
+        ? { messageId, text: messageText, digest, receipt: receiptPacket } : null);
+      assert.deepEqual(inbox.requests(), [
+        { op: 'pending', cursor: null }, ...(committed ? [{ op: 'fetch', ...address }] : []),
+      ]);
+      assert.deepEqual(receipt.requests(), phase === 'acknowledge' ? [reverseSubmission(expiresAtMs)] : []);
+    });
+  }
+});
+
+test('worker lease is rechecked when a pair authority check finishes asynchronously', { timeout: 3000 }, async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let leaseCurrent = true;
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    assert.equal(input.op, 'pending');
+    reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+    return true;
+  });
+  const outcome = processRelayInboxPage({
+    inbox: inbox.mailbox, local: recipientClaims, mayProceed: () => leaseCurrent,
+    async resolvePeer() {
+      return {
+        storage: { transaction() { assert.fail('expired worker entered storage'); } },
+        async requireCurrent() {
+          entered.resolve();
+          await release.promise;
+        },
+      };
+    },
+  });
+  const rejected = assert.rejects(outcome, /lease expired/);
+  await Promise.race([entered.promise, rejected]);
+  leaseCurrent = false;
+  release.resolve();
+  await rejected;
+  assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }]);
+});
+
+test('the resolver can only fetch an identity proof while the inbox lease remains current', async t => {
+  for (const when of ['before request', 'during response']) {
+    await t.test(when, async child => {
+      const expiresAtMs = Date.now() + 60_000;
+      const proof = signalProof(address.senderId, address.senderDeviceId, hexId('7'));
+      let current = true;
+      let proofRejected = false;
+      const inbox = await deliveryMailbox(child, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+        if (input.op === 'pending') reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+        else {
+          assert.deepEqual(input, { op: 'getIdentity', ...address });
+          current = false;
+          reply(response, 200, { proof });
+        }
+        return true;
+      });
+      await assert.rejects(processRelayInboxPage({
+        inbox: inbox.mailbox, local: recipientClaims, mayProceed: () => current,
+        async resolvePeer(_peer, _signal, fetchProof) {
+          if (when === 'before request') current = false;
+          await assert.rejects(fetchProof(), /lease expired/);
+          proofRejected = true;
+          return null;
+        },
+      }), /lease expired/);
+      assert.ok(proofRejected);
+      assert.deepEqual(inbox.requests(), [
+        { op: 'pending', cursor: null }, ...(when === 'during response' ? [{ op: 'getIdentity', ...address }] : []),
+      ]);
+    });
+  }
+});
+
+test('a queued mailbox operation rechecks authority after a preceding request completes', { timeout: 3000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let revoked = false;
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, async (input, response, reply) => {
+    assert.equal(input.op, 'pending');
+    entered.resolve();
+    await release.promise;
+    reply(response, 200, { items: [], nextCursor: null });
+    return true;
+  });
+  const inFlight = inbox.mailbox.pending();
+  try {
+    await entered.promise;
+    const queued = inbox.mailbox.fetch(address, async () => {
+      if (revoked) throw new Error('peer revoked while mailbox request was queued');
+    });
+    const denied = assert.rejects(queued, /peer revoked while mailbox request was queued/);
+    revoked = true;
+    release.resolve();
+    await inFlight;
+    await denied;
+    assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }]);
+  } finally {
+    release.resolve();
+  }
 });
