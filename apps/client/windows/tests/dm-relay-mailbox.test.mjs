@@ -49,7 +49,7 @@ function fixtureCertificate() {
     + '\n-----END CERTIFICATE-----\n', fingerprint: createHash('sha256').update(certificate).digest('hex') };
 }
 
-async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}) {
+async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -91,7 +91,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
         case 'finish':
           assert.equal(request.headers.authorization, undefined);
           assert.deepEqual(input, { op: 'finish', nonce, signature });
-          reply(response, 200, { credential: token });
+          reply(response, 200, { credential: token }, rosterChain ? { 'PawTalk-Friend-Roster-Chain': '1' } : {});
           break;
         default:
           assert.equal(request.headers.authorization === 'Bearer ' + token, true);
@@ -391,6 +391,123 @@ test('malformed first-contact sender facts close the mailbox without revealing p
       assert.equal(relay.seen.length, 3);
     });
   }
+});
+
+const friendRosterRange = { ...friendReference, knownRevision: 5, knownHead: hexId('6'), rosterHead: hexId('7') };
+
+function friendRosterChain(count, firstRevision = friendRosterRange.knownRevision) {
+  const { roster } = friendSenderFacts();
+  return Array.from({ length: count }, (_, index) => ({
+    ...roster,
+    record: {
+      ...roster.record, revision: firstRevision + index, predecessor: hexId('8'),
+      ...(index === 1 && { devices: [{ deviceId: hexId('9'), deviceKey: roster.approval.writerKey }] }),
+    },
+    ...(index === 1 && { approval: { ...roster.approval, writerDevice: hexId('9') } }),
+  }));
+}
+
+test('first-contact roster chain is fetched on the authenticated connection and frozen', async t => {
+  const chain = friendRosterChain(16);
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'getFriendRosterChain', ...friendRosterRange });
+    reply(response, 200, { chain });
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsFriendRosterChain, true);
+  const request = { ...friendRosterRange };
+  const result = await mailbox.fetchFriendRequestRosterChain(request, {
+    withSend(start) {
+      request.knownHead = hexId('0');
+      start();
+    },
+  });
+  assert.deepEqual(result, chain);
+  assert.equal(Object.isFrozen(result), true);
+  assert.equal(Object.isFrozen(result[1]), true);
+  assert.equal(Object.isFrozen(result[1].approval), true);
+  assert.equal(Object.isFrozen(result[1].record), true);
+  assert.equal(Object.isFrozen(result[1].record.devices), true);
+  assert.equal(Object.isFrozen(result[1].record.devices[0]), true);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('older Relays omit chain support and keep the existing session usable', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'pendingFriend', cursor: null });
+    reply(response, 200, { items: [], nextCursor: null });
+    return true;
+  }, undefined, { scopes: 2 }, false);
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsFriendRosterChain, false);
+  await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), denied);
+  assert.deepEqual(await mailbox.pendingFriendRequests(null), { items: [], nextCursor: null });
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'pendingFriend']);
+});
+
+test('first-contact roster chain requires receiver scope and an exact range before traffic', async t => {
+  const sender = await fixture(t, undefined, undefined, { scopes: 1 });
+  const outbound = await sender.open();
+  await assert.rejects(outbound.fetchFriendRequestRosterChain(friendRosterRange), denied);
+  assert.deepEqual(sender.seen.map(({ op }) => op), ['begin', 'finish']);
+  const receiver = await fixture(t, undefined, undefined, { scopes: 2 });
+  const inbound = await receiver.open();
+  for (const invalidRange of [
+    null,
+    { ...friendRosterRange, unexpected: true },
+    { ...friendRosterRange, senderId: receiver.expected.profileId },
+    { ...friendRosterRange, requestId: hexId('A') },
+    { ...friendRosterRange, knownHead: hexId('a').slice(1) },
+    { ...friendRosterRange, rosterHead: friendRosterRange.knownHead },
+    { ...friendRosterRange, knownRevision: '5' },
+    { ...friendRosterRange, knownRevision: 0 },
+    { ...friendRosterRange, knownRevision: 1.5 },
+    { ...friendRosterRange, knownRevision: Number.MAX_SAFE_INTEGER },
+    { ...friendRosterRange, knownRevision: 2 ** 53 },
+  ]) await assert.rejects(inbound.fetchFriendRequestRosterChain(invalidRange), invalid);
+  await assert.rejects(inbound.fetchFriendRequestRosterChain(friendRosterRange, { beforeSend() {}, withSend() {} }), invalid);
+  await assert.rejects(inbound.fetchFriendRequestRosterChain(friendRosterRange, {
+    beforeSend() { throw new Error('synthetic revoked roster'); },
+  }), /revoked roster/);
+  assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('invalid roster chains close the mailbox before returning any proof', async t => {
+  const [first, second] = friendRosterChain(2);
+  for (const [name, body] of [
+    ['unexpected response field', { chain: [first, second], unexpected: true }],
+    ['no proofs', { chain: [] }],
+    ['too many proofs', { chain: friendRosterChain(17) }],
+    ['unexpected starting revision', { chain: [second] }],
+    ['missing revision', { chain: [first, { ...second, record: { ...second.record, revision: second.record.revision + 1 } }] }],
+    ['different root', { chain: [first, { ...second, root: Buffer.alloc(32, 6).toString('base64url') }] }],
+    ['legacy roster', { chain: [first, { ...second, version: 1 }] }],
+  ]) {
+    await t.test(name, async child => {
+      const relay = await fixture(child, (input, response, reply) => {
+        assert.deepEqual(input, { op: 'getFriendRosterChain', ...friendRosterRange });
+        reply(response, 200, body);
+        return true;
+      }, undefined, { scopes: 2 });
+      const mailbox = await relay.open();
+      await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), protocol);
+      await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), closed);
+    });
+  }
+});
+
+test('the streamed roster chain is capped even when it has a valid shape', async t => {
+  const relay = await fixture(t, (input, response) => {
+    assert.deepEqual(input, { op: 'getFriendRosterChain', ...friendRosterRange });
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.write(JSON.stringify({ chain: friendRosterChain(2) }) + ' '.repeat(70_000));
+    response.end(' '.repeat(70_000));
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), protocol);
+  await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), closed);
 });
 
 test('friend code issuance sends only the attempt ID on the authenticated connection', async t => {

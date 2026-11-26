@@ -2,6 +2,8 @@
 const isDigest = value =>
   typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[^\x21-\x7e]/.test(value);
 
+export const maximumRosterChainProofs = 16;
+
 function readHead(value) {
   const { root, revision, digest } = value ?? {};
   if (!isDigest(root) || !Number.isSafeInteger(revision) || revision < 0 || !isDigest(digest)) {

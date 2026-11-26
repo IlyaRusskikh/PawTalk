@@ -47,7 +47,7 @@ function signed(fields, frame, signer) {
   return { value: { ...fields, signature: signature.toString('base64url') }, digest: digest(frame, signature) };
 }
 
-function example({ initialExpiry = at + 400_000 } = {}) {
+function example({ initialExpiry = at + 400_000, renewedExpiry = at + 400_000 } = {}) {
   const sender = ed25519();
   const writer = ed25519();
   const senderDevice = ed25519();
@@ -63,7 +63,7 @@ function example({ initialExpiry = at + 400_000 } = {}) {
     return { proof: { version: 2, root: sender.root, approval: approval.value, record: record.value }, head: record.digest };
   }
   const initial = roster(1, '', [writer.device, senderDevice.device], initialExpiry);
-  const renewed = roster(2, initial.head, [writer.device, senderDevice.device]);
+  const renewed = roster(2, initial.head, [writer.device, senderDevice.device], renewedExpiry);
   const newest = roster(3, renewed.head, [writer.device, senderDevice.device]);
   const competing = roster(2, initial.head, [writer.device, senderDevice.device], at + 500_000);
   const updated = roster(2, initial.head, [writer.device]);
@@ -129,6 +129,7 @@ function receiver(setup) {
   let opens = 0;
   let rotateWhen;
   let knownHead;
+  let chainResponse;
   let loseNextAck = false;
   class FixturePublicKey {
     static deserialize(bytes) { return new FixturePublicKey(bytes); }
@@ -184,6 +185,14 @@ function receiver(setup) {
         }
       },
     };
+    if (chainResponse) {
+      mailbox.supportsFriendRosterChain = true;
+      mailbox.fetchFriendRequestRosterChain = async (target, { beforeSend }) => {
+        await beforeSend();
+        relayCalls.push('roster-chain');
+        return chainResponse(target);
+      };
+    }
     return processFirstContactInboxPage({
       mailbox, local, localRoot, storage, rosters, api, leaseExpiresAtMs: at + 120_000,
       requireCurrent: () => true, policy: 'community-members', maximumRequests: 8, now: () => now,
@@ -212,6 +221,7 @@ function receiver(setup) {
   return { process, relayCalls, openCount: () => opens, checkpointCount: () => rosterSlots.size,
     seedRoster: (proof, nowMs, headProof) => rosters.observe({ ...scope, proof, nowMs, headProof }),
     withKnownHead: value => { knownHead = value; },
+    withChain: value => { chainResponse = value; },
     withCiphertext: value => { ciphertext = value; },
     withMetadata: value => { metadata = value; }, withExpiry: value => { packetExpiry = value; },
     rotateRoster: value => { rotateWhen = value; },
@@ -299,6 +309,7 @@ test('delayed sender evidence cannot bypass quarantine after a known fork', asyn
   try {
     assert.equal((await fixture.seedRoster(setup.renewed.proof, now)).decision, 'accepted');
     fixture.withKnownHead(setup.renewed.proof);
+    fixture.withChain(() => assert.fail('known fork requested roster history'));
     const history = { ...setup.metadata, previousRoster: setup.initial.proof, verifiedAtMs: at + 5_000 };
     fixture.withMetadata({ ...history, roster: setup.competing.proof });
     assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
@@ -328,6 +339,37 @@ test('delayed sender evidence waits for a missing intermediate checkpoint', asyn
     assert.equal(fixture.openCount(), 1);
   } finally {
     await storage.close();
+  }
+});
+
+test('first contact obtains the exact missing signed chain without using expired intermediate keys', async t => {
+  for (const truncated of [false, true]) {
+    await t.test(truncated ? 'missing intermediate' : 'both historical proofs expired', async () => {
+      const setup = example({ initialExpiry: at + 15_000, renewedExpiry: at + 20_000 });
+      const fixture = receiver(setup);
+      const storage = openStorage(setup.local.profileId, ':memory:');
+      try {
+        assert.equal((await fixture.seedRoster(setup.initial.proof, at + 10_000)).decision, 'accepted');
+        fixture.withMetadata({ ...setup.metadata, roster: setup.newest.proof,
+          previousRoster: setup.initial.proof, verifiedAtMs: at + 5_000 });
+        fixture.withChain(target => {
+          assert.deepEqual(target, { senderId: setup.sender.profileId, requestId: setup.reference.requestId,
+            knownRevision: 1, knownHead: setup.initial.head, rosterHead: setup.newest.head });
+          return truncated ? [setup.initial.proof] : [setup.initial.proof, setup.renewed.proof];
+        });
+        if (truncated) {
+          assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+          assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'roster-chain']);
+          assert.equal(fixture.openCount(), 0);
+        } else {
+          assert.deepEqual(await fixture.process(storage), counts({ committed: 1, settled: 1 }));
+          assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'roster-chain', 'ciphertext', 'acknowledge']);
+          assert.equal(fixture.openCount(), 1);
+        }
+      } finally {
+        await storage.close();
+      }
+    });
   }
 });
 

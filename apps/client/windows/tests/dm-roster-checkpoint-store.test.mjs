@@ -192,6 +192,27 @@ test('a failed advance never returns old state while retrying or overwrites a ch
   assert.deepEqual(await readFile(file), changed);
 });
 
+test('catch-up writes only the terminal checkpoint and retries a failed protected write atomically', async t => {
+  const f = await fixture(t);
+  const initial = await observe(f.store, head(1, 'first'));
+  const input = {
+    ...scope, expectedPrevious: initial.nextState,
+    checkpoints: [head(2, 'second', 'first'), head(3, 'terminal', 'second')],
+  };
+  const [file] = await f.files();
+  const original = await readFile(file);
+  let writes = 0;
+  f.encryptWith(async () => {
+    if (++writes === 1) throw Error('synthetic protected write failure');
+  });
+  await assert.rejects(f.store.observeVerifiedChain(input), /synthetic protected write failure/);
+  assert.deepEqual(await readFile(file), original);
+  assert.deepEqual(await f.reopen().load(scope), initial.nextState);
+  assert.equal((await f.store.load(scope)).head.digest, 'terminal');
+  assert.equal((await f.reopen().load(scope)).head.digest, 'terminal');
+  assert.equal(writes, 2, 'one failed attempt and one terminal retry');
+});
+
 test('scope values cannot alias another local identity or an alternative root encoding', async t => {
   const f = await fixture(t);
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';

@@ -313,15 +313,27 @@ func TestRelayRestoredResetChecksImportedScopeAgainInsideWriter(t *testing.T) {
 
 func TestRelayRestoredResetDeniesInconsistentArchiveBeforePermit(t *testing.T) {
 	for _, test := range []struct {
-		name, change string
+		name    string
+		changes []string
 	}{
-		{"orphaned policy rows", "DELETE FROM relay_server_authority"},
-		{"foreign scoped row", "UPDATE relay_session_rosters SET generation_id='" + strings.Repeat("3", 64) + "'"},
+		{"orphaned policy rows", []string{"DELETE FROM relay_server_authority"}},
+		{"foreign scoped row", []string{
+			"PRAGMA defer_foreign_keys=ON",
+			"UPDATE relay_session_rosters SET generation_id='" + strings.Repeat("3", 64) + "'",
+			"UPDATE relay_session_roster_history SET generation_id='" + strings.Repeat("3", 64) + "'",
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			host := newResetHandshakeTestHost(t)
 			fixture := host.fixture
-			if _, err := fixture.store.db.ExecContext(t.Context(), test.change); err != nil {
+			tx := fixture.tx(t)
+			defer tx.Rollback()
+			for _, change := range test.changes {
+				if _, err := tx.ExecContext(t.Context(), change); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := fixture.successor.inspectRestoredResetSource(t.Context(), fixture.approved); !errors.Is(err, errRelayServerAuthorityMismatch) {

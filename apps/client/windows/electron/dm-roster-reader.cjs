@@ -1,5 +1,5 @@
 const { createHash, createPublicKey, verify } = require('node:crypto');
-const { evaluateDMRosterCheckpoint } = require('../../../../shared/dm-roster-checkpoint.mjs');
+const { evaluateDMRosterCheckpoint, maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 const { friendsRosterWriterFrame, friendsRosterRecordFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 
@@ -133,11 +133,36 @@ function verifyAuthority(known, candidate, predecessor) {
   return 'writer-transfer-unproven';
 }
 
+function verifiedV2Proof(pinnedRoot, proof) {
+  return proof?.version === 2 && proof.root === pinnedRoot ? readVerifiedProof(pinnedRoot, proof) : null;
+}
+
+function observation(candidate, previous, result) {
+  if (result.decision !== 'accepted' && result.decision !== 'unchanged') return { decision: result.decision };
+  // v1 IDs remain available for inspection; only v2 binds device keys.
+  // The signed deadline gives no freshness against hidden revisions.
+  return Object.freeze({
+    decision: result.decision,
+    head: result.nextState?.head ?? previous.head,
+    deviceIds: Object.freeze(candidate.deviceIds),
+    ...(candidate.deviceEntries && {
+      version: 2,
+      devices: Object.freeze(candidate.deviceEntries.map(device => Object.freeze(device))),
+    }),
+    signedWindow: 'open',
+    freshness: 'unproven',
+  });
+}
+
 class DMRosterReader {
   #checkpoints;
 
   constructor(checkpoints) {
     this.#checkpoints = checkpoints;
+  }
+
+  async readCheckpoint({ localProfileId, pinnedRoot }) {
+    return this.#checkpoints.load({ localProfileId, pinnedRoot });
   }
 
   async readCurrentDevice(input) {
@@ -194,21 +219,54 @@ class DMRosterReader {
       return { decision: 'expired' };
     }
     const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint });
-    if (result.decision !== 'accepted' && result.decision !== 'unchanged') return { decision: result.decision };
+    return observation(candidate, previous, result);
+  }
 
-    // v1 IDs remain available for inspection; only v2 binds device keys.
-    // The signed deadline gives no freshness against hidden revisions.
-    return Object.freeze({
-      decision: result.decision,
-      head: result.nextState?.head ?? previous.head,
-      deviceIds: Object.freeze(candidate.deviceIds),
-      ...(candidate.deviceEntries && {
-        version: 2,
-        devices: Object.freeze(candidate.deviceEntries.map(device => Object.freeze(device))),
-      }),
-      signedWindow: 'open',
-      freshness: 'unproven',
+  async observeChain({ localProfileId, pinnedRoot, proof, chain, nowMs }) {
+    if (!positiveTime(nowMs)) return { decision: 'invalid-time' };
+    const scope = { localProfileId, pinnedRoot };
+    const candidate = verifiedV2Proof(pinnedRoot, proof);
+    if (!candidate) return { decision: 'invalid-proof' };
+    const previous = await this.#checkpoints.load(scope);
+    if (previous?.quarantined) return { decision: 'quarantined' };
+    if (!previous || !Array.isArray(chain) || chain.length === 0 || chain.length > maximumRosterChainProofs) {
+      return { decision: 'missing-ancestry' };
+    }
+
+    const { checkpoint } = candidate;
+    const { head } = previous;
+    if (checkpoint.revision < head.revision) return { decision: 'rollback' };
+    if (namesHead(candidate, head.revision, head.digest)) {
+      if (candidate.expiresAtMs <= nowMs) return { decision: 'expired' };
+      const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint });
+      return observation(candidate, previous, result);
+    }
+    if (checkpoint.revision - head.revision !== chain.length) return { decision: 'missing-ancestry' };
+
+    const path = Array.from(chain, item => verifiedV2Proof(pinnedRoot, item));
+    if (path.some(record => record === null)) return { decision: 'invalid-proof' };
+    if (!namesHead(path[0], head.revision, head.digest)) return { decision: 'missing-authority-proof' };
+    path.push(candidate);
+
+    const checkpoints = [];
+    let conflict = false;
+    for (let index = 1; index < path.length; index++) {
+      const prior = path[index - 1];
+      const next = path[index];
+      if (next.checkpoint.revision - prior.checkpoint.revision !== 1) return { decision: 'missing-ancestry' };
+      const denied = verifyAuthority(prior, next);
+      if (denied) return { decision: denied };
+      checkpoints.push(next.checkpoint);
+      if (next.checkpoint.predecessor !== prior.checkpoint.digest) {
+        conflict = true;
+        break;
+      }
+    }
+    if (!conflict && candidate.expiresAtMs <= nowMs) return { decision: 'expired' };
+    const result = await this.#checkpoints.observeVerifiedChain({
+      ...scope, expectedPrevious: previous, checkpoints,
     });
+    return observation(candidate, previous, result);
   }
 }
 

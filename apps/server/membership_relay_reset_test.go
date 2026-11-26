@@ -58,6 +58,17 @@ func (fixture relayResetTestFixture) seedOldAuthority(t *testing.T, communityPro
 		if err != nil || decision != relayRosterAccepted {
 			return fmt.Errorf("seed roster: %q, %v", decision, err)
 		}
+		renewed := proof
+		renewed.Record.Revision = 2
+		renewed.Record.Predecessor = roster.head
+		renewed = signTestRelayRosterRecord(t, renewed, fixture.key)
+		decision, err = observeRelayRoster(ctx, tx, fixture.scope, roster.profileID, fixture.now, 15*time.Minute, 4, renewed,
+			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+				return nil
+			})
+		if err != nil || decision != relayRosterAccepted {
+			return fmt.Errorf("renew roster: %q, %v", decision, err)
+		}
 		policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
 		if err := relaypolicy.IssueCommunityGrant(ctx, tx, fixture.now, policy, 2, communityProfile, relaypolicy.GrantRequest{
 			ID: "membership-basis", ProfileID: strings.Repeat("f", 64), Source: relaypolicy.MembershipGrant,
@@ -141,6 +152,7 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 		{relaypolicy.SignalPreKeyPublicationTable, 1}, {relaypolicy.SignalPreKeyClaimTable, 1},
 		{relaypolicy.FriendRequestAddressTable, 1}, {relaypolicy.FriendRequestSettlementTable, 1},
 		{relaypolicy.FriendRequestSenderRosterTable, 1},
+		{relayRosterHistoryTable, 1},
 	} {
 		if !retained {
 			tc.count = 0

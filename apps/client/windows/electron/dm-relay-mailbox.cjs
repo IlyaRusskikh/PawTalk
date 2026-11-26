@@ -1,6 +1,7 @@
 'use strict';
 
 const https = require('node:https');
+const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 
@@ -11,7 +12,9 @@ const maxControlBytes = 4096;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
 const maxSignalIdentityBytes = 1024;
-const maxFriendSenderBytes = 2 * 8192 + maxSignalIdentityBytes + 128;
+const maxRosterProofBytes = 8192;
+const maxFriendSenderBytes = 2 * maxRosterProofBytes + maxSignalIdentityBytes + 128;
+const maxFriendRosterChainBytes = maximumRosterChainProofs * maxRosterProofBytes + 128;
 const requestTimeoutMs = 5000;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
@@ -160,7 +163,7 @@ function validSendGuards(beforeSend, withSend) {
     : beforeSend === undefined && typeof withSend === 'function';
 }
 
-function friendSenderRoster(roster, senderDeviceId) {
+function friendRoster(roster, senderDeviceId) {
   if (!isShape(roster, ['version', 'root', 'approval', 'record']) || roster.version !== 2
     || !base64url(roster.root, 32)) throw mailboxError('PROTOCOL');
   const { approval, record } = roster;
@@ -184,7 +187,9 @@ function friendSenderRoster(roster, senderDeviceId) {
     previous = device.deviceId;
     Object.freeze(device);
   }
-  if (!record.devices.some(device => device.deviceId === senderDeviceId)) throw mailboxError('PROTOCOL');
+  if (senderDeviceId !== undefined && !record.devices.some(device => device.deviceId === senderDeviceId)) {
+    throw mailboxError('PROTOCOL');
+  }
   Object.freeze(record.devices);
   Object.freeze(record);
   Object.freeze(approval);
@@ -195,16 +200,28 @@ function friendRequestSenderFrom(reply, senderId) {
   const hasHistory = isShape(reply, ['proof', 'roster', 'previousRoster', 'verifiedAtMs']);
   const proof = hasHistory || isShape(reply, ['proof', 'roster']) ? signalIdentityProof(reply.proof) : null;
   if (!proof || proof.profileId !== senderId) throw mailboxError('PROTOCOL');
-  const roster = friendSenderRoster(reply.roster, proof.deviceId);
+  const roster = friendRoster(reply.roster, proof.deviceId);
   // These public facts still require roster and signature verification.
   if (!hasHistory) return Object.freeze({ proof: Object.freeze(proof), roster });
-  const previousRoster = friendSenderRoster(reply.previousRoster, proof.deviceId);
+  const previousRoster = friendRoster(reply.previousRoster, proof.deviceId);
   const { verifiedAtMs } = reply;
   if (!timestamp(verifiedAtMs) || verifiedAtMs >= previousRoster.record.expiresAtMs
     || previousRoster.root !== roster.root || previousRoster.record.revision >= roster.record.revision) {
     throw mailboxError('PROTOCOL');
   }
   return Object.freeze({ proof: Object.freeze(proof), roster, previousRoster, verifiedAtMs });
+}
+
+function friendRosterChainFrom(reply, knownRevision) {
+  if (!isShape(reply, ['chain']) || !Array.isArray(reply.chain) || reply.chain.length === 0
+    || reply.chain.length > maximumRosterChainProofs || knownRevision > Number.MAX_SAFE_INTEGER - reply.chain.length) {
+    throw mailboxError('PROTOCOL');
+  }
+  const chain = reply.chain.map(proof => friendRoster(proof));
+  if (chain.some((proof, index) => proof.root !== chain[0].root || proof.record.revision !== knownRevision + index)) {
+    throw mailboxError('PROTOCOL');
+  }
+  return Object.freeze(chain);
 }
 
 function acknowledgementFrom(reply) {
@@ -320,6 +337,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   const lifetime = new AbortController();
   const url = new URL(endpoint, target);
   let credential;
+  let supportsFriendRosterChain = false;
   let tail = Promise.resolve();
   let pending = 0;
 
@@ -350,7 +368,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         const request = https.request(url, {
           method: 'POST', agent, headers, maxHeaderSize: 8192,
           signal: AbortSignal.any(signals),
-        }, response => readMailboxResponse(response, socket, maxBytes, resolve, reject));
+        }, response => {
+          if (payload.op === 'finish') supportsFriendRosterChain = response.headers['pawtalk-friend-roster-chain'] === '1';
+          readMailboxResponse(response, socket, maxBytes, resolve, reject);
+        });
         request.once('socket', actual => {
           if (actual !== socket) request.destroy(mailboxError('CLOSED'));
         });
@@ -425,6 +446,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   }
 
   const mailbox = Object.freeze({
+    get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     async submit(input, beforeSend) {
       const { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext } = input ?? {};
       if (![recipientId, recipientDeviceId, envelopeId].every(value => hex(value)) || !timestamp(expiresAtMs)
@@ -476,6 +498,16 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       }
       return serial(() => ({ op: 'getFriendIdentity', senderId, requestId }), reply => friendRequestSenderFrom(reply, senderId),
         maxFriendSenderBytes, beforeSend, operationSignal, withSend);
+    },
+    async fetchFriendRequestRosterChain(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsFriendRosterChain || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'requestId', 'knownRevision', 'knownHead', 'rosterHead'])) throw mailboxError('INVALID');
+      const { senderId, requestId, knownRevision, knownHead, rosterHead } = input;
+      if (!hex(senderId) || senderId === selected.profileId || !hex(requestId) || !hex(knownHead) || !hex(rosterHead)
+        || knownHead === rosterHead || !timestamp(knownRevision) || knownRevision === Number.MAX_SAFE_INTEGER
+        || !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'getFriendRosterChain', senderId, requestId, knownRevision, knownHead, rosterHead }),
+        reply => friendRosterChainFrom(reply, knownRevision), maxFriendRosterChainBytes, beforeSend, operationSignal, withSend);
     },
     async fetchFriendRequest(input, { signal: operationSignal, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

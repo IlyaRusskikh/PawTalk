@@ -15,6 +15,17 @@ type relayFriendRequestSenderProof struct {
 	Roster         relayRosterProof         `json:"roster"`
 	PreviousRoster *relayRosterProof        `json:"previousRoster,omitempty"`
 	VerifiedAtMS   int64                    `json:"verifiedAtMs,omitempty"`
+	Chain          []relayRosterProof       `json:"-"`
+}
+
+type relayFriendRosterChainRequest struct {
+	KnownRevision int64
+	KnownHead     string
+	RosterHead    string
+}
+
+type relayFriendRosterChainReply struct {
+	Chain []relayRosterProof `json:"chain"`
 }
 
 func resolveFriendRequestSenderProof(proof relaySignalIdentityProof, address relaypolicy.FriendRequestAddress,
@@ -54,9 +65,13 @@ func resolveFriendRequestSenderProof(proof relaySignalIdentityProof, address rel
 // A current recipient device can read sender authentication material only
 // for its exact published, addressed request. No broker access is required.
 func (mailbox relayDeviceMailbox) friendRequestSender(ctx context.Context, binding [32]byte, credential,
-	senderID, requestID string, send func(context.Context, relayFriendRequestSenderProof) error) error {
+	senderID, requestID string, chain *relayFriendRosterChainRequest, send func(context.Context, relayFriendRequestSenderProof) error) error {
 	if mailbox.gate == nil || mailbox.friendRequests == nil || mailbox.signalPreKeys == nil || send == nil ||
 		binding == [32]byte{} || !validHexID(senderID, 64) || !validHexID(requestID, 64) {
+		return errRelaySessionDenied
+	}
+	if chain != nil && (chain.KnownRevision <= 0 || chain.KnownRevision > maxRosterNumber ||
+		!validHexID(chain.KnownHead, 64) || !validHexID(chain.RosterHead, 64) || chain.KnownHead == chain.RosterHead) {
 		return errRelaySessionDenied
 	}
 	gate := mailbox.gate
@@ -83,8 +98,9 @@ func (mailbox relayDeviceMailbox) friendRequestSender(ctx context.Context, bindi
 		if err != nil {
 			return err
 		}
-		if json.Unmarshal([]byte(address.SenderSignalProof), &reply.Proof) != nil ||
-			reply.Proof.ProfileID != senderID || reply.Proof.DeviceID != address.RequesterDeviceID {
+		var proof relaySignalIdentityProof
+		if json.Unmarshal([]byte(address.SenderSignalProof), &proof) != nil ||
+			proof.ProfileID != senderID || proof.DeviceID != address.RequesterDeviceID {
 			return relaypolicy.ErrFriendRequestJournal
 		}
 		senderExpiry, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), senderID, address.RequesterGrantID)
@@ -95,9 +111,18 @@ func (mailbox relayDeviceMailbox) friendRequestSender(ctx context.Context, bindi
 		if err != nil {
 			return err
 		}
-		reply, err = resolveFriendRequestSenderProof(reply.Proof, address, roster, now)
+		reply, err = resolveFriendRequestSenderProof(proof, address, roster, now)
 		if err != nil {
 			return err
+		}
+		if chain != nil {
+			if roster.head != chain.RosterHead {
+				return errRelayRosterDenied
+			}
+			reply.Chain, err = loadFriendRosterChain(ctx, tx, scope, roster, chain.KnownRevision, chain.KnownHead)
+			if err != nil {
+				return err
+			}
 		}
 		deadline = time.UnixMilli(min(session.ExpiresMS, expires.UnixMilli(), senderExpiry, roster.proof.Record.ExpiresMS))
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)

@@ -56,6 +56,8 @@ type relayMailboxHTTPRequest struct {
 	digest                               string
 	cursor                               *string
 	signalPublicKey                      string
+	knownRevision                        int64
+	knownHead                            string
 	preKeyProof                          json.RawMessage
 	requestID, friendCode, codeID        string
 }
@@ -68,6 +70,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
+		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 	}
 	decoder := json.NewDecoder(body)
@@ -112,6 +115,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "requestId", "digest"}
 	case "fetchFriend", "getFriendIdentity":
 		expected = []string{"senderId", "requestId"}
+	case "getFriendRosterChain":
+		expected = []string{"senderId", "requestId", "knownRevision", "knownHead", "rosterHead"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
 	case "claimPreKey":
@@ -212,6 +217,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			return err
 		}
 		written = true
+		if request.op == "finish" && handler.mailbox.friendRequests != nil && handler.mailbox.signalPreKeys != nil {
+			w.Header().Set("PawTalk-Friend-Roster-Chain", "1")
+		}
 		return writeRelayMailboxHTTP(w, http.StatusOK, value)
 	}
 	if parseErr == nil && bindErr == nil {
@@ -359,10 +367,19 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 				return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
 			})
 	}
-	if request.op == "getFriendIdentity" {
-		return mailbox.friendRequestSender(ctx, binding, credential, request.senderID, request.requestID,
+	if request.op == "getFriendIdentity" || request.op == "getFriendRosterChain" {
+		var chain *relayFriendRosterChainRequest
+		if request.op == "getFriendRosterChain" {
+			chain = &relayFriendRosterChainRequest{KnownRevision: request.knownRevision, KnownHead: request.knownHead, RosterHead: request.rosterHead}
+		}
+		return mailbox.friendRequestSender(ctx, binding, credential, request.senderID, request.requestID, chain,
 			func(handoff context.Context, sender relayFriendRequestSenderProof) error {
-				return relayMailboxHandoff(handoff, controller, func() error { return reply(sender) })
+				return relayMailboxHandoff(handoff, controller, func() error {
+					if chain != nil {
+						return reply(relayFriendRosterChainReply{Chain: sender.Chain})
+					}
+					return reply(sender)
+				})
 			})
 	}
 	if request.op == "fetchFriend" {

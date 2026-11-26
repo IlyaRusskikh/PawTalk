@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
@@ -98,6 +99,20 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     if (observed.decision === 'missing-authority-proof' && historical && !history?.headProof) {
       observed = await rosters.observe({ ...rosterInput, nowMs: readTime(),
         headProof: previousRoster, predecessorProof: history?.predecessorProof });
+    }
+    if (['missing-authority-proof', 'missing-ancestry', 'writer-transfer-unproven'].includes(observed.decision) &&
+        mailbox.supportsFriendRosterChain === true) {
+      const checkpoint = await rosters.readCheckpoint(rosterInput);
+      const deadline = Math.min(expiresAtMs, claimed.expiresAtMs);
+      if (!checkpoint || checkpoint.quarantined || !live(deadline)) return 'deferred';
+      const missingRevisions = claimed.revision - checkpoint.head.revision;
+      if (missingRevisions < 1 || missingRevisions > maximumRosterChainProofs) {
+        return 'deferred';
+      }
+      const chain = await mailbox.fetchFriendRequestRosterChain({ ...address, knownRevision: checkpoint.head.revision,
+        knownHead: checkpoint.head.digest, rosterHead: claimed.rosterHead }, { signal, beforeSend: () => requireLive(deadline) });
+      if (!live(deadline)) return 'deferred';
+      observed = await rosters.observeChain({ ...rosterInput, chain, nowMs: readTime() });
     }
     if (!['accepted', 'unchanged'].includes(observed.decision)) return 'deferred';
     const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });

@@ -43,15 +43,15 @@ function authorizeV2(root, device, after = null) {
   return { approval, authorityId: checksum(frame, approval.signature) };
 }
 
-function rosterV2(root, signer, authorization, previous = null, devices = [deviceEntry(signer)]) {
+function rosterV2(root, signer, authorization, previous = null, devices = [deviceEntry(signer)], expiresAtMs = 1000) {
   const { approval, authorityId } = authorization;
   const record = {
     revision: (previous?.record.revision ?? 0) + 1, predecessor: previous?.digest ?? null,
-    expiresAtMs: 1000, devices,
+    expiresAtMs, devices,
   };
   const frame = friendsRosterRecordFrame(root.publicKey, authorityId, record);
   record.signature = sign(null, frame, signer.privateKey).toString('base64url');
-  return { version: 2, approval, authorityId, record, digest: checksum(frame, record.signature) };
+  return { version: 2, root: root.publicKey, approval, authorityId, record, digest: checksum(frame, record.signature) };
 }
 
 function authorize(root, signer, after = null) {
@@ -430,6 +430,106 @@ test('signed historical device inspection leaves the current roster and device r
   assert.equal(await reader.readCurrentDevice({ ...f.scope, ...lookup }), null);
   assert.equal(await reader.readCurrentDevice({ ...f.scope, ...lookup, proof: current }), null);
   assert.deepEqual(await f.store.load(f.scope), before);
+});
+
+test('catch-up verifies expired intermediate rosters and applies a transferred writer in one durable advance', async t => {
+  const f = await fixture(t);
+  const first = deviceEntry(f.first);
+  const next = deviceEntry(f.next);
+  const firstApproval = authorizeV2(f.root, first);
+  const initial = rosterV2(f.root, f.first, firstApproval, null, [first], 150);
+  const second = rosterV2(f.root, f.first, firstApproval, initial, [first], 300);
+  const handoff = authorizeV2(f.root, next, second);
+  const third = rosterV2(f.root, f.next, handoff, second, [next], 400);
+  const terminal = rosterV2(f.root, f.next, handoff, third);
+  const reader = new DMRosterReader(f.makeSiblingStore());
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+
+  const nowMs = 500;
+  const result = await reader.observeChain({ ...f.scope, proof: terminal, chain: [initial, second, third], nowMs });
+  assert.equal(result.decision, 'accepted');
+  assert.deepEqual(result.devices, [next]);
+  assert.deepEqual(await new DMRosterReader(f.makeStore()).readCheckpoint(f.scope), {
+    head: { root: f.scope.pinnedRoot, digest: terminal.digest, revision: 4 }, quarantined: false,
+  });
+  assert.equal(await reader.readCurrentDevice({ ...f.scope, proof: initial, deviceId: first.deviceId, nowMs: 100 }), null);
+  assert.equal((await reader.observeChain({ ...f.scope, proof: third, chain: [initial, second], nowMs })).decision, 'rollback');
+  assert.equal((await reader.observeChain({ ...f.scope, proof: terminal, chain: [initial, second, third], nowMs })).decision, 'unchanged');
+  assert.equal(await reader.readCheckpoint({ ...f.scope, localProfileId: 'b'.repeat(64) }), null);
+});
+
+test('invalid, oversized, or expired catch-up does not save a partially verified history', async t => {
+  const f = await fixture(t);
+  const authority = authorizeV2(f.root, deviceEntry(f.first));
+  const initial = rosterV2(f.root, f.first, authority);
+  const second = rosterV2(f.root, f.first, authority, initial);
+  const terminal = rosterV2(f.root, f.first, authority, second);
+  const reader = new DMRosterReader(f.makeSiblingStore());
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+  const before = await reader.readCheckpoint(f.scope);
+  const unanchoredTransfer = rosterV2(f.root, f.next, authorizeV2(f.root, deviceEntry(f.next)), second);
+  const malformedRoster = { ...second, record: { ...second.record, signature: Buffer.alloc(64).toString('base64url') } };
+  for (const [proof, chain, nowMs, decision] of [
+    [terminal, [initial], 100, 'missing-ancestry'],
+    [terminal, Array(17).fill(initial), 100, 'missing-ancestry'],
+    [terminal, [initial, malformedRoster], 100, 'invalid-proof'],
+    [terminal, [initial, { ...second, root: keys().publicKey }], 100, 'invalid-proof'],
+    [terminal, [second, initial], 100, 'missing-authority-proof'],
+    [terminal, [initial, initial], 100, 'missing-ancestry'],
+    [terminal, [initial, second], 1000, 'expired'],
+    [unanchoredTransfer, [initial, second], 100, 'writer-transfer-unproven'],
+  ]) {
+    assert.deepEqual(await reader.observeChain({ ...f.scope, proof, chain, nowMs }), { decision });
+    assert.deepEqual(await reader.readCheckpoint(f.scope), before);
+  }
+});
+
+test('a signed fork inside the chain quarantines the pinned base without saving intermediates', async t => {
+  const f = await fixture(t);
+  const first = deviceEntry(f.first);
+  const authority = authorizeV2(f.root, first);
+  const initial = rosterV2(f.root, f.first, authority);
+  const second = rosterV2(f.root, f.first, authority, initial);
+  const competing = rosterV2(f.root, f.first, authority, initial, [first], 600);
+  const terminal = rosterV2(f.root, f.first, authority, competing);
+  const reader = new DMRosterReader(f.makeSiblingStore());
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+  assert.deepEqual(await reader.observeChain({ ...f.scope, proof: terminal, chain: [initial, second], nowMs: 1000 }),
+    { decision: 'conflict' });
+  assert.deepEqual(await new DMRosterReader(f.makeStore()).readCheckpoint(f.scope), {
+    head: { root: f.scope.pinnedRoot, digest: initial.digest, revision: 1 }, quarantined: true,
+  });
+  assert.deepEqual(await reader.observeChain({ ...f.scope, proof: terminal, chain: [initial, competing], nowMs: 200 }),
+    { decision: 'quarantined' });
+});
+
+test('catch-up loses a race against a changed trusted head without overwriting it', { timeout: 3000 }, async t => {
+  const f = await fixture(t);
+  const authority = authorizeV2(f.root, deviceEntry(f.first));
+  const initial = rosterV2(f.root, f.first, authority);
+  const second = rosterV2(f.root, f.first, authority, initial);
+  const terminal = rosterV2(f.root, f.first, authority, second);
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+  const loaded = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const reader = new DMRosterReader({
+    async load(scope) {
+      const previous = await f.store.load(scope);
+      loaded.resolve();
+      await resume.promise;
+      return previous;
+    },
+    observeVerifiedChain: input => f.store.observeVerifiedChain(input),
+  });
+  const pending = reader.observeChain({ ...f.scope, proof: terminal, chain: [initial, second], nowMs: 100 });
+  await loaded.promise;
+  try {
+    assert.equal((await f.observe(second, initial)).decision, 'accepted');
+  } finally {
+    resume.resolve();
+  }
+  assert.deepEqual(await pending, { decision: 'stale-base' });
+  assert.equal((await f.store.load(f.scope)).head.digest, second.digest);
 });
 
 test('an exact durable v1 head stays inspection-only for device key reads', async t => {

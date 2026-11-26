@@ -177,6 +177,19 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relayRosterHistoryTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"device-roster-history", `
+			SELECT json_array(profile_id,revision,proof)
+			FROM main.relay_session_roster_history WHERE relay_id=? AND generation_id=?
+			ORDER BY profile_id,revision`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

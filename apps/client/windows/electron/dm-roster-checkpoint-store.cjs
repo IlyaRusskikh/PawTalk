@@ -1,4 +1,4 @@
-const { evaluateDMRosterCheckpoint } = require('../../../../shared/dm-roster-checkpoint.mjs');
+const { evaluateDMRosterCheckpoint, maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 
 const version = 1;
 const scopesByCredentials = new WeakMap();
@@ -76,9 +76,41 @@ class DMRosterCheckpointStore {
   }
 
   async observeVerified(input) {
-    const scope = rosterScope(input);
     const { root, revision, digest, predecessor } = input.checkpoint ?? {};
     const checkpoint = { root, revision, digest, predecessor };
+    return this.#observe(input, (scope, previous) => evaluateDMRosterCheckpoint({
+      pinnedRoot: scope.pinnedRoot, previous, checkpoint,
+    }));
+  }
+
+  async observeVerifiedChain(input) {
+    const { checkpoints, expectedPrevious } = input;
+    if (!Object.hasOwn(input, 'expectedPrevious') || !expectedPrevious || !Array.isArray(checkpoints) || checkpoints.length === 0 ||
+        checkpoints.length > maximumRosterChainProofs) return { decision: 'missing-ancestry' };
+    const snapshots = Array.from(checkpoints, checkpoint => {
+      const { root, revision, digest, predecessor } = checkpoint ?? {};
+      return { root, revision, digest, predecessor };
+    });
+    return this.#observe(input, (scope, previous) => {
+      let state = previous;
+      for (const checkpoint of snapshots) {
+        const result = evaluateDMRosterCheckpoint({ pinnedRoot: scope.pinnedRoot, previous: state, checkpoint });
+        if (result.decision === 'conflict') {
+          // A verified divergence on the path quarantines the original floor.
+          // Intermediate proofs never become visible as persisted heads.
+          return { decision: 'conflict', nextState: { head: previous.head, quarantined: true } };
+        }
+        if (result.decision !== 'accepted') {
+          return { decision: result.decision === 'unchanged' ? 'missing-ancestry' : result.decision };
+        }
+        state = result.nextState;
+      }
+      return { decision: 'accepted', nextState: state };
+    });
+  }
+
+  async #observe(input, evaluate) {
+    const scope = rosterScope(input);
     // A proof reader can bind verification to the exact prior state it read.
     const hasExpected = Object.hasOwn(input, 'expectedPrevious');
     const expected = input.expectedPrevious;
@@ -89,7 +121,7 @@ class DMRosterCheckpointStore {
     return this.#run(scope, async () => {
       const current = await this.#read(scope);
       if (hasExpected && current.raw !== expectedRaw) return { decision: 'stale-base' };
-      const result = evaluateDMRosterCheckpoint({ pinnedRoot: scope.pinnedRoot, previous: current.state, checkpoint });
+      const result = evaluate(scope, current.state);
       if (result.nextState) {
         const change = { previous: current.raw, next: encode(scope, result.nextState), state: result.nextState };
         // A failed save must not make a previously observed advance or fork

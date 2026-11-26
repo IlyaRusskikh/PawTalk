@@ -157,6 +157,18 @@ CREATE TABLE IF NOT EXISTS relay_session_rosters (
     PRIMARY KEY (relay_id, generation_id, profile_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_session_roster_history (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+    proof TEXT NOT NULL CHECK (length(CAST(proof AS BLOB)) BETWEEN 2 AND 8192
+        AND json_valid(proof) AND json_type(proof) = 'object'),
+    PRIMARY KEY (relay_id, generation_id, profile_id, revision),
+    FOREIGN KEY (relay_id, generation_id, profile_id)
+        REFERENCES relay_session_rosters(relay_id, generation_id, profile_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_server_authority (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     relay_id TEXT NOT NULL,
