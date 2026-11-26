@@ -2,9 +2,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { app, session, clipboard, ClipboardItem, dialog, powerMonitor } = require('electron');
+const fullScreenCapture = process.env.PAWTALK_TEST_SCREEN_CAPTURE === '1';
+const friendsNavigationCapture = process.env.PAWTALK_TEST_SCREEN_CAPTURE === 'friends-navigation';
 app.setPath('userData', path.join(process.env.PAWTALK_APP_TEST_DIR, 'profile'));
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
-if (process.env.PAWTALK_TEST_SCREEN_CAPTURE !== '1') app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
+if (!fullScreenCapture && !friendsNavigationCapture) app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
 delete process.env.PAWTALK_DEV_URL;
 const NativeWebSocket=global.WebSocket,chatSockets=[],memberReads=[];
 const {MembershipClient}=require('../electron/membership-client.cjs'),fetchJSON=MembershipClient.prototype.fetchJSON;
@@ -32,6 +34,14 @@ async function test(window) {
   const run = code => window.webContents.executeJavaScript(code, true), wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function until(code, label) { for (let count = 0; count < 160; count++) { if (await run(code)) return; await wait(100); } throw Error(label + ': ' + await run('document.body.innerText.slice(-2200)')); }
   const set = (selector, value) => run(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing input');Object.getOwnPropertyDescriptor(e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  async function openPersonalProfile() {
+    await run("document.querySelector('.member-home').click()");
+    await until("document.querySelector('.member-home')?.getAttribute('aria-current')==='page' && !!document.querySelector('.member-home-friends')", 'Paw workspace and personal profile action');
+    assert.equal(await run("document.querySelector('.member-server-list [aria-current]')"), null);
+    await run("document.querySelector('.member-home-friends').click()");
+    await until("document.activeElement.id==='home-friends-title'", 'personal profile action focuses its heading');
+    assert.equal(await run("document.activeElement.textContent"), 'Личный профиль PawTalk');
+  }
   await until("!!document.querySelector('.home-screen')", 'home');
   window.hide();
   const secondEnv={...process.env};delete secondEnv.ELECTRON_RUN_AS_NODE;
@@ -64,6 +74,14 @@ async function test(window) {
   await run("document.querySelector('#settings-tab-appearance').click()");await set('dialog input[type="range"][max="24"]','24');
   await run("document.querySelector('dialog .modal-heading button').click()");
   assert.ok(await run("parseFloat(getComputedStyle(document.querySelector('.home-action')).borderTopLeftRadius)>10"),'home action honors maximum rounding');
+  await openPersonalProfile();
+  await run("document.querySelector('.home-action-join').click()");
+  await until("!!document.querySelector('dialog form input')", 'Home action opens the existing join dialog');
+  await run("document.querySelector('dialog .modal-heading button').click()");
+  await run("document.querySelector('.home-action-create').click()");
+  await until("document.querySelector('dialog .modal-heading')?.textContent.includes('Создать комнату')", 'Home action opens the existing create dialog');
+  await run("document.querySelector('dialog .modal-heading button').click()");
+  await until("!document.querySelector('dialog')", 'Home dialogs close without submitting');
   await run("document.querySelector('.member-rail button[aria-label=\"Присоединиться к серверу\"]').click()");
   assert.equal(await run("document.querySelectorAll('dialog input').length"),1,'joining cannot edit the profile name');
   assert.equal(await run("document.querySelectorAll('dialog textarea').length"),0,'invitation is single-line');
@@ -354,7 +372,7 @@ async function test(window) {
   await run("document.querySelector('.room-chat-restore').click()");
   assert.equal(await run("window.chatBeforeDock===document.querySelector('.member-chat')&&!document.querySelector('.room-split-chat').hidden"),true,'restoring preserves the live chat');
   await run("document.querySelector('.room-divider').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',shiftKey:true,bubbles:true}));");
-  if (process.env.PAWTALK_TEST_SCREEN_CAPTURE === '1') {
+  if (fullScreenCapture || friendsNavigationCapture) {
     const { BrowserWindow } = require('electron');
     const target = new BrowserWindow({ width: 680, height: 570, show: false, frame: false });
     const replacement = new BrowserWindow({ width: 480, height: 300, show: false, frame: false });
@@ -362,9 +380,11 @@ async function test(window) {
       await target.loadURL('data:text/html,' + encodeURIComponent('<title>PawTalk screen capture fixture</title><body style="background:#16a34a"></body>'));
       target.showInactive();
       await until("!!document.querySelector('.member-call-controls .dev-stream-share:not(:disabled)')",'screen publish allowed by the live lease');
-      assert.equal(await run('(async()=>{try {const stream=await navigator.mediaDevices.getDisplayMedia({video:true});stream.getTracks().forEach(t=>t.stop());return false;} catch{return true;}})()'),true,'capture requires a selected source');
+      if (fullScreenCapture) {
+        assert.equal(await run('(async()=>{try {const stream=await navigator.mediaDevices.getDisplayMedia({video:true});stream.getTracks().forEach(t=>t.stop());return false;} catch{return true;}})()'),true,'capture requires a selected source');
+      }
       await run("document.querySelector('.member-call-controls .dev-stream-share').click()");
-      if (require('electron').screen.getAllDisplays().length === 1) {
+      if (fullScreenCapture && require('electron').screen.getAllDisplays().length === 1) {
         await run("document.querySelectorAll('.dev-stream-picker-types button')[1].click()");
         await until(`!!document.querySelector('.dev-stream-sources button[aria-pressed=true]:not(:disabled)') &&
           !document.querySelector('.dev-stream-picker .modal-actions .primary').disabled`, 'the only monitor is selected automatically');
@@ -373,15 +393,29 @@ async function test(window) {
       const source = ".dev-stream-picker .dev-stream-sources button[title='PawTalk screen capture fixture']";
       await until('document.querySelector('+JSON.stringify(source)+')?.disabled === false','green fixture is selectable');
       await run('document.querySelector('+JSON.stringify(source)+').click()');
-      const heights = await run("[...document.querySelector('.dev-stream-picker .form-grid select').options].filter(option=>option.value!=='original').map(option=>Number(option.value))");
-      const physicalHeight = require('electron').screen.dipToScreenRect(target, target.getBounds()).height;
-      assert.ok(heights.every(height => height <= physicalHeight + 2), `picker offers ${heights} for a ${physicalHeight}px window`);
+      if (fullScreenCapture) {
+        const heights = await run("[...document.querySelector('.dev-stream-picker .form-grid select').options].filter(option=>option.value!=='original').map(option=>Number(option.value))");
+        const physicalHeight = require('electron').screen.dipToScreenRect(target, target.getBounds()).height;
+        assert.ok(heights.every(height => height <= physicalHeight + 2), `picker offers ${heights} for a ${physicalHeight}px window`);
+      }
       await run(`const resolution = document.querySelector('.dev-stream-picker .form-grid select');
         resolution.value = 'original'; resolution.dispatchEvent(new Event('change', { bubbles: true }));`);
       await run("document.querySelector('.dev-stream-picker .modal-actions .primary').click()");
       await until("document.querySelector('.dev-stream-picture video')?.videoWidth>0",'local screen video has frames');
       await until("document.querySelector('.dev-stream-share[aria-pressed=true]')&&!document.querySelector('.dev-stream-picker')",'capture is published to LiveKit');
+      const streamId = await run("document.querySelector('.dev-stream-picture')?.getAttribute('data-stream')");
+      assert.ok(streamId, 'active publication has a stream ID');
+      await openPersonalProfile();
+      await until("!!document.querySelector('.member-audio-buttons .person-network') && !!document.querySelector('.member-audio-buttons .dev-stream-share[aria-pressed=true]')", 'personal profile preserves voice and active sharing controls');
+      await run("document.querySelector('.member-server-list button').click()");
+      await until(`document.querySelector('.dev-stream-picture')?.getAttribute('data-stream')===${JSON.stringify(streamId)} && document.querySelector('.dev-stream-picture video')?.videoWidth>0`, 'the same screen publication has frames on return to Community');
       await until("(()=>{const v=document.querySelector('.dev-stream-picture video');if(!v?.videoWidth)return false;const c=document.createElement('canvas');c.width=c.height=1;const context=c.getContext('2d');context.drawImage(v,0,0,1,1);const p=context.getImageData(0,0,1,1).data;return p[1]>p[0]*1.7&&p[1]>p[2]*1.5;})()",'the selected green window is the source of the displayed frames');
+      if (friendsNavigationCapture) {
+        await run("document.querySelector('.member-call-controls .dev-stream-share[aria-pressed=true]').click()");
+        await until("!document.querySelector('.dev-stream-picture video') && !document.querySelector('.dev-stream-share[aria-pressed=true]')", 'synthetic screen capture stops');
+        console.log('PASS Friends profile navigation preserves an active LiveKit synthetic-window publication');
+        return;
+      }
       const badge = '.member-channels .channel-stream-badge';
       await until(`document.querySelector('${badge}')?.textContent.trim() === 'Стримит'`, 'the active voice row shows the stream badge');
       const badgeGeometry = () => run(`(() => {
@@ -542,10 +576,11 @@ async function test(window) {
   await until("!!document.querySelector('.mic-test-button')&&!document.querySelector('.mic-test-button').disabled",'voice settings reuse the connected microphone');
   await run("document.querySelector('dialog .modal-heading button').click()");
   assert.equal(await run("!!document.querySelector('.member-audio-buttons .person-network')"),true,'closing settings preserves active microphone and voice');
-  await run("document.querySelector('.member-home').click()");
-  assert.equal(await run("!!document.querySelector('.member-audio-buttons .person-network')"), true, 'home navigation preserves voice');
+  await openPersonalProfile();
+  assert.equal(await run("!!document.querySelector('.member-audio-buttons .person-network') && !!document.querySelector('.member-user-panel .member-voice-disconnect')"), true, 'personal profile navigation preserves shared voice controls');
   await run("document.querySelector('.member-server-list button').click()");
-  await until("!!document.querySelector('.member-composer')", 'chat while voice stays connected');
+  await until("!!document.querySelector('.member-composer') && !!document.querySelector('.member-server-list [aria-current=page]') && !!document.querySelector('.member-audio-buttons .person-network')", 'Community chat is selected while voice stays connected');
+  assert.equal(await run("!!document.querySelector('.member-home[aria-current], .member-home-friends')"), false, 'personal workspace navigation is hidden inside Community');
   await run("[...document.querySelectorAll('.member-channel')].find(e=>e.textContent.includes('QA voice')).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:220,clientY:150}))");
   await run("[...document.querySelectorAll('[role=menuitem]')].find(e=>e.textContent.includes('Удалить канал')).click()");
   assert.equal(await run("(()=>{const b=[...document.querySelectorAll('dialog .modal-actions button')].map(e=>e.getBoundingClientRect());return b.length===2&&Math.abs(b[0].top+b[0].height/2-b[1].top-b[1].height/2)<1})()"),true,'confirmation button centers');

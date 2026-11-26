@@ -49,6 +49,7 @@
 .home-details p { color: var(--muted); font-size: 12px; line-height: 1.7; margin-top: 6px; }
 .home-friends-profile { margin-top: 24px; padding: 20px; border: 1px solid var(--line); border-radius: var(--ui-radius); background: var(--surface); }
 .home-friends-profile h2 { margin: 0 0 16px; font-size: 16px; font-weight: 600; }
+.home-friends-profile h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .home-friends-profile .ui-button { align-self: flex-start; }
 .home-friends-profile .ui-button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .home-friends-profile input { min-width: 0; font-family: monospace; }

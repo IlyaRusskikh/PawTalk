@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -11,10 +11,21 @@ function storageUnavailable(error: unknown) {
   return error instanceof Error && error.message.includes('SECURE_STORAGE_UNAVAILABLE');
 }
 
-export function FriendsProfile({ load, create, copy }: {
+type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
   create(): Promise<PublicFriendsIdentity>;
   copy?(profileId: string): Promise<void>;
+};
+
+export function getFriendsProfileAccess(): FriendsProfileAccess | null {
+  const { getFriendsIdentity, createFriendsIdentity, copyChatText } = window.desktop ?? {};
+  return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
+    ? { load: getFriendsIdentity, create: createFriendsIdentity, copy: copyChatText }
+    : null;
+}
+
+export function FriendsProfile({ load, create, copy, headingRef }: FriendsProfileAccess & {
+  headingRef?: Ref<HTMLHeadingElement>;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
@@ -72,7 +83,7 @@ export function FriendsProfile({ load, create, copy }: {
   }
 
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
-    <h2 id="home-friends-title">{t('Личный профиль PawTalk')}</h2>
+    <h2 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t('Личный профиль PawTalk')}</h2>
     <div className="form-fields">
       {state.status === 'loading' && <p role="status">{t('Загружаем личный профиль…')}</p>}
       {(state.status === 'load-error' || state.status === 'create-error') &&
