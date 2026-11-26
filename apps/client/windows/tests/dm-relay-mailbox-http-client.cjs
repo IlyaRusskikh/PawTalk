@@ -138,9 +138,11 @@ async function main() {
       await assert.rejects(foreign.revokeFriendCode(codeId), deny);
       await assert.rejects(recipient.revokeFriendCode('2'.repeat(64)), deny);
       assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
-      await recipient.revokeFriendCode(codeId);
-      await sibling.revokeFriendCode(codeId);
-      await assert.rejects(sender.submitDeviceFriendRequest(first), deny);
+      if (!fixture.finishClean) {
+        await recipient.revokeFriendCode(codeId);
+        await sibling.revokeFriendCode(codeId);
+        await assert.rejects(sender.submitDeviceFriendRequest(first), deny);
+      }
       assert.deepEqual(await foreign.pendingFriendRequests(), empty);
       const pending = { items: [{ ...target, expiresAtMs }], nextCursor: null };
       assert.deepEqual(await recipient.pendingFriendRequests(), pending);
@@ -153,6 +155,20 @@ async function main() {
       assert.equal(metadata.roster.version, 2);
       assert(metadata.roster.record.devices.some(device => device.deviceId === senderProof.deviceId));
       assert.deepEqual(await recipient.fetchFriendRequest(target, { withSend(start) { start(); } }), { ciphertext, expiresAtMs });
+      const receipt = { ...target, digest: digest(ciphertext) };
+      await assert.rejects(sibling.acknowledgeFriendRequest(receipt), deny);
+      await assert.rejects(foreign.acknowledgeFriendRequest(receipt), deny);
+      await assert.rejects(recipient.acknowledgeFriendRequest({ ...receipt, digest: '0'.repeat(64) }), deny);
+      assert.deepEqual(await recipient.pendingFriendRequests(), pending);
+      await recipient.acknowledgeFriendRequest(receipt);
+      await recipient.acknowledgeFriendRequest(receipt);
+      assert.deepEqual(await recipient.pendingFriendRequests(), empty);
+      await assert.rejects(recipient.fetchFriendRequest(target), deny);
+      await assert.rejects(recipient.fetchFriendRequestSender(target), deny);
+      if (fixture.finishClean) {
+        assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
+        return;
+      }
       if (fixture.failClaim) {
         const another = await recipient.issueFriendCode('9'.repeat(64));
         await recipient.publishSignalPreKey(signFriendsSignalPreKeyProof({ ...preKeyFields, ecPreKeyId: 5, pqPreKeyId: 6 }));

@@ -121,6 +121,19 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_publications (
         REFERENCES relay_friend_request_reservations(relay_id, generation_id, requester_id, request_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_friend_request_settlements (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    acknowledged INTEGER NOT NULL CHECK (acknowledged IN (0, 1)),
+    released INTEGER NOT NULL CHECK (released IN (0, 1)),
+    CHECK (acknowledged = 1 OR released = 1),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
+        REFERENCES relay_friend_request_addresses(relay_id, generation_id, requester_id, request_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_session_rosters (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

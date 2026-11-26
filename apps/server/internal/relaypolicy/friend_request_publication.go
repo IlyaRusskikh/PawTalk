@@ -34,16 +34,40 @@ type BrokerFriendRequest struct {
 }
 
 type friendRequestPublication struct {
-	recipient string
-	grantID   string
-	address   FriendRequestAddress
-	size      int64
-	digest    [sha256.Size]byte
-	expiresMS int64
-	sequence  int64
+	recipient  string
+	grantID    string
+	address    FriendRequestAddress
+	size       int64
+	digest     [sha256.Size]byte
+	expiresMS  int64
+	sequence   int64
+	settlement friendRequestSettlement
 }
 
 func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
+	requesterID, requestID, recipientID string) (friendRequestPublication, error) {
+	row, err := readFriendRequestPublicationRecord(ctx, tx, scope, requesterID, requestID, recipientID)
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	if nowMS <= 0 || nowMS >= row.expiresMS {
+		return friendRequestPublication{}, ErrFriendCodeUnavailable
+	}
+	// Code expiry governs future admission. Publication of an already admitted
+	// request still depends on the exact backing grant and request deadline.
+	grantExpiry, err := friendCodeIssuerExpiry(ctx, tx, nowMS, row.recipient, row.grantID)
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	if row.expiresMS > grantExpiry {
+		return friendRequestPublication{}, ErrFriendRequestJournal
+	}
+	return row, nil
+}
+
+// Cleanup needs immutable metadata even after expiry or revocation. Do not
+// use this snapshot to authorize handing data to a client.
+func readFriendRequestPublicationRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	requesterID, requestID, recipientID string) (friendRequestPublication, error) {
 	var row friendRequestPublication
 	var digest []byte
@@ -67,21 +91,18 @@ func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendC
 	if row.size <= 0 || len(digest) != sha256.Size || row.sequence < 0 {
 		return friendRequestPublication{}, ErrFriendRequestJournal
 	}
-	if nowMS <= 0 || nowMS >= row.expiresMS {
-		return friendRequestPublication{}, ErrFriendCodeUnavailable
-	}
-	// Code expiry governs future admission. Publication of an already admitted
-	// request still depends on the exact backing grant and request deadline.
-	grantExpiry, err := friendCodeIssuerExpiry(ctx, tx, nowMS, row.recipient, row.grantID)
-	if err != nil {
-		return friendRequestPublication{}, err
-	}
-	if row.expiresMS > grantExpiry {
-		return friendRequestPublication{}, ErrFriendRequestJournal
-	}
 	row.address, err = readFriendRequestAddress(ctx, tx, scope, requesterID, requestID, row.recipient)
 	if err != nil {
 		return friendRequestPublication{}, err
+	}
+	if row.address != (FriendRequestAddress{}) {
+		row.settlement, err = readFriendRequestSettlement(ctx, tx, scope, FriendRequestInboxKey{RequesterID: requesterID, RequestID: requestID})
+		if err != nil {
+			return friendRequestPublication{}, err
+		}
+		if row.settlement.acknowledged && row.sequence <= 0 {
+			return friendRequestPublication{}, ErrFriendRequestJournal
+		}
 	}
 	row.digest = [sha256.Size]byte(digest)
 	return row, nil
@@ -132,6 +153,15 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 	digest := sha256.Sum256(ciphertext)
 	if row.digest != digest {
 		return 0, ErrFriendRequestConflict
+	}
+
+	// Retain the original acceptance sequence after delivery. A sender
+	// retry may have lost the original response and must not recreate bytes.
+	if row.settlement.acknowledged {
+		return uint64(row.sequence), nil
+	}
+	if row.settlement.released {
+		return 0, ErrFriendCodeUnavailable
 	}
 
 	key := friendRequestBrokerKey(scope, envelope.RequesterID, envelope.RequestID)

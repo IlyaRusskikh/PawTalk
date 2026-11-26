@@ -29,18 +29,22 @@ type relayMailboxHTTPClientDevice struct {
 }
 
 func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
-	testRelayMailboxNodeClientHTTPS(t, false, false)
+	testRelayMailboxNodeClientHTTPS(t, false, "")
 }
 
 func TestRelayFriendRequestNodeClientHTTPS(t *testing.T) {
-	testRelayMailboxNodeClientHTTPS(t, true, false)
+	testRelayMailboxNodeClientHTTPS(t, true, "issue")
 }
 
 func TestRelayPreKeyClaimFinalizeFailureNodeClientHTTPS(t *testing.T) {
-	testRelayMailboxNodeClientHTTPS(t, true, true)
+	testRelayMailboxNodeClientHTTPS(t, true, "claim")
 }
 
-func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool) {
+func TestRelayAddressedFriendCleanupNodeClientHTTPS(t *testing.T) {
+	testRelayMailboxNodeClientHTTPS(t, true, "")
+}
+
+func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal string) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -135,8 +139,11 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 	_, _, secret, _ := relayHostObservationFixture()
 	var prepared relayHostAuthorityHead
 	var transitions []string
-	failureStep := 11
-	if failClaim {
+	failureStep := 0
+	switch failFinal {
+	case "issue":
+		failureStep = 11
+	case "claim":
 		failureStep = 15
 	}
 	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef",
@@ -237,6 +244,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 	input, err := json.Marshal(struct {
 		Foreign     *relayMailboxHTTPClientDevice `json:"foreign,omitempty"`
 		FailClaim   bool                          `json:"failClaim,omitempty"`
+		FinishClean bool                          `json:"finishClean,omitempty"`
 		Origin      string                        `json:"origin"`
 		CertPEM     string                        `json:"certPem"`
 		Sender      relayMailboxHTTPClientDevice  `json:"sender"`
@@ -247,7 +255,8 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 		Ciphertext  []byte                        `json:"ciphertext"`
 	}{
 		Origin: testServer.URL, CertPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
-		Foreign: foreignDevice, FailClaim: failClaim, Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
+		Foreign: foreignDevice, FailClaim: failFinal == "claim", FinishClean: failFinal == "",
+		Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
 		Sibling: device(recipientRoster, sibling, recipientScopes), EnvelopeID: envelopeID,
 		ExpiresAtMS: expires.UnixMilli(), Ciphertext: ciphertext,
 	})
@@ -267,15 +276,22 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
 	if friendRequest {
-		want := make([]string, 0, failureStep)
-		for range failureStep / 2 {
+		wantPairs := 4
+		if failureStep != 0 {
+			wantPairs = failureStep / 2
+		}
+		want := make([]string, 0, 2*wantPairs+1)
+		for range wantPairs {
 			want = append(want, relayHostPrepare, relayHostFinalize)
 		}
-		want = append(want, relayHostPrepare)
-		if !slices.Equal(transitions, want) || !runtime.authorityUncertain || prepared.Revision != head.Revision+1 {
-			t.Fatalf("expected finalized issuance, prekey publication and claim, first use and revocation, then an uncertain final operation: %v", transitions)
+		if failureStep != 0 {
+			want = append(want, relayHostPrepare)
 		}
-		var codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses int
+		if !slices.Equal(transitions, want) || runtime.authorityUncertain != (failureStep != 0) ||
+			(failureStep != 0 && prepared.Revision != head.Revision+1) {
+			t.Fatalf("unexpected checkpoint transitions: %v, uncertain=%t", transitions, runtime.authorityUncertain)
+		}
+		var codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses, acknowledged int
 		err := fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_codes),
 			(SELECT count(*) FROM relay_friend_codes WHERE revoked_at_ms IS NOT NULL),
@@ -285,15 +301,20 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 			(SELECT count(*) FROM relay_device_mailbox),
 			(SELECT count(*) FROM relay_signal_prekey_publications WHERE grant_id=? AND device_id=? AND ec_prekey_id=2 AND pq_prekey_id=3),
 			(SELECT count(*) FROM relay_signal_prekey_claims WHERE requester_grant_id=? AND request_id=? AND ec_prekey_id=2),
-			(SELECT count(*) FROM relay_friend_request_addresses WHERE requester_grant_id=? AND recipient_device_id=?)`,
+			(SELECT count(*) FROM relay_friend_request_addresses WHERE requester_grant_id=? AND recipient_device_id=?),
+			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1 AND released=0)`,
 			recipientGrantID, recipientProof.Approval.WriterDevice, senderGrantID, envelopeID,
 			senderGrantID, recipientProof.Approval.WriterDevice).
-			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims, &addresses)
-		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
-			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d addresses=%d reads=%d err=%v",
-				codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses, broker.gets, err)
+			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims, &addresses, &acknowledged)
+		wantCodes, wantRevoked := 1, 0
+		if failureStep != 0 {
+			wantCodes, wantRevoked = 2, 1
 		}
-		if failClaim {
+		if err != nil || codes != wantCodes || revoked != wantRevoked || acknowledged != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
+			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d addresses=%d acknowledged=%d reads=%d err=%v",
+				codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses, acknowledged, broker.gets, err)
+		}
+		if failFinal == "claim" {
 			var stored int
 			err := fixture.store.db.QueryRowContext(ctx, `SELECT count(*) FROM relay_signal_prekey_claims
 				WHERE requester_grant_id=? AND request_id=? AND ec_prekey_id=5`,
@@ -302,9 +323,39 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest, failClaim bool
 				t.Fatalf("failed FINALIZE did not retain the prepared claim: %d, %v", stored, err)
 			}
 		}
-		for _, remove := range []string{"DELETE FROM relay_signal_prekey_claims", "DELETE FROM relay_friend_request_addresses"} {
+		if failureStep == 0 {
+			var sweep relaypolicy.FriendRequestCleanupSweep
+			if count, err := mailbox.reconcileFriendRequests(ctx, &sweep, 8); count != 1 || err != nil || broker.record != nil {
+				t.Fatalf("host cleanup = %d, %v, payload present=%t", count, err, broker.record != nil)
+			}
+			if count, err := mailbox.reconcileFriendRequests(ctx, &sweep, 8); count != 0 || err != nil || broker.deletes != 1 {
+				t.Fatalf("repeated cleanup = %d, %v, broker deletions=%d", count, err, broker.deletes)
+			}
+			var released int
+			if err := fixture.store.db.QueryRowContext(ctx,
+				"SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1 AND released=1").Scan(&released); err != nil || released != 1 {
+				t.Fatalf("released queue charge = %d, %v", released, err)
+			}
+		}
+		for _, mutation := range []struct {
+			remove          string
+			clearSettlement bool
+		}{
+			{remove: "DELETE FROM relay_signal_prekey_claims"},
+			{remove: "DELETE FROM relay_friend_request_addresses", clearSettlement: true},
+		} {
 			tx := fixture.tx(t)
-			if _, err := tx.ExecContext(ctx, remove); err != nil {
+			if mutation.clearSettlement {
+				if _, err := tx.ExecContext(ctx, "DELETE FROM relay_friend_request_settlements"); err != nil {
+					_ = tx.Rollback()
+					t.Fatal(err)
+				}
+				if _, err := authority.current(ctx, tx); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("changing the payload settlement changed the authority head: %v", err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, mutation.remove); err != nil {
 				_ = tx.Rollback()
 				t.Fatal(err)
 			}

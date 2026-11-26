@@ -16,7 +16,7 @@ var (
 type FriendRequestQueueLimits struct {
 	// DeviceBrokerBudget applies only to the device mailbox.
 	DeviceBrokerBudget *DeviceMailboxBrokerBudget
-	// MaxRetainedReservations caps Device Mailbox metadata, including released receipts. Zero uses MaxReservations.
+	// MaxRetainedReservations caps durable metadata, including released receipts. Zero uses MaxReservations.
 	MaxRetainedReservations int64
 	MaxEnvelopeBytes        int64
 	MaxReservedBytes        int64
@@ -108,16 +108,43 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	}
 	// Keep expired and ambiguous reservations charged until a reconciler
 	// proves that no broker bytes can be delivered or remain in flight.
+	retainedLimit := limits.MaxReservations
+	if addressed && limits.MaxRetainedReservations != 0 {
+		retainedLimit = limits.MaxRetainedReservations
+	}
+	if retainedLimit <= 0 {
+		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+	}
+	hasSettlements, err := friendRequestTrackingTablePresent(ctx, tx, FriendRequestSettlementTable)
+	if err != nil {
+		return FriendRequestAdmission{}, err
+	}
+	var releaseFilter string
+	if hasSettlements {
+		releaseFilter = ` AND NOT EXISTS (
+			SELECT 1 FROM main.relay_friend_request_settlements AS s
+			WHERE s.relay_id=r.relay_id AND s.generation_id=r.generation_id
+			  AND s.requester_id=r.requester_id AND s.request_id=r.request_id AND s.released=1
+		)`
+	}
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO relay_friend_request_reservations
+		WITH retained AS (
+			SELECT * FROM main.relay_friend_request_reservations
+			WHERE relay_id=:relay AND generation_id=:generation
+		), active AS (
+			SELECT r.ciphertext_bytes FROM retained AS r WHERE 1=1`+releaseFilter+`
+		)
+		INSERT INTO main.relay_friend_request_reservations
 			(relay_id, generation_id, requester_id, request_id, recipient_id, ciphertext_bytes)
-		SELECT ?, ?, ?, ?, ?, ?
-		WHERE (SELECT COUNT(*) FROM relay_friend_request_reservations WHERE relay_id = ? AND generation_id = ?) < ?
-		  AND (SELECT COALESCE(SUM(ciphertext_bytes), 0) FROM relay_friend_request_reservations
-		       WHERE relay_id = ? AND generation_id = ?) <= ?`,
-		scope.RelayID, scope.GenerationID, envelope.RequesterID, envelope.RequestID, envelope.RecipientID, size,
-		scope.RelayID, scope.GenerationID, limits.MaxReservations,
-		scope.RelayID, scope.GenerationID, limits.MaxReservedBytes-size)
+		SELECT :relay, :generation, :requester, :request, :recipient, :size
+		WHERE (SELECT COUNT(*) FROM retained) < :retained_limit
+		  AND (SELECT COUNT(*) FROM active) < :active_limit
+		  AND (SELECT COALESCE(SUM(ciphertext_bytes), 0) FROM active) <= :available_bytes`,
+		sql.Named("relay", scope.RelayID), sql.Named("generation", scope.GenerationID),
+		sql.Named("requester", envelope.RequesterID), sql.Named("request", envelope.RequestID),
+		sql.Named("recipient", envelope.RecipientID), sql.Named("size", size),
+		sql.Named("retained_limit", retainedLimit), sql.Named("active_limit", limits.MaxReservations),
+		sql.Named("available_bytes", limits.MaxReservedBytes-size))
 	if err != nil {
 		return FriendRequestAdmission{}, err
 	}

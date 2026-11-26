@@ -48,11 +48,15 @@ func (envelope FriendRequestEnvelope) address() FriendRequestAddress {
 }
 
 func friendRequestAddressTablePresent(ctx context.Context, tx *sql.Tx) (bool, error) {
+	return friendRequestTrackingTablePresent(ctx, tx, FriendRequestAddressTable)
+}
+
+func friendRequestTrackingTablePresent(ctx context.Context, tx *sql.Tx, table string) (bool, error) {
 	var kind string
 	var strict int
 	err := tx.QueryRowContext(ctx, `
 		SELECT type, strict FROM pragma_table_list WHERE schema='main' AND name=? COLLATE NOCASE`,
-		FriendRequestAddressTable).Scan(&kind, &strict)
+		table).Scan(&kind, &strict)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -108,22 +112,34 @@ func insertFriendRequestAddress(ctx context.Context, tx *sql.Tx, scope FriendCod
 // and grant, and holds its local handoff authority through the response.
 func ReadPublishedFriendRequestAddress(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	target FriendRequestDeliveryTarget, grantID string) (FriendRequestAddress, time.Time, error) {
-	if tx == nil || !scope.valid() || !validGrantID(target.RequesterID) || !validGrantID(target.RequestID) ||
-		!validGrantID(target.RecipientID) || !validFriendRequestDeviceID(target.RecipientDeviceID) || !validGrantID(grantID) {
-		return FriendRequestAddress{}, time.Time{}, ErrFriendRequestDeliveryDenied
-	}
-	row, err := readFriendRequestPublication(ctx, tx, scope, now.UnixMilli(), target.RequesterID, target.RequestID, target.RecipientID)
-	if errors.Is(err, ErrFriendRequestJournal) {
-		return FriendRequestAddress{}, time.Time{}, ErrFriendRequestDeliveryDenied
-	}
+	row, err := readPublishedAddressedFriendRequest(ctx, tx, scope, now, target, grantID)
 	if err != nil {
 		return FriendRequestAddress{}, time.Time{}, err
 	}
-	if row.grantID != grantID || row.address.RecipientDeviceID != target.RecipientDeviceID {
+	if row.settlement.terminal() {
 		return FriendRequestAddress{}, time.Time{}, ErrFriendRequestDeliveryDenied
 	}
-	if row.sequence == 0 {
-		return FriendRequestAddress{}, time.Time{}, ErrFriendRequestNotPublished
-	}
 	return row.address, time.UnixMilli(row.expiresMS), nil
+}
+
+func readPublishedAddressedFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	target FriendRequestDeliveryTarget, grantID string) (friendRequestPublication, error) {
+	if tx == nil || !scope.valid() || !validGrantID(target.RequesterID) || !validGrantID(target.RequestID) ||
+		!validGrantID(target.RecipientID) || !validFriendRequestDeviceID(target.RecipientDeviceID) || !validGrantID(grantID) {
+		return friendRequestPublication{}, ErrFriendRequestDeliveryDenied
+	}
+	row, err := readFriendRequestPublication(ctx, tx, scope, now.UnixMilli(), target.RequesterID, target.RequestID, target.RecipientID)
+	if errors.Is(err, ErrFriendRequestJournal) {
+		return friendRequestPublication{}, ErrFriendRequestDeliveryDenied
+	}
+	if err != nil {
+		return friendRequestPublication{}, err
+	}
+	if row.grantID != grantID || row.address.RecipientDeviceID != target.RecipientDeviceID {
+		return friendRequestPublication{}, ErrFriendRequestDeliveryDenied
+	}
+	if row.sequence == 0 {
+		return friendRequestPublication{}, ErrFriendRequestNotPublished
+	}
+	return row, nil
 }

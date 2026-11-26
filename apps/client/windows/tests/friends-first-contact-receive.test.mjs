@@ -123,6 +123,7 @@ function receiver(setup) {
   let packetExpiry = reference.expiresAtMs;
   let opens = 0;
   let rotateWhen;
+  let loseNextAck = false;
   class FixturePublicKey {
     static deserialize(bytes) { return new FixturePublicKey(bytes); }
     constructor(bytes) { this.bytes = Buffer.from(bytes); }
@@ -158,6 +159,23 @@ function receiver(setup) {
         if (rotateWhen === 'after') await advanceRoster(rosters);
         return { ciphertext, expiresAtMs: packetExpiry };
       },
+      async acknowledgeFriendRequest(target, { withSend }) {
+        assert.deepEqual(target, { ...expectedTarget, digest: digest(setup.cipher) });
+        // The writer has released storage and saved the exact request before
+        // even attempting the network handoff.
+        const pair = await new FriendsPairStore({ storage, localProfileId: local.profileId })
+          .readPair(local.profileId, sender.profileId);
+        assert.equal(pair?.pair.requests[0]?.requestId, reference.requestId);
+        if (rotateWhen === 'ack') await advanceRoster(rosters);
+        await withSend(() => { relayCalls.push('acknowledge'); });
+        if (loseNextAck) {
+          loseNextAck = false;
+          throw Object.assign(new Error('Relay mailbox closed'), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+        }
+        if (target.digest !== digest(ciphertext)) {
+          throw Object.assign(new Error('Relay denied request'), { code: 'DM_RELAY_MAILBOX_DENIED' });
+        }
+      },
     };
     return processFirstContactInboxPage({
       mailbox, local, localRoot, storage, rosters, api, leaseExpiresAtMs: at + 120_000,
@@ -186,10 +204,12 @@ function receiver(setup) {
   return { process, relayCalls, openCount: () => opens, checkpointCount: () => rosterSlots.size,
     withCiphertext: value => { ciphertext = value; },
     withMetadata: value => { metadata = value; }, withExpiry: value => { packetExpiry = value; },
-    rotateRoster: value => { rotateWhen = value; } };
+    rotateRoster: value => { rotateWhen = value; },
+    loseAcknowledgement: () => { loseNextAck = true; } };
 }
 
-const counts = overrides => ({ committed: 0, duplicate: 0, rejected: 0, deferred: 0, nextCursor: null, ...overrides });
+const counts = overrides => ({ committed: 0, duplicate: 0, rejected: 0, deferred: 0, settled: 0, ackDeferred: 0,
+  nextCursor: null, ...overrides });
 
 test('first contact authenticates sender and exact recipient, commits once, and replays safely across SQLite reopen', async () => {
   const setup = example();
@@ -198,7 +218,9 @@ test('first contact authenticates sender and exact recipient, commits once, and 
   const path = join(directory, 'recv.sqlite');
   let storage = openStorage(setup.local.profileId, path);
   try {
-    assert.deepEqual(await fixture.process(storage), counts({ committed: 1 }));
+    fixture.rotateRoster('ack');
+    fixture.loseAcknowledgement();
+    assert.deepEqual(await fixture.process(storage), counts({ committed: 1, ackDeferred: 1 }));
     const pairs = new FriendsPairStore({ storage, localProfileId: setup.local.profileId });
     const saved = await pairs.readPair(setup.local.profileId, setup.sender.profileId);
     assert.equal(saved.peerRoot, setup.sender.root);
@@ -210,11 +232,13 @@ test('first contact authenticates sender and exact recipient, commits once, and 
     await storage.close();
     storage = openStorage(setup.local.profileId, path);
 
-    assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1 }));
+    fixture.rotateRoster(null);
+    assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1, settled: 1 }));
     fixture.withCiphertext(Buffer.from([3, 77, 76, 75]));
-    assert.deepEqual(await fixture.process(storage), counts({ rejected: 1 }));
+    assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1, ackDeferred: 1 }));
     assert.equal(fixture.openCount(), 1);
-    assert.deepEqual(fixture.relayCalls, Array(3).fill(['list', 'sender-proof', 'ciphertext']).flat());
+    assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'ciphertext', 'acknowledge',
+      'list', 'acknowledge', 'list', 'acknowledge']);
     assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-native', setup.reference.requestId)),
       Buffer.from('session + prekey consumption'));
     assert.deepEqual(await new FriendsPairStore({ storage, localProfileId: setup.local.profileId })

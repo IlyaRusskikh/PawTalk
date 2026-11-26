@@ -1,10 +1,11 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { commitFirstContactPacket } = require('./friends-first-contact-inbox.cjs');
+const { commitFirstContactPacket, loadFirstContactReceipt } = require('./friends-first-contact-inbox.cjs');
 
 const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
@@ -20,7 +21,8 @@ function sameRosterDevice(current, expected) {
 
 // Main supplies an authenticated receiver mailbox and a current local route
 // lease. Optional roster history is obtained before holding any write lock.
-// This opens one bounded page; it neither acknowledges nor settles Relay data.
+// An acknowledgment settles only the addressed Relay copy and follows the
+// durable local commit or confirmation of an exact replay.
 async function processFirstContactInboxPage({ mailbox, local, localRoot, storage, rosters, api,
   cursor = null, signal, leaseExpiresAtMs, requireCurrent, readRosterHistory, policy, maximumRequests,
   authorizePending, now = Date.now, bindSignal = createDMSignalBinding }) {
@@ -48,7 +50,8 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
   requireLive();
   if (!Array.isArray(page?.items) || page.items.length > maximumPageItems ||
       (page.nextCursor !== null && !id(page.nextCursor))) throw new Error('Invalid first-contact inbox page');
-  const counts = { committed: 0, duplicate: 0, rejected: 0, deferred: 0, nextCursor: page.nextCursor };
+  const counts = { committed: 0, duplicate: 0, rejected: 0, deferred: 0, settled: 0, ackDeferred: 0,
+    nextCursor: page.nextCursor };
   const pairs = new FriendsPairStore({ storage, localProfileId: receiver.profileId });
 
   async function processItem(item) {
@@ -57,6 +60,10 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     if (!live(expiresAtMs)) return 'deferred';
 
     const address = { senderId, requestId };
+    const receipt = await loadFirstContactReceipt({ storage, localProfileId: receiver.profileId,
+      localDeviceId: receiver.deviceId, senderProfileId: senderId, requestId });
+    if (receipt) return settle(address, receipt.digest, expiresAtMs, 'duplicate');
+
     const metadata = await mailbox.fetchFriendRequestSender(address, { signal, beforeSend: () => requireLive(expiresAtMs) });
     if (!live(expiresAtMs)) return 'deferred';
     const senderRoot = metadata?.roster?.root;
@@ -88,36 +95,60 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     const deadline = Math.min(expiresAtMs, device.expiresAtMs);
     if (!live(deadline)) return 'deferred';
 
-    const envelope = await mailbox.fetchFriendRequest(address, { signal, async withSend(start) {
+    async function withSend(start) {
       const started = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, current => {
         if (!sameRosterDevice(current, device) || !live(deadline)) return false;
         start();
         return true;
       });
       if (started !== true) throw expired();
-    } });
+    }
+
+    const envelope = await mailbox.fetchFriendRequest(address, { signal, withSend });
     if (envelope.expiresAtMs !== expiresAtMs || !Buffer.isBuffer(envelope.ciphertext)) return 'rejected';
     if (!live(deadline)) return 'deferred';
+    const ciphertext = Buffer.from(envelope.ciphertext);
 
     const result = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, current => {
       if (!sameRosterDevice(current, device) || !live(deadline)) return null;
       return commitFirstContactPacket({ storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
-        localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext: envelope.ciphertext,
+        localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext,
         now: readTime, requireCurrent: () => live(deadline), policy, maximumRequests, authorizePending,
         async openPacket({ tx, address: pairAddress, ciphertext }) {
           if (ciphertext[0] !== api.CiphertextMessageType.PreKey) return null;
           return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);
         } });
     });
-    if (result?.status === 'committed' || result?.status === 'duplicate') return result.status;
+    if (result?.status === 'committed' || result?.status === 'duplicate') {
+      return settle(address, createHash('sha256').update(ciphertext).digest('hex'), expiresAtMs, result.status);
+    }
     if (!result || result.status === 'authority-expired') return 'deferred';
     return 'rejected';
+  }
+
+  async function settle(address, digest, expiresAtMs, outcome) {
+    counts[outcome]++;
+    try {
+      await mailbox.acknowledgeFriendRequest({ ...address, digest }, { signal, withSend(start) {
+        requireLive(expiresAtMs);
+        start();
+      } });
+      counts.settled++;
+    } catch {
+      counts.ackDeferred++;
+      // Start the next attempt without a cursor bound to this connection.
+      // The exact recipient's durable receipt does not need the sender roster.
+      counts.nextCursor = null;
+    }
+    return null;
   }
 
   for (const item of page.items) {
     requireLive();
     try {
-      counts[await processItem(item)]++;
+      const status = await processItem(item);
+      if (status !== null) counts[status]++;
+      if (counts.ackDeferred) break;
     } catch (error) {
       if (!['DM_RELAY_MAILBOX_DENIED', 'FRIENDS_FIRST_CONTACT_STALE'].includes(error?.code)) throw error;
       requireLive();

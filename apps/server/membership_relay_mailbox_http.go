@@ -108,6 +108,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 	case "submitDeviceFriend":
 		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode",
 			"expiresAtMs", "ciphertext", "rosterHead", "signalPublicKey", "signature"}
+	case "acknowledgeFriend":
+		expected = []string{"senderId", "requestId", "digest"}
 	case "fetchFriend", "getFriendIdentity":
 		expected = []string{"senderId", "requestId"}
 	case "pending", "pendingFriend":
@@ -343,6 +345,19 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			Sequence    string `json:"sequence"`
 			ExpiresAtMS int64  `json:"expiresAtMs"`
 		}{Sequence: strconv.FormatUint(accepted.Sequence, 10), ExpiresAtMS: accepted.ExpiresAt.UnixMilli()})
+	}
+	if request.op == "acknowledgeFriend" {
+		if !validHexID(request.digest, 64) {
+			return errRelaySessionDenied
+		}
+		var digest [32]byte
+		if _, err := hex.Decode(digest[:], []byte(request.digest)); err != nil {
+			return errRelaySessionDenied
+		}
+		return mailbox.acknowledgeFriendRequest(ctx, binding, credential, request.senderID, request.requestID, digest,
+			func(handoff context.Context) error {
+				return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
+			})
 	}
 	if request.op == "getFriendIdentity" {
 		return mailbox.friendRequestSender(ctx, binding, credential, request.senderID, request.requestID,

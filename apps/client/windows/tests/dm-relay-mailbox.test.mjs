@@ -1612,3 +1612,40 @@ test('fetching first-contact ciphertext starts only in the recipient handoff gua
   assert.deepEqual(await client.mailbox.fetchFriendRequest(target, { withSend(start) { start(); } }),
     { ciphertext, expiresAtMs });
 });
+
+
+test('acknowledging a first-contact packet uses only its exact address and lowercase ciphertext digest', async t => {
+  const ack = { senderId: senderClaims.profileId, requestId: hexId('b'), digest: hexId('c') };
+  const client = await deliveryMailbox(t, { ...recipientClaims, scopes: 2 }, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'acknowledgeFriend', ...ack });
+    reply(response, 200, { ok: true });
+    return true;
+  });
+  await assert.rejects(client.mailbox.acknowledgeFriendRequest({ ...ack, digest: ack.digest.toUpperCase() }),
+    { code: 'DM_RELAY_MAILBOX_INVALID' });
+  await assert.rejects(client.mailbox.acknowledgeFriendRequest({ ...ack, senderId: recipientClaims.profileId }),
+    { code: 'DM_RELAY_MAILBOX_INVALID' });
+  await assert.rejects(client.mailbox.acknowledgeFriendRequest(ack, {
+    beforeSend() {}, withSend() {},
+  }), { code: 'DM_RELAY_MAILBOX_INVALID' });
+  await assert.rejects(client.mailbox.acknowledgeFriendRequest(ack, {
+    withSend() { throw new Error('recipient revoked'); },
+  }), /recipient revoked/);
+  assert.deepEqual(client.requests(), []);
+  await client.mailbox.acknowledgeFriendRequest(ack, { withSend(start) { start(); } });
+  assert.deepEqual(client.requests(), [{ op: 'acknowledgeFriend', ...ack }]);
+});
+
+test('first-contact acknowledgement requires receive scope and an exact successful reply', async t => {
+  const ack = { senderId: senderClaims.profileId, requestId: hexId('b'), digest: hexId('c') };
+  const wrongScope = await deliveryMailbox(t, { ...recipientClaims, scopes: 1 });
+  await assert.rejects(wrongScope.mailbox.acknowledgeFriendRequest(ack), { code: 'DM_RELAY_MAILBOX_DENIED' });
+  assert.deepEqual(wrongScope.requests(), []);
+  const client = await deliveryMailbox(t, { ...recipientClaims, scopes: 2 }, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'acknowledgeFriend', ...ack });
+    reply(response, 200, { ok: true, extra: 'untrusted' });
+    return true;
+  });
+  await assert.rejects(client.mailbox.acknowledgeFriendRequest(ack),
+    error => error.code === 'DM_RELAY_MAILBOX_PROTOCOL' && !error.message.includes('untrusted'));
+});

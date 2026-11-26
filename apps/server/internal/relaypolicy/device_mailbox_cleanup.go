@@ -192,9 +192,13 @@ func mailboxCleanupRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 func ensureMailboxBrokerAbsence(ctx context.Context, broker DeviceMailboxCleanupBroker, scope FriendCodeScope,
 	row DeviceMailboxRecord) error {
 	key := deviceEnvelopeBrokerKey(scope, row.DeviceEnvelopeKey)
-	expected := BrokerFriendRequest{
+	return ensureRelayBrokerAbsence(ctx, broker, key, BrokerFriendRequest{
 		Sequence: row.Sequence, CiphertextBytes: row.CiphertextBytes, CiphertextDigest: row.CiphertextDigest, ExpiresAt: row.ExpiresAt,
-	}
+	}, ErrDeviceEnvelopeBrokerConflict, ErrDeviceEnvelopeBrokerPending)
+}
+
+func ensureRelayBrokerAbsence(ctx context.Context, broker DeviceMailboxCleanupBroker, key string,
+	expected BrokerFriendRequest, conflict, pending error) error {
 	stored, err := broker.Lookup(ctx, key)
 	if err != nil {
 		return err
@@ -206,17 +210,17 @@ func ensureMailboxBrokerAbsence(ctx context.Context, broker DeviceMailboxCleanup
 		if stored.Sequence == 0 || stored.Sequence > math.MaxInt64 ||
 			(expected.Sequence != 0 && stored.Sequence != expected.Sequence) || stored.CiphertextBytes != expected.CiphertextBytes ||
 			stored.CiphertextDigest != expected.CiphertextDigest || !stored.ExpiresAt.Equal(expected.ExpiresAt) {
-			return ErrDeviceEnvelopeBrokerConflict
+			return conflict
 		}
 		expected.Sequence = stored.Sequence
 		deleteErr := broker.Delete(ctx, key, stored.Sequence)
 		remaining, verifyErr := broker.Lookup(ctx, key)
 		if verifyErr != nil || remaining != nil || ctx.Err() != nil {
-			return errors.Join(ErrDeviceEnvelopeBrokerPending, deleteErr, verifyErr, ctx.Err())
+			return errors.Join(pending, deleteErr, verifyErr, ctx.Err())
 		}
 	}
 	if err := broker.ConfirmAbsent(ctx, key, expected); err != nil {
-		return errors.Join(ErrDeviceEnvelopeBrokerPending, err)
+		return errors.Join(pending, err)
 	}
 	return ctx.Err()
 }

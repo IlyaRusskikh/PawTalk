@@ -156,4 +156,17 @@ async function commitFirstContactPacket({
   }
 }
 
-module.exports = { commitFirstContactPacket };
+// A durable local receipt suffices to retry the Relay ACK. It grants no
+// actor trust or sender delivery status. No ciphertext or keys are loaded.
+async function loadFirstContactReceipt({ storage, localProfileId, localDeviceId, senderProfileId, requestId }) {
+  if (![localProfileId, localDeviceId, senderProfileId, requestId].every(isId) || localProfileId === senderProfileId) {
+    return null;
+  }
+  const key = [localProfileId, senderProfileId, requestId].join('.');
+  return storage.transaction(async tx => {
+    const receipt = readReceipt(await tx.getState(namespace, key));
+    return receipt?.localDeviceId === localDeviceId ? { digest: receipt.digest } : null;
+  });
+}
+
+module.exports = { commitFirstContactPacket, loadFirstContactReceipt };

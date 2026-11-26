@@ -22,6 +22,7 @@ type relayFriendRequestTestBroker struct {
 	key       string
 	bytes     []byte
 	gets      int
+	deletes   int
 	before    func()
 	beforePut func() error
 }
@@ -60,6 +61,23 @@ func (broker *relayFriendRequestTestBroker) Get(_ context.Context, key string, s
 	}
 	return &relaypolicy.FriendRequestBrokerDelivery{Sequence: sequence, Ciphertext: broker.bytes,
 		ExpiresAt: broker.record.ExpiresAt}, nil
+}
+
+func (broker *relayFriendRequestTestBroker) Delete(_ context.Context, key string, sequence uint64) error {
+	if broker.record == nil || key != broker.key || sequence != broker.record.Sequence {
+		return errors.New("unexpected broker delete target")
+	}
+	broker.deletes++
+	broker.record = nil
+	broker.bytes = nil
+	return nil
+}
+
+func (broker *relayFriendRequestTestBroker) ConfirmAbsent(_ context.Context, key string, expected relaypolicy.BrokerFriendRequest) error {
+	if key != broker.key || expected.Sequence != 41 || broker.record != nil {
+		return errors.New("broker payload absence was not confirmed")
+	}
+	return nil
 }
 
 type trackedRelayWriteConn struct {

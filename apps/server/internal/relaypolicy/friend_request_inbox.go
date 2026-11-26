@@ -59,7 +59,7 @@ func listPublishedFriendRequests(ctx context.Context, tx *sql.Tx, scope FriendCo
 		if err != nil {
 			return nil, nil, err
 		}
-		if row.sequence <= 0 || row.grantID != grantID || row.address.RecipientDeviceID != deviceID {
+		if row.settlement.terminal() || row.sequence <= 0 || row.grantID != grantID || row.address.RecipientDeviceID != deviceID {
 			return nil, nil, ErrFriendRequestJournal
 		}
 		items = append(items, FriendRequestInboxItem{FriendRequestInboxKey: key, ExpiresAtMS: row.expiresMS})
@@ -89,6 +89,15 @@ func friendRequestInboxKeys(ctx context.Context, tx *sql.Tx, scope FriendCodeSco
 			JOIN main.relay_friend_request_reservations AS r USING (relay_id, generation_id, requester_id, request_id)`
 		keySource = "a"
 		addressFilter = ` AND a.recipient_device_id=:device AND a.recipient_id=r.recipient_id`
+		if settlements, err := friendRequestTrackingTablePresent(ctx, tx, FriendRequestSettlementTable); err != nil {
+			return nil, err
+		} else if settlements {
+			addressFilter += ` AND NOT EXISTS (
+				SELECT 1 FROM main.relay_friend_request_settlements AS s
+				WHERE s.relay_id=a.relay_id AND s.generation_id=a.generation_id
+				  AND s.requester_id=a.requester_id AND s.request_id=a.request_id
+			)`
+		}
 		args = append(args, sql.Named("device", deviceID))
 	} else if present {
 		addressFilter = ` AND NOT EXISTS (
