@@ -3,10 +3,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 import json
 import hmac
 import os
+import select
 import socket
 import stat
 import struct
@@ -24,6 +26,8 @@ requires_linux_peer = unittest.skipUnless(sys.platform == 'linux' and hasattr(so
                                          'Linux Unix peer credentials are required')
 requires_linux_root = unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'geteuid', lambda: -1)() == 0,
                                          'Linux root is required for the runtime socket permissions')
+requires_linux_pidfd = unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'),
+                                          'Linux pidfd is required for the runtime process')
 
 
 def socket_frame(payload):
@@ -52,6 +56,16 @@ def fixture_mac(secret, fields):
     encoded = [field.encode('utf-8') for field in fields]
     frame = b''.join(struct.pack('>I', len(field)) + field for field in encoded)
     return hmac.new(secret, frame, 'sha256').hexdigest()
+
+
+class FixtureRuntimeProcess:
+    def __init__(self):
+        self.peer = (os.getpid(), os.getuid(), os.getgid())
+        self.exited = Event()
+
+    def require_live(self):
+        if self.exited.is_set():
+            raise ValueError('fixture process has exited')
 
 
 class RelayRecoveryAuthorityTests(unittest.TestCase):
@@ -197,7 +211,7 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         self.assertEqual(self.snapshot()['pending'], self.next, 'a durable write remains after a missed response window')
         self.apply_transition('prepare', nonce='d' * 64)
 
-    def exchange_runtime_socket(self, wire, binding, secret, expected_peer=None):
+    def exchange_runtime_socket(self, wire, binding, secret, expected_peer=None, *, process=None):
         if expected_peer is None:
             expected_peer = (os.getpid(), os.getuid(), os.getgid())
         with TemporaryDirectory(dir=self.root) as directory:
@@ -212,7 +226,7 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 with accepted:
                     peer.sendall(wire)
                     peer.shutdown(socket.SHUT_WR)
-                    self.authority.serve_runtime_connection(accepted, binding, secret, expected_peer)
+                    self.authority.serve_runtime_connection(accepted, binding, secret, expected_peer, _process=process)
                     self.assertEqual(accepted.fileno(), -1, 'the adapter owns and closes the accepted socket')
                     result = bytearray()
                     try:
@@ -295,6 +309,123 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
               patch.object(self.authority, 'observe_runtime', return_value={'mac': 'a' * 64}) as observe):
             self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
             self.assertEqual(observe.call_args.kwargs, {'_connection_deadline': 15})
+
+    @requires_linux_peer
+    def test_runtime_process_death_while_waiting_for_lock_does_not_read_or_mutate_authority(self):
+        self.provision()
+        now = time.time_ns() // 1_000_000
+        binding, request, secret = self.transition_request('prepare', issuedAtMs=now, expiresAtMs=now + 5000)
+        wire = socket_frame(json.dumps({'operation': 'transition', 'request': request}).encode('utf-8'))
+        process = FixtureRuntimeProcess()
+        waiting = Event()
+        original = self.authority.path.read_bytes()
+        operation_lock = controller.lock
+
+        def queued_lock(*args, **kwargs):
+            waiting.set()
+            return operation_lock(*args, **kwargs)
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(controller, 'lock', side_effect=queued_lock),
+              patch.object(self.authority, '_read', wraps=self.authority._read) as read,
+              patch.object(controller, 'save', wraps=save) as write):
+            with operation_lock(self.authority.lock_file):
+                future = pool.submit(self.exchange_runtime_socket, wire, binding, secret, process=process)
+                self.assertTrue(waiting.wait(2), 'peer never reached the held authority lock')
+                process.exited.set()
+            self.assertEqual(future.result(timeout=2), b'')
+            read.assert_not_called()
+            write.assert_not_called()
+        self.assertEqual(self.authority.path.read_bytes(), original)
+        self.assertIsNone(self.snapshot()['pending'])
+
+    @requires_linux_peer
+    def test_runtime_process_death_during_durable_write_suppresses_signed_reply(self):
+        self.provision()
+        now = time.time_ns() // 1_000_000
+        binding, request, secret = self.transition_request('prepare', issuedAtMs=now, expiresAtMs=now + 5000)
+        wire = socket_frame(json.dumps({'operation': 'transition', 'request': request}).encode('utf-8'))
+        process = FixtureRuntimeProcess()
+
+        def save_then_exit(file, record):
+            process.exited.set()
+            save(file, record)
+
+        with patch.object(controller, 'save', side_effect=save_then_exit) as write:
+            self.assertEqual(self.exchange_runtime_socket(wire, binding, secret, process=process), b'')
+            write.assert_called_once()
+        self.assertEqual(self.snapshot()['committed'], self.first)
+        self.assertEqual(self.snapshot()['pending'], self.next, 'an already-started durable write survived process death')
+        with patch.object(self.authority, 'transition_runtime') as handler:
+            self.assertEqual(self.exchange_runtime_socket(wire, binding, secret, process=process), b'')
+            handler.assert_not_called()
+
+    @requires_linux_pidfd
+    def test_runtime_process_service_stops_on_kernel_pidfd_exit(self):
+        binding, _, secret = self.observation_request()
+        waiting = Event()
+        actual_poll = select.poll
+        observed_events = []
+
+        class Watcher:
+            def __init__(self):
+                self.kernel = actual_poll()
+
+            def register(self, fd, events):
+                self.kernel.register(fd, events)
+
+            def poll(self):
+                if observed_events:
+                    raise AssertionError('runtime returned to poll after the tracked process exited')
+                waiting.set()
+                events = self.kernel.poll(3000)
+                if not events:
+                    raise AssertionError('kernel pidfd never became ready')
+                observed_events.extend(events)
+                return events
+
+        class TrackedChild:
+            def __init__(self, pid, fd):
+                self.peer = (pid, os.getuid(), os.getgid())
+                self.fd = fd
+
+            def fileno(self):
+                return self.fd
+
+            def require_live(self):
+                if select.select([self.fd], [], [], 0)[0]:
+                    raise ValueError('fixture child has exited')
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(self.root / 'host.sock'))
+            listener.listen()
+            child = subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.buffer.read(1)'],
+                                     stdin=subprocess.PIPE)
+            try:
+                fd = os.pidfd_open(child.pid)
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool, patch.object(controller.select, 'poll', Watcher):
+                        future = pool.submit(self.authority.serve_runtime_process, listener, binding, secret,
+                                             TrackedChild(child.pid, fd))
+                        try:
+                            self.assertTrue(waiting.wait(2), 'runtime service did not reach the kernel poll')
+                        finally:
+                            child.stdin.close()
+                            try:
+                                child.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                child.kill()
+                                child.wait(timeout=2)
+                        future.result(timeout=2)
+                    self.assertEqual([ready_fd for ready_fd, _ in observed_events], [fd])
+                    self.assertNotEqual(listener.fileno(), -1, 'the outer runtime scope still owns the listener')
+                finally:
+                    os.close(fd)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=2)
+                child.stdin.close()
 
     @requires_linux_root
     def test_runtime_socket_bootstrap_private_layout_live_socket_and_fresh_runs(self):

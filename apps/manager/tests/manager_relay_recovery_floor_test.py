@@ -1,8 +1,12 @@
 """Managed compatibility boundaries for the local Relay floor."""
 
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+import os
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -140,6 +144,160 @@ class RecoveryFloorTests(unittest.TestCase):
                     native.serve(self.root)
                 verify.assert_not_called()
                 spawn.assert_not_called()
+
+    def relay_process_fixture(self):
+        self.write_floor()
+        directory = self.root / 'relay-authority-run'
+        directory.mkdir()
+        image_id = 'sha256:' + '6' * 64
+        snapshot = {
+            'Id': '5' * 64, 'Image': image_id, 'Path': '/pawtalk', 'Args': ['serve'],
+            'Config': {'User': '65532:65532'},
+            'State': {'Running': True, 'Restarting': False, 'Paused': False,
+                      'Pid': 4242, 'StartedAt': '2026-01-01T00:00:00.000000000Z'},
+            'HostConfig': {'PidMode': '', 'UsernsMode': '', 'Init': False,
+                           'Privileged': False, 'ReadonlyRootfs': True},
+            'Mounts': [{'Type': 'bind', 'Source': str(directory),
+                        'Destination': '/run/pawtalk/relay-authority', 'RW': False}],
+        }
+        return directory, image_id, snapshot
+
+    @contextmanager
+    def mock_relay_process(self, image_id, snapshots):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(runtime.os, 'geteuid', return_value=0))
+            stack.enter_context(patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                                             {'compose': {self.digest: 2}, 'windows': {}}))
+            container = stack.enter_context(patch.object(compose, 'container', side_effect=snapshots))
+            inspect = stack.enter_context(patch.object(runtime, 'run', return_value=(image_id + '\n').encode()))
+            proc = stack.enter_context(patch.object(runtime, 'RelayRuntimeProcess'))
+            verify_proc = stack.enter_context(patch.object(runtime, '_require_relay_compose_process'))
+            proc.return_value.peer = (4242, 65532, 65532)
+            yield compose, container, inspect, proc, verify_proc
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process identity is required')
+    def test_relay_process_pins_exact_container_and_releases_on_exit(self):
+        directory, image_id, snapshot = self.relay_process_fixture()
+        for body_error in (None, RuntimeError('fixture handoff failed')):
+            with self.subTest(body_error=body_error), self.mock_relay_process(
+                    image_id, [snapshot, deepcopy(snapshot)]) as (compose, container, inspect, proc, verify_proc):
+                def use_process():
+                    with compose.relay_process(self.state, {}, directory) as pinned:
+                        self.assertEqual(pinned.peer, (snapshot['State']['Pid'], 65532, 65532))
+                        self.assertIs(pinned, proc.return_value)
+                        self.assertEqual(container.call_count, 2)
+                        proc.return_value.close.assert_not_called()
+                        if body_error is not None:
+                            raise body_error
+
+                if body_error is None:
+                    use_process()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'fixture handoff failed'):
+                        use_process()
+                proc.assert_called_once_with(snapshot['State']['Pid'])
+                verify_proc.assert_any_call(snapshot['State']['Pid'], snapshot['Id'])
+                proc.return_value.require_live.assert_called()
+                proc.return_value.close.assert_called_once()
+                self.assertTrue(any(call.args[0][-1] == self.state['image'] for call in inspect.call_args_list))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process identity is required')
+    def test_relay_process_closes_pin_if_container_changes_while_opening(self):
+        directory, image_id, snapshot = self.relay_process_fixture()
+        changes = ((('Id',), '7' * 64), (('State', 'Pid'), 4243),
+                   (('State', 'StartedAt'), '2026-01-02T00:00:00.000000000Z'))
+        for path, value in changes:
+            changed = deepcopy(snapshot)
+            target = changed[path[0]] if len(path) == 2 else changed
+            target[path[-1]] = value
+            with self.subTest(field=path), self.mock_relay_process(
+                    image_id, [snapshot, changed]) as (compose, container, _, proc, _):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    with compose.relay_process(self.state, {}, directory):
+                        self.fail('a changed Docker process was pinned')
+                self.assertEqual(container.call_count, 2)
+                proc.return_value.close.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process identity is required')
+    def test_relay_process_rejects_wrong_image_process_mode_and_mount(self):
+        directory, image_id, snapshot = self.relay_process_fixture()
+        for name, path, value in (
+            ('exact image', ('Image',), 'sha256:' + '7' * 64),
+            ('stopped', ('State', 'Running'), False),
+            ('restarting', ('State', 'Restarting'), True),
+            ('paused', ('State', 'Paused'), True),
+            ('root process', ('Config', 'User'), '0:0'),
+            ('entrypoint', ('Path',), '/bin/sh'),
+            ('command', ('Args',), ['serve', 'other']),
+            ('host PID namespace', ('HostConfig', 'PidMode'), 'host'),
+            ('host user namespace', ('HostConfig', 'UsernsMode'), 'host'),
+            ('init wrapper', ('HostConfig', 'Init'), True),
+            ('privileged', ('HostConfig', 'Privileged'), True),
+            ('writable rootfs', ('HostConfig', 'ReadonlyRootfs'), False),
+            ('missing mount', ('Mounts',), []),
+            ('other source', ('Mounts', 0, 'Source'), str(self.root / 'another-run')),
+            ('named volume', ('Mounts', 0, 'Type'), 'volume'),
+            ('writable mount', ('Mounts', 0, 'RW'), True),
+            ('duplicate destination', ('Mounts',), snapshot['Mounts'] * 2),
+        ):
+            changed = deepcopy(snapshot)
+            target = changed
+            for field in path[:-1]:
+                target = target[field]
+            target[path[-1]] = value
+            with self.subTest(name=name), self.mock_relay_process(
+                    image_id, [changed, deepcopy(changed)]) as (compose, _, _, proc, _):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    with compose.relay_process(self.state, {}, directory):
+                        self.fail('an unqualified Docker process was pinned')
+                if proc.called:
+                    proc.return_value.close.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process identity is required')
+    def test_relay_process_requires_floor_and_matching_proc_identity(self):
+        directory, image_id, snapshot = self.relay_process_fixture()
+        self.floor.unlink()
+        with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, container, _, proc, _):
+            with self.assertRaises((ValueError, RuntimeError)):
+                with compose.relay_process(self.state, {}, directory):
+                    self.fail('unpinned Community-only runtime unexpectedly exposed Relay host authority')
+            container.assert_not_called()
+            proc.assert_not_called()
+
+        self.write_floor()
+        with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, _, _, proc, verify_proc):
+            verify_proc.side_effect = ValueError('fixture /proc does not match the owned process')
+            with self.assertRaisesRegex(ValueError, 'fixture /proc'):
+                with compose.relay_process(self.state, {}, directory):
+                    self.fail('unmatched /proc process unexpectedly exposed Relay host authority')
+            if proc.called:
+                proc.return_value.close.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd is required')
+    def test_real_relay_pidfd_detects_child_death_and_closes(self):
+        child = subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.read(1)'], stdin=subprocess.PIPE)
+        try:
+            process = runtime.RelayRuntimeProcess(child.pid)
+            try:
+                descriptor = process.fileno()
+                os.fstat(descriptor)
+                self.assertEqual(process.peer, (child.pid, 65532, 65532))
+                process.require_live()
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=5), 0)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    process.require_live()
+            finally:
+                process.close()
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+            process.close()
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            child.stdin.close()
 
 
 if __name__ == '__main__':

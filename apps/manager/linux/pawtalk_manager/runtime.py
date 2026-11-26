@@ -1,9 +1,13 @@
 """Compose adapter. Only the recorded PawTalk project/labelled volume is managed."""
 import hashlib
 import json
+import os
 import re
+import select
 import subprocess
+import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from .release import DIGEST, IMAGE, require_compatible_relay_server
 
@@ -23,6 +27,94 @@ def protected_host_identity(protected, command):
     if not re.fullmatch(r'pawtalk://[^/\s]+/[a-f0-9]{64}',address) or not re.fullmatch(r'[a-f0-9]{32}',server_id):
         raise ValueError('Invalid protected room identity')
     return hashlib.sha256(('pawtalk-host-v2\n'+address+'\n'+server_id).encode()).hexdigest()
+
+
+RELAY_RUNTIME_MOUNT = '/run/pawtalk/relay-authority'
+_RELAY_SERVER_ID = 65532
+
+
+class RelayRuntimeProcess:
+    """Kernel reference to one Server launch. Only the owning host loop closes it."""
+
+    def __init__(self, pid):
+        if type(pid) is not int or not 1 < pid < 2**31:
+            raise ValueError('Invalid Relay Server process')
+        if sys.platform != 'linux' or not hasattr(os, 'pidfd_open'):
+            raise ValueError('Kernel process fencing is unavailable for Relay')
+        self._fd = os.pidfd_open(pid)
+        self._peer = (pid, _RELAY_SERVER_ID, _RELAY_SERVER_ID)
+
+    @property
+    def peer(self):
+        return self._peer
+
+    def fileno(self):
+        if self._fd is None:
+            raise ValueError('Relay Server process reference is closed')
+        return self._fd
+
+    def require_live(self):
+        poller = select.poll()
+        poller.register(self.fileno(), select.POLLIN)
+        if poller.poll(0):
+            raise ValueError('Relay Server process exited')
+
+    def close(self):
+        fd = self._fd
+        if fd is not None:
+            self._fd = None
+            os.close(fd)
+
+
+def _relay_compose_epoch(info, image_id, run_directory):
+    state = info.get('State') or {}
+    config = info.get('Config') or {}
+    host = info.get('HostConfig') or {}
+    container_id = info.get('Id')
+    pid = state.get('Pid')
+    started_at = state.get('StartedAt')
+    mounts = [entry for entry in info.get('Mounts') or [] if entry.get('Destination') == RELAY_RUNTIME_MOUNT]
+    if (not isinstance(container_id, str) or not re.fullmatch(r'[a-f0-9]{64}', container_id)
+            or info.get('Image') != image_id or info.get('Path') != '/pawtalk' or info.get('Args') != ['serve']
+            or config.get('User') != f'{_RELAY_SERVER_ID}:{_RELAY_SERVER_ID}'
+            or host.get('PidMode') != '' or host.get('UsernsMode') != ''
+            or host.get('Init') not in (None, False) or host.get('Privileged') is not False
+            or host.get('ReadonlyRootfs') is not True or state.get('Running') is not True
+            or state.get('Restarting') is not False or state.get('Paused') is not False
+            or type(pid) is not int or not 1 < pid < 2**31
+            or not isinstance(started_at, str) or not started_at or started_at.startswith('0001-')
+            or len(mounts) != 1 or mounts[0].get('Type') != 'bind'
+            or mounts[0].get('RW') is not False or mounts[0].get('Source') != str(run_directory)):
+        raise ValueError('Relay Server does not match the managed Compose launch')
+    return (container_id, pid, started_at)
+
+
+def _require_relay_compose_process(pid, container_id):
+    # The Docker snapshot cannot prove that a recycled host PID still names a
+    # process in the exact container. Verify that OS evidence while the original
+    # descriptor is held and fail closed on a missing/unmapped identity.
+    process = Path('/proc') / str(pid)
+    names = {'NSpid', 'Uid', 'Gid', 'NoNewPrivs', 'CapPrm', 'CapEff', 'CapBnd'}
+    status = {}
+    for line in (process / 'status').read_text(encoding='ascii').splitlines():
+        name, sep, value = line.partition(':')
+        if sep and name in names:
+            status[name] = value.split()
+    namespaces = status.get('NSpid', [])
+    ids = [str(_RELAY_SERVER_ID)] * 4
+    if (len(namespaces) < 2 or namespaces[0] != str(pid) or namespaces[-1] != '1'
+            or status.get('Uid') != ids or status.get('Gid') != ids):
+        raise ValueError('Relay Server has an unexpected host process identity')
+    if (status.get('NoNewPrivs') != ['1']
+            or any(status.get(name) != ['0000000000000000'] for name in ('CapPrm', 'CapEff', 'CapBnd'))):
+        raise ValueError('Relay Server process is missing required privilege restrictions')
+    groups = set()
+    for line in (process / 'cgroup').read_text(encoding='utf-8').splitlines():
+        parts = line.split(':', 2)
+        if len(parts) == 3:
+            groups.update(parts[2].split('/'))
+    if container_id not in groups and f'docker-{container_id}.scope' not in groups:
+        raise ValueError('Relay Server process is outside the managed container')
 
 
 class Runtime:
@@ -72,7 +164,6 @@ class Runtime:
                 if not DIGEST.fullmatch(expected) or installed != expected:
                     raise ValueError('Existing Server container does not match the qualified image')
         # Config travels only through the child environment; never execute/source it.
-        import os
         env = {'PATH':os.environ.get('PATH','/usr/bin:/bin'), 'HOME':os.environ.get('HOME','/root'),
                **config,'PAWTALK_IMAGE':image,'PAWTALK_DATA_VOLUME':state['volume']}
         command = ['docker','compose','--project-name',state['project'],'--file',str(self.template),'--env-file','/dev/null',*args]
@@ -97,6 +188,31 @@ class Runtime:
         if labels.get('io.pawtalk.managed') != 'compose-v1' or labels.get('com.docker.compose.project') != state['project']:
             raise ValueError('Container ownership mismatch')
         return info
+
+    @contextmanager
+    def relay_process(self, state, config, run_directory):
+        """Hold a qualified one-launch Compose process reference for Relay."""
+        if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
+            raise ValueError('Relay process binding requires the local host Manager')
+        run_directory = Path(run_directory)
+        if not run_directory.is_absolute() or not require_compatible_relay_server(self.control, state, windows=False):
+            raise ValueError('Missing verified Relay Compose launch')
+        image = self.pinned_image(state)
+        image_id = run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image]).decode().strip()
+        if not DIGEST.fullmatch(image_id):
+            raise ValueError('Unverified Relay Server image')
+        epoch = _relay_compose_epoch(self.container(state, config), image_id, run_directory)
+        container_id, pid, _ = epoch
+        process = RelayRuntimeProcess(pid)
+        try:
+            process.require_live()
+            _require_relay_compose_process(pid, container_id)
+            if _relay_compose_epoch(self.container(state, config), image_id, run_directory) != epoch:
+                raise ValueError('Relay Server process changed during attachment')
+            process.require_live()
+            yield process
+        finally:
+            process.close()
 
     def create_volume(self,state):
         self.names(state)

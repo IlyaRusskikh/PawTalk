@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import stat
@@ -246,7 +247,7 @@ class RelayRecoveryAuthority:
             record = self._read(project, generation)
             return self._prepare_locked(record, current, proposed)
 
-    def _prepare_locked(self, record, current, proposed):
+    def _prepare_locked(self, record, current, proposed, *, require_live=None):
         authority = record['authority']
         if authority['committed'] != current:
             raise ValueError('Relay authority checkpoint changed')
@@ -255,6 +256,8 @@ class RelayRecoveryAuthority:
                 raise ValueError('Another Relay authority transition is pending')
             return authority
         authority['pending'] = proposed
+        if require_live is not None:
+            require_live()
         save(self.path, record)
         return authority
 
@@ -266,7 +269,7 @@ class RelayRecoveryAuthority:
             record = self._read(project, generation)
             return self._finalize_locked(record, observed)
 
-    def _finalize_locked(self, record, observed, *, predecessor=None):
+    def _finalize_locked(self, record, observed, *, predecessor=None, require_live=None):
         authority = record['authority']
         # A clean record cannot attest to a particular predecessor. Runtime
         # recovery uses an observation of the committed successor instead.
@@ -276,10 +279,12 @@ class RelayRecoveryAuthority:
                 or (predecessor is not None and authority['committed'] != predecessor)):
             raise ValueError('Observed Server checkpoint does not match the pending transition')
         authority.update(committed=observed, pending=None)
+        if require_live is not None:
+            require_live()
         save(self.path, record)
         return authority
 
-    def observe_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None):
+    def observe_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None, _require_live=None):
         """Authenticate one observation from the trusted local host transport."""
         started = monotonic()
         self._require_admin()
@@ -290,14 +295,18 @@ class RelayRecoveryAuthority:
             deadline = min(deadline, _connection_deadline)
         with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'observation')):
             _remaining_relay_host_window(deadline, 'observation')
+            if _require_live is not None:
+                _require_live()
             authority = self._read(project, generation, require_artifact=True)['authority']
             if authority['pending'] is not None or authority['committed'] != head:
                 raise ValueError('Relay observation does not match the committed authority')
             mac = _relay_host_mac(secret, _RESPONSE_DOMAIN, fields)
+            if _require_live is not None:
+                _require_live()
             _remaining_relay_host_window(deadline, 'observation')
             return {'mac': mac}
 
-    def transition_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None):
+    def transition_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None, _require_live=None):
         """Apply an authenticated checkpoint transition from the trusted host transport."""
         started = monotonic()
         self._require_admin()
@@ -309,32 +318,76 @@ class RelayRecoveryAuthority:
             deadline = min(deadline, _connection_deadline)
         with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'transition')):
             _remaining_relay_host_window(deadline, 'transition')
+            if _require_live is not None:
+                _require_live()
             record = self._read(project, generation, require_artifact=True)
             _remaining_relay_host_window(deadline, 'transition')
             if action == 'prepare':
-                self._prepare_locked(record, predecessor, successor)
+                self._prepare_locked(record, predecessor, successor, require_live=_require_live)
             else:
-                self._finalize_locked(record, successor, predecessor=predecessor)
+                self._finalize_locked(record, successor, predecessor=predecessor, require_live=_require_live)
             mac = _relay_host_mac(secret, _TRANSITION_RESPONSE_DOMAIN, fields)
+            if _require_live is not None:
+                _require_live()
             _remaining_relay_host_window(deadline, 'transition')
             return {'mac': mac}
 
-    def serve_runtime_connection(self, connection, binding, secret, expected_peer):
+    def serve_runtime_connection(self, connection, binding, secret, expected_peer, *, _process=None):
         """Own and close one accepted Linux Unix stream; denial writes no frame."""
         deadline = monotonic() + 5
         with connection:
             try:
                 _require_relay_socket_peer(connection, expected_peer)
+                options = {'_connection_deadline': deadline}
+                if _process is not None:
+                    if expected_peer != _process.peer:
+                        raise ValueError('Relay host socket peer is not the tracked process')
+                    _process.require_live()
+                    options['_require_live'] = _process.require_live
                 operation, request = _read_relay_socket_request(connection, deadline)
+                if _process is not None:
+                    _process.require_live()
                 handler = self.observe_runtime if operation == 'observe' else self.transition_runtime
                 _remaining_relay_host_window(deadline, 'host exchange')
-                response = handler(binding, request, secret, time.time_ns() // 1_000_000,
-                                   _connection_deadline=deadline)
+                response = handler(binding, request, secret, time.time_ns() // 1_000_000, **options)
                 data = json.dumps(response, separators=(',', ':')).encode('utf-8')
+                if _process is not None:
+                    _process.require_live()
                 connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
                 connection.sendall(len(data).to_bytes(4, 'big') + data)
             except (OSError, ValueError, RecursionError):
                 return
+
+    def serve_runtime_process(self, listener, binding, secret, process):
+        """Serve the exact Linux pidfd lifetime; the outer scope owns cleanup."""
+        if sys.platform != 'linux':
+            raise PermissionError('Relay runtime process service requires Linux')
+        try:
+            process.require_live()
+            process_fd = process.fileno()
+            listener_fd = listener.fileno()
+            if process_fd < 0 or listener_fd < 0 or process_fd == listener_fd:
+                raise ValueError('Invalid Relay runtime process descriptors')
+            listener.setblocking(False)
+            watcher = select.poll()
+            watcher.register(process_fd, select.POLLIN)
+            watcher.register(listener_fd, select.POLLIN)
+            while True:
+                events = dict(watcher.poll())
+                if process_fd in events or events.get(listener_fd, 0) & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    return
+                if not events.get(listener_fd, 0) & select.POLLIN:
+                    continue
+                process.require_live()
+                expected_peer = process.peer
+                try:
+                    connection, _ = listener.accept()
+                except BlockingIOError:
+                    continue
+                self.serve_runtime_connection(connection, binding, secret, expected_peer, _process=process)
+                process.require_live()
+        except (OSError, ValueError):
+            return
 
     @contextmanager
     def runtime_socket(self, runtime_root, server_gid):
