@@ -2,6 +2,7 @@
 
 const { randomBytes } = require('node:crypto');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
+const { normalizeSearchQuery, scanIncomingHistory } = require('./friends-history-search.cjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
@@ -44,6 +45,17 @@ function readDraftRequest(request) {
       typeof request.token !== 'string' || !cursorPattern.test(request.token) ||
       !validDraftText(request.text)) return null;
   return { peerId: request.peerId, text: request.text, token: request.token, cursor: null };
+}
+
+function readSearchRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request) ||
+      Reflect.ownKeys(request).length !== 3 || !Object.hasOwn(request, 'peerId') ||
+      !Object.hasOwn(request, 'query') || !Object.hasOwn(request, 'cursor')) return null;
+  const { peerId, cursor } = request;
+  if (peerId !== null && (typeof peerId !== 'string' || !profilePattern.test(peerId))) return null;
+  if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
+  const query = normalizeSearchQuery(request.query);
+  return query === null ? null : { peerId, query, cursor };
 }
 
 function readLastConversation(record) {
@@ -115,6 +127,7 @@ function projectConversations(page) {
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged }) {
   const cursors = new Map();
+  const searchCursors = new Map();
   const readTokens = new Map();
   const draftTokens = new Map();
   let revision = 0;
@@ -141,6 +154,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function revoke() {
     revision++;
     cursors.clear();
+    searchCursors.clear();
     readTokens.clear();
     draftTokens.clear();
     discardPendingDraft();
@@ -255,6 +269,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
       if (current && current.profileId !== profileId) {
         cursors.clear();
+        searchCursors.clear();
         readTokens.clear();
         draftTokens.clear();
         discardPendingDraft();
@@ -263,8 +278,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         await closeStore(store);
         if (!allowed(epoch)) return revokedStatus(epoch);
       }
-      const seek = request.cursor === null ? null : cursors.get(request.cursor);
-      if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation || seek.peerId !== request.peerId)) {
+      const scopedCursors = operation === 'search' ? searchCursors : cursors;
+      const seek = request.cursor === null ? null : scopedCursors.get(request.cursor);
+      if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation ||
+          seek.peerId !== request.peerId || (operation === 'search' && seek.query !== request.query))) {
         return { status: 'invalid-request' };
       }
       const mark = operation === 'mark' ? readTokens.get(request.token) : null;
@@ -304,6 +321,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const contactUpdate = operation === 'alias' || operation === 'favorite';
       const resume = operation === 'resume';
       const conversation = operation === 'conversation' || resume;
+      const search = operation === 'search';
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
       let page;
@@ -330,6 +348,16 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         });
       } else if (conversation) {
         page = await readConfirmedConversation(current.store, options, request, seek, epoch, resume);
+      } else if (search) {
+        page = await current.store.transaction(tx => scanIncomingHistory({
+          peerId: request.peerId, query: request.query, cursor: options.cursor, mayRead: () => allowed(epoch),
+          listPeers: async cursor => projectConversations(await tx.listIncomingConversations({
+            profileId, cursor, limit: 1,
+          })),
+          readHistory: async (peerId, cursor, limit) => projectPage(await tx.readIncomingHistory({
+            profileId, peerId, cursor, limit,
+          })),
+        }));
       } else if (directory) {
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
         page = await pairs.listDirectory({ ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch) });
@@ -338,7 +366,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else {
         page = await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
       }
-      if (!allowed(epoch) || (directory && page === null)) return revokedStatus(epoch);
+      if (!allowed(epoch) || ((directory || search) && page === null)) return revokedStatus(epoch);
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
       if ((contactUpdate || mark || draft || conversation) && page.status) {
@@ -350,18 +378,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (directory) {
         const rows = operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt) : page.rows;
         projection = { payload: { rows }, cursor: page.nextCursor };
-      } else if (!conversation) {
+      } else if (!conversation && !search) {
         projection = operation === 'list' ? projectConversations(page) : projectPage(page);
       }
       const { payload, cursor } = projection;
       let nextCursor = null;
       if (cursor !== null) {
         nextCursor = randomBytes(16).toString('hex');
-        cursors.set(nextCursor, {
+        scopedCursors.set(nextCursor, {
           cursor, profileId, peerId: conversation ? payload.peerId : request.peerId,
           operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs, unread: projection.unread,
+          query: request.query,
         });
-        if (cursors.size > maxCursors) cursors.delete(cursors.keys().next().value);
+        if (scopedCursors.size > maxCursors) scopedCursors.delete(scopedCursors.keys().next().value);
       }
       if (conversation && projection.markThrough !== null) {
         const token = randomBytes(16).toString('hex');
@@ -399,6 +428,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'badge-store') request = { cursor: null, canRead: input };
     else if (operation === 'alias' || operation === 'favorite') request = readContactUpdate(input, operation);
     else if (operation === 'draft') request = readDraftRequest(input);
+    else if (operation === 'search') request = readSearchRequest(input);
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
     } else if (operation !== 'mark') request = readRequest(input, operation);
@@ -428,6 +458,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function waitsForActive(operation) {
     return (active?.operation === 'badge-store' && operation !== 'badge-store') ||
       (active?.operation === 'friends' && operation === 'requests') ||
+      (active?.operation === 'search' && operation !== 'search') ||
       active?.operation === 'draft' || Boolean(pendingDraft);
   }
 
@@ -486,6 +517,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   return Object.freeze({
     read: input => read(input, 'read'),
+    search: input => read(input, 'search'),
     list: input => read(input, 'list'),
     conversation: input => read(input, 'conversation'),
     resumeConversation: () => read(undefined, 'resume'),
@@ -512,6 +544,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
   for (const [channel, method, arity] of [
     ['friends-history-read', 'read', 1],
+    ['friends-history-search', 'search', 1],
     ['friends-conversations-list', 'list', 1],
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],

@@ -33,6 +33,7 @@ const aliases = [];
 const marks = [];
 const favorites = [];
 const draftSaves = [];
+const searches = [];
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -713,6 +714,119 @@ async function run() {
   delayedOpen.resolve(initialDraftPage(reopenedToken, 'Private late draft read'));
   await delay(70);
   check(!draftEditor() && !shown('Private late draft read'), 'Late conversation response restored a revoked draft');
+
+  window.desktop.searchFriendsHistory = (...args) => deferred(searches, args);
+  const peerSearchLabel = 'Поиск в диалоге';
+  const archiveSearchLabel = 'Поиск по истории';
+  const noSearchMatches = 'Ничего не найдено.';
+  const searchDialog = () => document.querySelector('.friends-history-search');
+  const searchInput = () => searchDialog()?.querySelector('input');
+  const searchControl = label => [...(searchDialog()?.querySelectorAll('button') ?? [])]
+    .find(element => element.textContent.trim() === label && !element.disabled &&
+      element.getAttribute('aria-disabled') !== 'true');
+  const searchContinuation = () => searchControl(labels.more) ?? searchControl('Продолжить поиск');
+  const searchShows = text => (searchDialog()?.textContent ?? '').includes(text);
+  const searchPage = (items, nextCursor = null) => ({ status:'ready', items, nextCursor });
+  const searchHit = (owner, id, text, sequence = 1) => ({ peerId:owner, messageId:id.repeat(64), sequence, text });
+  function enterSearchQuery(query) {
+    const field = searchInput();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, query);
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+  }
+  async function showSearch(label) {
+    const opener = await until(() => button(label), 'Missing local search opener: ' + label);
+    opener.click();
+    await until(() => searchInput() && document.activeElement === searchInput(), 'Local search did not focus the query input');
+    check(searchInput().labels[0]?.firstChild?.textContent.trim() === 'Поисковый запрос', 'Local search lost its input label');
+    return opener;
+  }
+  async function requestSearch(query, scope, cursor = null) {
+    const index = searches.length;
+    if (cursor === null) enterSearchQuery(query);
+    (await until(cursor === null ? () => searchControl('Найти') : searchContinuation, 'Missing local search action')).click();
+    return request(searches, index, [scope, query, cursor]);
+  }
+  async function closeSearch(opener) {
+    (await until(() => searchControl(labels.close), 'Missing local search close')).click();
+    await until(() => !searchDialog() && document.activeElement === opener, 'Closing search did not restore opening control focus');
+  }
+
+  await enterFriends([pinned]);
+  await openDraft(reopenedToken, retryText);
+  const previousDraftSaves = draftSaves.length;
+  const peerOpener = await showSearch(peerSearchLabel);
+  enterSearchQuery('local query without submitting');
+  const noAutoSearch = searches.length;
+  await delay(50);
+  check(searches.length === noAutoSearch, 'Local search sent input before explicit submit');
+  const peerQuery = 'protected peer phrase';
+  const firstPeerCursor = 'peer-search-first-continuation';
+  const secondPeerCursor = 'peer-search-second-continuation';
+  (await requestSearch(peerQuery, peerId)).resolve(searchPage([
+    searchHit(peerId, 'a', 'Synthetic confirmed search hit'),
+  ], firstPeerCursor));
+  await until(() => searchShows('Synthetic confirmed search hit'), 'Confirmed search first hit did not appear');
+  (await requestSearch(peerQuery, peerId, firstPeerCursor)).resolve(searchPage([], secondPeerCursor));
+  await until(() => searchControl(labels.more) && searchShows('Synthetic confirmed search hit'), 'Empty search page lost results or continuation');
+  check(!searchShows(noSearchMatches), 'Empty intermediate search page showed terminal no-match message');
+  const oldContinuation = await requestSearch(peerQuery, peerId, secondPeerCursor);
+  const replacementQuery = 'new private search query';
+  enterSearchQuery(replacementQuery);
+  await until(() => !searchShows('Synthetic confirmed search hit'), 'Changing the query retained earlier results');
+  oldContinuation.resolve(searchPage([searchHit(peerId, 'b', 'Synthetic stale continuation')]));
+  await delay(70);
+  check(!searchShows('Synthetic stale continuation'), 'Stale search reply appeared after query edit');
+  (await requestSearch(replacementQuery, peerId)).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'Terminal no-match response lacked feedback');
+  check(!searchContinuation(), 'Terminal search rendered another page action');
+  await closeSearch(peerOpener);
+  check(exactDraft(retryText) && draftSaves.length === previousDraftSaves && button(removeFavorite) &&
+    button(editorLabel) && shown(originalAlias), 'Search changed protected draft, alias or favorite controls');
+
+  const searchArchiveList = lists.length;
+  const searchArchiveContacts = contacts.length;
+  await click('Друзья');
+  (await request(contacts, searchArchiveContacts, [null])).resolve(favoritePage([pinned]));
+  await until(() => button(originalAlias), 'Confirmed directory did not settle before archive search');
+  await openPeers(searchArchiveList, [peerId, secondPeer]);
+  const archiveOpener = await showSearch(archiveSearchLabel);
+  const archiveQuery = 'local archive phrase';
+  const archiveSearchCursor = 'archive-search-continuation';
+  (await requestSearch(archiveQuery, null)).resolve(searchPage([], archiveSearchCursor));
+  await until(() => searchControl('Продолжить поиск'), 'Empty first archive search page did not offer its continuation');
+  check(!searchShows(noSearchMatches), 'Empty first page hid unscanned archive search results');
+  (await requestSearch(archiveQuery, null, archiveSearchCursor)).resolve(searchPage([
+    searchHit(secondPeer, 'c', 'Synthetic cross-peer legacy archive hit', null),
+  ]));
+  await until(() => searchShows('Synthetic cross-peer legacy archive hit') && searchShows(secondPeer),
+    'Archive-wide search did not show hit and full peer ID');
+  await closeSearch(archiveOpener);
+
+  const archivedPeerRead = reads.length;
+  await click(secondPeer);
+  (await request(reads, archivedPeerRead, [secondPeer, null])).resolve(history('c', 'Synthetic archived peer history'));
+  await until(() => shown('Synthetic archived peer history'), 'Archived peer fixture did not open');
+  const archivedPeerOpener = await showSearch(peerSearchLabel);
+  (await requestSearch(archiveQuery, secondPeer)).resolve(searchPage([
+    searchHit(secondPeer, 'd', 'Synthetic archived peer hit'),
+  ]));
+  await until(() => searchShows('Synthetic archived peer hit'), 'Archived peer search did not constrain its request');
+  await closeSearch(archivedPeerOpener);
+
+  for (const trigger of [
+    () => window.dispatchEvent(new Event('blur')),
+    () => { for (const listener of listeners) listener(); },
+  ]) {
+    await enterFriends([], initialDraftPage(reopenedToken, retryText));
+    await showSearch(peerSearchLabel);
+    const staleSearch = await requestSearch('late protected search', peerId);
+    trigger();
+    await until(() => !searchDialog() && !draftEditor(), 'Privacy revoke retained a search modal or protected draft');
+    window.dispatchEvent(new Event('focus'));
+    staleSearch.resolve(searchPage([searchHit(peerId, 'f', 'Synthetic late private search result')]));
+    await delay(70);
+    check(!searchDialog() && !shown('Synthetic late private search result'), 'Privacy revoke allowed a late search result to reappear');
+  }
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   await runNavigationBadges();

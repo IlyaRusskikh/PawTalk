@@ -47,6 +47,198 @@ function fixture(t, overrides = {}) {
   };
 }
 
+function searchFixture(t, messages, peerPages) {
+  const setup = fixture(t);
+  const readHistory = t.mock.fn(async ({ peerId, cursor, limit }) => {
+    const remaining = (messages.get(peerId) ?? []).filter(row => {
+      if (cursor === null) return true;
+      if (cursor.phase === 'recent') return row.sequence === null || row.sequence < Number(cursor.before);
+      return row.sequence === null && (cursor.before === '' || row.messageId < cursor.before);
+    });
+    const items = remaining.slice(0, limit);
+    const last = items.at(-1);
+    const nextCursor = remaining.length <= limit ? null
+      : last.sequence === null ? { phase: 'legacy', before: last.messageId }
+        : { phase: 'recent', before: String(last.sequence).padStart(16, '0') };
+    return { items, nextCursor };
+  });
+  const listPeers = t.mock.fn(async ({ cursor, limit }) => {
+    assert.equal(limit, 1);
+    if (peerPages) return peerPages.get(cursor);
+    const peers = [...messages.keys()].sort().reverse().filter(peer => cursor === null || peer < cursor);
+    return { peers: peers.slice(0, 1), nextCursor: peers.length > 1 ? peers[0] : null };
+  });
+  setup.store.transaction = t.mock.fn(async callback => callback({
+    readIncomingHistory: readHistory,
+    listIncomingConversations: listPeers,
+  }));
+  t.after(() => setup.service.close());
+  return { ...setup, readHistory, listPeers };
+}
+
+test('local search matches normalized Russian and English literals in indexed and legacy history', async t => {
+  const longText = 'İ'.repeat(210) + '🐾'.repeat(30) + ' ПРИВЕТ A.B ' + '🐾'.repeat(230);
+  const messages = new Map([
+    [peerId, [
+      { ...item, text: longText, sequence: 4 },
+      { messageId: id('a'), text: 'CAFE\u0301 AxB', sequence: null },
+    ]],
+    [otherPeerId, [{ ...item, text: 'привет from another peer', sequence: 9 }]],
+  ]);
+  const setup = searchFixture(t, messages);
+  const search = query => setup.service.search({ peerId, cursor: null, query });
+  const russian = await search('  ПрИвЕт ');
+  assert.equal(russian.status, 'ready');
+  assert.equal(russian.items.length, 1);
+  const [match] = russian.items;
+  assert.deepEqual(match, { peerId, messageId: item.messageId, sequence: 4, text: match.text });
+  assert.match(match.text, /^….*ПРИВЕТ.*…$/u);
+  assert.ok(Array.from(match.text).length <= 202);
+  assert.doesNotMatch(match.text, /\p{Cs}/u);
+  assert.equal((await search('a.b')).items.length, 1, 'punctuation must match literally');
+  assert.deepEqual((await search('café')).items,
+    [{ peerId, messageId: id('a'), text: 'CAFÉ AxB', sequence: null }]);
+  assert.equal(setup.listPeers.mock.callCount(), 0);
+  assert.equal(setup.store.readIncomingHistory.mock.callCount(), 0, 'search reads through the authorized transaction');
+});
+
+test('local search bounds page work, continues after a no-match batch, and never skips capped results', async t => {
+  const rows = Array.from({ length: 107 }, (_, index) => ({
+    messageId: index.toString(16).padStart(64, '0'),
+    sequence: 107 - index, text: index < 80 ? 'no match' : 'NEEDLE ' + index,
+  }));
+  const setup = searchFixture(t, new Map([[peerId, rows]]));
+  const request = { peerId, query: 'needle', cursor: null };
+  const first = await setup.service.search(request);
+  assert.deepEqual(first, { status: 'ready', items: [], nextCursor: first.nextCursor });
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  assert.equal(setup.readHistory.mock.callCount(), 4);
+  const second = await setup.service.search({ ...request, query: ' NEEDLE ', cursor: first.nextCursor });
+  assert.equal(second.items.length, 20);
+  assert.match(second.nextCursor, /^[a-f0-9]{32}$/);
+  const last = await setup.service.search({ ...request, cursor: second.nextCursor });
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual([...second.items, ...last.items].map(row => row.messageId), rows.slice(80).map(row => row.messageId));
+  assert.equal(setup.store.transaction.mock.callCount(), 3);
+});
+
+test('global local search advances bounded empty peer pages, then searches all matching archive peers', async t => {
+  const rawCursors = [id('f'), 'f'.repeat(63) + '0', id('e'), 'e'.repeat(63) + '0'];
+  const peerPages = new Map([
+    ...rawCursors.map((cursor, index) => [rawCursors[index - 1] ?? null, { peers: [], nextCursor: cursor }]),
+    [rawCursors.at(-1), { peers: [otherPeerId], nextCursor: otherPeerId }],
+    [otherPeerId, { peers: [peerId], nextCursor: null }],
+  ]);
+  const setup = searchFixture(t, new Map([
+    [otherPeerId, [{ ...item, text: 'GLOBAL former friend', sequence: 1 }]],
+    [peerId, [{ messageId: id('a'), text: 'global legacy', sequence: null }]],
+  ]), peerPages);
+  const request = { peerId: null, query: 'global', cursor: null };
+  const empty = await setup.service.search(request);
+  assert.deepEqual(empty, { status: 'ready', items: [], nextCursor: empty.nextCursor });
+  assert.match(empty.nextCursor, /^[a-f0-9]{32}$/);
+  assert.equal(setup.listPeers.mock.callCount(), 4);
+  assert.equal(setup.readHistory.mock.callCount(), 0);
+  const results = await setup.service.search({ ...request, cursor: empty.nextCursor });
+  assert.deepEqual(results, {
+    status: 'ready', items: [
+      { peerId: otherPeerId, messageId: item.messageId, text: 'GLOBAL former friend', sequence: 1 },
+      { peerId, messageId: id('a'), text: 'global legacy', sequence: null },
+    ], nextCursor: null,
+  });
+});
+
+test('search continuation is opaque and bound to the normalized query, exact route scope, profile and epoch', async t => {
+  const setup = searchFixture(t, new Map([[peerId, Array.from({ length: 26 }, (_, index) => ({
+    ...item, sequence: 26 - index,
+  }))]]));
+  const request = { peerId, query: 'message', cursor: null };
+  const first = await setup.service.search(request);
+  const continued = { ...request, cursor: first.nextCursor };
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await setup.service.search({ ...continued, query: 'different' }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.search({ ...continued, peerId: null }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.search({ ...continued, peerId: otherPeerId }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.read({ peerId, cursor: first.nextCursor }), { status: 'invalid-request' });
+  await setup.service.invalidate();
+  assert.deepEqual(await setup.service.search(continued), { status: 'invalid-request' });
+  const reopened = await setup.service.search(request);
+  setup.changeProfile();
+  assert.deepEqual(await setup.service.search({ ...request, cursor: reopened.nextCursor }), { status: 'invalid-request' });
+});
+
+test('rotating bounded search cursors leaves an existing timeline cursor usable', async t => {
+  const setup = searchFixture(t, new Map([[peerId, Array.from({ length: 21 }, (_, index) => ({
+    ...item, sequence: 21 - index,
+  }))]]));
+  setup.store.readIncomingHistory.mock.mockImplementationOnce(async () => ({ items: [item], nextCursor: storageCursor }));
+  const timeline = await setup.service.read({ peerId });
+  assert.match(timeline.nextCursor, /^[a-f0-9]{32}$/);
+  const initial = { peerId, query: 'message', cursor: null };
+  const first = await setup.service.search(initial);
+  for (let index = 0; index < 128; index++) {
+    assert.match((await setup.service.search(initial)).nextCursor, /^[a-f0-9]{32}$/);
+  }
+  assert.deepEqual(await setup.service.search({ ...initial, cursor: first.nextCursor }), { status: 'invalid-request' });
+  assert.equal((await setup.service.read({ peerId, cursor: timeline.nextCursor })).status, 'ready');
+});
+
+test('invalid search inputs do not open protected storage', async t => {
+  const setup = searchFixture(t, new Map());
+  const input = { peerId: null, query: 'query', cursor: null };
+  for (const query of [null, '', '   ', '\ttext', 'text\n', '\ud800', '\u202e', 'x'.repeat(161)]) {
+    assert.deepEqual(await setup.service.search({ ...input, query }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await setup.service.search({ ...input, peerId: 'wrong' }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.search({ ...input, cursor: undefined }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.search({ ...input, profileId }), { status: 'invalid-request' });
+  assert.equal(setup.openStore.mock.callCount(), 0);
+});
+
+test('a revoked search returns no loaded snippet', { timeout: 3000 }, async t => {
+  const setup = searchFixture(t, new Map());
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  setup.readHistory.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await released.promise;
+    return { items: [item], nextCursor: null };
+  });
+  const pending = setup.service.search({ peerId, query: 'message', cursor: null });
+  await entered.promise;
+  const navigation = setup.service.read({ peerId });
+  setup.deny();
+  const invalidated = setup.service.invalidate();
+  released.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  assert.deepEqual(await navigation, { status: 'locked' });
+  await invalidated;
+});
+
+test('timeline navigation waits for one bounded search without delaying a second search request',
+  { timeout: 3000 }, async t => {
+    const setup = searchFixture(t, new Map());
+    const entered = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    setup.readHistory.mock.mockImplementationOnce(async () => {
+      entered.resolve();
+      await released.promise;
+      return { items: [item], nextCursor: null };
+    });
+    const request = { peerId, query: 'message', cursor: null };
+    const pending = setup.service.search(request);
+    await entered.promise;
+    const navigation = setup.service.read({ peerId });
+    try {
+      assert.deepEqual(await setup.service.search(request), { status: 'busy' });
+      assert.equal(setup.store.readIncomingHistory.mock.callCount(), 0);
+    } finally {
+      released.resolve();
+    }
+    assert.equal((await pending).status, 'ready');
+    assert.equal((await navigation).status, 'ready');
+  });
+
 test('permission revoked while opening closes the handle without reading history', { timeout: 3000 }, async t => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();

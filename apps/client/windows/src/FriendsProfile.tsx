@@ -32,7 +32,7 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
-    setFriendsContactFavorite, saveFriendsDraft,
+    setFriendsContactFavorite, saveFriendsDraft, searchFriendsHistory,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
@@ -44,7 +44,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage,
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
           markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite, saveDraft: saveFriendsDraft,
-          onClear: onFriendsHistoryCleared } : undefined,
+          search: searchFriendsHistory, onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
 }
@@ -63,7 +63,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const [attempt, setAttempt] = useState(0);
   const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
   const [inspectingContactCard, setInspectingContactCard] = useState(false);
-  const [conversationWrite, setConversationWrite] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
+  const [conversationOperation, setConversationOperation] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
   const createPending = useRef(false);
   const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
@@ -71,25 +71,29 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const restoreInspectFocus = useRef(false);
   const persistReadMark = history?.markRead;
   const persistFavorite = history?.setFavorite;
-  const runConversationWrite = useCallback(async <Result,>(write: () => Promise<Result>): Promise<Result> => {
+  const searchHistory = history?.search;
+  const runConversationOperation = useCallback(async <Result,>(operation: () => Promise<Result>): Promise<Result> => {
     // A navigation click can commit before the scheduled frame's other state updates.
-    flushSync(() => setConversationWrite('in-conversation'));
+    flushSync(() => setConversationOperation('in-conversation'));
     try {
-      return await write();
+      return await operation();
     } finally {
-      setConversationWrite('idle');
+      setConversationOperation('idle');
     }
   }, []);
   const markRead = useCallback(async (token: string) =>
-    persistReadMark ? runConversationWrite(() => persistReadMark(token)) : { status: 'unavailable' as const },
-  [persistReadMark, runConversationWrite]);
+    persistReadMark ? runConversationOperation(() => persistReadMark(token)) : { status: 'unavailable' as const },
+  [persistReadMark, runConversationOperation]);
   const setFavorite = useCallback(async (peerId: string, favorite: boolean) =>
-    persistFavorite ? runConversationWrite(() => persistFavorite(peerId, favorite)) : { status: 'unavailable' as const },
-  [persistFavorite, runConversationWrite]);
+    persistFavorite ? runConversationOperation(() => persistFavorite(peerId, favorite)) : { status: 'unavailable' as const },
+  [persistFavorite, runConversationOperation]);
+  const search = useCallback(async (peerId: string | null, query: string, cursor: string | null) =>
+    searchHistory ? runConversationOperation(() => searchHistory(peerId, query, cursor)) : { status: 'unavailable' as const },
+  [searchHistory, runConversationOperation]);
 
   useLayoutEffect(() => {
-    if (page !== 'friends' && conversationWrite === 'in-conversation') setConversationWrite('awaiting-navigation');
-  }, [page, conversationWrite]);
+    if (page !== 'friends' && conversationOperation === 'in-conversation') setConversationOperation('awaiting-navigation');
+  }, [page, conversationOperation]);
 
   useEffect(() => {
     let active = true;
@@ -150,8 +154,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }
 
   const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' : 'Друзья';
-  const waitForConversationWrite = (page === 'requests' && conversationWrite !== 'idle') ||
-    (page === 'friends' && conversationWrite === 'awaiting-navigation');
+  const waitForConversation = (page === 'requests' && conversationOperation !== 'idle') ||
+    (page === 'friends' && conversationOperation === 'awaiting-navigation');
 
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
     <h1 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t(title)}</h1>
@@ -204,13 +208,13 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
-    {state.status === 'ready' && waitForConversationWrite && <p role="status">{t('Загружаем список…')}</p>}
-    {state.status === 'ready' && !waitForConversationWrite && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
+    {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}
+    {state.status === 'ready' && !waitForConversation && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
       key={state.profileId + ':' + page} kind={page}
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}/>}
-    {state.status === 'ready' && !waitForConversationWrite && page === 'friends' && (history
+    {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
-        setFavorite={persistFavorite ? setFavorite : undefined}
+        setFavorite={persistFavorite ? setFavorite : undefined} search={searchHistory ? search : undefined}
         contacts={directory && { list: directory.contacts, onClear: directory.onClear }}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;

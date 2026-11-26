@@ -10,6 +10,11 @@ type FriendsHistoryPage = {
   items: { messageId: string; text: string; sequence: number | null }[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
+type FriendsHistorySearchPage = {
+  status: 'ready';
+  items: { peerId: string; messageId: string; sequence: number | null; text: string }[];
+  nextCursor: string | null;
+} | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
   alias?: string;
@@ -48,6 +53,7 @@ interface Window {
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
+    searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null): Promise<FriendsHistorySearchPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;
     resumeFriendsConversation?(): Promise<FriendsOpenConversationPage>;
     markFriendsConversationRead?(token: string): Promise<FriendsConversationReadResult>;

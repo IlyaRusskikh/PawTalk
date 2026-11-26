@@ -4,6 +4,7 @@ import historyService from '../electron/friends-history-service.cjs';
 
 const { registerFriendsHistoryIPC } = historyService;
 const channel = 'friends-history-read';
+const searchChannel = 'friends-history-search';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
@@ -25,6 +26,7 @@ const page = Object.freeze({
 function fixture(read = async () => page, mayReply = () => true) {
   const handlers = new Map();
   const reads = [];
+  const searches = [];
   const lists = [];
   const directories = [];
   const conversations = [];
@@ -90,13 +92,18 @@ function fixture(read = async () => page, mayReply = () => true) {
         reads.push(args);
         return read(...args);
       },
+      async search(...args) {
+        searches.push(args);
+        return { ...page, items: page.items.map(item => ({ ...item, peerId: request.peerId })) };
+      },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, listChannel, openChannel, resumeChannel, markChannel, draftChannel,
+  assert.deepEqual([...handlers.keys()], [channel, searchChannel, listChannel, openChannel, resumeChannel, markChannel, draftChannel,
     contactsChannel, aliasChannel, favoriteChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests,
+    event, reads, searches, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests,
+    search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     open: (...args) => Promise.resolve().then(() => handlers.get(openChannel)(event, ...args)),
@@ -116,6 +123,19 @@ test('the history handler forwards only its single request after authorizing the
   assert.deepEqual(await invoke(request), page);
   assert.deepEqual(reads, [[request]]);
   assert.deepEqual(checks, [true, true]);
+});
+
+test('search IPC accepts one request and guards its ready snippet results', async () => {
+  let allowed = true;
+  const { search, searches, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: null, query: 'private', cursor: null };
+  assert.deepEqual(await search(), { status: 'invalid-request' });
+  assert.deepEqual(await search(input, undefined), { status: 'invalid-request' });
+  assert.equal((await search(input)).items[0].peerId, request.peerId);
+  allowed = false;
+  assert.deepEqual(await search(input), { status: 'locked' });
+  assert.deepEqual(searches, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
 });
 
 test('missing or extra history arguments never reach the private history service', async () => {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor } from './FriendsDraftEditor';
+import { FriendsHistorySearch } from './FriendsHistorySearch';
 import { t } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
@@ -14,6 +15,7 @@ export type FriendsHistoryAccess = {
   setAlias?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactAlias']>;
   setFavorite?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactFavorite']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
+  search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -38,7 +40,7 @@ function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, saveDraft, initialize, onClear, contacts }: FriendsHistoryAccess & {
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, saveDraft, search, initialize, onClear, contacts }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
 }) {
   const [view, setView] = useState<View | null>(null);
@@ -47,19 +49,40 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [writingConversation, setWritingConversation] = useState(false);
   const [favoriteError, setFavoriteError] = useState(false);
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
+  const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [readingContacts, setReadingContacts] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const archive = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
   const aliasInput = useRef<HTMLInputElement>(null);
   const aliasTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreAliasFocus = useRef(false);
+  const searchTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreSearchFocus = useRef(false);
   const request = useRef(0);
   const pending = useRef(false);
   const writeInFlight = useRef(false);
+  const searchInFlight = useRef(false);
+  const directoryReads = useRef(0);
   const mounted = useRef(false);
   const id = useId();
   const screen = view?.kind;
   const editingAlias = aliasEditor !== null;
+  const searchOpen = searchDialog !== null;
+  const listContacts = contacts?.list;
+
+  const readContacts = useCallback(async (cursor: string | null): Promise<FriendsDirectoryPage> => {
+    if (!listContacts) return { status: 'unavailable' };
+    directoryReads.current++;
+    setReadingContacts(true);
+    try {
+      return await listContacts(cursor);
+    } finally {
+      directoryReads.current--;
+      if (mounted.current && directoryReads.current === 0) setReadingContacts(false);
+    }
+  }, [listContacts]);
 
   useLayoutEffect(() => {
     let active = true;
@@ -70,9 +93,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       restoreFocus.current = false;
       restoreAliasFocus.current = false;
       aliasTrigger.current = null;
+      restoreSearchFocus.current = false;
+      searchTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
       setFavoriteError(false);
+      setSearchDialog(null);
       setView(null);
     }
     function visibilityChanged() {
@@ -128,23 +154,34 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }, [editingAlias]);
 
+  useEffect(() => {
+    if (searchOpen) return;
+    if (restoreSearchFocus.current) searchTrigger.current?.focus();
+    restoreSearchFocus.current = false;
+    searchTrigger.current = null;
+  }, [searchOpen]);
+
   const close = useCallback(() => {
     request.current++;
     pending.current = false;
     restoreFocus.current = true;
     restoreAliasFocus.current = false;
+    restoreSearchFocus.current = false;
     setAliasEditor(null);
     setFavoriteError(false);
+    setSearchDialog(null);
     setView(null);
   }, []);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
+    if (!markRead || writingConversation || editingAlias || searchOpen || searching ||
+        view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const token = view.readToken;
     const current = request.current;
     const frame = requestAnimationFrame(async () => {
-      if (current !== request.current || pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
+      if (current !== request.current || pending.current || writeInFlight.current || searchInFlight.current ||
+          document.hidden || !document.hasFocus()) return;
       pending.current = true;
       writeInFlight.current = true;
       setWritingConversation(true);
@@ -164,10 +201,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [close, editingAlias, markRead, view, writingConversation]);
+  }, [close, editingAlias, markRead, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
-    if (pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
+    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++request.current;
     setView({ ...next, status: 'loading' });
@@ -239,6 +276,32 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     void load(listView('loading'));
   }
 
+  function openSearch(button: HTMLButtonElement, peerId: string | null) {
+    if (pending.current || writeInFlight.current || searchInFlight.current || directoryReads.current ||
+        document.hidden || !document.hasFocus()) return;
+    searchTrigger.current = button;
+    setSearchDialog({ peerId });
+  }
+
+  function closeSearch() {
+    restoreSearchFocus.current = true;
+    setSearchDialog(null);
+  }
+
+  const searchHistory: NonNullable<FriendsHistoryAccess['search']> = async (peerId, query, cursor) => {
+    if (!search || pending.current || writeInFlight.current || searchInFlight.current || directoryReads.current) {
+      return { status: 'busy' };
+    }
+    searchInFlight.current = true;
+    setSearching(true);
+    try {
+      return await search(peerId, query, cursor);
+    } finally {
+      searchInFlight.current = false;
+      if (mounted.current) setSearching(false);
+    }
+  };
+
   function closeAlias() {
     restoreAliasFocus.current = true;
     setAliasEditor(null);
@@ -246,7 +309,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function saveAlias(value: string | null) {
     if (!setAlias || !aliasEditor || view?.kind !== 'conversation' || view.status !== 'ready' ||
-        pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++request.current;
     setAliasEditor({ ...aliasEditor, status: 'saving' });
@@ -275,7 +338,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function toggleFavorite() {
     if (!setFavorite || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
-        pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     writeInFlight.current = true;
     const current = ++request.current;
@@ -307,17 +370,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const savingAlias = aliasEditor?.status === 'saving';
 
   return <>
-    {!view && contacts && writingConversation && <p role="status">{t('Загружаем список…')}</p>}
-    {!view && contacts && !writingConversation && <FriendsDirectory kind="friends" {...contacts}
+    {!view && contacts && (writingConversation || searching && !searchOpen) && <p role="status">{t('Загружаем список…')}</p>}
+    {!view && contacts && !writingConversation && (!searching || searchOpen) && <FriendsDirectory kind="friends"
+      list={readContacts} onClear={contacts.onClear}
       unreadOnly={markRead ? unreadOnly : undefined} onUnreadOnlyChange={markRead ? setUnreadOnly : undefined}
       onOpen={open && (peerId => void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' }))}/>}
     <div className="friends-conversations" ref={archive}>
       {screen !== 'conversation' && <Button type="button" aria-expanded={view !== null} aria-controls={view ? id : undefined}
-        aria-disabled={writingConversation || undefined}
+        aria-disabled={writingConversation || searching || undefined}
         onClick={() => {
           if (view) close();
           else showList();
         }}>{t('Личные диалоги')}</Button>}
+      {(!view || view.kind === 'list') && search && <Button type="button" className="friends-global-search"
+        aria-haspopup="dialog" aria-disabled={writingConversation || searching || readingContacts || view?.status === 'loading' || undefined}
+        onClick={event => openSearch(event.currentTarget, null)}>{t('Поиск по истории')}</Button>}
       {view && <section id={id} aria-labelledby={id + '-title'}>
         <h3 id={id + '-title'} ref={heading} tabIndex={-1}>
           {view.kind === 'conversation' && view.alias
@@ -328,13 +395,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.kind === 'history' && <Button type="button" aria-disabled={view.status === 'loading' || undefined}
             onClick={showList}>{t('Назад к диалогам')}</Button>}
           <Button type="button" onClick={close}>{t(view.kind === 'conversation' && contacts ? 'Друзья' : 'Закрыть')}</Button>
+          {view.kind !== 'list' && view.status === 'ready' && search &&
+            <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openSearch(event.currentTarget, view.peerId)}>{t('Поиск в диалоге')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setFavorite &&
-            <Button type="button" aria-disabled={writingConversation || undefined} onClick={() => void toggleFavorite()}>
+            <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void toggleFavorite()}>
               {t(view.favorite ? 'Убрать из избранного' : 'Добавить в избранное')}
             </Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setAlias &&
-            <Button type="button" aria-disabled={writingConversation || undefined} onClick={event => {
-              if (pending.current || writingConversation || writeInFlight.current) return;
+            <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={event => {
+              if (pending.current || writingConversation || writeInFlight.current || searchInFlight.current) return;
               aliasTrigger.current = event.currentTarget;
               setAliasEditor({ draft: view.alias ?? '', status: 'editing' });
             }}>{t('Изменить псевдоним')}</Button>}
@@ -373,7 +443,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.status === 'error' && <p role="status">{t('Локальная история недоступна.')}</p>}
         {view.status === 'error' && <Button type="button" onClick={() => void load(view)}>{t('Повторить')}</Button>}
         {view.status !== 'error' && view.cursor !== null &&
-          <Button type="button" aria-disabled={view.status === 'loading' || writingConversation || undefined}
+          <Button type="button" aria-disabled={view.status === 'loading' || writingConversation || searching || undefined}
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
           <FriendsDraftEditor key={view.peerId + ':' + view.draftToken} peerId={view.peerId} token={view.draftToken}
@@ -410,6 +480,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             </form>
           </Modal>}
       </section>}
+      {searchDialog && <FriendsHistorySearch peerId={searchDialog.peerId} search={searchHistory}
+        onClear={onClear} onClose={closeSearch} onUnavailable={close}/>}
     </div>
   </>;
 }
