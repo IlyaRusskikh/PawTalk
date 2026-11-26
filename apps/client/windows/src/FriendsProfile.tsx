@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
+import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsContactCardDialog } from './FriendsContactCardDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
@@ -14,6 +15,7 @@ function storageUnavailable(error: unknown) {
 
 type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
+  history?: FriendsHistoryAccess;
   create(): Promise<PublicFriendsIdentity>;
   copy?(profileId: string): Promise<void>;
   copyContactCard?(profileId: string): Promise<void>;
@@ -21,11 +23,14 @@ type FriendsProfileAccess = {
 };
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
-  const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard } = window.desktop ?? {};
+  const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
+    listFriendsConversations, readFriendsHistory, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity, copy: copyChatText,
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
+      history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
+        ? { list: listFriendsConversations, read: readFriendsHistory, onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
 }
@@ -33,7 +38,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
 type CopyTarget = 'id' | 'card';
 type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, headingRef }: FriendsProfileAccess & {
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, headingRef }: FriendsProfileAccess & {
   headingRef?: Ref<HTMLHeadingElement>;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
@@ -153,5 +158,6 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
+    {state.status === 'ready' && history && <FriendsConversations key={state.profileId} {...history}/>}
   </section>;
 }

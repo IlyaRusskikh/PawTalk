@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const chromium = process.env.PAWTALK_CHROMIUM_EXE;
+const appDirectory = fileURLToPath(new URL('../', import.meta.url));
+const fixturePath = '/friends-conversation-test.html';
+
+const fixture = `<!doctype html><html lang="ru"><head><meta charset="UTF-8"></head>
+<body><div id="root"></div><output id="test-result"></output>
+<script type="module">
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { HomeScreen } from '/src/HomeScreen.tsx';
+import { initializeLanguage } from '/src/i18n.ts';
+
+const profileId = 'a'.repeat(64);
+const peerId = 'b'.repeat(64);
+const secondPeer = 'c'.repeat(64);
+const listCursor = 'list-page-token';
+const historyCursor = 'history-page-token';
+const lists = [];
+const reads = [];
+const listeners = new Set();
+function deferred(queue, args) {
+  return new Promise(resolve => queue.push({ args, resolve }));
+}
+window.desktop = {
+  getLanguage: async () => 'ru',
+  getFriendsIdentity: async () => ({ profileId }),
+  createFriendsIdentity: () => { throw new Error('Unexpected profile creation'); },
+  listFriendsConversations: (...args) => deferred(lists,args),
+  readFriendsHistory: (...args) => deferred(reads,args),
+  onFriendsHistoryCleared(callback) {
+    listeners.add(callback);
+    return () => listeners.delete(callback);
+  },
+};
+const labels = { open:'Личные диалоги', more:'Показать ещё', back:'Назад к диалогам',
+  close:'Закрыть', retry:'Повторить' };
+const profile = () => document.querySelector('.home-friends-profile');
+const button = label => [...(profile()?.querySelectorAll('button') ?? [])]
+  .find(element => element.textContent.trim() === label && !element.disabled
+    && element.getAttribute('aria-disabled') !== 'true');
+const shown = text => (profile()?.textContent ?? '').includes(text);
+const ready = (peers, nextCursor = null) => ({ status:'ready', peers, nextCursor });
+const history = (id, text, nextCursor = null) => ({ status:'ready', nextCursor,
+  items: [{ messageId:id.repeat(64), text, sequence:1 }] });
+const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+async function until(probe, message) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const value = probe();
+    if (value) return value;
+    await delay(20);
+  }
+  throw new Error(message);
+}
+async function click(label) {
+  (await until(() => button(label), 'Missing button: ' + label)).click();
+}
+async function request(queue, index, args) {
+  const pending = await until(() => queue[index], 'Missing request at ' + index);
+  check(JSON.stringify(pending.args) === JSON.stringify(args), 'Unexpected request arguments at ' + index);
+  return pending;
+}
+async function openPeers(index, peers, cursor = null) {
+  await click(labels.open);
+  (await request(lists,index,[null])).resolve(ready(peers,cursor));
+}
+async function run() {
+  await initializeLanguage();
+  createRoot(document.getElementById('root')).render(createElement(HomeScreen, {
+    hosting:false, disabled:false,
+    onJoin() { throw new Error('Unexpected Community join'); },
+    onHost() { throw new Error('Unexpected Community host'); },
+  }));
+  await until(() => button(labels.open), 'Missing Friends entry');
+  check(lists.length === 0 && reads.length === 0, 'Home read secure history before selection');
+  const persisted = JSON.stringify(Object.entries(localStorage));
+
+  await openPeers(0,[peerId],listCursor);
+  await click(labels.more);
+  (await request(lists,1,[listCursor])).resolve(ready([secondPeer]));
+  await until(() => button(peerId) && button(secondPeer), 'IDs or prior list page lost');
+  await click(peerId);
+  (await request(reads,0,[peerId,null])).resolve({ status:'busy' });
+  await click(labels.retry);
+  (await request(reads,1,[peerId,null])).resolve(history('d','Synthetic newest message',historyCursor));
+  await until(() => shown('Synthetic newest message'), 'History did not mount');
+  await click(labels.more);
+  (await request(reads,2,[peerId,historyCursor])).resolve(history('e','Synthetic older message'));
+  await until(() => shown('Synthetic older message') && shown('Synthetic newest message'), 'History paging lost messages');
+  await click(labels.back);
+  (await request(lists,2,[null])).resolve(ready([peerId]));
+  await until(() => button(peerId) && !shown('Synthetic newest message'), 'Back did not return to private list');
+
+  await click(peerId);
+  (await request(reads,3,[peerId,null])).resolve(history('f','Synthetic visible before IPC clear'));
+  await until(() => shown('Synthetic visible before IPC clear'), 'Fixture did not mount sensitive text');
+  check(listeners.size === 1, 'Missing or duplicate history invalidation subscription');
+  for (const listener of listeners) listener();
+  await until(() => button(labels.open) && !shown('Synthetic visible before IPC clear'), 'IPC clear retained private text');
+
+  for (const [index, trigger] of [
+    [4,() => window.dispatchEvent(new Event('blur'))],
+    [5,() => {
+      Object.defineProperty(document,'visibilityState',{ configurable:true, value:'hidden' });
+      Object.defineProperty(document,'hidden',{ configurable:true, value:true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }],
+  ]) {
+    await openPeers(index-1,[secondPeer]);
+    await click(secondPeer);
+    const pending = await request(reads,index,[secondPeer,null]);
+    trigger();
+    await until(() => button(labels.open), 'Local clear did not close private history');
+    pending.resolve(history('f','Synthetic stale response'));
+    await delay(50);
+    check(!shown('Synthetic stale response'), 'Stale response appeared after local clear');
+    delete document.visibilityState;
+    delete document.hidden;
+  }
+
+  await openPeers(5,[peerId]);
+  await click(peerId);
+  const closedRead = await request(reads,6,[peerId,null]);
+  await click(labels.close);
+  await until(() => button(labels.open) === document.activeElement && !shown(peerId), 'Close retained the view or lost entry focus');
+  closedRead.resolve(history('f','Synthetic late closed response'));
+  await delay(50);
+  check(!shown('Synthetic late closed response') && button(labels.open)?.getAttribute('aria-expanded') === 'false',
+    'Late reply reopened the closed view');
+
+  await openPeers(6,[peerId]);
+  await click(peerId);
+  (await request(reads,7,[peerId,null])).resolve(history('d','Synthetic text before terminal failure',historyCursor));
+  await until(() => shown('Synthetic text before terminal failure'), 'Missing previously visible history before failure');
+  await click(labels.more);
+  (await request(reads,8,[peerId,historyCursor])).resolve({ status:'unavailable' });
+  await until(() => shown('Локальная история недоступна.') && !shown('Synthetic text before terminal failure')
+    && !shown(peerId), 'Terminal failure retained private data or lacked status');
+  await click(labels.retry);
+  (await request(lists,7,[null])).resolve(ready([]));
+  await until(() => shown('Сохранённых входящих сообщений пока нет.'), 'Retry did not restart the first list page');
+  check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
+}
+
+const result = document.getElementById('test-result');
+run().then(() => { result.textContent = 'FRIENDS_RENDERER_PASS'; }, error => {
+  result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
+});
+</script></body></html>`;
+
+test('Friends renderer only shows current list and addressed history while open', {
+  skip: chromium ? false : 'Set PAWTALK_CHROMIUM_EXE to an installed Chromium browser', timeout: 55_000,
+}, async () => {
+  const { createServer } = await import('vite');
+  const artifactDirectory = path.resolve(appDirectory, '../../../plans/friends-dm/renderer-probe');
+  await mkdir(artifactDirectory, { recursive: true });
+  const directory = await mkdtemp(path.join(artifactDirectory, 'friends-'));
+  assert.equal(path.dirname(directory), artifactDirectory);
+  const stdout = path.join(directory, 'dom.log');
+  const stderr = path.join(directory, 'browser.log');
+  const server = await createServer({
+    configFile: path.join(appDirectory, 'vite.config.ts'),
+    cacheDir: path.join(directory, 'vite-cache'),
+    server: { port: 0, strictPort: true, ws: false },
+    plugins: [{
+      name: 'friends-conversation-renderer-fixture',
+      configureServer(vite) {
+        vite.middlewares.use((request, response, next) => {
+          if (request.url !== fixturePath) return next();
+          vite.transformIndexHtml(fixturePath, fixture).then(html => {
+            response.setHeader('Content-Type', 'text/html; charset=utf-8');
+            response.end(html);
+          }).catch(next);
+        });
+      },
+    }],
+  });
+  let passed = false;
+  try {
+    await server.listen(0);
+    const { port } = server.httpServer.address();
+    const outputFile = openSync(stdout, 'w');
+    const errorFile = openSync(stderr, 'w');
+    let child;
+    try {
+      child = spawn(chromium, [
+        '--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
+        '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--no-proxy-server',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=25000',
+        `http://127.0.0.1:${port}${fixturePath}`,
+      ], { cwd: appDirectory, windowsHide: true, stdio: ['ignore', outputFile, errorFile] });
+    } finally {
+      closeSync(outputFile);
+      closeSync(errorFile);
+    }
+    const exit = await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => { child.kill(); reject(new Error(`Browser timed out: ${stderr}`)); }, 40_000);
+      child.once('error', error => { clearTimeout(deadline); reject(error); });
+      child.once('exit', code => { clearTimeout(deadline); resolve(code); });
+    });
+    assert.equal(exit, 0, `Chromium output: ${stderr}`);
+    const dom = await readFile(stdout, 'utf8');
+    const result = dom.match(/<output id="test-result">([^<]*)<\/output>/)?.[1];
+    assert.equal(result, 'FRIENDS_RENDERER_PASS', `Fixture DOM: ${stdout}`);
+    passed = true;
+  } finally {
+    await server.close();
+    if (passed) await rm(directory, { recursive: true, force: true, maxRetries: 4 });
+  }
+});

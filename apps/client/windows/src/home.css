@@ -53,6 +53,13 @@
 .home-friends-profile .ui-button { align-self: flex-start; }
 .home-friends-profile .ui-button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .home-friends-profile input { min-width: 0; font-family: monospace; }
+.friends-conversations { margin-top: 16px; }
+.friends-conversations-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.friends-conversations-peers, .friends-conversations-messages { display: grid; gap: 8px; }
+.friends-conversations-peers { padding: 0; list-style: none; }
+.friends-conversations-peer, .friends-conversations-peers button { overflow-wrap: anywhere; font-family: monospace; }
+.friends-conversations-peers button { max-width: 100%; white-space: normal; }
+.friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
 @keyframes home-signal { from { transform: scaleY(.65); } to { transform: scaleY(1); } }
 @keyframes home-invite { from { transform: rotate(-8deg); } to { transform: rotate(8deg); } }
 @media(max-width:1100px) { .home-hero { grid-template-columns: minmax(0,1fr) 170px; gap: 8px; } .home-art { transform: none; } .home-art-avatar { left: 10px; } .home-art-wave { right: 0; padding: 0 12px; gap: 4px; } .home-intro h1 { font-size: 34px; } .home-screen .home-action { padding: 22px 20px 18px; } }

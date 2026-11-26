@@ -190,9 +190,11 @@ The private Client store reads pages for one exact profile and peer. A qualified
 
 Pages return newer indexed messages in local commit order. Older unindexed rows use deterministic message ID order. A page of older records can advance its cursor with no results, because the scan has a fixed work limit and skips already indexed messages. A cursor keeps its direction as it moves from indexed to legacy records.
 
-The Windows Client's preload can request a page for a peer. Main resolves the active Friends profile and opens only an existing protected database with the fixed messenger addon. Replies carry message text, IDs, local order and an opaque cursor scoped to the profile and peer. They require the same authorized frame and active foreground epoch before delivery. Screen lock, suspend, foreground loss and main-frame navigation invalidate pending pages and cursors, close the store and notify the renderer to clear its view. The shipping package still needs native storage qualification, and the list still needs to be connected to the Friends view.
+The Windows Client's preload can request a page for a peer. Main resolves the active Friends profile and opens only an existing protected database with the fixed messenger addon. Replies carry message text, IDs, local order and an opaque cursor scoped to the profile and peer. They require the same authorized frame and active foreground epoch before delivery. Screen lock, suspend, foreground loss and main-frame navigation invalidate pending pages and cursors, close the store and notify the renderer to clear its view. The shipping package still needs native storage qualification.
 
 A separate protected operation lists the peer IDs with locally saved incoming messages for the active profile, including messages saved before history indexing. It scans a bounded number of sender ranges per page and returns an opaque cursor even when a scan advances without finding a matching sender. List cursors are scoped to the active profile and cannot be used to read a conversation. The result describes local history only. Friendship, current route and trust must be verified separately.
+
+From the active personal profile on Home, Direct conversations opens the local incoming list and lets the user read messages by peer. The view uses full peer IDs and loads pages on demand. Closing the view, receiving invalidation from main, hiding or blurring the window clears displayed pages and discards pending replies. The user explicitly reopens the view.
 
 ### Linux Manager DM Relay overview
 
