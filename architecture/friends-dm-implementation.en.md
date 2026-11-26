@@ -53,3 +53,11 @@ The grant store enforces explicit active-per-profile, delegated-per-issuer, life
 The local relay scheduler bounds handed-out leases and rotates among ready relay work. A shortened in-flight authorization cannot later regain time. The initial session policy follows [DEC-07](../agents/decisions/018-first-session-prekeys.en.md). Eligible one-time keys are required for new sessions; exhaustion leaves the message in the outbox without automatic last-resort negotiation. Runtime scope checks, authenticated route state, protected outbox and UX remain to be connected.
 
 Exact SQLCipher/OpenSSL passed standalone Windows x64 validation. A separate Windows Electron probe connected the exact libsignal package to that SQLCipher engine in a test helper. Its protocol transaction rolled back under a real SQL constraint error. The same ciphertext then committed authentication, ratchet, prekeys, inbox and receipt together; a subsequent normal reply decrypted. The test helper is not the intended installer integration. Native addon packaging, DPAPI handling for the database key, power loss, vector coverage and production dependency approvals remain separate.
+
+### Roster authority and private Manager snapshot
+
+DEC-10 approves a single roster writer for the prototype. A transfer approved by the Friends root names the current accepted revision and digest. The prototype tests valid transfer, an old writer after transfer, and quarantine for authenticated forks in either arrival order. Production distribution, durable checkpoints, validity periods and recovery without the latest roster still need decisions and evidence.
+
+The Linux Manager has a decoder for a bounded host snapshot. It checks the designated server, policy and runtime state, and aggregate limits, including external-profile and retained-grant usage. A versioned authenticated host channel, freshness checks, controls and UI still need integration.
+
+A Windows x64 experimental Node-API module loaded the exact SQLCipher and OpenSSL versions in Electron 45.2.1 and exited cleanly with explicit cleanup. The intended MSVC build and NSIS installer remain unverified. The upstream libsignal classical chain-key derivation test passed in an isolated Linux amd64 container. Coverage of the combined deterministic protocol transcript remains open.
