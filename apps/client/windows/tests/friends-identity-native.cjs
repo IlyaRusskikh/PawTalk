@@ -5,6 +5,7 @@ const path = require('node:path');
 const { app, safeStorage } = require('electron');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { verifyPrivateContactCard } = require('../electron/friends-contact-card.cjs');
 
 const workspace = process.env.PAWTALK_FRIENDS_IDENTITY_TEST_DIR;
 const phase = process.argv.at(-1);
@@ -52,6 +53,31 @@ async function test() {
     assert.deepEqual(await identity.get(), expected);
     assert.deepEqual(await identity.create(), expected);
     assert.equal(await credentials.load(communitySlot, { required: true }), communityMarker);
+  }
+  const profile = await identity.get();
+  const nowMs = 1_700_000_000_000;
+  const route = {
+    relayId: 'a'.repeat(64), generationId: 'synthetic-generation',
+    origin: 'https://relay-test.pawtalk.dev', tlsFingerprint: 'b'.repeat(64),
+  };
+  const result = await identity.issuePrivateContactCard({
+    expectedProfileId: profile.profileId, selectedRoutes: [route],
+    purpose: 'friend-request', expiresAtMs: nowMs + 1_000, maxLifetimeMs: 1_000, clock: () => nowMs,
+    readRouteDisclosure: (profileId, ids) => {
+      assert.deepEqual(ids, [route.relayId]);
+      return { profileId, observedAtMs: nowMs, routes: [
+        { route, disclose: true, use: true, validUntilMs: nowMs + 1_000 },
+      ] };
+    },
+  });
+  assert.equal(result.status, 'issued-card');
+  assert.equal(verifyPrivateContactCard({ card: result.card, expectedProfileId: profile.profileId,
+    pinnedRoot: profile.profileKey, nowMs, maxLifetimeMs: 1_000 }).status, 'verified-card');
+  const cardFile = path.join(workspace, 'expected-card.json');
+  if (phase === 'initialize') {
+    await fs.writeFile(cardFile, JSON.stringify(result.card), { flag: 'wx' });
+  } else {
+    assert.deepEqual(result.card, JSON.parse(await fs.readFile(cardFile, 'utf8')));
   }
   console.log('PASS native Friends identity ' + phase);
 }

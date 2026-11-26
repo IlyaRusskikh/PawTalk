@@ -2,7 +2,7 @@
 
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { verifyPrivateContactCard } = require('./friends-contact-card.cjs');
-const { friendsProfileIdForRoot } = require('./friends-identity.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const friendship = import('../../../../shared/dm-friendship.mjs');
 
 // Internal service boundary. Only the trusted transport or local signer may

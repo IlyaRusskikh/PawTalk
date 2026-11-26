@@ -1,6 +1,6 @@
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
-const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-identity.cjs');
+const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-root-public.cjs');
 
 const maxRequestLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);

@@ -92,3 +92,98 @@ test('a failed protected write reports failure and allows an explicit retry', as
   credentials.save = save;
   assert.deepEqual(await identity.create(), await identity.get());
 });
+
+const selectedRelay = {
+  relayId: '1'.repeat(64),
+  generationId: 'generation-one',
+  origin: 'https://relay-public.pawtalk.dev',
+  tlsFingerprint: 'a'.repeat(64),
+};
+
+test('the protected Friends root signs exactly the selected authorized route without exposing ambient data', async () => {
+  const require = createRequire(import.meta.url);
+  const { verifyPrivateContactCard } = require('../electron/friends-contact-card.cjs');
+  const credentials = credentialFixture();
+  const identity = new FriendsIdentity(credentials);
+  const { profileId, profileKey } = await identity.create();
+  const nowMs = 1_700_000_000_000;
+  const candidate = { ...selectedRelay };
+  const read = credentials.load.bind(credentials);
+  credentials.load = async (...args) => {
+    candidate.origin = 'https://changed-during-read.pawtalk.dev';
+    return read(...args);
+  };
+  let readCount = 0;
+  const result = await identity.issuePrivateContactCard({
+    expectedProfileId: profileId,
+    selectedRoutes: [candidate],
+    purpose: 'friend-request',
+    expiresAtMs: nowMs + 1000,
+    maxLifetimeMs: 2000,
+    clock: () => nowMs,
+    readRouteDisclosure(localProfileId, relayIds) {
+      ++readCount;
+      assert.equal(localProfileId, profileId);
+      assert.deepEqual(relayIds, [selectedRelay.relayId]);
+      return {
+        profileId, observedAtMs: nowMs - 1,
+        routes: [{ route: selectedRelay, disclose: true, use: true, validUntilMs: nowMs + 1000 }],
+        privateMemberships: ['must not be in exported card'],
+      };
+    },
+  });
+  assert.equal(readCount, 1);
+  assert.equal(result.status, 'issued-card');
+  assert.deepEqual(result.card.routes, [selectedRelay]);
+  assert.equal(result.card.profileRoot, profileKey);
+  assert.deepEqual(Object.keys(result.card).sort(),
+    ['expiresAtMs', 'issuedAtMs', 'profileId', 'profileRoot', 'purpose', 'routes', 'signature', 'version']);
+  assert.ok(Object.isFrozen(result.card.routes[0]));
+  const verified = verifyPrivateContactCard({
+    card: result.card, expectedProfileId: profileId, pinnedRoot: profileKey, nowMs, maxLifetimeMs: 2000,
+  });
+  assert.equal(verified.status, 'verified-card');
+  assert.deepEqual(verified.identity.routes, [selectedRelay]);
+  assert.deepEqual(credentials.writes, [slot]);
+});
+
+test('card issuance fails closed for missing identity or mismatch, stale route policy and substituted tuples', async () => {
+  const credentials = credentialFixture();
+  const identity = new FriendsIdentity(credentials);
+  const nowMs = 1_700_000_000_000;
+  const context = { expectedProfileId: '1'.repeat(64), selectedRoutes: [selectedRelay],
+    purpose: 'identity-only', expiresAtMs: nowMs + 100, maxLifetimeMs: 200, clock: () => nowMs };
+  assert.deepEqual(await identity.issuePrivateContactCard(context), { status: 'identity-required' });
+  assert.deepEqual(credentials.writes, []);
+  const { profileId } = await identity.create();
+  assert.deepEqual(await identity.issuePrivateContactCard(context), { status: 'identity-mismatch' });
+
+  const grant = { route: selectedRelay, disclose: true, use: true, validUntilMs: nowMs + 100 };
+  const snapshot = { profileId, observedAtMs: nowMs, routes: [grant] };
+  for (const rejected of [
+    undefined, Promise.resolve(snapshot),
+    { ...snapshot, profileId: context.expectedProfileId },
+    { ...snapshot, observedAtMs: nowMs + 1 },
+    { ...snapshot, routes: [] },
+    { ...snapshot, routes: [grant, grant] },
+    ...[
+      { disclose: false }, { use: false }, { validUntilMs: nowMs + 99 },
+      { route: { ...selectedRelay, generationId: 'replacement-generation' } },
+      { route: { ...selectedRelay, tlsFingerprint: 'b'.repeat(64) } },
+      { route: { ...selectedRelay, origin: 'https://replacement.pawtalk.dev' } },
+    ].map(change => ({ ...snapshot, routes: [{ ...grant, ...change }] })),
+  ]) {
+    assert.deepEqual(await identity.issuePrivateContactCard({
+      ...context, expectedProfileId: profileId, readRouteDisclosure: () => rejected,
+    }), { status: 'route-disclosure-denied' });
+  }
+  assert.deepEqual(await identity.issuePrivateContactCard({
+    ...context, expectedProfileId: profileId, selectedRoutes: [selectedRelay, selectedRelay],
+  }), { status: 'invalid-card-routes' });
+  assert.deepEqual(await identity.issuePrivateContactCard({
+    ...context, expectedProfileId: profileId, expiresAtMs: nowMs, readRouteDisclosure: () => snapshot,
+  }), { status: 'malformed-card' });
+  credentials.setAvailable(false);
+  await assert.rejects(identity.issuePrivateContactCard({ ...context, expectedProfileId: profileId }),
+    { code: 'SECURE_STORAGE_UNAVAILABLE' });
+});

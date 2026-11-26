@@ -2,7 +2,7 @@
 
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
-const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-identity.cjs');
+const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-root-public.cjs');
 
 const cardFields = ['version', 'profileId', 'profileRoot', 'issuedAtMs', 'expiresAtMs', 'purpose', 'routes', 'signature'];
 const routeFields = ['relayId', 'generationId', 'origin', 'tlsFingerprint'];
@@ -15,7 +15,7 @@ function hasShape(value, fields) {
     && Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 }
 
-function readRoutes(routes) {
+function readPrivateContactCardRoutes(routes) {
   if (!Array.isArray(routes) || routes.length > maxRoutes) return null;
   const relayIds = new Set();
   const origins = new Set();
@@ -40,6 +40,48 @@ function readRoutes(routes) {
   return Object.freeze(parsed);
 }
 
+function cardFrame({ version, profileId, profileRoot, issuedAtMs, expiresAtMs, purpose, routes }) {
+  return signatureFrame('pawtalk-friends-contact-card-prototype-v1', String(version), profileId, profileRoot,
+    String(issuedAtMs), String(expiresAtMs), purpose, String(routes.length),
+    ...routes.flatMap(route => [route.relayId, route.generationId, route.origin, route.tlsFingerprint]));
+}
+
+// Issuer-only. The adapter returns an already verified current local snapshot
+// synchronously. The calling operation serializes local disclosure changes
+// through signing. Route use still requires fresh remote authorization.
+function preparePrivateContactCard({
+  profileId, profileRoot, purpose, routes, expiresAtMs, maxLifetimeMs, clock, readRouteDisclosure,
+}) {
+  if (!['identity-only', 'friend-request'].includes(purpose)
+    || !time(maxLifetimeMs) || !time(expiresAtMs) || typeof clock !== 'function') {
+    return { status: 'malformed-card' };
+  }
+  const snapshot = routes.length > 0 && typeof readRouteDisclosure === 'function'
+    ? readRouteDisclosure(profileId, Object.freeze(routes.map(route => route.relayId))) : null;
+  const issuedAtMs = clock();
+  if (!time(issuedAtMs) || expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > maxLifetimeMs) {
+    return { status: 'malformed-card' };
+  }
+  if (routes.length > 0) {
+    if (snapshot?.profileId !== profileId || !time(snapshot.observedAtMs) || snapshot.observedAtMs > issuedAtMs
+      || !Array.isArray(snapshot.routes) || snapshot.routes.length !== routes.length) {
+      return { status: 'route-disclosure-denied' };
+    }
+    const byRelayId = new Map(snapshot.routes.map(entry => [entry?.route?.relayId, entry]));
+    for (const route of routes) {
+      const record = byRelayId.get(route.relayId);
+      if (record?.disclose !== true || record.use !== true || !time(record.validUntilMs)
+        || expiresAtMs > record.validUntilMs
+        || !routeFields.every(field => record.route[field] === route[field])) {
+        return { status: 'route-disclosure-denied' };
+      }
+    }
+  }
+
+  const card = Object.freeze({ version: 1, profileId, profileRoot, issuedAtMs, expiresAtMs, purpose, routes });
+  return { status: 'prepared-card', card, frame: cardFrame(card) };
+}
+
 // The signed public card is evidence of key possession and the profile's
 // route declarations. Live relay identity, use permission, quotas, code
 // revocation and delivery authority require independent transport checks.
@@ -60,14 +102,12 @@ function verifyPrivateContactCard(input) {
     return { status: 'card-identity-mismatch' };
   }
   if (pinnedRoot !== null && pinnedRoot !== profileRoot) return { status: 'pin-mismatch' };
-  const routes = readRoutes(card.routes);
+  const routes = readPrivateContactCardRoutes(card.routes);
   if (routes === null) return { status: 'invalid-card-routes' };
 
   const signatureBytes = Buffer.from(signature, 'base64url');
   if (signatureBytes.toString('base64url') !== signature) return { status: 'malformed-card' };
-  const frame = signatureFrame('pawtalk-friends-contact-card-prototype-v1', String(version), profileId, profileRoot,
-    String(issuedAtMs), String(expiresAtMs), purpose, String(routes.length),
-    ...routes.flatMap(route => [route.relayId, route.generationId, route.origin, route.tlsFingerprint]));
+  const frame = cardFrame({ version, profileId, profileRoot, issuedAtMs, expiresAtMs, purpose, routes });
   if (!verifyFriendsRootSignature(profileRoot, frame, signatureBytes)) return { status: 'invalid-card-signature' };
   if (nowMs < issuedAtMs) return { status: 'card-not-yet-valid' };
   if (nowMs >= expiresAtMs) return { status: 'card-expired' };
@@ -78,4 +118,4 @@ function verifyPrivateContactCard(input) {
   };
 }
 
-module.exports = { verifyPrivateContactCard };
+module.exports = { preparePrivateContactCard, readPrivateContactCardRoutes, verifyPrivateContactCard };
