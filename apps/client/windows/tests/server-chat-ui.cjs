@@ -132,8 +132,51 @@ app.whenReady().then(async()=>{
   await until("document.querySelector('[data-message-row=\"182\"] .member-message-text')?.textContent.includes('Edited now')&&!document.querySelector('.chat-inline-edit')",'inline edit committed');
   await run("document.querySelector('[data-message-row=\"182\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:180,clientY:140}))");
   await until("!!document.querySelector('.chat-message-menu')",'message context menu');await run("document.querySelector('.chat-message-menu button:nth-child(2)').click()");await until("window.copied==='Edited now'",'copy text');
+  await run(`(() => {
+    const membership = window.desktop.membership;
+    window.deleteRequests = [];
+    window.desktop.membership = (action, input) => {
+      if (action === 'message.delete') window.deleteRequests.push(input.messageId);
+      return membership(action, input);
+    };
+  })()`);
+  await run(`document.querySelector('[data-message-row="182"] .member-message-actions button:last-child').click()`);
+  await until("document.querySelector('dialog[open] .chat-delete-preview')?.textContent.includes('Edited now')",'ordinary toolbar delete opens a preview');
+  assert.deepEqual(await run('window.deleteRequests'),[],'opening the dialog does not request deletion');
+  await run("document.querySelector('dialog[open] .modal-actions button:first-child').click()");
+  await until(`!document.querySelector('dialog[open]') && !!document.querySelector('[data-message-row="182"]') &&
+    document.activeElement === document.querySelector('.member-composer textarea')`,'cancel preserves the row and returns focus to the composer');
+  assert.deepEqual(await run('window.deleteRequests'),[],'cancel does not request deletion');
   await run("document.querySelector('[data-message-row=\"182\"] .member-message-actions button:last-child').dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}))");await until("!document.querySelector('[data-message-row=\"182\"]')",'Shift delete skips confirmation');assert.equal(await run("!!document.querySelector('dialog[open]')"),false);assert.equal(await run("!!document.querySelector('.chat-jump')"),false,'deleting latest message does not show phantom newer history: '+JSON.stringify(await run("(()=>{const l=document.querySelector('.member-history');return{ids:[...document.querySelectorAll('[data-message-row]')].map(e=>e.dataset.messageRow),loaders:[...document.querySelectorAll('.chat-page-loader')].map(e=>e.textContent),scroll:[l.scrollTop,l.scrollHeight,l.clientHeight]}})()")));
   assert.equal(await run("!!document.querySelector('.member-message-actions')"),true,'quick actions retained');
+  assert.deepEqual(await run('window.deleteRequests'),[182],'toolbar Shift-delete issues one request');
+  const openDeleteMenu = async messageId => {
+    await run(`document.querySelector('[data-message-row="${messageId}"]').dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 180, clientY: 140 }))`);
+    await until("!!document.querySelector('.chat-message-menu .chat-menu-delete')",'delete action is available in the context menu');
+  };
+  await openDeleteMenu(181);
+  await run("document.querySelector('.chat-message-menu .chat-menu-delete').click()");
+  await until("document.querySelector('dialog[open] .chat-delete-preview')?.textContent.includes('Retry once')",'ordinary menu delete opens a preview');
+  assert.deepEqual(await run('window.deleteRequests'),[182],'menu deletion waits for confirmation');
+  await run("document.querySelector('dialog[open] .modal-actions .danger-button').click()");
+  await until(`!document.querySelector('[data-message-row="181"]') && !document.querySelector('dialog[open]')`,
+    'confirming deletes the selected message and closes the dialog');
+  assert.deepEqual(await run('window.deleteRequests'),[182,181],'confirmation issues one request for the selected message');
+
+  await run("window.select('other')");
+  await until("!!document.querySelector('.chat-empty-state')",'separate channel opens for context Shift-delete');
+  await set('.member-composer textarea','Delete from the context menu');
+  await enter();
+  await until("!!document.querySelector('[data-message-row] .member-message-actions')",'the separate channel message has settled in history');
+  const contextMessageId = await run("Number(document.querySelector('[data-message-row]').dataset.messageRow)");
+  await run('window.deleteRequests = []');
+  await openDeleteMenu(contextMessageId);
+  await run(`document.querySelector('.chat-message-menu .chat-menu-delete').dispatchEvent(
+    new MouseEvent('click', { bubbles: true, shiftKey: true }))`);
+  await until("!document.querySelector('[data-message-row]')",'Shift-delete from the context menu removes the row');
+  assert.equal(await run("!!document.querySelector('dialog[open]')"),false,'context Shift-delete skips confirmation');
+  assert.deepEqual(await run('window.deleteRequests'),[contextMessageId],'context Shift-delete issues one request');
   await openChat(language,'&unread=1');
   await until(`(()=>{
     const divider=document.querySelector('.chat-divider');

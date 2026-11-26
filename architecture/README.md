@@ -21,3 +21,5 @@ The authoritative detailed shapes remain [the server implementation](../apps/ser
 - [Development chat extensions](chat-features.en.md) — optional capabilities, encrypted avatars/polls, mention and activity metadata (development source).
 
 - [Connection audit](connection-audit.en.md) — event delivery, retained polling and verification limits.
+
+- [Friends and DM Relay](friends-dm-spec.en.md) · [Implementation ledger](friends-dm-implementation.en.md) · [Threat model](friends-dm-threat-model.en.md) — development specification and verification gates.

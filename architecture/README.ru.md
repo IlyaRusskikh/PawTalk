@@ -21,3 +21,5 @@
 - [Новые функции чата](chat-features.ru.md) — необязательные capabilities, шифрование аватаров/опросов, метаданные упоминаний и активности (исходный код).
 
 - [Аудит соединений](connection-audit.ru.md) — события, сохраненные опросы и границы проверки.
+
+- [Friends и DM Relay](friends-dm-spec.ru.md) · [Журнал реализации](friends-dm-implementation.ru.md) · [Модель угроз](friends-dm-threat-model.ru.md) — спецификация и этапы проверки в разработке.

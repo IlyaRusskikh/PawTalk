@@ -463,6 +463,14 @@ app.whenReady().then(async () => {
         await until("!!document.querySelector('.member-context [role=menuitem]')", 'A foreign message has a context menu');
         assert.equal(await run("[...document.querySelectorAll('.member-context button')].some(button => button.textContent === 'Delete message')"), false);
         await run("document.querySelector('.member-context').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))");
+        await run(`document.querySelector('.member-message-actions button[aria-label="Delete message"]').click()`);
+        await until("document.querySelector('dialog[open]')?.textContent.includes('will be deleted for everyone')",
+          'Ordinary message deletion opens confirmation');
+        assert.deepEqual(await run('window.protectedRemoved'), [], 'Opening confirmation does not request deletion');
+        await click('Cancel', 'dialog .modal-actions button');
+        await until(`!document.querySelector('dialog[open]') &&
+          document.querySelector('.member-history').textContent.includes('Edited in place')`, 'Cancelling preserves the selected message');
+        assert.deepEqual(await run('window.protectedRemoved'), [], 'Cancelling does not request deletion');
         await run("document.querySelector('.member-message-actions button[aria-label=\"Delete message\"]').dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}))");
         await until("!document.querySelector('.member-history').textContent.includes('Edited in place')", 'Shift-delete removes an ordinary message without confirmation');
         assert.equal(await run("!!document.querySelector('dialog')"), false);
@@ -804,6 +812,7 @@ app.whenReady().then(async () => {
         await click('save', '.chat-inline-edit button');
         await click('Delete', 'dialog .modal-actions button');
         await until('window.protectedRemoved.includes(2) && !document.querySelector(".chat-inline-edit")', 'Confirming deletes the attachment-only message');
+        assert.deepEqual(await run('window.protectedRemoved'), [2], 'Confirmation issues one request for the selected message');
       }
       await load('poll-result-window');
       await until("document.querySelector('.chat-reply-quote')?.title.includes('Protected poll result')", 'Result and quote are initially visible');

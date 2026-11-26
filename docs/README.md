@@ -19,3 +19,5 @@ Unless explicitly labelled “development source”, these guides describe **pub
 **Linux:** [Install](manager/linux/installation.en.md) · [First server](manager/linux/first-server.en.md) · [Operate](manager/linux/management.en.md) · [Maintenance](manager/linux/maintenance.en.md)
 
 [Changes](../changelog/README.md) · [Release notes](../releases/README.md) · [Security reporting](../SECURITY.md). **Do not post** full invitations, keys, server state, or private diagnostic data in issues.
+
+- [Future ideas](future-ideas.en.md) — historical proposals and deferred work.
