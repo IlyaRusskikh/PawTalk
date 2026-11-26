@@ -50,35 +50,42 @@ func (gate *relayAuthorityGate) dispatchFriendRequest(ctx context.Context, broke
 	}
 	return relaypolicy.DispatchPublishedFriendRequest(ctx, gate.authority.db, broker, delivery, gate.authority.scope,
 		gate.clock, delivery.target, func(ctx context.Context, ciphertext []byte, expires time.Time) error {
-			deadline, ok := ctx.Deadline()
-			if !ok {
-				return relaypolicy.ErrFriendRequestDeliveryDenied
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := conn.SetWriteDeadline(deadline); err != nil {
-				return err
-			}
-			interrupted := make(chan struct{})
-			stop := context.AfterFunc(ctx, func() {
-				_ = conn.SetWriteDeadline(time.Now())
-				close(interrupted)
+			return writeRelayTLSFrame(ctx, conn, priorWriteDeadline, func(writer io.Writer) error {
+				return send(ctx, writer, ciphertext, expires)
 			})
-			defer func() {
-				if !stop() {
-					<-interrupted
-				}
-				_ = conn.SetWriteDeadline(priorWriteDeadline)
-			}()
-			if err := send(ctx, struct{ io.Writer }{conn}, ciphertext, expires); err != nil {
-				// A partially written TLS frame cannot be replayed on this
-				// stream, and TLS permanently rejects writes after a timeout.
-				_ = conn.NetConn().Close()
-				return err
-			}
-			return nil
 		})
+}
+
+func writeRelayTLSFrame(ctx context.Context, conn *tls.Conn, priorWriteDeadline time.Time,
+	send func(io.Writer) error) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return relaypolicy.ErrFriendRequestDeliveryDenied
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+		_ = conn.SetWriteDeadline(priorWriteDeadline)
+	}()
+	if err := send(struct{ io.Writer }{conn}); err != nil {
+		// A partially written TLS frame cannot be replayed on this
+		// stream, and TLS permanently rejects writes after a timeout.
+		_ = conn.NetConn().Close()
+		return err
+	}
+	return nil
 }
 
 // One per dispatch. The final writer reads this observation only while the
@@ -120,22 +127,13 @@ func (delivery *relayFriendRequestDelivery) HoldDelivery(ctx context.Context, sc
 	if scope != gate.authority.scope || target != delivery.target {
 		return nil, nil, relaypolicy.ErrFriendRequestDeliveryDenied
 	}
-	fence := gate.runtime.store.relayEffectFence()
-	fence.Lock()
-	if err := ctx.Err(); err != nil {
-		fence.Unlock()
-		return nil, nil, err
-	}
-	_, observation, err := gate.observeCurrent(ctx)
+	bounded, observation, release, err := gate.holdCurrent(ctx)
 	if err != nil {
-		fence.Unlock()
 		return nil, nil, err
 	}
 	delivery.observation = &observation
-	bounded, cancel := context.WithDeadline(ctx, observation.deadline)
 	return bounded, func() {
-		cancel()
 		delivery.observation = nil
-		fence.Unlock()
+		release()
 	}, nil
 }

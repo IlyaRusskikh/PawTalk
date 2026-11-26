@@ -247,3 +247,65 @@ func TestRelayResetRollsBackAllDeletesIfNextGenesisCannotCommit(t *testing.T) {
 	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, old, nil)
 	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)
 }
+
+func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
+	for _, schema := range []string{"current", "pre-mailbox", "case-variant"} {
+		t.Run(schema, func(t *testing.T) {
+			fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+			ctx := t.Context()
+			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
+			if schema == "pre-mailbox" {
+				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE relay_device_mailbox"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mutation := func(ctx context.Context, tx *sql.Tx) error {
+					policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+					sender, recipient := strings.Repeat("1", 64), strings.Repeat("2", 64)
+					for _, grant := range []relaypolicy.GrantRequest{
+						{ID: "mailbox-sender", ProfileID: sender, Source: relaypolicy.OperatorGrant, ExpiresAt: fixture.now.Add(time.Hour)},
+						{ID: "mailbox-recipient", ProfileID: recipient, Source: relaypolicy.OperatorGrant, ExpiresAt: fixture.now.Add(time.Hour)},
+					} {
+						if err := relaypolicy.IssueGrant(ctx, tx, fixture.now, policy, grant); err != nil {
+							return err
+						}
+					}
+					_, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, fixture.previous.scope, fixture.now,
+						relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64, MaxReservedBytes: 64, MaxReservations: 1},
+						relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: relaypolicy.DeviceEnvelopeAddress{
+							DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: sender,
+								SenderDeviceID: strings.Repeat("3", 64), EnvelopeID: strings.Repeat("4", 64)},
+							RecipientID: recipient, RecipientDeviceID: strings.Repeat("5", 64)},
+							SenderGrantID: "mailbox-sender", RecipientGrantID: "mailbox-recipient",
+							ExpiresAt: fixture.now.Add(time.Minute), Ciphertext: []byte("fixture-only ciphertext")})
+					return err
+				}
+				head, err := fixture.previous.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := fixture.previous.commitPrepared(ctx, genesis, head, mutation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if schema == "case-variant" {
+				for _, sql := range []string{
+					"ALTER TABLE relay_device_mailbox RENAME TO legacy_mailbox",
+					"ALTER TABLE legacy_mailbox RENAME TO RELAY_DEVICE_MAILBOX",
+				} {
+					if _, err := fixture.store.db.ExecContext(ctx, sql); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := fixture.successor.resetGeneration(ctx, fixture.previous.scope, fixture.approved); err != nil {
+				t.Fatal(err)
+			}
+			expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, fixture.approved, nil)
+			var rows int
+			if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox").Scan(&rows); err != nil || rows != 0 {
+				t.Fatalf("reset retained old mailbox state: %d, %v", rows, err)
+			}
+		})
+	}
+}

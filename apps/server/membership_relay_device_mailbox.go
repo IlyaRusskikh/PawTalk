@@ -1,0 +1,243 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql"
+	"errors"
+	"io"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+var errRelayDirectRouteDenied = errors.New("direct Relay route denied")
+
+// The policy resolves an explicit current route for this exact sender and
+// addressed recipient. An active grant alone does not authorize arbitrary
+// peers. The result is checked with live grants and signed device rosters
+// in the same writer snapshot.
+type authorizeRelayDirectRoute func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
+	relaypolicy.DeviceEnvelopeAddress, time.Time) (relayDirectRouteWindow, error)
+
+type relayDirectRouteWindow struct {
+	RecipientGrantID string
+	ExpiresAt        time.Time
+}
+
+type relayDeviceBroker interface {
+	relaypolicy.FriendRequestBroker
+	relaypolicy.FriendRequestBrokerReader
+}
+
+type relayDeviceMailbox struct {
+	gate      *relayAuthorityGate
+	broker    relayDeviceBroker
+	limits    relaypolicy.FriendRequestQueueLimits
+	maxTTL    time.Duration // trusted operator policy
+	authorize authorizeRelayDirectRoute
+}
+
+type relayDeviceSubmission struct {
+	RecipientID, RecipientDeviceID string
+	EnvelopeID                     string
+	ExpiresAt                      time.Time
+	Ciphertext                     []byte
+}
+
+func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, address relaypolicy.DeviceEnvelopeAddress,
+	now time.Time) (relayDirectRouteWindow, error) {
+	scope := mailbox.gate.authority.scope
+	var rosterExpiry time.Time
+	for _, identity := range [][2]string{
+		{address.SenderID, address.SenderDeviceID},
+		{address.RecipientID, address.RecipientDeviceID},
+	} {
+		roster, err := loadRelayRoster(ctx, tx, scope, identity[0])
+		if err != nil || roster.quarantined || roster.proof.Record.ExpiresMS <= now.UnixMilli() {
+			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+		}
+		found := false
+		for _, entry := range roster.proof.Record.Devices {
+			if entry.DeviceID == identity[1] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+		}
+		expires := time.UnixMilli(roster.proof.Record.ExpiresMS)
+		if rosterExpiry.IsZero() || expires.Before(rosterExpiry) {
+			rosterExpiry = expires
+		}
+	}
+	window, err := mailbox.authorize(ctx, tx, scope, address, now)
+	if err != nil || window.RecipientGrantID == "" || !window.ExpiresAt.After(now) {
+		return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+	}
+	if rosterExpiry.Before(window.ExpiresAt) {
+		window.ExpiresAt = rosterExpiry
+	}
+	return window, nil
+}
+
+// submit commits metadata before an opaque packet can reach the broker.
+// The authenticated connection provides the sender identity. The gate holds
+// the same room fence used by grant/device revocation through broker I/O.
+func (mailbox relayDeviceMailbox) submit(ctx context.Context, conn *tls.Conn, credential string, input relayDeviceSubmission) (uint64, error) {
+	if mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || mailbox.maxTTL <= 0 {
+		return 0, errRelayDirectRouteDenied
+	}
+	binding, err := relayConnectionBinding(conn)
+	if err != nil {
+		return 0, err
+	}
+	gate := mailbox.gate
+	held, observation, release, err := gate.holdCurrent(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	var envelope relaypolicy.DeviceEnvelope
+	var publishUntil time.Time
+	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectSend)
+		if err != nil {
+			return err
+		}
+		now := gate.clock()
+		if !input.ExpiresAt.After(now) || input.ExpiresAt.After(now.Add(mailbox.maxTTL)) {
+			return relaypolicy.ErrDeviceEnvelopeUnavailable
+		}
+		address := relaypolicy.DeviceEnvelopeAddress{
+			DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: session.Claim.ProfileID,
+				SenderDeviceID: session.Claim.DeviceID, EnvelopeID: input.EnvelopeID},
+			RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
+		}
+		route, err := mailbox.checkRoute(ctx, tx, address, now)
+		if err != nil {
+			return err
+		}
+		envelope = relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: address,
+			SenderGrantID: session.GrantID, RecipientGrantID: route.RecipientGrantID,
+			ExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
+		publishUntil = earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt)
+		publishUntil = earlierRelayDeadline(publishUntil, input.ExpiresAt)
+		present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxTable)
+		if err != nil {
+			return err
+		}
+		if !present {
+			if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if _, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope); err != nil {
+			return err
+		}
+		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+	})
+	if err != nil {
+		return 0, err
+	}
+	publish, cancel := context.WithTimeout(held, publishUntil.Sub(gate.clock()))
+	defer cancel()
+	return relaypolicy.PublishDeviceEnvelope(publish, gate.authority.db, mailbox.broker, gate.authority.scope, gate.clock, envelope)
+}
+
+func earlierRelayDeadline(left, right time.Time) time.Time {
+	if right.Before(left) {
+		return right
+	}
+	return left
+}
+
+func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, binding [32]byte, credential string,
+	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, error) {
+	gate := mailbox.gate
+	session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectReceive)
+	if err != nil {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+	}
+	address := relaypolicy.DeviceEnvelopeAddress{DeviceEnvelopeKey: key, RecipientID: session.Claim.ProfileID,
+		RecipientDeviceID: session.Claim.DeviceID}
+	now := gate.clock()
+	record, err := relaypolicy.ReadDeviceEnvelope(ctx, tx, gate.authority.scope, now, address)
+	if err != nil {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+	}
+	route, err := mailbox.checkRoute(ctx, tx, address, now)
+	if err != nil || route.RecipientGrantID != record.RecipientGrantID || session.GrantID != record.RecipientGrantID {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, errRelayDirectRouteDenied
+	}
+	return record, earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt), nil
+}
+
+// dispatch derives the exact receiving device from TLS and checks current
+// authority again after broker I/O. A successful write leaves the envelope
+// queued for a separately authenticated device receipt.
+func (mailbox relayDeviceMailbox) dispatch(ctx context.Context, conn *tls.Conn, credential string, key relaypolicy.DeviceEnvelopeKey,
+	priorWriteDeadline time.Time, send func(context.Context, io.Writer, []byte, time.Time) error) error {
+	if mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || send == nil {
+		return errRelayDirectRouteDenied
+	}
+	if !priorWriteDeadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, priorWriteDeadline)
+		defer cancel()
+	}
+	binding, err := relayConnectionBinding(conn)
+	if err != nil {
+		return err
+	}
+	gate := mailbox.gate
+	var record relaypolicy.DeviceMailboxRecord
+	err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		record, _, err = mailbox.checkReceive(ctx, tx, binding, credential, key)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	ciphertext, err := relaypolicy.ReadPublishedDeviceEnvelope(ctx, mailbox.broker, gate.authority.scope, record)
+	if err != nil {
+		return err
+	}
+	held, observation, release, err := gate.holdCurrent(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var expires time.Time
+	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		current, sessionExpiry, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
+		if err != nil {
+			return err
+		}
+		if current != record {
+			return errRelayDirectRouteDenied
+		}
+		expires = sessionExpiry
+		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+	})
+	if err != nil {
+		return err
+	}
+	now := gate.clock()
+	handoff, cancel := context.WithTimeout(held, min(record.ExpiresAt.Sub(now), expires.Sub(now)))
+	defer cancel()
+	if err := writeRelayTLSFrame(handoff, conn, priorWriteDeadline, func(writer io.Writer) error {
+		return send(handoff, writer, ciphertext, record.ExpiresAt)
+	}); err != nil {
+		return err
+	}
+	return handoff.Err()
+}

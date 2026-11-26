@@ -177,6 +177,17 @@ func requirePristineRelayState(ctx context.Context, tx *sql.Tx) error {
 	if existingAuthority {
 		return errRelayServerAuthorityMismatch
 	}
+	// Older qualified databases can predate the additive device mailbox.
+	present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxTable)
+	if err != nil || !present {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM main.relay_device_mailbox)").Scan(&existingAuthority); err != nil {
+		return err
+	}
+	if existingAuthority {
+		return errRelayServerAuthorityMismatch
+	}
 	return nil
 }
 

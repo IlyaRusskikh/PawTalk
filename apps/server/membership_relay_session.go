@@ -28,10 +28,12 @@ type relayRequestScope uint8
 const (
 	relayRequestSubmit relayRequestScope = 1 << iota
 	relayRequestReceive
+	relayDirectSend
+	relayDirectReceive
 )
 
 func (scope relayRequestScope) valid() bool {
-	return scope != 0 && scope&^(relayRequestSubmit|relayRequestReceive) == 0
+	return scope != 0 && scope&^(relayRequestSubmit|relayRequestReceive|relayDirectSend|relayDirectReceive) == 0
 }
 
 type relaySessionClaim struct {

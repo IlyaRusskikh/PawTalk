@@ -309,7 +309,7 @@ func relayRosterSessionAuthority(policy authorizeRelayRosterPolicy) authorizeRel
 			return relaySessionAuthority{}, err
 		}
 		if window.Scope != scope || window.Head != claim.RosterHead || window.Allowed&required != required ||
-			window.ExpiresMS <= now.UnixMilli() || (required&relayRequestReceive != 0 && window.GrantID == "") {
+			window.ExpiresMS <= now.UnixMilli() || (required&(relayRequestReceive|relayDirectSend|relayDirectReceive) != 0 && window.GrantID == "") {
 			return relaySessionAuthority{}, errRelayRosterDenied
 		}
 		current, err := loadRelayRoster(ctx, tx, scope, claim.ProfileID)

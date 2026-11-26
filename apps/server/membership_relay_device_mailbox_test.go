@@ -1,0 +1,208 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fixture := newRelayRosterTestFixture(t)
+	now := fixture.now
+	clock := func() time.Time { return now }
+	sender := newTestMemberSigner(51)
+	recipient := newTestMemberSigner(52)
+	sibling := newTestMemberSigner(53).device
+	senderProof := signTestRelayRoster(t, sender.root, sender.device, verifiedRelayRoster{}, now)
+	recipientProof := signTestRelayRoster(t, recipient.root, recipient.device, verifiedRelayRoster{}, now, sibling)
+	senderRoster := verifiedTestRelayRoster(t, senderProof)
+	recipientRoster := verifiedTestRelayRoster(t, recipientProof)
+	scope := fixture.scope
+	authority := relayAuthorityDatabase{db: fixture.store.db, scope: scope, maxRows: 32}
+	genesis := testRelayAuthorityGenesis(t, fixture, authority)
+	mutation := func(ctx context.Context, tx *sql.Tx) error {
+		for _, entry := range []struct {
+			roster verifiedRelayRoster
+			proof  relayRosterProof
+			grant  string
+		}{{senderRoster, senderProof, "sender-grant"}, {recipientRoster, recipientProof, "recipient-grant"}} {
+			policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+			if err := relaypolicy.IssueGrant(ctx, tx, now, policy, relaypolicy.GrantRequest{
+				ID: entry.grant, ProfileID: entry.roster.profileID, Source: relaypolicy.OperatorGrant,
+				ExpiresAt: now.Add(time.Hour),
+			}); err != nil {
+				return err
+			}
+			decision, err := observeRelayRoster(ctx, tx, scope, entry.roster.profileID, now, 15*time.Minute,
+				4, entry.proof, func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+					return nil
+				})
+			if err != nil {
+				return err
+			}
+			if decision != relayRosterAccepted {
+				return errRelayRosterDenied
+			}
+		}
+		return nil
+	}
+	head, err := authority.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.commitPrepared(ctx, genesis, head, mutation); err != nil {
+		t.Fatal(err)
+	}
+	runtime := fixture.runtime(t, relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,
+		askedScope relaypolicy.FriendCodeScope, claim relaySessionClaim, _ relayRequestScope, at time.Time) (relayRosterSessionWindow, error) {
+		window := relayRosterSessionWindow{Scope: askedScope, Head: claim.RosterHead, ExpiresMS: at.Add(time.Minute).UnixMilli()}
+		switch claim.ProfileID {
+		case senderRoster.profileID:
+			window.GrantID, window.Allowed = "sender-grant", relayDirectSend|relayRequestSubmit
+		case recipientRoster.profileID:
+			window.GrantID, window.Allowed = "recipient-grant", relayDirectReceive
+		default:
+			return relayRosterSessionWindow{}, errRelayRosterDenied
+		}
+		return window, nil
+	}))
+	_, _, secret, _ := relayHostObservationFixture()
+	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef", secret: secret,
+		clock: clock, observe: func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+			if request.Head != head {
+				t.Fatal("wrong sealed queue authority")
+			}
+			return validRelayHostTestResponse(t, secret, request), nil
+		}}
+	broker := &relayFriendRequestTestBroker{}
+	allowed := true
+	routeExpiry := now.Add(time.Minute)
+	senderID := senderProof.Approval.WriterDevice
+	recipientID := recipientProof.Approval.WriterDevice
+	mailbox := relayDeviceMailbox{gate: gate, broker: broker, maxTTL: time.Minute,
+		limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
+		authorize: func(_ context.Context, _ membershipIdentityQuery, _ relaypolicy.FriendCodeScope,
+			address relaypolicy.DeviceEnvelopeAddress, _ time.Time) (relayDirectRouteWindow, error) {
+			if !allowed || address.SenderID != senderRoster.profileID || address.SenderDeviceID != senderID ||
+				address.RecipientID != recipientRoster.profileID || address.RecipientDeviceID != recipientID {
+				return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+			}
+			return relayDirectRouteWindow{RecipientGrantID: "recipient-grant", ExpiresAt: routeExpiry}, nil
+		}}
+
+	certificate, _, err := roomCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := sha256.Sum256(certificate.Certificate[0])
+	roots := x509.NewCertPool()
+	roots.AddCert(certificate.Leaf)
+	serverConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, SessionTicketsDisabled: true}
+	clientConfig := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "127.0.0.1",
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) != 1 || sha256.Sum256(state.PeerCertificates[0].Raw) != pin {
+				return errors.New("wrong test peer certificate")
+			}
+			return nil
+		}}
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	startSession := func(roster verifiedRelayRoster, key ed25519.PrivateKey, access relayRequestScope) (*tls.Conn, *tls.Conn, string) {
+		t.Helper()
+		server, client := relaySessionTransportConnections(t, ctx, listener, serverConfig, clientConfig)
+		binding, err := relayConnectionBinding(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenge, err := runtime.begin(relaySessionClaim{ProfileID: roster.profileID, RosterHead: roster.head,
+			DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)), Scopes: access}, binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := finishRelaySessionTestChallenge(t, runtime, fixture, challenge,
+			signRelaySessionTestChallenge(t, challenge, key), binding, nil)
+		return server, client, token
+	}
+	senderServer, _, senderToken := startSession(senderRoster, sender.device, relayDirectSend)
+	recipientServer, recipientClient, recipientToken := startSession(recipientRoster, recipient.device, relayDirectReceive)
+	siblingServer, _, siblingToken := startSession(recipientRoster, sibling, relayDirectReceive)
+	requestServer, _, requestToken := startSession(senderRoster, sender.device, relayRequestSubmit)
+	key := relaypolicy.DeviceEnvelopeKey{SenderID: senderRoster.profileID, SenderDeviceID: senderID, EnvelopeID: strings.Repeat("e", 64)}
+	packet := relayDeviceSubmission{RecipientID: recipientRoster.profileID, RecipientDeviceID: recipientID,
+		EnvelopeID: key.EnvelopeID, ExpiresAt: now.Add(time.Minute), Ciphertext: []byte("opaque queued packet")}
+	if _, err := mailbox.submit(ctx, requestServer, requestToken, packet); !errors.Is(err, errRelaySessionDenied) || broker.record != nil {
+		t.Fatalf("request-only token was allowed to submit a direct packet: %v", err)
+	}
+	tooLong := packet
+	tooLong.ExpiresAt = now.Add(time.Minute + time.Millisecond)
+	if _, err := mailbox.submit(ctx, senderServer, senderToken, tooLong); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) || broker.record != nil {
+		t.Fatalf("packet bypassed the trusted queue lifetime: %v", err)
+	}
+	for range 2 {
+		if sequence, err := mailbox.submit(ctx, senderServer, senderToken, packet); err != nil || sequence != 41 {
+			t.Fatalf("canonical send or retry: sequence %d, error %v", sequence, err)
+		}
+	}
+	readdressed := packet
+	readdressed.RecipientDeviceID = publicKeyID(sibling.Public().(ed25519.PublicKey))
+	if _, err := mailbox.submit(ctx, senderServer, senderToken, readdressed); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("route authorization allowed another device: %v", err)
+	}
+	unexpected := func(context.Context, io.Writer, []byte, time.Time) error {
+		t.Fatal("denied device reached the transport")
+		return nil
+	}
+	if err := mailbox.dispatch(ctx, siblingServer, siblingToken, key, time.Time{}, unexpected); err == nil || broker.gets != 0 {
+		t.Fatalf("a different device of the same Friends profile accessed the broker: %v (%d reads)", err, broker.gets)
+	}
+	broker.before = func() { allowed = false }
+	if err := mailbox.dispatch(ctx, recipientServer, recipientToken, key, time.Time{}, unexpected); !errors.Is(err, errRelayDirectRouteDenied) || broker.gets != 1 {
+		t.Fatalf("lost route allowed delivery after broker read: %v (%d reads)", err, broker.gets)
+	}
+	allowed = true
+	broker.before = nil
+	routeExpiry = now.Add(time.Second)
+	if err := mailbox.dispatch(ctx, recipientServer, recipientToken, key, time.Time{},
+		func(handoff context.Context, writer io.Writer, ciphertext []byte, deadline time.Time) error {
+			cutoff, ok := handoff.Deadline()
+			if !ok || time.Until(cutoff) > time.Second {
+				t.Fatal("handoff exceeded the verified route window")
+			}
+			if !deadline.Equal(packet.ExpiresAt) {
+				t.Fatal("transport did not carry original envelope expiry")
+			}
+			_, err := writer.Write(ciphertext)
+			return err
+		}); err != nil {
+		t.Fatal(err)
+	}
+	deadline, _ := ctx.Deadline()
+	if err := recipientClient.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	received := make([]byte, len(packet.Ciphertext))
+	if _, err := io.ReadFull(recipientClient, received); err != nil || !bytes.Equal(received, packet.Ciphertext) {
+		t.Fatalf("recipient TLS did not receive the exact opaque bytes: %v", err)
+	}
+	var queued int
+	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox").Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("transport modified the unsettled queue: %d, %v", queued, err)
+	}
+}

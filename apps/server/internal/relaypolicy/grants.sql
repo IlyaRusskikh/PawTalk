@@ -117,3 +117,20 @@ CREATE TABLE IF NOT EXISTS relay_server_authority (
     operation TEXT NOT NULL,
     digest TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    recipient_device_id TEXT NOT NULL,
+    sender_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    recipient_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    ciphertext_bytes INTEGER NOT NULL CHECK (ciphertext_bytes > 0),
+    ciphertext_digest BLOB NOT NULL CHECK (length(ciphertext_digest) = 32),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    broker_sequence INTEGER CHECK (broker_sequence > 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+) STRICT;

@@ -1,0 +1,183 @@
+package relaypolicy
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+var (
+	ErrDeviceEnvelopeUnavailable = errors.New("device envelope unavailable")
+	ErrDeviceEnvelopeConflict    = errors.New("device envelope identifier already used")
+	ErrDeviceMailboxFull         = errors.New("device mailbox reservation limit reached")
+	ErrDeviceMailboxJournal      = errors.New("device mailbox journal is inconsistent")
+)
+
+type DeviceEnvelopeKey struct {
+	SenderID       string
+	SenderDeviceID string
+	EnvelopeID     string
+}
+
+type DeviceEnvelopeAddress struct {
+	DeviceEnvelopeKey
+	RecipientID       string
+	RecipientDeviceID string
+}
+
+func (address DeviceEnvelopeAddress) valid() bool {
+	return validGrantID(address.SenderID) && validGrantID(address.SenderDeviceID) && validGrantID(address.EnvelopeID) &&
+		validGrantID(address.RecipientID) && validGrantID(address.RecipientDeviceID)
+}
+
+type DeviceEnvelope struct {
+	DeviceEnvelopeAddress
+	SenderGrantID    string
+	RecipientGrantID string
+	ExpiresAt        time.Time
+	Ciphertext       []byte
+}
+
+type DeviceMailboxRecord struct {
+	DeviceEnvelopeAddress
+	SenderGrantID    string
+	RecipientGrantID string
+	ExpiresAt        time.Time
+	CiphertextBytes  int64
+	CiphertextDigest [sha256.Size]byte
+	Sequence         uint64
+}
+
+// ReserveDeviceEnvelope requires an immediate writer transaction. The caller
+// authenticates the devices and scope and supplies an already bounded absolute
+// deadline. Commit the reservation before sending ciphertext to the broker.
+func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	limits FriendRequestQueueLimits, envelope DeviceEnvelope) (DeviceMailboxRecord, error) {
+	size := int64(len(envelope.Ciphertext))
+	nowMS, expiryMS := now.UnixMilli(), envelope.ExpiresAt.UnixMilli()
+	if tx == nil || !scope.valid() || !envelope.DeviceEnvelopeAddress.valid() || nowMS <= 0 || expiryMS <= nowMS ||
+		!validGrantID(envelope.SenderGrantID) || !validGrantID(envelope.RecipientGrantID) ||
+		size <= 0 || limits.MaxEnvelopeBytes <= 0 || limits.MaxReservedBytes <= 0 || limits.MaxReservations <= 0 {
+		return DeviceMailboxRecord{}, ErrDeviceEnvelopeUnavailable
+	}
+	if size > limits.MaxEnvelopeBytes {
+		return DeviceMailboxRecord{}, ErrDeviceMailboxFull
+	}
+	record := DeviceMailboxRecord{
+		DeviceEnvelopeAddress: envelope.DeviceEnvelopeAddress,
+		SenderGrantID:         envelope.SenderGrantID, RecipientGrantID: envelope.RecipientGrantID,
+		ExpiresAt: time.UnixMilli(expiryMS).UTC(), CiphertextBytes: size, CiphertextDigest: sha256.Sum256(envelope.Ciphertext),
+	}
+	if err := checkDeviceMailboxGrants(ctx, tx, nowMS, record); err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	existing, err := lookupDeviceEnvelope(ctx, tx, scope, DeviceEnvelopeAddress{DeviceEnvelopeKey: envelope.DeviceEnvelopeKey})
+	if err == nil {
+		record.Sequence = existing.Sequence
+		if existing != record {
+			return DeviceMailboxRecord{}, ErrDeviceEnvelopeConflict
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return DeviceMailboxRecord{}, err
+	}
+
+	// Keep expired or unpublished reservations charged until a reconciler can
+	// establish that no broker bytes remain deliverable.
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO relay_device_mailbox
+			(relay_id, generation_id, sender_id, sender_device_id, envelope_id, recipient_id,
+			 recipient_device_id, sender_grant_id, recipient_grant_id, ciphertext_bytes, ciphertext_digest, expires_at_ms)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE (SELECT COUNT(*) FROM relay_device_mailbox WHERE relay_id = ? AND generation_id = ?) < ?
+		  AND (SELECT COALESCE(SUM(ciphertext_bytes), 0) FROM relay_device_mailbox
+		       WHERE relay_id = ? AND generation_id = ?) <= ?`,
+		scope.RelayID, scope.GenerationID, record.SenderID, record.SenderDeviceID, record.EnvelopeID, record.RecipientID,
+		record.RecipientDeviceID, record.SenderGrantID, record.RecipientGrantID, size, record.CiphertextDigest[:], expiryMS,
+		scope.RelayID, scope.GenerationID, limits.MaxReservations,
+		scope.RelayID, scope.GenerationID, limits.MaxReservedBytes-size)
+	if err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	if inserted != 1 {
+		return DeviceMailboxRecord{}, ErrDeviceMailboxFull
+	}
+	return record, nil
+}
+
+// ReadDeviceEnvelope uses the caller's authenticated device address and
+// current Relay scope. A reservation with sequence zero is still unpublished.
+func ReadDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	address DeviceEnvelopeAddress) (DeviceMailboxRecord, error) {
+	nowMS := now.UnixMilli()
+	if tx == nil || !scope.valid() || !address.valid() || nowMS <= 0 {
+		return DeviceMailboxRecord{}, ErrDeviceEnvelopeUnavailable
+	}
+	record, err := lookupDeviceEnvelope(ctx, tx, scope, address)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeviceMailboxRecord{}, ErrDeviceEnvelopeUnavailable
+	}
+	if err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	if err := checkDeviceMailboxGrants(ctx, tx, nowMS, record); err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	return record, nil
+}
+
+// An empty recipient is allowed only for the authenticated sender's replay
+// lookup. Reads for delivery filter both recipient IDs in the SQL predicate.
+func lookupDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	address DeviceEnvelopeAddress) (DeviceMailboxRecord, error) {
+	record := DeviceMailboxRecord{DeviceEnvelopeAddress: DeviceEnvelopeAddress{DeviceEnvelopeKey: address.DeviceEnvelopeKey}}
+	var digest []byte
+	var expiry, sequence int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT recipient_id, recipient_device_id, sender_grant_id, recipient_grant_id, ciphertext_bytes,
+		       ciphertext_digest, expires_at_ms, COALESCE(broker_sequence, 0)
+		FROM relay_device_mailbox
+		WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?
+		  AND (? = '' OR (recipient_id = ? AND recipient_device_id = ?))`,
+		scope.RelayID, scope.GenerationID, address.SenderID, address.SenderDeviceID, address.EnvelopeID,
+		address.RecipientID, address.RecipientID, address.RecipientDeviceID).Scan(
+		&record.RecipientID, &record.RecipientDeviceID, &record.SenderGrantID, &record.RecipientGrantID,
+		&record.CiphertextBytes, &digest, &expiry, &sequence)
+	if err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	if !record.DeviceEnvelopeAddress.valid() || !validGrantID(record.SenderGrantID) || !validGrantID(record.RecipientGrantID) ||
+		record.CiphertextBytes <= 0 || len(digest) != sha256.Size || expiry <= 0 || sequence < 0 {
+		return DeviceMailboxRecord{}, ErrDeviceMailboxJournal
+	}
+	record.CiphertextDigest = [sha256.Size]byte(digest)
+	record.ExpiresAt = time.UnixMilli(expiry).UTC()
+	record.Sequence = uint64(sequence)
+	return record, nil
+}
+
+func checkDeviceMailboxGrants(ctx context.Context, tx *sql.Tx, nowMS int64, record DeviceMailboxRecord) error {
+	expiry := record.ExpiresAt.UnixMilli()
+	if expiry <= nowMS {
+		return ErrDeviceEnvelopeUnavailable
+	}
+	for _, basis := range [2]struct{ profile, grant string }{
+		{record.SenderID, record.SenderGrantID}, {record.RecipientID, record.RecipientGrantID},
+	} {
+		limit, err := ActiveGrantExpiry(ctx, tx, nowMS, basis.profile, basis.grant)
+		if errors.Is(err, ErrGrantNotFound) || (err == nil && expiry > limit) {
+			return ErrDeviceEnvelopeUnavailable
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

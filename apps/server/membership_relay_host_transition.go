@@ -133,6 +133,30 @@ func (gate *relayAuthorityGate) authorityTransaction(ctx context.Context, work r
 	return tx.Commit()
 }
 
+// holdCurrent bounds the protected effect to the fresh host proof. The
+// caller releases the room fence only after all protected activity stops.
+func (gate *relayAuthorityGate) holdCurrent(ctx context.Context) (context.Context, verifiedRelayHostObservation, func(), error) {
+	if gate == nil || gate.runtime == nil {
+		return nil, verifiedRelayHostObservation{}, nil, errRelayHostObservationDenied
+	}
+	fence := gate.runtime.store.relayEffectFence()
+	fence.Lock()
+	if err := ctx.Err(); err != nil {
+		fence.Unlock()
+		return nil, verifiedRelayHostObservation{}, nil, err
+	}
+	_, observation, err := gate.observeCurrent(ctx)
+	if err != nil {
+		fence.Unlock()
+		return nil, verifiedRelayHostObservation{}, nil, err
+	}
+	bounded, cancel := context.WithDeadline(ctx, observation.deadline)
+	return bounded, observation, func() {
+		cancel()
+		fence.Unlock()
+	}, nil
+}
+
 func (gate *relayAuthorityGate) withCurrent(ctx context.Context, work relayAuthorityMutation) error {
 	if work == nil || gate.runtime == nil {
 		return errRelayHostObservationDenied
