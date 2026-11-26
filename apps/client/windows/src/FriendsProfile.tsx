@@ -87,8 +87,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const setFavorite = useCallback(async (peerId: string, favorite: boolean) =>
     persistFavorite ? runConversationOperation(() => persistFavorite(peerId, favorite)) : { status: 'unavailable' as const },
   [persistFavorite, runConversationOperation]);
-  const search = useCallback(async (peerId: string | null, query: string, cursor: string | null) =>
-    searchHistory ? runConversationOperation(() => searchHistory(peerId, query, cursor)) : { status: 'unavailable' as const },
+  const search = useCallback<NonNullable<FriendsHistoryAccess['search']>>(async (...args) =>
+    searchHistory ? runConversationOperation(() => searchHistory(...args)) : { status: 'unavailable' },
   [searchHistory, runConversationOperation]);
 
   useLayoutEffect(() => {

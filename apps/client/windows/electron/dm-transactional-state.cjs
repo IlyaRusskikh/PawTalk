@@ -8,6 +8,7 @@ const maxTextBytes = 64 * 1024;
 const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const historyPageLimit = 40;
+const maxDateMs = 8_640_000_000_000_000;
 const hexId = /^[a-f0-9]{64}$/;
 
 function identifier(value) {
@@ -43,7 +44,8 @@ function inboxKeys({ recipientProfileId, senderProfileId }) {
   const pair = recipientProfileId + '.' + senderProfileId;
   return { head: 'history-head.' + pair, recent: 'history.' + pair + '.', order: 'history-order.' + pair + '.',
     legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair,
-    activityHead: 'history-activity-head.' + recipientProfileId, activity: 'history-activity.' + pair };
+    activityHead: 'history-activity-head.' + recipientProfileId, activity: 'history-activity.' + pair,
+    receivedAt: 'history-received-at.' + pair + '.' };
 }
 
 function sequenceNumber(value) {
@@ -197,14 +199,21 @@ function openTransaction(connection, profileId) {
             await connection.put(history.order + messageId, order, true);
             await connection.put(history.head, order, false);
             await advanceActivity(history);
+            const receivedAtMs = Date.now();
+            if (Number.isSafeInteger(receivedAtMs) && receivedAtMs > 0 && receivedAtMs <= maxDateMs) {
+              const timestamp = Buffer.alloc(8);
+              timestamp.writeBigUInt64BE(BigInt(receivedAtMs));
+              await connection.put(history.receivedAt + messageId, timestamp, true);
+            }
           }
         }
         await connection.put(key, record, true);
       });
     },
-    readIncomingHistory({ profileId: owner, peerId, cursor = null, limit = 25 }) {
+    readIncomingHistory({ profileId: owner, peerId, cursor = null, limit = 25, includeReceivedAt = false }) {
       if (!hasInboxHistory || identifier(owner) !== profileId) throw new Error('DM inbox history unavailable');
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM history page size');
+      if (typeof includeReceivedAt !== 'boolean') throw new TypeError('Invalid DM history date option');
       const scope = { senderProfileId: identifier(peerId), recipientProfileId: owner };
       const history = inboxKeys(scope);
       const { phase, before } = historyCursor(cursor);
@@ -220,7 +229,13 @@ function openTransaction(connection, profileId) {
             if (content === null || order === null || sequence !== sequenceNumber(order.readBigUInt64BE())) {
               throw new Error('Invalid DM history reference');
             }
-            items.push({ messageId, text: historyText(content), sequence });
+            const item = { messageId, text: historyText(content), sequence };
+            if (includeReceivedAt) {
+              const receivedAtMs = await readSequence(history.receivedAt + messageId);
+              if (receivedAtMs > maxDateMs) throw new Error('Invalid DM history date');
+              if (receivedAtMs > 0) item.receivedAtMs = receivedAtMs;
+            }
+            items.push(item);
           }
           if (recent.length > limit) return { items, nextCursor: { phase: 'recent', before: recent[limit - 1][0] } };
         }
@@ -410,12 +425,12 @@ class DMTransactionalState {
   }
 
   readIncomingHistory(query) {
-    const { profileId, peerId, cursor, limit } = query;
+    const { profileId, peerId, cursor, limit, includeReceivedAt } = query;
     if (this.#profileId === null || profileId !== this.#profileId) {
       return Promise.reject(new Error('DM inbox history unavailable'));
     }
     const boundCursor = cursor == null ? cursor : { phase: cursor.phase, before: cursor.before };
-    return this.transaction(tx => tx.readIncomingHistory({ profileId, peerId, cursor: boundCursor, limit }));
+    return this.transaction(tx => tx.readIncomingHistory({ profileId, peerId, cursor: boundCursor, limit, includeReceivedAt }));
   }
 
   listIncomingConversations({ profileId, cursor, limit }) {

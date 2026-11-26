@@ -1,11 +1,25 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
-import { t } from './i18n';
+import { t, useLanguage } from './i18n';
 
 type SearchHistory = NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
 type SearchResults = Extract<Awaited<ReturnType<SearchHistory>>, { status: 'ready' }>;
 const queryLimit = 160;
+
+function localDateStart(value: string, nextDay = false): number | null {
+  if (!value) return null;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(0);
+  date.setHours(0, 0, 0, 0);
+  date.setFullYear(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return NaN;
+  if (nextDay) {
+    date.setDate(date.getDate() + 1);
+    date.setHours(0, 0, 0, 0);
+  }
+  return date.getTime();
+}
 
 export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnavailable }: {
   peerId: string | null;
@@ -15,6 +29,10 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   onUnavailable(): void;
 }) {
   const [query, setQuery] = useState('');
+  const [sender, setSender] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [linksOnly, setLinksOnly] = useState(false);
   const [results, setResults] = useState<SearchResults | null>(null);
   const [searching, setSearching] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -22,7 +40,22 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   const active = useRef(false);
   const pending = useRef(false);
   const generation = useRef(0);
+  const language = useLanguage();
+  const errorId = useId();
   const normalizedQuery = query.trim();
+  const senderId = sender.trim().toLowerCase();
+  const invalidSender = senderId.length > 0 && !/^[0-9a-f]{64}$/.test(senderId);
+  const fromMs = localDateStart(from);
+  const toMs = localDateStart(to, true);
+  const invalidDates = (fromMs !== null && (!Number.isSafeInteger(fromMs) || fromMs <= 0)) ||
+    (toMs !== null && (!Number.isSafeInteger(toMs) || toMs <= 0));
+  const invalidRange = fromMs !== null && toMs !== null && fromMs >= toMs;
+  const selectedPeer = peerId ?? (senderId || null);
+  const filtered = fromMs !== null || toMs !== null || linksOnly;
+  const canSearch = !!(normalizedQuery || selectedPeer || filtered) && query.length <= queryLimit &&
+    !invalidSender && !invalidDates && !invalidRange;
+  const dateError = invalidDates ? t('Введите допустимые даты получения.') :
+    invalidRange ? t('Дата начала не может быть позже даты окончания.') : null;
 
   useEffect(() => { input.current?.focus(); }, []);
 
@@ -46,9 +79,14 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     };
   }, [onClear]);
 
+  function resetResults() {
+    generation.current++;
+    setResults(null);
+    setFailed(false);
+  }
+
   async function load(previous?: SearchResults) {
-    if (!normalizedQuery || query.length > queryLimit || pending.current ||
-        !active.current || document.hidden || !document.hasFocus()) return;
+    if (!canSearch || pending.current || !active.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++generation.current;
     const mayDisplay = () => active.current && current === generation.current && !document.hidden && document.hasFocus();
@@ -56,7 +94,10 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     setSearching(true);
     if (!previous) setResults(null);
     try {
-      const page = await search(peerId, normalizedQuery, previous?.nextCursor ?? null);
+      const cursor = previous?.nextCursor ?? null;
+      const page = filtered
+        ? await search(selectedPeer, normalizedQuery, cursor, { fromMs, toMs, linksOnly })
+        : await search(selectedPeer, normalizedQuery, cursor);
       if (!mayDisplay()) return;
       if (page.status === 'locked' || page.status === 'identity-required') {
         onUnavailable();
@@ -80,19 +121,59 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
         <label>{t('Поисковый запрос')}
           <input ref={input} value={query} maxLength={queryLimit} autoComplete="off" spellCheck={false} dir="auto"
             onChange={event => {
-              generation.current++;
               setQuery(event.target.value);
-              setResults(null);
-              setFailed(false);
+              resetResults();
             }}/>
+        </label>
+        {peerId === null && <label>{t('ID отправителя')}
+          <input value={sender} maxLength={128} autoComplete="off" spellCheck={false} dir="ltr"
+            aria-invalid={invalidSender || undefined} aria-describedby={invalidSender ? errorId + '-sender' : undefined}
+            onChange={event => {
+              setSender(event.target.value);
+              resetResults();
+            }}/>
+        </label>}
+        {invalidSender && <p id={errorId + '-sender'} className="text-error" role="alert">
+          {t('Введите полный ID отправителя из 64 шестнадцатеричных символов.')}
+        </p>}
+        <div className="friends-history-search-dates">
+          <label>{t('Получено с')}
+            <input type="date" value={from} aria-invalid={invalidDates || invalidRange || undefined}
+              aria-describedby={dateError ? errorId + '-date' : errorId + '-timezone'} onChange={event => {
+                setFrom(event.target.value);
+                resetResults();
+              }}/>
+          </label>
+          <label>{t('Получено по')}
+            <input type="date" value={to} aria-invalid={invalidDates || invalidRange || undefined}
+              aria-describedby={dateError ? errorId + '-date' : errorId + '-timezone'} onChange={event => {
+                setTo(event.target.value);
+                resetResults();
+              }}/>
+          </label>
+        </div>
+        {dateError ? <p id={errorId + '-date'} className="text-error" role="alert">{dateError}</p> :
+          <p id={errorId + '-timezone'}>{t('Даты получения указаны по местному времени.')}</p>}
+        <label className="friends-history-search-links">
+          <input type="checkbox" checked={linksOnly} onChange={event => {
+            setLinksOnly(event.target.checked);
+            resetResults();
+          }}/>
+          {t('Только сообщения со ссылками')}
         </label>
       </div>
       {searching && <p role="status">{t('Ищем сообщения…')}</p>}
       {results?.items.length ? <ol className="friends-history-search-results">
-        {results.items.map(item => <li key={item.peerId + ':' + item.messageId}>
-          {peerId === null && <bdi className="friends-history-search-peer" dir="ltr">{item.peerId}</bdi>}
-          <p dir="auto">{item.text}</p>
-        </li>)}
+        {results.items.map(item => {
+          const timestamp = item.receivedAtMs;
+          const receivedAt = typeof timestamp === 'number' && Number.isSafeInteger(timestamp) ? new Date(timestamp) : null;
+          return <li key={item.peerId + ':' + item.messageId}>
+            {peerId === null && <bdi className="friends-history-search-peer" dir="ltr">{item.peerId}</bdi>}
+            {receivedAt && !Number.isNaN(receivedAt.getTime()) &&
+              <time dateTime={receivedAt.toISOString()}>{receivedAt.toLocaleString(language)}</time>}
+            <p dir="auto">{item.text}</p>
+          </li>;
+        })}
       </ol> : null}
       {results?.nextCursor === null && !results.items.length && <p role="status">{t('Ничего не найдено.')}</p>}
       {failed ? <Button type="button" disabled={searching} onClick={() => void load(results ?? undefined)}>{t('Повторить')}</Button> :
@@ -101,7 +182,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
         </Button>}
       <div className="modal-actions">
         <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
-        <Button type="submit" variant="primary" disabled={searching || !normalizedQuery || query.length > queryLimit}>
+        <Button type="submit" variant="primary" disabled={searching || !canSearch}>
           {t('Найти')}
         </Button>
       </div>

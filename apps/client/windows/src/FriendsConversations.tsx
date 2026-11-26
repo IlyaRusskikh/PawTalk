@@ -288,14 +288,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setSearchDialog(null);
   }
 
-  const searchHistory: NonNullable<FriendsHistoryAccess['search']> = async (peerId, query, cursor) => {
+  const searchHistory: NonNullable<FriendsHistoryAccess['search']> = async (...args) => {
     if (!search || pending.current || writeInFlight.current || searchInFlight.current || directoryReads.current) {
       return { status: 'busy' };
     }
     searchInFlight.current = true;
     setSearching(true);
     try {
-      return await search(peerId, query, cursor);
+      return await search(...args);
     } finally {
       searchInFlight.current = false;
       if (mounted.current) setSearching(false);

@@ -802,11 +802,79 @@ async function run() {
     'Archive-wide search did not show hit and full peer ID');
   await closeSearch(archiveOpener);
 
+  const filterOpener = await showSearch(archiveSearchLabel);
+  function searchField(label) {
+    return [...(searchDialog()?.querySelectorAll('label') ?? [])]
+      .find(element => element.textContent.trim() === label)?.querySelector('input');
+  }
+  const senderField = () => searchField('ID отправителя');
+  const fromField = () => searchField('Получено с');
+  const toField = () => searchField('Получено по');
+  const linksField = () => searchField('Только сообщения со ссылками');
+  function changeFilter(field, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+  }
+  async function applyFilteredSearch(scope, filters, cursor = null) {
+    const index = searches.length;
+    (await until(cursor === null ? () => searchControl('Найти') : searchContinuation,
+      'Missing filtered search action')).click();
+    return request(searches, index, filters === undefined ? [scope, '', cursor] : [scope, '', cursor, filters]);
+  }
+  check(senderField() && fromField()?.type === 'date' && toField()?.type === 'date' &&
+    linksField()?.type === 'checkbox' && !searchControl('Найти'), 'Global filter labels or empty-search validation are missing');
+  changeFilter(senderField(), 'c'.repeat(63));
+  await until(() => searchShows('Введите полный ID отправителя из 64 шестнадцатеричных символов.'),
+    'Incomplete sender ID was not rejected');
+  check(!searchControl('Найти'), 'Search accepted an incomplete sender ID');
+  changeFilter(senderField(), secondPeer);
+  (await applyFilteredSearch(secondPeer)).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'Sender-only search did not accept empty text');
+
+  changeFilter(fromField(), '2026-02-01');
+  changeFilter(toField(), '2026-01-31');
+  await until(() => searchShows('Дата начала не может быть позже даты окончания.'), 'Inverted local date range was not rejected');
+  check(!searchControl('Найти'), 'Search accepted an inverted local date range');
+  changeFilter(fromField(), '2026-01-31');
+  linksField().click();
+  const localDay = {
+    fromMs:new Date(2026, 0, 31).getTime(),
+    toMs:new Date(2026, 1, 1).getTime(),
+    linksOnly:true,
+  };
+  const dailyCursor = 'daily-filter-continuation';
+  (await applyFilteredSearch(secondPeer, localDay)).resolve(searchPage([
+    searchHit(secondPeer, 'a', 'Synthetic filter hit before edit'),
+  ], dailyCursor));
+  await until(() => searchShows('Synthetic filter hit before edit'), 'Filtered search hit did not appear');
+  const staleFilter = await applyFilteredSearch(secondPeer, localDay, dailyCursor);
+  linksField().click();
+  await until(() => !searchShows('Synthetic filter hit before edit'), 'Filter edit retained earlier results');
+  staleFilter.resolve(searchPage([searchHit(secondPeer, 'b', 'Synthetic stale filter hit')]));
+  await delay(60);
+  check(!searchShows('Synthetic stale filter hit'), 'Old filter reply appeared after checkbox edit');
+  (await applyFilteredSearch(secondPeer, { ...localDay, linksOnly:false })).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'Filter-only query did not show its terminal no-match status');
+
+  changeFilter(senderField(), '');
+  changeFilter(fromField(), '');
+  changeFilter(toField(), '');
+  linksField().click();
+  (await applyFilteredSearch(null, { fromMs:null, toMs:null, linksOnly:true })).resolve(searchPage([
+    searchHit(peerId, 'c', 'https://fixture.invalid/ <img src=x>'),
+  ]));
+  await until(() => searchShows('https://fixture.invalid/ <img src=x>'), 'Links-only search did not accept blank text');
+  check(!searchDialog().querySelector('.friends-history-search-results img, .friends-history-search-results a, .friends-history-search-results video'),
+    'Local search opened rich or remote content from a received snippet');
+  await closeSearch(filterOpener);
+
   const archivedPeerRead = reads.length;
   await click(secondPeer);
   (await request(reads, archivedPeerRead, [secondPeer, null])).resolve(history('c', 'Synthetic archived peer history'));
   await until(() => shown('Synthetic archived peer history'), 'Archived peer fixture did not open');
   const archivedPeerOpener = await showSearch(peerSearchLabel);
+  check(!senderField() && fromField()?.type === 'date' && linksField()?.type === 'checkbox',
+    'Peer-scoped search exposed another sender or omitted local message filters');
   (await requestSearch(archiveQuery, secondPeer)).resolve(searchPage([
     searchHit(secondPeer, 'd', 'Synthetic archived peer hit'),
   ]));

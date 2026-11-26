@@ -124,6 +124,41 @@ test('trusted inbox commits give each peer a local profile-wide activity order w
     /Wrong DM unread profile or peer/);
 });
 
+test('local receipt dates commit with indexed history, stay fixed on replay, and are opt-in', async t => {
+  const clock = t.mock.method(Date, 'now', () => 10_000);
+  const legacy = id('9');
+  const connection = memoryHistoryConnection(new Map([
+    [legacyKey(profileId, peerId, legacy), legacyBody('legacy message')],
+  ]));
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const oldIndexed = id('a');
+  const dated = id('b');
+  const rolledBack = id('c');
+  const input = { profileId, peerId };
+  const receivedKey = messageId => 'history-received-at.' + profileId + '.' + peerId + '.' + messageId;
+  await store.transaction(tx => tx.saveIncoming(address(id('1')), state(oldIndexed, 'older indexed message')));
+  connection.records.delete(receivedKey(oldIndexed));
+
+  clock.mock.mockImplementation(() => 20_000);
+  await store.transaction(tx => tx.saveIncoming(address(id('2')), state(dated, 'dated message')));
+  clock.mock.mockImplementation(() => 30_000);
+  await store.transaction(tx => tx.saveIncoming(address(id('3')), state(dated, 'dated message')));
+  await assert.rejects(store.transaction(async tx => {
+    await tx.saveIncoming(address(id('4')), state(rolledBack, 'rolled back'));
+    throw new Error('synthetic rollback');
+  }), /synthetic rollback/);
+  assert.equal(connection.records.has(receivedKey(rolledBack)), false);
+
+  assert.deepEqual((await store.readIncomingHistory(input)).items.map(item => item.receivedAtMs),
+    [undefined, undefined, undefined]);
+  assert.deepEqual((await store.readIncomingHistory({ ...input, includeReceivedAt: true })).items, [
+    { messageId: dated, text: 'dated message', sequence: 2, receivedAtMs: 20_000 },
+    { messageId: oldIndexed, text: 'older indexed message', sequence: 1 },
+    { messageId: legacy, text: 'legacy message', sequence: null },
+  ]);
+});
+
 test('incoming pages use received sequence before deterministic legacy IDs and stay inside the exact profile pair', async () => {
   const connection = memoryHistoryConnection(new Map([
     [legacyKey(profileId, peerId, id('8')), legacyBody('legacy middle')],

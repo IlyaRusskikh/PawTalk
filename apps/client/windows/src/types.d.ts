@@ -12,9 +12,10 @@ type FriendsHistoryPage = {
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 type FriendsHistorySearchPage = {
   status: 'ready';
-  items: { peerId: string; messageId: string; sequence: number | null; text: string }[];
+  items: { peerId: string; messageId: string; sequence: number | null; text: string; receivedAtMs?: number }[];
   nextCursor: string | null;
 } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean };
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
   alias?: string;
@@ -53,7 +54,8 @@ interface Window {
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
-    searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null): Promise<FriendsHistorySearchPage>;
+    searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
+      filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;
     resumeFriendsConversation?(): Promise<FriendsOpenConversationPage>;
     markFriendsConversationRead?(token: string): Promise<FriendsConversationReadResult>;

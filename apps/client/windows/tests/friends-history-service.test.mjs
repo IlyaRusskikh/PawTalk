@@ -167,6 +167,91 @@ test('search continuation is opaque and bound to the normalized query, exact rou
   assert.deepEqual(await setup.service.search({ ...request, cursor: reopened.nextCursor }), { status: 'invalid-request' });
 });
 
+const searchFilters = (overrides = {}) => ({ fromMs: null, toMs: null, linksOnly: false, ...overrides });
+
+test('date-only search uses an inclusive lower and exclusive upper receive time and excludes undated rows', async t => {
+  const rows = [
+    { ...item, messageId: id('1'), sequence: 5, text: 'before range', receivedAtMs: 9 },
+    { ...item, messageId: id('2'), sequence: 4, text: 'on lower boundary', receivedAtMs: 10 },
+    { ...item, messageId: id('3'), sequence: 3, text: 'inside range', receivedAtMs: 19 },
+    { ...item, messageId: id('4'), sequence: 2, text: 'on upper boundary', receivedAtMs: 20 },
+    { ...item, messageId: id('5'), sequence: null, text: 'undated' },
+  ];
+  const other = { ...item, messageId: id('6'), text: 'other sender', receivedAtMs: 13 };
+  const setup = searchFixture(t, new Map([[peerId, rows], [otherPeerId, [other]]]));
+  const dateOnly = { peerId: null, query: '   ', cursor: null, filters: searchFilters({ fromMs: 10, toMs: 20 }) };
+  const global = await setup.service.search(dateOnly);
+  assert.deepEqual(global.items, [{ peerId: otherPeerId, ...other }, { peerId, ...rows[1] }, { peerId, ...rows[2] }]);
+  assert.ok(setup.readHistory.mock.calls.every(call => call.arguments[0].includeReceivedAt === true));
+  assert.deepEqual((await setup.service.search({ ...dateOnly, peerId })).items,
+    [{ peerId, ...rows[1] }, { peerId, ...rows[2] }]);
+  assert.deepEqual((await setup.service.search({ peerId, query: '', cursor: null })).items,
+    rows.map(row => ({ peerId, ...row })));
+
+  setup.store.readIncomingHistory.mock.mockImplementationOnce(async () => ({ items: [rows[1]], nextCursor: null }));
+  assert.equal(Object.hasOwn((await setup.service.read({ peerId })).items[0], 'receivedAtMs'), false);
+});
+
+test('link-only search finds literal HTTP(S), leaves other address text out, and clips at the visible link', async t => {
+  const longText = '🐾'.repeat(220) + ' e\u0301 (HTTPS://example.com/Doc). ' + '🐾'.repeat(260);
+  const rows = [
+    { ...item, messageId: id('1'), sequence: 8, text: longText },
+    { ...item, messageId: id('2'), sequence: 7, text: 'local http://[::1]:8080/ needle' },
+    { ...item, messageId: id('3'), sequence: 6, text: 'example.com, www.example.com and ftp://example.com needle' },
+    { ...item, messageId: id('4'), sequence: 5, text: 'missing hosts https:// and http://?q=needle' },
+    { ...item, messageId: id('5'), sequence: 4, text: 'malformed https:///example.com needle' },
+    { ...item, messageId: id('6'), sequence: 3, text: 'nothttps://example.com needle' },
+    { ...item, messageId: id('7'), sequence: null, text: 'legacy https://example.com/ needle' },
+  ];
+  const setup = searchFixture(t, new Map([[peerId, rows]]));
+  const request = { peerId: null, query: '', cursor: null, filters: searchFilters({ linksOnly: true }) };
+  const found = await setup.service.search(request);
+  assert.deepEqual(found.items.map(row => row.messageId), [id('1'), id('2'), id('7')]);
+  assert.match(found.items[0].text, /^….*e\u0301 \(HTTPS:\/\/example\.com\/Doc\)\..*…$/u);
+  assert.ok(Array.from(found.items[0].text).length <= 202);
+  assert.deepEqual((await setup.service.search({ ...request, query: 'NEEDLE' })).items.map(row => row.messageId),
+    [id('2'), id('7')]);
+});
+
+test('date or link filter changes cannot reuse a search continuation', async t => {
+  const rows = Array.from({ length: 21 }, (_, index) => ({
+    ...item, text: 'https://example.com/', sequence: 21 - index, receivedAtMs: 100 + index,
+  }));
+  const setup = searchFixture(t, new Map([[peerId, rows]]));
+  const request = { peerId, query: '', cursor: null, filters: searchFilters({ fromMs: 80, toMs: 130 }) };
+  const first = await setup.service.search(request);
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  for (const change of [{ fromMs: 81 }, { toMs: 129 }, { linksOnly: true }]) {
+    assert.deepEqual(await setup.service.search({
+      ...request, cursor: first.nextCursor, filters: { ...request.filters, ...change },
+    }), { status: 'invalid-request' });
+  }
+  assert.equal((await setup.service.search({ ...request, cursor: first.nextCursor })).items.length, 1);
+  const oldShape = { peerId, query: 'example', cursor: null };
+  const unfiltered = await setup.service.search(oldShape);
+  assert.equal((await setup.service.search({
+    ...oldShape, cursor: unfiltered.nextCursor, filters: searchFilters(),
+  })).items.length, 1);
+});
+
+test('empty global search needs an active filter and malformed filter structures never open a store', async t => {
+  const setup = searchFixture(t, new Map());
+  const input = { peerId: null, query: 'term', cursor: null };
+  for (const filters of [null, undefined, {}, searchFilters({ extra: 1 }), searchFilters({ linksOnly: 1 }),
+    searchFilters({ fromMs: -1 }), searchFilters({ fromMs: 0 }), searchFilters({ fromMs: 1.01 }),
+    searchFilters({ toMs: 8_640_000_000_000_001 }), searchFilters({ fromMs: 10, toMs: 10 }),
+    searchFilters({ fromMs: 10, toMs: 9 })]) {
+    assert.deepEqual(await setup.service.search({ ...input, filters }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await setup.service.search({ ...input, query: '' }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.search({ ...input, query: ' ', filters: searchFilters() }),
+    { status: 'invalid-request' });
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  assert.deepEqual(await setup.service.search({
+    ...input, query: '', filters: searchFilters({ fromMs: 8_640_000_000_000_000 }),
+  }), { status: 'ready', items: [], nextCursor: null });
+});
+
 test('rotating bounded search cursors leaves an existing timeline cursor usable', async t => {
   const setup = searchFixture(t, new Map([[peerId, Array.from({ length: 21 }, (_, index) => ({
     ...item, sequence: 21 - index,
