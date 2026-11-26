@@ -69,3 +69,5 @@ An internal enrollment coordinator verifies Community consent over the exact enr
 Public enrollment, the production Friends verifier, authenticated intent issuance, per-Community issuer limits and restore freshness are still required before activation. Linked profiles with different original and effective authorities are outside the current enrollment boundary.
 
 The DM conversation list projects locally openable dialogs. It restores the prior dialog when available, otherwise opens Friends, ranks favorites before recent messages, and filters unread rows independently of the open dialog. Six model tests passed. Renderer navigation and durable query wiring remain open.
+
+DEC-11 limits membership-backed admission to one active Friends binding per Community authority at each relay. Concurrent requests for different profiles share the existing SQLite writer. The Windows Client's authorized Electron IPC now exposes the Friends profile ID and explicit identity creation. The native fixture covered read without writes, rejection from another window and a single encrypted credential after concurrent create calls. Renderer onboarding and identity recovery remain open.

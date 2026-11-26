@@ -113,6 +113,12 @@ func (request GrantRequest) valid(nowMS int64) bool {
 	}
 }
 
+const liveCommunityBinding = `m.incarnation IS NOT NULL AND m.ended_at_ms IS NULL AND NOT EXISTS (
+	SELECT 1 FROM relay_community_memberships conflicting
+	WHERE conflicting.community_api=m.community_api AND conflicting.community_profile_id=m.community_profile_id
+	  AND conflicting.ended_at_ms IS NULL AND conflicting.relay_profile_id<>m.relay_profile_id
+)`
+
 // Reachability starts at active direct bases and follows only live, bounded
 // delegation edges. A child's exact parent is required even if the parent's
 // profile has another active basis.
@@ -124,7 +130,7 @@ const activeGrants = `WITH RECURSIVE active_grants (
 	LEFT JOIN relay_membership_revocations r ON r.incarnation = g.membership_incarnation
 	LEFT JOIN relay_community_memberships m ON m.incarnation=g.membership_incarnation AND m.relay_profile_id=g.profile_id
 	WHERE g.parent_grant_id IS NULL AND r.incarnation IS NULL
-	  AND (g.membership_incarnation IS NULL OR (m.incarnation IS NOT NULL AND m.ended_at_ms IS NULL))
+	  AND (g.membership_incarnation IS NULL OR (` + liveCommunityBinding + `))
 	  AND g.revoked_at_ms IS NULL AND g.issued_at_ms <= :now_ms AND g.expires_at_ms > :now_ms
 	  AND g.delegation_depth <= :max_depth
 	UNION ALL
@@ -192,7 +198,7 @@ const grantLineageEnd = `
 	LEFT JOIN relay_membership_revocations r ON r.incarnation = a.membership_incarnation
 	LEFT JOIN relay_community_memberships m ON m.incarnation=a.membership_incarnation AND m.relay_profile_id=a.profile_id
 	WHERE a.parent_grant_id IS NULL AND r.incarnation IS NULL
-	  AND (a.membership_incarnation IS NULL OR (m.incarnation IS NOT NULL AND m.ended_at_ms IS NULL))
+	  AND (a.membership_incarnation IS NULL OR (` + liveCommunityBinding + `))
 )`
 
 const profileTierQuery = grantLineageStart + `g.profile_id = :profile` + grantLineageEnd + `

@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+var ErrCommunityProfileBound = errors.New("Community profile is already bound to another Friends profile")
+
 // IssueCommunityGrant records the exact Community source used to issue a relay
 // grant. The caller must verify both identities, current membership and consent
 // in this transaction. Each re-enrollment requires a fresh incarnation.
@@ -19,17 +21,36 @@ func IssueCommunityGrant(ctx context.Context, tx *sql.Tx, now time.Time, policy 
 
 	var priorAPI int
 	var priorProfile, priorRelayProfile string
-	err := tx.QueryRowContext(ctx, `SELECT community_api,community_profile_id,relay_profile_id
+	var endedAt sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT community_api,community_profile_id,relay_profile_id,ended_at_ms
 		FROM relay_community_memberships WHERE incarnation=?`, request.MembershipIncarnation).
-		Scan(&priorAPI, &priorProfile, &priorRelayProfile)
-	if err == nil {
+		Scan(&priorAPI, &priorProfile, &priorRelayProfile, &endedAt)
+	newEnrollment := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !newEnrollment {
+		return err
+	}
+	if !newEnrollment {
 		if priorAPI != communityAPI || priorProfile != communityProfile || priorRelayProfile != request.ProfileID {
 			return ErrInvalidGrant
 		}
-		return issueGrant(ctx, tx, now, policy, request, false)
+		if endedAt.Valid {
+			return ErrMembershipEnded
+		}
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	// An expired grant frees capacity. Its enrollment remains bound until
+	// explicitly ended, so expiry alone cannot substitute a different profile.
+	var boundElsewhere bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM relay_community_memberships
+		WHERE community_api=? AND community_profile_id=? AND ended_at_ms IS NULL AND relay_profile_id<>?
+	)`, communityAPI, communityProfile, request.ProfileID).Scan(&boundElsewhere); err != nil {
 		return err
+	}
+	if boundElsewhere {
+		return ErrCommunityProfileBound
+	}
+	if !newEnrollment {
+		return issueGrant(ctx, tx, now, policy, request, false)
 	}
 
 	// Evaluate admission and write the grant before the enrollment. A policy
