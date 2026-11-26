@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -481,6 +482,93 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
                 with self.assertRaisesRegex(ValueError, 'local Docker daemon'):
                     compose.run_relay_reset_worker(self.state, bootstrap, lambda *_: None)
                 self.assertEqual(commands.call_count, 1)
+
+    @requires_linux_root
+    def test_restore_import_checks_exact_creation_token_before_extracting_caller_archive(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        token = '1' * 64
+        labels = {'io.pawtalk.project': self.project, 'io.pawtalk.restore-creation': token}
+        verified = {'Name': self.state['volume'], 'Labels': labels}
+        for name, existing, info, raises in (
+            ('fresh', False, verified, None),
+            ('existing', True, verified, 'fresh Docker volume'),
+            ('raced', False, dict(verified, Labels=dict(labels, **{'io.pawtalk.restore-creation': '2' * 64})), 'creation could not'),
+            ('wrong name', False, dict(verified, Name='wrong'), 'creation could not'),
+            ('wrong owner', False, dict(verified, Labels=dict(labels, **{'io.pawtalk.project': 'wrong'})), 'creation could not'),
+        ):
+            archive = BytesIO(b'synthetic archive')
+            ownership = json.dumps([info]).encode()
+            with (self.subTest(name=name), patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'linux', b'', ownership]) as docker,
+                  patch.object(runtime.subprocess, 'run', side_effect=[SimpleNamespace(returncode=int(not existing)),
+                                                                      SimpleNamespace(returncode=0)]) as cli):
+                if raises is None:
+                    compose.import_backup(self.state, archive, restore_operation=token)
+                    self.assertIs(cli.call_args.kwargs['stdin'], archive)
+                    command = cli.call_args.args[0]
+                    self.assertEqual(command[:4], [*LOCAL_DOCKER, 'run'])
+                    self.assertIn('--pull=never', command)
+                    self.assertIn(self.state['image'], command)
+                else:
+                    with self.assertRaisesRegex(ValueError, raises):
+                        compose.import_backup(self.state, archive, restore_operation=token)
+                    self.assertEqual(cli.call_count, 1)
+                self.assertFalse(archive.closed)
+                self.assertEqual(cli.call_args_list[0].args[0], [*LOCAL_DOCKER, 'volume', 'inspect', self.state['volume']])
+                if not existing:
+                    self.assertEqual(docker.call_args_list[2].args[0][-3:],
+                                     ['--label', 'io.pawtalk.restore-creation=' + token, self.state['volume']])
+                    self.assertEqual(docker.call_args.args[0], [*LOCAL_DOCKER, 'volume', 'inspect', self.state['volume']])
+        with patch.object(runtime, 'run') as docker:
+            for invalid in ('', 'x' * 64, True):
+                with self.assertRaisesRegex(ValueError, 'Invalid local Docker restore operation'):
+                    compose.import_backup(self.state, BytesIO(), restore_operation=invalid)
+            docker.assert_not_called()
+        with patch.object(runtime, 'run', return_value=LOCAL_CONTEXT), compose.relay_reset_daemon():
+            with self.assertRaisesRegex(ValueError, 'host-issued operation'):
+                compose.import_backup(self.state, BytesIO())
+
+    def test_stock_import_still_accepts_existing_owned_volume_without_restore_token(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        owned = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
+        with (patch.object(runtime.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout=owned),
+                                                                  SimpleNamespace(returncode=0)]) as cli,
+              patch.object(runtime, 'run') as docker):
+            compose.import_backup(self.state, BytesIO(b'synthetic archive'))
+        docker.assert_not_called()
+        self.assertEqual(cli.call_args_list[0].args[0], ['docker', 'volume', 'inspect', self.state['volume']])
+        self.assertEqual(cli.call_args.args[0][:2], ['docker', 'run'])
+        self.assertNotIn('env', cli.call_args.kwargs)
+
+    @requires_linux_root
+    def test_restore_worker_rechecks_exact_creation_before_attach(self):
+        with self.reset_worker_fixture() as (compose, bootstrap):
+            token = '1' * 64
+            bootstrap['restoreOperation'] = token
+            for witnesses, creates, attaches in ((['2' * 64], False, False),
+                                                  ([token, '2' * 64], True, False),
+                                                  ([token, token], True, True)):
+                labels = iter(witnesses)
+
+                def docker(args, **options):
+                    if args[3:4] == ['volume']:
+                        self.assertEqual(args[:3], LOCAL_DOCKER)
+                        return json.dumps([{'Name': self.state['volume'], 'Labels': {
+                            'io.pawtalk.project': self.project, 'io.pawtalk.restore-creation': next(labels),
+                        }}]).encode()
+                    return self.mock_reset_docker(args, **options)
+
+                with (self.subTest(creates=creates, attaches=attaches), patch.object(runtime, 'run', side_effect=docker) as commands,
+                      patch.object(compose, '_drive_relay_reset_worker') as drive):
+                    if attaches:
+                        compose.run_relay_reset_worker(self.state, bootstrap, lambda *_: None)
+                        self.assertEqual(list(drive.call_args.args[1])[-1], 'restoreOperation')
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'creation could not be verified'):
+                            compose.run_relay_reset_worker(self.state, bootstrap, lambda *_: None)
+                executed = [call.args[0][3] for call in commands.call_args_list[1:]]
+                self.assertEqual('create' in executed, creates)
+                self.assertEqual('rm' in executed, creates)
+                self.assertEqual(drive.called, attaches)
 
     @requires_linux_root
     def test_reset_plan_has_no_managed_mount_and_running_room_must_match(self):

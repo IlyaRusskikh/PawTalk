@@ -98,6 +98,20 @@ func validRelayResetScope(binding relayHostBinding, previous relaypolicy.FriendC
 func coordinateRelayGenerationReset(ctx context.Context, store *membershipStore, binding relayHostBinding,
 	previous relaypolicy.FriendCodeScope, approved relayHostAuthorityHead, secret [32]byte, clock func() time.Time,
 	exchange exchangeRelayHostReset, observe exchangeRelayHostObservation) error {
+	return coordinateRelayReset(ctx, store, binding, previous, approved, secret, clock, exchange, observe, nil)
+}
+
+// The restored mode can only be used by the offline worker with a verified
+// managed restore. The archive's local predecessor never authorizes the reset.
+func coordinateRelayRestoredGenerationReset(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	previous relaypolicy.FriendCodeScope, approved relayHostAuthorityHead, source relayResetSource, secret [32]byte, clock func() time.Time,
+	exchange exchangeRelayHostReset, observe exchangeRelayHostObservation) error {
+	return coordinateRelayReset(ctx, store, binding, previous, approved, secret, clock, exchange, observe, &source)
+}
+
+func coordinateRelayReset(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	previous relaypolicy.FriendCodeScope, approved relayHostAuthorityHead, secret [32]byte, clock func() time.Time,
+	exchange exchangeRelayHostReset, observe exchangeRelayHostObservation, source *relayResetSource) error {
 	if store == nil || !validRelayResetScope(binding, previous, approved) ||
 		secret == ([32]byte{}) || clock == nil || exchange == nil || observe == nil {
 		return errRelayHostObservationDenied
@@ -113,12 +127,30 @@ func coordinateRelayGenerationReset(ctx context.Context, store *membershipStore,
 	if planned != approved {
 		return errRelayServerAuthorityMismatch
 	}
-	committed, err := authority.hasResetTarget(ctx, previous, approved)
-	if err != nil {
-		return err
+	checkTarget := func(ctx context.Context) (bool, error) {
+		if source != nil {
+			return authority.hasRestoredResetTarget(ctx, approved)
+		}
+		return authority.hasResetTarget(ctx, previous, approved)
+	}
+	var committed bool
+	if source != nil {
+		current, err := authority.inspectRestoredResetSource(ctx, approved)
+		if err != nil {
+			return err
+		}
+		if current != *source {
+			return errRelayServerAuthorityMismatch
+		}
+		committed = current.committed
+	} else {
+		committed, err = checkTarget(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	if committed {
-		if err := observeRelayResetTarget(ctx, authority, binding, previous, approved, secret, clock, observe); err == nil {
+		if err := observeRelayResetTarget(ctx, authority, binding, approved, secret, clock, observe, checkTarget); err == nil {
 			return nil
 		}
 	} else {
@@ -127,7 +159,7 @@ func coordinateRelayGenerationReset(ctx context.Context, store *membershipStore,
 			return err
 		}
 		writeCtx, cancel := context.WithDeadline(ctx, permit.deadline)
-		err = authority.resetGenerationWithPermit(writeCtx, previous, approved, func() error {
+		err = authority.resetGenerationWithPermit(writeCtx, previous, approved, source, func() error {
 			if !permit.matches(binding, authority.scope, approved, clock()) {
 				return errRelayHostObservationDenied
 			}
@@ -138,7 +170,7 @@ func coordinateRelayGenerationReset(ctx context.Context, store *membershipStore,
 			return err
 		}
 	}
-	committed, err = authority.hasResetTarget(ctx, previous, approved)
+	committed, err = checkTarget(ctx)
 	if err != nil {
 		return err
 	}
@@ -148,17 +180,17 @@ func coordinateRelayGenerationReset(ctx context.Context, store *membershipStore,
 	if _, err := queryRelayHostReset(ctx, binding, previous, approved, relayHostResetFinalize, secret, clock, exchange); err != nil {
 		return err
 	}
-	return observeRelayResetTarget(ctx, authority, binding, previous, approved, secret, clock, observe)
+	return observeRelayResetTarget(ctx, authority, binding, approved, secret, clock, observe, checkTarget)
 }
 
 func observeRelayResetTarget(ctx context.Context, authority relayAuthorityDatabase, binding relayHostBinding,
-	previous relaypolicy.FriendCodeScope, approved relayHostAuthorityHead, secret [32]byte,
-	clock func() time.Time, observe exchangeRelayHostObservation) error {
+	approved relayHostAuthorityHead, secret [32]byte, clock func() time.Time,
+	observe exchangeRelayHostObservation, checkTarget func(context.Context) (bool, error)) error {
 	proof, err := queryRelayHostObservation(ctx, binding, approved, secret, clock, observe)
 	if err != nil {
 		return err
 	}
-	committed, err := authority.hasResetTarget(ctx, previous, approved)
+	committed, err := checkTarget(ctx)
 	if err != nil {
 		return err
 	}

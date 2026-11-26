@@ -27,6 +27,7 @@ type relayResetWorkerInput struct {
 	Head               relayHostAuthorityHead `json:"head"`
 	Nonce              string                 `json:"nonce"`
 	Key                string                 `json:"key"`
+	RestoreOperation   string                 `json:"restoreOperation,omitempty"`
 }
 
 type relayResetWorkerFrame struct {
@@ -80,14 +81,28 @@ func runRelayResetWorker(ctx context.Context, dataDir string, input io.Reader, o
 	if err != nil || planned != config.Head {
 		return errRelayServerAuthorityMismatch
 	}
-	applied, err := authority.hasResetTarget(ctx, previous, config.Head)
-	if err != nil {
-		return err
-	}
-	if applied {
-		err = lease.verifyRetiredGeneration(previous, authority.scope)
+	var restoredSource *relayResetSource
+	if config.RestoreOperation != "" {
+		source, checkErr := authority.inspectRestoredResetSource(ctx, config.Head)
+		if checkErr != nil {
+			return checkErr
+		}
+		restoredSource = &source
+		if source.committed {
+			err = lease.verifyRetiredRestoredPayload(authority.scope, config.Head.Operation)
+		} else {
+			err = lease.retireRestoredPayload(authority.scope, config.Head.Operation)
+		}
 	} else {
-		err = lease.retireGeneration(previous, authority.scope)
+		applied, checkErr := authority.hasResetTarget(ctx, previous, config.Head)
+		if checkErr != nil {
+			return checkErr
+		}
+		if applied {
+			err = lease.verifyRetiredGeneration(previous, authority.scope)
+		} else {
+			err = lease.retireGeneration(previous, authority.scope)
+		}
 	}
 	if err != nil {
 		return err
@@ -102,13 +117,17 @@ func runRelayResetWorker(ctx context.Context, dataDir string, input io.Reader, o
 	if !bytes.Equal(ready, []byte(`{"ready":true}`)) {
 		return errRelayResetWorkerProtocol
 	}
-	err = coordinateRelayGenerationReset(ctx, store, config.Binding, previous, config.Head, secret, time.Now,
-		func(ctx context.Context, request relayHostResetRequest) (relayHostObservationResponse, error) {
-			return wire.exchange(ctx, "reset", request)
-		},
-		func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
-			return wire.exchange(ctx, "observe", request)
-		})
+	exchange := func(ctx context.Context, request relayHostResetRequest) (relayHostObservationResponse, error) {
+		return wire.exchange(ctx, "reset", request)
+	}
+	observe := func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+		return wire.exchange(ctx, "observe", request)
+	}
+	if restoredSource == nil {
+		err = coordinateRelayGenerationReset(ctx, store, config.Binding, previous, config.Head, secret, time.Now, exchange, observe)
+	} else {
+		err = coordinateRelayRestoredGenerationReset(ctx, store, config.Binding, previous, config.Head, *restoredSource, secret, time.Now, exchange, observe)
+	}
 	if err != nil {
 		return err
 	}
@@ -132,6 +151,7 @@ func (wire *relayResetWorkerPipe) configuration(ctx context.Context) (relayReset
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil || !bytes.Equal(data, encoded) || !validHexID(config.Nonce, 64) || !validHexID(config.Key, 64) ||
+		(config.RestoreOperation != "" && !validHexID(config.RestoreOperation, 64)) ||
 		!validRelayResetScope(config.Binding, relaypolicy.FriendCodeScope{
 			RelayID: config.PreviousRelayID, GenerationID: config.PreviousGeneration,
 		}, config.Head) {
@@ -147,10 +167,16 @@ func (wire *relayResetWorkerPipe) configuration(ctx context.Context) (relayReset
 
 func (wire *relayResetWorkerPipe) receipt(ctx context.Context, config relayResetWorkerInput, secret [32]byte, operation string) error {
 	binding := config.Binding
-	mac, err := relayHostMAC(secret, "pawtalk-relay-reset-"+operation+"-v1",
+	fields := []string{
+		"pawtalk-relay-reset-" + operation + "-v1",
 		binding.Project, binding.RelayID, binding.Generation, binding.RuntimeID, config.Nonce,
 		config.PreviousRelayID, config.PreviousGeneration, strconv.FormatInt(config.Head.Revision, 10),
-		config.Head.Operation, config.Head.Digest)
+		config.Head.Operation, config.Head.Digest,
+	}
+	if config.RestoreOperation != "" {
+		fields = append(fields, config.RestoreOperation)
+	}
+	mac, err := relayHostMAC(secret, fields...)
 	if err != nil {
 		return err
 	}

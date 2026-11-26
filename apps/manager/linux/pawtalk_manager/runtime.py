@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from .release import (DIGEST, IMAGE, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
@@ -45,6 +45,7 @@ _RELAY_RESET_DOCKER_TIMEOUT = 15
 _RELAY_LOCAL_HOST = 'unix:///var/run/docker.sock'
 _RELAY_DOCKER_SCOPE = ContextVar('pawtalk_relay_local_docker', default=False)
 _RELAY_RESET_OPERATION_LABEL = 'io.pawtalk.relay-reset-operation'
+_RELAY_RESTORE_CREATION_LABEL = 'io.pawtalk.restore-creation'
 
 
 def _docker_cli_env():
@@ -68,7 +69,8 @@ def _relay_reset_hex(value):
 
 def _canonical_relay_reset_bootstrap(state, bootstrap):
     keys = {'binding', 'previousRelayId', 'previousGeneration', 'head', 'nonce', 'key'}
-    if type(bootstrap) is not dict or bootstrap.keys() != keys:
+    if (type(bootstrap) is not dict or bootstrap.keys() not in (keys, keys | {'restoreOperation'})
+            or ('restoreOperation' in bootstrap and not _relay_reset_hex(bootstrap['restoreOperation']))):
         raise ValueError('Invalid Relay reset worker bootstrap')
     binding, head = bootstrap['binding'], bootstrap['head']
     if (type(binding) is not dict or binding.keys() != _RELAY_BINDING_PATTERNS.keys()
@@ -81,10 +83,13 @@ def _canonical_relay_reset_bootstrap(state, bootstrap):
                                                              head['operation'], head['digest'], bootstrap['nonce'], bootstrap['key']))
             or bootstrap['key'] == '0' * 64):
         raise ValueError('Invalid Relay reset worker bootstrap')
-    return {'binding': {key: binding[key] for key in _RELAY_BINDING_PATTERNS},
-            'previousRelayId': bootstrap['previousRelayId'], 'previousGeneration': bootstrap['previousGeneration'],
-            'head': {'revision': head['revision'], 'operation': head['operation'], 'digest': head['digest']},
-            'nonce': bootstrap['nonce'], 'key': bootstrap['key']}
+    canonical = {'binding': {key: binding[key] for key in _RELAY_BINDING_PATTERNS},
+                 'previousRelayId': bootstrap['previousRelayId'], 'previousGeneration': bootstrap['previousGeneration'],
+                 'head': {'revision': head['revision'], 'operation': head['operation'], 'digest': head['digest']},
+                 'nonce': bootstrap['nonce'], 'key': bootstrap['key']}
+    if 'restoreOperation' in bootstrap:
+        canonical['restoreOperation'] = bootstrap['restoreOperation']
+    return canonical
 
 
 def _unique_relay_reset_object(pairs):
@@ -469,8 +474,11 @@ class Runtime:
                 or (requested.get('VolumeOptions') or {}).get('NoCopy') is not True):
             raise ValueError('Unrecognized Relay reset worker volume')
 
-    def _require_relay_reset_volume_offline(self, state):
-        self.check_volume(state)
+    def _require_relay_reset_volume_offline(self, state, restore_operation):
+        if restore_operation is None:
+            self.check_volume(state)
+        else:
+            self.verify_restored_volume(state, restore_operation)
         if _docker_run('ps', '--quiet', '--no-trunc', '--filter', 'volume=' + state['volume'],
                        timeout=_RELAY_RESET_DOCKER_TIMEOUT).strip():
             raise ValueError('Managed Relay data volume is in use')
@@ -492,7 +500,8 @@ class Runtime:
             raise ValueError('Relay reset worker does not match an isolated or already finalized host scope')
         with self.relay_reset_daemon():
             self.assert_no_reset_worker(state)
-            self._require_relay_reset_volume_offline(state)
+            restore_operation = bootstrap.get('restoreOperation')
+            self._require_relay_reset_volume_offline(state, restore_operation)
             name = state['project'] + '-relay-reset'
             mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
             operation = bootstrap['head']['operation']
@@ -506,7 +515,7 @@ class Runtime:
             if not _relay_reset_hex(container_id):
                 raise RuntimeError('Unable to identify the created Relay reset worker')
             try:
-                self._require_relay_reset_volume_offline(state)
+                self._require_relay_reset_volume_offline(state, restore_operation)
                 self._drive_relay_reset_worker(container_id, bootstrap, drive)
             finally:
                 self._remove_relay_reset_worker(container_id)
@@ -650,18 +659,46 @@ class Runtime:
             finally:
                 process.close()
 
-    def create_volume(self,state):
+    def create_volume(self,state, *, restore_operation=None):
         self.names(state)
+        if restore_operation is not None and (not _RELAY_DOCKER_SCOPE.get() or not _relay_reset_hex(restore_operation)):
+            raise ValueError('Invalid local Docker restore operation')
         # Never adopt an existing arbitrary volume, even if it has a similar name.
-        existing = subprocess.run(['docker','volume','inspect',state['volume']],capture_output=True)
+        options = {'env': _docker_cli_env()} if _RELAY_DOCKER_SCOPE.get() else {}
+        existing = subprocess.run(_docker_args('volume', 'inspect', state['volume']), capture_output=True, **options)
         if existing.returncode == 0:
+            if restore_operation is not None:
+                raise ValueError('Restore requires a fresh Docker volume')
             info = json.loads(existing.stdout)[0]
             if (info.get('Labels') or {}).get('io.pawtalk.project') != state['project']:
                 raise ValueError('Refusing to adopt an unowned Docker volume')
         else:
             # Inspect failure can mean unavailable Docker, not just an absent volume.
-            run(['docker','info','--format','{{.OSType}}'])
-            run(['docker','volume','create','--label','io.pawtalk.project='+state['project'],state['volume']])
+            _docker_run('info', '--format', '{{.OSType}}')
+            labels = {'io.pawtalk.project': state['project']}
+            if restore_operation is not None:
+                # Docker volume create can reuse a name which appeared after inspect.
+                labels[_RELAY_RESTORE_CREATION_LABEL] = restore_operation
+            flags = [part for key, value in labels.items() for part in ('--label', key+'='+value)]
+            _docker_run('volume', 'create', *flags, state['volume'])
+            if restore_operation is not None:
+                self.verify_restored_volume(state, restore_operation)
+
+    def verify_restored_volume(self, state, restore_operation):
+        """Require the exact managed volume created for the host-issued restore."""
+        self.names(state)
+        if not _relay_reset_hex(restore_operation):
+            raise ValueError('Invalid local Docker restore operation')
+        with self.relay_reset_daemon():
+            raw = _docker_run('volume', 'inspect', state['volume'])
+            infos = json.loads(raw, object_pairs_hook=_unique_relay_reset_object)
+            if type(infos) is not list or len(infos) != 1 or type(infos[0]) is not dict:
+                raise ValueError('Restore Docker volume creation could not be verified')
+            labels = infos[0].get('Labels')
+            if (infos[0].get('Name') != state['volume'] or type(labels) is not dict
+                    or labels.get('io.pawtalk.project') != state['project']
+                    or labels.get(_RELAY_RESTORE_CREATION_LABEL) != restore_operation):
+                raise ValueError('Restore Docker volume creation could not be verified')
 
     def check_volume(self,state):
         self.names(state)
@@ -825,12 +862,29 @@ class Runtime:
             stream.flush()
             os.fsync(stream.fileno())
 
-    def import_backup(self,state,source):
-        self.create_volume(state)
+    def import_backup(self,state,source, *, restore_operation=None):
+        scoped = _RELAY_DOCKER_SCOPE.get()
+        if restore_operation is not None:
+            if not _relay_reset_hex(restore_operation):
+                raise ValueError('Invalid local Docker restore operation')
+            self.pinned_image(state)
+            if not scoped:
+                with self.relay_reset_daemon():
+                    return self.import_backup(state, source, restore_operation=restore_operation)
+            self.create_volume(state, restore_operation=restore_operation)
+        elif scoped:
+            raise ValueError('Local Docker restore requires the host-issued operation')
+        else:
+            self.create_volume(state)
         # Destination is a newly generated volume; the damaged/original volume survives.
-        with open(source,'rb') as stream:
-            p = subprocess.run(['docker','run','--rm','-i','--network','none','--read-only','--user','65532:65532','--cap-drop','ALL',
-                 '--security-opt','no-new-privileges:true','--mount','type=volume,source='+state['volume']+',target=/data',
-                 '--entrypoint','tar',state['image'],'-C','/data','--no-same-owner','-xf','-'],stdin=stream,capture_output=True,timeout=600)
+        options = {'env': _docker_cli_env()} if scoped else {}
+        # A verified restore can pass the same opened archive it already hashed.
+        archive = open(source, 'rb') if isinstance(source, (str, bytes, os.PathLike)) else nullcontext(source)
+        with archive as stream:
+            pull = ['--pull=never'] if scoped else []
+            args = _docker_args('run', '--rm', '-i', *pull, '--network', 'none', '--read-only', '--user', '65532:65532', '--cap-drop', 'ALL',
+                                '--security-opt', 'no-new-privileges:true', '--mount', 'type=volume,source='+state['volume']+',target=/data',
+                                '--entrypoint', 'tar', state['image'], '-C', '/data', '--no-same-owner', '-xf', '-')
+            p = subprocess.run(args, stdin=stream, capture_output=True, timeout=600, **options)
             if p.returncode:
                 raise RuntimeError('Restore extraction failed; original room data retained')

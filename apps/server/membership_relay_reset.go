@@ -37,11 +37,20 @@ var relayScopedResetTables = []string{
 // attachment generations before using this operation.
 func (authority relayAuthorityDatabase) resetGeneration(ctx context.Context, previous relaypolicy.FriendCodeScope,
 	approved relayHostAuthorityHead) error {
-	return authority.resetGenerationWithPermit(ctx, previous, approved, ctx.Err)
+	return authority.resetGenerationWithPermit(ctx, previous, approved, nil, ctx.Err)
+}
+
+// relayResetSource describes the checkpoint table in the imported volume.
+// It can select rows for removal, while the independent host permit still
+// identifies the host's previous generation.
+type relayResetSource struct {
+	scope     relaypolicy.FriendCodeScope
+	found     bool
+	committed bool
 }
 
 func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Context, previous relaypolicy.FriendCodeScope,
-	approved relayHostAuthorityHead, checkPermit func() error) error {
+	approved relayHostAuthorityHead, source *relayResetSource, checkPermit func() error) error {
 	if !authority.valid() || !validHexID(previous.RelayID, 64) || !validHexID(previous.GenerationID, 64) ||
 		previous.GenerationID == authority.scope.GenerationID {
 		return errRelayServerAuthorityMismatch
@@ -68,19 +77,22 @@ func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Co
 	if err != nil {
 		return err
 	}
+	if source != nil && *source != (relayResetSource{scope: current, found: found}) {
+		return errRelayServerAuthorityMismatch
+	}
 	switch {
 	case !found:
 		// A genuinely empty Server may never have completed first genesis.
 		// installGenesis below still rejects every surviving Relay row.
 	case current == authority.scope:
 		return authority.requireResetTarget(ctx, tx, approved)
-	case current != previous:
+	case source == nil && current != previous:
 		return errRelayServerAuthorityMismatch
 	default:
 		if err := checkPermit(); err != nil {
 			return err
 		}
-		if err := clearPreviousRelayState(ctx, tx, previous); err != nil {
+		if err := clearPreviousRelayState(ctx, tx, current); err != nil {
 			return err
 		}
 	}
@@ -100,6 +112,18 @@ func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Co
 }
 
 func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypolicy.FriendCodeScope) error {
+	if err := requireRelayResetScopeRows(ctx, tx, previous); err != nil {
+		return err
+	}
+	for _, table := range relayResetTables {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requireRelayResetScopeRows(ctx context.Context, tx *sql.Tx, previous relaypolicy.FriendCodeScope) error {
 	for _, table := range relayScopedResetTables {
 		var foreign bool
 		err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM main."+table+" WHERE relay_id IS NOT ? OR generation_id IS NOT ?)",
@@ -111,9 +135,25 @@ func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypoli
 			return errRelayServerAuthorityMismatch
 		}
 	}
+	return nil
+}
+
+func requireEmptyRelayResetTables(ctx context.Context, tx *sql.Tx) error {
 	for _, table := range relayResetTables {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+table); err != nil {
+		var present bool
+		err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?)", table).Scan(&present)
+		if err != nil {
 			return err
+		}
+		if !present {
+			continue
+		}
+		var rows bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM main."+table+")").Scan(&rows); err != nil {
+			return err
+		}
+		if rows {
+			return errRelayServerAuthorityMismatch
 		}
 	}
 	return nil
@@ -194,4 +234,40 @@ func (authority relayAuthorityDatabase) hasResetTarget(ctx context.Context, prev
 		return false, errRelayServerAuthorityMismatch
 	}
 	return true, authority.requireResetTarget(ctx, tx, approved)
+}
+
+// inspectRestoredResetSource accepts only a valid local predecessor or the exact
+// pristine target. A target in the same generation under a different Relay ID
+// cannot be retargeted by rollback. The worker also checks the independent
+// operation-specific payload retirement before trusting a completed target.
+func (authority relayAuthorityDatabase) inspectRestoredResetSource(ctx context.Context,
+	approved relayHostAuthorityHead) (relayResetSource, error) {
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return relayResetSource{}, err
+	}
+	defer tx.Rollback()
+	if err := verifyRelayResetWriteBoundary(ctx, tx); err != nil {
+		return relayResetSource{}, err
+	}
+	scope, found, err := relayResetScope(ctx, tx)
+	if err != nil {
+		return relayResetSource{}, err
+	}
+	if !found {
+		return relayResetSource{}, requireEmptyRelayResetTables(ctx, tx)
+	}
+	if scope == authority.scope {
+		return relayResetSource{scope: scope, found: true, committed: true}, authority.requireResetTarget(ctx, tx, approved)
+	}
+	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
+		scope.GenerationID == authority.scope.GenerationID {
+		return relayResetSource{}, errRelayServerAuthorityMismatch
+	}
+	return relayResetSource{scope: scope, found: true}, requireRelayResetScopeRows(ctx, tx, scope)
+}
+
+func (authority relayAuthorityDatabase) hasRestoredResetTarget(ctx context.Context, approved relayHostAuthorityHead) (bool, error) {
+	source, err := authority.inspectRestoredResetSource(ctx, approved)
+	return source.committed, err
 }

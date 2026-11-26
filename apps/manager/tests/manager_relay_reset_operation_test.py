@@ -1,6 +1,8 @@
 """Relay reset orchestration with a real host journal and a fake container worker."""
 
 from contextlib import contextmanager, redirect_stderr
+import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 from pawtalk_manager import cli, controller, release
 from pawtalk_manager.config import save
 
-from manager_relay_authority_test import observation_mac, reset_mac, reset_worker_receipt
+from manager_relay_authority_test import fixture_mac, observation_mac, reset_mac, reset_worker_receipt
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux host reset locks are required')
@@ -53,12 +55,14 @@ class RelayResetOperationTests(unittest.TestCase):
         self.events = []
         self.plans = []
         self.bootstraps = []
+        self.restore_operations = []
         self.actions = []
         self.running = True
         self.worker_failed = False
         self.worker_exited = False
         self.cleanup_uncertain = False
         self.daemon_open = False
+        self.unbound_restore_receipt = None
         self.runtime.relay_reset_daemon.side_effect = self.daemon_guard
         self.runtime.relay_reset_plan.side_effect = self.plan
         self.runtime.relay_reset_room.side_effect = lambda _state, _config: self.running
@@ -70,6 +74,17 @@ class RelayResetOperationTests(unittest.TestCase):
 
     def read_floor(self):
         return json.loads(self.authority.path.read_text(encoding='utf-8'))
+
+    def read_restore_receipt(self):
+        return json.loads(self.manager.relay_restore_receipt.read_text(encoding='utf-8'))
+
+    def restore_fixture(self):
+        archive = self.root / 'fixture-backup'
+        archive.write_bytes(b'synthetic backup')
+        meta = dict(state=self.installed, sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                    template=base64.b64encode(b'fixture compose template').decode(),
+                    config={'PAWTALK_PUBLIC_IP': '192.0.2.10'})
+        return meta, archive
 
     @contextmanager
     def daemon_guard(self):
@@ -138,14 +153,24 @@ class RelayResetOperationTests(unittest.TestCase):
         self.assertEqual(head['operation'], self.plans[0])
         self.assertNotIn(bootstrap['key'].encode(), self.journal.read_bytes())
         self.bootstraps.append(head.copy())
+        restore_operation = bootstrap.get('restoreOperation')
+        self.restore_operations.append(restore_operation)
+        self.assertEqual(restore_operation, json.loads(self.journal.read_bytes()).get('restoreOperation'))
         if self.worker_failed:
             raise OSError('fixture worker failed before sending isolation')
 
         nonce, secret = bootstrap['nonce'], bytes.fromhex(bootstrap['key'])
         now = time.time_ns() // 1_000_000
         base = dict(binding, head=head, issuedAtMs=now, expiresAtMs=now + 5000)
-        isolated = reset_worker_receipt(secret, 'isolated', binding, nonce, *prior, head)
-        complete = reset_worker_receipt(secret, 'complete', binding, nonce, *prior, head)
+        def receipt(operation):
+            if restore_operation is None or operation == self.unbound_restore_receipt:
+                return reset_worker_receipt(secret, operation, binding, nonce, *prior, head)
+            fields = (f'pawtalk-relay-reset-{operation}-v1', binding['project'], binding['relayId'],
+                      binding['generation'], binding['runtimeId'], nonce, *prior,
+                      str(head['revision']), head['operation'], head['digest'], restore_operation)
+            return {'operation': operation, 'mac': fixture_mac(secret, fields)}
+
+        isolated, complete = receipt('isolated'), receipt('complete')
         current = self.read_floor()['authority']
         if current['generation'] == self.generation:
             observation = dict(base, nonce='4' * 64)
@@ -261,14 +286,17 @@ class RelayResetOperationTests(unittest.TestCase):
         self.cleanup_uncertain = True
         with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
             self.manager.reset_relay_authority(*self.args)
-        snapshot = {'state': self.installed}
-        archive = self.root / 'fixture-backup'
+        snapshot, archive = self.restore_fixture()
 
-        def check_import(meta, source, *, resume):
-            self.assertEqual((meta, source, resume), (snapshot, archive, True))
+        def check_import(meta, source, *, resume, volume, restore_operation):
+            self.assertEqual((meta, source.read(), resume), (snapshot, archive.read_bytes(), True))
             self.assertFalse(self.journal.exists())
             self.assertTrue(self.read_floor()['authority']['quarantined'])
-            return self.installed
+            self.assertEqual(self.read_restore_receipt()['phase'], 'prepared')
+            self.assertEqual(self.read_restore_receipt()['restoreOperation'], restore_operation)
+            restored = {**self.installed, 'volume': volume}
+            save(self.manager.state_file, restored)
+            return restored
 
         with patch.object(self.manager, '_import_snapshot', side_effect=check_import) as import_snapshot:
             with controller.lock(self.authority.lock_file, timeout=0):
@@ -278,8 +306,139 @@ class RelayResetOperationTests(unittest.TestCase):
                 self.assertEqual(self.read_floor()['authority']['generation'], self.generation)
                 import_snapshot.assert_not_called()
                 self.cleanup_uncertain = False
-                self.assertEqual(self.manager._restore_snapshot(snapshot, archive, resume=True), self.installed)
+                restored = self.manager._restore_snapshot(snapshot, archive, resume=True)
             import_snapshot.assert_called_once()
+        receipt = self.read_restore_receipt()
+        self.assertEqual((receipt['phase'], receipt['volume'], receipt['previousGeneration']),
+                         ('complete', restored['volume'], self.generation))
+
+    def test_managed_restore_receipt_tracks_archive_and_only_completes_after_installation(self):
+        meta, archive = self.restore_fixture()
+
+        def import_backup(restored, source, *, restore_operation):
+            self.assertTrue(self.daemon_open)
+            self.assertEqual(source.read(), archive.read_bytes())
+            self.assertEqual(self.manager.state(), self.installed)
+            receipt = self.read_restore_receipt()
+            self.assertEqual(receipt, dict(schema=1, phase='prepared', project=self.project, image=self.installed['image'],
+                                          volume=restored['volume'], archiveSha256=meta['sha256'],
+                                          previousRelayId=self.previous_relay_id,
+                                          previousGeneration=self.previous_generation,
+                                          restoreOperation=restore_operation))
+            self.assertRegex(receipt['restoreOperation'], r'^[a-f0-9]{64}$')
+            self.assertEqual(self.manager.relay_restore_receipt.stat().st_mode & 0o777, 0o600)
+
+        self.runtime.import_backup.side_effect = import_backup
+        with controller.lock(self.authority.lock_file, timeout=0):
+            restored = self.manager._restore_snapshot(meta, archive, resume=False)
+        self.assertNotEqual(restored['volume'], self.installed['volume'])
+        self.assertEqual(self.manager.state(), restored)
+        self.assertEqual(self.read_restore_receipt()['phase'], 'complete')
+        self.runtime.verify_restored_volume.assert_called_once_with(restored, self.read_restore_receipt()['restoreOperation'])
+
+        # A failed second import invalidates the prior completion receipt.
+        prior = self.read_restore_receipt()
+        self.runtime.import_backup.side_effect = OSError('fixture import failed')
+        with controller.lock(self.authority.lock_file, timeout=0), self.assertRaisesRegex(OSError, 'fixture import failed'):
+            self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.read_restore_receipt()
+        self.assertEqual(receipt['phase'], 'prepared')
+        self.assertNotEqual(receipt['restoreOperation'], prior['restoreOperation'])
+        self.assertEqual(self.manager.state(), restored)
+        with self.assertRaisesRegex(ValueError, 'does not match a completed import'):
+            self.manager.reset_relay_authority(*self.args)
+        self.runtime.run_relay_reset_worker.assert_not_called()
+
+    def test_managed_restore_requires_verified_archive_digest_and_exact_receipt_scope(self):
+        meta, archive = self.restore_fixture()
+        with controller.lock(self.authority.lock_file, timeout=0):
+            for sha in (None, '0' * 64):
+                with self.subTest(sha=sha), self.assertRaisesRegex(ValueError, 'Backup integrity check failed'):
+                    self.manager._restore_snapshot({**meta, 'sha256': sha}, archive, resume=False)
+            self.runtime.import_backup.assert_not_called()
+            self.assertFalse(self.manager.relay_restore_receipt.exists())
+            self.installed = self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.read_restore_receipt()
+        for change in (dict(image='unsupported-image'), dict(volume=self.project+'-restore-'+'a'*12),
+                       dict(previousGeneration='0'*64), dict(restoreOperation='invalid')):
+            with self.subTest(change=change):
+                save(self.manager.relay_restore_receipt, {**receipt, **change})
+                with self.assertRaisesRegex(ValueError, '[Mm]anaged Relay restore receipt'):
+                    self.manager.reset_relay_authority(*self.args)
+        self.runtime.relay_reset_plan.assert_not_called()
+        self.runtime.stop.assert_not_called()
+
+        save(self.manager.relay_restore_receipt, receipt)
+        self.runtime.verify_restored_volume.side_effect = ValueError('Fixture restored volume was replaced')
+        with self.assertRaisesRegex(ValueError, 'restored volume was replaced'):
+            self.manager.reset_relay_authority(*self.args)
+        self.runtime.relay_reset_plan.assert_not_called()
+        self.runtime.stop.assert_not_called()
+
+    def test_incomplete_receipt_denies_reset_even_when_its_volume_is_already_selected(self):
+        meta, archive = self.restore_fixture()
+        self.runtime.verify_restored_volume.side_effect = OSError('fixture volume inspection failed')
+        with (controller.lock(self.authority.lock_file, timeout=0),
+              self.assertRaisesRegex(OSError, 'volume inspection failed')):
+            self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.read_restore_receipt()
+        self.assertEqual(receipt['phase'], 'prepared')
+        self.assertEqual(receipt['volume'], self.manager.state()['volume'])
+        with self.assertRaisesRegex(ValueError, 'does not match a completed import'):
+            self.manager.reset_relay_authority(*self.args)
+        self.runtime.relay_reset_plan.assert_not_called()
+        self.runtime.stop.assert_not_called()
+
+    def test_restored_reset_requires_bound_receipts_and_durable_exact_retry(self):
+        meta, archive = self.restore_fixture()
+        with controller.lock(self.authority.lock_file, timeout=0):
+            self.installed = self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.read_restore_receipt()
+        restore_operation = receipt['restoreOperation']
+
+        self.unbound_restore_receipt = 'isolated'
+        with self.assertRaisesRegex(ValueError, 'reset worker isolated receipt'):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.assertEqual(json.loads(self.journal.read_bytes())['restoreOperation'], restore_operation)
+
+        self.unbound_restore_receipt = 'complete'
+        with self.assertRaisesRegex(ValueError, 'reset worker complete receipt'):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertEqual(self.actions, ['authorize', 'finalize'])
+        self.assertEqual(self.read_restore_receipt()['phase'], 'complete')
+        self.assertTrue(self.journal.exists())
+
+        self.manager.relay_restore_receipt.unlink()
+        with self.assertRaisesRegex(ValueError, 'reset operation belongs'):
+            self.manager.reset_relay_authority(*self.args)
+        save(self.manager.relay_restore_receipt, {**receipt, 'restoreOperation': '0' * 64})
+        with self.assertRaisesRegex(ValueError, 'reset operation belongs'):
+            self.manager.reset_relay_authority(*self.args)
+
+        self.unbound_restore_receipt = None
+        save(self.manager.relay_restore_receipt, receipt)
+        with (patch.object(controller, 'remove', side_effect=OSError('fixture journal removal failed')),
+              self.assertRaisesRegex(OSError, 'journal removal failed')):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertEqual(self.read_restore_receipt()['phase'], 'consumed')
+        self.assertTrue(self.journal.exists())
+        self.manager.reset_relay_authority(*self.args)
+        self.assertEqual(self.actions, ['authorize', 'finalize', 'observe', 'observe'])
+        self.assertEqual(self.restore_operations, [restore_operation] * 4)
+        self.assertEqual(len(self.plans), 1)
+        self.assertEqual(self.read_restore_receipt(), {**receipt, 'phase': 'consumed'})
+        self.assertFalse(self.journal.exists())
+        self.assertTrue(self.running)
+
+        # A later quarantine on the same volume follows normal exact-scope reset.
+        with controller.lock(self.authority.lock_file, timeout=0):
+            self.authority._quarantine_restore_locked()
+            self.previous_generation, self.generation = self.generation, '8' * 64
+            self.args = (self.previous_relay_id, self.previous_generation, self.relay_id, self.generation)
+            _, _, operation, _ = self.manager._prepare_relay_reset_locked(*self.args)
+        self.assertNotIn('restoreOperation', operation)
 
     def test_wrong_previous_scope_does_not_stop_or_start_room(self):
         for args in (('7' * 64, *self.args[1:]), (self.previous_relay_id, '7' * 64, *self.args[2:])):

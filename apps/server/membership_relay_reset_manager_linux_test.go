@@ -54,8 +54,9 @@ def drive(config):
             return json.loads(raw)
 
         send(config)
+        options = {'restore_operation': config['restoreOperation']} if 'restoreOperation' in config else {}
         authority.drive_reset_worker(config['binding'], config['previousRelayId'], config['previousGeneration'],
-                                     config['head'], bytes.fromhex(config['key']), config['nonce'], receive, send)
+                                     config['head'], bytes.fromhex(config['key']), config['nonce'], receive, send, **options)
         child.stdin.close()
         if child.wait(timeout=5) != 0:
             raise RuntimeError('Reset worker did not exit cleanly')
@@ -95,6 +96,12 @@ func TestRelayResetWorkerManagerChild(t *testing.T) {
 }
 
 func TestRelayResetWorkerWithRealManager(t *testing.T) {
+	t.Run("exact predecessor", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, false) })
+	t.Run("restored older generation", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, true) })
+}
+
+func testRelayResetWorkerWithRealManager(t *testing.T, restored bool) {
+	t.Helper()
 	python, source := relayManagerPython(t)
 	data := t.TempDir()
 	manager := t.TempDir()
@@ -142,6 +149,25 @@ func TestRelayResetWorkerWithRealManager(t *testing.T) {
 		lease.close()
 		t.Fatal(err)
 	}
+	extra := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	if restored {
+		if err := lease.close(); err != nil {
+			t.Fatal(err)
+		}
+		lease, err = acquireRelayPayloadLease(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirs, err := lease.openGeneration(extra)
+		if err != nil {
+			lease.close()
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.broker, "opaque"), []byte("older queued ciphertext"), 0600); err != nil {
+			lease.close()
+			t.Fatal(err)
+		}
+	}
 	if err := lease.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +178,15 @@ func TestRelayResetWorkerWithRealManager(t *testing.T) {
 	}
 	input := relayResetWorkerInput{Binding: binding, PreviousRelayID: previous.RelayID, PreviousGeneration: previous.GenerationID,
 		Head: target, Nonce: strings.Repeat("7", 64), Key: strings.Repeat("8", 64)}
+	if restored {
+		hostPrior := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("c", 64), GenerationID: strings.Repeat("d", 64)}
+		oldGenesis, err = planRelayGenesis(ctx, hostPrior, strings.Repeat("9", 64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		input.PreviousRelayID, input.PreviousGeneration = hostPrior.RelayID, hostPrior.GenerationID
+		input.RestoreOperation = strings.Repeat("a", 64)
+	}
 	request, err := json.Marshal(map[string]any{"input": input, "previousHead": oldGenesis,
 		"room": data, "executable": executable})
 	if err != nil {
@@ -169,7 +204,27 @@ func TestRelayResetWorkerWithRealManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retained, err := os.ReadFile(filepath.Join(data, relayPayloadDirectory, dirName, "retired", "attachments", "opaque"))
+	retainedAttachment := filepath.Join(data, relayPayloadDirectory, dirName, "retired", "attachments", "opaque")
+	if restored {
+		nextName, err := relayPayloadScopeName(next.scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extraName, err := relayPayloadScopeName(extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retired := filepath.Join(data, relayRetiredPayloadPrefix+operation+"-"+nextName)
+		retainedAttachment = filepath.Join(retired, dirName, "active", "attachments", "opaque")
+		oldBroker, err := os.ReadFile(filepath.Join(retired, extraName, "active", "broker", "opaque"))
+		if err != nil || string(oldBroker) != "older queued ciphertext" {
+			t.Fatalf("separate archived generation was not isolated: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(data, relayPayloadDirectory)); !os.IsNotExist(err) {
+			t.Fatalf("restored payload is still reachable by the active root: %v", err)
+		}
+	}
+	retained, err := os.ReadFile(retainedAttachment)
 	if err != nil || string(retained) != "fixture ciphertext" {
 		t.Fatalf("isolated attachment did not survive: %v", err)
 	}

@@ -212,7 +212,7 @@ func TestRelayPayloadRefusesSymlinkPathsBeforeEffects(t *testing.T) {
 	defer lease.close()
 	previous, next := relayPayloadTestScopes()
 	oldScope := relayPayloadTestScopePath(root, previous)
-	if err := os.Mkdir(oldScope, 0700); err != nil {
+	if err := os.MkdirAll(oldScope, 0700); err != nil {
 		t.Fatal(err)
 	}
 	active := filepath.Join(oldScope, "active")
@@ -338,4 +338,170 @@ func TestRelayPayloadLeaseChild(t *testing.T) {
 	if _, err := lease.openGeneration(previous); !errors.Is(err, errRelayGenerationRetired) {
 		t.Fatalf("second process reopening retired generation = %v", err)
 	}
+}
+
+func TestRelayRestoredPayloadRetiresWholeRootAndVerifiesAcrossReopen(t *testing.T) {
+	room := t.TempDir()
+	first, second := relayPayloadTestScopes()
+	next := relaypolicy.FriendCodeScope{RelayID: first.RelayID, GenerationID: strings.Repeat("d", 64)}
+	operation := strings.Repeat("e", 64)
+	marker := filepath.Join(room, relayRetiredPayloadPrefix+operation+"-"+next.RelayID+"-"+next.GenerationID)
+	community := filepath.Join(room, "membership-sentinel")
+	writeRelayPayloadTestFile(t, community, "synthetic Community")
+
+	lease := openRelayPayloadTestLease(t, room)
+	defer func() { _ = lease.close() }()
+	if err := lease.verifyRetiredRestoredPayload(next, operation); err == nil {
+		t.Fatal("missing retirement marker was accepted")
+	}
+	expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+	firstPaths, err := lease.openGeneration(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRelayPayloadTestFile(t, filepath.Join(firstPaths.broker, "queued"), "first legacy queue")
+	if err := lease.retireRestoredPayload(next, operation); !errors.Is(err, errRelayPayloadBusy) {
+		t.Fatalf("retirement of live payload = %v", err)
+	}
+	lease = renewRelayPayloadTestLease(t, lease, room)
+	secondPaths, err := lease.openGeneration(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRelayPayloadTestFile(t, filepath.Join(secondPaths.attachments, "opaque"), "second legacy attachment")
+	lease = renewRelayPayloadTestLease(t, lease, room)
+
+	if err := lease.retireRestoredPayload(next, operation); err != nil {
+		t.Fatal(err)
+	}
+	expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+	expectRelayPayloadTestFile(t, filepath.Join(marker, first.RelayID+"-"+first.GenerationID, "active", "broker", "queued"), "first legacy queue")
+	expectRelayPayloadTestFile(t, filepath.Join(marker, second.RelayID+"-"+second.GenerationID, "active", "attachments", "opaque"), "second legacy attachment")
+	expectRelayPayloadTestFile(t, community, "synthetic Community")
+
+	lease = renewRelayPayloadTestLease(t, lease, room)
+	expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+	if err := lease.verifyRetiredRestoredPayload(next, operation); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.retireRestoredPayload(next, operation); err != nil {
+		t.Fatalf("resync exact retired root: %v", err)
+	}
+	if err := lease.retireRestoredPayload(first, operation); err == nil {
+		t.Fatal("same operation accepted a different target")
+	}
+	if err := lease.verifyRetiredRestoredPayload(next, strings.Repeat("f", 64)); err == nil {
+		t.Fatal("verification accepted a different operation's marker")
+	}
+
+	current, err := lease.openGeneration(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRelayPayloadTestFile(t, filepath.Join(current.broker, "new"), "reopened target")
+	lease = renewRelayPayloadTestLease(t, lease, room)
+	if err := lease.verifyRetiredRestoredPayload(next, operation); err == nil {
+		t.Fatal("verification accepted a reopened target")
+	}
+	if err := lease.retireRestoredPayload(next, operation); err == nil {
+		t.Fatal("retry retired the new target")
+	}
+	expectRelayPayloadTestFile(t, filepath.Join(relayPayloadTestScopePath(room, next), "active", "broker", "new"), "reopened target")
+}
+
+func TestRelayRestoredPayloadEmptyAndOccupiedTarget(t *testing.T) {
+	_, next := relayPayloadTestScopes()
+	operation := strings.Repeat("e", 64)
+	t.Run("empty imported root", func(t *testing.T) {
+		room := t.TempDir()
+		lease := openRelayPayloadTestLease(t, room)
+		defer func() { _ = lease.close() }()
+		if err := lease.retireRestoredPayload(next, operation); err != nil {
+			t.Fatal(err)
+		}
+		lease = renewRelayPayloadTestLease(t, lease, room)
+		if err := lease.verifyRetiredRestoredPayload(next, operation); err != nil {
+			t.Fatal(err)
+		}
+		expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+	})
+	t.Run("only historical retirement on import", func(t *testing.T) {
+		room := t.TempDir()
+		previous, _ := relayPayloadTestScopes()
+		oldMarker := filepath.Join(room, relayRetiredPayloadPrefix+strings.Repeat("f", 64)+"-"+previous.RelayID+"-"+previous.GenerationID)
+		if err := os.Mkdir(oldMarker, 0700); err != nil {
+			t.Fatal(err)
+		}
+		oldPayload := filepath.Join(oldMarker, "opaque")
+		writeRelayPayloadTestFile(t, oldPayload, "retained earlier retirement")
+		lease := openRelayPayloadTestLease(t, room)
+		defer lease.close()
+		if err := lease.verifyRetiredRestoredPayload(next, operation); err == nil {
+			t.Fatal("historical retirement substituted for the exact marker")
+		}
+		if err := lease.retireRestoredPayload(next, operation); err != nil {
+			t.Fatal(err)
+		}
+		if err := lease.verifyRetiredRestoredPayload(next, operation); err != nil {
+			t.Fatal(err)
+		}
+		expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+		expectRelayPayloadTestFile(t, oldPayload, "retained earlier retirement")
+	})
+	t.Run("occupied imported target", func(t *testing.T) {
+		room := t.TempDir()
+		target := relayPayloadTestScopePath(room, next)
+		if err := os.MkdirAll(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeRelayPayloadTestFile(t, filepath.Join(target, "legacy-data"), "old target must not change")
+		lease := openRelayPayloadTestLease(t, room)
+		defer lease.close()
+		if err := lease.retireRestoredPayload(next, operation); err == nil {
+			t.Fatal("retirement accepted an occupied target")
+		}
+		expectRelayPayloadTestFile(t, filepath.Join(target, "legacy-data"), "old target must not change")
+	})
+	t.Run("target generation under another Relay ID", func(t *testing.T) {
+		for _, retired := range []bool{false, true} {
+			room := t.TempDir()
+			payload := filepath.Join(room, relayPayloadDirectory)
+			if retired {
+				payload = filepath.Join(room, relayRetiredPayloadPrefix+operation+"-"+next.RelayID+"-"+next.GenerationID)
+			}
+			collision := filepath.Join(payload, strings.Repeat("f", 64)+"-"+next.GenerationID)
+			if err := os.MkdirAll(collision, 0700); err != nil {
+				t.Fatal(err)
+			}
+			lease := openRelayPayloadTestLease(t, room)
+			err := lease.retireRestoredPayload(next, operation)
+			if !errors.Is(err, errRelayPayloadUnavailable) {
+				t.Fatalf("retirement accepted the target generation under another Relay ID (retired=%t): %v", retired, err)
+			}
+			if retired {
+				err := lease.verifyRetiredRestoredPayload(next, operation)
+				if !errors.Is(err, errRelayPayloadUnavailable) {
+					t.Fatalf("verification accepted the archived target generation under another Relay ID: %v", err)
+				}
+				expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+			}
+			lease.close()
+		}
+	})
+	t.Run("symlink marker", func(t *testing.T) {
+		room, outside := t.TempDir(), t.TempDir()
+		marker := filepath.Join(room, relayRetiredPayloadPrefix+operation+"-"+next.RelayID+"-"+next.GenerationID)
+		if err := os.Symlink(outside, marker); err != nil {
+			t.Fatal(err)
+		}
+		lease := openRelayPayloadTestLease(t, room)
+		defer lease.close()
+		if err := lease.retireRestoredPayload(next, operation); err == nil {
+			t.Fatal("retirement accepted a symlink marker")
+		}
+		if err := lease.verifyRetiredRestoredPayload(next, operation); err == nil {
+			t.Fatal("verification accepted a symlink marker")
+		}
+		expectNoRelayPayloadTestPath(t, filepath.Join(room, relayPayloadDirectory))
+	})
 }

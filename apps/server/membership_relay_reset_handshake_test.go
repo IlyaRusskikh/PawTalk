@@ -11,12 +11,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 type resetHandshakeTestHost struct {
 	t          *testing.T
 	fixture    relayResetTestFixture
 	binding    relayHostBinding
+	prior      relaypolicy.FriendCodeScope
 	secret     [32]byte
 	old        relayHostAuthorityHead
 	actions    []string
@@ -33,7 +36,7 @@ func newResetHandshakeTestHost(t *testing.T) *resetHandshakeTestHost {
 	t.Helper()
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
-	return &resetHandshakeTestHost{t: t, fixture: fixture, old: old,
+	return &resetHandshakeTestHost{t: t, fixture: fixture, old: old, prior: fixture.previous.scope,
 		binding: relayHostBinding{Project: "pawtalk-012345abcdef", RelayID: fixture.successor.scope.RelayID,
 			Generation: fixture.successor.scope.GenerationID, RuntimeID: strings.Repeat("d", 32)},
 		secret: sha256.Sum256([]byte("fixture-only generation reset key")), nonces: make(map[string]bool)}
@@ -56,7 +59,7 @@ func resetHandshakeTestMAC(t *testing.T, secret [32]byte, domain string, request
 func (host *resetHandshakeTestHost) exchange(_ context.Context, request relayHostResetRequest) (relayHostObservationResponse, error) {
 	host.t.Helper()
 	if request.relayHostBinding != host.binding || request.Head != host.fixture.approved ||
-		request.PreviousRelayID != host.fixture.previous.scope.RelayID || request.PreviousGeneration != host.fixture.previous.scope.GenerationID ||
+		request.PreviousRelayID != host.prior.RelayID || request.PreviousGeneration != host.prior.GenerationID ||
 		!validHexID(request.Nonce, 64) || host.nonces[request.Nonce] || request.IssuedAtMS != host.fixture.now.UnixMilli() ||
 		request.ExpiresAtMS != host.fixture.now.Add(5*time.Second).UnixMilli() {
 		host.t.Fatal("reset request did not match both scopes, approved head, nonce or deadline")
@@ -239,4 +242,92 @@ func TestRelayResetHandshakeDeniesWrongTargetBeforeContactingManager(t *testing.
 		t.Fatal("different target reached the Manager after the exact reset committed")
 	}
 	expectRelayAuthorityCurrent(t, host.fixture.relaySessionTestFixture, host.fixture.successor, host.fixture.approved, nil)
+}
+
+func TestRelayRestoredResetDoesNotUseImportedScopeForHostAuthorization(t *testing.T) {
+	host := newResetHandshakeTestHost(t)
+	host.prior = relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("2", 64)}
+	ctx, fixture := t.Context(), host.fixture
+	clock := func() time.Time { return fixture.now }
+	archive, err := fixture.successor.inspectRestoredResetSource(ctx, fixture.approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinateRelayGenerationReset(ctx, fixture.store, host.binding, host.prior,
+		fixture.approved, host.secret, clock, host.exchange, host.observe); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("ordinary reset of a different archived scope = %v", err)
+	}
+	if len(host.actions) != 0 {
+		t.Fatal("ordinary reset asked for a permit on unrelated storage")
+	}
+	host.forge = true
+	if err := coordinateRelayRestoredGenerationReset(ctx, fixture.store, host.binding, host.prior,
+		fixture.approved, archive, host.secret, clock, host.exchange, host.observe); err == nil {
+		t.Fatal("accepted restored scope without host permission")
+	}
+	expectRelayResetMetadata(t, fixture, true)
+	host.forge = false
+	if err := coordinateRelayRestoredGenerationReset(ctx, fixture.store, host.binding, host.prior,
+		fixture.approved, archive, host.secret, clock, host.exchange, host.observe); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := fixture.successor.inspectRestoredResetSource(ctx, fixture.approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinateRelayRestoredGenerationReset(ctx, fixture.store, host.binding, host.prior,
+		fixture.approved, committed, host.secret, clock, host.exchange, host.observe); err != nil {
+		t.Fatalf("exact successor did not support retry: %v", err)
+	}
+	expectRelayResetMetadata(t, fixture, false)
+	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, fixture.approved, nil)
+	if !slices.Equal(host.actions, []string{"authorize", "authorize", "finalize"}) || host.observed != 2 {
+		t.Fatalf("exchanged actions %v and %d observations", host.actions, host.observed)
+	}
+}
+
+func TestRelayRestoredResetChecksImportedScopeAgainInsideWriter(t *testing.T) {
+	host := newResetHandshakeTestHost(t)
+	host.prior.GenerationID = strings.Repeat("2", 64)
+	ctx, fixture := t.Context(), host.fixture
+	changed := strings.Repeat("3", 64)
+	archive, err := fixture.successor.inspectRestoredResetSource(ctx, fixture.approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange := func(ctx context.Context, request relayHostResetRequest) (relayHostObservationResponse, error) {
+		proof, err := host.exchange(ctx, request)
+		if err != nil || request.Action != relayHostResetAuthorize {
+			return proof, err
+		}
+		_, err = fixture.store.db.ExecContext(ctx, "UPDATE relay_server_authority SET generation_id=? WHERE id=1", changed)
+		return proof, err
+	}
+	err = coordinateRelayRestoredGenerationReset(ctx, fixture.store, host.binding, host.prior, fixture.approved,
+		archive, host.secret, func() time.Time { return fixture.now }, exchange, host.observe)
+	if !errors.Is(err, errRelayServerAuthorityMismatch) || !slices.Equal(host.actions, []string{"authorize"}) {
+		t.Fatalf("changed local source = %v after actions %v", err, host.actions)
+	}
+	expectRelayResetMetadata(t, fixture, true)
+}
+
+func TestRelayRestoredResetDeniesInconsistentArchiveBeforePermit(t *testing.T) {
+	for _, test := range []struct {
+		name, change string
+	}{
+		{"orphaned policy rows", "DELETE FROM relay_server_authority"},
+		{"foreign scoped row", "UPDATE relay_session_rosters SET generation_id='" + strings.Repeat("3", 64) + "'"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			host := newResetHandshakeTestHost(t)
+			fixture := host.fixture
+			if _, err := fixture.store.db.ExecContext(t.Context(), test.change); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.successor.inspectRestoredResetSource(t.Context(), fixture.approved); !errors.Is(err, errRelayServerAuthorityMismatch) {
+				t.Fatalf("invalid archive preflight = %v", err)
+			}
+			expectRelayResetMetadata(t, fixture, true)
+		})
+	}
 }

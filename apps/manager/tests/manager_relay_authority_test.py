@@ -1,7 +1,7 @@
 """Host authority transition tests with synthetic verified Server observations."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -966,6 +966,7 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                     template=base64.b64encode(b'restored fixture template').decode())
         archive = self.root / 'candidate.tar'
         archive.write_bytes(b'synthetic snapshot data')
+        meta['sha256'] = controller.checksum(archive)
         source = self.root / 'original-room'
         source.write_bytes(b'original Community data')
         return meta, archive, source
@@ -979,26 +980,31 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         marker = (self.manager.directory / release.RELAY_PROVISIONED_FILE).read_bytes()
         imported = {}
 
-        def import_backup(state, candidate):
+        def import_backup(state, candidate, *, restore_operation):
             self.assertEqual(json.loads(self.authority.path.read_text()), floor)
             self.assertEqual(self.manager.state(), self.installed)
             self.assertEqual(self.manager.template.read_bytes(), b'original fixture template')
             self.assertEqual(self.manager.config()['PAWTALK_PUBLIC_IP'], '203.0.113.10')
             self.assertNotEqual(state['volume'], self.project)
-            self.assertEqual(candidate, archive)
-            imported[state['volume']] = candidate.read_bytes()
+            self.assertEqual(Path(candidate.name), archive)
+            imported[state['volume']] = candidate.read()
+            self.assertRegex(restore_operation, r'^[a-f0-9]{64}$')
 
         def healthy(state, _config, identity):
             self.assertEqual(imported[state['volume']], b'synthetic snapshot data')
             self.assertEqual(identity, 'fixture room')
             self.assertEqual(json.loads(self.authority.path.read_text()), floor)
 
-        with (patch.object(self.manager.runtime, 'import_backup', side_effect=import_backup) as load,
+        with (patch.object(self.manager.runtime, 'relay_reset_daemon', side_effect=nullcontext),
+              patch.object(self.manager.runtime, 'import_backup', side_effect=import_backup) as load,
+              patch.object(self.manager.runtime, 'verify_restored_volume'),
               patch.object(self.manager.runtime, 'start') as start,
               patch.object(self.manager.runtime, 'healthy', side_effect=healthy) as check,
               controller.lock(self.authority.lock_file, timeout=5)):
             restored = self.manager._restore_snapshot(meta, archive, resume=True)
-        load.assert_called_once_with(restored, archive)
+        load.assert_called_once()
+        self.assertEqual(load.call_args.args[0], restored)
+        self.assertTrue(load.call_args.args[1].closed)
         start.assert_called_once_with(restored, meta['config'])
         check.assert_called_once_with(restored, meta['config'], 'fixture room')
         self.assertEqual(source.read_bytes(), b'original Community data')
@@ -1111,11 +1117,12 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 with self.authority.reset_runtime_lease():
                     self.fail(f'reset runtime was admitted during {name}')
 
-        def fail_import(_state, _candidate):
+        def fail_import(_state, _candidate, *, restore_operation=None):
             phase('failed import')
             raise OSError('fixture import failed')
 
-        with (patch.object(self.manager.runtime, 'import_backup', side_effect=fail_import),
+        with (patch.object(self.manager.runtime, 'relay_reset_daemon', side_effect=nullcontext, create=True),
+              patch.object(self.manager.runtime, 'import_backup', side_effect=fail_import),
               controller.lock(self.authority.lock_file, timeout=0)):
             with self.assertRaisesRegex(OSError, 'fixture import failed'):
                 self.manager._restore_snapshot(meta, archive, resume=True)
@@ -1135,7 +1142,9 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 phase('state')
             save(path, value)
 
-        with (patch.object(self.manager.runtime, 'import_backup', side_effect=lambda *_: phase('import')),
+        with (patch.object(self.manager.runtime, 'relay_reset_daemon', side_effect=nullcontext, create=True),
+              patch.object(self.manager.runtime, 'import_backup', side_effect=lambda *_, **__: phase('import')),
+              patch.object(self.manager.runtime, 'verify_restored_volume', create=True),
               patch.object(controller, 'atomic', side_effect=replace_template),
               patch.object(controller, 'write_config', side_effect=replace_config),
               patch.object(controller, 'save', side_effect=save_state),
@@ -1346,7 +1355,7 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         binding, authorize, secret = self.reset_request('authorize')
         _, finalize, _ = self.reset_request('finalize')
 
-        def import_candidate(_state, _archive):
+        def import_candidate(_state, _archive, *, restore_operation=None):
             self.assertEqual(json.loads(self.authority.path.read_text()), original)
             raise OSError('fixture later restore failure')
 
@@ -1355,7 +1364,8 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 self.stage_fixture_reset()
                 if issued:
                     self.authority.reset_runtime(binding, authorize, secret, 1000)
-                with (patch.object(self.manager.runtime, 'import_backup', side_effect=import_candidate) as load,
+                with (patch.object(self.manager.runtime, 'relay_reset_daemon', side_effect=nullcontext, create=True),
+                      patch.object(self.manager.runtime, 'import_backup', side_effect=import_candidate) as load,
                       controller.lock(self.authority.lock_file, timeout=5)):
                     with self.assertRaisesRegex(OSError, 'later restore failure'):
                         self.manager._restore_snapshot(meta, archive, resume=True)

@@ -515,7 +515,8 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'reset')
             return {'mac': mac}
 
-    def drive_reset_worker(self, binding, previous_relay_id, previous_generation, head, secret, nonce, read_frame, write_frame):
+    def drive_reset_worker(self, binding, previous_relay_id, previous_generation, head, secret, nonce, read_frame, write_frame,
+                           *, restore_operation=None):
         """Drive a bounded private pipe; caller holds reset lease and has stopped the old runtime.
 
         The callbacks decode/encode a single bounded frame, with None for clean
@@ -531,6 +532,10 @@ class RelayRecoveryAuthority:
             raise ValueError('Invalid Relay reset worker scope or nonce')
         head = _relay_reset_head(head)
         fields = (*scope, nonce, previous_relay_id, previous_generation, str(head['revision']), head['operation'], head['digest'])
+        if restore_operation is not None:
+            if not _relay_observation_matches(restore_operation, r'[a-f0-9]{64}'):
+                raise ValueError('Invalid managed Relay restore operation')
+            fields += (restore_operation,)
         _require_reset_worker_receipt(read_frame(), 'isolated', secret, _RESET_WORKER_ISOLATED_DOMAIN, fields)
 
         try:
@@ -761,6 +766,7 @@ class Controller:
         self.state_file = self.directory/'installed.json'
         self.journal = self.directory/'transaction.json'
         self.relay_reset_journal = self.directory/'relay-reset-operation.json'
+        self.relay_restore_receipt = self.directory/'relay-restore-receipt.json'
         self.relay_recovery = RelayRecoveryAuthority(self.directory)
         if runtime is None and WINDOWS:
             from .native import NativeRuntime
@@ -820,10 +826,13 @@ class Controller:
             head = operation['head']
             bootstrap = {'binding': binding, 'previousRelayId': previous_relay_id,
                          'previousGeneration': previous_generation, 'head': head, 'nonce': nonce, 'key': secret.hex()}
+            restore_operation = operation.get('restoreOperation')
+            if restore_operation is not None:
+                bootstrap['restoreOperation'] = restore_operation
 
             def drive(read_frame, write_frame):
                 recovery.drive_reset_worker(binding, previous_relay_id, previous_generation, head,
-                                            secret, nonce, read_frame, write_frame)
+                                            secret, nonce, read_frame, write_frame, restore_operation=restore_operation)
 
             completed = False
             try:
@@ -841,11 +850,39 @@ class Controller:
                             self.runtime.start(state, config)
                         self.runtime.healthy(state, config, state.get('identity'))
                     if completed:
+                        if restore_operation is not None:
+                            receipt = self._relay_restore_for_reset(state, previous_relay_id, previous_generation, operation)
+                            if receipt is None or receipt['restoreOperation'] != restore_operation:
+                                raise ValueError('Managed Relay restore receipt changed during reset')
+                            save(self.relay_restore_receipt, {**receipt, 'phase': 'consumed'})
                         remove(self.relay_reset_journal)
                     elif operation['resume']:
                         # The Community room has been restored. A later retry
                         # samples its run state again before stopping it.
                         save(self.relay_reset_journal, {**operation, 'resume': False})
+
+    def _relay_restore_for_reset(self, state, previous_relay_id, previous_generation, operation):
+        receipt = _read_relay_record(self.relay_restore_receipt, _RELAY_HOST_SOCKET_LIMIT, 'managed Relay restore receipt')
+        if receipt is None:
+            return None
+        identifiers = ('archiveSha256', 'previousRelayId', 'previousGeneration', 'restoreOperation')
+        if (receipt.keys() != {*identifiers, 'schema', 'phase', 'project', 'image', 'volume'}
+                or type(receipt['schema']) is not int or receipt['schema'] != 1
+                or receipt['phase'] not in ('prepared', 'complete', 'consumed')
+                or receipt['project'] != state['project']
+                or not isinstance(receipt['image'], str)
+                or not _relay_observation_matches(receipt['volume'], re.escape(state['project']) + r'-restore-[a-f0-9]{12}')
+                or any(not _relay_observation_matches(receipt[key], r'[a-f0-9]{64}') for key in identifiers)):
+            raise ValueError('Invalid managed Relay restore receipt')
+        exact = ((receipt['image'], receipt['volume'], receipt['previousRelayId'], receipt['previousGeneration'])
+                 == (state['image'], state['volume'], previous_relay_id, previous_generation))
+        if receipt['phase'] == 'consumed':
+            # A crash can retain the exact journal after marking its receipt consumed.
+            if operation is None or 'restoreOperation' not in operation:
+                return None
+        if receipt['phase'] == 'prepared' or not exact:
+            raise ValueError('Managed Relay restore receipt does not match a completed import')
+        return receipt
 
     def _prepare_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation):
         if self.journal.exists():
@@ -859,6 +896,9 @@ class Controller:
                  'previousRelayId': previous_relay_id, 'previousGeneration': previous_generation,
                  'relayId': relay_id, 'generation': generation}
         operation = _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
+        receipt = self._relay_restore_for_reset(state, previous_relay_id, previous_generation, operation)
+        if receipt is not None:
+            scope['restoreOperation'] = receipt['restoreOperation']
         if operation is not None:
             if (operation.keys() != scope.keys() | {'head', 'resume'}
                     or type(operation['schema']) is not int or type(operation['resume']) is not bool
@@ -879,6 +919,8 @@ class Controller:
                     or authority['pending'] is not None or 'genesisAvailable' in authority):
                 raise ValueError('Relay reset requires quarantine or the exact completed reset operation')
 
+        if receipt is not None:
+            self.runtime.verify_restored_volume(state, receipt['restoreOperation'])
         if operation is not None:
             self.runtime.recover_relay_reset_worker(state, head)
         self.runtime.assert_no_reset_worker(state)
@@ -1085,6 +1127,30 @@ class Controller:
             with self.relay_recovery.reset_runtime_lease():
                 self.require_no_stranded_relay_reset()
                 self.relay_recovery._quarantine_restore_locked()
+                authority = floor['authority']
+                if sys.platform == 'linux' and not WINDOWS and 'relayId' in authority:
+                    previous_relay_id, previous_generation = authority['relayId'], authority['generation']
+                    self.relay_recovery._read_reset_locked(previous['project'], previous_relay_id, previous_generation)
+                    with archive.open('rb') as source, self.runtime.relay_reset_daemon():
+                        archive_digest = hashlib.file_digest(source, 'sha256').hexdigest()
+                        if archive_digest != meta.get('sha256'):
+                            raise ValueError('Backup integrity check failed before Relay restore')
+                        source.seek(0)
+                        volume = previous['project']+'-restore-'+uuid.uuid4().hex[:12]
+                        receipt = {'schema': 1, 'phase': 'prepared', 'project': previous['project'], 'image': previous['image'],
+                                   'volume': volume, 'archiveSha256': archive_digest, 'previousRelayId': previous_relay_id,
+                                   'previousGeneration': previous_generation, 'restoreOperation': secrets.token_hex(32)}
+                        save(self.relay_restore_receipt, receipt)
+                        if self.relay_reset_journal.exists():
+                            remove(self.relay_reset_journal)
+                        restored = self._import_snapshot(meta, source, resume=resume, volume=volume,
+                                                         restore_operation=receipt['restoreOperation'])
+                        installed = read_relay_installation(self.directory)
+                        if installed is None or any(installed.get(key) != receipt[key] for key in ('project', 'image', 'volume')):
+                            raise ValueError('Selected Server state does not match managed Relay restore')
+                        self.runtime.verify_restored_volume(installed, receipt['restoreOperation'])
+                        save(self.relay_restore_receipt, {**receipt, 'phase': 'complete'})
+                    return restored
                 # The recovery barrier invalidates both the old permit and the
                 # host-side launcher intent before a different volume is selected.
                 if self.relay_reset_journal.exists():
@@ -1092,12 +1158,17 @@ class Controller:
                 return self._import_snapshot(meta, archive, resume=resume)
         return self._import_snapshot(meta, archive, resume=resume)
 
-    def _import_snapshot(self,meta,archive,*,resume):
+    def _import_snapshot(self,meta,archive,*,resume,volume=None,restore_operation=None):
         previous = meta['state']
-        restored = {**previous,'volume':previous['project']+'-restore-'+uuid.uuid4().hex[:12]}
+        if volume is None:
+            volume = previous['project']+'-restore-'+uuid.uuid4().hex[:12]
+        restored = {**previous,'volume':volume}
         if self.state_file.exists() and self.state().get('relayRecoveryActivated', False) is not False:
             restored['relayRecoveryActivated'] = True
-        self.runtime.import_backup(restored,archive)
+        if restore_operation is None:
+            self.runtime.import_backup(restored, archive)
+        else:
+            self.runtime.import_backup(restored, archive, restore_operation=restore_operation)
         atomic(self.template,base64.b64decode(meta['template'],validate=True))
         write_config(self.etc/'config.env',meta['config'])
         if resume:

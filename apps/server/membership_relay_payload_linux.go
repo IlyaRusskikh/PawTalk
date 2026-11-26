@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -13,6 +14,7 @@ import (
 )
 
 const relayPayloadDirectory = "relay-payload-v1"
+const relayRetiredPayloadPrefix = relayPayloadDirectory + "-retired-"
 
 var (
 	errRelayPayloadUnavailable = errors.New("relay payload storage is unsafe or unavailable")
@@ -25,6 +27,7 @@ var (
 // lease. Callers still need current authority for the exact logical scope.
 type relayPayloadLease struct {
 	mu   sync.Mutex
+	data *os.Root
 	root *os.Root
 	// Lock the mounted room directory, not a replaceable payload entry.
 	lock                *os.File
@@ -52,7 +55,12 @@ func acquireRelayPayloadLease(dataDir string) (*relayPayloadLease, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer data.Close()
+	keepData := false
+	defer func() {
+		if !keepData {
+			data.Close()
+		}
+	}()
 	actual, err := data.Stat(".")
 	if err != nil {
 		return nil, err
@@ -71,28 +79,39 @@ func acquireRelayPayloadLease(dataDir string) (*relayPayloadLease, error) {
 		}
 		return nil, err
 	}
-	root, err := prepareRelayPayloadRoot(data)
-	if err != nil {
+	root, err := openRelayPayloadRoot(data, relayPayloadDirectory)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		lock.Close()
 		return nil, err
 	}
-	return &relayPayloadLease{root: root, lock: lock}, nil
+	keepData = true
+	return &relayPayloadLease{data: data, root: root, lock: lock}, nil
 }
 
-func prepareRelayPayloadRoot(data *os.Root) (*os.Root, error) {
-	if err := ensureRelayPayloadDir(data, relayPayloadDirectory); err != nil {
-		return nil, err
+// A reset retry must be able to distinguish an absent active root from a
+// reopened one. Create the ordinary payload root only when a caller needs it.
+func (lease *relayPayloadLease) preparePayloadRoot() error {
+	if lease.root != nil {
+		return nil
 	}
-	if err := syncRelayPayloadDir(data, "."); err != nil {
-		return nil, err
+	if err := ensureRelayPayloadDir(lease.data, relayPayloadDirectory); err != nil {
+		return err
 	}
-	return openRelayPayloadRoot(data, relayPayloadDirectory)
+	if err := syncRelayPayloadDir(lease.data, "."); err != nil {
+		return err
+	}
+	root, err := openRelayPayloadRoot(lease.data, relayPayloadDirectory)
+	if err != nil {
+		return err
+	}
+	lease.root = root
+	return nil
 }
 
 func (lease *relayPayloadLease) close() error {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	if lease.root == nil {
+	if lease.data == nil {
 		return nil
 	}
 	var liveErr error
@@ -100,8 +119,11 @@ func (lease *relayPayloadLease) close() error {
 		liveErr = errors.Join(lease.broker.Close(), lease.attachments.Close())
 		lease.broker, lease.attachments = nil, nil
 	}
-	err := errors.Join(liveErr, lease.root.Close(), lease.lock.Close())
-	lease.root, lease.lock = nil, nil
+	if lease.root != nil {
+		liveErr = errors.Join(liveErr, lease.root.Close())
+	}
+	err := errors.Join(liveErr, lease.data.Close(), lease.lock.Close())
+	lease.data, lease.root, lease.lock = nil, nil, nil
 	return err
 }
 
@@ -110,7 +132,7 @@ func (lease *relayPayloadLease) openGeneration(scope relaypolicy.FriendCodeScope
 	defer lease.mu.Unlock()
 	var empty relayPayloadDirectories
 	name, err := relayPayloadScopeName(scope)
-	if err != nil || lease.root == nil {
+	if err != nil || lease.data == nil {
 		return empty, errRelayPayloadUnavailable
 	}
 	if lease.liveScope != "" {
@@ -118,6 +140,9 @@ func (lease *relayPayloadLease) openGeneration(scope relaypolicy.FriendCodeScope
 			return empty, errRelayPayloadBusy
 		}
 		return lease.liveDirectories(), nil
+	}
+	if err := lease.preparePayloadRoot(); err != nil {
+		return empty, err
 	}
 	generation, err := lease.openScopeRoot(name)
 	if err != nil {
@@ -168,6 +193,126 @@ func (lease *relayPayloadLease) openGeneration(scope relaypolicy.FriendCodeScope
 	return lease.liveDirectories(), nil
 }
 
+// retireRestoredPayload isolates all imported Relay payloads without selecting
+// an old scope from the archive. The caller independently fences the volume
+// and authorizes the reset before letting the new generation open payloads.
+func (lease *relayPayloadLease) retireRestoredPayload(next relaypolicy.FriendCodeScope, operation string) error {
+	return lease.checkRestoredPayloadRetirement(next, operation, false)
+}
+
+func (lease *relayPayloadLease) verifyRetiredRestoredPayload(next relaypolicy.FriendCodeScope, operation string) error {
+	return lease.checkRestoredPayloadRetirement(next, operation, true)
+}
+
+func (lease *relayPayloadLease) checkRestoredPayloadRetirement(next relaypolicy.FriendCodeScope, operation string, verifyOnly bool) error {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	target, err := relayPayloadScopeName(next)
+	if err != nil || !validHexID(operation, 64) || lease.data == nil {
+		return errRelayPayloadUnavailable
+	}
+	if lease.liveScope != "" {
+		return errRelayPayloadBusy
+	}
+
+	markerPrefix := relayRetiredPayloadPrefix + operation
+	marker := markerPrefix + "-" + target
+	if err := checkRelayRetirementMarkers(lease.data, markerPrefix, marker); err != nil {
+		return err
+	}
+	active, err := relayPayloadDirExists(lease.data, relayPayloadDirectory)
+	if err != nil {
+		return err
+	}
+	retired, err := relayPayloadDirExists(lease.data, marker)
+	if err != nil {
+		return err
+	}
+	if retired {
+		if active {
+			return errRelayPayloadUnavailable
+		}
+		archived, err := openRelayPayloadRoot(lease.data, marker)
+		if err != nil {
+			return err
+		}
+		defer archived.Close()
+		if err := requireAbsentRestoredPayloadGeneration(archived, next.GenerationID); err != nil {
+			return err
+		}
+		return syncRelayPayloadDir(lease.data, ".")
+	}
+	if verifyOnly {
+		return errRelayPayloadUnavailable
+	}
+	if !active {
+		// Retire an empty root too, so a successful reset has the same durable
+		// evidence whether or not the imported volume contained Relay files.
+		if err := ensureRelayPayloadDir(lease.data, relayPayloadDirectory); err != nil {
+			return err
+		}
+	}
+	source, err := openRelayPayloadRoot(lease.data, relayPayloadDirectory)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	if err := requireAbsentRestoredPayloadGeneration(source, next.GenerationID); err != nil {
+		return err
+	}
+	if err := lease.data.Rename(relayPayloadDirectory, marker); err != nil {
+		return err
+	}
+	// Drop the former active descriptor even if syncing the rename fails.
+	// An exact retry verifies the retired entry and repeats the same sync.
+	if lease.root != nil {
+		defer lease.root.Close()
+		lease.root = nil
+	}
+	return syncRelayPayloadDir(lease.data, ".")
+}
+
+func checkRelayRetirementMarkers(room *os.Root, operationPrefix, expected string) error {
+	return scanRelayPayloadNames(room, func(name string) error {
+		if name != expected && strings.HasPrefix(name, operationPrefix) {
+			return errRelayPayloadUnavailable
+		}
+		return nil
+	})
+}
+
+func requireAbsentRestoredPayloadGeneration(root *os.Root, generation string) error {
+	return scanRelayPayloadNames(root, func(name string) error {
+		relayID, generationID, ok := strings.Cut(name, "-")
+		if ok && generationID == generation && validHexID(relayID, 64) {
+			return errRelayPayloadUnavailable
+		}
+		return nil
+	})
+}
+
+func scanRelayPayloadNames(root *os.Root, check func(string) error) error {
+	directory, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	for {
+		names, err := directory.Readdirnames(64)
+		for _, name := range names {
+			if err := check(name); err != nil {
+				return err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 // retireGeneration preserves old bytes without retaining a usable active path.
 // The caller must fence all old runtime users before acquiring the lease.
 func (lease *relayPayloadLease) retireGeneration(previous, next relaypolicy.FriendCodeScope) error {
@@ -175,11 +320,14 @@ func (lease *relayPayloadLease) retireGeneration(previous, next relaypolicy.Frie
 	defer lease.mu.Unlock()
 	oldName, oldErr := relayPayloadScopeName(previous)
 	newName, newErr := relayPayloadScopeName(next)
-	if oldErr != nil || newErr != nil || previous.GenerationID == next.GenerationID || lease.root == nil {
+	if oldErr != nil || newErr != nil || previous.GenerationID == next.GenerationID || lease.data == nil {
 		return errRelayPayloadUnavailable
 	}
 	if lease.liveScope != "" {
 		return errRelayPayloadBusy
+	}
+	if err := lease.preparePayloadRoot(); err != nil {
+		return err
 	}
 	if err := lease.verifyPristineTarget(newName); err != nil {
 		return err
@@ -237,9 +385,13 @@ func (lease *relayPayloadLease) verifyRetiredGeneration(previous, next relaypoli
 }
 
 func (lease *relayPayloadLease) verifyPristineTarget(name string) error {
+	return requireAbsentRelayPayloadPath(lease.root, name)
+}
+
+func requireAbsentRelayPayloadPath(root *os.Root, name string) error {
 	// Any existing entry, including an empty directory or a symlink, makes
 	// the proposed new namespace ineligible for this reset.
-	if _, err := lease.root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+	if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
 			return err
 		}

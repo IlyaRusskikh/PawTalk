@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -50,9 +51,13 @@ func (stream *relayResetWorkerTestStream) Write(data []byte) (int, error) {
 func relayResetWorkerReceiptTestMAC(t *testing.T, domain string, secret [32]byte, input relayResetWorkerInput) string {
 	t.Helper()
 	binding := input.Binding
-	frame, err := signatureFrame(domain, binding.Project, binding.RelayID, binding.Generation, binding.RuntimeID,
+	fields := []string{domain, binding.Project, binding.RelayID, binding.Generation, binding.RuntimeID,
 		input.Nonce, input.PreviousRelayID, input.PreviousGeneration, strconv.FormatInt(input.Head.Revision, 10),
-		input.Head.Operation, input.Head.Digest)
+		input.Head.Operation, input.Head.Digest}
+	if input.RestoreOperation != "" {
+		fields = append(fields, input.RestoreOperation)
+	}
+	frame, err := signatureFrame(fields...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +88,7 @@ func newRelayResetWorkerTestFixture(t *testing.T) (string, *resetHandshakeTestHo
 	}
 	fixture := newRelayResetTestFixture(t, session)
 	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
-	host := &resetHandshakeTestHost{t: t, fixture: fixture, old: old,
+	host := &resetHandshakeTestHost{t: t, fixture: fixture, old: old, prior: fixture.previous.scope,
 		binding: relayHostBinding{Project: "pawtalk-012345abcdef", RelayID: fixture.successor.scope.RelayID,
 			Generation: fixture.successor.scope.GenerationID, RuntimeID: strings.Repeat("d", 32)},
 		secret: sha256.Sum256([]byte("synthetic reset worker key")), nonces: make(map[string]bool)}
@@ -243,4 +248,113 @@ func TestRelayResetWorkerDeniesMalformedInputAndInvalidDatabase(t *testing.T) {
 		t.Fatalf("unsupported database was changed: user_version=%d, %v", version, err)
 	}
 	expectRelayPayloadTestFile(t, filepath.Join(relayPayloadTestScopePath(root, host.fixture.previous.scope), "active", "broker", "queued-canary"), "synthetic broker bytes")
+}
+
+func TestRelayResetWorkerCanonicalOptionalRestoreOperation(t *testing.T) {
+	_, host, legacy := newRelayResetWorkerTestFixture(t)
+	restore := legacy
+	restore.RestoreOperation = strings.Repeat("7", 64)
+	legacyRaw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []relayResetWorkerInput{legacy, restore} {
+		raw, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if input.RestoreOperation != "" {
+			want := string(legacyRaw[:len(legacyRaw)-1]) + `,"restoreOperation":"` + input.RestoreOperation + `"}`
+			if string(raw) != want {
+				t.Fatal("restore receipt token is not the final canonical field")
+			}
+		}
+		pipe := relayResetWorkerPipe{input: bufio.NewReader(bytes.NewReader(append(raw, '\n')))}
+		result, secret, err := pipe.configuration(t.Context())
+		input.Key = ""
+		if result != input || secret != host.secret || err != nil {
+			t.Fatalf("failed to read canonical bootstrap: %v", err)
+		}
+	}
+	for _, extra := range []string{
+		`,"restoreOperation":""`, `,"restoreOperation":null`, `,"restoreOperation":7`,
+		`,"restoreOperation":"` + strings.Repeat("A", 64) + `"`,
+		`,"restoreOperation":"short"`, `,"restoreReceipt":"` + restore.RestoreOperation + `"`,
+		`,"restoreOperation":"` + restore.RestoreOperation + `","restoreOperation":"` + restore.RestoreOperation + `"`,
+	} {
+		pipe := relayResetWorkerPipe{input: bufio.NewReader(strings.NewReader(string(legacyRaw[:len(legacyRaw)-1]) + extra + "}\n"))}
+		if _, _, err := pipe.configuration(t.Context()); !errors.Is(err, errRelayResetWorkerProtocol) {
+			t.Fatalf("accepted malformed restore bootstrap: %v", err)
+		}
+	}
+
+	for _, operation := range []string{"isolated", "complete"} {
+		var stream bytes.Buffer
+		pipe := relayResetWorkerPipe{output: &stream}
+		if err := pipe.receipt(t.Context(), restore, host.secret, operation); err != nil {
+			t.Fatal(err)
+		}
+		var receipt relayResetWorkerFrame
+		if err := json.Unmarshal(stream.Bytes(), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		domain := "pawtalk-relay-reset-" + operation + "-v1"
+		swapped := restore
+		swapped.RestoreOperation = strings.Repeat("8", 64)
+		if receipt.Operation != operation || receipt.MAC != relayResetWorkerReceiptTestMAC(t, domain, host.secret, restore) ||
+			receipt.MAC == relayResetWorkerReceiptTestMAC(t, domain, host.secret, legacy) ||
+			receipt.MAC == relayResetWorkerReceiptTestMAC(t, domain, host.secret, swapped) {
+			t.Fatalf("receipt %s did not bind the exact restore token", operation)
+		}
+	}
+}
+
+func TestRelayResetWorkerRestoreIsolatesWholeArchiveAndRequiresManagerReadiness(t *testing.T) {
+	root, host, input := newRelayResetWorkerTestFixture(t)
+	input.RestoreOperation = strings.Repeat("7", 64)
+	// The authenticated host anchor and the archive's older SQLite scope can differ.
+	input.PreviousRelayID = strings.Repeat("a", 64)
+	input.PreviousGeneration = strings.Repeat("b", 64)
+	archiveScope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("8", 64), GenerationID: strings.Repeat("9", 64)}
+	lease := openRelayPayloadTestLease(t, root)
+	dirs, err := lease.openGeneration(archiveScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRelayPayloadTestFile(t, filepath.Join(dirs.broker, "archive-canary"), "unrelated archive bytes")
+	if err := lease.close(); err != nil {
+		t.Fatal(err)
+	}
+	targetName, err := relayPayloadScopeName(host.fixture.successor.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveName, err := relayPayloadScopeName(archiveScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, relayRetiredPayloadPrefix+input.Head.Operation+"-"+targetName)
+	for _, reply := range []any{nil, map[string]bool{"ready": false}} {
+		stream := &relayResetWorkerTestStream{}
+		if err := json.NewEncoder(&stream.input).Encode(input); err != nil {
+			t.Fatal(err)
+		}
+		stream.respond = func(frame relayResetWorkerFrame) (any, error) {
+			if frame.Operation != "isolated" ||
+				frame.MAC != relayResetWorkerReceiptTestMAC(t, "pawtalk-relay-reset-isolated-v1", host.secret, input) {
+				t.Fatalf("unexpected pre-readiness receipt: %q", frame.Operation)
+			}
+			expectNoRelayPayloadTestPath(t, filepath.Join(root, relayPayloadDirectory))
+			expectNoRelayPayloadTestPath(t, filepath.Join(marker, targetName))
+			expectRelayPayloadTestFile(t, filepath.Join(marker, archiveName, "active", "broker", "archive-canary"), "unrelated archive bytes")
+			return reply, nil
+		}
+		if err := runRelayResetWorker(t.Context(), root, &stream.input, stream); !errors.Is(err, errRelayResetWorkerProtocol) ||
+			!slices.Equal(stream.frames, []string{"isolated"}) {
+			t.Fatalf("restore without affirmative readiness: %v, frames %v", err, stream.frames)
+		}
+		expectRelayAuthorityCurrent(t, host.fixture.relaySessionTestFixture, host.fixture.previous, host.old, nil)
+		expectRelayResetMetadata(t, host.fixture, true)
+	}
+	expectRelayPayloadTestFile(t, filepath.Join(root, "community-sentinel"), "synthetic Community file")
 }
