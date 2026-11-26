@@ -1,6 +1,6 @@
 """Relay reset orchestration with a real host journal and a fake container worker."""
 
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import base64
 import hashlib
 import io
@@ -66,6 +66,9 @@ class RelayResetOperationTests(unittest.TestCase):
         self.runtime.relay_reset_daemon.side_effect = self.daemon_guard
         self.runtime.relay_reset_plan.side_effect = self.plan
         self.runtime.relay_reset_room.side_effect = lambda _state, _config: self.running
+        self.runtime.container.side_effect = lambda *_: {
+            'State': {'Running': self.running, 'Health': {'Status': 'healthy' if self.running else 'unhealthy'}}
+        }
         self.runtime.stop.side_effect = self.stop_room
         self.runtime.assert_no_reset_worker = Mock(side_effect=self.check_worker_cleanup)
         self.runtime.run_relay_reset_worker.side_effect = self.run_worker
@@ -85,6 +88,27 @@ class RelayResetOperationTests(unittest.TestCase):
                     template=base64.b64encode(b'fixture compose template').decode(),
                     config={'PAWTALK_PUBLIC_IP': '192.0.2.10'})
         return meta, archive
+
+    def interrupted_reset(self, *, resume=True):
+        head = dict(revision=1, operation='7' * 64, digest='9' * 64)
+        journal = dict(schema=1, project=self.project, image=self.installed['image'], volume=self.installed['volume'],
+                       previousRelayId=self.previous_relay_id, previousGeneration=self.previous_generation,
+                       relayId=self.relay_id, generation=self.generation, head=head, resume=resume)
+        save(self.journal, journal)
+        self.running = False
+        return journal
+
+    def watchdog(self, now=1000):
+        with controller.lock(self.authority.lock_file, timeout=0):
+            return self.manager.watchdog(now=now)
+
+    def assert_no_watchdog_relay_effects(self):
+        self.runtime.stop.assert_not_called()
+        self.runtime.relay_reset_plan.assert_not_called()
+        self.runtime.run_relay_reset_worker.assert_not_called()
+        self.runtime.start_relay.assert_not_called()
+        self.runtime.compose.assert_not_called()
+        self.assertEqual(self.actions, [])
 
     @contextmanager
     def daemon_guard(self):
@@ -467,6 +491,287 @@ class RelayResetOperationTests(unittest.TestCase):
         self.runtime.run_relay_reset_worker.assert_not_called()
         self.runtime.start.assert_not_called()
         self.assertFalse(self.journal.exists())
+
+    def test_watchdog_recovers_only_community_and_retains_quarantined_reset(self):
+        journal = self.interrupted_reset()
+        self.authority.stage_reset(self.project, *self.args, journal['head'], lambda: None)
+        floor = self.authority.path.read_bytes()
+
+        def recover_worker(state, head):
+            self.assertTrue(self.daemon_open)
+            self.assert_lifetime_leases_held()
+            self.assertEqual((state, head), (self.installed, journal['head']))
+            self.events.append('recover-worker')
+
+        def healthy(state, config, identity):
+            self.assertTrue(self.running)
+            self.assert_lifetime_leases_held()
+            self.assertEqual((state, config, identity), (self.installed, self.config, self.installed['identity']))
+            self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+            self.events.append('health')
+
+        self.runtime.recover_relay_reset_worker.side_effect = recover_worker
+        self.runtime.healthy.side_effect = healthy
+        self.assertEqual(self.watchdog(), 'recovered Community after interrupted Relay reset')
+        self.assertEqual(self.events, ['recover-worker', 'check-worker', 'start', 'health'])
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.assertEqual(json.loads((self.manager.directory / 'health.json').read_bytes()), {'attempts': 0, 'next': 0})
+        self.assertEqual(self.authority.path.read_bytes(), floor)
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_exact_finalized_host_checks_restore_volume_without_restarting_healthy_room(self):
+        meta, archive = self.restore_fixture()
+        with controller.lock(self.authority.lock_file, timeout=0):
+            self.installed = self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.read_restore_receipt()
+        journal = {**self.interrupted_reset(), 'restoreOperation': receipt['restoreOperation']}
+        save(self.journal, journal)
+        floor = self.read_floor()
+        floor['authority'] = dict(relayId=self.relay_id, generation=self.generation, committed=journal['head'], pending=None)
+        save(self.authority.path, floor)
+        self.running = True
+        self.runtime.verify_restored_volume.reset_mock()
+        self.assertEqual(self.watchdog(), 'recovered Community after interrupted Relay reset')
+        self.runtime.verify_restored_volume.assert_called_once_with(self.installed, receipt['restoreOperation'])
+        self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, journal['head'])
+        self.runtime.start.assert_not_called()
+        self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.assertEqual(self.read_restore_receipt(), receipt)
+        self.assertEqual(self.read_floor(), floor)
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_keeps_intentionally_stopped_community_stopped(self):
+        journal = self.interrupted_reset(resume=False)
+        self.assertEqual(self.watchdog(), 'stopped; inspect Docker restart policy or start manually')
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.runtime.start.assert_not_called()
+        self.runtime.healthy.assert_not_called()
+        self.runtime.recover_relay_reset_worker.assert_not_called()
+        self.assert_no_watchdog_relay_effects()
+
+    def test_confirmed_community_stop_cancels_only_its_exact_resume_intent(self):
+        journal = self.interrupted_reset()
+        with controller.lock(self.authority.lock_file, timeout=0):
+            self.manager.cancel_relay_reset_community_resume({**self.installed, 'volume': self.project+'-restore-'+'4'*12})
+            self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+            self.manager.cancel_relay_reset_community_resume(self.installed)
+        self.assertEqual(self.watchdog(), 'stopped; inspect Docker restart policy or start manually')
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.runtime.start.assert_not_called()
+        self.assert_no_watchdog_relay_effects()
+
+    def test_confirmed_cli_stop_cancels_resume_before_refusing_stranded_worker(self):
+        journal = self.interrupted_reset()
+        self.worker_exited = True
+        self.cleanup_uncertain = True
+        args = ['--root', str(self.root), '--lang', 'en', 'stop']
+        with (patch.object(cli, 'Controller', return_value=self.manager), patch.object(cli, 'admin', return_value=True),
+              patch.object(cli.sys.stdin, 'isatty', return_value=False)):
+            with redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(cli.main(args), 1)
+            self.assertIn('Explicit --yes confirmation required', output.getvalue())
+            self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+            self.runtime.assert_no_reset_worker.assert_not_called()
+
+            with redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(cli.main([*args, '--yes']), 1)
+            self.assertIn('cannot confirm worker cleanup', output.getvalue())
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.cleanup_uncertain = False
+        self.assertEqual(self.watchdog(), 'stopped; inspect Docker restart policy or start manually')
+        self.runtime.start.assert_not_called()
+        self.assert_no_watchdog_relay_effects()
+
+    def test_restore_carries_only_exact_pending_community_resume_to_new_volume(self):
+        self.manager.template.parent.mkdir(parents=True)
+        self.manager.template.write_bytes(b'fixture template')
+        self.runtime.start.side_effect = None
+        for matching_scope in (True, False):
+            with self.subTest(matching_scope=matching_scope):
+                journal = self.interrupted_reset()
+                if not matching_scope:
+                    save(self.journal, {**journal, 'volume': self.project+'-restore-'+'4'*12})
+                meta, archive = self.restore_fixture()
+
+                def backup(entry, *, resume):
+                    self.assertFalse(self.running)
+                    self.assertFalse(resume)
+                    self.assertIs(entry['resume'], matching_scope)
+                    self.assertEqual(json.loads(self.manager.journal.read_bytes()), entry)
+
+                with (patch.object(self.manager, 'snapshot', return_value=(meta, archive)),
+                      patch.object(self.manager, 'backup', side_effect=backup),
+                      controller.lock(self.authority.lock_file, timeout=0)):
+                    self.manager.restore('fixture-backup')
+                selected = self.manager.state()
+                self.assertNotEqual(selected['volume'], self.installed['volume'])
+                self.assertFalse(self.manager.journal.exists())
+                self.assertFalse(self.journal.exists())
+                if matching_scope:
+                    self.runtime.start.assert_called_once_with(selected, meta['config'])
+                    self.runtime.healthy.assert_called_once_with(selected, meta['config'], self.installed['identity'])
+                else:
+                    self.runtime.start.assert_not_called()
+                    self.runtime.healthy.assert_not_called()
+                self.runtime.start.reset_mock()
+                self.runtime.healthy.reset_mock()
+                self.installed = selected
+
+    def test_explicit_cli_start_can_recover_after_corrupt_automatic_backoff(self):
+        journal = self.interrupted_reset()
+        health = self.manager.directory / 'health.json'
+        health.write_bytes(b'{')
+        with self.assertRaisesRegex(ValueError, 'Unable to read Community health state'):
+            self.watchdog()
+        self.runtime.start.assert_not_called()
+        with (patch.object(cli, 'Controller', return_value=self.manager), patch.object(cli, 'admin', return_value=True),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main(['--root', str(self.root), '--lang', 'en', 'start']), 0)
+        self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, journal['head'])
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.assertEqual(json.loads(health.read_bytes()), {'attempts': 0, 'next': 0})
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_denies_missing_room_identity_before_restart(self):
+        journal = self.interrupted_reset()
+        del self.installed['identity']
+        save(self.manager.state_file, self.installed)
+        with self.assertRaisesRegex(ValueError, 'identity'):
+            self.watchdog()
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.runtime.start.assert_not_called()
+        self.runtime.healthy.assert_not_called()
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_denies_foreign_journal_and_foreign_finalized_head(self):
+        journal = self.interrupted_reset()
+        with (self.subTest('foreign volume'), self.assertRaisesRegex(ValueError, 'different managed room or scope')):
+            save(self.journal, {**journal, 'volume': self.project+'-restore-'+'4'*12})
+            self.watchdog()
+        save(self.journal, journal)
+        floor = self.read_floor()
+        floor['authority'] = dict(relayId=self.relay_id, generation=self.generation,
+                                  committed={**journal['head'], 'digest': '8' * 64}, pending=None)
+        save(self.authority.path, floor)
+        with (self.subTest('foreign committed head'), self.assertRaisesRegex(ValueError, 'exact completed reset operation')):
+            self.watchdog()
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.assertEqual(self.read_floor(), floor)
+        self.runtime.recover_relay_reset_worker.assert_not_called()
+        self.runtime.start.assert_not_called()
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_denies_replaced_restore_volume_before_worker_cleanup(self):
+        meta, archive = self.restore_fixture()
+        with controller.lock(self.authority.lock_file, timeout=0):
+            self.installed = self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.read_restore_receipt()
+        journal = {**self.interrupted_reset(), 'restoreOperation': receipt['restoreOperation']}
+        save(self.journal, journal)
+        self.runtime.verify_restored_volume.side_effect = ValueError('fixture restored volume was replaced')
+        with self.assertRaisesRegex(ValueError, 'restored volume was replaced'):
+            self.watchdog()
+        self.runtime.recover_relay_reset_worker.assert_not_called()
+        self.runtime.start.assert_not_called()
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.assertEqual(self.read_restore_receipt(), receipt)
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_denies_ambiguous_worker_and_competing_relay_leases(self):
+        journal = self.interrupted_reset()
+        for path in (self.authority.reset_lock_file, self.manager.directory / 'relay-supervisor.lock'):
+            with (self.subTest(lock=path.name), controller.lock(path, timeout=0),
+                  self.assertRaisesRegex(ValueError, 'Another PawTalk operation')):
+                self.watchdog()
+        self.runtime.recover_relay_reset_worker.assert_not_called()
+        self.worker_exited = True
+        self.cleanup_uncertain = True
+        with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
+            self.watchdog()
+        self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, journal['head'])
+        self.runtime.start.assert_not_called()
+        self.runtime.healthy.assert_not_called()
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_health_failure_is_bounded_and_retains_resume_intent(self):
+        journal = self.interrupted_reset()
+        health = self.manager.directory / 'health.json'
+        self.runtime.healthy.side_effect = RuntimeError('fixture Community identity was unavailable')
+        for attempt, (now, next_attempt) in enumerate(((1000, 1300), (1300, 1900), (1900, 3100)), 1):
+            with self.subTest(attempt=attempt):
+                with self.assertRaisesRegex(RuntimeError, 'identity was unavailable'):
+                    self.watchdog(now)
+                self.assertEqual(json.loads(health.read_bytes()),
+                                 dict(attempts=attempt, next=next_attempt, relayResetResume=journal['head']['operation']))
+                self.assertEqual(self.watchdog(next_attempt - 1), 'backoff; run pawtalkctl doctor')
+                self.assertEqual(self.runtime.healthy.call_count, attempt)
+                self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.assertEqual(self.watchdog(3100), 'backoff; run pawtalkctl doctor')
+        self.assertEqual(self.runtime.healthy.call_count, 3)
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.assert_no_watchdog_relay_effects()
+
+        self.runtime.healthy.side_effect = None
+        with controller.lock(self.authority.lock_file, timeout=0):
+            self.assertEqual(self.manager.resume_interrupted_relay_community(3100, explicit=True),
+                             'recovered Community after interrupted Relay reset')
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+
+    def test_watchdog_backoff_is_validated_and_scoped_to_the_exact_operation(self):
+        journal = self.interrupted_reset()
+        health = self.manager.directory / 'health.json'
+        save(health, dict(attempts=True, next=10000, relayResetResume=journal['head']['operation']))
+        with self.assertRaisesRegex(ValueError, 'Invalid Community recovery backoff'):
+            self.watchdog()
+        self.runtime.recover_relay_reset_worker.assert_not_called()
+        self.runtime.start.assert_not_called()
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+
+        save(health, dict(attempts=3, next=10000, relayResetResume='8' * 64))
+        self.assertEqual(self.watchdog(), 'recovered Community after interrupted Relay reset')
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.assert_no_watchdog_relay_effects()
+
+    def test_watchdog_recovers_ordinary_journal_only_after_excluding_stranded_worker(self):
+        journal = self.interrupted_reset()
+        ordinary = {'phase': 'committed'}
+        save(self.manager.journal, ordinary)
+        self.worker_exited = True
+        self.cleanup_uncertain = True
+        with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
+            self.watchdog()
+        self.assertEqual(json.loads(self.manager.journal.read_bytes()), ordinary)
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.runtime.start.assert_not_called()
+
+        self.cleanup_uncertain = False
+        self.assertEqual(self.watchdog(1300), 'recovered Community after interrupted Relay reset')
+        self.assertFalse(self.manager.journal.exists())
+        self.assertEqual(json.loads(self.journal.read_bytes()), {**journal, 'resume': False})
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.assert_no_watchdog_relay_effects()
+
+    def test_pending_community_resume_blocks_new_transactions_except_explicit_restore(self):
+        journal = self.interrupted_reset()
+        self.manager.template.parent.mkdir(parents=True)
+        self.manager.template.write_bytes(b'fixture template')
+        with controller.lock(self.authority.lock_file, timeout=0):
+            with self.assertRaisesRegex(ValueError, 'Resume or stop Community'):
+                self.manager.transaction(self.installed, self.config, 'backup')
+            self.assertFalse(self.manager.journal.exists())
+            restore = self.manager.transaction(self.installed, self.config, 'restore')
+        self.assertEqual(json.loads(self.manager.journal.read_bytes()), restore)
+        self.assertEqual(json.loads(self.journal.read_bytes()), journal)
+        self.assert_no_watchdog_relay_effects()
 
 
 class RelayResetCLITests(unittest.TestCase):

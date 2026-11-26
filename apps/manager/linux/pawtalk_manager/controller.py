@@ -846,9 +846,7 @@ class Controller:
                 with lock(recovery.lock_file, timeout=5):
                     self.runtime.assert_no_reset_worker(state)
                     if operation['resume']:
-                        if not self.runtime.relay_reset_room(state, config):
-                            self.runtime.start(state, config)
-                        self.runtime.healthy(state, config, state.get('identity'))
+                        self._resume_reset_community(state, config)
                     if completed:
                         if restore_operation is not None:
                             receipt = self._relay_restore_for_reset(state, previous_relay_id, previous_generation, operation)
@@ -884,7 +882,11 @@ class Controller:
             raise ValueError('Managed Relay restore receipt does not match a completed import')
         return receipt
 
-    def _prepare_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation):
+    def _validate_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation, operation):
+        if (previous_generation == generation
+                or any(not _relay_observation_matches(value, r'[a-f0-9]{64}')
+                       for value in (previous_relay_id, previous_generation, relay_id, generation))):
+            raise ValueError('Invalid managed Linux Relay reset scope')
         if self.journal.exists():
             raise ValueError('Resolve the pending Manager transaction before resetting Relay')
         state = read_relay_installation(self.directory)
@@ -895,7 +897,6 @@ class Controller:
         scope = {'schema': 1, 'project': state['project'], 'image': state['image'], 'volume': state['volume'],
                  'previousRelayId': previous_relay_id, 'previousGeneration': previous_generation,
                  'relayId': relay_id, 'generation': generation}
-        operation = _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
         receipt = self._relay_restore_for_reset(state, previous_relay_id, previous_generation, operation)
         if receipt is not None:
             scope['restoreOperation'] = receipt['restoreOperation']
@@ -919,9 +920,19 @@ class Controller:
                     or authority['pending'] is not None or 'genesisAvailable' in authority):
                 raise ValueError('Relay reset requires quarantine or the exact completed reset operation')
 
+        return state, scope, receipt
+
+    def _read_relay_reset_operation(self):
+        return _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
+
+    def _prepare_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation):
+        operation = self._read_relay_reset_operation()
+        state, scope, receipt = self._validate_relay_reset_locked(
+            previous_relay_id, previous_generation, relay_id, generation, operation)
         if receipt is not None:
             self.runtime.verify_restored_volume(state, receipt['restoreOperation'])
         if operation is not None:
+            head = operation['head']
             self.runtime.recover_relay_reset_worker(state, head)
         self.runtime.assert_no_reset_worker(state)
         config = self.config()
@@ -946,10 +957,74 @@ class Controller:
             save(self.relay_reset_journal, operation)
         return state, config, operation, running
 
+    def _resume_reset_community(self, state, config):
+        identity = state.get('identity')
+        if not isinstance(identity, str) or not identity:
+            raise ValueError('Cannot verify the Community room identity after Relay reset')
+        if not self.runtime.relay_reset_room(state, config):
+            self.runtime.start(state, config)
+        self.runtime.healthy(state, config, identity)
+
+    @staticmethod
+    def _community_resume_owed(state, operation):
+        return (operation is not None and operation.get('resume') is True
+                and all(operation.get(key) == state.get(key) for key in ('project', 'image', 'volume')))
+
+    def cancel_relay_reset_community_resume(self, state=None):
+        """Honor a confirmed ordinary stop under the Manager operation lock."""
+        if sys.platform != 'linux' or not self.relay_reset_journal.exists():
+            return
+        with self.relay_recovery.reset_runtime_lease():
+            operation = self._read_relay_reset_operation()
+            if self._community_resume_owed(self.state() if state is None else state, operation):
+                save(self.relay_reset_journal, {**operation, 'resume': False})
+
+    def resume_interrupted_relay_community(self, now=None, *, explicit=False):
+        if sys.platform != 'linux':
+            return None
+        operation = self._read_relay_reset_operation()
+        if operation is None:
+            return None
+        now = time.time() if now is None else now
+        recovery = self.relay_recovery
+        # The caller already holds operation.lock. Never wait on a reset or a
+        # supervisor which could itself need that lock.
+        with recovery.reset_runtime_lease():
+            if self.journal.exists() or operation.get('resume') is False:
+                # Normal transaction recovery may need the reset lease to
+                # import a snapshot. Release it before returning to recover().
+                self.require_no_stranded_relay_reset()
+                return None
+            with lock(self.directory / 'relay-supervisor.lock', timeout=0), self.runtime.relay_reset_daemon():
+                state, _, receipt = self._validate_relay_reset_locked(operation.get('previousRelayId'),
+                    operation.get('previousGeneration'), operation.get('relayId'), operation.get('generation'), operation)
+                head = operation['head']
+                file = self.directory / 'health.json'
+                if not explicit:
+                    health = _read_relay_record(file, _RELAY_HOST_SOCKET_LIMIT, 'Community health state') or {}
+                    attempts = 0
+                    if health.get('relayResetResume') == head['operation']:
+                        attempts, next_run = health.get('attempts'), health.get('next')
+                        if (type(attempts) is not int or not 1 <= attempts <= 3
+                                or type(next_run) not in (int, float) or not 0 <= next_run <= _MAX_SAFE_INTEGER):
+                            raise ValueError('Invalid Community recovery backoff')
+                        if attempts == 3 or now < next_run:
+                            return 'backoff; run pawtalkctl doctor'
+                    save(file, {'attempts': attempts + 1, 'next': now + 300 * 2**attempts,
+                                'relayResetResume': head['operation']})
+                if receipt is not None:
+                    self.runtime.verify_restored_volume(state, receipt['restoreOperation'])
+                self.runtime.recover_relay_reset_worker(state, head)
+                self.runtime.assert_no_reset_worker(state)
+                self._resume_reset_community(state, self.config())
+                save(self.relay_reset_journal, {**operation, 'resume': False})
+                save(file, {'attempts': 0, 'next': 0})
+                return 'recovered Community after interrupted Relay reset'
+
     def require_no_stranded_relay_reset(self):
         if sys.platform != 'linux':
             return
-        operation = _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
+        operation = self._read_relay_reset_operation()
         if operation is not None:
             state = read_relay_installation(self.directory)
             if state is None or state.get('project') != operation.get('project'):
@@ -957,7 +1032,7 @@ class Controller:
             self.runtime.assert_no_reset_worker(state)
 
     def _qualified_relay_authority_locked(self, *, relay_id=None):
-        if _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation') is not None:
+        if self._read_relay_reset_operation() is not None:
             raise ValueError('Complete the pending Relay generation reset before starting')
         state = read_relay_installation(self.directory)
         floor = read_relay_recovery_floor(self.directory)
@@ -1001,6 +1076,10 @@ class Controller:
                 self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
 
     def transaction(self,state,config,kind,*,resume=None):
+        if sys.platform == 'linux' and kind != 'restore':
+            pending_reset = self._read_relay_reset_operation()
+            if pending_reset is not None and pending_reset.get('resume') is True:
+                raise ValueError('Resume or stop Community before starting a new Manager transaction')
         entry = dict(previous=state,config=config,kind=kind,phase='prepared',backup=None,
                      template=base64.b64encode(self.template.read_bytes()).decode())
         if resume is not None:
@@ -1561,10 +1640,11 @@ class Controller:
         self.runtime.pull(meta['state'])
         self.recover()
         if self.state_file.exists():
-            installed_manager = self.state()['managerVersion']
-            entry = self.transaction(self.state(),self.config(),'restore')
-            entry['resume'] = bool(self.runtime.container(self.state(),self.config())['State'].get('Running'))
-            save(self.journal,entry)
+            state, config = self.state(), self.config()
+            installed_manager = state['managerVersion']
+            running = bool(self.runtime.container(state, config)['State'].get('Running'))
+            operation = self._read_relay_reset_operation() if sys.platform == 'linux' else None
+            entry = self.transaction(state, config, 'restore', resume=running or self._community_resume_owed(state, operation))
             try:
                 self.backup(entry,resume=False)
                 entry['phase'] = 'applying'
@@ -1582,12 +1662,18 @@ class Controller:
             self.restore_data(name)
 
     def watchdog(self,now=None):
-        self.recover()
+        now = time.time() if now is None else now
+        recovered = self.resume_interrupted_relay_community(now)
+        if recovered is not None:
+            return recovered
+        if self.recover():
+            recovered = self.resume_interrupted_relay_community(now)
+            if recovered is not None:
+                return recovered
         state,config = self.state(),self.config()
         info = self.runtime.container(state,config)
         file = self.directory/'health.json'
         health = json.loads(file.read_text()) if file.exists() else dict(attempts=0,next=0)
-        now = time.time() if now is None else now
         if info['State'].get('Health',{}).get('Status') == 'healthy':
             save(file,dict(attempts=0,next=0))
             return 'healthy'

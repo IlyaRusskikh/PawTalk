@@ -1274,13 +1274,19 @@ def main(argv=None):
         # Let the interactive invitation request wait; watchdog/mutations remain
         # nonblocking so stopping maintenance from a foreground operation cannot deadlock.
         with lock(controller.directory/'operation.lock',timeout=10 if args.command in ('initial-admin','settings') else 0) as release_lock:
-            if (not WINDOWS and args.command not in ('status', 'doctor')
+            if (not WINDOWS and args.command not in ('status', 'doctor', 'health', 'start', 'stop')
                     and controller.relay_recovery.reset_lock_file.exists()):
                 # Holding operation.lock also fences reset startup after this probe.
                 with controller.relay_recovery.reset_runtime_lease():
                     controller.require_no_stranded_relay_reset()
             if args.lang is None and controller.state_file.exists():
                 lang = controller.config()['PAWTALK_LANGUAGE']
+            if args.command == 'health':
+                print(controller.watchdog())
+                return 0
+            if args.command == 'start' and controller.resume_interrupted_relay_community(explicit=True) is not None:
+                print(text('changed',lang))
+                return 0
             if args.command == 'settings':
                 if not controller.state_file.exists() or (args.apply and not WINDOWS):
                     raise ValueError('Settings unavailable')
@@ -1439,13 +1445,16 @@ def main(argv=None):
                 else:
                     print(json.dumps(controller.migration_status()))
                 return 0
-            controller.recover()
+            if args.command == 'stop':
+                confirm(text('stop',lang),args.yes,lang)
+                controller.cancel_relay_reset_community_resume()
+                controller.require_no_stranded_relay_reset()
+            recovered = controller.recover()
             config = controller.config()
             if args.command in ('start','stop'):
                 if args.command == 'stop':
-                    confirm(text('stop',lang),args.yes,lang)
                     controller.runtime.stop(controller.state(),config)
-                else:
+                elif not recovered or controller.resume_interrupted_relay_community(explicit=True) is None:
                     controller.runtime.start(controller.state(),config)
                 print(text('changed',lang))
                 return 0
@@ -1517,8 +1526,6 @@ def main(argv=None):
                 print(text('changed',lang))
             elif args.command == 'backup':
                 print(controller.create_backup())
-            elif args.command == 'health':
-                print(controller.watchdog())
             elif args.command == 'logs':
                 if WINDOWS:
                     file = controller.root/'var/log/pawtalk/server.log'
