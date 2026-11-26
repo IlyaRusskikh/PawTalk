@@ -113,19 +113,21 @@ class FriendsPairStore {
     });
   }
 
-  async compareAndSetPair(local, peer, previous, next) {
+  async compareAndSetPairFromTransaction(tx, local, peer, previous, next) {
     const key = this.#key(local, peer);
     const expected = previous === null ? null : encode(previous, local, peer);
     const proposed = encode(next, local, peer);
-    return this.#storage.transaction(async tx => {
-      const current = await tx.getState(namespace, key);
-      const snapshot = current === null ? null : decode(current, local, peer);
-      if (current === null ? expected !== null : expected === null || !current.equals(expected)) return false;
-      requireNext(snapshot, decode(proposed, local, peer));
-      if (current === null) await tx.insertState(namespace, key, proposed);
-      else await tx.putState(namespace, key, proposed);
-      return true;
-    });
+    const current = await tx.getState(namespace, key);
+    const snapshot = current === null ? null : decode(current, local, peer);
+    if (current === null ? expected !== null : expected === null || !current.equals(expected)) return false;
+    requireNext(snapshot, decode(proposed, local, peer));
+    if (current === null) await tx.insertState(namespace, key, proposed);
+    else await tx.putState(namespace, key, proposed);
+    return true;
+  }
+
+  async compareAndSetPair(local, peer, previous, next) {
+    return this.#storage.transaction(tx => this.compareAndSetPairFromTransaction(tx, local, peer, previous, next));
   }
 }
 

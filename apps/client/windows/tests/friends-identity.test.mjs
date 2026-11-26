@@ -187,3 +187,31 @@ test('card issuance fails closed for missing identity or mismatch, stale route p
   await assert.rejects(identity.issuePrivateContactCard({ ...context, expectedProfileId: profileId }),
     { code: 'SECURE_STORAGE_UNAVAILABLE' });
 });
+
+test('request signing uses the existing root and resolution signing requires the exact actor and deadline', async () => {
+  const credentials = credentialFixture();
+  const signer = new FriendsIdentity(credentials);
+  const time = 1_700_000_000_000;
+  const requestId = 'a'.repeat(64), recipientProfileId = 'b'.repeat(64);
+  const fields = { expectedProfileId: requestId, recipientProfileId, requestId, issuedAtMs: time, expiresAtMs: time + 100 };
+  assert.deepEqual(await signer.issuePrivateFriendRequest(fields), { status: 'identity-required' });
+  assert.deepEqual(credentials.writes, []);
+
+  const { profileId } = await signer.create();
+  assert.deepEqual(await signer.issuePrivateFriendRequest(fields), { status: 'identity-mismatch' });
+  assert.deepEqual(await signer.issuePrivateFriendRequest({ ...fields, expectedProfileId: profileId, expiresAtMs: time }),
+    { status: 'invalid-request' });
+  const issued = await signer.issuePrivateFriendRequest({ ...fields, expectedProfileId: profileId });
+  assert.equal(issued.status, 'issued-request');
+  assert.equal(issued.proof.senderProfileId, profileId);
+
+  const { verifyPrivateFriendRequest } = createRequire(import.meta.url)('../electron/friends-request-proof.cjs');
+  const { request } = await verifyPrivateFriendRequest({ proof: issued.proof, expectedSenderProfileId: profileId,
+    expectedRecipientProfileId: recipientProfileId, pinnedSenderRoot: issued.proof.senderRoot, nowMs: time });
+  const input = { expectedProfileId: profileId, request, kind: 'withdraw', issuedAtMs: time + 1 };
+  assert.deepEqual(await signer.issuePrivateFriendResolution({ ...input, kind: 'accept' }), { status: 'invalid-resolution' });
+  assert.deepEqual(await signer.issuePrivateFriendResolution({ ...input, issuedAtMs: request.expiresAtMs }),
+    { status: 'invalid-resolution' });
+  assert.equal((await signer.issuePrivateFriendResolution(input)).status, 'issued-resolution');
+  assert.deepEqual(credentials.writes, [slot]);
+});

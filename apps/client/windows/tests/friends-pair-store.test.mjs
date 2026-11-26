@@ -4,6 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import friendsStore from '../electron/friends-pair-store.cjs';
+import friendsIdentity from '../electron/friends-identity.cjs';
+import friendProof from '../electron/friends-proof-service.cjs';
+import friendOutbox from '../electron/friends-proof-outbox.cjs';
 import historyService from '../electron/friends-history-service.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -18,8 +21,8 @@ function identity() {
   return { id: friendsProfileIdForRoot(root), root };
 }
 
-function fixture(t) {
-  const local = identity(), peer = identity(), other = identity();
+function fixture(t, local = identity()) {
+  const peer = identity(), other = identity();
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec('CREATE TABLE records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
   const select = sqlite.prepare('SELECT value FROM records WHERE key = ?');
@@ -271,4 +274,179 @@ test('directory scans only canonical pairs and pages past closed or expired stat
   assert.deepEqual(await service.requests({ cursor: nextCursor }), { status: 'invalid-request' });
   allowed = false;
   assert.deepEqual(await service.requests({ cursor: null }), { status: 'locked' });
+});
+
+async function signingIdentity() {
+  let root;
+  const signer = new friendsIdentity.FriendsIdentity({
+    load: async () => root ?? null,
+    save: async (_slot, value) => { root = value; },
+  });
+  const { profileId: id, profileKey } = await signer.create();
+  const { card } = await signer.issuePrivateContactCard({
+    expectedProfileId: id, selectedRoutes: [], purpose: 'identity-only', expiresAtMs: now + 60_000,
+    maxLifetimeMs: 60_000, clock: () => now,
+  });
+  return { id, root: profileKey, signer, card };
+}
+
+test('outbound proof commits an exact packet with friendship and crypto state and rolls back on failure', async t => {
+  const local = await signingIdentity();
+  const peer = await signingIdentity();
+  const { storage, store } = fixture(t, local);
+  const destination = fixture(t, peer);
+  const { stageOutgoingFriendProof, readOutgoingFriendPacket } = friendOutbox;
+  const { processPrivateFriendProof } = friendProof;
+  const id = character => character.repeat(64);
+  const { proof, status } = await local.signer.issuePrivateFriendRequest({
+    expectedProfileId: local.id, recipientProfileId: peer.id, requestId: id('a'),
+    issuedAtMs: now, expiresAtMs: now + 40_000,
+  });
+  assert.equal(status, 'issued-request');
+  const admission = {
+    proofKind: 'targeted-friend-code', senderProfileId: local.id, recipientProfileId: peer.id,
+    issuedNotBeforeMs: now - 1000, expiresAtMs: now + 20_000,
+  };
+  const context = { localProfileId: local.id, localRoot: local.root, peerProfileId: peer.id,
+    policy: 'community-members', maximumRequests: 8, maxCardLifetimeMs: 60_000 };
+  const input = { ...context, peerCard: peer.card, type: 'request', proof, admission };
+  const scope = { localProfileId: local.id, peerProfileId: peer.id, type: 'request', requestId: proof.requestId };
+  const ciphertext = Buffer.alloc(90, 0xc3);
+  let authority = true;
+  let sealed = 0;
+  const args = {
+    storage, input, envelopeId: id('b'), expectedPairRevision: 0, authorityExpiresAtMs: now + 100_000,
+    requireCurrent: () => authority, now: () => now + 1,
+    async sealPacket({ tx, proof: stagedProof, expiresAtMs }) {
+      assert.deepEqual(stagedProof, proof);
+      assert.equal(expiresAtMs, admission.expiresAtMs);
+      sealed++;
+      await tx.insertState('fixture-signal', 'advanced', Buffer.from('counter:1'));
+      return ciphertext;
+    },
+  };
+  assert.deepEqual(await stageOutgoingFriendProof({ ...args, requireCurrent: async () => true }),
+    { status: 'authority-expired' });
+  await assert.rejects(stageOutgoingFriendProof({ ...args, async sealPacket(info) {
+    await args.sealPacket(info);
+    authority = false;
+    return ciphertext;
+  } }), /authority expired/);
+  authority = true;
+  assert.equal(await store.readPair(local.id, peer.id), null);
+  assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'advanced')), null);
+  assert.equal(await readOutgoingFriendPacket({ storage, scope, envelopeId: args.envelopeId, now: args.now }), null);
+
+  const attempts = await Promise.all([stageOutgoingFriendProof(args), stageOutgoingFriendProof(args)]);
+  assert.deepEqual(attempts.map(result => result.status).sort(), ['already-staged', 'staged']);
+  assert.equal(sealed, 2, 'the failed attempt rolled back and concurrent retries sealed only once more');
+  assert.deepEqual(await readOutgoingFriendPacket({ storage, scope, envelopeId: args.envelopeId, now: args.now }),
+    { envelopeId: args.envelopeId, ciphertext, expiresAtMs: admission.expiresAtMs });
+  ciphertext.fill(1);
+  assert.equal((await readOutgoingFriendPacket({ storage, scope, envelopeId: args.envelopeId, now: args.now })).ciphertext[0], 0xc3);
+  assert.equal(await readOutgoingFriendPacket({ storage, scope, envelopeId: id('c'), now: args.now }), null);
+  assert.equal(await readOutgoingFriendPacket({ storage, scope, envelopeId: args.envelopeId,
+    now: () => admission.expiresAtMs }), null);
+  assert.equal((await stageOutgoingFriendProof({ ...args, envelopeId: id('c') })).status, 'outbox-conflict');
+
+  const destinationContext = { ...context, localProfileId: peer.id, localRoot: peer.root, peerProfileId: local.id };
+  assert.deepEqual(await processPrivateFriendProof({ ...destinationContext, peerCard: local.card,
+    admission, store: destination.store, actorProfileId: local.id, type: 'request', proof, nowMs: now + 2 }),
+  { status: 'pending' });
+  const snapshot = await destination.store.readPair(peer.id, local.id);
+  const request = snapshot.pair.requests[0];
+  const { proof: resolution, status: signed } = await peer.signer.issuePrivateFriendResolution({
+    expectedProfileId: peer.id, request, kind: 'accept', issuedAtMs: now + 3,
+  });
+  assert.equal(signed, 'issued-resolution');
+  const resolutionArgs = {
+    ...args, storage: destination.storage, envelopeId: id('d'), expectedPairRevision: 1,
+    now: () => now + 4, sealPacket: async () => Buffer.alloc(80, 0x99),
+    input: { ...destinationContext, type: 'resolution', proof: resolution, authorizePending: offered =>
+      offered.requestId === request.requestId && offered.requestDigest === request.requestDigest },
+  };
+  assert.deepEqual(await stageOutgoingFriendProof({ ...resolutionArgs,
+    input: { ...resolutionArgs.input, authorizePending: () => false } }), { status: 'pending-admission-required' });
+  assert.equal((await destination.store.readPair(peer.id, local.id)).pair.friendSinceMs, null);
+  assert.deepEqual(await stageOutgoingFriendProof(resolutionArgs), { status: 'staged', envelopeId: id('d') });
+  assert.deepEqual(await processPrivateFriendProof({ ...context, store, actorProfileId: peer.id, type: 'resolution',
+    proof: resolution, authorizePending: () => true, nowMs: now + 5 }), { status: 'friends' });
+  assert.equal((await store.readPair(local.id, peer.id)).pair.friendSinceMs, now + 5);
+  assert.equal(await readOutgoingFriendPacket({ storage, scope, envelopeId: args.envelopeId, now: () => now + 5 }), null);
+  assert.deepEqual(await stageOutgoingFriendProof(args), { status: 'outbox-unavailable' });
+});
+
+test('a queued request survives a valid one-step crossing and still expires with the earlier consent', async t => {
+  const alice = await signingIdentity();
+  const bob = await signingIdentity();
+  const left = fixture(t, alice);
+  const right = fixture(t, bob);
+  const delayed = fixture(t, alice);
+  const { stageOutgoingFriendProof, readOutgoingFriendPacket } = friendOutbox;
+  const { processPrivateFriendProof } = friendProof;
+  const ciphertext = Buffer.alloc(32, 0xcd);
+  const earlier = now + 10;
+
+  const context = (local, peer) => ({
+    localProfileId: local.id, localRoot: local.root, peerProfileId: peer.id, peerCard: peer.card,
+    policy: 'community-members', maximumRequests: 8, maxCardLifetimeMs: 60_000,
+  });
+  async function outgoing(local, peer, setup, marker, expiresAtMs) {
+    const requestId = marker.repeat(64);
+    const identity = { expectedProfileId: local.id, recipientProfileId: peer.id };
+    const { proof, status } = await local.signer.issuePrivateFriendRequest({
+      ...identity, requestId, issuedAtMs: now, expiresAtMs,
+    });
+    assert.equal(status, 'issued-request');
+    const admission = { senderProfileId: local.id, recipientProfileId: peer.id,
+      issuedNotBeforeMs: now - 1, expiresAtMs, proofKind: 'targeted-friend-code' };
+    return {
+      storage: setup.storage,
+      input: { ...context(local, peer), type: 'request', proof, admission, authorizePending: () => true },
+      envelopeId: marker.repeat(64), expectedPairRevision: 0, authorityExpiresAtMs: now + 4,
+      now: () => now + 1, requireCurrent: () => true, sealPacket: async () => ciphertext,
+    };
+  }
+  function receive(local, peer, setup, outgoingProof, nowMs) {
+    return processPrivateFriendProof({ ...context(local, peer),
+      store: setup.store, type: 'request', actorProfileId: peer.id,
+      proof: outgoingProof.input.proof, admission: outgoingProof.input.admission, nowMs, authorizePending: () => true,
+    });
+  }
+
+  const a = await outgoing(alice, bob, left, 'a', now + 50);
+  const b = await outgoing(bob, alice, right, 'b', earlier);
+  assert.equal((await stageOutgoingFriendProof(a)).status, 'staged');
+  assert.equal((await stageOutgoingFriendProof(b)).status, 'staged');
+  // B arrives before A's first network handoff. A must remain sendable even
+  // though the exact recorded outgoing row is no longer pending.
+  assert.equal((await receive(alice, bob, left, b, now + 5)).status, 'friends');
+  const read = { storage: left.storage, envelopeId: a.envelopeId,
+    scope: { ...context(alice, bob), type: 'request', requestId: a.input.proof.requestId } };
+  assert.deepEqual(await readOutgoingFriendPacket({ ...read, now: () => now + 6 }),
+    { envelopeId: a.envelopeId, ciphertext, expiresAtMs: earlier });
+  assert.equal((await stageOutgoingFriendProof({ ...a, now: () => now + 6, authorityExpiresAtMs: earlier,
+    sealPacket: () => assert.fail('crossed retry resealed') })).status, 'already-staged');
+  assert.equal((await receive(bob, alice, right, a, now + 7)).status, 'friends');
+  const crossed = await left.store.readPair(alice.id, bob.id);
+  const revoked = applyFriendshipEvent({ ...context(alice, bob), previous: crossed.pair, nowMs: now + 7,
+    event: { kind: 'remove', actorProfileId: alice.id, expectedRevision: crossed.pair.revision },
+  });
+  assert.equal(await left.store.compareAndSetPair(alice.id, bob.id, crossed, { ...crossed, pair: revoked.nextState }), true);
+  assert.equal(await readOutgoingFriendPacket({ ...read, now: () => now + 8 }), null);
+
+  assert.equal((await receive(alice, bob, delayed, b, now + 5)).status, 'pending');
+  let clock = now + 6;
+  await assert.rejects(stageOutgoingFriendProof({ ...a, storage: delayed.storage, expectedPairRevision: 1,
+    now: () => clock, authorityExpiresAtMs: now + 50,
+    async sealPacket({ tx, expiresAtMs }) {
+      assert.equal(expiresAtMs, earlier);
+      await tx.insertState('fixture-signal', 'advanced', Buffer.from('counter:1'));
+      clock = earlier;
+      return ciphertext;
+    },
+  }), /expired/);
+  assert.equal((await delayed.store.readPair(alice.id, bob.id)).pair.friendSinceMs, null);
+  assert.equal(await delayed.storage.transaction(tx => tx.getState('fixture-signal', 'advanced')), null);
+  assert.equal(await readOutgoingFriendPacket({ ...read, storage: delayed.storage, now: () => now + 6 }), null);
 });

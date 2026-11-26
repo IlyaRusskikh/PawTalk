@@ -12,7 +12,7 @@ const friendship = import('../../../../shared/dm-friendship.mjs');
 // The first peer root comes from a signed card for the exact scoped ID.
 // The caller serializes live admission changes with this operation.
 // Result statuses are private and may reveal state about the pair.
-async function processPrivateFriendProof({
+async function planPrivateFriendProof({
   store, localProfileId, localRoot, peerProfileId, peerCard, maxCardLifetimeMs, actorProfileId,
   nowMs, policy, maximumRequests, admission, authorizePending, type, proof,
 }) {
@@ -89,13 +89,17 @@ async function processPrivateFriendProof({
       return { status: 'pending-admission-required' };
     }
   }
-  if (outcome.nextState
-    && !await store.compareAndSetPair(localProfileId, peerProfileId, snapshot, {
-      peerRoot, peerTrust: 'tofu', pair: outcome.nextState,
-    })) {
-    return { status: 'storage-conflict' };
-  }
-  return { status: outcome.decision };
+  const transition = outcome.nextState
+    ? { previous: snapshot, next: { peerRoot, peerTrust: 'tofu', pair: outcome.nextState } }
+    : null;
+  return { status: outcome.decision, transition };
 }
 
-module.exports = { processPrivateFriendProof };
+async function processPrivateFriendProof(input) {
+  const { status, transition } = await planPrivateFriendProof(input);
+  if (transition && !await input.store.compareAndSetPair(input.localProfileId, input.peerProfileId,
+    transition.previous, transition.next)) return { status: 'storage-conflict' };
+  return { status };
+}
+
+module.exports = { planPrivateFriendProof, processPrivateFriendProof };
