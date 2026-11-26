@@ -282,7 +282,9 @@ async function test(window) {
   await run("document.querySelector('.member-sidebar-divider').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}))");
   await until(`document.querySelector('.member-channels').getBoundingClientRect().width<${originalSidebar}`,'sidebar keyboard resize');
   assert.ok(Number(await run("localStorage.getItem('pawtalk.v2.sidebar-width')"))<originalSidebar);
-  window.showInactive(); await wait(150);
+  window.show();
+  await until('document.hasFocus()', 'native presence window receives focus');
+  assert.ok(window.isFocused(), 'native presence window remains focused for pointer input');
   const themeColors=await run("['--sidebar-bg','--raised'].map(key=>document.documentElement.style.getPropertyValue(key))");
   for(const [sidebar,raised] of [['#11141a','#30333f'],['#f0eee7','#d7d4cb']]){
     await run(`document.documentElement.style.setProperty('--sidebar-bg',${JSON.stringify(sidebar)});document.documentElement.style.setProperty('--raised',${JSON.stringify(raised)})`);
@@ -290,7 +292,20 @@ async function test(window) {
     assert.equal(await run("getComputedStyle(document.querySelector('.member-roster-person .member-status')).borderTopColor===getComputedStyle(document.querySelector('.member-roster')).backgroundColor"),true,'presence outline matches themed roster background');
     const person=await run("(()=>{const r=document.querySelector('.member-roster-person').getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()");
     window.webContents.sendInputEvent({type:'mouseMove',...person});
-    await until("document.querySelector('.member-roster-person').matches(':hover')&&getComputedStyle(document.querySelector('.member-roster-person .member-status')).borderTopColor===getComputedStyle(document.querySelector('.member-roster-person')).backgroundColor",'themed presence outline after hover transition');
+    try {
+      await until("document.querySelector('.member-roster-person').matches(':hover')&&getComputedStyle(document.querySelector('.member-roster-person .member-status')).borderTopColor===getComputedStyle(document.querySelector('.member-roster-person')).backgroundColor",'themed presence outline after hover transition');
+    } catch (error) {
+      const pointer = await run(`(() => {
+        const row = document.querySelector('.member-roster-person');
+        const status = row?.querySelector('.member-status');
+        const hit = document.elementFromPoint(${person.x}, ${person.y});
+        return { documentFocused: document.hasFocus(), hit: hit?.tagName, hitsRow: row?.contains(hit),
+          hovered: row?.matches(':hover'), border: status && getComputedStyle(status).borderTopColor,
+          background: row && getComputedStyle(row).backgroundColor };
+      })()`);
+      console.error('Native presence hover diagnostics:', { sidebar, raised, person, windowFocused: window.isFocused(), ...pointer });
+      throw error;
+    }
     assert.equal(await run("document.querySelector('.member-roster-person').matches(':hover')&&getComputedStyle(document.querySelector('.member-roster-person .member-status')).borderTopColor===getComputedStyle(document.querySelector('.member-roster-person')).backgroundColor"),true,'presence outline follows hovered row background');
   }
   window.webContents.sendInputEvent({type:'mouseMove',x:700,y:100});
