@@ -1,0 +1,35 @@
+# Windows messenger storage addon
+
+This opt-in node-gyp target builds `pawtalk_dm_storage.node` separately from the
+existing PawTalk native module. It is for the trusted Electron main process.
+
+Use MSVC and the headers and Windows import library for the matching Electron
+release. Supply these absolute paths through the node-gyp/GYP configuration:
+
+- `sqlcipher_include_dir` points to the SQLCipher 4.20.0 Community Edition
+  headers generated for the Windows build.
+- `sqlcipher_library` points to the matching MSVC-compatible SQLCipher static
+  library with codec support, the OpenSSL provider, `SQLITE_TEMP_STORE=3` and
+  `SQLITE_STMTJRNL_SPILL=-1`.
+- `sqlcipher_crypto_library` points to the matching MSVC-compatible OpenSSL
+  3.5.9 static crypto library.
+
+The gyp target uses node-gyp's Windows Electron delay-load hook. The isolated
+MinGW qualification objects are separate from the MSVC inputs. This target is
+independent of packaging and supplies neither an installer nor prebuilt assets.
+
+Call `open(absolutePath, key, mode)` with a 32-byte Node Buffer. Explicit
+`initialize` creates an absent database and writes schema version 1. `open`
+requires an existing keyed version-1 database. `verify` opens the existing
+database read-only, checks the provider and schema, closes it and returns
+`undefined`. It uses normal SQLite read-only WAL handling. Use a trusted local
+profile directory under single-process ownership. The addon refuses non-fixed
+drives, UNC and Win32 device paths. SQLite's Windows no-follow flag does not
+provide full path defense through directory components.
+
+Use `begin()`, `commit()` and `rollback()` around the record methods. `get(key)`
+returns a copy or `null`. `put(key, value, insertOnly)` accepts Buffers up to
+1 MiB and rejects a duplicate when `insertOnly` is true. `remove(key)` is
+idempotent. `close()` releases the handle and rolls back any unfinished
+transaction. Initialize or open failures require inspection by the main-process
+recovery flow. The addon only uses fixed internal SQL.

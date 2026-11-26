@@ -138,6 +138,8 @@ The private Windows Client key provider creates one random key per Friends datab
 
 The separate Windows x64 NSIS qualification package loaded the pinned libsignal binary and the experimental SQLCipher Node-API marker from the exact extracted installer payload. Both ran in the packaged Electron main process. This verifies payload layout and loading. Installation, update, and the canonical SQLCipher build remain open.
 
+The Windows main-process storage adapter serializes writes on one SQLCipher connection. Ratchet and prekey records, the incoming message, exact-envelope deduplication and the encrypted receipt share a transaction. Exact logical repeats keep one inbox record with a receipt per envelope. A conflicting payload rolls back the corresponding ratchet updates. The native addon accepts fixed record operations and opens an existing keyed schema without creating a replacement. Its production toolchain and installer integration remain open.
+
 ### Isolated Relay device sessions
 
 The private Server runtime creates a short-lived one-time challenge bound to the Relay identity, generation, runtime, Friends profile, device, roster head, requested scopes and exact TLS connection. The client must derive the TLS exporter independently. The Server verifies Ed25519 proof of the current device key and issues a connection-bound random session credential. Challenges and credential digests live only in bounded runtime memory. Stop, restart, expiry and an observed clock rollback cannot revive a session.

@@ -1,0 +1,414 @@
+#include <windows.h>
+#include <node_api.h>
+#include <sqlite3.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+enum {
+    storage_key_bytes = 32,
+    record_key_limit = 512,
+    record_blob_limit = 1024 * 1024,
+    path_limit = 32760,
+};
+
+enum open_mode { open_invalid, open_initialize, open_existing, open_verify };
+
+typedef struct {
+    sqlite3 *db;
+} storage_handle;
+
+static const napi_type_tag storage_tag = { UINT64_C(0x53b9d057729e4628), UINT64_C(0xafaac46b9703fd42) };
+static const char schema[] =
+    "CREATE TABLE dm_storage_records ("
+    "record_key TEXT PRIMARY KEY NOT NULL CHECK(length(record_key) BETWEEN 1 AND 512), "
+    "value BLOB NOT NULL CHECK(length(value) <= 1048576)) STRICT, WITHOUT ROWID";
+static const int application_id = 0x5054444d;
+static const int schema_version = 1;
+
+static napi_value fail(napi_env env, const char *code, const char *message) {
+    napi_throw_error(env, code, message);
+    return NULL;
+}
+
+static napi_value invalid(napi_env env) {
+    return fail(env, "DM_STORAGE_NATIVE_INVALID", "Invalid messenger storage operation");
+}
+
+static napi_value invalid_state(napi_env env) {
+    return fail(env, "DM_STORAGE_NATIVE_STATE", "Invalid messenger storage transaction state");
+}
+
+static napi_value database_error(napi_env env) {
+    return fail(env, "DM_STORAGE_NATIVE_RECOVERY_REQUIRED", "Messenger storage could not complete the database operation");
+}
+
+static napi_value undefined(napi_env env) {
+    napi_value result = NULL;
+    return napi_get_undefined(env, &result) == napi_ok ? result : NULL;
+}
+
+static bool arguments(napi_env env, napi_callback_info callback, size_t expected, napi_value values[4], napi_value *receiver) {
+    size_t argc = expected + 1;
+    return napi_get_cb_info(env, callback, &argc, values, receiver, NULL) == napi_ok && argc == expected;
+}
+
+static storage_handle *unwrap(napi_env env, napi_value receiver) {
+    storage_handle *handle = NULL;
+    bool matches = false;
+    if (napi_check_object_type_tag(env, receiver, &storage_tag, &matches) != napi_ok || !matches ||
+        napi_unwrap(env, receiver, (void **) &handle) != napi_ok) return NULL;
+    return handle;
+}
+
+static bool record_key(napi_env env, napi_value value, char encoded[record_key_limit + 1], int *length) {
+    size_t bytes = 0;
+    if (napi_get_value_string_utf8(env, value, encoded, record_key_limit + 1, &bytes) != napi_ok ||
+        bytes == 0 || bytes > record_key_limit) return false;
+    size_t full = 0;
+    if (napi_get_value_string_utf8(env, value, NULL, 0, &full) != napi_ok || full != bytes) return false;
+    for (size_t i = 0; i < bytes; i++) {
+        const unsigned char c = encoded[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == ':' || c == '_' || c == '-')) return false;
+    }
+    *length = (int) bytes;
+    return true;
+}
+
+static bool absolute_windows_path(const wchar_t *path, size_t length) {
+    if (length < 4 || path[length - 1] == L'.' || path[length - 1] == L' ') return false;
+    const wchar_t drive = path[0];
+    const wchar_t root[] = { drive, L':', L'\\', L'\0' };
+    if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z')) ||
+        path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') || GetDriveTypeW(root) != DRIVE_FIXED) return false;
+    for (size_t i = 3; i < length; i++) {
+        if (path[i] < L' ' || wcschr(L":<>|\"?*", path[i])) return false;
+        if ((path[i] == L'\\' || path[i] == L'/') && (path[i - 1] == L'.' || path[i - 1] == L' ')) return false;
+    }
+    return true;
+}
+
+static wchar_t *windows_path(napi_env env, napi_value input) {
+    size_t length = 0;
+    if (napi_get_value_string_utf16(env, input, NULL, 0, &length) != napi_ok || length == 0 || length > path_limit) return NULL;
+    wchar_t *result = calloc(length + 1, sizeof(*result));
+    if (!result) return NULL;
+    size_t copied = 0;
+    if (napi_get_value_string_utf16(env, input, (char16_t *) result, length + 1, &copied) != napi_ok ||
+        copied != length || wcslen(result) != length || !absolute_windows_path(result, length)) {
+        free(result);
+        return NULL;
+    }
+    return result;
+}
+
+static char *utf8_path(const wchar_t *path) {
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, NULL, 0, NULL, NULL);
+    if (length <= 0) return NULL;
+    char *result = malloc((size_t) length);
+    if (!result) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, result, length, NULL, NULL) != length) {
+        free(result);
+        return NULL;
+    }
+    return result;
+}
+
+static enum open_mode storage_mode(napi_env env, napi_value input) {
+    char mode[12];
+    size_t length = 0;
+    if (napi_get_value_string_utf8(env, input, mode, sizeof(mode), &length) != napi_ok || length != strlen(mode)) return open_invalid;
+    if (length == 10 && strcmp(mode, "initialize") == 0) return open_initialize;
+    if (length == 4 && strcmp(mode, "open") == 0) return open_existing;
+    if (length == 6 && strcmp(mode, "verify") == 0) return open_verify;
+    return open_invalid;
+}
+
+static bool prepare_file(const wchar_t *path, enum open_mode mode) {
+    if (mode == open_initialize) {
+        // Do not let SQLite turn an absent target into an unprovisioned database
+        // or open an existing one in initialize mode. Retain a failed attempt
+        // for the caller's recovery flow once this exclusive create succeeds.
+        HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        return file != INVALID_HANDLE_VALUE && CloseHandle(file);
+    }
+    const DWORD attributes = GetFileAttributesW(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+static int apply_storage_key(sqlite3 *db, const unsigned char key[storage_key_bytes]) {
+    static const unsigned char digits[] = "0123456789abcdef";
+    unsigned char raw[3 + 2 * storage_key_bytes] = { 'x', '\'' };
+    for (size_t i = 0; i < storage_key_bytes; i++) {
+        raw[2 + 2 * i] = digits[key[i] >> 4];
+        raw[3 + 2 * i] = digits[key[i] & 15];
+    }
+    raw[sizeof(raw) - 1] = '\'';
+    const int rc = sqlite3_key_v2(db, "main", raw, sizeof(raw));
+    SecureZeroMemory(raw, sizeof(raw));
+    return rc;
+}
+
+static bool integer_matches(sqlite3 *db, const char *sql, int expected) {
+    sqlite3_stmt *statement = NULL;
+    bool valid = sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK &&
+        sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_type(statement, 0) == SQLITE_INTEGER &&
+        sqlite3_column_int(statement, 0) == expected && sqlite3_step(statement) == SQLITE_DONE;
+    return sqlite3_finalize(statement) == SQLITE_OK && valid;
+}
+
+static bool text_value_matches(sqlite3 *db, const char *sql, const char *expected, bool version_suffix) {
+    sqlite3_stmt *statement = NULL;
+    bool valid = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW &&
+        sqlite3_column_type(statement, 0) == SQLITE_TEXT) {
+        const unsigned char *text = sqlite3_column_text(statement, 0);
+        const size_t actual_length = (size_t) sqlite3_column_bytes(statement, 0);
+        const size_t expected_length = strlen(expected);
+        valid = text && (actual_length == expected_length ||
+            (version_suffix && actual_length > expected_length && text[expected_length] == ' ')) &&
+            memcmp(text, expected, expected_length) == 0 && sqlite3_step(statement) == SQLITE_DONE;
+    }
+    return sqlite3_finalize(statement) == SQLITE_OK && valid;
+}
+
+static bool text_matches(sqlite3 *db, const char *sql, const char *expected) {
+    return text_value_matches(db, sql, expected, false);
+}
+
+static bool exact_schema(sqlite3 *db) {
+    return integer_matches(db, "PRAGMA application_id", application_id) &&
+        integer_matches(db, "PRAGMA user_version", schema_version) &&
+        integer_matches(db, "SELECT count(*) FROM sqlite_schema", 1) &&
+        text_matches(db, "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'dm_storage_records'", schema);
+}
+
+static bool writable_settings(sqlite3 *db) {
+    return text_matches(db, "PRAGMA journal_mode=WAL", "wal") &&
+        sqlite3_exec(db, "PRAGMA synchronous=FULL", NULL, NULL, NULL) == SQLITE_OK &&
+        integer_matches(db, "PRAGMA synchronous", 2);
+}
+
+static bool initialize_schema(sqlite3 *db) {
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return false;
+    if (sqlite3_exec(db, schema, NULL, NULL, NULL) == SQLITE_OK &&
+        sqlite3_exec(db, "PRAGMA application_id=0x5054444d; PRAGMA user_version=1", NULL, NULL, NULL) == SQLITE_OK &&
+        exact_schema(db) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) return true;
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
+static bool secure_settings(sqlite3 *db) {
+    return sqlite3_compileoption_used("TEMP_STORE=3") && sqlite3_compileoption_used("STMTJRNL_SPILL=-1") &&
+        sqlite3_exec(db, "PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA mmap_size=0", NULL, NULL, NULL) == SQLITE_OK &&
+        integer_matches(db, "PRAGMA temp_store", 2) && integer_matches(db, "PRAGMA secure_delete", 1) &&
+        integer_matches(db, "PRAGMA mmap_size", 0) && text_matches(db, "PRAGMA cipher_memory_security", "1");
+}
+
+static int open_database(sqlite3 **db, const char *path, enum open_mode mode, const unsigned char key[storage_key_bytes]) {
+    const int flags = (mode == open_verify ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) |
+        SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW;
+    int rc = sqlite3_open_v2(path, db, flags, NULL);
+    if (rc != SQLITE_OK) return rc;
+    if (sqlite3_db_readonly(*db, "main") != (mode == open_verify ? 1 : 0)) return SQLITE_CANTOPEN;
+    if (sqlite3_exec(*db, "PRAGMA cipher_memory_security=ON", NULL, NULL, NULL) != SQLITE_OK) return SQLITE_MISMATCH;
+    rc = apply_storage_key(*db, key);
+    if (rc != SQLITE_OK) return rc;
+    if (!text_matches(*db, "PRAGMA cipher_version", "4.20.0 community") ||
+        !text_matches(*db, "PRAGMA cipher_provider", "openssl") ||
+        !text_value_matches(*db, "PRAGMA cipher_provider_version", "OpenSSL 3.5.9", true) ||
+        !text_matches(*db, "PRAGMA cipher_status", "1") ||
+        !text_matches(*db, "PRAGMA cipher_use_hmac", "1") || !secure_settings(*db)) return SQLITE_MISMATCH;
+    if (sqlite3_busy_timeout(*db, 200) != SQLITE_OK ||
+        sqlite3_db_config(*db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL) != SQLITE_OK ||
+        sqlite3_db_config(*db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL) != SQLITE_OK) return SQLITE_ERROR;
+    sqlite3_limit(*db, SQLITE_LIMIT_LENGTH, record_blob_limit + record_key_limit + 4096);
+    if (mode == open_initialize) return writable_settings(*db) && initialize_schema(*db) ? SQLITE_OK : SQLITE_ERROR;
+    if (!exact_schema(*db)) return SQLITE_CORRUPT;
+    return mode == open_verify || writable_settings(*db) ? SQLITE_OK : SQLITE_ERROR;
+}
+
+static bool in_transaction(storage_handle *handle) {
+    return handle && handle->db && !sqlite3_get_autocommit(handle->db);
+}
+
+static napi_value begin(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    if (!arguments(env, callback, 0, values, &receiver)) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!handle || !handle->db || in_transaction(handle)) return invalid_state(env);
+    return sqlite3_exec(handle->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK ? undefined(env) : database_error(env);
+}
+
+static napi_value commit(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    if (!arguments(env, callback, 0, values, &receiver)) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+    return sqlite3_exec(handle->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK ? undefined(env) : database_error(env);
+}
+
+static napi_value rollback(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    if (!arguments(env, callback, 0, values, &receiver)) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!handle || !handle->db) return invalid_state(env);
+    if (!in_transaction(handle)) return undefined(env);
+    return sqlite3_exec(handle->db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK ? undefined(env) : database_error(env);
+}
+
+static int prepare_record(sqlite3 *db, const char *sql, const char *key, int length, sqlite3_stmt **statement) {
+    int rc = sqlite3_prepare_v2(db, sql, -1, statement, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(*statement, 1, key, length, SQLITE_TRANSIENT);
+    return rc;
+}
+
+static napi_value get(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    char key[record_key_limit + 1];
+    int length;
+    if (!arguments(env, callback, 1, values, &receiver) || !record_key(env, values[0], key, &length)) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+    sqlite3_stmt *statement = NULL;
+    int rc = prepare_record(handle->db, "SELECT value FROM dm_storage_records WHERE record_key = ?", key, length, &statement);
+    if (rc == SQLITE_OK) rc = sqlite3_step(statement);
+    napi_value result = NULL;
+    if (rc == SQLITE_DONE) {
+        if (napi_get_null(env, &result) != napi_ok) result = NULL;
+    } else if (rc == SQLITE_ROW && sqlite3_column_type(statement, 0) == SQLITE_BLOB) {
+        const int size = sqlite3_column_bytes(statement, 0);
+        const void *data = sqlite3_column_blob(statement, 0);
+        if (size >= 0 && size <= record_blob_limit && (size == 0 || data) &&
+            napi_create_buffer_copy(env, (size_t) size, size == 0 ? "" : data, NULL, &result) != napi_ok) result = NULL;
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK || !result) return database_error(env);
+    return result;
+}
+
+static napi_value put(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    char key[record_key_limit + 1];
+    int length;
+    bool buffer = false, insert_only = false;
+    void *data = NULL;
+    size_t size = 0;
+    if (!arguments(env, callback, 3, values, &receiver) || !record_key(env, values[0], key, &length) ||
+        napi_is_buffer(env, values[1], &buffer) != napi_ok || !buffer ||
+        napi_get_buffer_info(env, values[1], &data, &size) != napi_ok || size > record_blob_limit ||
+        napi_get_value_bool(env, values[2], &insert_only) != napi_ok) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+    sqlite3_stmt *statement = NULL;
+    const char *sql = insert_only ? "INSERT INTO dm_storage_records (record_key, value) VALUES (?, ?)"
+        : "INSERT INTO dm_storage_records (record_key, value) VALUES (?, ?) ON CONFLICT(record_key) DO UPDATE SET value = excluded.value";
+    int rc = prepare_record(handle->db, sql, key, length, &statement);
+    if (rc == SQLITE_OK) rc = size == 0 ? sqlite3_bind_zeroblob(statement, 2, 0) :
+        sqlite3_bind_blob(statement, 2, data, (int) size, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_step(statement);
+    const int finalized = sqlite3_finalize(statement);
+    if (insert_only && (rc & 255) == SQLITE_CONSTRAINT)
+        return fail(env, "DM_STORAGE_NATIVE_CONFLICT", "Messenger storage record already exists");
+    return rc == SQLITE_DONE && finalized == SQLITE_OK ? undefined(env) : database_error(env);
+}
+
+static napi_value remove_record(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    char key[record_key_limit + 1];
+    int length;
+    if (!arguments(env, callback, 1, values, &receiver) || !record_key(env, values[0], key, &length)) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+    sqlite3_stmt *statement = NULL;
+    int rc = prepare_record(handle->db, "DELETE FROM dm_storage_records WHERE record_key = ?", key, length, &statement);
+    if (rc == SQLITE_OK) rc = sqlite3_step(statement);
+    const int finalized = sqlite3_finalize(statement);
+    return rc == SQLITE_DONE && finalized == SQLITE_OK ? undefined(env) : database_error(env);
+}
+
+static napi_value close_database(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    if (!arguments(env, callback, 0, values, &receiver)) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!handle) return invalid_state(env);
+    if (handle->db && sqlite3_close_v2(handle->db) != SQLITE_OK) return database_error(env);
+    handle->db = NULL;
+    return undefined(env);
+}
+
+static void finalize_handle(napi_env env, void *data, void *hint) {
+    (void) env;
+    (void) hint;
+    storage_handle *handle = data;
+    sqlite3_close_v2(handle->db);
+    free(handle);
+}
+
+static napi_value open_storage(napi_env env, napi_callback_info callback) {
+    napi_value values[4];
+    if (!arguments(env, callback, 3, values, NULL)) return invalid(env);
+    const enum open_mode mode = storage_mode(env, values[2]);
+    bool buffer = false;
+    unsigned char *key = NULL;
+    size_t key_length = 0;
+    if (mode == open_invalid || napi_is_buffer(env, values[1], &buffer) != napi_ok || !buffer ||
+        napi_get_buffer_info(env, values[1], (void **) &key, &key_length) != napi_ok ||
+        key_length != storage_key_bytes || !key) return invalid(env);
+    unsigned char any = 0;
+    for (size_t i = 0; i < key_length; i++) any |= key[i];
+    if (!any) return invalid(env);
+
+    wchar_t *wide = windows_path(env, values[0]);
+    if (!wide) return invalid(env);
+    char *path = utf8_path(wide);
+    if (!path) {
+        free(wide);
+        return invalid(env);
+    }
+    const bool accessible = prepare_file(wide, mode);
+    free(wide);
+    sqlite3 *db = NULL;
+    const int rc = accessible ? open_database(&db, path, mode, key) : SQLITE_CANTOPEN;
+    free(path);
+    if (rc != SQLITE_OK) {
+        sqlite3_close_v2(db);
+        if (rc == SQLITE_MISMATCH)
+            return fail(env, "DM_STORAGE_NATIVE_UNAVAILABLE", "Required SQLCipher provider is unavailable");
+        return database_error(env);
+    }
+    if (mode == open_verify) return sqlite3_close_v2(db) == SQLITE_OK ? undefined(env) : database_error(env);
+
+    storage_handle *handle = malloc(sizeof(*handle));
+    if (!handle) {
+        sqlite3_close_v2(db);
+        return database_error(env);
+    }
+    handle->db = db;
+    const napi_property_descriptor methods[] = {
+        { .utf8name = "begin", .method = begin },
+        { .utf8name = "commit", .method = commit },
+        { .utf8name = "rollback", .method = rollback },
+        { .utf8name = "get", .method = get },
+        { .utf8name = "put", .method = put },
+        { .utf8name = "remove", .method = remove_record },
+        { .utf8name = "close", .method = close_database },
+    };
+    napi_value result;
+    if (napi_create_object(env, &result) != napi_ok || napi_type_tag_object(env, result, &storage_tag) != napi_ok ||
+        napi_define_properties(env, result, sizeof(methods) / sizeof(methods[0]), methods) != napi_ok ||
+        napi_wrap(env, result, handle, finalize_handle, NULL, NULL) != napi_ok) {
+        finalize_handle(env, handle, NULL);
+        return database_error(env);
+    }
+    return result;
+}
+
+NAPI_MODULE_INIT() {
+    const napi_property_descriptor method = { .utf8name = "open", .method = open_storage };
+    if (napi_define_properties(env, exports, 1, &method) != napi_ok)
+        return fail(env, "DM_STORAGE_NATIVE_UNAVAILABLE", "Messenger storage addon could not be loaded");
+    return exports;
+}
