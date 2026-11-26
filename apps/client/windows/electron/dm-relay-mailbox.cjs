@@ -303,7 +303,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     }
   }
 
-  function serial(build, parse, maxBytes, beforeSend, operationSignal) {
+  function serial(build, parse, maxBytes, beforeSend, operationSignal, withSend) {
     if (operationSignal !== undefined && !(operationSignal instanceof AbortSignal)) throw mailboxError('INVALID');
     if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
     if (pending >= maxPendingCalls) throw mailboxError('BUSY');
@@ -312,10 +312,35 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     // The guard runs after earlier operations, immediately before the
     // authenticated write. A local revocation does not poison the connection.
     const current = tail.then(async () => {
-      if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
-      if (beforeSend) await beforeSend();
-      if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
-      return exchange(payload, parse, maxBytes, true, operationSignal);
+      const requireLive = () => {
+        if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
+      };
+      requireLive();
+      if (!withSend) {
+        if (beforeSend) await beforeSend();
+        requireLive();
+        return exchange(payload, parse, maxBytes, true, operationSignal);
+      }
+      // The caller may hold its local read fences until the request is handed
+      // to the pinned transport. It releases them before waiting for a reply.
+      let response;
+      let handoffOpen = true;
+      try {
+        await withSend(() => {
+          if (!handoffOpen || response) throw mailboxError('INVALID');
+          requireLive();
+          response = exchange(payload, parse, maxBytes, true, operationSignal);
+          response.catch(() => {});
+        });
+      } catch (error) {
+        handoffOpen = false;
+        if (response) await response.catch(() => {});
+        throw error;
+      } finally {
+        handoffOpen = false;
+      }
+      if (!response) throw mailboxError('INVALID');
+      return response;
     }).finally(() => { pending--; });
     tail = current.catch(() => {});
     return current;
@@ -358,17 +383,18 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       await serial(() => ({ op: 'revokeFriendCode', codeId }), acknowledgementFrom,
         maxControlBytes, beforeSend, operationSignal);
     },
-    async submitFriendRequest(input, { signal: operationSignal, beforeSend } = {}) {
+    async submitFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
       const { recipientId, requestId, friendCode, expiresAtMs, ciphertext } = input ?? {};
       if (!hex(recipientId) || recipientId === selected.profileId || !hex(requestId) || !base64url(friendCode, 32)
         || !timestamp(expiresAtMs) || !Buffer.isBuffer(ciphertext) || !ciphertext.length
-        || ciphertext.length > maxCiphertextBytes || (beforeSend !== undefined && typeof beforeSend !== 'function')) {
+        || ciphertext.length > maxCiphertextBytes || (beforeSend !== undefined && typeof beforeSend !== 'function') ||
+        (withSend !== undefined && (typeof withSend !== 'function' || beforeSend !== undefined))) {
         throw mailboxError('INVALID');
       }
       return serial(() => ({ op: 'submitFriend', recipientId, requestId, friendCode, expiresAtMs,
         ciphertext: ciphertext.toString('base64') }), reply => friendRequestAcceptanceFrom(reply, expiresAtMs),
-      undefined, beforeSend, operationSignal);
+      undefined, beforeSend, operationSignal, withSend);
     },
     async fetchFriendRequest(input, { signal: operationSignal } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
@@ -398,11 +424,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       await serial(() => ({ op: 'publishIdentity', rosterHead, signalPublicKey, signature }),
         acknowledgementFrom, maxSignalIdentityBytes);
     },
-    async claimSignalPreKey(input, { signal: operationSignal, beforeSend } = {}) {
+    async claimSignalPreKey(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
       const { recipientId, recipientDeviceId, requestId, friendCode } = input ?? {};
       if (![recipientId, recipientDeviceId, requestId].every(value => hex(value)) || recipientId === selected.profileId
-        || !base64url(friendCode, 32) || (beforeSend !== undefined && typeof beforeSend !== 'function')) {
+        || !base64url(friendCode, 32) || (beforeSend !== undefined && typeof beforeSend !== 'function') ||
+        (withSend !== undefined && (typeof withSend !== 'function' || beforeSend !== undefined))) {
         throw mailboxError('INVALID');
       }
       return serial(() => ({ op: 'claimPreKey', recipientId, recipientDeviceId, requestId, friendCode }), reply => {
@@ -413,7 +440,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           || proof.profileId !== recipientId || proof.deviceId !== recipientDeviceId) throw mailboxError('PROTOCOL');
         // The caller still verifies the signature with the current recipient roster.
         return proof;
-      }, maxControlBytes, beforeSend, operationSignal);
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
     },
     async publishSignalPreKey(input, { signal: operationSignal, beforeSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

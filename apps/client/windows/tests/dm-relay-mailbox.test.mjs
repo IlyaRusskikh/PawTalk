@@ -1444,3 +1444,35 @@ test('a queued mailbox operation rechecks authority after a preceding request co
     release.resolve();
   }
 });
+
+test('first-contact network handoff starts inside its guard and cannot be started after guard exit', { timeout: 3000 }, async t => {
+  const received = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const client = await deliveryMailbox(t, { ...recipientClaims, scopes: 1 }, (input, response, reply) => {
+    assert.equal(input.op, 'claimPreKey');
+    received.resolve();
+    reply(response, 200, { proof: null });
+    return true;
+  });
+  const claim = { recipientId: hexId('a'), recipientDeviceId: hexId('b'), requestId: hexId('c'),
+    friendCode: Buffer.alloc(32, 4).toString('base64url') };
+  let late;
+  await assert.rejects(client.mailbox.claimSignalPreKey(claim, { withSend(start) { late = start; } }),
+    { code: 'DM_RELAY_MAILBOX_INVALID' });
+  assert.throws(() => late(), { code: 'DM_RELAY_MAILBOX_INVALID' });
+  assert.deepEqual(client.requests(), []);
+
+  const sending = client.mailbox.claimSignalPreKey(claim, { async withSend(start) {
+    start();
+    assert.throws(() => start(), { code: 'DM_RELAY_MAILBOX_INVALID' });
+    await release.promise;
+  } });
+  try {
+    await Promise.race([received.promise, sending.then(() => assert.fail('reply bypassed the handoff guard'))]);
+    assert.equal(client.requests().length, 1);
+    release.resolve();
+    assert.equal(await sending, null);
+  } finally {
+    release.resolve();
+  }
+});

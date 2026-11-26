@@ -1,0 +1,213 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
+const { verifyPrivateContactCard } = require('./friends-contact-card.cjs');
+const { verifyPrivateFriendRequest } = require('./friends-request-proof.cjs');
+const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction } = require('./friends-proof-outbox.cjs');
+const { createFirstContactSignalSealer } = require('./friends-first-contact-signal.cjs');
+const { saveFirstContactIntent, loadFirstContactIntent, clearFirstContactIntent, readFirstContactIntentFromTransaction } =
+  require('./friends-first-contact-intent.cjs');
+
+const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+const time = value => Number.isSafeInteger(value) && value > 0;
+const requestSubmitScope = 1;
+
+async function verifyIntent(intent, nowMs) {
+  const { proof, peerCard, localProfileId, peerProfileId, admissionExpiresAtMs, issuedNotBeforeMs } = intent ?? {};
+  if (!time(nowMs) || !time(admissionExpiresAtMs) || !time(issuedNotBeforeMs) || !time(peerCard?.expiresAtMs) ||
+      !time(proof?.expiresAtMs) || !time(proof?.issuedAtMs) || proof.issuedAtMs < issuedNotBeforeMs ||
+      issuedNotBeforeMs >= admissionExpiresAtMs) return { status: 'invalid-intent' };
+  const expiresAtMs = Math.min(proof.expiresAtMs, admissionExpiresAtMs, peerCard.expiresAtMs);
+  if (nowMs >= expiresAtMs) return { status: 'intent-expired' };
+  const verified = await verifyPrivateFriendRequest({ proof, expectedSenderProfileId: localProfileId,
+    expectedRecipientProfileId: peerProfileId, pinnedSenderRoot: proof.senderRoot, nowMs });
+  if (verified.status !== 'verified') return { status: 'invalid-intent' };
+  const card = verifyPrivateContactCard({ card: peerCard, expectedProfileId: peerProfileId,
+    pinnedRoot: null, nowMs, maxLifetimeMs: contactCardLifetimeMs });
+  if (card.status !== 'verified-card' || card.identity.purpose !== 'friend-request') {
+    return { status: 'invalid-contact-card' };
+  }
+  const route = card.identity.routes.find(item => item.relayId === intent.relayId && item.generationId === intent.generationId);
+  return route ? { status: 'valid', route, pinnedRoot: card.identity.profileRoot, expiresAtMs } : { status: 'route-unavailable' };
+}
+
+// Persist a signed request before directory access or claiming remote keys.
+// Only main receives the bearer or the resulting protected intent.
+async function queueFirstContactRequest({ storage, intent, now = Date.now }) {
+  const snapshot = structuredClone(intent);
+  const checked = await verifyIntent(snapshot, now());
+  if (checked.status !== 'valid') return { status: checked.status };
+  return saveFirstContactIntent({ storage, intent: snapshot });
+}
+
+function bindRoute(intent, route, device) {
+  return createHash('sha256').update(signatureFrame('pawtalk-friends-first-contact-outbox-route-v1',
+    intent.localDeviceId, intent.peerDeviceId, route.relayId, route.generationId, route.origin,
+    route.tlsFingerprint, device.rosterHead, device.deviceKey, intent.proof.signature,
+    String(intent.issuedNotBeforeMs), String(intent.admissionExpiresAtMs),
+    createHash('sha256').update(intent.friendCode).digest('hex'))).digest('hex');
+}
+
+function staleAuthority() {
+  return Object.assign(new Error('First-contact authorization expired'), { code: 'FRIENDS_FIRST_CONTACT_STALE' });
+}
+
+// Main supplies a current local route lease and fetches signed roster proofs
+// through an authorized directory. acquireRoute returns {rosterHead,
+// expiresAtMs, requireCurrent, signChallenge, release}. verifyPending may
+// only inspect local authorization while the roster lock is held.
+function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, readRosterProof,
+  readSenderCard, policy, maximumRequests, verifyPending, openMailbox = openRelayMailbox,
+  createSealer = createFirstContactSignalSealer, now = Date.now }) {
+  const sender = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
+  const pairs = new FriendsPairStore({ storage, localProfileId: sender.profileId });
+  const running = new Set();
+
+  async function resume({ requestId, signal } = {}) {
+    if (!id(requestId)) throw new Error('Invalid first-contact request');
+    if (running.has(requestId)) return { status: 'busy' };
+    if (running.size >= 32) return { status: 'busy' };
+    running.add(requestId);
+    let lease;
+    let mailbox;
+    try {
+      signal?.throwIfAborted();
+      const intentKey = { localProfileId: sender.profileId, requestId };
+      const intent = await loadFirstContactIntent({ storage, ...intentKey });
+      if (!intent) return { status: 'intent-unavailable' };
+      if (intent.localDeviceId !== sender.deviceId) return { status: 'device-mismatch' };
+      const encoded = JSON.stringify(intent);
+      const matchesIntent = candidate => candidate !== null && JSON.stringify(candidate) === encoded;
+      let lastTime = 0;
+      function readTime() {
+        signal?.throwIfAborted();
+        const ms = now();
+        if (!time(ms) || ms < lastTime) throw staleAuthority();
+        lastTime = ms;
+        return ms;
+      }
+      const checked = await verifyIntent(intent, readTime());
+      if (checked.status !== 'valid') return { status: checked.status };
+      const { route, pinnedRoot, expiresAtMs } = checked;
+      const { peerProfileId, peerDeviceId } = intent;
+      const scope = { localProfileId: sender.profileId, peerProfileId, type: 'request', requestId };
+      const snapshot = await pairs.readPair(sender.profileId, peerProfileId);
+      if (snapshot?.pair.blocked || (snapshot && snapshot.peerRoot !== pinnedRoot)) return { status: 'pair-unavailable' };
+
+      lease = await acquireRoute({ route, local: sender, peerProfileId, signal });
+      if (!id(lease?.rosterHead) || !time(lease.expiresAtMs) ||
+          typeof lease.requireCurrent !== 'function' || typeof lease.signChallenge !== 'function' ||
+          typeof lease.release !== 'function') return { status: 'route-unavailable' };
+      const routeDeadline = Math.min(expiresAtMs, lease.expiresAtMs);
+      const live = deadline => readTime() < deadline && lease.requireCurrent() === true;
+      if (!live(routeDeadline)) return { status: 'authority-expired' };
+      mailbox = await openMailbox({ origin: route.origin, expected: {
+        relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
+        profileId: sender.profileId, deviceId: sender.deviceId, rosterHead: lease.rosterHead, scopes: requestSubmitScope,
+      }, async signChallenge(input) {
+        if (!live(routeDeadline)) throw staleAuthority();
+        const signed = await lease.signChallenge(input);
+        if (!live(routeDeadline)) throw staleAuthority();
+        return signed;
+      }, signal });
+      if (!live(routeDeadline)) return { status: 'authority-expired' };
+
+      const record = await readRosterProof({ route, mailbox, pinnedRoot, localProfileId: sender.profileId, peerProfileId, signal });
+      if (!record?.proof || !live(routeDeadline)) return { status: 'roster-unavailable' };
+      const rosterInput = { localProfileId: sender.profileId, pinnedRoot, proof: record.proof, deviceId: peerDeviceId };
+      const observed = await rosters.observe({ ...rosterInput, headProof: record.headProof,
+        predecessorProof: record.predecessorProof, nowMs: readTime() });
+      if (!['accepted', 'unchanged'].includes(observed.decision)) return { status: 'roster-unavailable' };
+      const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });
+      if (!device || device.peerProfileId !== peerProfileId || device.deviceId !== peerDeviceId) {
+        return { status: 'device-unavailable' };
+      }
+      const deadline = Math.min(routeDeadline, device.expiresAtMs);
+      const routeBinding = bindRoute(intent, route, device);
+      const packetArgs = { storage, scope, envelopeId: requestId, routeBinding, now: readTime };
+
+      const sameDevice = current => current?.deviceId === device.deviceId && current.peerProfileId === peerProfileId &&
+        current.deviceKey === device.deviceKey && current.rosterHead === device.rosterHead;
+      async function handoff(start, check) {
+        const valid = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, current => {
+          if (!sameDevice(current) || !live(deadline)) return false;
+          return storage.transaction(async tx => {
+            if (!matchesIntent(await readFirstContactIntentFromTransaction(tx, intentKey)) ||
+                !(await check(tx)) || !live(deadline)) return false;
+            start();
+            return true;
+          });
+        });
+        if (valid !== true) throw staleAuthority();
+      }
+
+      let packet = await readOutgoingFriendPacket(packetArgs);
+      if (!packet) {
+        const beforeClaim = start => handoff(start, async tx => {
+          const pair = await pairs.readPairFromTransaction(tx, sender.profileId, peerProfileId);
+          return !pair?.pair.blocked && (!pair || pair.peerRoot === pinnedRoot) &&
+            (pair?.pair.revision ?? 0) === intent.expectedPairRevision;
+        });
+        const preKeyProof = await mailbox.claimSignalPreKey({ recipientId: peerProfileId,
+          recipientDeviceId: peerDeviceId, requestId, friendCode: intent.friendCode }, { withSend: beforeClaim, signal });
+        if (!live(deadline)) return { status: 'authority-expired' };
+        if (preKeyProof === null) return { status: 'waiting-for-prekeys', requestId };
+        const senderCard = await readSenderCard({ local: sender, signal });
+        const prepared = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, async current => {
+          if (!sameDevice(current) || !live(deadline)) return { status: 'device-unavailable' };
+          const sealer = createSealer({ api, local: sender, device: current,
+            route, preKeyProof, senderCard, nowMs: readTime() });
+          if (!sealer) return { status: 'prekey-proof-unavailable' };
+          return stageOutgoingFriendProof({ ...packetArgs, expectedPairRevision: intent.expectedPairRevision,
+            authorityExpiresAtMs: Math.min(deadline, preKeyProof.expiresAtMs, senderCard.expiresAtMs),
+            requireCurrent: () => live(deadline), async sealPacket(info) {
+              if (!matchesIntent(await readFirstContactIntentFromTransaction(info.tx, intentKey)) || !live(deadline)) {
+                throw staleAuthority();
+              }
+              return sealer(info);
+            }, input: {
+              ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,
+              maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: verifyPending,
+              admission: { proofKind: 'targeted-friend-code', senderProfileId: sender.profileId,
+                recipientProfileId: peerProfileId, issuedNotBeforeMs: intent.issuedNotBeforeMs,
+                expiresAtMs: intent.admissionExpiresAtMs },
+            } });
+        });
+        if (prepared === null) return { status: 'device-unavailable' };
+        if (!['staged', 'already-staged'].includes(prepared.status)) return { status: prepared.status };
+        packet = await readOutgoingFriendPacket(packetArgs);
+        if (!packet) return { status: 'outbox-unavailable' };
+      }
+      const beforeSend = start => handoff(start, async tx => {
+        const current = await readOutgoingFriendPacketFromTransaction(tx, packetArgs);
+        return current !== null && current.expiresAtMs === packet.expiresAtMs &&
+          current.ciphertext.equals(packet.ciphertext);
+      });
+      const result = await mailbox.submitFriendRequest({ recipientId: peerProfileId, requestId,
+        friendCode: intent.friendCode, expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext }, { withSend: beforeSend, signal });
+      await clearFirstContactIntent({ storage, intent });
+      return { status: 'relay-accepted', requestId, expiresAtMs: result.expiresAtMs };
+    } catch (error) {
+      if (error?.code === 'FRIENDS_FIRST_CONTACT_STALE') return { status: 'authority-expired' };
+      throw error;
+    } finally {
+      try {
+        try {
+          mailbox?.close();
+        } finally {
+          if (typeof lease?.release === 'function') await lease.release();
+        }
+      } finally {
+        running.delete(requestId);
+      }
+    }
+  }
+
+  return Object.freeze({ resume });
+}
+
+module.exports = { createFirstContactRequestWorker, queueFirstContactRequest };

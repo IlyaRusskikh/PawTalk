@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import cardProtocol from '../electron/friends-contact-card.cjs';
+import firstContact from '../electron/friends-first-contact-request.cjs';
+import intentStore from '../electron/friends-first-contact-intent.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import requestProtocol from '../electron/friends-request-proof.cjs';
+import publicIdentity from '../electron/friends-root-public.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+
+const { preparePrivateContactCard } = cardProtocol;
+const { createFirstContactRequestWorker, queueFirstContactRequest } = firstContact;
+const { listFirstContactIntents, clearFirstContactIntent } = intentStore;
+const { FriendsPairStore } = pairStore;
+const { preparePrivateFriendRequest } = requestProtocol;
+const { friendsProfileIdForRoot } = publicIdentity;
+const { DMTransactionalState } = transactional;
+const now = 1_700_000_000_000;
+const id = value => value.toString(16).padStart(64, '0');
+
+function identity() {
+  const keys = generateKeyPairSync('ed25519');
+  const root = keys.publicKey.export({ format: 'jwk' }).x;
+  return { keys, root, profileId: friendsProfileIdForRoot(root) };
+}
+
+function signedCard(identity, route) {
+  const { card, frame } = preparePrivateContactCard({
+    profileId: identity.profileId, profileRoot: identity.root,
+    purpose: route ? 'friend-request' : 'identity-only', routes: route ? [route] : [],
+    expiresAtMs: now + 600_000, maxLifetimeMs: 86400_000, clock: () => now,
+    readRouteDisclosure: () => ({ profileId: identity.profileId, observedAtMs: now,
+      routes: [{ route, disclose: true, use: true, validUntilMs: now + 600_000 }] }),
+  });
+  return { ...card, signature: sign(null, Buffer.from(frame), identity.keys.privateKey).toString('base64url') };
+}
+
+function example() {
+  const sender = identity();
+  const recipient = identity();
+  const local = { profileId: sender.profileId, deviceId: id(1), registrationId: 17 };
+  const route = { relayId: id(2), generationId: id(3), origin: 'https://relay.pawtalk.net', tlsFingerprint: id(4) };
+  const card = signedCard(recipient, route);
+  const senderCard = signedCard(sender);
+  const { proof, frame } = preparePrivateFriendRequest({
+    requestId: id(5), senderProfileId: sender.profileId, senderRoot: sender.root, recipientProfileId: recipient.profileId,
+    issuedAtMs: now, expiresAtMs: now + 500_000,
+  });
+  const intent = {
+    localProfileId: sender.profileId, localDeviceId: local.deviceId,
+    peerProfileId: recipient.profileId, peerDeviceId: id(6),
+    relayId: route.relayId, generationId: route.generationId, friendCode: Buffer.alloc(32, 39).toString('base64url'),
+    proof: { ...proof, signature: sign(null, Buffer.from(frame), sender.keys.privateKey).toString('base64url') },
+    peerCard: card, expectedPairRevision: 0, admissionExpiresAtMs: now + 480_000, issuedNotBeforeMs: now - 500,
+  };
+  const device = { peerProfileId: recipient.profileId, deviceId: intent.peerDeviceId,
+    rosterHead: id(7), deviceKey: recipient.root, expiresAtMs: now + 30_000 };
+  return { intent, route, local, device, senderCard };
+}
+
+function openStorage(profileId, path) {
+  const sqlite = new DatabaseSync(path);
+  sqlite.exec('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
+  const select = sqlite.prepare('SELECT value FROM records WHERE key = ?');
+  const insert = sqlite.prepare('INSERT INTO records VALUES (?, ?)');
+  const put = sqlite.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  const remove = sqlite.prepare('DELETE FROM records WHERE key = ?');
+  return new DMTransactionalState({
+    begin() { sqlite.exec('BEGIN IMMEDIATE'); },
+    commit() { sqlite.exec('COMMIT'); },
+    rollback() { sqlite.exec('ROLLBACK'); },
+    get(key) {
+      const row = select.get(key);
+      return row ? Buffer.from(row.value) : null;
+    },
+    put(key, value, insertOnly) { (insertOnly ? insert : put).run(key, value); },
+    remove(key) { remove.run(key); },
+    close() { sqlite.close(); },
+  }, profileId);
+}
+
+function transport(setup) {
+  const { route, local, device, senderCard, intent } = setup;
+  const counts = { claim: 0, seal: 0, submit: 0, close: 0, release: 0 };
+  const packets = [];
+  let hasPreKey = false;
+  let lostAck = false;
+  let revoked = false;
+  let rosterMismatch = false;
+  let rosterAdvanced = false;
+  let failSeal = false;
+  let beforeClaim;
+  const rosterProof = Object.freeze({ fixture: 'signed roster verification is exercised in its own suite' });
+  const signedPreKey = Object.freeze({ expiresAtMs: now + 25_000 });
+
+  function worker(storage) {
+    return createFirstContactRequestWorker({
+      api: {}, local, storage, policy: 'community-members', maximumRequests: 8, now: () => now + 1,
+      acquireRoute({ route: selected, local: acting, peerProfileId }) {
+        assert.deepEqual(selected, route);
+        assert.deepEqual(acting, local);
+        assert.equal(peerProfileId, intent.peerProfileId);
+        return { rosterHead: id(8), expiresAtMs: now + 50_000, requireCurrent: () => !revoked, signChallenge() {},
+          release() { counts.release++; } };
+      },
+      readRosterProof({ route: selected, pinnedRoot, mailbox }) {
+        assert.deepEqual(selected, route);
+        assert.equal(pinnedRoot, intent.peerCard.profileRoot);
+        assert.equal(typeof mailbox.claimSignalPreKey, 'function');
+        return { proof: rosterProof };
+      },
+      rosters: {
+        async observe({ proof, pinnedRoot, deviceId }) {
+          assert.equal(proof, rosterProof);
+          assert.equal(pinnedRoot, intent.peerCard.profileRoot);
+          assert.equal(deviceId, intent.peerDeviceId);
+          return { decision: 'accepted' };
+        },
+        async readCurrentDevice({ proof }) {
+          assert.equal(proof, rosterProof);
+          if (rosterMismatch) return { ...device, deviceId: id(9) };
+          return rosterAdvanced ? { ...device, rosterHead: id(10) } : device;
+        },
+        async useCurrentDevice({ proof }, action) {
+          assert.equal(proof, rosterProof);
+          return action(device);
+        },
+      },
+      readSenderCard() { return senderCard; },
+      createSealer({ preKeyProof, device: selected, route: selectedRoute }) {
+        assert.equal(preKeyProof, signedPreKey);
+        assert.deepEqual(selected, device);
+        assert.deepEqual(selectedRoute, route);
+        return async ({ tx, envelopeId }) => {
+          counts.seal++;
+          assert.equal(envelopeId, intent.proof.requestId);
+          await tx.insertState('fixture-signal', 'prepared', Buffer.from('staged session'));
+          if (failSeal) throw new Error('fixture sealer interrupted');
+          return Buffer.from('exact fixture ciphertext');
+        };
+      },
+      async openMailbox({ origin, expected }) {
+        assert.equal(origin, route.origin);
+        assert.deepEqual(expected, { relayId: route.relayId, generationId: route.generationId,
+          fingerprint: route.tlsFingerprint, profileId: local.profileId, deviceId: local.deviceId, rosterHead: id(8), scopes: 1 });
+        return {
+          async claimSignalPreKey(args, { withSend }) {
+            await beforeClaim?.(storage);
+            await withSend(() => { counts.claim++; });
+            assert.deepEqual(args, { recipientId: intent.peerProfileId, recipientDeviceId: intent.peerDeviceId,
+              requestId: intent.proof.requestId, friendCode: intent.friendCode });
+            return hasPreKey ? signedPreKey : null;
+          },
+          async submitFriendRequest(args, { withSend }) {
+            await withSend(() => { counts.submit++; });
+            assert.equal(args.recipientId, intent.peerProfileId);
+            assert.equal(args.requestId, intent.proof.requestId);
+            assert.equal(args.friendCode, intent.friendCode);
+            assert.equal(args.expiresAtMs, intent.admissionExpiresAtMs);
+            packets.push(Buffer.from(args.ciphertext));
+            if (lostAck) throw new Error('fixture lost Relay acknowledgment');
+            return { expiresAtMs: args.expiresAtMs };
+          },
+          close() { counts.close++; },
+        };
+      },
+    });
+  }
+  return { worker, counts, packets, publish: () => { hasPreKey = true; },
+    loseAck: () => { lostAck = true; }, restoreAck: () => { lostAck = false; },
+    revoke: () => { revoked = true; }, resumeRoute: () => { revoked = false; },
+    mismatchRoster: () => { rosterMismatch = true; }, advanceRoster: () => { rosterAdvanced = true; },
+    failSeal: () => { failSeal = true; },
+    clearBeforeClaim: () => { beforeClaim = storage => clearFirstContactIntent({ storage, intent }); } };
+}
+
+test('persisted waiting can resume and retries a lost Relay ACK with the exact saved ciphertext', async () => {
+  const setup = example();
+  const { intent } = setup;
+  const requestId = intent.proof.requestId;
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-first-contact-worker-'));
+  const path = join(directory, 'test.sqlite');
+  const relay = transport(setup);
+  let storage = openStorage(intent.localProfileId, path);
+  try {
+    assert.deepEqual(await queueFirstContactRequest({ storage, intent, now: () => now + 1 }), { status: 'saved', requestId });
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'waiting-for-prekeys', requestId });
+    assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), [{
+      requestId, peerProfileId: intent.peerProfileId, peerDeviceId: intent.peerDeviceId, expiresAtMs: intent.admissionExpiresAtMs,
+    }]);
+    assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+    await storage.close();
+    storage = openStorage(intent.localProfileId, path);
+
+    relay.publish();
+    relay.loseAck();
+    await assert.rejects(relay.worker(storage).resume({ requestId }), /lost Relay acknowledgment/);
+    assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), Buffer.from('staged session'));
+    assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
+    await storage.close();
+    storage = openStorage(intent.localProfileId, path);
+
+    relay.restoreAck();
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), {
+      status: 'relay-accepted', requestId, expiresAtMs: intent.admissionExpiresAtMs,
+    });
+    assert.deepEqual(relay.packets, [Buffer.from('exact fixture ciphertext'), Buffer.from('exact fixture ciphertext')]);
+    assert.deepEqual(relay.counts, { claim: 2, seal: 1, submit: 2, close: 3, release: 3 });
+    assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
+  } finally {
+    await storage.close();
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test('route and roster checks run before requesting a prekey or touching Signal state', async () => {
+  const setup = example();
+  const { intent } = setup;
+  const requestId = intent.proof.requestId;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  const relay = transport(setup);
+  try {
+    assert.deepEqual(await queueFirstContactRequest({ storage, intent: { ...intent, generationId: id(22) }, now: () => now + 1 }),
+      { status: 'route-unavailable' });
+    assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
+    await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+    relay.publish();
+    relay.revoke();
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'authority-expired' });
+    relay.resumeRoute();
+    relay.mismatchRoster();
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'device-unavailable' });
+    assert.deepEqual(relay.counts, { claim: 0, seal: 0, submit: 0, close: 1, release: 2 });
+  } finally {
+    await storage.close();
+  }
+});
+
+test('failed sealing rolls back the session and pending pair while retaining the waiting intent', async () => {
+  const setup = example();
+  const { intent } = setup;
+  const requestId = intent.proof.requestId;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  const relay = transport(setup);
+  try {
+    await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+    relay.publish();
+    relay.failSeal();
+    await assert.rejects(relay.worker(storage).resume({ requestId }), /sealer interrupted/);
+    assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+    const pairs = new FriendsPairStore({ storage, localProfileId: intent.localProfileId });
+    assert.equal(await pairs.readPair(intent.localProfileId, intent.peerProfileId), null);
+    assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
+    assert.deepEqual(relay.counts, { claim: 1, seal: 1, submit: 0, close: 1, release: 1 });
+  } finally {
+    await storage.close();
+  }
+});
+
+test('a changed roster head cannot replay the saved ciphertext on the renewed authority', async () => {
+  const setup = example();
+  const { intent } = setup;
+  const requestId = intent.proof.requestId;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  const relay = transport(setup);
+  try {
+    await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+    relay.publish();
+    relay.loseAck();
+    const worker = relay.worker(storage);
+    await assert.rejects(worker.resume({ requestId }), /lost Relay acknowledgment/);
+    relay.advanceRoster();
+    relay.restoreAck();
+    assert.deepEqual(await worker.resume({ requestId }), { status: 'authority-expired' });
+    assert.deepEqual(relay.counts, { claim: 1, seal: 1, submit: 1, close: 2, release: 2 });
+    assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
+  } finally {
+    await storage.close();
+  }
+});
+
+test('clearing a loaded request before handoff prevents reserving any keys', async () => {
+  const setup = example();
+  const { intent } = setup;
+  const requestId = intent.proof.requestId;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  const relay = transport(setup);
+  try {
+    await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+    relay.clearBeforeClaim();
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'authority-expired' });
+    assert.equal(relay.counts.claim, 0);
+    assert.equal(relay.counts.seal, 0);
+    assert.equal(relay.counts.submit, 0);
+  } finally {
+    await storage.close();
+  }
+});

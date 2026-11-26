@@ -34,16 +34,18 @@ function exactProof(type, input) {
 }
 
 function encode(record) {
-  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext } = record;
-  return Buffer.from(JSON.stringify({ version: 1, envelopeId, proofDigest, requestDigest, revision, crossable,
-    expiresAtMs, ciphertext }));
+  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext, routeBinding } = record;
+  return Buffer.from(JSON.stringify({ version: routeBinding === undefined ? 1 : 2,
+    envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext,
+    ...(routeBinding === undefined ? {} : { routeBinding }) }));
 }
 
 function readRecord(raw) {
   if (raw === null) return null;
   const record = JSON.parse(raw.toString('utf8'));
-  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext } = record ?? {};
-  if (record?.version !== 1 || !isId(envelopeId) || !isId(proofDigest) || !isId(requestDigest) ||
+  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext, routeBinding } = record ?? {};
+  const versionValid = routeBinding === undefined ? record?.version === 1 : record?.version === 2 && isId(routeBinding);
+  if (!versionValid || !isId(envelopeId) || !isId(proofDigest) || !isId(requestDigest) ||
       !isTime(revision) || typeof crossable !== 'boolean' || !isTime(expiresAtMs) ||
       typeof ciphertext !== 'string' || ciphertext.length > Math.ceil(maxCiphertextBytes * 4 / 3)) {
     throw new Error('Invalid Friends outbox record');
@@ -51,7 +53,7 @@ function readRecord(raw) {
   const bytes = Buffer.from(ciphertext, 'base64url');
   if (bytes.length === 0 || bytes.length > maxCiphertextBytes || bytes.toString('base64url') !== ciphertext ||
       !raw.equals(encode(record))) throw new Error('Invalid Friends outbox record');
-  return { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext: bytes };
+  return { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext: bytes, routeBinding };
 }
 
 function packetDeadline(record, snapshot, scope, nowMs) {
@@ -78,7 +80,7 @@ function packetDeadline(record, snapshot, scope, nowMs) {
 // lookup finish during planning. The sealer may only use local work and the
 // supplied transaction for any crypto state writes. Transport runs separately.
 async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPairRevision, authorityExpiresAtMs,
-  sealPacket, requireCurrent, now = Date.now }) {
+  sealPacket, requireCurrent, routeBinding, now = Date.now }) {
   const proof = exactProof(input.type, input.proof);
   const scope = Object.freeze({ localProfileId: input.localProfileId, peerProfileId: input.peerProfileId,
     type: input.type, requestId: proof.requestId });
@@ -87,7 +89,7 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
     ...input, ...scope, actorProfileId: scope.localProfileId, proof,
     admission: input.admission && Object.freeze({ ...input.admission }),
   };
-  if (!isId(envelopeId) || !Number.isSafeInteger(expectedPairRevision) || expectedPairRevision < 0 ||
+  if (!isId(envelopeId) || (routeBinding !== undefined && !isId(routeBinding)) || !Number.isSafeInteger(expectedPairRevision) || expectedPairRevision < 0 ||
       !isTime(authorityExpiresAtMs) || typeof sealPacket !== 'function' || typeof requireCurrent !== 'function') {
     throw new Error('Invalid Friends outbox intent');
   }
@@ -104,7 +106,7 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
   async function replay(tx) {
     const record = readRecord(await tx.getState(namespace, key));
     if (!record) return null;
-    if (record.envelopeId !== envelopeId || record.proofDigest !== proofDigest ||
+    if (record.envelopeId !== envelopeId || record.proofDigest !== proofDigest || record.routeBinding !== routeBinding ||
         record.revision - 1 !== expectedPairRevision) return { status: 'outbox-conflict' };
     const snapshot = await store.readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
     const deadline = packetDeadline(record, snapshot, scope, now());
@@ -142,6 +144,7 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
     await tx.insertState(namespace, key, encode({
       envelopeId, proofDigest, requestDigest: request.requestDigest, revision: transition.next.pair.revision,
       crossable: scope.type === 'request' && request.status === 'pending', expiresAtMs, ciphertext: ciphertext.toString('base64url'),
+      routeBinding,
     }));
     if (!live(commitDeadline)) throw new Error('Friends authority expired before staging completed');
     return { status: 'staged', envelopeId };
@@ -150,19 +153,21 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
 
 // Return only the exact durable packet for a still-current local pair revision.
 // The transport must hold and revalidate its own live admission before sending.
-async function readOutgoingFriendPacket({ storage, scope, envelopeId, now = Date.now }) {
+async function readOutgoingFriendPacketFromTransaction(tx, { storage, scope, envelopeId, routeBinding, now = Date.now }) {
   const key = outboxKey(scope);
   const { localProfileId, peerProfileId } = scope;
-  if (!isId(envelopeId)) throw new Error('Invalid Friends outbox envelope');
+  if (!isId(envelopeId) || (routeBinding !== undefined && !isId(routeBinding))) throw new Error('Invalid Friends outbox envelope');
   const store = new FriendsPairStore({ storage, localProfileId });
-  return storage.transaction(async tx => {
-    const record = readRecord(await tx.getState(namespace, key));
-    if (!record || record.envelopeId !== envelopeId) return null;
-    const snapshot = await store.readPairFromTransaction(tx, localProfileId, peerProfileId);
-    const expiresAtMs = packetDeadline(record, snapshot, scope, now());
-    if (expiresAtMs === null) return null;
-    return { envelopeId, ciphertext: record.ciphertext, expiresAtMs };
-  });
+  const record = readRecord(await tx.getState(namespace, key));
+  if (!record || record.envelopeId !== envelopeId || record.routeBinding !== routeBinding) return null;
+  const snapshot = await store.readPairFromTransaction(tx, localProfileId, peerProfileId);
+  const expiresAtMs = packetDeadline(record, snapshot, scope, now());
+  if (expiresAtMs === null) return null;
+  return { envelopeId, ciphertext: record.ciphertext, expiresAtMs };
 }
 
-module.exports = { stageOutgoingFriendProof, readOutgoingFriendPacket };
+async function readOutgoingFriendPacket(args) {
+  return args.storage.transaction(tx => readOutgoingFriendPacketFromTransaction(tx, args));
+}
+
+module.exports = { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction };
