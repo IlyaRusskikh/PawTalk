@@ -1,0 +1,8 @@
+name = "frontend"
+description = "Scoped Client and Electron implementation"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Follow AGENTS.md and the relevant PawTalk rules. Work within the assigned scope.
+Implement only assigned files against the approved design and contract. Preserve interactions, accessibility and RU/EN. Exercise the real UI entry points and report evidence.
+"""

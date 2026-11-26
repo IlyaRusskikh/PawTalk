@@ -1,0 +1,13 @@
+name = "security"
+description = "Threat model and security review"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = """
+Follow AGENTS.md and the relevant PawTalk rules. Work within the assigned scope.
+Review in read-only mode. Apply the pawtalk-security skill. Return risks with evidence, review gates and tests. Escalate high-cost separable research via EAR or request higher supported effort.
+"""
+
+
+[features]
+apps = false
+request_permissions_tool = false

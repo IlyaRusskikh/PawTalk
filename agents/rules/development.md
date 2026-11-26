@@ -27,6 +27,9 @@ version. Documentation-only changes need no component release/version bump.
 
 ## Context and verification economy
 
+Apply [autonomous development](autonomous-development.md) for behavior
+preservation, independent review, coordination and owner decisions.
+
 Start with the component map, then targeted search. Read relevant rules only.
 Use [test routing](../testing/README.md). Prefer targeted checks during development.
 Reuse successful checks only while code, inputs, config, dependencies and execution

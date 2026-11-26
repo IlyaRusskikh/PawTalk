@@ -3,7 +3,40 @@
 Use `node tooling/ci/test-plan.mjs <changed-path> ...` (or `--diff origin/main`)
 to get affected suites without executing them. Routing is conservative: unknown
 implementation/config paths select all components. PR CI retains the full baseline;
-manual and Preflight checks retain component scopes via scripts/ci-scope.mjs.
+manual and Preflight checks retain component scopes via tooling/ci/ci-scope.mjs.
+
+## Verification levels (В162–В167)
+
+Plan contracts, acceptance scenarios and checks before implementation. Write
+tests before or alongside a cohesive block. Run expensive checks at the relevant
+gate, and verify risky prototypes and security prerequisites before dependent
+implementation.
+
+| Level | Gate and evidence |
+| --- | --- |
+| T0 | Syntax, type, lint or a targeted check when it helps development or diagnosis |
+| T1 | Targeted unit, contract and regression tests for a finished block |
+| T2 | Real integration, security gates and joint scenarios for connected blocks or risky contracts |
+| T3 | Affected baselines, cross-component regression and relevant load or security evidence on the integrated tree |
+| T4 | Required checks for the final candidate, including applicable CI steps, check:public, staged diff and required packaging |
+
+Use one [verification ledger](../templates/task-records.md) across participants.
+Reserve suites and exclusive native/installer resources. Parallelize independent
+checks when resources permit and isolate ports, profiles, fixtures, temporary
+paths, Docker resources and build outputs. Keep npm ci separate from consumers.
+Reuse passes only when covered inputs, code, dependencies, config, generated
+artifacts and environment still match. Record the reason and rerun when inputs
+change, a failure needs reproducing or a gate requires it. Results from separate
+worktrees do not verify integrated code.
+
+Preserve assertions, coverage, fixtures, timeouts, CI and real integration
+requirements. Changes to expectations require approved behavior or a proven
+test defect, with rationale and review. Verify that added coverage can detect
+the intended regression where practical. Report commands, pass/fail and exit
+code, unavailable environments, total elapsed and parallel time, and avoidable
+repeats. Distinguish synthetic, real integration, native, container, hardware,
+external network and hosted CI evidence. For pending manual checks record steps
+and expected outcomes. T4 preserves PR CI and required checks.
 
 | Suite | Required commands / coverage |
 | --- | --- |
@@ -13,7 +46,9 @@ manual and Preflight checks retain component scopes via scripts/ci-scope.mjs.
 | manager | in apps/manager/windows/service/: `go test ./...`, `go vet ./...`; Python unittest discover tests/*_test.py; actual SCM, desktop/package smokes on Windows; systemd, Compose install/backup/update/restore/crash and Debian-container checks on Linux |
 | compatibility | frozen published Server 0.8.0 explicit rejection (`server-smoke.mjs --legacy-rejection`); API 2 source fixtures for current Client/Manager, signed update fixtures; API/protocol/release routing tests and relevant integrations above |
 
-Infrastructure also requires `node tooling/ci/check-release-notes.mjs` and
+Infrastructure also requires `node tooling/ci/check-docs.mjs`,
+`node --test tests/infrastructure/documentation.test.mjs`,
+`node tooling/ci/check-release-notes.mjs` and
 `node --test tests/release/release-notes.test.mjs`. Selected release candidates repeat notes
 validation in shared plan/tag/publish code for both workflows, with no historical
 exemptions. Published-note verification is read-only, not a apps/client/windows/build/CI substitute.

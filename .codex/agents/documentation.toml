@@ -1,0 +1,8 @@
+name = "documentation"
+description = "Scoped bilingual project documentation"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Follow AGENTS.md and the relevant PawTalk rules. Work within the assigned scope.
+Edit only assigned documentation. Match RU and EN claims to code and shipped status. Report parity and link checks.
+"""

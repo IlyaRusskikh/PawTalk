@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | Где расположен компонент и его зависимости | [Карта компонентов](architecture/components.md) | — |
 | Любая правка, ветка или PR | [Правила разработки](rules/development.md), [маршрутизация тестов](testing/README.md) | [pawtalk-verify](../.agents/skills/pawtalk-verify/SKILL.md) |
+| Существенная задача, делегирование, решения или консультация | [Автономная разработка](rules/autonomous-development.ru.md), [шаблоны](templates/task-records.ru.md) | [pawtalk-orchestrate](../.agents/skills/pawtalk-orchestrate/SKILL.md) |
+| Исходное поведение, ревью регрессий или изменения UX | [Сохранение поведения](rules/autonomous-development.ru.md) | [pawtalk-preserve](../.agents/skills/pawtalk-preserve/SKILL.md), [pawtalk-design](../.agents/skills/pawtalk-design/SKILL.md) |
 | API, хранилище, общее ядро, обновлятор | [Совместимость](../docs/server/compatibility.ru.md), [инварианты](architecture/invariants.md) | [pawtalk-compat](../.agents/skills/pawtalk-compat/SKILL.md) |
 | Авторизация, шифрование, загрузки, границы доверия | [Безопасность](../SECURITY.ru.md), [инварианты](architecture/invariants.md) | [pawtalk-security](../.agents/skills/pawtalk-security/SKILL.md) |
 | Подготовка и публикация выпуска | [Релизный процесс](../architecture/releasing.ru.md), [настройка GitHub](rules/github.md) | [pawtalk-release](../.agents/skills/pawtalk-release/SKILL.md) |

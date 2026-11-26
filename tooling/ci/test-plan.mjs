@@ -8,6 +8,7 @@ export function testPlan(paths) {
   for (const raw of paths) {
     const file = raw.replaceAll('\\', '/');
     if (/^(?:agents\/|\.agents\/|\.cursor\/|apps\/website\/|docs\/|architecture\/|changelog\/|releases\/|\.github\/)|^(?:AGENTS|CLAUDE|GEMINI|README|CONTRIBUTING|SECURITY|CHANGELOG)(?:\.ru)?\.md$|^\.gitignore$/.test(file)) continue;
+    if (/^\.codex\/agents\/[^/]+\.toml$/.test(file)) continue;
     if (scripts.has(file.match(/^tooling\/(?:ci|release)\/(.+)\.mjs$/)?.[1]) || tests.has(file.match(/^tests\/(?:infrastructure|release)\/(.+)\.test\.mjs$/)?.[1]) || file === 'tooling/release/extract-candidate.py') continue;
     if (/^apps\/client\//.test(file)) suites.add('client');
     else if (/^apps\/manager\//.test(file)) { suites.add('manager'); suites.add('compatibility'); }

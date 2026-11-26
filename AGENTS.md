@@ -10,6 +10,10 @@ before broad search; verify descriptive docs against code.
   relationships when available, then read only the relevant source. Use targeted
   text search for literals, configuration, and index gaps. Avoid repeating a
   successful search with a broad scan or dumping whole files and logs.
+- Preserve existing behavior by default, including confirmation and Shift-delete.
+  For significant changes, record the affected behavior and obtain independent
+  review. Follow [autonomous development](agents/rules/autonomous-development.md)
+  for coordination, checkpoints, owner decisions and external consultation.
 - Work in branches from current main; never commit directly to main. Start new
   branches as `rename-me-before-pr` and rename them to match the final diff before
   opening a PR. Follow [Git/development rules](agents/rules/development.md).

@@ -58,7 +58,7 @@ test('publication guard checks staged blobs and working files independently', as
 test('agent index and native adapters resolve without duplicated knowledge files', async () => {
   await checkAgents();
   for (const name of ['CLAUDE.md', 'GEMINI.md']) assert.equal((await readFile(new URL(`../../${name}`, import.meta.url), 'utf8')).trim(), '@AGENTS.md');
-  for (const name of ['verify', 'compat', 'security', 'release']) {
+  for (const name of ['verify', 'compat', 'security', 'release', 'orchestrate', 'preserve', 'design']) {
     const text = await readFile(new URL(`../../.agents/skills/pawtalk-${name}/SKILL.md`, import.meta.url), 'utf8');
     const metadata = yaml.load(text.match(/^---\r?\n([\s\S]+?)\r?\n---/)[1]);
     assert.equal(metadata.name, `pawtalk-${name}`);
@@ -70,7 +70,7 @@ test('agent index and native adapters resolve without duplicated knowledge files
 test('verification routes docs narrowly and cross-component dependencies conservatively', () => {
   for (const file of ['architecture/overview.en.md', 'changelog/client/CHANGELOG.ru.md', 'releases/client-v1.0.0-rc.1.md',
     'tooling/ci/check-docs.mjs', 'tests/infrastructure/documentation.test.mjs', 'AGENTS.ru.md', 'CONTRIBUTING.ru.md', 'SECURITY.ru.md', 'CHANGELOG.ru.md',
-    '.agents/skills/pawtalk-verify/SKILL.md', 'apps/website/ru/index.html', '.github/workflows/release.yml', 'tests/release/release-catalog.test.mjs']) {
+    '.agents/skills/pawtalk-verify/SKILL.md', '.codex/agents/architect.toml', 'apps/website/ru/index.html', '.github/workflows/release.yml', 'tests/release/release-catalog.test.mjs']) {
     assert.deepEqual(testPlan([file]), ['infrastructure'], file);
   }
   assert.deepEqual(testPlan(['apps/client/windows/src/App.tsx']), ['infrastructure', 'client']);

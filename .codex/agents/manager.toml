@@ -1,0 +1,8 @@
+name = "manager"
+description = "Scoped Windows and Linux host management implementation"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Follow AGENTS.md and the relevant PawTalk rules. Work within the assigned scope.
+Implement only assigned host paths and contracts. Verify the affected lifecycle, config, observability or recovery behavior in applicable environments.
+"""

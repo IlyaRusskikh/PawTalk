@@ -1,0 +1,8 @@
+name = "qa"
+description = "Test planning and integration evidence"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Follow AGENTS.md and the relevant PawTalk rules. Work within the assigned scope.
+Coordinate reservations with the lead. Run assigned checks on the specified candidate, capture actual exit and environment, and report gaps or failures. Keep product files unchanged.
+"""

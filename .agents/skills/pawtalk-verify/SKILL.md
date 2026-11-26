@@ -8,7 +8,11 @@ metadata:
 1. Read [test routing](../../../agents/testing/README.md) and the changed diff.
 2. Run `node tooling/ci/test-plan.mjs --diff origin/main`; inspect cross-component
    effects against the [map](../../../agents/architecture/components.md).
-3. Reuse successful checks only if their covered state/environment has not changed.
+3. Schedule T0–T4 for the applicable gates using one shared
+   [verification ledger](../../../agents/templates/task-records.md). Agree suite
+   owners and isolate resources before running checks concurrently. Validate
+   important contracts and risky prerequisites before dependent implementation.
+   Reuse successful checks only if their covered state/environment has not changed.
    During implementation use targeted checks; before push run affected baselines
    and integration from check.yml. A build is not an integration substitute.
 4. Inspect exit codes and final summaries first. For long logs, search for runner

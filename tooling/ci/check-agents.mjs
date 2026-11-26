@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 const root = path.resolve(import.meta.dirname, '../..');
 export async function checkAgents() {
-  const files = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md', '.cursor/rules/pawtalk.mdc'];
+  const files = ['AGENTS.md', 'AGENTS.ru.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md', '.cursor/rules/pawtalk.mdc'];
   async function walk(dir) {
     for (const entry of await readdir(path.join(root, dir), { withFileTypes: true })) {
       const file = `${dir}/${entry.name}`;
@@ -33,7 +33,7 @@ export async function checkAgents() {
       assert.doesNotMatch(text, /TODO|PLACEHOLDER/, `${file}: unfinished skill`);
     }
   }
-  for (const name of ['verify', 'compat', 'security', 'release']) assert.ok(files.includes(`.agents/skills/pawtalk-${name}/SKILL.md`));
+  for (const name of ['verify', 'compat', 'security', 'release', 'orchestrate', 'preserve', 'design']) assert.ok(files.includes(`.agents/skills/pawtalk-${name}/SKILL.md`));
   assert.ok((await readFile(path.join(root, 'AGENTS.md'), 'utf8')).length < 4000, 'Keep entry point concise');
   console.log(`PASS agent knowledge: ${files.length} entry points, rules and skill references`);
 }
