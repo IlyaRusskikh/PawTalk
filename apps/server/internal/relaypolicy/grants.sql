@@ -45,3 +45,33 @@ CREATE INDEX IF NOT EXISTS relay_admission_grants_live_profile ON relay_admissio
     WHERE revoked_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS relay_admission_grants_live_issuer ON relay_admission_grants (issuer_profile_id, expires_at_ms)
     WHERE revoked_at_ms IS NULL AND issuer_profile_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS relay_friend_codes (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    code_id TEXT NOT NULL,
+    code_digest BLOB NOT NULL UNIQUE CHECK (length(code_digest) = 32),
+    recipient_id TEXT NOT NULL,
+    issuer_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    issued_at_ms INTEGER NOT NULL CHECK (issued_at_ms > 0),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
+    use_limit INTEGER NOT NULL CHECK (use_limit > 0),
+    revoked_at_ms INTEGER CHECK (revoked_at_ms >= issued_at_ms),
+    PRIMARY KEY (relay_id, generation_id, code_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_friend_code_uses (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    code_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    ciphertext_digest BLOB NOT NULL CHECK (length(ciphertext_digest) = 32),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, code_id)
+        REFERENCES relay_friend_codes(relay_id, generation_id, code_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS relay_friend_code_uses_code
+    ON relay_friend_code_uses (relay_id, generation_id, code_id);

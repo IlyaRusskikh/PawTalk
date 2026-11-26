@@ -1,0 +1,228 @@
+package relaypolicy
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"time"
+)
+
+var (
+	ErrFriendCodeUnavailable = errors.New("friend request code unavailable")
+	ErrFriendCodeExists      = errors.New("friend request code identifier already used")
+	ErrFriendCodeCapacity    = errors.New("friend request code storage limit reached")
+	ErrFriendRequestConflict = errors.New("friend request identifier already used")
+)
+
+const DefaultFriendCodeLifetime = 7 * 24 * time.Hour
+const maxFriendRequestLifetime = 30 * 24 * time.Hour
+
+// FriendCodeScope is the live Relay identity selected by the trusted server
+// adapter. Restored or quarantined generations must never be passed here.
+type FriendCodeScope struct {
+	RelayID      string
+	GenerationID string
+}
+
+func (scope FriendCodeScope) valid() bool {
+	return validGrantID(scope.RelayID) && validGrantID(scope.GenerationID)
+}
+
+type FriendCodeLimits struct {
+	MaxStoredCodes int
+	MaxUsesPerCode int
+	MaxLifetime    time.Duration
+}
+
+type FriendCodeIssue struct {
+	CodeID        string
+	RecipientID   string // authenticated issuer and only allowed recipient
+	IssuerGrantID string // exact active backing authority
+	ExpiresAt     time.Time
+	UseLimit      int
+}
+
+const friendCodeIssuerQuery = grantLineageStart + `g.grant_id = :grant AND g.profile_id = :recipient` + grantLineageEnd + `
+	SELECT g.expires_at_ms FROM valid_bases b JOIN relay_admission_grants g ON g.grant_id = b.base_grant_id`
+
+func friendCodeIssuerExpiry(ctx context.Context, tx *sql.Tx, nowMS int64, recipientID, grantID string) (int64, error) {
+	var expiry int64
+	err := tx.QueryRowContext(ctx, friendCodeIssuerQuery,
+		sql.Named("now_ms", nowMS), sql.Named("max_depth", MaxGrantDelegationDepth),
+		sql.Named("grant", grantID), sql.Named("recipient", recipientID)).Scan(&expiry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrFriendCodeUnavailable
+	}
+	return expiry, err
+}
+
+// IssueFriendCode requires the live, authenticated owner and verified Relay
+// policy from its caller. Return the bearer only after the writer commits.
+// A repeated issue ID cannot mint another code or recover the prior bearer.
+func IssueFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, limits FriendCodeLimits, issue FriendCodeIssue) (string, error) {
+	nowMS := now.UnixMilli()
+	expiry := issue.ExpiresAt.UnixMilli()
+	if !scope.valid() || nowMS <= 0 ||
+		!validGrantID(issue.CodeID) || !validGrantID(issue.RecipientID) || !validGrantID(issue.IssuerGrantID) ||
+		limits.MaxLifetime.Milliseconds() <= 0 ||
+		limits.MaxStoredCodes <= 0 || issue.UseLimit <= 0 || issue.UseLimit > limits.MaxUsesPerCode {
+		return "", ErrFriendCodeUnavailable
+	}
+	issuerExpiry, err := friendCodeIssuerExpiry(ctx, tx, nowMS, issue.RecipientID, issue.IssuerGrantID)
+	if err != nil {
+		return "", err
+	}
+	if issue.ExpiresAt.IsZero() {
+		expiry = min(issuerExpiry, now.Truncate(time.Millisecond).Add(min(DefaultFriendCodeLifetime, limits.MaxLifetime)).UnixMilli())
+	}
+	if expiry <= nowMS || expiry-nowMS > limits.MaxLifetime.Milliseconds() || expiry > issuerExpiry {
+		return "", ErrFriendCodeUnavailable
+	}
+
+	var alreadyUsed bool
+	var stored int
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM relay_friend_codes WHERE relay_id = ? AND generation_id = ? AND code_id = ?),
+		       (SELECT COUNT(*) FROM relay_friend_codes)`,
+		scope.RelayID, scope.GenerationID, issue.CodeID).Scan(&alreadyUsed, &stored)
+	if err != nil {
+		return "", err
+	}
+	if alreadyUsed {
+		return "", ErrFriendCodeExists
+	}
+	if stored >= limits.MaxStoredCodes {
+		return "", ErrFriendCodeCapacity
+	}
+
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(secret[:])
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO relay_friend_codes (relay_id, generation_id, code_id, code_digest, recipient_id, issuer_grant_id,
+			issued_at_ms, expires_at_ms, use_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		scope.RelayID, scope.GenerationID, issue.CodeID, digest[:], issue.RecipientID, issue.IssuerGrantID,
+		nowMS, expiry, issue.UseLimit)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(secret[:]), nil
+}
+
+type FriendCodeUse struct {
+	RequesterID      string // authenticated by the isolated request endpoint
+	RecipientID      string
+	RequestID        string
+	CiphertextDigest [32]byte
+	QueueExpiresAt   time.Time // trusted queue horizon capped by verified signed validity
+}
+
+type FriendRequestAdmission struct {
+	ExpiresAt time.Time
+	Duplicate bool
+}
+
+// AdmitFriendRequest consumes only an exact request use. The surrounding
+// transaction must also reserve the corresponding request queue entry. This
+// admission provides no conversation, membership or general Relay grant.
+// Duplicate only identifies a previously reserved request and must not create
+// another reservation or enqueue another copy.
+func AdmitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string, use FriendCodeUse) (FriendRequestAdmission, error) {
+	nowMS := now.UnixMilli()
+	queueExpiry := use.QueueExpiresAt.UnixMilli()
+	if !scope.valid() || nowMS <= 0 || queueExpiry <= nowMS ||
+		!validGrantID(use.RequesterID) || !validGrantID(use.RecipientID) ||
+		use.RequesterID == use.RecipientID || !validGrantID(use.RequestID) || len(bearer) != 43 {
+		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(bearer)
+	if err != nil || len(decoded) != 32 {
+		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+	}
+	digest := sha256.Sum256(decoded)
+	var codeID, grantID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT code_id, issuer_grant_id FROM relay_friend_codes
+		WHERE relay_id = ? AND generation_id = ? AND recipient_id = ? AND code_digest = ?
+		  AND issued_at_ms <= ? AND expires_at_ms > ? AND revoked_at_ms IS NULL`,
+		scope.RelayID, scope.GenerationID, use.RecipientID, digest[:], nowMS, nowMS).Scan(&codeID, &grantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+	}
+	if err != nil {
+		return FriendRequestAdmission{}, err
+	}
+	issuerExpiry, err := friendCodeIssuerExpiry(ctx, tx, nowMS, use.RecipientID, grantID)
+	if err != nil {
+		return FriendRequestAdmission{}, err
+	}
+
+	var priorCodeID string
+	var priorDigest []byte
+	var priorExpiry int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT code_id, ciphertext_digest, expires_at_ms FROM relay_friend_code_uses
+		WHERE relay_id = ? AND generation_id = ? AND requester_id = ? AND request_id = ?`,
+		scope.RelayID, scope.GenerationID, use.RequesterID, use.RequestID).Scan(&priorCodeID, &priorDigest, &priorExpiry)
+	if err == nil {
+		if priorCodeID != codeID || !bytes.Equal(priorDigest, use.CiphertextDigest[:]) {
+			return FriendRequestAdmission{}, ErrFriendRequestConflict
+		}
+		if priorExpiry <= nowMS {
+			return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+		}
+		return FriendRequestAdmission{ExpiresAt: time.UnixMilli(priorExpiry), Duplicate: true}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return FriendRequestAdmission{}, err
+	}
+
+	expiry := min(queueExpiry, issuerExpiry, now.Add(maxFriendRequestLifetime).UnixMilli())
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO relay_friend_code_uses (relay_id, generation_id, code_id, requester_id, request_id,
+			ciphertext_digest, expires_at_ms)
+		SELECT c.relay_id, c.generation_id, c.code_id, ?, ?, ?, ?
+		FROM relay_friend_codes c WHERE c.relay_id = ? AND c.generation_id = ? AND c.code_id = ?
+			AND (SELECT COUNT(*) FROM relay_friend_code_uses u
+				WHERE u.relay_id = c.relay_id AND u.generation_id = c.generation_id AND u.code_id = c.code_id) < c.use_limit`,
+		use.RequesterID, use.RequestID, use.CiphertextDigest[:], expiry, scope.RelayID, scope.GenerationID, codeID)
+	if err != nil {
+		return FriendRequestAdmission{}, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return FriendRequestAdmission{}, err
+	}
+	if count != 1 {
+		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
+	}
+	return FriendRequestAdmission{ExpiresAt: time.UnixMilli(expiry)}, nil
+}
+
+// RevokeFriendCode is authorized for the exact authenticated issuer. It does
+// not restore uses or delete replay evidence. Already queued requests have an
+// independent lifecycle.
+func RevokeFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, recipientID, codeID string) error {
+	nowMS := now.UnixMilli()
+	if !scope.valid() || nowMS <= 0 || !validGrantID(recipientID) || !validGrantID(codeID) {
+		return ErrFriendCodeUnavailable
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE relay_friend_codes SET revoked_at_ms = COALESCE(revoked_at_ms, ?)
+		WHERE relay_id = ? AND generation_id = ? AND code_id = ? AND recipient_id = ? AND issued_at_ms <= ?`,
+		nowMS, scope.RelayID, scope.GenerationID, codeID, recipientID, nowMS)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return ErrFriendCodeUnavailable
+	}
+	return err
+}
