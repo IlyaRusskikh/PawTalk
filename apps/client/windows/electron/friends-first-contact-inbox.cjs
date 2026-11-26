@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
@@ -160,6 +161,9 @@ async function commitFirstContactPacket({
     });
   } catch (error) {
     if (error instanceof RejectedFirstContactPacket) return error.result;
+    if (error instanceof DMSignalPacketRejected) {
+      return { status: error.retryable ? 'signal-session-unavailable' : 'invalid-packet' };
+    }
     throw error;
   }
 }

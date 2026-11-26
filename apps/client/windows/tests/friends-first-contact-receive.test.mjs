@@ -9,6 +9,8 @@ import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../
 import cardProtocol from '../electron/friends-contact-card.cjs';
 import checkpoints from '../electron/dm-roster-checkpoint-store.cjs';
 import firstContact from '../electron/friends-first-contact-receive.cjs';
+import inbox from '../electron/friends-first-contact-inbox.cjs';
+import signalBinding from '../electron/dm-signal-binding.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
@@ -19,6 +21,8 @@ import transactional from '../electron/dm-transactional-state.cjs';
 const { preparePrivateContactCard } = cardProtocol;
 const { DMRosterCheckpointStore } = checkpoints;
 const { processFirstContactInboxPage } = firstContact;
+const { loadFirstContactReceipt } = inbox;
+const { DMSignalPacketRejected } = signalBinding;
 const { FriendsPairStore } = pairStore;
 const { preparePrivateFriendRequest } = requestProtocol;
 const { friendsProfileIdForRoot } = publicIdentity;
@@ -131,6 +135,10 @@ function receiver(setup) {
   let knownHead;
   let chainResponse;
   let loseNextAck = false;
+  const badReference = { ...reference, requestId: keyId(19) };
+  const badCiphertext = Buffer.of(3, 41, 93);
+  const returnedCursor = keyId(23);
+  let firstOpenError;
   class FixturePublicKey {
     static deserialize(bytes) { return new FixturePublicKey(bytes); }
     constructor(bytes) { this.bytes = Buffer.from(bytes); }
@@ -152,20 +160,23 @@ function receiver(setup) {
         assert.equal(cursor, null);
         await beforeSend();
         relayCalls.push('list');
-        return { items: [reference], nextCursor: null };
+        return firstOpenError ? { items: [badReference, reference], nextCursor: returnedCursor }
+          : { items: [reference], nextCursor: null };
       },
       async fetchFriendRequestSender(target, { beforeSend }) {
-        assert.deepEqual(target, expectedTarget);
+        assert.deepEqual(target, firstOpenError && target.requestId === badReference.requestId
+          ? { ...expectedTarget, requestId: badReference.requestId } : expectedTarget);
         await beforeSend();
         relayCalls.push('sender-proof');
         return metadata;
       },
       async fetchFriendRequest(target, { withSend }) {
-        assert.deepEqual(target, expectedTarget);
+        const badPacket = firstOpenError && target.requestId === badReference.requestId;
+        assert.deepEqual(target, badPacket ? { ...expectedTarget, requestId: badReference.requestId } : expectedTarget);
         if (rotateWhen === 'before') await advanceRoster(rosters);
         await withSend(() => { relayCalls.push('ciphertext'); });
         if (rotateWhen === 'after') await advanceRoster(rosters);
-        return { ciphertext, expiresAtMs: packetExpiry };
+        return { ciphertext: badPacket ? badCiphertext : ciphertext, expiresAtMs: packetExpiry };
       },
       async acknowledgeFriendRequest(target, { withSend }) {
         assert.deepEqual(target, { ...expectedTarget, digest: digest(setup.cipher) });
@@ -206,19 +217,23 @@ function receiver(setup) {
         return tx => ({
           async decryptMessage(address, bytes) {
             opens++;
+            const badPacket = firstOpenError && address.envelopeId === badReference.requestId;
             assert.deepEqual(address, {
               senderProfileId: sender.profileId, recipientProfileId: local.profileId,
-              senderDeviceId: senderDevice.device.deviceId, recipientDeviceId: local.deviceId, envelopeId: reference.requestId,
+              senderDeviceId: senderDevice.device.deviceId, recipientDeviceId: local.deviceId,
+              envelopeId: badPacket ? badReference.requestId : reference.requestId,
             });
-            assert.deepEqual(bytes, ciphertext);
-            await tx.insertState('fixture-native', reference.requestId, Buffer.from('session + prekey consumption'));
+            assert.deepEqual(bytes, badPacket ? badCiphertext : ciphertext);
+            await tx.insertState('fixture-native', address.envelopeId, Buffer.from('session + prekey consumption'));
+            if (badPacket) throw firstOpenError;
             return Buffer.from(plaintext);
           },
         });
       },
     });
   }
-  return { process, relayCalls, openCount: () => opens, checkpointCount: () => rosterSlots.size,
+  return { process, relayCalls, badReference, returnedCursor, openCount: () => opens, checkpointCount: () => rosterSlots.size,
+    failFirstOpen: error => { firstOpenError = error; },
     seedRoster: (proof, nowMs, headProof) => rosters.observe({ ...scope, proof, nowMs, headProof }),
     withKnownHead: value => { knownHead = value; },
     withChain: value => { chainResponse = value; },
@@ -230,6 +245,44 @@ function receiver(setup) {
 
 const counts = overrides => ({ committed: 0, duplicate: 0, rejected: 0, deferred: 0, settled: 0, ackDeferred: 0,
   nextCursor: null, ...overrides });
+
+test('a rejected native packet cannot hold up the next valid item in the same page', async t => {
+  for (const [name, error, disposition] of [
+    ['malformed packet', new DMSignalPacketRejected(), 'rejected'],
+    ['unavailable Signal session', new DMSignalPacketRejected('Could not open Signal packet', true), 'deferred'],
+    ['storage failure', new Error('fixture SQLite write failed'), null],
+  ]) {
+    await t.test(name, async () => {
+      const setup = example();
+      const { local, sender, reference } = setup;
+      const fixture = receiver(setup);
+      const storage = openStorage(local.profileId, ':memory:');
+      fixture.failFirstOpen(error);
+      try {
+        const expectedCalls = ['list', 'sender-proof', 'ciphertext'];
+        if (disposition === null) {
+          await assert.rejects(fixture.process(storage), failure => failure === error);
+          assert.equal(fixture.openCount(), 1);
+          assert.equal(await loadFirstContactReceipt({ storage, localProfileId: local.profileId, localDeviceId: local.deviceId,
+            senderProfileId: sender.profileId, requestId: reference.requestId }), null);
+        } else {
+          assert.deepEqual(await fixture.process(storage),
+            counts({ [disposition]: 1, committed: 1, settled: 1, nextCursor: fixture.returnedCursor }));
+          assert.equal(fixture.openCount(), 2);
+          expectedCalls.push('sender-proof', 'ciphertext', 'acknowledge');
+        }
+        assert.deepEqual(fixture.relayCalls, expectedCalls);
+        assert.equal(await storage.transaction(tx => tx.getState('fixture-native', fixture.badReference.requestId)), null);
+        assert.equal(await loadFirstContactReceipt({ storage, localProfileId: local.profileId, localDeviceId: local.deviceId,
+          senderProfileId: sender.profileId, requestId: fixture.badReference.requestId }), null);
+        const saved = await new FriendsPairStore({ storage, localProfileId: local.profileId }).readPair(local.profileId, sender.profileId);
+        assert.deepEqual(saved?.pair.requests.map(request => request.requestId) ?? [], disposition ? [reference.requestId] : []);
+      } finally {
+        await storage.close();
+      }
+    });
+  }
+});
 
 test('first contact authenticates sender and exact recipient, commits once, and replays safely across SQLite reopen', async () => {
   const setup = example();

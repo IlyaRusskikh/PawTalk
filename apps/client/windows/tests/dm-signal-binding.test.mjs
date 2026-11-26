@@ -3,7 +3,7 @@ import test from 'node:test';
 import signal from '../electron/dm-signal-binding.cjs';
 import storage from '../electron/dm-transactional-state.cjs';
 
-const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys } = signal;
+const { DMSignalPacketRejected, createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys } = signal;
 const { DMTransactionalState } = storage;
 const local = { profileId: '1'.repeat(64), deviceId: '2'.repeat(64), registrationId: 40 };
 const remote = { profileId: '3'.repeat(64), deviceId: '4'.repeat(64) };
@@ -23,6 +23,14 @@ class Record {
 }
 const remotePublicKey = new Record(4);
 
+class NativeFixtureError extends Error {
+  constructor(message, operation, code = 0) {
+    super(message);
+    this.operation = operation;
+    this.code = code;
+  }
+}
+
 function fixture() {
   let committed = new Map();
   let pending;
@@ -41,6 +49,8 @@ function fixture() {
   const traces = [];
   let signedInMessage = 6;
   let ecInMessage = 5;
+  let parseFailure;
+  let decryptFailure;
   const api = {
     ProtocolAddress: { new: (name, id) => ({ name: () => name, deviceId: () => id }) },
     PrivateKey: Record, PublicKey: Record, SessionRecord: Record, PreKeyBundle: class {},
@@ -49,7 +59,11 @@ function fixture() {
     PreKeyStore: class {}, SignedPreKeyStore: class {}, KyberPreKeyStore: class {},
     IdentityChange: { NewOrUnchanged: 0 },
     CiphertextMessageType: { Whisper: 2, PreKey: 3 },
-    PreKeySignalMessage: { deserialize: () => ({ preKeyId: () => ecInMessage }) },
+    ErrorCode: { Generic: 0, DuplicatedMessage: 1, InvalidSession: 7 }, LibSignalErrorBase: NativeFixtureError,
+    PreKeySignalMessage: { deserialize() {
+      if (parseFailure) throw parseFailure;
+      return { preKeyId: () => ecInMessage };
+    } },
     async processPreKeyBundle() { traces.push('prepare'); },
     async signalEncrypt() {
       traces.push('encrypt');
@@ -57,6 +71,10 @@ function fixture() {
     },
     async signalDecryptPreKey(_, source, __, sessions, identities, ec, signed, kyber) {
       traces.push('decrypt');
+      if (decryptFailure) {
+        await sessions.saveSession(source, new Record(10));
+        throw decryptFailure;
+      }
       assert.equal(await identities.getLocalRegistrationId(), local.registrationId);
       assert.equal((await identities.getIdentityKey()).id(), 1);
       assert.equal(await identities.isTrustedIdentity(source, remotePublicKey), true);
@@ -77,6 +95,8 @@ function fixture() {
     database, bind, keys, traces, state: () => new Map(committed),
     setEC(id) { ecInMessage = id; },
     setSigned(id) { signedInMessage = id; },
+    setParseFailure(error) { parseFailure = error; },
+    setDecryptFailure(error) { decryptFailure = error; },
     bundle(overrides = {}) {
       return Object.assign(new api.PreKeyBundle(), {
         deviceId: () => 1, identityKey: () => remotePublicKey, preKeyId: () => 5,
@@ -99,6 +119,43 @@ test('session setup requires the exact pinned Signal key and regular EC/PQ preke
   assert.deepEqual(f.traces, []);
   await f.database.transaction(tx => f.bind(tx).prepareSession(f.bundle()));
   assert.deepEqual(f.traces, ['prepare']);
+});
+
+test('malformed Signal wire is rejected before store work and unknown parse failures propagate', async () => {
+  const f = fixture();
+  const operation = 'PreKeySignalMessage_Deserialize';
+  f.setParseFailure(new NativeFixtureError('protobuf encoding was invalid', operation));
+  await assert.rejects(f.database.transaction(tx => f.bind(tx).decryptMessage(address, wire)),
+    error => error instanceof DMSignalPacketRejected && error.retryable === false);
+  const failures = [new NativeFixtureError('unexpected panic', operation),
+    new NativeFixtureError('protobuf encoding was invalid', 'different operation'),
+    Object.assign(new Error('protobuf encoding was invalid'), { operation, code: 0 })];
+  for (const failure of failures) {
+    f.setParseFailure(failure);
+    await assert.rejects(f.database.transaction(tx => f.bind(tx).decryptMessage(address, wire)), error => error === failure);
+  }
+  assert.deepEqual(f.traces, []);
+  assert.equal(f.state().size, 0);
+});
+
+test('Signal replay and unavailable session roll back while native store errors remain distinct', async () => {
+  const f = fixture();
+  const operation = 'SessionCipher_DecryptPreKeySignalMessage';
+  for (const [failure, retryable] of [
+    [new NativeFixtureError('message with old counter 1 / 1', operation, 1), false],
+    [new NativeFixtureError('invalid PreKey message: decryption failed', operation), true],
+  ]) {
+    f.setDecryptFailure(failure);
+    await assert.rejects(f.database.transaction(tx => f.bind(tx).decryptMessage(address, wire)),
+      error => error instanceof DMSignalPacketRejected && error.retryable === retryable);
+    assert.equal(f.state().size, 0);
+  }
+  for (const failure of [new NativeFixtureError("error in method call 'loadSession': invalid PreKey message: decryption failed", operation),
+    new NativeFixtureError('invalid session', operation, 7), new NativeFixtureError('generic internal failure', operation)]) {
+    f.setDecryptFailure(failure);
+    await assert.rejects(f.database.transaction(tx => f.bind(tx).decryptMessage(address, wire)), error => error === failure);
+    assert.equal(f.state().size, 0);
+  }
 });
 
 test('dispatch binds both Friends devices and the message direction before invoking crypto', async () => {

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import signalBinding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import resolutionInbox from '../electron/friends-first-contact-resolution-inbox.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
@@ -13,6 +14,7 @@ import identity from '../electron/friends-root-public.cjs';
 import proofProtocol from '../electron/friends-request-proof.cjs';
 
 const { DMTransactionalState } = transactional;
+const { DMSignalPacketRejected } = signalBinding;
 const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener,
   encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt } = resolutionInbox;
 const { saveFirstContactReturnFromTransaction } = returnStore;
@@ -219,4 +221,23 @@ test('the production opener refuses a prekey packet before loading any key', () 
     api: { CiphertextMessageType: { Whisper: 2 }, PublicKey: { deserialize: () => assert.fail('prekey packet reached key setup') } } });
   assert.equal(opener({ address: { recipientProfileId: input.localProfileId, recipientDeviceId: input.localDeviceId },
     ciphertext: Buffer.of(3) }), null);
+});
+
+test('native rejections roll back resolution state without producing a receipt', async t => {
+  const data = setup();
+  const { input, proof } = data;
+  const { storage } = openStore(t, input.localProfileId);
+  const pairs = await seed(storage, data);
+  const canonical = encodeFirstContactResolutionPacket(proof);
+  for (const [error, status] of [
+    [new DMSignalPacketRejected(), 'invalid-packet'],
+    [new DMSignalPacketRejected('Could not open Signal packet', true), 'signal-session-unavailable'],
+    [Object.assign(new Error('Invalid Signal packet'), { code: 0 }), null],
+  ]) {
+    const opened = openPacketFixture(data, canonical, () => { throw error; });
+    const commit = commitFirstContactResolutionPacket({ ...input, storage, openPacket: opened.openPacket });
+    if (status === null) await assert.rejects(commit, failure => failure === error);
+    else assert.deepEqual(await commit, { status });
+    await assertUncommitted(data, storage, pairs);
+  }
 });

@@ -2,6 +2,59 @@
 
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 
+class DMSignalPacketRejected extends Error {
+  constructor(message = 'Invalid Signal packet', retryable = false) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
+
+function nativeSignalError(api, error, operation) {
+  return typeof api.LibSignalErrorBase === 'function' && error instanceof api.LibSignalErrorBase &&
+    error.operation === operation && Number.isInteger(error.code);
+}
+
+// The pinned Node bridge also uses Generic for application callbacks. Match
+// only the errors emitted by the callback-free wire parser at this boundary.
+const malformedEncodingMessages = ['protobuf encoding was invalid', 'no key type identifier'];
+const malformedEncodingPrefixes = [
+  'ciphertext serialized bytes were too short <',
+  'ciphertext version was too old <',
+  'ciphertext version was unrecognized <',
+  'bad key type ', 'bad key length ',
+  'bad KEM key type ', 'bad KEM key length ', 'unexpected KEM key type ', 'bad KEM ciphertext length ',
+  'invalid PreKey message: ',
+];
+
+function deserializeSignalPacket(api, decoder, operation, bytes) {
+  try {
+    return decoder.deserialize(bytes);
+  } catch (error) {
+    if (nativeSignalError(api, error, operation) && error.code === api.ErrorCode?.Generic &&
+        (malformedEncodingMessages.includes(error.message) || malformedEncodingPrefixes.some(prefix => error.message.startsWith(prefix)))) {
+      throw new DMSignalPacketRejected();
+    }
+    throw error;
+  }
+}
+
+async function openSignalPacket(api, operation, kind, decrypt) {
+  try {
+    return Buffer.from(await decrypt());
+  } catch (error) {
+    if (nativeSignalError(api, error, operation)) {
+      if (error.code === api.ErrorCode?.DuplicatedMessage) throw new DMSignalPacketRejected();
+      // A failed native authentication can also mean that no local session
+      // candidate works. Keep the item retryable and preserve generic errors
+      // from store callbacks, session loading and unknown library failures.
+      if (error.code === api.ErrorCode?.Generic && error.message === `invalid ${kind} message: decryption failed`) {
+        throw new DMSignalPacketRejected('Could not open Signal packet', true);
+      }
+    }
+    throw error;
+  }
+}
+
 const hexId = /^[a-f0-9]{64}$/;
 const maxWireBytes = 256 * 1024;
 const nativeDevice = 1;
@@ -254,18 +307,22 @@ function createDMSignalBinding({ api, local, peer }) {
 
     async function decrypt(address, wire, localSends) {
       requireDirection(address, localSends);
-      if (!Buffer.isBuffer(wire) || wire.length < 2 || wire.length > maxWireBytes) throw new Error('Invalid Signal packet size');
+      if (!Buffer.isBuffer(wire) || wire.length < 2 || wire.length > maxWireBytes) {
+        throw new DMSignalPacketRejected('Invalid Signal packet size');
+      }
       const ciphertext = wire.subarray(1);
       if (wire[0] === api.CiphertextMessageType.Whisper) {
-        return Buffer.from(await api.signalDecrypt(api.SignalMessage.deserialize(ciphertext),
-          remoteAddress, localAddress, sessions, identity));
+        const message = deserializeSignalPacket(api, api.SignalMessage, 'SignalMessage_Deserialize', ciphertext);
+        return openSignalPacket(api, 'SessionCipher_DecryptSignalMessage', 'Whisper', () =>
+          api.signalDecrypt(message, remoteAddress, localAddress, sessions, identity));
       }
-      if (wire[0] !== api.CiphertextMessageType.PreKey) throw new Error('Unknown Signal ciphertext type');
-      const message = api.PreKeySignalMessage.deserialize(ciphertext);
+      if (wire[0] !== api.CiphertextMessageType.PreKey) throw new DMSignalPacketRejected('Unknown Signal ciphertext type');
+      const message = deserializeSignalPacket(api, api.PreKeySignalMessage, 'PreKeySignalMessage_Deserialize', ciphertext);
       const ec = message.preKeyId();
-      if (ec === null) throw new Error('Signal one-time prekey is required');
-      return Buffer.from(await api.signalDecryptPreKey(message, remoteAddress, localAddress, sessions, identity,
-        new PreKeys(), new Signed(), new Kyber(preKeyId(ec))));
+      if (ec === null) throw new DMSignalPacketRejected('Signal one-time prekey is required');
+      const kyber = new Kyber(preKeyId(ec));
+      return openSignalPacket(api, 'SessionCipher_DecryptPreKeySignalMessage', 'PreKey', () =>
+        api.signalDecryptPreKey(message, remoteAddress, localAddress, sessions, identity, new PreKeys(), new Signed(), kyber));
     }
 
     return Object.freeze({
@@ -304,5 +361,5 @@ async function createVerifiedFriendsSignalDelivery({ api, local, storage, device
   return accepted ? storage.delivery(bind) : null;
 }
 
-module.exports = { createDMSignalBinding, createVerifiedFriendsSignalDelivery,
+module.exports = { DMSignalPacketRejected, createDMSignalBinding, createVerifiedFriendsSignalDelivery,
   provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey };

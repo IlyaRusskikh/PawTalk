@@ -150,7 +150,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     if (result?.status === 'committed' || result?.status === 'duplicate') {
       return settle(address, createHash('sha256').update(ciphertext).digest('hex'), expiresAtMs, result.status);
     }
-    if (!result || result.status === 'authority-expired') return 'deferred';
+    if (!result || result.status === 'authority-expired' || result.status === 'signal-session-unavailable') return 'deferred';
     return 'rejected';
   }
 
