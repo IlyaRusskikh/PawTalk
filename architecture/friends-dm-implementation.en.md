@@ -196,4 +196,6 @@ The Windows Client's preload can request a page for a peer. Main resolves the ac
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
 
-The section follows the v2.3 handoff for layout and navigation. Recovery follows the approved operator-confirmed generation reset. Automatic reset policy, live controls and operation outcomes in the prototype require separate product and runtime contracts.
+The section follows the v2.3 handoff for layout and navigation. Recovery follows the approved operator-confirmed generation reset. Automatic reset policy and live controls in the prototype require separate product and runtime contracts.
+
+Recovery progress shows the recorded operation and the latest confirmed generation change separately. Manager records that result outside Server backups after the worker exits, cleanup is verified and the authenticated checkpoint matches. It writes the result before removing the operation journal. An exact retry preserves the record timestamp. If saving fails, Manager keeps the journal and attempts any required Community restart. The recorded result describes a completed generation change. Live Relay health and Community restart have their own checks.

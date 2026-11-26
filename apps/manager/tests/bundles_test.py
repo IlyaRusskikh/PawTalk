@@ -99,6 +99,40 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(process.returncode,1)
             self.assertEqual(os.readlink(agent/'current'),'versions/0.1.0')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Local Relay readers require the Linux Manager')
+    def test_packaged_manager_can_read_local_relay_views(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            bundle = scratch / 'bundle'
+            copy_manager(bundle)
+            probe = """
+import json
+import sys
+from pathlib import Path
+
+manager = Path(sys.argv[1])
+sys.path.insert(0, str(manager))
+from pawtalk_manager import cli, controller
+
+for module in (cli, controller):
+    assert Path(module.__file__).resolve().is_relative_to(manager)
+host = controller.Controller(sys.argv[2])
+host.directory.mkdir(parents=True)
+print(json.dumps({
+    'overview': cli.read_relay_overview(host.directory),
+    'reset_progress': cli.read_relay_reset_progress(host.directory),
+}))
+"""
+            process = subprocess.run(
+                [sys.executable, '-I', '-S', '-B', '-c', probe, str(bundle / 'manager'), str(scratch / 'host')],
+                cwd=scratch, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(json.loads(process.stdout), {
+                'overview': {'hostState': 'not-installed'},
+                'reset_progress': {'available': True, 'current': None, 'lastConfirmed': None},
+            })
+
     @unittest.skipUnless(os.geteuid() == 0,'CLI administrative path requires root')
     def test_failed_metadata_check_records_no_payload_or_secret(self):
         import contextlib

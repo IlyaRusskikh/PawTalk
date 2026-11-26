@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from . import bundles, preflight, release
 from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file
-from .controller import Controller
+from .controller import Controller, read_relay_overview, read_relay_reset_progress
 from .runtime import run
 from .platforms import WINDOWS, TerminalMaintenance, WindowsConsole, admin, default_root, host, protect
 
@@ -78,6 +78,17 @@ MESSAGES = {
  'tui_relay_guide_transition':('Обновите обзор. Если переход остаётся незавершённым, передайте диагностический код администратору хоста.','Refresh the overview. If the transition remains incomplete, share the diagnostic code with the host administrator.'),
  'tui_relay_guide_checkpoint':('Если Relay нужен сейчас, попросите администратора хоста отдельно проверить его работу.','If Relay is needed now, ask the host administrator to check it separately.'),
  'tui_relay_diagnostic_code':('Источник: локальная запись Manager\nКод состояния: {state}','Source: local Manager record\nState code: {state}'),
+ 'tui_relay_progress':('Ход восстановления','Recovery progress'),
+ 'tui_relay_progress_unavailable':('Записи о восстановлении недоступны. Исход операций неизвестен.','Recovery records unavailable. Operation outcomes are unknown.'),
+ 'tui_relay_progress_current':('Текущая запись восстановления','Current recovery record'),
+ 'tui_relay_progress_none_current':('Текущая операция в журнале не найдена.','No current operation found in the journal.'),
+ 'tui_relay_progress_unknown':('Исход этой операции не подтверждён.','The outcome of this operation is unconfirmed.'),
+ 'tui_relay_progress_matching':('Эта операция подтверждена записью ниже.','This operation matches the confirmed record below.'),
+ 'tui_relay_progress_last':('Последнее подтверждённое восстановление','Last confirmed recovery'),
+ 'tui_relay_progress_none_last':('Запись о подтверждённом восстановлении не найдена.','No confirmed recovery record found.'),
+ 'tui_relay_progress_operation':('ID операции','Operation ID'),
+ 'tui_relay_progress_generation':('Поколение','Generation'),
+ 'tui_relay_progress_recorded':('Записано {date}','Recorded {date}'),
  'tui_logs':('Последние записи журнала','Recent logs'),
  'tui_doctor':('Проверить состояние','Check health'),
  'tui_start':('Запустить сервер','Start server'),
@@ -561,11 +572,57 @@ def tui_relay_host_state(execute):
     return 'unavailable'
 
 
+def tui_relay_reset_progress(lang,execute):
+    code, output = execute('tui-relay-reset-progress')
+    live = text('tui_relay_live',lang)
+    unavailable = '\n\n'.join((text('tui_relay_progress_unavailable',lang),live))
+    if code:
+        return unavailable
+    try:
+        result = json.loads(output)
+        if (not isinstance(result,dict) or set(result) != {'available','current','lastConfirmed'}
+                or result['available'] is not True):
+            return unavailable
+        current, last = result['current'], result['lastConfirmed']
+        for record, fields in ((current,{'id','generation'}), (last,{'id','generation','recordedAtMs'})):
+            if record is not None and (not isinstance(record,dict) or set(record) != fields
+                    or any(not isinstance(record[key],str) or not re.fullmatch(r'[a-f0-9]{64}',record[key])
+                           for key in ('id','generation'))):
+                return unavailable
+        if last is not None:
+            recorded = last['recordedAtMs']
+            if type(recorded) is not int or not 1 <= recorded <= 2**53 - 1:
+                return unavailable
+            date = time.strftime('%Y-%m-%d %H:%M UTC',time.gmtime(recorded//1000))
+            if current is not None and current['id'] == last['id'] and current['generation'] != last['generation']:
+                return unavailable
+    except (ValueError,RecursionError,OverflowError,OSError):
+        return unavailable
+
+    def details(record):
+        return [text('tui_relay_progress_operation',lang), record['id'],
+                text('tui_relay_progress_generation',lang), record['generation']]
+
+    rows = [text('tui_relay_progress_current',lang)]
+    if current is None:
+        rows.append(text('tui_relay_progress_none_current',lang))
+    else:
+        outcome = 'matching' if last is not None and current['id'] == last['id'] else 'unknown'
+        rows.extend([*details(current),text(f'tui_relay_progress_{outcome}',lang)])
+    rows.extend(['',text('tui_relay_progress_last',lang)])
+    if last is None:
+        rows.append(text('tui_relay_progress_none_last',lang))
+    else:
+        rows.extend([*details(last),text('tui_relay_progress_recorded',lang).format(date=date)])
+    return '\n'.join([*rows,'',live])
+
+
 def tui_relay_overview(execute, ui):
     lang = ui.lang
     live = text('tui_relay_live',lang)
     guide_label = text('tui_relay_guide',lang)
     diagnostics = text('tui_relay_diagnostics',lang)
+    progress = text('tui_relay_progress',lang)
     selected = 0
     refresh = True
     while True:
@@ -574,7 +631,7 @@ def tui_relay_overview(execute, ui):
             suffix = state.replace('-', '_')
             host = text('tui_relay_host',lang).format(status=text(f'tui_relay_{suffix}',lang))
             community = text('tui_relay_community',lang).format(status=tui_status(lang,execute))
-        choice = ui.choose(text('tui_relay',lang),[text('tui_refresh',lang),guide_label],
+        choice = ui.choose(text('tui_relay',lang),[text('tui_refresh',lang),guide_label,progress],
                            status=(community,host,live),selected=selected)
         if choice is None:
             return
@@ -585,6 +642,8 @@ def tui_relay_overview(execute, ui):
             while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
                 ui.show(diagnostics,f'{body}\n{host}\n\n{live}')
+        elif choice == 2:
+            ui.show(progress,tui_relay_reset_progress(lang,execute))
 
 
 def tui_navigation(execute,ui):
@@ -880,8 +939,9 @@ def tui_main(args,lang,controller):
 
     def execute(*command):
         if command == ('tui-relay-overview',) and sys.platform == 'linux' and not WINDOWS:
-            from .relay_overview import read_relay_overview
             return 0,json.dumps(read_relay_overview(controller.directory))
+        if command == ('tui-relay-reset-progress',) and sys.platform == 'linux' and not WINDOWS:
+            return 0,json.dumps(read_relay_reset_progress(controller.directory))
         if command[0] == 'tui-language':
             options[3] = command[1]
             return 0,''

@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 
 from pawtalk_manager import release
 from pawtalk_manager.config import lock
-from pawtalk_manager.relay_overview import read_relay_overview
+from pawtalk_manager.controller import read_relay_overview
 
 
 class RelayOverviewTest(unittest.TestCase):

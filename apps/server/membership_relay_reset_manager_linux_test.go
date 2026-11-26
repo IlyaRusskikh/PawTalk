@@ -27,6 +27,7 @@ from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
+from pawtalk_manager.controller import read_relay_reset_result
 from pawtalk_manager.runtime import _canonical_relay_reset_bootstrap
 
 fixture = json.load(sys.stdin)
@@ -142,10 +143,14 @@ def run_managed_reset():
         saved = manager._read_relay_reset_operation()
         assert saved == dict(runtime.saved, resume=False) and runtime.running
         assert saved['generation'] not in (base['previousGeneration'], scope['generation'])
+        assert read_relay_reset_result(manager.directory) is None
         manager.reset_relay_authority(*request)
     assert runtime.plans == 1 and runtime.attempts == 2 and runtime.running and not manager.relay_reset_journal.exists()
     final = authority.snapshot(scope['project'], saved['generation'])
     assert final == dict(relayId=scope['relayId'], generation=saved['generation'], committed=saved['head'], pending=None)
+    result = read_relay_reset_result(manager.directory)
+    assert result == dict(schema=1, project=scope['project'], relayId=scope['relayId'], generation=saved['generation'],
+                          operationId=saved['head']['operation'], recordedAtMs=result['recordedAtMs'])
     print(json.dumps({'generation': saved['generation'], 'head': saved['head']}))
 
 with patch.object(controller, 'admin', return_value=True), patch.object(

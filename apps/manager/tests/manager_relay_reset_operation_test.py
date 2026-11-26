@@ -32,6 +32,7 @@ class RelayResetOperationTests(unittest.TestCase):
         self.manager.directory.mkdir(parents=True)
         self.authority = self.manager.relay_recovery
         self.journal = self.manager.directory / 'relay-reset-operation.json'
+        self.result_path = self.manager.directory / 'relay-reset-result.json'
         self.previous_relay_id = 'a' * 64
         self.previous_generation = 'b' * 64
         self.relay_id = self.previous_relay_id
@@ -79,6 +80,17 @@ class RelayResetOperationTests(unittest.TestCase):
 
     def read_floor(self):
         return json.loads(self.authority.path.read_text(encoding='utf-8'))
+
+    def assert_reset_result(self):
+        result = json.loads(self.result_path.read_bytes())
+        recorded_at = result.get('recordedAtMs')
+        self.assertIs(type(recorded_at), int)
+        self.assertGreater(recorded_at, 0)
+        self.assertEqual(result, {
+            'schema': 1, 'project': self.project, 'relayId': self.relay_id, 'generation': self.generation,
+            'operationId': self.plans[0], 'recordedAtMs': recorded_at,
+        })
+        return self.result_path.read_bytes()
 
     def read_restore_receipt(self):
         return json.loads(self.manager.relay_restore_receipt.read_text(encoding='utf-8'))
@@ -232,12 +244,18 @@ class RelayResetOperationTests(unittest.TestCase):
         self.worker_exited = True
 
     def test_success_restarts_only_after_worker_exit_and_confirmed_cleanup(self):
+        save(self.result_path, {
+            'schema': 1, 'project': self.project, 'relayId': self.previous_relay_id,
+            'generation': self.previous_generation, 'operationId': self.old_floor['authority']['committed']['operation'],
+            'recordedAtMs': 1,
+        })
         self.manager.reset_relay_authority(*self.args)
         self.assertFalse(self.daemon_open)
         self.assertEqual(self.actions, ['authorize', 'finalize'])
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.read_floor()['authority'], {'relayId': self.relay_id, 'generation': self.generation,
                                                           'committed': self.bootstraps[0], 'pending': None})
+        self.assert_reset_result()
         worker_exit = self.events.index('worker-exit')
         self.assertIn('check-worker', self.events[worker_exit + 1:self.events.index('start')])
         self.runtime.stop.assert_called_once_with(self.installed, self.config)
@@ -252,6 +270,7 @@ class RelayResetOperationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
             self.manager.reset_relay_authority(*self.args)
         self.assertTrue(self.journal.is_file())
+        self.assertFalse(self.result_path.exists())
         self.assertFalse(self.running)
         self.runtime.start.assert_not_called()
         self.runtime.healthy.assert_not_called()
@@ -268,6 +287,7 @@ class RelayResetOperationTests(unittest.TestCase):
         self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, self.bootstraps[0])
         self.runtime.start.assert_called_once_with(self.installed, self.config)
         self.assertFalse(self.journal.exists())
+        self.assert_reset_result()
 
     def test_new_reset_rejects_caller_selected_generations(self):
         for generation, message in ((self.previous_generation, 'Invalid managed Linux Relay reset scope'),
@@ -294,6 +314,7 @@ class RelayResetOperationTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, 'worker failed before sending isolation'):
             self.manager.reset_relay_authority(*self.args)
         previous_journal = self.journal.read_bytes()
+        self.assertFalse(self.result_path.exists())
         operation = json.loads(previous_journal)
         self.assertFalse(operation['resume'])
         self.assertEqual(operation['generation'], self.generation)
@@ -314,6 +335,65 @@ class RelayResetOperationTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.runtime.stop.call_count, 2)
         self.assertEqual(self.runtime.start.call_count, 2)
+
+    def test_verified_reset_result_survives_community_health_failure_and_exact_retry(self):
+        def unhealthy(state, config, identity):
+            self.assertEqual((state, config, identity), (self.installed, self.config, self.installed['identity']))
+            self.assertTrue(self.worker_exited)
+            self.assertTrue(self.journal.exists())
+            self.assert_reset_result()
+            raise RuntimeError('fixture Community health failure')
+
+        self.runtime.healthy.side_effect = unhealthy
+        with self.assertRaisesRegex(RuntimeError, 'fixture Community health failure'):
+            self.manager.reset_relay_authority(*self.args)
+        first_result = self.assert_reset_result()
+        self.assertTrue(json.loads(self.journal.read_bytes())['resume'])
+
+        self.runtime.healthy.side_effect = None
+        self.manager.reset_relay_authority(*self.args, self.generation)
+        self.assertEqual(self.actions, ['authorize', 'finalize', 'observe'])
+        self.assertEqual(self.assert_reset_result(), first_result)
+        self.assertFalse(self.journal.exists())
+
+    def test_reset_result_write_failure_leaves_exact_journal_and_still_resumes_community(self):
+        def fail_result_save(path, data):
+            if path == self.result_path:
+                self.assertTrue(self.worker_exited)
+                self.assertTrue(self.journal.exists())
+                raise OSError('fixture reset result write failure')
+            save(path, data)
+
+        with (patch.object(controller, 'save', side_effect=fail_result_save),
+              self.assertRaisesRegex(OSError, 'fixture reset result write failure')):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertFalse(self.result_path.exists())
+        self.assertTrue(self.running)
+        self.runtime.healthy.assert_called_once()
+        operation = json.loads(self.journal.read_bytes())
+        self.assertEqual((operation['generation'], operation['head']), (self.generation, self.bootstraps[0]))
+
+        self.manager.reset_relay_authority(*self.args, self.generation)
+        self.assertEqual(self.actions, ['authorize', 'finalize', 'observe'])
+        self.assert_reset_result()
+        self.assertFalse(self.journal.exists())
+
+    def test_changed_host_checkpoint_after_worker_exit_produces_no_result(self):
+        def settle_wrong_head(state, bootstrap, drive):
+            self.run_worker(state, bootstrap, drive)
+            with controller.lock(self.authority.lock_file, timeout=0):
+                floor = self.read_floor()
+                floor['authority']['committed']['digest'] = '0' * 64
+                save(self.authority.path, floor)
+
+        self.runtime.run_relay_reset_worker.side_effect = settle_wrong_head
+        with self.assertRaisesRegex(ValueError, 'worker head is not committed and clean'):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertTrue(self.worker_exited)
+        self.assertEqual(self.actions, ['authorize', 'finalize'])
+        self.assertEqual(json.loads(self.journal.read_bytes())['head'], self.bootstraps[0])
+        self.assertTrue(self.running)
+        self.assertFalse(self.result_path.exists())
 
     def test_stop_failure_after_stopping_still_restores_community(self):
         def stop_then_fail(state, config):
@@ -459,6 +539,7 @@ class RelayResetOperationTests(unittest.TestCase):
         self.assertEqual(self.actions, ['authorize', 'finalize'])
         self.assertEqual(self.read_restore_receipt()['phase'], 'complete')
         self.assertTrue(self.journal.exists())
+        self.assertFalse(self.result_path.exists())
 
         self.manager.relay_restore_receipt.unlink()
         with self.assertRaisesRegex(ValueError, 'reset operation belongs'):

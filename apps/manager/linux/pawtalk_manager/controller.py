@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
-from .release import (FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, _read_relay_record, read_relay_installation,
+from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, _read_relay_record, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor,
                       require_compatible_relay_server, require_relay_recovery_artifact, semver,
                       supports_protected_server)
@@ -259,6 +259,175 @@ def _unlink_relay_runtime_entry(directory_fd, name):
         os.unlink(name, dir_fd=directory_fd)
     except FileNotFoundError:
         pass
+
+
+_RELAY_RESET_RESULT_FILE = 'relay-reset-result.json'
+_RELAY_RESET_RESULT_FIELDS = {'schema', 'project', 'relayId', 'generation', 'operationId', 'recordedAtMs'}
+_RELAY_RESULT_PROJECT = re.compile(r'pawtalk-[a-f0-9]{12}')
+_RELAY_RESULT_IDENTIFIER = re.compile(r'[a-f0-9]{64}')
+
+
+def _validate_result(result):
+    if (result.keys() != _RELAY_RESET_RESULT_FIELDS
+            or type(result['schema']) is not int or result['schema'] != 1
+            or not isinstance(result['project'], str) or not _RELAY_RESULT_PROJECT.fullmatch(result['project'])
+            or any(not isinstance(result[name], str) or not _RELAY_RESULT_IDENTIFIER.fullmatch(result[name])
+                   for name in ('relayId', 'generation', 'operationId'))
+            or type(result['recordedAtMs']) is not int or not 1 <= result['recordedAtMs'] <= 2**53 - 1):
+        raise ValueError('Invalid confirmed Relay reset result')
+
+
+def read_relay_reset_result(directory):
+    record = _read_relay_record(Path(directory) / _RELAY_RESET_RESULT_FILE, 1024, 'confirmed Relay reset result')
+    if record is not None:
+        _validate_result(record)
+    return record
+
+
+def record_relay_reset_result(directory, project, relay_id, generation, operation_id):
+    """Record a verified worker result while the caller holds operation.lock."""
+    outcome = {'schema': 1, 'project': project, 'relayId': relay_id,
+               'generation': generation, 'operationId': operation_id}
+    previous = read_relay_reset_result(directory)
+    if previous is not None and previous['operationId'] == operation_id:
+        if any(previous[key] != value for key, value in outcome.items()):
+            raise ValueError('Conflicting confirmed Relay reset result')
+        return
+    result = {**outcome, 'recordedAtMs': time.time_ns() // 1_000_000}
+    _validate_result(result)
+    save(Path(directory) / _RELAY_RESET_RESULT_FILE, result)
+
+
+def _read_relay_overview_locked(directory):
+    installed = read_relay_installation(directory)
+    floor = read_relay_recovery_floor(directory)
+    if floor is None:
+        marker = read_relay_provisioning_marker(directory)
+        if marker is not None or (installed or {}).get('relayRecoveryActivated', False) is not False:
+            return 'unavailable'
+        if installed is None:
+            return 'not-installed'
+    if installed is None:
+        return 'unavailable'
+
+    project, volume, image = (installed.get(key) for key in ('project', 'volume', 'image'))
+    image_prefix = IMAGE + '@'
+    if (not _relay_observation_matches(project, r'pawtalk-[a-f0-9]{12}')
+            or not _relay_observation_matches(volume, re.escape(project) + r'(?:-restore-[a-f0-9]{12})?')
+            or not isinstance(image, str) or not image.startswith(image_prefix)
+            or not DIGEST.fullmatch(image[len(image_prefix):])
+            or type(installed.get('relayRecoveryActivated', False)) is not bool):
+        return 'unavailable'
+    if floor is None:
+        return 'not-configured'
+    if floor['schema'] != 2:
+        return 'unavailable'
+    require_relay_recovery_artifact(floor, installed, windows=False)
+
+    authority = floor['authority']
+    required = {'relayId', 'generation', 'committed', 'pending'}
+    if (not required <= authority.keys() <= required | {'genesisAvailable', 'quarantined', 'reset'}
+            or any(not _relay_observation_matches(authority[key], r'[a-f0-9]{64}')
+                   for key in ('relayId', 'generation'))):
+        return 'unavailable'
+    committed = _relay_authority_head(authority['committed'])
+    pending = authority['pending']
+    if pending is not None:
+        _require_relay_successor(committed, _relay_authority_head(pending))
+    genesis = 'genesisAvailable' in authority
+    if genesis and (authority['genesisAvailable'] is not True or committed['revision'] != 1 or pending is not None):
+        return 'unavailable'
+    quarantined = _relay_authority_quarantined(authority)
+    if 'reset' in authority:
+        if not quarantined:
+            return 'unavailable'
+        _relay_reset_intent(authority)
+    if quarantined:
+        return 'quarantined'
+    return 'transition' if genesis or pending is not None else 'checkpoint'
+
+
+def _relay_progress(available, current=None, last_confirmed=None):
+    return {'available': available, 'current': current, 'lastConfirmed': last_confirmed}
+
+
+def _read_relay_reset_progress_locked(directory):
+    operation = _read_relay_record(directory / 'relay-reset-operation.json', _RELAY_HOST_SOCKET_LIMIT,
+                                   'Relay reset operation')
+    result = read_relay_reset_result(directory)
+    installed = read_relay_installation(directory)
+    if installed is None:
+        return _relay_progress(operation is None and result is None)
+    project = installed.get('project')
+    if not _relay_observation_matches(project, r'pawtalk-[a-f0-9]{12}'):
+        return _relay_progress(False)
+
+    current = None
+    if operation is not None:
+        ids = {'previousRelayId', 'previousGeneration', 'relayId', 'generation'}
+        required = ids | {'schema', 'project', 'image', 'volume', 'head', 'resume'}
+        if not required <= operation.keys() <= required | {'restoreOperation'}:
+            return _relay_progress(False)
+        if 'restoreOperation' in operation:
+            ids.add('restoreOperation')
+        image = installed.get('image')
+        image_prefix = IMAGE + '@'
+        if (type(operation['schema']) is not int or operation['schema'] != 1 or type(operation['resume']) is not bool
+                or any(operation[key] != installed.get(key) for key in ('project', 'image', 'volume'))
+                or not isinstance(image, str) or not image.startswith(image_prefix)
+                or not DIGEST.fullmatch(image[len(image_prefix):])
+                or not _relay_observation_matches(operation['volume'], re.escape(project) + r'(?:-restore-[a-f0-9]{12})?')
+                or any(not _relay_observation_matches(operation[key], r'[a-f0-9]{64}') for key in ids)
+                or operation['generation'] == operation['previousGeneration']):
+            return _relay_progress(False)
+        head = _relay_reset_head(operation['head'])
+        current = {'id': head['operation'], 'generation': operation['generation']}
+
+    last_confirmed = None
+    if result is not None:
+        same_operation = current is not None and result['operationId'] == current['id']
+        if (result['project'] != project
+                or same_operation and (result['generation'] != current['generation']
+                                       or result['relayId'] != operation['relayId'])):
+            return _relay_progress(False)
+        last_confirmed = {'id': result['operationId'], 'generation': result['generation'],
+                          'recordedAtMs': result['recordedAtMs']}
+    return _relay_progress(True, current, last_confirmed)
+
+
+def _read_relay_view(directory, reader, missing, unavailable):
+    directory = Path(directory)
+    try:
+        try:
+            status = directory.lstat()
+        except FileNotFoundError:
+            return missing
+        if not stat.S_ISDIR(status.st_mode) or getattr(status, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return unavailable
+        lock_path = directory / 'operation.lock'
+        try:
+            status = lock_path.lstat()
+        except FileNotFoundError:
+            pass  # The shared helper can create the coordination file.
+        else:
+            if (not stat.S_ISREG(status.st_mode) or status.st_nlink != 1
+                    or getattr(status, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return unavailable
+        with lock(lock_path, timeout=0):
+            return reader(directory)
+    except (OSError, ValueError, RecursionError):
+        return unavailable
+
+
+def read_relay_overview(directory):
+    """Read host evidence without inspecting the room volume or live Relay."""
+    return {'hostState': _read_relay_view(directory, _read_relay_overview_locked, 'not-installed', 'unavailable')}
+
+
+def read_relay_reset_progress(directory):
+    """Project one coherent snapshot of the reset journal and last confirmed result."""
+    return _read_relay_view(directory, _read_relay_reset_progress_locked, _relay_progress(True), _relay_progress(False))
+
 
 
 class RelayRecoveryAuthority:
@@ -570,10 +739,13 @@ class RelayRecoveryAuthority:
 
     def _confirm_reset_worker_head(self, project, relay_id, generation, head):
         with lock(self.lock_file, timeout=5):
-            authority = self._read(project, generation, require_artifact=True, relay_id=relay_id)['authority']
-            if (authority.get('relayId') != relay_id or authority['committed'] != head
-                    or authority['pending'] is not None or authority.get('genesisAvailable') is True):
-                raise ValueError('Relay reset worker head is not committed and clean')
+            self._require_reset_worker_head_locked(project, relay_id, generation, head)
+
+    def _require_reset_worker_head_locked(self, project, relay_id, generation, head):
+        authority = self._read(project, generation, require_artifact=True, relay_id=relay_id)['authority']
+        if (authority.get('relayId') != relay_id or authority['committed'] != head
+                or authority['pending'] is not None or authority.get('genesisAvailable') is True):
+            raise ValueError('Relay reset worker head is not committed and clean')
 
     def serve_runtime_connection(self, connection, binding, secret, expected_peer, *, _process=None):
         """Own and close one accepted Linux Unix stream; denial writes no frame."""
@@ -836,30 +1008,34 @@ class Controller:
                 recovery.drive_reset_worker(binding, previous_relay_id, previous_generation, head,
                                             secret, nonce, read_frame, write_frame, restore_operation=restore_operation)
 
-            completed = False
+            worker_finished = False
             try:
                 if running:
                     with lock(recovery.lock_file, timeout=5):
                         self.runtime.stop(state, config)
                 self.runtime.run_relay_reset_worker(state, bootstrap, drive)
-                recovery._confirm_reset_worker_head(state['project'], relay_id, generation, head)
-                completed = True
+                worker_finished = True
             finally:
                 with lock(recovery.lock_file, timeout=5):
                     self.runtime.assert_no_reset_worker(state)
-                    if operation['resume']:
-                        self._resume_reset_community(state, config)
-                    if completed:
+                    recorded = False
+                    try:
+                        if worker_finished:
+                            recovery._require_reset_worker_head_locked(state['project'], relay_id, generation, head)
+                            record_relay_reset_result(self.directory, state['project'], relay_id, generation, head['operation'])
+                            recorded = True
+                    finally:
+                        if operation['resume']:
+                            self._resume_reset_community(state, config)
+                            if not recorded:
+                                save(self.relay_reset_journal, {**operation, 'resume': False})
+                    if recorded:
                         if restore_operation is not None:
                             receipt = self._relay_restore_for_reset(state, previous_relay_id, previous_generation, operation)
                             if receipt is None or receipt['restoreOperation'] != restore_operation:
                                 raise ValueError('Managed Relay restore receipt changed during reset')
                             save(self.relay_restore_receipt, {**receipt, 'phase': 'consumed'})
                         remove(self.relay_reset_journal)
-                    elif operation['resume']:
-                        # The Community room has been restored. A later retry
-                        # samples its run state again before stopping it.
-                        save(self.relay_reset_journal, {**operation, 'resume': False})
 
     def _relay_restore_for_reset(self, state, previous_relay_id, previous_generation, operation):
         receipt = _read_relay_record(self.relay_restore_receipt, _RELAY_HOST_SOCKET_LIMIT, 'managed Relay restore receipt')

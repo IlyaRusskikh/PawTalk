@@ -73,6 +73,7 @@ class TerminalMenuTests(unittest.TestCase):
             self.skipTest('xterm-256color terminfo unavailable')
 
         script = '''
+import json
 from pawtalk_manager.cli import fullscreen_tui
 def execute(*command):
     if command == ('settings',):
@@ -82,6 +83,11 @@ def execute(*command):
     if command[0] == 'backup':
         assert command == ('backup','restore','backup-222222222222','--yes'), command
         return 0, 'RESTORE_ACTION_RESULT'
+    if command == ('tui-relay-reset-progress',):
+        return 0, json.dumps({'available':True,
+            'current':{'id':bytes(range(32)).hex(),'generation':bytes(range(32,64)).hex()},
+            'lastConfirmed':{'id':bytes(range(64,96)).hex(),'generation':bytes(range(96,128)).hex(),
+                             'recordedAtMs':1700000000000}})
     return 0, {'status':'{"installed":false}', 'doctor':'KEYBOARD_ACTION_RESULT',
                'logs':'MOUSE_ACTION_RESULT', 'tui-relay-overview':'{"hostState":"quarantined"}'}[command[0]]
 raise SystemExit(fullscreen_tui('en',execute))
@@ -154,6 +160,13 @@ raise SystemExit(fullscreen_tui('en',execute))
             wait_for(b'State code: quarantined')
             os.write(master,b'\x1b')
             wait_for(b'Technical diagnostics')
+            os.write(master,b'\x1b')
+            wait_for(b'What to do')
+            os.write(master,b'\x1bOB\r')
+            progress = wait_for(b'Recorded 2023-11-14 22:13 UTC')
+            for start in range(0,128,32):
+                self.assertIn(bytes(range(start,start+32)).hex().encode(),progress)
+            self.assertIn(b'The outcome of this operation is unconfirmed.',progress)
             os.write(master,b'\x1b')
             wait_for(b'What to do')
             os.write(master,b'\x1b')
@@ -237,19 +250,60 @@ raise SystemExit(fullscreen_tui('en',execute))
             self.assertEqual(cli.tui('en',lambda *_: (0,'{"installed":false}')),0)
         self.assertNotIn('DM Relay',output.getvalue())
 
+    def test_relay_reset_progress_matches_current_and_historical_result_in_both_languages(self):
+        current = {'id':'a'*64,'generation':'b'*64}
+        snapshot = {'available':True,'current':current,'lastConfirmed':{**current,'recordedAtMs':1700000000000}}
+        for lang in ('ru','en'):
+            with self.subTest(lang=lang):
+                def execute(*command):
+                    self.assertEqual(command,('tui-relay-reset-progress',))
+                    return 0,json.dumps(snapshot)
+
+                body = cli.tui_relay_reset_progress(lang,execute)
+                self.assertLess(body.index(cli.text('tui_relay_progress_current',lang)),
+                                body.index(cli.text('tui_relay_progress_last',lang)))
+                self.assertIn(cli.text('tui_relay_progress_matching',lang),body)
+                self.assertNotIn(cli.text('tui_relay_progress_unknown',lang),body)
+                self.assertEqual(body.splitlines().count(current['id']),2)
+                self.assertIn('2023-11-14 22:13 UTC',body)
+                self.assertIn(cli.text('tui_relay_live',lang),body)
+
+                drawn = {}
+                screen = SimpleNamespace(dimensions=lambda: (24,80),clear=drawn.clear,refresh=lambda: None,
+                                         draw=lambda row,_column,line,_style: drawn.update({row:line}),
+                                         read=lambda: ('back',-1,-1))
+                cli.tui_panel(screen,lang,cli.text('tui_relay_progress',lang),body,(cli.text('tui_back',lang),))
+                self.assertEqual(list(drawn.values()).count(current['id']),2)
+                self.assertEqual(list(drawn.values()).count(current['generation']),2)
+                self.assertEqual(drawn[23],cli.text('tui_back',lang))
+
+    def test_invalid_or_unavailable_recovery_snapshot_does_not_make_claims(self):
+        current = {'id':'a'*64,'generation':'b'*64}
+        cases = [(1,'private error'), (0,'not JSON'),
+                 (0,json.dumps({'available':False,'current':current,'lastConfirmed':None})),
+                 (0,json.dumps({'available':True,'current':current,
+                               'lastConfirmed':{**current,'generation':'c'*64,'recordedAtMs':1700000000000}}))]
+        for code,output in cases:
+            with self.subTest(code=code,output=output):
+                body = cli.tui_relay_reset_progress('en',lambda *_: (code,output))
+                self.assertIn(cli.text('tui_relay_progress_unavailable','en'),body)
+                self.assertNotIn(current['id'],body)
+
     @unittest.skipUnless(sys.platform == 'linux','Requires the Linux Manager entry point')
     def test_linux_tui_entry_reads_uninstalled_host_state(self):
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(output), \
              patch.object(sys.stdin,'isatty',return_value=True), patch.object(output,'isatty',return_value=True), \
              patch.object(cli,'admin',return_value=True), patch.object(cli,'fullscreen_tui',cli.tui), \
-             patch('builtins.input',side_effect=['7','0','0']):
+             patch('builtins.input',side_effect=['7','3','','0','0']):
             args = ['--root',root,'--lang','en','--no-systemd']
             self.assertEqual(cli.main([*args,'tui']),0)
             directory = Path(root)/'var/lib/pawtalk-manager'
             self.assertEqual({entry.name for entry in directory.iterdir()},{'operation.lock'})
         self.assertIn('Host record: Server is not installed',output.getvalue())
         self.assertIn('Relay mode, intake and delivery are unconfirmed.',output.getvalue())
+        self.assertIn('No current operation found in the journal.',output.getvalue())
+        self.assertIn('No confirmed recovery record found.',output.getvalue())
 
     def test_requires_interactive_terminal_and_admin(self):
         with tempfile.TemporaryDirectory() as root, patch.object(cli,'WINDOWS',False):
