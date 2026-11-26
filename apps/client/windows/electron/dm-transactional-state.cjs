@@ -13,6 +13,7 @@ const historyPageLimit = 40;
 const historyClearBatchSize = 25;
 const maxDateMs = 8_640_000_000_000_000;
 const hexId = /^[a-f0-9]{64}$/;
+const bookmarkMarker = Buffer.from([1]);
 
 function identifier(value) {
   if (typeof value !== 'string' || !hexId.test(value)) throw new Error('Invalid DM storage identifier');
@@ -53,7 +54,7 @@ function inboxKeys({ recipientProfileId, senderProfileId }) {
     legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair,
     activityHead: activityHeadKey(recipientProfileId), activity: 'history-activity.' + pair,
     receivedAt: 'history-received-at.' + pair + '.', deleted: 'history-deleted.' + pair + '.',
-    indexedDeletion: 'history-deleted-index.' + pair };
+    indexedDeletion: 'history-deleted-index.' + pair, bookmark: 'bookmark.' + pair + '.' };
 }
 
 function contentDigest(content) {
@@ -185,7 +186,21 @@ function openTransaction(connection, profileId) {
     await connection.put(deletedKey, contentDigest(content), true);
     await connection.remove(history.legacy + messageId);
     await connection.remove(history.receivedAt + messageId);
+    await connection.remove(history.bookmark + messageId);
     return { removed: true, indexed: order > 0 };
+  }
+
+  async function projectBookmark(history, messageId, item) {
+    const marker = await read(history.bookmark + messageId, 1, 1);
+    if (marker === null) return item;
+    if (!marker.equals(bookmarkMarker)) throw new Error('Invalid DM bookmark');
+    return { ...item, bookmarked: true };
+  }
+
+  function requireBookmarkListing() {
+    if (typeof connection.listInboxBookmarks !== 'function') {
+      throw Object.assign(new Error('DM bookmarks unavailable'), { code: 'DM_BOOKMARKS_UNAVAILABLE' });
+    }
   }
 
   const operations = {
@@ -284,7 +299,7 @@ function openTransaction(connection, profileId) {
               if (receivedAtMs > maxDateMs) throw new Error('Invalid DM history date');
               if (receivedAtMs > 0) item.receivedAtMs = receivedAtMs;
             }
-            items.push(item);
+            items.push(await projectBookmark(history, messageId, item));
           }
           if (recent.length > limit) {
             page.nextCursor = { phase: 'recent', before: recent[limit - 1][0] };
@@ -298,7 +313,7 @@ function openTransaction(connection, profileId) {
           if (await read(history.deleted + messageId, 32, 32)) continue;
           const order = await read(history.order + messageId, 8, 8);
           if (order === null) {
-            items.push({ messageId, text: historyText(content), sequence: null });
+            items.push(await projectBookmark(history, messageId, { messageId, text: historyText(content), sequence: null }));
           } else {
             const sequence = sequenceNumber(order.readBigUInt64BE());
             const indexed = await read(history.recent + sequenceSuffix(sequence), 32, 32);
@@ -309,6 +324,53 @@ function openTransaction(connection, profileId) {
           page.nextCursor = { phase: 'legacy', before: remaining === 0 ? legacyBefore : legacy[remaining - 1][0] };
         }
         return page;
+      });
+    },
+    setIncomingBookmark({ profileId: owner, peerId, messageId, bookmarked }) {
+      const history = unreadKeys(owner, peerId);
+      identifier(messageId);
+      if (typeof bookmarked !== 'boolean') throw new TypeError('Invalid DM bookmark action');
+      requireBookmarkListing();
+      return run(async () => {
+        if (await read(history.deleted + messageId, 32, 32) !== null ||
+            await read(history.legacy + messageId, maxTextBytes) === null) return false;
+        const key = history.bookmark + messageId;
+        if (bookmarked) await connection.put(key, Buffer.from(bookmarkMarker), false);
+        else await connection.remove(key);
+        return true;
+      });
+    },
+    listIncomingBookmarks({ profileId: owner, peerId, cursor = null, limit = 25 }) {
+      const history = unreadKeys(owner, peerId);
+      if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM bookmark page size');
+      const before = cursor === null ? '' : identifier(cursor);
+      requireBookmarkListing();
+      return run(async () => {
+        const rows = await connection.listInboxBookmarks(owner, peerId, before, limit + 1);
+        if (!Array.isArray(rows) || rows.length > limit + 1) throw new Error('Invalid DM bookmark page');
+        let previous = before;
+        for (const row of rows) {
+          if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid DM bookmark row');
+          const [messageId, marker] = row;
+          identifier(messageId);
+          if ((previous && messageId >= previous) || !Buffer.isBuffer(marker) || !marker.equals(bookmarkMarker)) {
+            throw new Error('Invalid DM bookmark row');
+          }
+          previous = messageId;
+        }
+        const items = [];
+        for (const [messageId] of rows.slice(0, limit)) {
+          if (await read(history.deleted + messageId, 32, 32)) continue;
+          const content = await read(history.legacy + messageId, maxTextBytes);
+          if (content === null) continue;
+          const order = await readSequence(history.order + messageId);
+          if (order > 0) {
+            const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
+            if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
+          }
+          items.push({ messageId, text: historyText(content), sequence: order || null, bookmarked: true });
+        }
+        return { items, nextCursor: rows.length > limit ? rows[limit - 1][0] : null };
       });
     },
     removeIncomingHistory({ profileId: owner, peerId, messageId }) {

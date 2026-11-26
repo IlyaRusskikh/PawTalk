@@ -34,7 +34,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, searchFriendsHistory, removeFriendsHistoryMessage,
-    clearFriendsHistory,
+    clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
@@ -50,6 +50,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite, setHidden: setFriendsContactHidden,
           saveDraft: saveFriendsDraft,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
+          setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;

@@ -1195,6 +1195,69 @@ async function run() {
     check(opens.length === staleClearOpen + 1 && !clearingDialog() && !shown(firstHistory.items[0].text),
       'Late clear response refreshed a revoked history');
   }
+  const bookmarkWrites = [];
+  const bookmarkLists = [];
+  window.desktop.setFriendsMessageBookmark = (...args) => deferred(bookmarkWrites, args);
+  window.desktop.listFriendsMessageBookmarks = (...args) => deferred(bookmarkLists, args);
+  const bookmarkDialog = () => profile()?.querySelector('dialog.friends-bookmarks-dialog[open]');
+  const bookmarkDialogControl = label => [...(bookmarkDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === label && !control.disabled);
+  const bookmarkToggle = label => [...(profile()?.querySelectorAll('button[aria-label]') ?? [])]
+    .find(control => control.getAttribute('aria-label') === label);
+  const addBookmarkLabel = 'Добавить в закладки';
+  const removeBookmarkLabel = 'Удалить закладку';
+  const bookmarksLabel = 'Закладки сообщений';
+  const savedBookmark = { ...history('a', 'Synthetic message to bookmark').items[0], bookmarked:true };
+  const olderBookmark = { ...history('c', 'Second synthetic bookmark').items[0], bookmarked:true };
+
+  await enterFriends([{ peerId }]);
+  const bookmarkOpen = opens.length;
+  await click(peerId);
+  (await request(opens, bookmarkOpen, [peerId, null])).resolve({
+    ...history('a', savedBookmark.text), peerId, draft:'Retained bookmark fixture draft', draftToken:'bookmark-fixture-draft',
+  });
+  (await until(() => bookmarkToggle(addBookmarkLabel), 'Missing bookmark action in confirmed conversation')).click();
+  (await request(bookmarkWrites, 0, [peerId, savedBookmark.messageId, true])).resolve({ status:'updated', bookmarked:true });
+  await until(() => bookmarkToggle(removeBookmarkLabel), 'Saved bookmark did not update its message control');
+  const bookmarkOpener = await until(() => button(bookmarksLabel), 'Could not open the private bookmark list');
+  bookmarkOpener.click();
+  (await request(bookmarkLists, 0, [peerId, null])).resolve({ status:'ready', items:[savedBookmark], nextCursor:'fixture-bookmark-cursor' });
+  await until(() => bookmarkDialog()?.textContent.includes(savedBookmark.text), 'Protected bookmarks did not display');
+  check(bookmarkDialog().textContent.includes('Закладки видны только вам на этом устройстве.'), 'Bookmarks omitted local scope');
+  (await until(() => bookmarkDialogControl('Показать ещё'), 'Bookmark pagination was missing')).click();
+  (await request(bookmarkLists, 1, [peerId, 'fixture-bookmark-cursor'])).resolve({
+    status:'ready', items:[olderBookmark], nextCursor:'invalidated-on-removal',
+  });
+  await until(() => bookmarkDialog()?.textContent.includes(olderBookmark.text), 'Second bookmark page was lost');
+  (await until(() => bookmarkDialogControl(removeBookmarkLabel), 'Missing removal in bookmark list')).click();
+  (await request(bookmarkWrites, 1, [peerId, savedBookmark.messageId, false])).resolve({ status:'updated', bookmarked:false });
+  (await request(bookmarkLists, 2, [peerId, null])).resolve({ status:'unavailable' });
+  await until(() => bookmarkDialog()?.textContent.includes(olderBookmark.text) &&
+    !bookmarkDialog()?.textContent.includes(savedBookmark.text), 'Bookmark removal lost another bookmark or kept the removed item');
+  (await until(() => bookmarkDialogControl('Повторить'), 'Bookmark refresh failure did not offer retry')).click();
+  (await request(bookmarkLists, 3, [peerId, null])).resolve({ status:'ready', items:[olderBookmark], nextCursor:null });
+  await until(() => !bookmarkDialogControl('Повторить') && bookmarkDialog()?.querySelectorAll('ol li').length === 1,
+    'Restarted bookmark listing duplicated an existing row');
+  (await until(() => bookmarkDialogControl('Закрыть'), 'Missing private bookmark close')).click();
+  await until(() => !bookmarkDialog() && document.activeElement === bookmarkOpener &&
+    exactDraft('Retained bookmark fixture draft') && bookmarkToggle(addBookmarkLabel),
+    'Bookmark actions reset the draft or kept a stale toggle');
+  check(opens.length === bookmarkOpen + 1 && shown(savedBookmark.text), 'Removing bookmark changed conversation history');
+
+  await enterFriends([]);
+  const bookmarkArchiveList = lists.length;
+  const bookmarkArchiveRead = reads.length;
+  await openPeers(bookmarkArchiveList, [secondPeer]);
+  await click(secondPeer);
+  (await request(reads, bookmarkArchiveRead, [secondPeer, null])).resolve(history('c', olderBookmark.text));
+  await click(bookmarksLabel);
+  const delayedBookmarks = await request(bookmarkLists, 4, [secondPeer, null]);
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !bookmarkDialog() && !shown(olderBookmark.text), 'Blur retained an archived bookmark view');
+  delayedBookmarks.resolve({ status:'ready', items:[olderBookmark], nextCursor:null });
+  await delay(70);
+  check(!bookmarkDialog() && !shown(olderBookmark.text), 'Late bookmark read exposed archived history after blur');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');

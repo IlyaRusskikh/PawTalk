@@ -7,6 +7,8 @@ const channel = 'friends-history-read';
 const searchChannel = 'friends-history-search';
 const removeChannel = 'friends-history-remove';
 const clearChannel = 'friends-history-clear';
+const bookmarkSetChannel = 'friends-history-bookmark-set';
+const bookmarkListChannel = 'friends-history-bookmark-list';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
@@ -32,6 +34,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const searches = [];
   const removals = [];
   const clears = [];
+  const bookmarks = [];
   const lists = [];
   const directories = [];
   const conversations = [];
@@ -114,18 +117,28 @@ function fixture(read = async () => page, mayReply = () => true) {
         clears.push(args);
         return { status: 'cleared' };
       },
+      async setBookmark(...args) {
+        bookmarks.push(['set', ...args]);
+        return { status: 'updated', bookmarked: args[0].bookmarked };
+      },
+      async bookmarks(...args) {
+        bookmarks.push(['list', ...args]);
+        return { ...page, items: page.items.map(item => ({ ...item, bookmarked: true })) };
+      },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, listChannel, openChannel,
+  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, searches, removals, clears, lists, starts, checks, denied, directories, conversations,
+    event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
     aliasRequests, favoriteRequests, hiddenRequests,
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
+    setBookmark: (...args) => Promise.resolve().then(() => handlers.get(bookmarkSetChannel)(event, ...args)),
+    listBookmarks: (...args) => Promise.resolve().then(() => handlers.get(bookmarkListChannel)(event, ...args)),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
@@ -185,6 +198,19 @@ test('local clearing IPC accepts one request and guards completion against foreg
   assert.deepEqual(await clear(input), { status: 'locked' });
   assert.deepEqual(clears, [[input], [input]]);
   assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('bookmark IPC separates exact set and list requests and fences replies after revocation', async () => {
+  let allowed = true;
+  const { setBookmark, listBookmarks, bookmarks } = fixture(async () => page, () => allowed);
+  const update = { peerId: request.peerId, messageId: page.items[0].messageId, bookmarked: true };
+  assert.deepEqual(await setBookmark(), { status: 'invalid-request' });
+  assert.deepEqual(await listBookmarks(request, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await setBookmark(update), { status: 'updated', bookmarked: true });
+  assert.equal((await listBookmarks(request)).items[0].bookmarked, true);
+  allowed = false;
+  assert.deepEqual(await listBookmarks(request), { status: 'locked' });
+  assert.deepEqual(bookmarks, [['set', update], ['list', request], ['list', request]]);
 });
 
 test('missing or extra history arguments never reach the private history service', async () => {

@@ -18,6 +18,9 @@ contextBridge.exposeInMainWorld('desktop', {
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   removeFriendsHistoryMessage: (peerId, messageId) => ipcRenderer.invoke('friends-history-remove', { peerId, messageId }),
   clearFriendsHistory: (peerId) => ipcRenderer.invoke('friends-history-clear', { peerId }),
+  setFriendsMessageBookmark: (peerId, messageId, bookmarked) =>
+    ipcRenderer.invoke('friends-history-bookmark-set', { peerId, messageId, bookmarked }),
+  listFriendsMessageBookmarks: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-bookmark-list', { peerId, cursor }),
   searchFriendsHistory: (peerId, query, cursor = null, filters) => ipcRenderer.invoke('friends-history-search',
     { peerId, query, cursor, ...(filters === undefined ? {} : { filters }) }),
   openFriendsConversation: (peerId, cursor = null) => ipcRenderer.invoke('friends-conversation-open', { peerId, cursor }),

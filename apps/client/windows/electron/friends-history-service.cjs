@@ -83,6 +83,20 @@ function readClearRequest(request) {
   return { peerId: request.peerId, cursor: null };
 }
 
+function readBookmarkRequest(request, list) {
+  if (!request || typeof request !== 'object' || Array.isArray(request) ||
+      !Object.hasOwn(request, 'peerId') || typeof request.peerId !== 'string' || !profilePattern.test(request.peerId)) return null;
+  if (list) {
+    if (Reflect.ownKeys(request).length !== 2 || !Object.hasOwn(request, 'cursor') ||
+        (request.cursor !== null && (typeof request.cursor !== 'string' || !cursorPattern.test(request.cursor)))) return null;
+    return { peerId: request.peerId, cursor: request.cursor };
+  }
+  if (Reflect.ownKeys(request).length !== 3 || !Object.hasOwn(request, 'messageId') ||
+      typeof request.messageId !== 'string' || !profilePattern.test(request.messageId) ||
+      !Object.hasOwn(request, 'bookmarked') || typeof request.bookmarked !== 'boolean') return null;
+  return { peerId: request.peerId, messageId: request.messageId, bookmarked: request.bookmarked, cursor: null };
+}
+
 function readLastConversation(record) {
   if (!Buffer.isBuffer(record) || record.length !== lastConversationSize ||
       record[0] !== lastConversationVersion) return null;
@@ -102,17 +116,20 @@ function encodeLastConversation(peerId, friendSinceMs) {
 function projectPage(page, includeReceivedAt = false) {
   if (!Array.isArray(page?.items) || page.items.length > pageSize) throw new Error('Invalid Friends history page');
   const items = page.items.map(item => {
-    const { messageId, text, sequence, receivedAtMs } = item ?? {};
+    const { messageId, text, sequence, receivedAtMs, bookmarked } = item ?? {};
     if (typeof messageId !== 'string' || !profilePattern.test(messageId) ||
         typeof text !== 'string' || !text.length || Buffer.byteLength(text) > 64 * 1024 ||
-        (sequence !== null && (!Number.isSafeInteger(sequence) || sequence <= 0))) {
+        (sequence !== null && (!Number.isSafeInteger(sequence) || sequence <= 0)) ||
+        (bookmarked !== undefined && bookmarked !== true)) {
       throw new Error('Invalid Friends history item');
     }
+    const projection = { messageId, text, sequence };
+    if (bookmarked) projection.bookmarked = true;
     if (includeReceivedAt && receivedAtMs !== undefined) {
       if (!validReceivedAt(receivedAtMs)) throw new Error('Invalid Friends receive time');
-      return { messageId, text, sequence, receivedAtMs };
+      projection.receivedAtMs = receivedAtMs;
     }
-    return { messageId, text, sequence };
+    return projection;
   });
   const cursor = page.nextCursor;
   if (cursor === null) return { payload: { items }, cursor };
@@ -122,6 +139,15 @@ function projectPage(page, includeReceivedAt = false) {
     throw new Error('Invalid Friends history cursor');
   }
   return { payload: { items }, cursor: { phase: cursor.phase, before: cursor.before } };
+}
+
+function projectBookmarkPage(page) {
+  const { payload } = projectPage({ items: page?.items, nextCursor: null });
+  if (payload.items.some(item => item.bookmarked !== true) ||
+      (page.nextCursor !== null && (typeof page.nextCursor !== 'string' || !profilePattern.test(page.nextCursor)))) {
+    throw new Error('Invalid Friends bookmark page');
+  }
+  return { payload, cursor: page.nextCursor };
 }
 
 function conversationCoverage(page, items) {
@@ -169,6 +195,7 @@ function projectConversations(page) {
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged }) {
   const cursors = new Map();
   const searchCursors = new Map();
+  const bookmarkCursors = new Map();
   const readTokens = new Map();
   const draftTokens = new Map();
   let revision = 0;
@@ -196,6 +223,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     revision++;
     cursors.clear();
     searchCursors.clear();
+    bookmarkCursors.clear();
     readTokens.clear();
     draftTokens.clear();
     discardPendingDraft();
@@ -255,24 +283,34 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
-  function changeHistory(store, profileId, request, epoch, clear) {
+  function changeHistory(store, profileId, request, epoch, operation) {
     const { peerId, messageId } = request;
     if (peerId === profileId) return { status: 'invalid-request' };
     return store.transaction(async tx => {
       if (!allowed(epoch)) return { status: 'locked' };
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
-      let status;
-      if (clear) {
+      let result;
+      if (operation === 'bookmark') {
+        const { bookmarked } = request;
+        const updated = await tx.setIncomingBookmark({ profileId, peerId, messageId, bookmarked });
+        result = updated ? { status: 'updated', bookmarked } : { status: 'none' };
+      } else if (operation === 'clear') {
         await tx.clearIncomingHistory({ profileId, peerId, mayContinue: () => allowed(epoch) });
-        status = 'cleared';
+        result = { status: 'cleared' };
       } else {
         const removed = await tx.removeIncomingHistory({ profileId, peerId, messageId });
-        status = removed ? 'removed' : 'none';
+        result = { status: removed ? 'removed' : 'none' };
       }
       await verifyBeforeCommit(profileId, epoch);
-      return { status };
+      return result;
     });
+  }
+
+  function invalidateBookmarks(peerId) {
+    for (const [token, binding] of bookmarkCursors) {
+      if (binding.peerId === peerId) bookmarkCursors.delete(token);
+    }
   }
 
   function readConfirmedConversation(store, options, request, seek, epoch, resume) {
@@ -341,6 +379,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (current && current.profileId !== profileId) {
         cursors.clear();
         searchCursors.clear();
+        bookmarkCursors.clear();
         readTokens.clear();
         draftTokens.clear();
         discardPendingDraft();
@@ -349,7 +388,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         await closeStore(store);
         if (!allowed(epoch)) return revokedStatus(epoch);
       }
-      const scopedCursors = operation === 'search' ? searchCursors : cursors;
+      let scopedCursors = cursors;
+      if (operation === 'search') scopedCursors = searchCursors;
+      if (operation === 'bookmarks') scopedCursors = bookmarkCursors;
       const seek = request.cursor === null ? null : scopedCursors.get(request.cursor);
       if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation ||
           seek.peerId !== request.peerId || (operation === 'search' && seek.searchKey !== request.searchKey) ||
@@ -363,6 +404,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         return { status: 'invalid-request' };
       }
       if (operation === 'badge-store' && !request.canRead()) return { status: 'locked' };
+      if (operation === 'bookmarks' && request.peerId === profileId) return { status: 'invalid-request' };
 
       if (!current) {
         let store;
@@ -395,6 +437,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const conversation = operation === 'conversation' || resume;
       const search = operation === 'search';
       const removal = operation === 'remove' || operation === 'clear';
+      const bookmarkList = operation === 'bookmarks';
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
       let page;
@@ -411,14 +454,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           await pairs.writeAliasFromTransaction(tx, profileId, request.peerId, request.alias);
           return { status: 'updated', alias: request.alias };
         });
-      } else if (removal) {
-        page = await changeHistory(current.store, profileId, request, epoch, operation === 'clear');
+      } else if (removal || operation === 'bookmark') {
+        page = await changeHistory(current.store, profileId, request, epoch, operation);
         if (page.status === 'removed' || page.status === 'cleared') {
           for (const [token, item] of cursors) {
             if (item.operation === 'conversation' || item.operation === 'read' || item.operation === 'list') cursors.delete(token);
           }
           searchCursors.clear();
           readTokens.clear();
+        }
+        if (page.status === 'removed' || page.status === 'cleared' || page.status === 'updated') {
+          invalidateBookmarks(request.peerId);
         }
       } else if (draft) {
         page = await updateFriend(current.store, profileId, draft.peerId, epoch, async (tx, pairs, pair) => {
@@ -434,6 +480,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         });
       } else if (conversation) {
         page = await readConfirmedConversation(current.store, options, request, seek, epoch, resume);
+      } else if (bookmarkList) {
+        page = await current.store.transaction(tx => tx.listIncomingBookmarks({ ...options, peerId: request.peerId }));
       } else if (search) {
         page = await current.store.transaction(tx => scanIncomingHistory({
           peerId: request.peerId, query: request.query, filters: request.filters,
@@ -458,7 +506,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!allowed(epoch) || ((directory || search) && page === null)) return revokedStatus(epoch);
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
-      if ((contactUpdate || mark || draft || removal || conversation) && page.status) {
+      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || conversation) && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
@@ -467,6 +515,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (directory) {
         const rows = operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt) : page.rows;
         projection = { payload: { rows }, cursor: page.nextCursor };
+      } else if (bookmarkList) {
+        projection = projectBookmarkPage(page);
       } else if (!conversation && !search) {
         projection = operation === 'list' ? projectConversations(page) : projectPage(page);
       }
@@ -507,7 +557,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (epoch !== revision || !foreground() ||
           error?.code === 'FRIENDS_UPDATE_REVOKED' || error?.code === 'DM_HISTORY_CLEAR_REVOKED') return revokedStatus(epoch);
       if (operation === 'badge-store') return { status: 'unavailable' };
-      if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE' || error?.code === 'DM_HISTORY_REMOVE_UNAVAILABLE') {
+      if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE' || error?.code === 'DM_HISTORY_REMOVE_UNAVAILABLE' ||
+          error?.code === 'DM_BOOKMARKS_UNAVAILABLE') {
         return { status: 'unavailable' };
       }
       void revoke();
@@ -524,6 +575,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'search') request = readSearchRequest(input);
     else if (operation === 'remove') request = readRemoveRequest(input);
     else if (operation === 'clear') request = readClearRequest(input);
+    else if (operation === 'bookmarks' || operation === 'bookmark') request = readBookmarkRequest(input, operation === 'bookmarks');
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
     } else if (operation !== 'mark') request = readRequest(input, operation);
@@ -554,6 +606,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return (active?.operation === 'badge-store' && operation !== 'badge-store') ||
       (active?.operation === 'friends' && operation === 'requests') ||
       (active?.operation === 'search' && operation !== 'search') ||
+      (active?.operation === 'bookmarks' && operation !== 'bookmarks') ||
       (active?.operation === 'clear' && operation !== 'clear') ||
       active?.operation === 'draft' || Boolean(pendingDraft);
   }
@@ -619,6 +672,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     search: input => read(input, 'search'),
     remove: input => read(input, 'remove'),
     clear: input => read(input, 'clear'),
+    setBookmark: input => read(input, 'bookmark'),
+    bookmarks: input => read(input, 'bookmarks'),
     list: input => read(input, 'list'),
     conversation: input => read(input, 'conversation'),
     resumeConversation: () => read(undefined, 'resume'),
@@ -649,6 +704,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-history-search', 'search', 1],
     ['friends-history-remove', 'remove', 1],
     ['friends-history-clear', 'clear', 1],
+    ['friends-history-bookmark-set', 'setBookmark', 1],
+    ['friends-history-bookmark-list', 'bookmarks', 1],
     ['friends-conversations-list', 'list', 1],
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],

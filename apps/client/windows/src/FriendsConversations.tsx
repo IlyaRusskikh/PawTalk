@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Controls';
+import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor } from './FriendsDraftEditor';
 import { FriendsHistorySearch } from './FriendsHistorySearch';
@@ -20,6 +21,8 @@ export type FriendsHistoryAccess = {
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
+  setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
+  listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -68,7 +71,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 }
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search,
-  removeMessage, clearHistory, initialize, onClear, contacts, runConversationOperation }: FriendsHistoryAccess & {
+  removeMessage, clearHistory, setBookmark, listBookmarks, initialize, onClear, contacts, runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
@@ -81,6 +84,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
   const [removal, setRemoval] = useState<Removal | null>(null);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [bookmarkError, setBookmarkError] = useState(false);
   const [searching, setSearching] = useState(false);
   const [readingContacts, setReadingContacts] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -93,6 +98,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const restoreSearchFocus = useRef(false);
   const removalTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRemovalFocus = useRef(false);
+  const bookmarksTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreBookmarksFocus = useRef(false);
   const request = useRef(0);
   const pending = useRef(false);
   const writeInFlight = useRef(false);
@@ -131,11 +138,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       searchTrigger.current = null;
       restoreRemovalFocus.current = false;
       removalTrigger.current = null;
+      restoreBookmarksFocus.current = false;
+      bookmarksTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
       setPreferenceError(null);
       setSearchDialog(null);
       setRemoval(null);
+      setBookmarksOpen(false);
+      setBookmarkError(false);
       setView(null);
     }
     function visibilityChanged() {
@@ -208,6 +219,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     removalTrigger.current = null;
   }, [removalOpen]);
 
+  useEffect(() => {
+    if (bookmarksOpen) return;
+    if (restoreBookmarksFocus.current) bookmarksTrigger.current?.focus();
+    restoreBookmarksFocus.current = false;
+    bookmarksTrigger.current = null;
+  }, [bookmarksOpen]);
+
   const close = useCallback(() => {
     request.current++;
     pending.current = false;
@@ -215,15 +233,18 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreAliasFocus.current = false;
     restoreSearchFocus.current = false;
     restoreRemovalFocus.current = false;
+    restoreBookmarksFocus.current = false;
     setAliasEditor(null);
     setPreferenceError(null);
     setSearchDialog(null);
     setRemoval(null);
+    setBookmarksOpen(false);
+    setBookmarkError(false);
     setView(null);
   }, []);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen ||
+    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const token = view.readToken;
@@ -250,7 +271,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [close, editingAlias, markRead, removalOpen, searchOpen, searching, view, writingConversation]);
+  }, [bookmarksOpen, close, editingAlias, markRead, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -474,6 +495,62 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  async function runBookmark<Result extends { status: string }>(
+    operation: () => Promise<Result>,
+    onResult?: (result: Result | { status: 'unavailable' }) => void,
+  ): Promise<Result | { status: 'busy' | 'locked' | 'unavailable' }> {
+    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) {
+      return { status: 'busy' };
+    }
+    pending.current = true;
+    writeInFlight.current = true;
+    const current = ++request.current;
+    const mayDisplay = () => current === request.current && !document.hidden && document.hasFocus();
+    setWritingConversation(true);
+    try {
+      const result = await runConversationOperation(operation);
+      if (!mayDisplay()) return { status: 'locked' };
+      if (result.status === 'locked' || result.status === 'identity-required') close();
+      else onResult?.(result);
+      return result;
+    } catch {
+      if (mayDisplay()) onResult?.({ status: 'unavailable' });
+      return { status: 'unavailable' };
+    } finally {
+      writeInFlight.current = false;
+      if (mounted.current) setWritingConversation(false);
+      if (current === request.current) pending.current = false;
+    }
+  }
+
+  function openBookmarks(trigger: HTMLButtonElement) {
+    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    bookmarksTrigger.current = trigger;
+    setBookmarksOpen(true);
+  }
+
+  function closeBookmarks() {
+    restoreBookmarksFocus.current = true;
+    setBookmarksOpen(false);
+  }
+
+  function readCurrentBookmarks(cursor: string | null): Promise<FriendsHistoryPage> {
+    if (!listBookmarks || !view || view.kind === 'list') return Promise.resolve({ status: 'unavailable' });
+    return runBookmark(() => listBookmarks(view.peerId, cursor));
+  }
+
+  function changeBookmark(messageId: string, bookmarked: boolean, inDialog = false) {
+    if (!setBookmark || !view || view.kind === 'list') return Promise.resolve({ status: 'unavailable' as const });
+    if (!inDialog) setBookmarkError(false);
+    return runBookmark(() => setBookmark(view.peerId, messageId, bookmarked), result => {
+      if (result.status === 'updated' || result.status === 'none') {
+        const marker = result.status === 'updated' && result.bookmarked ? true : undefined;
+        setView(previous => previous && previous.kind !== 'list' && previous.peerId === view.peerId ?
+          { ...previous, items: previous.items.map(item => item.messageId === messageId ? { ...item, bookmarked: marker } : item) } : previous);
+      } else if (!inDialog) setBookmarkError(true);
+    });
+  }
+
   if (checkingResume) return <p role="status">{t('Загружаем историю…')}</p>;
 
   const aliasDraft = aliasEditor?.draft ?? '';
@@ -518,6 +595,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.kind !== 'list' && view.status === 'ready' && search &&
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openSearch(event.currentTarget, view.peerId)}>{t('Поиск в диалоге')}</Button>}
+          {view.kind !== 'list' && view.status === 'ready' && listBookmarks &&
+            <Button type="button" className="friends-bookmarks-open" aria-haspopup="dialog"
+              aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openBookmarks(event.currentTarget)}>{t('Закладки сообщений')}</Button>}
           {view.kind !== 'list' && view.status === 'ready' && clearHistory &&
             (view.items.length > 0 || view.cursor !== null) &&
             <Button type="button" className="friends-history-clear" aria-haspopup="dialog"
@@ -542,6 +623,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <p className="text-error" role="alert">{t(preferenceError === 'favorite'
             ? 'Не удалось изменить избранное. Попробуйте ещё раз.'
             : 'Не удалось изменить видимость диалога. Попробуйте ещё раз.')}</p>}
+        {view.kind !== 'list' && bookmarkError &&
+          <p className="text-error" role="alert">{t('Не удалось изменить закладку в защищённом хранилище.')}</p>}
         {view.kind === 'list' && view.peers.length > 0 && <ul className="friends-conversations-peers">
           {view.peers.map(peerId => <li key={peerId}>
             <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load({
@@ -557,6 +640,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               return <li key={item.messageId} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 <bdi dir="auto">{item.text}</bdi>
+                {setBookmark && view.status === 'ready' && <button type="button"
+                  className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}
+                  aria-label={t(item.bookmarked ? 'Удалить закладку' : 'Добавить в закладки')}
+                  aria-disabled={writingConversation || searching || undefined}
+                  onClick={() => { if (!writingConversation && !searching) void changeBookmark(item.messageId, !item.bookmarked); }}>
+                  <Icon name="bookmark" size={16}/>
+                </button>}
                 {removeMessage && view.status === 'ready' && <button type="button" className="icon-button friends-message-remove"
                   aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')} aria-haspopup="dialog"
                   aria-disabled={writingConversation || searching || undefined}
@@ -619,6 +709,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       </section>}
       {searchDialog && <FriendsHistorySearch peerId={searchDialog.peerId} search={searchHistory}
         onClear={onClear} onClose={closeSearch} onUnavailable={close}/>}
+      {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
+        remove={setBookmark && (messageId => changeBookmark(messageId, false, true))}
+        onClear={onClear} onClose={closeBookmarks}/>}
       {removal && <Modal title={t(removal.target ? 'Удалить сообщение' : 'Очистить историю')}
         className={removal.target ? 'friends-message-removal' : 'friends-history-clearing'}
         onClose={() => { if (!writingConversation) closeRemoval(); }}

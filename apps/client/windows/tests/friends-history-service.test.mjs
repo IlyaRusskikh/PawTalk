@@ -655,6 +655,7 @@ function conversationFixture(t, onBadgeChanged) {
   const now = 100_000;
   const indexedMessageId = sequence => sequence.toString(16).padStart(64, '0');
   const deletionKey = (profileId, peerId, messageId) => 'archive-deleted:' + profileId + '.' + peerId + '.' + messageId;
+  const bookmarkPrefix = (profileId, peerId) => 'bookmark:' + profileId + '.' + peerId + '.';
   const page = t.mock.fn(async ({ profileId, peerId, cursor, limit, includeCoverage }) => {
     const mailbox = mailboxes.get(profileId + '.' + peerId);
     if (!mailbox) return { items: [item], nextCursor: cursor ? null : storageCursor };
@@ -662,7 +663,12 @@ function conversationFixture(t, onBadgeChanged) {
     const coverage = sequences.slice(0, limit);
     const result = {
       items: coverage.filter(sequence => !storageRows.has(deletionKey(profileId, peerId, indexedMessageId(sequence))))
-        .map(sequence => ({ ...item, sequence, messageId: indexedMessageId(sequence) })),
+        .map(sequence => {
+          const messageId = indexedMessageId(sequence);
+          const row = { ...item, sequence, messageId };
+          if (storageRows.has(bookmarkPrefix(profileId, peerId) + messageId)) row.bookmarked = true;
+          return row;
+        }),
       nextCursor: sequences.length > limit ? { phase: 'recent', before: String(sequences[limit - 1]).padStart(16, '0') } : null,
     };
     if (includeCoverage) result.coverage = coverage;
@@ -697,6 +703,7 @@ function conversationFixture(t, onBadgeChanged) {
           const mailbox = mailboxes.get(profileId + '.' + peerId);
           if (!mailbox?.sequences.some(sequence => indexedMessageId(sequence) === messageId)) return false;
           rows.set(key, true);
+          rows.delete(bookmarkPrefix(profileId, peerId) + messageId);
           rows.set('archive-index-deleted:' + profileId + '.' + peerId, true);
           await removalWrite();
           return true;
@@ -705,13 +712,35 @@ function conversationFixture(t, onBadgeChanged) {
           const mailbox = mailboxes.get(profileId + '.' + peerId);
           if (mailbox) {
             for (const sequence of mailbox.sequences) {
-              rows.set(deletionKey(profileId, peerId, indexedMessageId(sequence)), true);
+              const messageId = indexedMessageId(sequence);
+              rows.set(deletionKey(profileId, peerId, messageId), true);
+              rows.delete(bookmarkPrefix(profileId, peerId) + messageId);
             }
             rows.set('archive-index-deleted:' + profileId + '.' + peerId, true);
             rows.set('read:' + profileId + '.' + peerId, mailbox.head);
           }
           await clearWrite();
           if (!mayContinue()) throw Object.assign(new Error('fixture revoke'), { code: 'DM_HISTORY_CLEAR_REVOKED' });
+        },
+        async setIncomingBookmark({ profileId, peerId, messageId, bookmarked }) {
+          const mailbox = mailboxes.get(profileId + '.' + peerId);
+          if (!mailbox?.sequences.some(sequence => indexedMessageId(sequence) === messageId) ||
+              rows.has(deletionKey(profileId, peerId, messageId))) return false;
+          const key = bookmarkPrefix(profileId, peerId) + messageId;
+          if (bookmarked) rows.set(key, true);
+          else rows.delete(key);
+          return true;
+        },
+        async listIncomingBookmarks({ profileId, peerId, cursor, limit }) {
+          const prefix = bookmarkPrefix(profileId, peerId);
+          const ids = [...rows.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+            .filter(id => cursor === null || id < cursor).sort().reverse();
+          return {
+            items: ids.slice(0, limit).map(messageId => ({
+              ...item, messageId, sequence: Number.parseInt(messageId, 16), bookmarked: true,
+            })),
+            nextCursor: ids.length > limit ? ids[limit - 1] : null,
+          };
         },
         async markIncomingRead({ profileId, peerId, through }) {
           const key = 'read:' + profileId + '.' + peerId;
@@ -1278,6 +1307,57 @@ test('clearing one conversation preserves local preferences and draft authorizat
   assert.equal((await service.conversation(scope)).draft, 'draft after clear');
   await setup.setFriend(contact, null);
   assert.deepEqual(await service.clear(scope), { status: 'cleared' });
+});
+
+test('private bookmark pagination is peer-scoped and invalidates only that peer on set, delete or clear', async t => {
+  const setup = conversationFixture(t);
+  const first = setup.peer();
+  const second = setup.peer();
+  await setup.setFriend(first, 10);
+  setup.setMailbox(first.id, 27);
+  setup.setMailbox(second.id, 27);
+  const service = setup.start();
+  const opened = await service.conversation({ peerId: first.id });
+  assert.deepEqual(await service.saveConversationDraft({ peerId: first.id, token: opened.draftToken, text: 'keep draft' }),
+    { status: 'saved' });
+  const set = (peerId, sequence, bookmarked) =>
+    service.setBookmark({ peerId, messageId: setup.indexedMessageId(sequence), bookmarked });
+  const list = (peerId, cursor = null) => service.bookmarks({ peerId, cursor });
+  assert.deepEqual(await service.setBookmark({ peerId: first.id, messageId: setup.indexedMessageId(1), bookmarked: 1 }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await service.bookmarks({ peerId: first.id }), { status: 'invalid-request' });
+  for (const peerId of [first.id, second.id]) {
+    for (let sequence = 1; sequence <= 27; sequence++) {
+      assert.deepEqual(await set(peerId, sequence, true), { status: 'updated', bookmarked: true });
+    }
+  }
+  assert.deepEqual(await set(first.id, 88, true), { status: 'none' });
+  const before = await list(first.id);
+  const unaffected = await list(second.id);
+  assert.equal(before.items.length, 25);
+  assert.ok(before.items.every(row => row.bookmarked === true));
+  assert.match(before.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await list(second.id, before.nextCursor), { status: 'invalid-request' });
+  assert.deepEqual(await service.read({ peerId: first.id, cursor: before.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual((await list(first.id, before.nextCursor)).items.map(row => row.sequence), [2, 1]);
+  const timeline = await service.read({ peerId: first.id });
+  assert.equal(timeline.items[0].bookmarked, true);
+  assert.deepEqual(await set(first.id, 27, false), { status: 'updated', bookmarked: false });
+  assert.deepEqual(await list(first.id, before.nextCursor), { status: 'invalid-request' });
+  assert.equal((await list(second.id, unaffected.nextCursor)).items.length, 2);
+  assert.equal((await service.read({ peerId: first.id, cursor: timeline.nextCursor })).status, 'ready');
+  assert.equal((await service.read({ peerId: first.id })).items[0].bookmarked, undefined);
+  assert.equal((await service.friends({})).rows[0].unread, 27);
+  assert.equal((await service.resumeConversation()).draft, 'keep draft');
+  const current = await list(first.id);
+  assert.deepEqual(await service.remove({ peerId: first.id, messageId: setup.indexedMessageId(2) }), { status: 'removed' });
+  assert.deepEqual(await list(first.id, current.nextCursor), { status: 'invalid-request' });
+  assert.deepEqual(await set(first.id, 2, true), { status: 'none' });
+  assert.deepEqual(await service.clear({ peerId: first.id }), { status: 'cleared' });
+  assert.deepEqual((await list(first.id)).items, []);
+  assert.equal((await list(second.id)).items.length, 25);
+  await service.invalidate();
+  assert.deepEqual(await list(second.id, unaffected.nextCursor), { status: 'invalid-request' });
 });
 
 for (const revoke of [false, true]) {

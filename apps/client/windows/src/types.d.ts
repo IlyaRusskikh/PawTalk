@@ -7,7 +7,7 @@ type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsHistoryPage = {
   status: 'ready';
-  items: { messageId: string; text: string; sequence: number | null }[];
+  items: { messageId: string; text: string; sequence: number | null; bookmarked?: true }[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 type FriendsHistorySearchPage = {
@@ -17,6 +17,8 @@ type FriendsHistorySearchPage = {
 } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistoryRemoveResult = { status: 'removed' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistoryClearResult = { status: 'cleared' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsMessageBookmarkResult = { status: 'updated'; bookmarked: boolean }
+  | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean };
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
@@ -61,6 +63,8 @@ interface Window {
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string): Promise<FriendsHistoryRemoveResult>;
     clearFriendsHistory?(peerId: string): Promise<FriendsHistoryClearResult>;
+    setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean): Promise<FriendsMessageBookmarkResult>;
+    listFriendsMessageBookmarks?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
       filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;

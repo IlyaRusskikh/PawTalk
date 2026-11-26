@@ -115,6 +115,11 @@
 .friends-history-search .friends-history-search-links { flex-direction: row; align-items: center; gap: 8px; }
 .friends-history-search-results time { display: block; margin-block-start: 4px; color: var(--muted); font-size: 0.875em; }
 .friends-message-remove { margin-inline-start: 8px; }
+.friends-message-bookmark { margin-inline-start: 8px; }
+.friends-message-bookmark.is-bookmarked { color: var(--accent); }
+.friends-message-bookmark.is-bookmarked svg { fill: currentColor; }
+.friends-bookmark-items { display: grid; gap: 12px; padding-inline-start: 24px; }
+.friends-bookmark-items li p { margin-block-end: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .friends-message-removal-preview { margin-inline: 0; max-height: 9rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 @keyframes home-signal { from { transform: scaleY(.65); } to { transform: scaleY(1); } }
 @keyframes home-invite { from { transform: rotate(-8deg); } to { transform: rotate(8deg); } }

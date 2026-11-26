@@ -66,6 +66,14 @@ function memoryHistoryConnection(records = new Map()) {
         .map(([key]) => Number(key.slice(prefix.length))).filter(sequence => sequence > afterSequence);
       return { count: sequences.length, firstSequence: sequences.length ? Math.min(...sequences) : null };
     },
+    async listInboxBookmarks(owner, peer, before, limit) {
+      assert.ok(pending, 'bookmark list requires the transaction');
+      const prefix = 'bookmark.' + owner + '.' + peer + '.';
+      return [...pending].filter(([key]) => key.startsWith(prefix))
+        .map(([key, value]) => [key.slice(prefix.length), Buffer.from(value)])
+        .filter(([messageId]) => !before || messageId < before)
+        .sort(([left], [right]) => sortedDescending(left, right)).slice(0, limit);
+    },
     async commit() {
       assert.ok(pending);
       this.records = pending;
@@ -491,6 +499,78 @@ test('clear on an older addon rolls back staged legacy rows when it encounters a
   assert.ok(legacy.every(([key]) => connection.records.has(key)));
   assert.equal(connection.records.has(prefix + indexed.messageId), true);
   assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)), { head: 1, readThrough: 0 });
+});
+
+test('bookmarks use exact local incoming bodies, retain bounded raw order and are removed atomically with history', async t => {
+  const legacy = state(id('a'), 'legacy bookmark fixture');
+  const indexed = state(id('d'), 'indexed bookmark fixture');
+  const connection = memoryHistoryConnection(new Map([[legacyKey(profileId, peerId, legacy.messageId), legacyBody(legacy.text)]]));
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const scope = { profileId, peerId };
+  await store.transaction(tx => tx.saveIncoming(address(id('1')), indexed));
+  const mark = (messageId, bookmarked, target = scope) =>
+    store.transaction(tx => tx.setIncomingBookmark({ ...target, messageId, bookmarked }));
+  const list = (cursor = null, limit = 1) =>
+    store.transaction(tx => tx.listIncomingBookmarks({ ...scope, cursor, limit }));
+  assert.equal(await mark(indexed.messageId, true), true);
+  assert.equal(await mark(legacy.messageId, true), true);
+  assert.equal(await mark(indexed.messageId, true, { profileId, peerId: otherPeer }), false);
+  assert.equal(await mark(id('9'), true), false);
+  await assert.rejects(mark(indexed.messageId, true, { ...scope, profileId: otherProfile }), /Wrong DM unread profile/);
+  const first = await list();
+  assert.deepEqual(first, {
+    items: [{ messageId: indexed.messageId, text: indexed.text, sequence: 1, bookmarked: true }],
+    nextCursor: indexed.messageId,
+  });
+  assert.deepEqual(await list(first.nextCursor), {
+    items: [{ messageId: legacy.messageId, text: legacy.text, sequence: null, bookmarked: true }],
+    nextCursor: null,
+  });
+  const values = (await collect(store, { ...scope, limit: 3 })).items;
+  assert.equal(values.every(item => item.bookmarked === true), true);
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)), { head: 1, readThrough: 0 });
+
+  const prefix = 'bookmark.' + profileId + '.' + peerId + '.';
+  const dangling = id('f');
+  connection.records.set(prefix + dangling, Buffer.from([1]));
+  assert.deepEqual(await list(), { items: [], nextCursor: dangling });
+  assert.deepEqual(await list(dangling), first);
+  await assert.rejects(store.transaction(async tx => {
+    await tx.removeIncomingHistory({ ...scope, messageId: indexed.messageId });
+    throw new Error('synthetic interrupted bookmark removal');
+  }), /synthetic interrupted bookmark removal/);
+  assert.equal(connection.records.has(prefix + indexed.messageId), true);
+  assert.equal(await store.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId: indexed.messageId })), true);
+  assert.equal(connection.records.has(prefix + indexed.messageId), false);
+  assert.equal(await mark(indexed.messageId, true), false);
+  assert.equal(await mark(legacy.messageId, false), true);
+  assert.equal((await store.readIncomingHistory(scope)).items[0].bookmarked, undefined);
+  await mark(legacy.messageId, true);
+  await store.transaction(tx => tx.clearIncomingHistory({ ...scope, mayContinue: () => true }));
+  assert.equal(connection.records.has(prefix + legacy.messageId), false);
+  assert.deepEqual(await list(null, 5), { items: [], nextCursor: null });
+});
+
+test('an older addon can read and delete existing bookmarks but cannot create marks it cannot list', async t => {
+  const note = state(id('a'), 'older addon bookmark fixture');
+  const key = 'bookmark.' + profileId + '.' + peerId + '.' + note.messageId;
+  const connection = memoryHistoryConnection(new Map([
+    [legacyKey(profileId, peerId, note.messageId), legacyBody(note.text)],
+    [key, Buffer.from([1])],
+  ]));
+  delete connection.listInboxBookmarks;
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const scope = { profileId, peerId };
+  assert.equal((await store.readIncomingHistory(scope)).items[0].bookmarked, true);
+  await assert.rejects(store.transaction(tx => tx.setIncomingBookmark({
+    ...scope, messageId: note.messageId, bookmarked: false,
+  })), { code: 'DM_BOOKMARKS_UNAVAILABLE' });
+  await assert.rejects(store.transaction(tx => tx.listIncomingBookmarks(scope)), { code: 'DM_BOOKMARKS_UNAVAILABLE' });
+  assert.equal(connection.records.has(key), true);
+  assert.equal(await store.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId: note.messageId })), true);
+  assert.equal(connection.records.has(key), false);
 });
 test('rollback discards the history index and exact legacy text replay keeps its old row', async () => {
   const prior = state(id('a'), 'сохранённое сообщение');

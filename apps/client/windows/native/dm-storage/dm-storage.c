@@ -20,10 +20,13 @@ enum {
     inbox_history_value_length = 32,
     inbox_sequence_length = 16,
     inbox_legacy_value_limit = 64 * 1024,
+    bookmark_namespace_length = sizeof("bookmark.") - 1,
+    bookmark_prefix_length = bookmark_namespace_length + 2 * (inbox_profile_length + 1),
     path_limit = 32760,
 };
 
 enum open_mode { open_invalid, open_initialize, open_existing, open_verify };
+enum inbox_row_kind { inbox_recent, inbox_legacy, inbox_bookmark };
 
 typedef struct {
     sqlite3 *db;
@@ -61,7 +64,7 @@ static napi_value undefined(napi_env env) {
     return napi_get_undefined(env, &result) == napi_ok ? result : NULL;
 }
 
-static bool arguments(napi_env env, napi_callback_info callback, size_t expected, napi_value values[4], napi_value *receiver) {
+static bool arguments(napi_env env, napi_callback_info callback, size_t expected, napi_value *values, napi_value *receiver) {
     size_t argc = expected + 1;
     return napi_get_cb_info(env, callback, &argc, values, receiver, NULL) == napi_ok && argc == expected;
 }
@@ -346,31 +349,67 @@ static bool inbox_digits(const char *value, size_t length, bool hexadecimal) {
     return true;
 }
 
-static bool inbox_row(napi_env env, sqlite3_stmt *statement, const char *prefix, bool legacy,
-                      napi_value result, uint32_t index) {
+static bool inbox_row(napi_env env, sqlite3_stmt *statement, const char *prefix, int prefix_length,
+                      enum inbox_row_kind kind, napi_value result, uint32_t index) {
     if (sqlite3_column_type(statement, 0) != SQLITE_TEXT ||
         sqlite3_column_type(statement, 1) != SQLITE_BLOB) return false;
     const char *key = (const char *) sqlite3_column_text(statement, 0);
-    const int suffix_length = legacy ? 64 : 16;
+    const bool hexadecimal = kind != inbox_recent;
+    const int suffix_length = hexadecimal ? inbox_profile_length : inbox_sequence_length;
     const int size = sqlite3_column_bytes(statement, 1);
-    if (!key || sqlite3_column_bytes(statement, 0) != inbox_prefix_length + suffix_length ||
-        memcmp(key, prefix, inbox_prefix_length) != 0 || !inbox_digits(key + inbox_prefix_length, suffix_length, legacy) ||
-        (legacy ? size < 0 || size > inbox_legacy_value_limit : size != inbox_history_value_length)) return false;
+    if (!key || sqlite3_column_bytes(statement, 0) != prefix_length + suffix_length ||
+        memcmp(key, prefix, prefix_length) != 0 || !inbox_digits(key + prefix_length, suffix_length, hexadecimal) ||
+        (kind == inbox_recent && size != inbox_history_value_length) ||
+        (kind == inbox_legacy && (size < 0 || size > inbox_legacy_value_limit)) ||
+        (kind == inbox_bookmark && size != 1)) return false;
 
     const void *data = size == 0 ? "" : sqlite3_column_blob(statement, 1);
-    if (!data) return false;
+    if (!data || (kind == inbox_bookmark && *(const unsigned char *) data != 1)) return false;
     napi_value row, suffix, buffer;
     return napi_create_array_with_length(env, 2, &row) == napi_ok &&
-        napi_create_string_utf8(env, key + inbox_prefix_length, suffix_length, &suffix) == napi_ok &&
+        napi_create_string_utf8(env, key + prefix_length, suffix_length, &suffix) == napi_ok &&
         napi_create_buffer_copy(env, (size_t) size, data, NULL, &buffer) == napi_ok &&
         napi_set_element(env, row, 0, suffix) == napi_ok &&
         napi_set_element(env, row, 1, buffer) == napi_ok &&
         napi_set_element(env, result, index, row) == napi_ok;
 }
 
+static napi_value list_inbox_range(napi_env env, napi_value receiver, const char *prefix, int prefix_length,
+                                   const char *before, size_t before_length, int limit, enum inbox_row_kind kind) {
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+
+    char upper[bookmark_prefix_length + inbox_profile_length];
+    memcpy(upper, prefix, prefix_length);
+    if (before_length != 0) {
+        memcpy(upper + prefix_length, before, before_length);
+    } else {
+        upper[prefix_length - 1] = '/';
+    }
+
+    static const char query[] =
+        "SELECT record_key, value FROM dm_storage_records "
+        "WHERE record_key COLLATE BINARY >= ?1 AND record_key COLLATE BINARY < ?2 "
+        "ORDER BY record_key COLLATE BINARY DESC LIMIT ?3";
+    sqlite3_stmt *statement = NULL;
+    napi_value result;
+    if (napi_create_array(env, &result) != napi_ok) return database_error(env);
+    int rc = prepare_record(handle->db, query, prefix, prefix_length, &statement);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(statement, 2, upper, prefix_length + (int) before_length, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(statement, 3, limit);
+    if (rc == SQLITE_OK) {
+        uint32_t index = 0;
+        while ((rc = sqlite3_step(statement)) == SQLITE_ROW) {
+            if (!inbox_row(env, statement, prefix, prefix_length, kind, result, index++)) break;
+        }
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK || rc != SQLITE_DONE) return database_error(env);
+    return result;
+}
+
 static napi_value list_inbox(napi_env env, napi_callback_info callback) {
     napi_value values[4], receiver;
-    char prefix[record_key_limit + 1], before[65];
+    char prefix[record_key_limit + 1], before[inbox_profile_length + 1];
     int prefix_length;
     size_t before_length, copied;
     double limit;
@@ -383,40 +422,13 @@ static napi_value list_inbox(napi_env env, napi_callback_info callback) {
     const bool legacy = memcmp(prefix, "message.", inbox_namespace_length) == 0;
     if ((!legacy && memcmp(prefix, "history.", inbox_namespace_length) != 0) ||
         napi_get_value_string_utf8(env, values[1], NULL, 0, &before_length) != napi_ok ||
-        (before_length != 0 && before_length != (size_t) (legacy ? 64 : 16)) ||
+        (before_length != 0 && before_length != (size_t) (legacy ? inbox_profile_length : inbox_sequence_length)) ||
         napi_get_value_string_utf8(env, values[1], before, sizeof(before), &copied) != napi_ok ||
         copied != before_length || !inbox_digits(before, before_length, legacy) ||
         napi_get_value_double(env, values[2], &limit) != napi_ok || !(limit >= 1 && limit <= inbox_page_limit) ||
         limit != (int) limit) return invalid(env);
-    storage_handle *handle = unwrap(env, receiver);
-    if (!in_transaction(handle)) return invalid_state(env);
-
-    char upper[inbox_prefix_length + 64];
-    memcpy(upper, prefix, inbox_prefix_length);
-    if (before_length != 0) {
-        memcpy(upper + inbox_prefix_length, before, before_length);
-    } else {
-        upper[inbox_prefix_length - 1] = '/';
-    }
-
-    static const char query[] =
-        "SELECT record_key, value FROM dm_storage_records "
-        "WHERE record_key COLLATE BINARY >= ?1 AND record_key COLLATE BINARY < ?2 "
-        "ORDER BY record_key COLLATE BINARY DESC LIMIT ?3";
-    sqlite3_stmt *statement = NULL;
-    napi_value result;
-    if (napi_create_array(env, &result) != napi_ok) return database_error(env);
-    int rc = prepare_record(handle->db, query, prefix, inbox_prefix_length, &statement);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_text(statement, 2, upper, inbox_prefix_length + (int) before_length, SQLITE_TRANSIENT);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_int(statement, 3, (int) limit);
-    if (rc == SQLITE_OK) {
-        uint32_t index = 0;
-        while ((rc = sqlite3_step(statement)) == SQLITE_ROW) {
-            if (!inbox_row(env, statement, prefix, legacy, result, index++)) break;
-        }
-    }
-    if (sqlite3_finalize(statement) != SQLITE_OK || rc != SQLITE_DONE) return database_error(env);
-    return result;
+    return list_inbox_range(env, receiver, prefix, prefix_length, before, before_length, (int) limit,
+        legacy ? inbox_legacy : inbox_recent);
 }
 
 static bool profile_component(napi_env env, napi_value value, char encoded[inbox_profile_length + 1],
@@ -426,6 +438,29 @@ static bool profile_component(napi_env env, napi_value value, char encoded[inbox
         (*length == inbox_profile_length || (allow_empty && *length == 0)) &&
         napi_get_value_string_utf8(env, value, encoded, inbox_profile_length + 1, &copied) == napi_ok &&
         copied == *length && inbox_digits(encoded, copied, true);
+}
+
+static napi_value list_inbox_bookmarks(napi_env env, napi_callback_info callback) {
+    napi_value values[5], receiver;
+    char owner[inbox_profile_length + 1], peer[inbox_profile_length + 1], before[inbox_profile_length + 1];
+    size_t length, before_length;
+    double limit;
+    if (!arguments(env, callback, 4, values, &receiver) ||
+        !profile_component(env, values[0], owner, &length, false) ||
+        !profile_component(env, values[1], peer, &length, false) ||
+        memcmp(owner, peer, inbox_profile_length) == 0 ||
+        !profile_component(env, values[2], before, &before_length, true) ||
+        napi_get_value_double(env, values[3], &limit) != napi_ok || !(limit >= 1 && limit <= inbox_page_limit) ||
+        limit != (int) limit) return invalid(env);
+
+    char prefix[bookmark_prefix_length];
+    const int peer_offset = bookmark_namespace_length + inbox_profile_length + 1;
+    memcpy(prefix, "bookmark.", bookmark_namespace_length);
+    memcpy(prefix + bookmark_namespace_length, owner, inbox_profile_length);
+    prefix[peer_offset - 1] = '.';
+    memcpy(prefix + peer_offset, peer, inbox_profile_length);
+    prefix[bookmark_prefix_length - 1] = '.';
+    return list_inbox_range(env, receiver, prefix, sizeof(prefix), before, before_length, (int) limit, inbox_bookmark);
 }
 
 static napi_value count_incoming_unread(napi_env env, napi_callback_info callback) {
@@ -756,6 +791,7 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
         { .utf8name = "rollback", .method = rollback },
         { .utf8name = "get", .method = get },
         { .utf8name = "listInbox", .method = list_inbox },
+        { .utf8name = "listInboxBookmarks", .method = list_inbox_bookmarks },
         { .utf8name = "countIncomingUnread", .method = count_incoming_unread },
         { .utf8name = "listInboxPeers", .method = list_inbox_peers },
         { .utf8name = "listFriendsPairPeers", .method = list_friends_pair_peers },
