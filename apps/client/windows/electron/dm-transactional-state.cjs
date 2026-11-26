@@ -2,6 +2,7 @@
 
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
+const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 
 const activeStore = new AsyncLocalStorage();
 const ownedConnections = new WeakSet();
@@ -9,6 +10,7 @@ const maxTextBytes = 64 * 1024;
 const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const historyPageLimit = 40;
+const historyClearBatchSize = 25;
 const maxDateMs = 8_640_000_000_000_000;
 const hexId = /^[a-f0-9]{64}$/;
 
@@ -131,6 +133,12 @@ function openTransaction(connection, profileId) {
     return { head, readThrough };
   }
 
+  async function writeReadThrough(history, through) {
+    const record = Buffer.alloc(8);
+    record.writeBigUInt64BE(BigInt(through));
+    await connection.put(history.readThrough, record, false);
+  }
+
   async function readSequence(key) {
     const record = await read(key, 8, 8);
     return record === null ? 0 : sequenceNumber(record.readBigUInt64BE());
@@ -159,6 +167,25 @@ function openTransaction(connection, profileId) {
       previous = key;
     }
     return rows;
+  }
+
+  async function removeHistoryBody(history, messageId, content) {
+    const deletedKey = history.deleted + messageId;
+    const deleted = await read(deletedKey, 32, 32);
+    if (content === null) return { removed: deleted !== null, indexed: false };
+    if (deleted !== null) throw new Error('Conflicting DM logical message');
+    const order = await readSequence(history.order + messageId);
+    if (order > 0) {
+      if (typeof connection.countIncomingUnread !== 'function') {
+        throw Object.assign(new Error('DM indexed deletion unavailable'), { code: 'DM_HISTORY_REMOVE_UNAVAILABLE' });
+      }
+      const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
+      if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
+    }
+    await connection.put(deletedKey, contentDigest(content), true);
+    await connection.remove(history.legacy + messageId);
+    await connection.remove(history.receivedAt + messageId);
+    return { removed: true, indexed: order > 0 };
   }
 
   const operations = {
@@ -286,26 +313,46 @@ function openTransaction(connection, profileId) {
     },
     removeIncomingHistory({ profileId: owner, peerId, messageId }) {
       const history = unreadKeys(owner, peerId);
-      const logical = logicalMessageKey({ recipientProfileId: owner, senderProfileId: peerId }, messageId);
+      const logical = history.legacy + identifier(messageId);
       return run(async () => {
-        const deletedKey = history.deleted + messageId;
-        const deleted = await read(deletedKey, 32, 32);
         const content = await read(logical, maxTextBytes);
-        if (content === null) return deleted !== null;
-        if (deleted !== null) throw new Error('Conflicting DM logical message');
-        const order = await readSequence(history.order + messageId);
-        if (order > 0) {
-          if (typeof connection.countIncomingUnread !== 'function') {
-            throw Object.assign(new Error('DM indexed deletion unavailable'), { code: 'DM_HISTORY_REMOVE_UNAVAILABLE' });
-          }
-          const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
-          if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
+        const { removed, indexed } = await removeHistoryBody(history, messageId, content);
+        if (indexed) await connection.put(history.indexedDeletion, Buffer.from([1]), false);
+        return removed;
+      });
+    },
+    clearIncomingHistory({ profileId: owner, peerId, mayContinue }) {
+      const history = unreadKeys(owner, peerId);
+      if (!hasInboxHistory) {
+        throw Object.assign(new Error('DM history clear unavailable'), { code: 'DM_HISTORY_REMOVE_UNAVAILABLE' });
+      }
+      if (typeof mayContinue !== 'function') throw new TypeError('DM history clear permission check required');
+      function ensurePermission() {
+        if (mayContinue() !== true) {
+          throw Object.assign(new Error('DM history clear revoked'), { code: 'DM_HISTORY_CLEAR_REVOKED' });
         }
-        await connection.put(deletedKey, contentDigest(content), true);
-        await connection.remove(logical);
-        await connection.remove(history.receivedAt + messageId);
-        if (order > 0) await connection.put(history.indexedDeletion, Buffer.from([1]), false);
-        return true;
+      }
+      return run(async () => {
+        let before = '';
+        let indexedDeletion = false;
+        for (;;) {
+          ensurePermission();
+          const rows = await list(history.legacy, before, historyClearBatchSize, false);
+          ensurePermission();
+          if (!rows.length) break;
+          for (const [messageId, content] of rows) {
+            const { indexed } = await removeHistoryBody(history, messageId, content);
+            if (indexed) indexedDeletion = true;
+          }
+          before = rows.at(-1)[0];
+          await yieldToEventLoop();
+        }
+        if (indexedDeletion) await connection.put(history.indexedDeletion, Buffer.from([1]), false);
+        if (typeof connection.countIncomingUnread === 'function') {
+          const { head, readThrough } = await readInboxProgress(history);
+          if (head > readThrough) await writeReadThrough(history, head);
+        }
+        ensurePermission();
       });
     },
     readIncomingUnread({ profileId: owner, peerId }) {
@@ -347,11 +394,7 @@ function openTransaction(connection, profileId) {
       return run(async () => {
         const { head, readThrough } = await readInboxProgress(history);
         if (through > head) throw new Error('DM read progress exceeds history');
-        if (through > readThrough) {
-          const record = Buffer.alloc(8);
-          record.writeBigUInt64BE(BigInt(through));
-          await connection.put(history.readThrough, record, false);
-        }
+        if (through > readThrough) await writeReadThrough(history, through);
       });
     },
     listIncomingConversations({ profileId: owner, cursor = null, limit = 25 }) {

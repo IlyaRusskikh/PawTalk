@@ -250,6 +250,8 @@ Search in Paw checks the active profile’s saved incoming messages, including o
 
 You can remove an individual incoming message from this device’s history, including from the archive. The encrypted inbox retains a digest so duplicate delivery can be recognized after removal. Removed messages are skipped in history and search and omitted from unread counts. The action applies to the local profile on this device.
 
+Clear history applies the same rule to all saved incoming messages in the selected conversation, including archived conversations. One transaction removes the history and clears its unread count while preserving the draft. A new message received after the transaction appears normally.
+
 The history search can be narrowed by sender ID, local received dates or the presence of an HTTP or HTTPS link in the text. Date ranges use the device’s calendar. The client records the local received time when a new incoming message is committed. Older messages without that time remain searchable without a date filter.
 
 The Paw badge adds unread direct messages and active incoming friend requests. The Requests tab shows only incoming requests. The main process refreshes these counts from protected local storage in small batches. Opening the window and marking a conversation as read trigger a refresh. On Windows, unread direct messages also contribute to the existing taskbar badge. Private counts clear when the window loses protected access. Community notifications retain their existing count and behavior.

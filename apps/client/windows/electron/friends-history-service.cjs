@@ -76,6 +76,13 @@ function readRemoveRequest(request) {
   return { peerId: request.peerId, messageId: request.messageId, cursor: null };
 }
 
+function readClearRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request) ||
+      Reflect.ownKeys(request).length !== 1 || !Object.hasOwn(request, 'peerId') ||
+      typeof request.peerId !== 'string' || !profilePattern.test(request.peerId)) return null;
+  return { peerId: request.peerId, cursor: null };
+}
+
 function readLastConversation(record) {
   if (!Buffer.isBuffer(record) || record.length !== lastConversationSize ||
       record[0] !== lastConversationVersion) return null;
@@ -248,16 +255,23 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
-  function removeHistory(store, profileId, request, epoch) {
+  function changeHistory(store, profileId, request, epoch, clear) {
     const { peerId, messageId } = request;
     if (peerId === profileId) return { status: 'invalid-request' };
     return store.transaction(async tx => {
       if (!allowed(epoch)) return { status: 'locked' };
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
-      const removed = await tx.removeIncomingHistory({ profileId, peerId, messageId });
+      let status;
+      if (clear) {
+        await tx.clearIncomingHistory({ profileId, peerId, mayContinue: () => allowed(epoch) });
+        status = 'cleared';
+      } else {
+        const removed = await tx.removeIncomingHistory({ profileId, peerId, messageId });
+        status = removed ? 'removed' : 'none';
+      }
       await verifyBeforeCommit(profileId, epoch);
-      return { status: removed ? 'removed' : 'none' };
+      return { status };
     });
   }
 
@@ -380,7 +394,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const resume = operation === 'resume';
       const conversation = operation === 'conversation' || resume;
       const search = operation === 'search';
-      const removal = operation === 'remove';
+      const removal = operation === 'remove' || operation === 'clear';
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
       let page;
@@ -398,8 +412,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           return { status: 'updated', alias: request.alias };
         });
       } else if (removal) {
-        page = await removeHistory(current.store, profileId, request, epoch);
-        if (page.status === 'removed') {
+        page = await changeHistory(current.store, profileId, request, epoch, operation === 'clear');
+        if (page.status === 'removed' || page.status === 'cleared') {
           for (const [token, item] of cursors) {
             if (item.operation === 'conversation' || item.operation === 'read' || item.operation === 'list') cursors.delete(token);
           }
@@ -490,7 +504,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
-      if (epoch !== revision || !foreground() || error?.code === 'FRIENDS_UPDATE_REVOKED') return revokedStatus(epoch);
+      if (epoch !== revision || !foreground() ||
+          error?.code === 'FRIENDS_UPDATE_REVOKED' || error?.code === 'DM_HISTORY_CLEAR_REVOKED') return revokedStatus(epoch);
       if (operation === 'badge-store') return { status: 'unavailable' };
       if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE' || error?.code === 'DM_HISTORY_REMOVE_UNAVAILABLE') {
         return { status: 'unavailable' };
@@ -508,6 +523,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'draft') request = readDraftRequest(input);
     else if (operation === 'search') request = readSearchRequest(input);
     else if (operation === 'remove') request = readRemoveRequest(input);
+    else if (operation === 'clear') request = readClearRequest(input);
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
     } else if (operation !== 'mark') request = readRequest(input, operation);
@@ -538,6 +554,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return (active?.operation === 'badge-store' && operation !== 'badge-store') ||
       (active?.operation === 'friends' && operation === 'requests') ||
       (active?.operation === 'search' && operation !== 'search') ||
+      (active?.operation === 'clear' && operation !== 'clear') ||
       active?.operation === 'draft' || Boolean(pendingDraft);
   }
 
@@ -561,7 +578,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function startRead(request, epoch, operation) {
     if (active) return Promise.resolve({ status: 'busy' });
     const task = readPage(request, epoch, operation).then(result => {
-      if (onBadgeChanged && (result.status === 'marked' || result.status === 'initialized' || result.status === 'removed')) {
+      if (onBadgeChanged && ['marked', 'initialized', 'removed', 'cleared'].includes(result.status)) {
         void Promise.resolve().then(() => onBadgeChanged()).catch(() => {});
       }
       return result;
@@ -601,6 +618,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     read: input => read(input, 'read'),
     search: input => read(input, 'search'),
     remove: input => read(input, 'remove'),
+    clear: input => read(input, 'clear'),
     list: input => read(input, 'list'),
     conversation: input => read(input, 'conversation'),
     resumeConversation: () => read(undefined, 'resume'),
@@ -630,6 +648,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-history-read', 'read', 1],
     ['friends-history-search', 'search', 1],
     ['friends-history-remove', 'remove', 1],
+    ['friends-history-clear', 'clear', 1],
     ['friends-conversations-list', 'list', 1],
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],
@@ -648,7 +667,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed'].includes(result.status) && !mayReply()) {
+      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared']
+        .includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }
       return result;

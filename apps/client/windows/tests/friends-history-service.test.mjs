@@ -647,6 +647,7 @@ function conversationFixture(t, onBadgeChanged) {
   const draftWrite = t.mock.fn(async () => {});
   const hiddenWrite = t.mock.fn(async () => {});
   const removalWrite = t.mock.fn(async () => {});
+  const clearWrite = t.mock.fn(async () => {});
   const scanPairs = t.mock.fn(async () => {});
   const activityRead = t.mock.fn(async ({ profileId }) => {
     return [...mailboxes].filter(([key]) => key.startsWith(profileId + '.')).reduce((total, [, value]) => total + value.head, 0);
@@ -699,6 +700,18 @@ function conversationFixture(t, onBadgeChanged) {
           rows.set('archive-index-deleted:' + profileId + '.' + peerId, true);
           await removalWrite();
           return true;
+        },
+        async clearIncomingHistory({ profileId, peerId, mayContinue }) {
+          const mailbox = mailboxes.get(profileId + '.' + peerId);
+          if (mailbox) {
+            for (const sequence of mailbox.sequences) {
+              rows.set(deletionKey(profileId, peerId, indexedMessageId(sequence)), true);
+            }
+            rows.set('archive-index-deleted:' + profileId + '.' + peerId, true);
+            rows.set('read:' + profileId + '.' + peerId, mailbox.head);
+          }
+          await clearWrite();
+          if (!mayContinue()) throw Object.assign(new Error('fixture revoke'), { code: 'DM_HISTORY_CLEAR_REVOKED' });
         },
         async markIncomingRead({ profileId, peerId, through }) {
           const key = 'read:' + profileId + '.' + peerId;
@@ -768,7 +781,7 @@ function conversationFixture(t, onBadgeChanged) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite,
+    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite,
     scanPairs, activityRead, openStore, store, indexedMessageId,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
@@ -1228,6 +1241,74 @@ test('a former friend’s retained archive can be removed idempotently and a sta
     setup.setForeground(true);
     assert.deepEqual((await service.read(request)).items.map(row => row.sequence), [1]);
   });
+
+test('clearing one conversation preserves local preferences and draft authorization while invalidating old history views', async t => {
+  const changed = t.mock.fn();
+  const setup = conversationFixture(t, changed);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 10);
+  await setup.setFriend(other, 10);
+  setup.setMailbox(contact.id, 27);
+  setup.setMailbox(other.id, 1);
+  const service = setup.start();
+  const scope = { peerId: contact.id };
+  const first = await service.conversation(scope);
+  const tail = await service.conversation({ ...scope, cursor: first.nextCursor });
+  const found = await service.search({ ...scope, query: 'fixture', cursor: null });
+  assert.match(tail.readToken, /^[a-f0-9]{32}$/);
+  assert.match(found.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.setContactFavorite({ ...scope, favorite: true }), { status: 'updated', favorite: true });
+  assert.deepEqual(await service.setContactHidden({ ...scope, hidden: true }), { status: 'updated', hidden: true });
+  assert.deepEqual(await service.clear({ ...scope, profileId }), { status: 'invalid-request' });
+  assert.deepEqual(await service.clear(scope), { status: 'cleared' });
+  assert.equal(changed.mock.callCount(), 1);
+  assert.deepEqual(await service.conversation({ ...scope, cursor: first.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.search({ ...scope, query: 'fixture', cursor: found.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.markConversationRead(tail.readToken), { status: 'invalid-request' });
+  assert.deepEqual(await service.saveConversationDraft({ ...scope, token: first.draftToken, text: 'draft after clear' }),
+    { status: 'saved' });
+  assert.deepEqual((await service.read(scope)).items, []);
+  assert.deepEqual((await service.search({ ...scope, query: 'fixture', cursor: null })).items, []);
+  assert.deepEqual((await service.friends({ hiddenOnly: true })).rows, [{ ...scope, favorite: true, hidden: true }]);
+  assert.deepEqual((await service.read({ peerId: other.id })).items.map(row => row.sequence), [1]);
+  assert.deepEqual(await service.readBadgeSnapshot(() => true), {
+    unreadMessages: 1, incomingRequests: 0, expiresAtMs: null, activityRevision: 28,
+  });
+  assert.equal((await service.conversation(scope)).draft, 'draft after clear');
+  await setup.setFriend(contact, null);
+  assert.deepEqual(await service.clear(scope), { status: 'cleared' });
+});
+
+for (const revoke of [false, true]) {
+  test(`archive navigation waits for clear and ${revoke ? 'rejects its revoked epoch' : 'observes the cleared state'}`,
+    { timeout: 3000 }, async t => {
+      const setup = conversationFixture(t);
+      const contact = setup.peer();
+      await setup.setFriend(contact, 10);
+      setup.setMailbox(contact.id, 2);
+      const service = setup.start();
+      const scope = { peerId: contact.id };
+      const staged = Promise.withResolvers();
+      const released = Promise.withResolvers();
+      setup.clearWrite.mock.mockImplementationOnce(async () => {
+        staged.resolve();
+        await released.promise;
+      });
+      const clearing = service.clear(scope);
+      await staged.promise;
+      let settled = false;
+      const navigation = service.read(scope).then(result => { settled = true; return result; });
+      await Promise.resolve();
+      assert.equal(settled, false);
+      const invalidated = revoke ? service.invalidate() : undefined;
+      released.resolve();
+      assert.deepEqual(await clearing, { status: revoke ? 'locked' : 'cleared' });
+      assert.deepEqual(await navigation, revoke ? { status: 'locked' } : { status: 'ready', items: [], nextCursor: null });
+      await invalidated;
+      if (revoke) assert.equal((await service.read(scope)).items.length, 2);
+    });
+}
 
 test('the private badge activity revision is rechecked before returning a snapshot', async t => {
   const setup = conversationFixture(t);

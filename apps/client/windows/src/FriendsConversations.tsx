@@ -19,6 +19,7 @@ export type FriendsHistoryAccess = {
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
+  clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -40,7 +41,10 @@ type HistoryView = Page & {
 type View = ListView | HistoryView;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
-type Removal = { messageId: string; text: string; status: 'confirm' | 'removing' | 'refreshing' | 'error' };
+type Removal = {
+  target: { messageId: string; text: string } | null;
+  status: 'confirm' | 'removing' | 'refreshing' | 'error';
+};
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
 
 function listView(status: Page['status']): ListView {
@@ -64,7 +68,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 }
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search,
-  removeMessage, initialize, onClear, contacts, runConversationOperation }: FriendsHistoryAccess & {
+  removeMessage, clearHistory, initialize, onClear, contacts, runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
@@ -410,9 +414,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRemoval(null);
   }
 
+  function confirmRemoval(trigger: HTMLButtonElement, target: Removal['target']) {
+    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    removalTrigger.current = trigger;
+    setRemoval({ target, status: 'confirm' });
+  }
+
   async function removeFromHistory() {
-    if (!removeMessage || !removal || !view || view.kind === 'list' || view.status !== 'ready' ||
+    if (!removal || !view || view.kind === 'list' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const target = removal.target;
+    if (target ? !removeMessage : !clearHistory) return;
     pending.current = true;
     writeInFlight.current = true;
     const current = ++request.current;
@@ -422,19 +434,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRemoval({ ...removal, status: 'removing' });
     try {
       await runConversationOperation(async () => {
-        const result = await removeMessage(view.peerId, removal.messageId);
+        const result = target ? await removeMessage?.(view.peerId, target.messageId) : await clearHistory?.(view.peerId);
         if (!mayDisplay()) return;
-        if (result.status === 'locked' || result.status === 'identity-required') {
+        if (result?.status === 'locked' || result?.status === 'identity-required') {
           close();
           return;
         }
-        if (result.status !== 'removed' && result.status !== 'none') {
+        if (result?.status !== 'removed' && result?.status !== 'cleared' && result?.status !== 'none') {
           setRemoval({ ...removal, status: 'error' });
           return;
         }
-        refreshed = { ...view, cursor: null, readToken: undefined, items: view.items.filter(item => item.messageId !== removal.messageId) };
+        const items = target ? view.items.filter(item => item.messageId !== target.messageId) : [];
+        refreshed = { ...view, cursor: null, readToken: undefined, items };
         setView({ ...refreshed, status: 'loading' });
-        setRemoval({ ...removal, text: '', status: 'refreshing' });
+        setRemoval({ target: target && { ...target, text: '' }, status: 'refreshing' });
         const confirmedPage = view.kind === 'conversation' ? await open?.(view.peerId, null) : undefined;
         const page = view.kind === 'conversation' ? confirmedPage : await read(view.peerId, null);
         if (!mayDisplay()) return;
@@ -505,6 +518,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.kind !== 'list' && view.status === 'ready' && search &&
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openSearch(event.currentTarget, view.peerId)}>{t('Поиск в диалоге')}</Button>}
+          {view.kind !== 'list' && view.status === 'ready' && clearHistory &&
+            (view.items.length > 0 || view.cursor !== null) &&
+            <Button type="button" className="friends-history-clear" aria-haspopup="dialog"
+              aria-disabled={writingConversation || searching || undefined}
+              onClick={event => confirmRemoval(event.currentTarget, null)}>{t('Очистить историю')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setFavorite &&
             <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void togglePreference('favorite')}>
               {t(view.favorite ? 'Убрать из избранного' : 'Добавить в избранное')}
@@ -541,11 +559,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 <bdi dir="auto">{item.text}</bdi>
                 {removeMessage && view.status === 'ready' && <button type="button" className="icon-button friends-message-remove"
                   aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')} aria-haspopup="dialog"
-                  aria-disabled={writingConversation || searching || undefined} onClick={event => {
-                    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
-                    removalTrigger.current = event.currentTarget;
-                    setRemoval({ messageId: item.messageId, text: item.text, status: 'confirm' });
-                  }}><Icon name="trash" size={16}/></button>}
+                  aria-disabled={writingConversation || searching || undefined}
+                  onClick={event => confirmRemoval(event.currentTarget, { messageId: item.messageId, text: item.text })}>
+                  <Icon name="trash" size={16}/>
+                </button>}
               </li>;
             })}
           </ol>}
@@ -602,17 +619,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       </section>}
       {searchDialog && <FriendsHistorySearch peerId={searchDialog.peerId} search={searchHistory}
         onClear={onClear} onClose={closeSearch} onUnavailable={close}/>}
-      {removal && <Modal title={t('Удалить сообщение')} className="friends-message-removal"
+      {removal && <Modal title={t(removal.target ? 'Удалить сообщение' : 'Очистить историю')}
+        className={removal.target ? 'friends-message-removal' : 'friends-history-clearing'}
         onClose={() => { if (!writingConversation) closeRemoval(); }}
-        error={removal.status === 'error' ? t('Не удалось удалить сообщение. Попробуйте ещё раз.') : undefined}>
+        error={removal.status === 'error' ? t(removal.target ? 'Не удалось удалить сообщение. Попробуйте ещё раз.' :
+          'Не удалось очистить историю. Попробуйте ещё раз.') : undefined}>
         {removal.status === 'refreshing' ? <p role="status">{t('Загружаем историю…')}</p> : <>
-          <p>{t('Сообщение будет удалено только из истории на этом устройстве.')}</p>
-          <blockquote className="friends-message-removal-preview" dir="auto">{removal.text}</blockquote>
+          <p>{t(removal.target ? 'Сообщение будет удалено только из истории на этом устройстве.' :
+            'История диалога будет удалена только на этом устройстве.')}</p>
+          {removal.target && <blockquote className="friends-message-removal-preview" dir="auto">{removal.target.text}</blockquote>}
         </>}
         <div className="modal-actions">
           <Button autoFocus type="button" disabled={writingConversation} onClick={closeRemoval}>{t('Отмена')}</Button>
           <Button variant="danger" type="button" disabled={writingConversation}
-            onClick={() => void removeFromHistory()}>{t('Удалить')}</Button>
+            onClick={() => void removeFromHistory()}>{t(removal.target ? 'Удалить' : 'Очистить историю')}</Button>
         </div>
       </Modal>}
     </div>

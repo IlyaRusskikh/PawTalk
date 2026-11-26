@@ -382,6 +382,116 @@ test('rolling back an indexed deletion leaves the body, receipt and unread progr
   assert.deepEqual((await store.transaction(tx => tx.getIncoming(sender))).receipt, receipt);
 });
 
+test('clearing all local incoming history is atomic across bounded batches and leaves a later queued receive', async t => {
+  const messageId = number => number.toString(16).padStart(64, '0');
+  const oldBody = 'legacy clear fixture';
+  const legacy = Array.from({ length: 29 }, (_, index) => [
+    legacyKey(profileId, peerId, messageId(100 + index)), legacyBody(oldBody),
+  ]);
+  const otherOwner = legacyKey(otherProfile, peerId, id('f'));
+  const draftKey = 'state.friends-conversation-draft.' + profileId + '.' + peerId;
+  const connection = memoryHistoryConnection(new Map([...legacy, [otherOwner, legacyBody('other owner')], [draftKey, Buffer.from('draft')]]));
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const scope = { profileId, peerId };
+  const indexedAddress = index => address(messageId(index + 400));
+  const indexedBody = index => state(messageId(index + 200), 'indexed clear fixture ' + index);
+  const otherAddress = { ...address(id('a')), senderProfileId: otherPeer };
+  await store.transaction(async tx => {
+    for (let index = 0; index < 31; index++) await tx.saveIncoming(indexedAddress(index), indexedBody(index));
+    await tx.saveIncoming(otherAddress, state(id('b'), 'other peer'));
+  });
+  const clear = target => store.transaction(tx => tx.clearIncomingHistory({ ...target, mayContinue: () => true }));
+  await assert.rejects(clear({ ...scope, profileId: otherProfile }), /Wrong DM unread profile/i);
+  const batchStarted = Promise.withResolvers();
+  const prefix = legacyKey(profileId, peerId, '');
+  const list = connection.listInbox;
+  connection.listInbox = function (currentPrefix, before, limit) {
+    if (currentPrefix === prefix && before === '' && limit === 25) batchStarted.resolve();
+    return list.call(this, currentPrefix, before, limit);
+  };
+  const clearing = clear(scope);
+  await batchStarted.promise;
+  const fresh = state(id('c'), 'received after clear');
+  const receiving = store.transaction(tx => tx.saveIncoming(address(id('d')), fresh));
+  await clearing;
+  await receiving;
+
+  const batches = connection.scans.filter(scan => scan.prefix === prefix && scan.limit === 25);
+  assert.equal(batches.length, 4, 'three data batches and a terminating empty batch');
+  assert.ok(batches.slice(1).every(batch => /^[a-f0-9]{64}$/.test(batch.before)));
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)),
+    { head: 32, readThrough: 31, unread: 1, firstUnread: 32 });
+  assert.deepEqual((await collect(store, { ...scope, limit: 4 })).items.map(row => row.messageId), [fresh.messageId]);
+  assert.deepEqual((await collect(store, { ...scope, peerId: otherPeer, limit: 4 })).items.map(row => row.messageId), [id('b')]);
+  assert.equal(connection.records.has(otherOwner), true);
+  assert.equal(connection.records.has(draftKey), true);
+  assert.deepEqual((await store.transaction(tx => tx.getIncoming(indexedAddress(0)))).receipt, receipt);
+  await store.transaction(async tx => {
+    await tx.saveIncoming(address(id('e'), id('f')), indexedBody(0));
+    await tx.saveIncoming(address(id('f'), id('f')), state(messageId(100), oldBody));
+  });
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)),
+    { head: 32, readThrough: 31, unread: 1, firstUnread: 32 });
+  assert.equal(await store.transaction(tx => tx.readInboxActivityHead({ profileId })), 33);
+  assert.equal(connection.records.has(legacyKey(profileId, peerId, messageId(100))), false);
+
+  await clear(scope);
+  await clear(scope);
+  assert.deepEqual((await collect(store, { ...scope, limit: 4 })).items, []);
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)),
+    { head: 32, readThrough: 32, unread: 0, firstUnread: null });
+});
+
+test('permission loss between clear batches rolls back already staged deletions', async t => {
+  const prefix = legacyKey(profileId, peerId, '');
+  const records = new Map(Array.from({ length: 29 }, (_, index) => [
+    prefix + index.toString(16).padStart(64, '0'), legacyBody('cancelled clear fixture'),
+  ]));
+  const connection = memoryHistoryConnection(records);
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  let permit = true;
+  let staged = 0;
+  const remove = connection.remove;
+  connection.remove = function (key) {
+    if (key.startsWith(prefix) && ++staged === 25) setImmediate(() => { permit = false; });
+    return remove.call(this, key);
+  };
+  const scope = { profileId, peerId };
+  await assert.rejects(store.transaction(tx => tx.clearIncomingHistory({ ...scope, mayContinue: () => permit })),
+    { code: 'DM_HISTORY_CLEAR_REVOKED' });
+  assert.equal(staged, 25);
+  assert.equal(connection.scans.filter(scan => scan.prefix === prefix).length, 1);
+  assert.equal(connection.records.size, records.size);
+  assert.ok([...records.keys()].every(key => connection.records.has(key)));
+});
+
+test('clear on an older addon rolls back staged legacy rows when it encounters an indexed body', async t => {
+  const prefix = legacyKey(profileId, peerId, '');
+  const legacy = Array.from({ length: 26 }, (_, index) => [
+    prefix + (index + 1).toString(16).padStart(64, '0'), legacyBody('legacy clear fixture'),
+  ]);
+  const connection = memoryHistoryConnection(new Map(legacy));
+  delete connection.countIncomingUnread;
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const indexed = state(id('0'), 'indexed clear fixture');
+  await store.transaction(tx => tx.saveIncoming(address(id('a')), indexed));
+  let staged = 0;
+  const remove = connection.remove;
+  connection.remove = function (key) {
+    if (key.startsWith(prefix)) staged++;
+    return remove.call(this, key);
+  };
+  const scope = { profileId, peerId };
+  await assert.rejects(store.transaction(tx => tx.clearIncomingHistory({ ...scope, mayContinue: () => true })),
+    { code: 'DM_HISTORY_REMOVE_UNAVAILABLE' });
+  assert.equal(staged, legacy.length);
+  assert.ok(legacy.every(([key]) => connection.records.has(key)));
+  assert.equal(connection.records.has(prefix + indexed.messageId), true);
+  assert.deepEqual(await store.transaction(tx => tx.readIncomingUnread(scope)), { head: 1, readThrough: 0 });
+});
 test('rollback discards the history index and exact legacy text replay keeps its old row', async () => {
   const prior = state(id('a'), 'сохранённое сообщение');
   const key = legacyKey(profileId, peerId, prior.messageId);

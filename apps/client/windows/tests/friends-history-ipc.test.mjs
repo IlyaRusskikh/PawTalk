@@ -6,6 +6,7 @@ const { registerFriendsHistoryIPC } = historyService;
 const channel = 'friends-history-read';
 const searchChannel = 'friends-history-search';
 const removeChannel = 'friends-history-remove';
+const clearChannel = 'friends-history-clear';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
@@ -30,6 +31,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const reads = [];
   const searches = [];
   const removals = [];
+  const clears = [];
   const lists = [];
   const directories = [];
   const conversations = [];
@@ -108,15 +110,22 @@ function fixture(read = async () => page, mayReply = () => true) {
         removals.push(args);
         return { status: 'removed' };
       },
+      async clear(...args) {
+        clears.push(args);
+        return { status: 'cleared' };
+      },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, listChannel, openChannel, resumeChannel, markChannel, draftChannel,
-    contactsChannel, aliasChannel, favoriteChannel, hiddenChannel, requestsChannel, initializeChannel]);
+  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, listChannel, openChannel,
+    resumeChannel, markChannel, draftChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
+    requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, searches, removals, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests, hiddenRequests,
+    event, reads, searches, removals, clears, lists, starts, checks, denied, directories, conversations,
+    aliasRequests, favoriteRequests, hiddenRequests,
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
+    clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
@@ -162,6 +171,19 @@ test('local removal IPC accepts one request and guards completion against foregr
   allowed = false;
   assert.deepEqual(await remove(input), { status: 'locked' });
   assert.deepEqual(removals, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('local clearing IPC accepts one request and guards completion against foreground revocation', async () => {
+  let allowed = true;
+  const { clear, clears, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId };
+  assert.deepEqual(await clear(), { status: 'invalid-request' });
+  assert.deepEqual(await clear(input, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await clear(input), { status: 'cleared' });
+  allowed = false;
+  assert.deepEqual(await clear(input), { status: 'locked' });
+  assert.deepEqual(clears, [[input], [input]]);
   assert.deepEqual(checks, Array(6).fill(true));
 });
 

@@ -1103,6 +1103,98 @@ async function run() {
   await delay(70);
   check(opens.length === staleRemoveOpen + 1 && !removalDialog() && !shown('Synthetic late removal'),
     'A late removal rebound to the cleared view');
+
+  const clearCalls = [];
+  window.desktop.clearFriendsHistory = (...args) => deferred(clearCalls, args);
+  const clearHistoryLabel = 'Очистить историю';
+  const clearingDialog = () => profile()?.querySelector('dialog.friends-history-clearing[open]');
+  const clearDialogButton = label => [...(clearingDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === label && !control.disabled);
+  async function confirmClear(index, targetPeer) {
+    (await until(() => clearDialogButton(clearHistoryLabel), 'Missing clear history confirmation')).click();
+    return request(clearCalls, index, [targetPeer]);
+  }
+  const clearedPage = (targetPeer, draftToken) => ({
+    status:'ready', peerId:targetPeer, items:[], nextCursor:null,
+    ...(draftToken ? { draft:'Stored clear fixture draft', draftToken } : {}),
+  });
+  const richHistory = (targetPeer, caption) => ({
+    status:'ready', peerId:targetPeer, items:[history('e', caption).items[0], history('f', 'Second local clear fixture message').items[0]],
+    nextCursor:'fixture-clear-older-page',
+    draft:'Stored clear fixture draft', draftToken:'fixture-clear-draft',
+  });
+
+  await enterFriends([{ peerId }]);
+  const clearOpen = opens.length;
+  await click(peerId);
+  const firstHistory = richHistory(peerId, 'Synthetic confirmed whole-history item');
+  (await request(opens, clearOpen, [peerId, null])).resolve(firstHistory);
+  const clearTrigger = await until(() => button(clearHistoryLabel), 'Confirmed history lacked a clear action');
+  clearTrigger.click();
+  const cancelClear = await until(() => clearDialogButton('Отмена'), 'Clear confirmation lacked explicit cancel');
+  check(clearingDialog().textContent.includes('История диалога будет удалена только на этом устройстве.') &&
+    clearCalls.length === 0, 'Opening confirmation performed clear or omitted local-only scope');
+  cancelClear.click();
+  await until(() => !clearingDialog() && document.activeElement === clearTrigger, 'Cancel clear did not restore opener focus');
+  check(shown(firstHistory.items[0].text) && shown(firstHistory.items[1].text), 'Cancel cleared history');
+
+  const localDraft = 'Unsaved text preserved through whole-history clear';
+  const clearDraftSaves = draftSaves.length;
+  editDraft(localDraft);
+  (await request(draftSaves, clearDraftSaves, [peerId, localDraft, 'fixture-clear-draft'])).resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось сохранить черновик.'), 'Could not prepare unsaved draft before clear');
+  clearTrigger.click();
+  (await confirmClear(0, peerId)).resolve({ status:'unavailable' });
+  await until(() => clearingDialog()?.textContent.includes('Не удалось очистить историю. Попробуйте ещё раз.'),
+    'Unavailable clear lost the confirmation or failed to offer retry');
+  check(shown(firstHistory.items[0].text) && exactDraft(localDraft) && opens.length === clearOpen + 1,
+    'Failed local clear changed message history or attempted refresh');
+  (await confirmClear(1, peerId)).resolve({ status:'cleared' });
+  (await request(opens, clearOpen + 1, [peerId, null])).resolve(clearedPage(peerId, 'fixture-clear-draft-new-token'));
+  await until(() => !clearingDialog() && shown('Сохранённых входящих сообщений пока нет.') &&
+    !shown(firstHistory.items[0].text) && !shown(firstHistory.items[1].text) &&
+    document.activeElement?.textContent === 'Входящие сообщения', 'Whole clear did not refresh confirmed history from page one');
+  check(exactDraft(localDraft) && draftSaves.length === clearDraftSaves + 1 && !unreadBoundary() && !button(clearHistoryLabel),
+    'Successful clear reset the draft, retained old unread state, or offered redundant clear');
+  await click(labels.retry);
+  (await request(draftSaves, clearDraftSaves + 1, [peerId, localDraft, 'fixture-clear-draft-new-token'])).resolve({ status:'saved' });
+  await until(savedDraft, 'Unsaved input could not retry after clear renewed the draft token');
+  const clearedSearch = await showSearch(peerSearchLabel);
+  (await requestSearch(firstHistory.items[0].text, peerId)).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'Search did not show an empty result after local history clear');
+  await closeSearch(clearedSearch);
+
+  await enterFriends([]);
+  const wholeArchiveList = lists.length;
+  const wholeArchiveRead = reads.length;
+  await openPeers(wholeArchiveList, [secondPeer]);
+  await click(secondPeer);
+  const formerHistory = richHistory(secondPeer, 'Synthetic former history to clear');
+  (await request(reads, wholeArchiveRead, [secondPeer, null])).resolve(formerHistory);
+  await click(clearHistoryLabel);
+  (await confirmClear(2, secondPeer)).resolve({ status:'cleared' });
+  (await request(reads, wholeArchiveRead + 1, [secondPeer, null])).resolve(clearedPage(secondPeer));
+  await until(() => !clearingDialog() && !shown(formerHistory.items[0].text) &&
+    shown('Сохранённых входящих сообщений пока нет.'), 'Former-friend archive did not clear and refresh from page one');
+  check(!draftEditor() && !button(clearHistoryLabel), 'Cleared former history offered a live-only composer or repeated action');
+
+  for (const trigger of [
+    () => window.dispatchEvent(new Event('blur')),
+    () => { for (const listener of listeners) listener(); },
+  ]) {
+    await enterFriends([{ peerId }]);
+    const staleClearOpen = opens.length;
+    await click(peerId);
+    (await request(opens, staleClearOpen, [peerId, null])).resolve(firstHistory);
+    await click(clearHistoryLabel);
+    const withheld = await confirmClear(clearCalls.length, peerId);
+    trigger();
+    await until(() => !clearingDialog() && !draftEditor() && !shown(firstHistory.items[0].text), 'Revocation kept a clear dialog or private data');
+    withheld.resolve({ status:'cleared' });
+    await delay(70);
+    check(opens.length === staleClearOpen + 1 && !clearingDialog() && !shown(firstHistory.items[0].text),
+      'Late clear response refreshed a revoked history');
+  }
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');
