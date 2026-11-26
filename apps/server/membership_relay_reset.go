@@ -27,6 +27,7 @@ var relayOptionalMailboxTables = []string{
 	relayDeviceMailboxRouteTable,
 	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
+	relaypolicy.SignalPreKeyPublicationTable,
 	relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
 	relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable,
 }
@@ -35,6 +36,7 @@ var relayResetTables = []string{
 	relayDeviceMailboxRouteTable,
 	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
+	relaypolicy.SignalPreKeyPublicationTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
 	relayDeviceMailboxReleasedTable,
@@ -55,6 +57,7 @@ var relayScopedResetTables = []string{
 	relayDeviceMailboxRouteTable,
 	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
+	relaypolicy.SignalPreKeyPublicationTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
 	relayDeviceMailboxReleasedTable,

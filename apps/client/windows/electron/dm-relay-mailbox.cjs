@@ -2,6 +2,7 @@
 
 const https = require('node:https');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
+const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 
 const endpoint = '/api/dm/v1/mailbox';
 const maxCiphertextBytes = 256 * 1024;
@@ -396,6 +397,14 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const { rosterHead, signalPublicKey, signature } = proof;
       await serial(() => ({ op: 'publishIdentity', rosterHead, signalPublicKey, signature }),
         acknowledgementFrom, maxSignalIdentityBytes);
+    },
+    async publishSignalPreKey(input, { signal: operationSignal, beforeSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      const proof = parseFriendsSignalPreKeyProof(input);
+      if (!proof || !claimFields.every(field => proof[field] === selected[field])
+        || (beforeSend !== undefined && typeof beforeSend !== 'function')) throw mailboxError('INVALID');
+      await serial(() => ({ op: 'publishPreKey', proof }), acknowledgementFrom,
+        maxControlBytes, beforeSend, operationSignal);
     },
     async fetchSignalIdentity(input, beforeSend) {
       if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');

@@ -39,6 +39,9 @@ func (fixture relayResetTestFixture) seedOldAuthority(t *testing.T, communityPro
 		if err := seedRelayAuthorityFriendRequest(ctx, tx, fixture.relaySessionTestFixture); err != nil {
 			return err
 		}
+		if err := seedRelayAuthoritySignalPreKey(ctx, tx, fixture.relaySessionTestFixture); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_friend_request_publications
 			(relay_id, generation_id, requester_id, request_id, broker_sequence) VALUES (?, ?, ?, 'request', 41)`,
 			fixture.scope.RelayID, fixture.scope.GenerationID, strings.Repeat("e", 64)); err != nil {
@@ -80,6 +83,7 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 		{"relay_admission_grants", 2}, {"relay_community_memberships", 1}, {"relay_membership_revocations", 1},
 		{"relay_friend_codes", 1}, {"relay_friend_code_uses", 1}, {"relay_friend_request_reservations", 1},
 		{"relay_friend_request_publications", 1}, {"relay_session_rosters", 1},
+		{relaypolicy.SignalPreKeyPublicationTable, 1},
 	} {
 		if !retained {
 			tc.count = 0

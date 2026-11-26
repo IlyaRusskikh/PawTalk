@@ -123,6 +123,19 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.SignalPreKeyPublicationTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"ordinary-signal-prekeys", `
+			SELECT json_array(profile_id,device_id,roster_head,grant_id,ec_prekey_id,pq_prekey_id,expires_at_ms,proof)
+			FROM main.relay_signal_prekey_publications WHERE relay_id=? AND generation_id=?
+			ORDER BY profile_id,device_id,ec_prekey_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

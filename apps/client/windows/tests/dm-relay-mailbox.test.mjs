@@ -311,6 +311,74 @@ test('friend code revocation closes the mailbox on a false or ambiguous acknowle
   }
 });
 
+function ordinaryPreKeyProof() {
+  const ecPublic = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]).toString('base64url');
+  const pqPublic = Buffer.concat([Buffer.of(8), Buffer.alloc(1568, 7)]).toString('base64url');
+  return {
+    version: 1, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
+    deviceId: hexId('4'), rosterHead: hexId('5'), expiresAtMs: 1_800_000_003_000,
+    registrationId: 17, signalPublicKey: ecPublic, signedPreKeyId: 3, signedPreKeyPublic: ecPublic,
+    signedPreKeySignature: signature, ecPreKeyId: 4, ecPreKeyPublic: ecPublic, pqPreKeyId: 5,
+    pqPreKeyPublic: pqPublic, pqPreKeySignature: signature, classification: 'ordinary', signature,
+  };
+}
+
+test('ordinary prekey publication uses the pinned recipient session and snapshots the proof before the guard', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'publishPreKey') return false;
+    reply(response, 200, { ok: true });
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  const proof = ordinaryPreKeyProof();
+  const aborted = new AbortController();
+  await assert.rejects(mailbox.publishSignalPreKey(proof, {
+    signal: aborted.signal,
+    async beforeSend() { aborted.abort(); },
+  }), closed);
+  await assert.rejects(mailbox.publishSignalPreKey(proof, {
+    beforeSend() { throw new Error('local guard stopped publication'); },
+  }), /local guard stopped publication/);
+  await mailbox.publishSignalPreKey(proof, {
+    async beforeSend() { proof.ecPreKeyId++; },
+  });
+  assert.deepEqual(relay.seen.slice(2), [{ op: 'publishPreKey', proof: ordinaryPreKeyProof() }]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('ordinary prekey publication refuses a mismatched scope or claim before sending', async t => {
+  const proof = ordinaryPreKeyProof();
+  const sender = await fixture(t, undefined, undefined, { scopes: 1 });
+  await assert.rejects((await sender.open()).publishSignalPreKey(proof), denied);
+  assert.equal(sender.seen.length, 2);
+
+  const recipient = await fixture(t, undefined, undefined, { scopes: 2 });
+  const mailbox = await recipient.open();
+  for (const field of ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead']) {
+    await assert.rejects(mailbox.publishSignalPreKey({ ...proof, [field]: hexId('f') }), invalid);
+  }
+  for (const unexpected of [
+    { ...proof, classification: 'last-resort' },
+    { ...proof, pqPreKeyPublic: proof.pqPreKeyPublic + 'A' },
+    { ...proof, extra: true },
+  ]) {
+    await assert.rejects(mailbox.publishSignalPreKey(unexpected), invalid);
+  }
+  await assert.rejects(mailbox.publishSignalPreKey(proof, { beforeSend: true }), invalid);
+  assert.equal(recipient.seen.length, 2);
+});
+
+test('ordinary prekey publication closes the mailbox on a malformed acknowledgement', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'publishPreKey') return false;
+    reply(response, 200, { ok: true, extra: false });
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.publishSignalPreKey(ordinaryPreKeyProof()), protocol);
+  await assert.rejects(mailbox.publishSignalPreKey(ordinaryPreKeyProof()), closed);
+});
+
 test('pending friend requests use one authenticated connection and follow an empty continuation', async t => {
   const cursor = hexId('b');
   const first = { ...friendReference, expiresAtMs: friendRequest.expiresAtMs };

@@ -154,7 +154,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 				if request.Successor != prepared {
 					return relayHostObservationResponse{}, errors.New("test Manager received an unprepared checkpoint")
 				}
-				if len(transitions) == 7 {
+				if len(transitions) == 9 {
 					return relayHostObservationResponse{}, errors.New("test Manager cannot finalize the second issuance")
 				}
 				head = prepared
@@ -173,6 +173,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		authorize: authorizeStoredRelayDirectRoute,
 	}
 	if friendRequest {
+		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 		mailbox.friendRequests = &relayFriendRequestPolicy{
 			limits: mailbox.limits, maxTTL: time.Minute,
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 7 * 24 * time.Hour},
@@ -257,21 +258,24 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
 	if friendRequest {
-		want := []string{relayHostPrepare, relayHostFinalize, relayHostPrepare, relayHostFinalize, relayHostPrepare, relayHostFinalize, relayHostPrepare}
+		want := []string{relayHostPrepare, relayHostFinalize, relayHostPrepare, relayHostFinalize,
+			relayHostPrepare, relayHostFinalize, relayHostPrepare, relayHostFinalize, relayHostPrepare}
 		if !slices.Equal(transitions, want) || !runtime.authorityUncertain || prepared.Revision != head.Revision+1 {
-			t.Fatalf("expected finalized issuance, first use and revocation, then an uncertain issuance: %v", transitions)
+			t.Fatalf("expected finalized issuance, first use, revocation and prekey publication, then uncertain issuance: %v", transitions)
 		}
-		var codes, revoked, uses, reserved, published, direct int
+		var codes, revoked, uses, reserved, published, direct, preKeys int
 		err := fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_codes),
 			(SELECT count(*) FROM relay_friend_codes WHERE revoked_at_ms IS NOT NULL),
 			(SELECT count(*) FROM relay_friend_code_uses),
 			(SELECT count(*) FROM relay_friend_request_reservations),
 			(SELECT count(*) FROM relay_friend_request_publications),
-			(SELECT count(*) FROM relay_device_mailbox)`).Scan(&codes, &revoked, &uses, &reserved, &published, &direct)
-		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || broker.gets != 2 {
-			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d reads=%d err=%v",
-				codes, revoked, uses, reserved, published, direct, broker.gets, err)
+			(SELECT count(*) FROM relay_device_mailbox),
+			(SELECT count(*) FROM relay_signal_prekey_publications WHERE grant_id=? AND device_id=? AND ec_prekey_id=2 AND pq_prekey_id=3)`,
+			recipientGrantID, recipientProof.Approval.WriterDevice).Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys)
+		if err != nil || codes != 2 || revoked != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || broker.gets != 2 {
+			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d reads=%d err=%v",
+				codes, revoked, uses, reserved, published, direct, preKeys, broker.gets, err)
 		}
 		return
 	}

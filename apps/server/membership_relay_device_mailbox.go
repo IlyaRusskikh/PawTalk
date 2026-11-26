@@ -38,6 +38,7 @@ type relayDeviceMailbox struct {
 	maxTTL         time.Duration // trusted operator policy
 	authorize      authorizeRelayDirectRoute
 	friendRequests *relayFriendRequestPolicy
+	signalPreKeys  *relaySignalPreKeyPolicy
 }
 
 type relayDeviceSubmission struct {

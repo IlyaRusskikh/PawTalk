@@ -219,11 +219,24 @@ func seedRelayAuthorityFriendRequest(ctx context.Context, tx *sql.Tx, fixture *r
 	return err
 }
 
+func seedRelayAuthoritySignalPreKey(ctx context.Context, tx *sql.Tx, fixture *relaySessionTestFixture) error {
+	inserted, err := relaypolicy.RecordSignalPreKey(ctx, tx, fixture.scope, fixture.now, relaypolicy.SignalPreKeyPublication{
+		ProfileID: fixture.claim.ProfileID, DeviceID: fixture.claim.DeviceID, RosterHead: fixture.claim.RosterHead,
+		GrantID: "issuer-grant", ECPreKeyID: 1, PQPreKeyID: 2,
+		ExpiresAtMS: fixture.now.Add(time.Minute).UnixMilli(), Proof: `{"fixture":"checkpoint-only"}`,
+	}, 8, 4)
+	if err != nil || !inserted {
+		return fmt.Errorf("seed authority publication: inserted=%t, err=%v", inserted, err)
+	}
+	return nil
+}
+
 func TestRelayAuthorityDatabaseRejectsChangesBehindCheckpoint(t *testing.T) {
 	for _, tc := range []struct{ name, update string }{
 		{"grant", "UPDATE relay_admission_grants SET expires_at_ms = expires_at_ms - 1"},
 		{"roster", "UPDATE relay_session_rosters SET quarantined = 1"},
 		{"consumed use", "UPDATE relay_friend_code_uses SET expires_at_ms = expires_at_ms - 1"},
+		{"missing prekey publication", "DELETE FROM relay_signal_prekey_publications"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newRelayRosterTestFixture(t)
@@ -234,6 +247,9 @@ func TestRelayAuthorityDatabaseRejectsChangesBehindCheckpoint(t *testing.T) {
 			ctx := t.Context()
 			mutation := func(ctx context.Context, tx *sql.Tx) error {
 				if err := seedRelayAuthorityFriendRequest(ctx, tx, fixture); err != nil {
+					return err
+				}
+				if err := seedRelayAuthoritySignalPreKey(ctx, tx, fixture); err != nil {
 					return err
 				}
 				decision, err := observeRelayRoster(ctx, tx, fixture.scope, roster.profileID, fixture.now, 15*time.Minute, 4, proof,

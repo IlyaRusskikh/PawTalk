@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -77,7 +78,8 @@ func newRelayResetWorkerTestFixture(t *testing.T) (string, *resetHandshakeTestHo
 	key := newTestMemberSigner(10).device
 	session := &relaySessionTestFixture{store: store, now: time.Now().Truncate(time.Millisecond), key: key,
 		scope: relaypolicy.FriendCodeScope{RelayID: strings.Repeat("1", 64), GenerationID: strings.Repeat("2", 64)},
-		claim: relaySessionClaim{ProfileID: strings.Repeat("a", 64)}}
+		claim: relaySessionClaim{ProfileID: strings.Repeat("a", 64),
+			DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)), RosterHead: strings.Repeat("d", 64)}}
 	tx := session.tx(t)
 	defer tx.Rollback()
 	if err := relaypolicy.EnsureSchema(t.Context(), tx); err != nil {

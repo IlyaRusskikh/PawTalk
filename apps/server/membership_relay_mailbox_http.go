@@ -56,6 +56,7 @@ type relayMailboxHTTPRequest struct {
 	digest                               string
 	cursor                               *string
 	signalPublicKey                      string
+	preKeyProof                          json.RawMessage
 	requestID, friendCode, codeID        string
 }
 
@@ -67,7 +68,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
-		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID,
+		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -108,6 +109,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "requestId"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
+	case "publishPreKey":
+		expected = []string{"proof"}
 	case "publishIdentity":
 		expected = []string{"rosterHead", "signalPublicKey", "signature"}
 	case "fetch", "getIdentity":
@@ -273,6 +276,15 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}
 		return mailbox.discoverFriendRequests(ctx, binding, credential, after,
 			replyMailboxPage[relaypolicy.FriendRequestInboxKey, relayPendingFriendRequest](&handler.friendCursors, scope, controller, reply))
+	}
+	if request.op == "publishPreKey" {
+		proof, err := readRelaySignalPreKeyProof(request.preKeyProof)
+		if err != nil {
+			return err
+		}
+		return mailbox.publishSignalPreKey(ctx, binding, credential, proof, func(handoff context.Context) error {
+			return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
+		})
 	}
 	if request.op == "publishIdentity" {
 		if err := mailbox.publishSignalIdentity(ctx, binding, credential, request.rosterHead, request.signalPublicKey, request.signature); err != nil {
