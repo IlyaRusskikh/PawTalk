@@ -269,6 +269,28 @@ function openTransaction(connection, profileId) {
         else if (!existing.equals(receipt)) throw new Error('Conflicting DM delivery state');
       });
     },
+    listFriendsPairPeers(owner, before, limit) {
+      if (profileId === null || identifier(owner) !== profileId) throw new Error('Wrong DM Friends profile');
+      if (typeof connection.listFriendsPairPeers !== 'function') {
+        throw Object.assign(new Error('DM Friends directory unavailable'), { code: 'DM_FRIENDS_DIRECTORY_UNAVAILABLE' });
+      }
+      if (before !== '') identifier(before);
+      if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit + 1) {
+        throw new Error('Invalid DM Friends directory page size');
+      }
+      return run(async () => {
+        const peers = await connection.listFriendsPairPeers(owner, before, limit);
+        if (!Array.isArray(peers) || peers.length > limit) throw new Error('Invalid DM Friends pair page');
+        let previous = before;
+        for (const peer of peers) {
+          if (identifier(peer) === owner || (previous && peer >= previous)) {
+            throw new Error('Invalid DM Friends pair order');
+          }
+          previous = peer;
+        }
+        return peers;
+      });
+    },
     getState(namespace, key) {
       const record = stateKey(namespace, key);
       return run(async () => {

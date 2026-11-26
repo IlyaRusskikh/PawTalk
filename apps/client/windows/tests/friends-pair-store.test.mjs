@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import friendsStore from '../electron/friends-pair-store.cjs';
+import historyService from '../electron/friends-history-service.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
@@ -25,6 +26,7 @@ function fixture(t) {
   const insert = sqlite.prepare('INSERT INTO records VALUES (?, ?)');
   const put = sqlite.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   const remove = sqlite.prepare('DELETE FROM records WHERE key = ?');
+  const listPairs = sqlite.prepare('SELECT key FROM records WHERE key > ? AND key < ? ORDER BY key DESC LIMIT ?');
   const writes = [];
   const storage = new DMTransactionalState({
     begin() { sqlite.exec('BEGIN IMMEDIATE'); },
@@ -33,6 +35,10 @@ function fixture(t) {
     get(key) {
       const row = select.get(key);
       return row ? Buffer.from(row.value) : null;
+    },
+    listFriendsPairPeers(owner, before, limit) {
+      const prefix = 'state.friends-pair.' + owner + '.';
+      return listPairs.all(prefix, prefix + (before || 'g'), limit).map(({ key }) => key.slice(prefix.length));
     },
     put(key, value, insertOnly) {
       (insertOnly ? insert : put).run(key, value);
@@ -187,4 +193,82 @@ test('a declined request cannot be made pending again through direct CAS', async
   } };
   await assert.rejects(setup.compareAndSet(declined, reopened), { code: 'FRIENDS_PAIR_INVALID' });
   assert.deepEqual(await setup.read(), declined);
+});
+
+test('directory scans only canonical pairs and pages past closed or expired state without exposing pair proofs', async t => {
+  const setup = fixture(t);
+  const peers = Array.from({ length: 5 }, identity).sort((a, b) => a.id < b.id ? 1 : -1);
+  const [blocked, expired, accepted, incoming, outgoing] = peers;
+  const localId = setup.local.id;
+  const expiry = now + 60_000;
+
+  function apply(peer, previous, event, nowMs = now) {
+    const result = applyFriendshipEvent({
+      localProfileId: localId, peerProfileId: peer.id, previous, event, nowMs,
+      policy: 'community-members', maximumRequests: 8,
+    });
+    assert.ok(result.nextState, result.decision);
+    return result.nextState;
+  }
+  for (const [index, peer] of peers.entries()) {
+    const sent = peer === outgoing;
+    let pair = apply(peer, null, {
+      kind: 'request', actorProfileId: sent ? localId : peer.id, proofKind: 'targeted-friend-code',
+      request: {
+        requestId: String(index + 1).repeat(64), requestDigest: 'e'.repeat(64),
+        senderProfileId: sent ? localId : peer.id, recipientProfileId: sent ? peer.id : localId,
+        issuedAtMs: now - 10, expiresAtMs: peer === expired ? now + 1 : expiry,
+      },
+    });
+    const initial = { peerRoot: peer.root, peerTrust: 'tofu', pair };
+    assert.equal(await setup.store.compareAndSetPair(localId, peer.id, null, initial), true);
+    const { requestId, requestDigest } = pair.requests[0];
+    if (peer === blocked) pair = apply(peer, pair, { kind: 'block', actorProfileId: localId, expectedRevision: pair.revision }, now + 1);
+    if (peer === accepted) pair = apply(peer, pair, { kind: 'accept', actorProfileId: localId, requestId, requestDigest }, now + 1);
+    if (pair !== initial.pair) assert.equal(await setup.store.compareAndSetPair(localId, peer.id, initial, { ...initial, pair }), true);
+  }
+  await setup.storage.transaction(tx => tx.insertState('friends-pair', setup.other.id + '.' + blocked.id, Buffer.from('{}')));
+  const options = { kind: 'requests', nowMs: now + 2, limit: 2 };
+  const first = await setup.store.listDirectory(options);
+  assert.deepEqual(first, { rows: [], nextCursor: expired.id });
+  const second = await setup.store.listDirectory({ ...options, cursor: first.nextCursor });
+  assert.deepEqual(second, {
+    rows: [{ peerId: incoming.id, direction: 'incoming', expiresAtMs: expiry }], nextCursor: incoming.id,
+  });
+  assert.deepEqual(await setup.store.listDirectory({ ...options, cursor: second.nextCursor }), {
+    rows: [{ peerId: outgoing.id, direction: 'outgoing', expiresAtMs: expiry }], nextCursor: null,
+  });
+  assert.deepEqual(await setup.store.listDirectory({ ...options, kind: 'friends', limit: 5 }),
+    { rows: [{ peerId: accepted.id }], nextCursor: null });
+  assert.deepEqual(await setup.store.listDirectory({ ...options, limit: 5, nowMs: expiry }), { rows: [], nextCursor: null });
+  assert.deepEqual(await setup.store.listDirectory({ ...options, kind: 'friends', limit: 5, nowMs: now - 1 }),
+    { rows: [], nextCursor: null });
+
+  const { createFriendsHistoryService } = historyService;
+  let allowed = true;
+  const service = createFriendsHistoryService({
+    readIdentity: async () => ({ profileId: localId }), openStore: async () => setup.storage,
+    mayRead: () => allowed, now: () => now + 2,
+  });
+  t.after(() => service.close());
+  assert.deepEqual(await service.friends({ cursor: null }),
+    { status: 'ready', rows: [{ peerId: accepted.id }], nextCursor: null });
+  assert.deepEqual(await service.requests({ cursor: null }), {
+    status: 'ready', rows: [
+      { peerId: incoming.id, direction: 'incoming', expiresAtMs: expiry },
+      { peerId: outgoing.id, direction: 'outgoing', expiresAtMs: expiry },
+    ], nextCursor: null,
+  });
+  for (const peer of Array.from({ length: 21 }, identity)) {
+    const pair = apply(peer, null, { kind: 'block', actorProfileId: localId, expectedRevision: 0 });
+    assert.equal(await setup.store.compareAndSetPair(localId, peer.id, null, { peerRoot: peer.root, peerTrust: 'tofu', pair }), true);
+  }
+  const { nextCursor } = await service.requests({ cursor: null });
+  assert.match(nextCursor, /^[0-9a-f]{32}$/);
+  assert.deepEqual(await service.friends({ cursor: nextCursor }), { status: 'invalid-request' });
+  assert.equal((await service.requests({ cursor: nextCursor })).status, 'ready');
+  await service.invalidate();
+  assert.deepEqual(await service.requests({ cursor: nextCursor }), { status: 'invalid-request' });
+  allowed = false;
+  assert.deepEqual(await service.requests({ cursor: null }), { status: 'locked' });
 });

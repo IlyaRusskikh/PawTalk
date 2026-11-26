@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
+import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardDialog } from './FriendsContactCardDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
@@ -16,6 +17,11 @@ function storageUnavailable(error: unknown) {
 type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
   history?: FriendsHistoryAccess;
+  directory?: {
+    contacts: NonNullable<NonNullable<Window['desktop']>['listFriendsContacts']>;
+    requests: NonNullable<NonNullable<Window['desktop']>['listFriendsRequests']>;
+    onClear(callback: () => void): () => void;
+  };
   create(): Promise<PublicFriendsIdentity>;
   copy?(profileId: string): Promise<void>;
   copyContactCard?(profileId: string): Promise<void>;
@@ -24,11 +30,13 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
-    listFriendsConversations, readFriendsHistory, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
+    listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity, copy: copyChatText,
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
+      directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
+        ? { contacts: listFriendsContacts, requests: listFriendsRequests, onClear: onFriendsHistoryCleared } : undefined,
       history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
         ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage, onClear: onFriendsHistoryCleared } : undefined,
     }
@@ -38,9 +46,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
 type CopyTarget = 'id' | 'card';
 type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
 
-export type FriendsPage = 'friends' | 'profile';
+export type FriendsPage = 'friends' | 'requests' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, page, headingRef, onCreated }: FriendsProfileAccess & {
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, directory, page, headingRef, onCreated }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   onCreated(): void;
@@ -113,8 +121,10 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     }
   }
 
+  const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' : 'Друзья';
+
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
-    <h1 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t(page === 'profile' ? 'Личный профиль PawTalk' : 'Друзья')}</h1>
+    <h1 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t(title)}</h1>
     <div className="form-fields">
       {state.status === 'loading' && <p role="status">{t('Загружаем личный профиль…')}</p>}
       {(state.status === 'load-error' || state.status === 'create-error') &&
@@ -164,6 +174,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
+    {state.status === 'ready' && page !== 'profile' && directory && <FriendsDirectory
+      key={state.profileId + ':' + page} kind={page}
+      list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}/>}
     {state.status === 'ready' && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}

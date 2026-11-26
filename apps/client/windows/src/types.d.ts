@@ -12,6 +12,9 @@ type FriendsHistoryPage = {
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsDirectoryRow = { peerId: string } | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
+type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
+  | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
@@ -27,6 +30,8 @@ interface Window {
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
+    listFriendsContacts?(cursor?: string | null): Promise<FriendsDirectoryPage>;
+    listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     initializeFriendsStorage?(): Promise<FriendsStorageInitialization>;
     onFriendsHistoryCleared?(callback: () => void): () => void;
     onMembershipServerEvent?(callback:(event:import('./membership').ServerEvent)=>void):()=>void;

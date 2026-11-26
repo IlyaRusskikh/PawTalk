@@ -212,6 +212,8 @@ A separate protected operation lists the peer IDs with locally saved incoming me
 
 In the Paw personal space, Friends opens first and provides access to local incoming conversations by peer. The view uses full peer IDs and loads pages on demand. Closing the view, receiving invalidation from main, hiding or blurring the window clears displayed pages and discards pending replies. The user explicitly reopens the view.
 
+The Friends page reads confirmed relationships and Requests reads active incoming and outgoing requests from canonical protected pair records. Both lists share the foreground history gate and the active Friends profile. A cursor belongs to one list and is cleared with the foreground session. A page can omit closed, blocked or expired entries and still offer another page. The renderer receives the peer profile ID and, for requests, direction and expiry. The lists provide local read access. Request actions and delivery still require their authenticated send path.
+
 For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
 
 ### Linux Manager DM Relay overview

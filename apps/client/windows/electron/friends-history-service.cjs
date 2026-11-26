@@ -1,19 +1,23 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
 const pageSize = 25;
+// Pair snapshots can be up to 1 MiB each. Keep directory decode work bounded separately.
+const directoryScanSize = 12;
 const maxCursors = 128;
 
-function readRequest(request, conversations) {
+function readRequest(request, operation) {
+  const addressed = operation === 'read';
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
-      Object.keys(request).some(key => key !== 'cursor' && (conversations || key !== 'peerId'))) return null;
-  if (!conversations && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
+      Object.keys(request).some(key => key !== 'cursor' && (!addressed || key !== 'peerId'))) return null;
+  if (addressed && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
   const cursor = request.cursor === undefined ? null : request.cursor;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
-  return { peerId: conversations ? null : request.peerId, cursor };
+  return { peerId: addressed ? request.peerId : null, cursor };
 }
 
 function projectPage(page) {
@@ -54,7 +58,7 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead }) {
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now }) {
   const cursors = new Map();
   let revision = 0;
   let current;
@@ -118,7 +122,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch)) return revokedStatus();
       }
       const seek = request.cursor === null ? null : cursors.get(request.cursor);
-      if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.peerId !== request.peerId)) {
+      if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation || seek.peerId !== request.peerId)) {
         return { status: 'invalid-request' };
       }
 
@@ -144,30 +148,42 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
       }
       if (operation === 'initialize') return { status: 'initialized' };
-      const options = { profileId, cursor: seek?.cursor ?? null, limit: pageSize };
-      const page = request.peerId === null
-        ? await current.store.listIncomingConversations(options)
-        : await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
+      const directory = operation === 'friends' || operation === 'requests';
+      const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
+      const readAt = directory ? now() : null;
+      const page = directory
+        ? await new FriendsPairStore({ storage: current.store, localProfileId: profileId })
+          .listDirectory({ ...options, kind: operation, nowMs: readAt })
+        : operation === 'list'
+          ? await current.store.listIncomingConversations(options)
+          : await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
       if (!allowed(epoch)) return revokedStatus();
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
-      const { payload, cursor } = request.peerId === null ? projectConversations(page) : projectPage(page);
+      const replyAt = directory ? now() : null;
+      if (directory && (!Number.isSafeInteger(replyAt) || replyAt < readAt)) return { status: 'unavailable' };
+      const projection = directory
+        ? { payload: { rows: operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt) : page.rows },
+          cursor: page.nextCursor }
+        : operation === 'list' ? projectConversations(page) : projectPage(page);
+      const { payload, cursor } = projection;
       let nextCursor = null;
       if (cursor !== null) {
         nextCursor = randomBytes(16).toString('hex');
-        cursors.set(nextCursor, { cursor, profileId, peerId: request.peerId });
+        cursors.set(nextCursor, { cursor, profileId, peerId: request.peerId, operation });
         if (cursors.size > maxCursors) cursors.delete(cursors.keys().next().value);
       }
       return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
       if (epoch !== revision || !foreground()) return revokedStatus();
+      if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE') return { status: 'unavailable' };
       void revoke();
       return { status: error?.code === 'DM_STORAGE_UNINITIALIZED' ? 'storage-uninitialized' : 'unavailable' };
     }
   }
 
   function read(input, operation) {
-    const request = operation === 'initialize' ? { peerId: null, cursor: null } : readRequest(input, operation === 'list');
+    const request = operation === 'initialize' ? { peerId: null, cursor: null } : readRequest(input, operation);
     if (!request) return Promise.resolve({ status: 'invalid-request' });
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
     if (active) return Promise.resolve({ status: 'busy' });
@@ -179,6 +195,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   return Object.freeze({
     read: input => read(input, 'read'),
     list: input => read(input, 'list'),
+    friends: input => read(input, 'friends'),
+    requests: input => read(input, 'requests'),
     initialize: () => read(undefined, 'initialize'),
     guardReply() {
       const epoch = revision;
@@ -196,6 +214,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
   for (const [channel, method, arity] of [
     ['friends-history-read', 'read', 1],
     ['friends-conversations-list', 'list', 1],
+    ['friends-contacts-list', 'friends', 1],
+    ['friends-requests-list', 'requests', 1],
     ['friends-storage-initialize', 'initialize', 0],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {

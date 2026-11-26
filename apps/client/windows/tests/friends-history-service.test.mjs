@@ -307,3 +307,46 @@ test('list cursors are opaque and scoped to the active profile and the list oper
   changeProfile();
   assert.deepEqual(await service.list({ cursor: first.nextCursor }), { status: 'invalid-request' });
 });
+
+test('directory cursors cannot cross sections, conversations, or an invalidated foreground epoch', async t => {
+  const listPairs = t.mock.fn(async () => []);
+  const setup = fixture(t, {
+    async openStore() {
+      return { ...setup.store, async transaction(callback) {
+        return callback({ listFriendsPairPeers: listPairs, getState: async () => null });
+      } };
+    },
+  });
+  t.after(() => setup.service.close());
+  assert.deepEqual(await setup.service.friends({ profileId }), { status: 'invalid-request' });
+  assert.equal(listPairs.mock.callCount(), 0);
+  setup.store.listIncomingConversations.mock.mockImplementation(async () => ({ peers: [peerId], nextCursor: peerId }));
+  const conversations = await setup.service.list({ cursor: null });
+  assert.ok(conversations.nextCursor);
+  assert.deepEqual(await setup.service.friends({ cursor: conversations.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.requests({ cursor: conversations.nextCursor }), { status: 'invalid-request' });
+  assert.equal(listPairs.mock.callCount(), 0);
+  // Revocation also drops directory-independent history cursors before a new read.
+  await setup.service.invalidate();
+  assert.deepEqual(await setup.service.list({ cursor: conversations.nextCursor }), { status: 'invalid-request' });
+});
+
+test('an older native module without directory enumeration leaves history cursors intact', async t => {
+  const setup = fixture(t, {
+    async openStore() {
+      return { ...setup.store, async transaction(callback) {
+        return callback({ listFriendsPairPeers() { throw storageError('DM_FRIENDS_DIRECTORY_UNAVAILABLE'); } });
+      } };
+    },
+  });
+  t.after(() => setup.service.close());
+  setup.store.listIncomingConversations.mock.mockImplementation(async ({ cursor }) =>
+    cursor === null ? { peers: [peerId], nextCursor: peerId } : { peers: [profileId], nextCursor: null });
+  const first = await setup.service.list({ cursor: null });
+  assert.ok(first.nextCursor);
+  assert.deepEqual(await setup.service.friends({ cursor: null }), { status: 'unavailable' });
+  assert.deepEqual(await setup.service.list({ cursor: first.nextCursor }),
+    { status: 'ready', peers: [profileId], nextCursor: null });
+  assert.equal(setup.openStore.mock.callCount(), 1);
+  assert.equal(setup.store.close.mock.callCount(), 0);
+});

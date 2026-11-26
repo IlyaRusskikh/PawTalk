@@ -87,6 +87,32 @@ class FriendsPairStore {
     return this.#storage.transaction(tx => this.readPairFromTransaction(tx, local, peer));
   }
 
+  async listDirectory({ kind, cursor = null, limit, nowMs }) {
+    const local = this.#localProfileId;
+    if ((kind !== 'friends' && kind !== 'requests') || (cursor !== null && !isID(cursor)) ||
+        !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0) {
+      throw invalidPair();
+    }
+    return this.#storage.transaction(async tx => {
+      const peers = await tx.listFriendsPairPeers(local, cursor ?? '', limit + 1);
+      const rows = [];
+      for (const peerId of peers.slice(0, limit)) {
+        const snapshot = await this.readPairFromTransaction(tx, local, peerId);
+        if (!snapshot) throw invalidPair();
+        const { pair } = snapshot;
+        if (pair.blocked || pair.changedAtMs > nowMs) continue;
+        if (kind === 'friends') {
+          if (pair.friendSinceMs !== null) rows.push({ peerId });
+          continue;
+        }
+        const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
+        if (request) rows.push({ peerId, direction: request.senderProfileId === local ? 'outgoing' : 'incoming',
+          expiresAtMs: request.expiresAtMs });
+      }
+      return { rows, nextCursor: peers.length > limit ? peers[limit - 1] : null };
+    });
+  }
+
   async compareAndSetPair(local, peer, previous, next) {
     const key = this.#key(local, peer);
     const expected = previous === null ? null : encode(previous, local, peer);

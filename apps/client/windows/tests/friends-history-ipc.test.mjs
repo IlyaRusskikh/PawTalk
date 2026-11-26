@@ -5,6 +5,8 @@ import historyService from '../electron/friends-history-service.cjs';
 const { registerFriendsHistoryIPC } = historyService;
 const channel = 'friends-history-read';
 const listChannel = 'friends-conversations-list';
+const contactsChannel = 'friends-contacts-list';
+const requestsChannel = 'friends-requests-list';
 const initializeChannel = 'friends-storage-initialize';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
@@ -18,6 +20,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const handlers = new Map();
   const reads = [];
   const lists = [];
+  const directories = [];
   const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
@@ -42,16 +45,26 @@ function fixture(read = async () => page, mayReply = () => true) {
         lists.push(args);
         return listPage;
       },
+      async friends(...args) {
+        directories.push(['friends', ...args]);
+        return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
+      },
+      async requests(...args) {
+        directories.push(['requests', ...args]);
+        return { status: 'ready', rows: [], nextCursor: null };
+      },
       read(...args) {
         reads.push(args);
         return read(...args);
       },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, listChannel, initializeChannel]);
+  assert.deepEqual([...handlers.keys()], [channel, listChannel, contactsChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, lists, starts, checks, denied,
+    event, reads, lists, starts, checks, denied, directories,
+    contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
+    requests: (...args) => Promise.resolve().then(() => handlers.get(requestsChannel)(event, ...args)),
     initialize: (...args) => Promise.resolve().then(() => handlers.get(initializeChannel)(event, ...args)),
     invokeList: (...args) => Promise.resolve().then(() => handlers.get(listChannel)(event, ...args)),
     invoke: (...args) => Promise.resolve().then(() => handler(event, ...args)),
@@ -126,4 +139,14 @@ test('storage setup accepts no renderer parameters and fences a revoked reply', 
   assert.deepEqual(await initialize(), { status: 'locked' });
   assert.deepEqual(starts, [[]]);
   assert.deepEqual(checks, [true, true, true]);
+});
+
+test('directory IPC separates contacts from requests and shares the protected reply gate', async () => {
+  const { contacts, requests, directories, checks } = fixture(async () => page, () => false);
+  const input = { cursor: null };
+  assert.deepEqual(await contacts(input, request), { status: 'invalid-request' });
+  assert.deepEqual(await contacts(input), { status: 'locked' });
+  assert.deepEqual(await requests(input), { status: 'locked' });
+  assert.deepEqual(directories, [['friends', input], ['requests', input]]);
+  assert.deepEqual(checks, [true, true, true, true, true]);
 });

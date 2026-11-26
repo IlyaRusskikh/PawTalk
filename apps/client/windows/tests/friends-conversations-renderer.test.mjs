@@ -25,6 +25,7 @@ const listCursor = 'list-page-token';
 const historyCursor = 'history-page-token';
 const lists = [];
 const reads = [];
+const requests = [];
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -78,7 +79,8 @@ async function openPeers(index, peers, cursor = null) {
 }
 async function run() {
   await initializeLanguage();
-  createRoot(document.getElementById('root')).render(createElement(FriendsProfile, {
+  const root = createRoot(document.getElementById('root'));
+  root.render(createElement(FriendsProfile, {
     ...getFriendsProfileAccess(), page: 'friends', onCreated() { throw new Error('Unexpected profile creation'); },
   }));
   await until(() => button(labels.open), 'Missing Friends entry');
@@ -175,6 +177,28 @@ async function run() {
   await delay(50);
   check(lists.length === 11 && initializations.length === 2 && !shown(secondPeer) && !shown(labels.setup)
     && button(labels.open)?.getAttribute('aria-expanded') === 'false', 'Late setup completion reloaded or reopened history');
+  window.desktop.listFriendsContacts = () => { throw new Error('Unexpected contact list'); };
+  window.desktop.listFriendsRequests = cursor => deferred(requests, [cursor]);
+  root.render(createElement(FriendsProfile, {
+    ...getFriendsProfileAccess(), page: 'requests', onCreated() { throw new Error('Unexpected profile creation'); },
+  }));
+  (await request(requests, 0, [null])).resolve({ status: 'ready', rows: [], nextCursor: 'directory-next' });
+  await click(labels.more);
+  const expiry = Date.now() + 400;
+  (await request(requests, 1, ['directory-next'])).resolve({
+    status: 'ready', rows: [{ peerId, direction: 'incoming', expiresAtMs: expiry }], nextCursor: null,
+  });
+  await until(() => shown(peerId) && shown('Входящий запрос'), 'Pending request did not appear');
+  await until(() => !shown(peerId) && shown('Активных запросов пока нет.'), 'Expired request stayed visible');
+  window.dispatchEvent(new Event('blur'));
+  await click('Обновить список');
+  const late = await request(requests, 2, [null]);
+  for (const listener of listeners) listener();
+  late.resolve({
+    status: 'ready', rows: [{ peerId: secondPeer, direction: 'outgoing', expiresAtMs: Date.now() + 60_000 }], nextCursor: null,
+  });
+  await until(() => button('Обновить список'), 'Directory invalidation did not clear the view');
+  check(!shown(secondPeer), 'An invalidated directory response appeared');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
 }
 

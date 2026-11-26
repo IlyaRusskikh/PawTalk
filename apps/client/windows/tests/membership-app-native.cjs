@@ -93,6 +93,11 @@ async function test(window) {
   await until("[...document.querySelectorAll('.home-friends-profile button')].some(b=>b.textContent==='Личные диалоги')", 'Friends page offers protected history');
   assert.equal(await run("document.activeElement.id"), 'home-friends-title');
   assert.equal(await run("!!document.querySelector('.home-friends-profile input')"), false, 'profile card only appears on its page');
+  await run("document.querySelector('.friends-nav-requests').click()");
+  await until("document.querySelector('.friends-nav-requests')?.getAttribute('aria-current')==='page'", 'Paw opens Requests');
+  assert.equal(await run("document.activeElement.textContent"), 'Запросы');
+  assert.equal(await run("!!document.querySelector('.friends-conversations')"), false);
+  await run("document.querySelector('.friends-nav-friends').click()");
   await openServerAction('Присоединиться к серверу');
   await until("!!document.querySelector('dialog form input')", 'Home action opens the existing join dialog');
   await run("document.querySelector('dialog .modal-heading button').click()");

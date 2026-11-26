@@ -55,6 +55,10 @@
 .home-friends-profile .ui-button { align-self: flex-start; }
 .home-friends-profile .ui-button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .home-friends-profile input { min-width: 0; font-family: monospace; }
+.friends-directory-rows { display: grid; gap: 8px; padding: 0; list-style: none; }
+.friends-directory-rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+.friends-directory-rows bdi { min-width: 0; overflow-wrap: anywhere; font-family: monospace; }
+.friends-directory-rows span { color: var(--muted); }
 .friends-conversations { margin-top: 16px; }
 .friends-conversations-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .friends-conversations-peers, .friends-conversations-messages { display: grid; gap: 8px; }
