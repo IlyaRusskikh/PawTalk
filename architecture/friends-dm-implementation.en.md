@@ -188,4 +188,12 @@ Server can pin a private mailbox stream budget before admission. The same SQLite
 
 The private Client store reads pages for one exact profile and peer. A qualified native database connection saves the inbound message, local order, and receipt in the same encrypted transaction. Another envelope with the same logical message preserves that order and can record its own receipt. The format of the stored message text is unchanged.
 
-Pages return newer indexed messages in local commit order. Older unindexed rows use deterministic message ID order. A page of older records can advance its cursor with no results, because the scan has a fixed work limit and skips already indexed messages. A cursor keeps its direction as it moves from indexed to legacy records. This operation stays inside the main-process store. The Friends view still needs a trusted conversation provider and must clear its in-memory history on lock or profile change.
+Pages return newer indexed messages in local commit order. Older unindexed rows use deterministic message ID order. A page of older records can advance its cursor with no results, because the scan has a fixed work limit and skips already indexed messages. A cursor keeps its direction as it moves from indexed to legacy records.
+
+The Windows Client's preload can request a page for a peer. Main resolves the active Friends profile and opens only an existing protected database with the fixed messenger addon. Replies carry message text, IDs, local order and an opaque cursor scoped to the profile and peer. They require the same authorized frame and active foreground epoch before delivery. Screen lock, suspend, foreground loss and main-frame navigation invalidate pending pages and cursors, close the store and notify the renderer to clear its view. The shipping package still needs native storage qualification, and the Friends view still needs a trusted conversation provider.
+
+### Linux Manager DM Relay overview
+
+The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
+
+The section follows the v2.3 handoff for layout and navigation. Recovery follows the approved operator-confirmed generation reset. Automatic reset policy, live controls and operation outcomes in the prototype require separate product and runtime contracts.

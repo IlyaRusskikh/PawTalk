@@ -83,14 +83,14 @@ def execute(*command):
         assert command == ('backup','restore','backup-222222222222','--yes'), command
         return 0, 'RESTORE_ACTION_RESULT'
     return 0, {'status':'{"installed":false}', 'doctor':'KEYBOARD_ACTION_RESULT',
-               'logs':'MOUSE_ACTION_RESULT'}[command[0]]
+               'logs':'MOUSE_ACTION_RESULT', 'tui-relay-overview':'{"hostState":"quarantined"}'}[command[0]]
 raise SystemExit(fullscreen_tui('en',execute))
 '''
         master,slave = pty.openpty()
         self.addCleanup(os.close,master)
         env = {**os.environ,'TERM':'xterm-256color','PYTHONPATH':str(Path(__file__).resolve().parents[1]/'linux')}
         try:
-            fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',24,100,0,0))
+            fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',24,80,0,0))
             process = subprocess.Popen([sys.executable,'-B','-c',script],stdin=slave,stdout=slave,stderr=slave,env=env)
         finally:
             os.close(slave)
@@ -106,7 +106,7 @@ raise SystemExit(fullscreen_tui('en',execute))
 
         try:
             wait_for(b'Mouse click')
-            os.write(master,b'\x1bOA\x1bOA\r')
+            os.write(master,b'\x1bOA'*3+b'\r')
             wait_for(b'Recent logs')
             os.write(master,b'\r')
             wait_for(b'KEYBOARD_ACTION_RESULT')
@@ -141,6 +141,21 @@ raise SystemExit(fullscreen_tui('en',execute))
             self.assertIn(b'\r\nBase port [18443]: ',port_prompt)
             os.write(master,b'\r')
             wait_for(b'Edit IP and port')
+            os.write(master,b'\x1b')
+            wait_for(b'PawTalk Manager')
+            os.write(master,b'\x1bOA'*3+b'\r')
+            relay = wait_for(b'What to do')
+            self.assertIn(b'Community: Server is not installed.',relay)
+            self.assertIn(b'Host record: Quarantine is in effect',relay)
+            self.assertIn(b'Relay mode, intake and delivery are unconfirmed.',relay)
+            os.write(master,b'\x1bOB\r')
+            wait_for(b'Technical diagnostics')
+            os.write(master,b'\r')
+            wait_for(b'State code: quarantined')
+            os.write(master,b'\x1b')
+            wait_for(b'Technical diagnostics')
+            os.write(master,b'\x1b')
+            wait_for(b'What to do')
             os.write(master,b'\x1b')
             wait_for(b'PawTalk Manager')
             os.write(master,b'\x1b')
@@ -179,6 +194,62 @@ raise SystemExit(fullscreen_tui('en',execute))
         self.assertEqual(rendered.count('Cancelled.'),2)
         self.assertNotIn('\x1b',rendered)
         self.assertNotIn('\x9b',rendered)
+
+    def test_relay_overview_refresh_and_guidance_are_read_only_in_both_languages(self):
+        for lang in ('ru', 'en'):
+            with self.subTest(lang=lang):
+                commands = []
+                states = iter(({'hostState': 'checkpoint'}, {'hostState': 'quarantined'}))
+
+                def execute(*command):
+                    commands.append(command)
+                    if command == ('tui-relay-overview',):
+                        return 0,json.dumps(next(states))
+                    self.assertEqual(command,('status',))
+                    return 0,json.dumps(dict(installed=True,serverVersion='1.2.3',managerVersion='4.5.6',
+                                             running=False,health='ignored'))
+
+                output = io.StringIO()
+                with patch.object(cli.sys,'platform','linux'), patch.object(cli,'WINDOWS',False), \
+                     patch('builtins.input',side_effect=['7','1','2','1','','0','0','0']), \
+                     contextlib.redirect_stdout(output):
+                    self.assertEqual(cli.tui(lang,execute),0)
+
+                rendered = output.getvalue()
+                checkpoint = cli.text('tui_relay_checkpoint',lang)
+                quarantine = cli.text('tui_relay_quarantined',lang)
+                self.assertLess(rendered.index(checkpoint),rendered.index(quarantine))
+                room = cli.text('tui_status',lang).format(server='1.2.3',manager='4.5.6',status=cli.text('tui_stopped',lang))
+                self.assertIn(f'Community: {room}',rendered)
+                self.assertIn(cli.text('tui_relay_live',lang),rendered)
+                self.assertIn(cli.text('tui_relay_diagnostic_code',lang).format(state='quarantined'),rendered)
+                self.assertEqual(commands.count(('tui-relay-overview',)),2)
+
+    def test_relay_overview_malformed_data_does_not_replace_status_with_output(self):
+        for code, output in ((1,'private error'), (0,'not JSON'), (0,'{"hostState":"working"}'),
+                             (0,'{"hostState":[]}'), (0,'{"hostState":"checkpoint","mode":"running"}')):
+            with self.subTest(code=code,output=output):
+                self.assertEqual(cli.tui_relay_host_state(lambda *_: (code,output)),'unavailable')
+
+    def test_windows_tui_does_not_list_relay(self):
+        output = io.StringIO()
+        with patch.object(cli,'WINDOWS',True), patch('builtins.input',return_value='0'), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.tui('en',lambda *_: (0,'{"installed":false}')),0)
+        self.assertNotIn('DM Relay',output.getvalue())
+
+    @unittest.skipUnless(sys.platform == 'linux','Requires the Linux Manager entry point')
+    def test_linux_tui_entry_reads_uninstalled_host_state(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(output), \
+             patch.object(sys.stdin,'isatty',return_value=True), patch.object(output,'isatty',return_value=True), \
+             patch.object(cli,'admin',return_value=True), patch.object(cli,'fullscreen_tui',cli.tui), \
+             patch('builtins.input',side_effect=['7','0','0']):
+            args = ['--root',root,'--lang','en','--no-systemd']
+            self.assertEqual(cli.main([*args,'tui']),0)
+            directory = Path(root)/'var/lib/pawtalk-manager'
+            self.assertEqual({entry.name for entry in directory.iterdir()},{'operation.lock'})
+        self.assertIn('Host record: Server is not installed',output.getvalue())
+        self.assertIn('Relay mode, intake and delivery are unconfirmed.',output.getvalue())
 
     def test_requires_interactive_terminal_and_admin(self):
         with tempfile.TemporaryDirectory() as root, patch.object(cli,'WINDOWS',False):

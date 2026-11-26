@@ -59,6 +59,25 @@ MESSAGES = {
  'tui_uninstalled':('Сервер не установлен.','Server is not installed.'),
  'tui_stopped':('Остановлен','Stopped'),
  'tui_refresh':('Обновить состояние','Refresh status'),
+ 'tui_relay':('DM Relay','DM Relay'),
+ 'tui_relay_community':('Community: {status}','Community: {status}'),
+ 'tui_relay_host':('Запись хоста: {status}','Host record: {status}'),
+ 'tui_relay_live':('Режим, приём и доставка Relay не подтверждены.','Relay mode, intake and delivery are unconfirmed.'),
+ 'tui_relay_guide':('Что делать','What to do'),
+ 'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
+ 'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
+ 'tui_relay_not_configured':('Запись DM Relay не настроена','DM Relay record is not configured'),
+ 'tui_relay_unavailable':('Запись недоступна','Record unavailable'),
+ 'tui_relay_quarantined':('Карантин включён','Quarantine is in effect'),
+ 'tui_relay_transition':('Переход не завершён','Transition incomplete'),
+ 'tui_relay_checkpoint':('Есть контрольная точка','Checkpoint recorded'),
+ 'tui_relay_guide_not_installed':('Установка комнаты доступна в обзоре Manager.','Room setup is available in Manager Overview.'),
+ 'tui_relay_guide_not_configured':('Если Relay планировалось использовать, уточните его настройку у администратора хоста.','If Relay was expected, check its setup with the host administrator.'),
+ 'tui_relay_guide_unavailable':('Обновите обзор. Если запись по-прежнему недоступна, передайте диагностический код администратору хоста.','Refresh the overview. If the record remains unavailable, share the diagnostic code with the host administrator.'),
+ 'tui_relay_guide_quarantined':('Попросите администратора хоста проверить актуальность разрешений перед восстановлением Relay.','Ask the host administrator to check authorization freshness before recovering Relay.'),
+ 'tui_relay_guide_transition':('Обновите обзор. Если переход остаётся незавершённым, передайте диагностический код администратору хоста.','Refresh the overview. If the transition remains incomplete, share the diagnostic code with the host administrator.'),
+ 'tui_relay_guide_checkpoint':('Если Relay нужен сейчас, попросите администратора хоста отдельно проверить его работу.','If Relay is needed now, ask the host administrator to check it separately.'),
+ 'tui_relay_diagnostic_code':('Источник: локальная запись Manager\nКод состояния: {state}','Source: local Manager record\nState code: {state}'),
  'tui_logs':('Последние записи журнала','Recent logs'),
  'tui_doctor':('Проверить состояние','Check health'),
  'tui_start':('Запустить сервер','Start server'),
@@ -261,6 +280,8 @@ TUI_SECTIONS = (
     ('tui_diagnostics',(('tui_doctor',('doctor',)),('tui_logs',('logs',)))),
 )
 TUI_CONFIRMATIONS = {'tui_stop':'stop','tui_backup':'tui_backup_confirm'}
+TUI_RELAY_STATES = frozenset(('not-installed', 'not-configured', 'unavailable',
+                              'quarantined', 'transition', 'checkpoint'))
 
 
 def terminal_output(value):
@@ -526,19 +547,64 @@ def tui_status(lang,execute):
     return terminal_output(summary)
 
 
+def tui_relay_host_state(execute):
+    code, output = execute('tui-relay-overview')
+    if code == 0:
+        try:
+            result = json.loads(output)
+            if isinstance(result, dict) and set(result) == {'hostState'}:
+                state = result['hostState']
+                if isinstance(state, str) and state in TUI_RELAY_STATES:
+                    return state
+        except (ValueError, RecursionError):
+            pass
+    return 'unavailable'
+
+
+def tui_relay_overview(execute, ui):
+    lang = ui.lang
+    live = text('tui_relay_live',lang)
+    guide_label = text('tui_relay_guide',lang)
+    diagnostics = text('tui_relay_diagnostics',lang)
+    selected = 0
+    refresh = True
+    while True:
+        if refresh:
+            state = tui_relay_host_state(execute)
+            suffix = state.replace('-', '_')
+            host = text('tui_relay_host',lang).format(status=text(f'tui_relay_{suffix}',lang))
+            community = text('tui_relay_community',lang).format(status=tui_status(lang,execute))
+        choice = ui.choose(text('tui_relay',lang),[text('tui_refresh',lang),guide_label],
+                           status=(community,host,live),selected=selected)
+        if choice is None:
+            return
+        selected = choice
+        refresh = choice == 0
+        if choice == 1:
+            guide = text(f'tui_relay_guide_{suffix}',lang)
+            while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
+                body = text('tui_relay_diagnostic_code',lang).format(state=state)
+                ui.show(diagnostics,f'{body}\n{host}\n\n{live}')
+
+
 def tui_navigation(execute,ui):
+    sections = TUI_SECTIONS + (('tui_relay', ()),) if sys.platform == 'linux' and not WINDOWS else TUI_SECTIONS
     section = None
     root_selection = action_selection = 0
     while True:
         lang = ui.lang
         status = tui_status(lang,execute)
         if section is None:
-            labels = [text(key,lang) for key,_ in TUI_SECTIONS]
+            labels = [text(key,lang) for key,_ in sections]
             choice = ui.choose('PawTalk Manager',labels,status=status,selected=root_selection,root=True)
             if choice is None:
                 return 0
             root_selection = choice
-            section = TUI_SECTIONS[choice]
+            section = sections[choice]
+            if section[0] == 'tui_relay':
+                tui_relay_overview(execute,ui)
+                section = None
+                continue
             action_selection = 0
             continue
         section_key,actions = section
@@ -590,7 +656,7 @@ def tui(lang,execute):
     def choose(heading,items,*,status='',selected=0,root=False):
         print(f'\n{heading}')
         if status:
-            print(status)
+            print(status if isinstance(status,str) else '\n'.join(status))
         return tui_numbered_choice(ui.lang,items,text('tui_exit' if root else 'tui_back',ui.lang))
 
     ui = SimpleNamespace(lang=lang,choose=choose,show=show,approve=approve,prompt=tui_prompt,run=run_action,plain=plain)
@@ -696,17 +762,21 @@ def tui_panel(screen,lang,heading,body,buttons=()):
 def tui_select(screen,lang,heading,status,items,hint,selected=0):
     first = 0
     while True:
-        height,_ = screen.dimensions()
-        visible = max(0,height-5)
+        height,width = screen.dimensions()
+        status_lines = (status,) if isinstance(status,str) else tuple(
+            part for line in status for part in (textwrap.wrap(line,max(1,width-2)) or ['']))
+        item_row = 3 + len(status_lines)
+        visible = max(0,height-item_row-1)
         if visible:
             first = max(0,min(first,len(items)-visible))
             first = min(selected,max(first,selected-visible+1))
         screen.clear()
         tui_line(screen,0,heading,'bold')
-        tui_line(screen,2,status)
+        for row,line in enumerate(status_lines,2):
+            tui_line(screen,row,line)
         for index,label in enumerate(items[first:first+visible],first):
             caption = ('› ' if index == selected else '  ')+label
-            tui_line(screen,4+index-first,caption,'selected' if index == selected else 'normal')
+            tui_line(screen,item_row+index-first,caption,'selected' if index == selected else 'normal')
         tui_line(screen,height-1,hint if visible else text('tui_resize',lang),'dim')
         screen.refresh()
         key,x,y = screen.read()
@@ -718,8 +788,8 @@ def tui_select(screen,lang,heading,status,items,hint,selected=0):
         if key in ('page_up','page_down'):
             selected = max(0,min(len(items)-1,selected+(-visible if key == 'page_up' else visible)))
             continue
-        clicked = first+y-4
-        if 4 <= y < 4+visible and clicked < len(items) and 1 <= x <= 2+len(items[clicked]):
+        clicked = first+y-item_row
+        if item_row <= y < item_row+visible and clicked < len(items) and 1 <= x <= 2+len(items[clicked]):
             return clicked
         if visible and key == 'enter':
             return selected
@@ -809,6 +879,9 @@ def tui_main(args,lang,controller):
         options.append('--no-systemd')
 
     def execute(*command):
+        if command == ('tui-relay-overview',) and sys.platform == 'linux' and not WINDOWS:
+            from .relay_overview import read_relay_overview
+            return 0,json.dumps(read_relay_overview(controller.directory))
         if command[0] == 'tui-language':
             options[3] = command[1]
             return 0,''

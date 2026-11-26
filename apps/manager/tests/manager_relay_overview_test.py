@@ -1,0 +1,111 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+
+from pawtalk_manager import release
+from pawtalk_manager.config import lock
+from pawtalk_manager.relay_overview import read_relay_overview
+
+
+class RelayOverviewTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name) / 'manager'
+        self.project = 'pawtalk-' + '1' * 12
+        self.digest = 'sha256:' + '2' * 64
+        self.installed = {
+            'project': self.project, 'volume': self.project, 'image': release.IMAGE + '@' + self.digest,
+        }
+        self.head = {'revision': 1, 'operation': '3' * 64, 'digest': '4' * 64}
+        self.successor = {'revision': 2, 'operation': '5' * 64, 'digest': '6' * 64}
+        self.authority = {'relayId': '7' * 64, 'generation': '8' * 64, 'committed': self.head, 'pending': None}
+        allowlist = patch.dict(release.RELAY_RECOVERY_ARTIFACTS['compose'], {self.digest: 2})
+        allowlist.start()
+        self.addCleanup(allowlist.stop)
+
+    def write(self, name, record):
+        self.directory.mkdir(exist_ok=True)
+        (self.directory / name).write_text(json.dumps(record), encoding='utf-8')
+
+    def floor(self, **overrides):
+        self.write(release.RELAY_PROVISIONED_FILE, {'schema': 1, 'project': self.project})
+        self.write(release.FLOOR_FILE, {'schema': 2, 'project': self.project, 'minimumProtocol': 2,
+                                       'authority': self.authority | overrides})
+
+    def check(self, state):
+        self.assertEqual(read_relay_overview(self.directory), {'hostState': state})
+
+    def test_absence_and_unprovisioned_installation(self):
+        self.check('not-installed')
+        self.assertFalse(self.directory.exists())
+        self.write('installed.json', self.installed)
+        self.check('not-configured')
+        self.write('installed.json', self.installed | {'relayRecoveryActivated': True})
+        self.check('unavailable')
+
+    def test_checkpoint_transition_and_quarantine_are_independent_host_facts(self):
+        self.write('installed.json', self.installed)
+        self.floor()
+        self.check('checkpoint')
+        self.floor(genesisAvailable=True)
+        self.check('transition')
+        self.floor(pending=self.successor)
+        self.check('transition')
+        self.floor(pending=self.successor, quarantined=True)
+        self.check('quarantined')
+        self.floor(quarantined=True, reset={'relayId': '7' * 64, 'generation': '9' * 64,
+                                            'head': self.head, 'phase': 'issued'})
+        self.check('quarantined')
+
+    def test_malformed_or_mismatched_authority_is_unavailable(self):
+        self.write('installed.json', self.installed)
+        cases = [
+            {'quarantined': False}, {'committed': None}, {'pending': self.head},
+            {'genesisAvailable': True, 'pending': self.successor}, {'reset': {}},
+            {'quarantined': True, 'reset': {}}, {'relayId': 'invalid'},
+        ]
+        for invalid in cases:
+            with self.subTest(invalid=invalid):
+                self.floor(**invalid)
+                self.check('unavailable')
+        self.floor()
+        self.write('installed.json', self.installed | {'image': release.IMAGE + '@sha256:' + 'a' * 64})
+        self.check('unavailable')
+        self.write('installed.json', self.installed)
+        (self.directory / release.RELAY_PROVISIONED_FILE).unlink()
+        self.check('unavailable')
+
+    def test_orphaned_floor_marker_and_locked_snapshot_are_unavailable(self):
+        self.floor()
+        self.check('unavailable')
+        (self.directory / release.FLOOR_FILE).unlink()
+        self.check('unavailable')
+        self.write('installed.json', self.installed)
+        self.floor()
+        with lock(self.directory / 'operation.lock', timeout=0):
+            self.check('unavailable')
+        self.check('checkpoint')
+
+    def test_legacy_floor_is_unavailable(self):
+        self.write('installed.json', self.installed)
+        self.write(release.FLOOR_FILE, {'schema': 1, 'project': self.project, 'minimumProtocol': 2})
+        self.check('unavailable')
+
+    def test_conflicting_lock_path_is_unavailable(self):
+        self.write('installed.json', self.installed)
+        unrelated = self.directory / 'unrelated'
+        unrelated.write_bytes(b'private fixture')
+        os.link(unrelated, self.directory / 'operation.lock')
+        self.check('unavailable')
+        self.assertEqual(unrelated.read_bytes(), b'private fixture')
+
+
+if __name__ == '__main__':
+    unittest.main()
