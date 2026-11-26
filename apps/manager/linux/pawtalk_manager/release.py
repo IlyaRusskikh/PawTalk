@@ -60,6 +60,7 @@ def loads(raw):
 
 
 FLOOR_FILE = 'relay-recovery-floor.json'
+RELAY_PROVISIONED_FILE = 'relay-recovery-provisioned.json'
 _FLOOR_LIMIT = 4096
 
 # Add exact artifacts after their recovery protocol is qualified. Version
@@ -96,8 +97,11 @@ def _read_relay_record(path, limit, label):
 
 
 def _validate_floor(floor):
-    if (not isinstance(floor, dict) or set(floor) != {'schema', 'project', 'minimumProtocol'}
-            or type(floor['schema']) is not int or floor['schema'] != 1
+    fields = {'schema', 'project', 'minimumProtocol'}
+    if (type(floor.get('schema')) is not int
+            or not ((floor['schema'] == 1 and set(floor) == fields)
+                    or (floor['schema'] == 2 and set(floor) == fields | {'authority'}
+                        and isinstance(floor['authority'], dict)))
             or not isinstance(floor['project'], str)
             or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', floor['project'])
             or type(floor['minimumProtocol']) is not int
@@ -105,17 +109,46 @@ def _validate_floor(floor):
         raise ValueError('Invalid Relay recovery floor')
 
 
+def read_relay_provisioning_marker(directory):
+    marker = _read_relay_record(directory / RELAY_PROVISIONED_FILE, _FLOOR_LIMIT, 'Relay provisioning marker')
+    if marker is not None and (set(marker) != {'schema', 'project'} or type(marker['schema']) is not int
+                               or marker['schema'] != 1 or not isinstance(marker['project'], str)
+                               or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', marker['project'])):
+        raise ValueError('Invalid Relay provisioning marker')
+    return marker
+
+
+def read_relay_recovery_floor(directory):
+    floor = _read_relay_record(directory / FLOOR_FILE, _FLOOR_LIMIT, 'Relay recovery floor')
+    if floor is not None:
+        _validate_floor(floor)
+        marker = read_relay_provisioning_marker(directory)
+        if (floor['schema'] == 2 and marker is None
+                or marker is not None and (floor['schema'] != 2 or marker['project'] != floor['project'])):
+            raise ValueError('Missing or mismatched Relay provisioning marker')
+    return floor
+
+
+def read_relay_installation(directory):
+    return _read_relay_record(directory / 'installed.json', 4 * 1024 * 1024, 'installed Server state')
+
+
 def require_compatible_relay_server(directory, state, *, windows):
     """Fence managed launches after Relay provisioning, without opening Relay."""
-    floor = _read_relay_record(directory / FLOOR_FILE, _FLOOR_LIMIT, 'Relay recovery floor')
+    floor = read_relay_recovery_floor(directory)
     if floor is None:
-        # This is a negative-only signal. A backup can never authorize startup
-        # by asserting a compatible protocol or by clearing an existing floor.
-        installed = _read_relay_record(directory / 'installed.json', 4 * 1024 * 1024, 'installed Server state')
-        if (state.get('relayRecoveryActivated', False) is not False
+        # A stale backup can neither authorize startup nor clear an existing floor.
+        installed = read_relay_installation(directory)
+        if (read_relay_provisioning_marker(directory) is not None
+                or state.get('relayRecoveryActivated', False) is not False
                 or (installed or {}).get('relayRecoveryActivated', False) is not False):
             raise ValueError('Missing Relay recovery floor for an activated installation')
         return False
+    require_relay_recovery_artifact(floor, state, windows=windows)
+    return True
+
+
+def require_relay_recovery_artifact(floor, state, *, windows):
     _validate_floor(floor)
     if floor['project'] != state.get('project'):
         raise ValueError('Relay recovery floor belongs to another installation')
@@ -135,7 +168,6 @@ def require_compatible_relay_server(directory, state, *, windows):
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image[len(prefix):], 0)
     if protocol < floor['minimumProtocol']:
         raise ValueError('Server does not meet the Relay recovery protocol floor')
-    return True
 
 
 def allowed_url(url, api=False):

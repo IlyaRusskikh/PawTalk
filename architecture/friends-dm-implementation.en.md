@@ -85,3 +85,9 @@ The Manager checks an independent local compatibility floor before managed start
 The test catalog uses synthetic qualified artifacts. Production artifact qualification, host provisioning, old Manager pointer recovery, Docker daemon restart and real SCM recovery remain separate gates. The current guard does not authorize any Relay traffic.
 
 The Windows Client has main-process storage for the last verified roster checkpoint, scoped to the local Friends profile and pinned remote root. It serializes updates and preserves quarantine following an observed fork. A native two-process fixture using protected credentials verified quarantine on reopen and rejection of corrupt data. Verification of the roster, freshness and whole-device rollback remains outside this storage layer.
+
+### Relay authority checkpoints and Friends navigation
+
+Manager persistence now writes a local provisioning marker before creating the first authority record. A missing record after provisioning blocks managed startup. Under the existing host operation lock, preparation binds one pending successor to the installed project and generation. Finalization requires the exact observed revision, operation and digest. The process-interruption fixture preserves pending state across restart. Compatibility checks remain separate from Relay admission, which still requires a live authenticated Server observation and payload evidence.
+
+The Windows Client verifies signed roster observations against its durable checkpoint before recording progress or quarantine. Expiry is evaluated separately from freshness. The Paw workspace has an accessible shortcut to the personal profile. Native fixtures verified that voice remained connected and the same synthetic screen publication resumed displaying frames after returning to Community.

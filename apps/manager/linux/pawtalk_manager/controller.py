@@ -11,15 +11,132 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from .config import atomic, read_config, remove, save, validate, write_config
-from .release import IMAGE, semver, supports_protected_server, require_compatible_relay_server
+from .config import atomic, lock, read_config, remove, save, validate, write_config
+from .release import (FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, read_relay_installation,
+                      read_relay_provisioning_marker, read_relay_recovery_floor,
+                      require_compatible_relay_server, require_relay_recovery_artifact, semver,
+                      supports_protected_server)
 from .runtime import Runtime, run
-from .platforms import WINDOWS, secure, sync_directory
+from .platforms import WINDOWS, admin, secure, sync_directory
 
 
 def checksum(file):
     with open(file,'rb') as stream:
         return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
+def _relay_authority_head(value):
+    if (not isinstance(value, dict) or set(value) != {'revision', 'operation', 'digest'}
+            or type(value['revision']) is not int or not 1 <= value['revision'] <= 2**53 - 1
+            or any(not isinstance(value[key], str) or not re.fullmatch(r'[a-f0-9]{64}', value[key])
+                   for key in ('operation', 'digest'))):
+        raise ValueError('Invalid Relay authority checkpoint')
+    return dict(value)
+
+
+def _require_relay_successor(committed, candidate):
+    if candidate['revision'] != committed['revision'] + 1 or candidate['operation'] == committed['operation']:
+        raise ValueError('Invalid successor for Relay authority')
+
+
+class RelayRecoveryAuthority:
+    """Host record for one managed installation, outside the Server volume.
+
+    The caller proves live Server observations before passing them here. A
+    checkpoint snapshot alone cannot authorize Relay traffic. Mutations acquire
+    operation.lock themselves and never invoke or wait for Server while holding it.
+    """
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.path = self.directory / FLOOR_FILE
+        self.lock_file = self.directory / 'operation.lock'
+
+    def provision(self, generation, minimum_protocol, initial_head):
+        """Set up an unused installation with an independently verified head."""
+        self._require_admin()
+        if not isinstance(generation, str) or not re.fullmatch(r'[a-f0-9]{64}', generation):
+            raise ValueError('Invalid Relay generation')
+        initial = _relay_authority_head(initial_head)
+        with lock(self.lock_file, timeout=5):
+            if read_relay_recovery_floor(self.directory) is not None:
+                raise ValueError('Relay recovery floor already exists')
+            installed = read_relay_installation(self.directory)
+            if installed is None or not isinstance(installed.get('project'), str):
+                raise ValueError('No managed Server installation for Relay provisioning')
+            if (read_relay_provisioning_marker(self.directory) is not None
+                    or installed.get('relayRecoveryActivated', False) is not False):
+                raise ValueError('Missing Relay recovery floor for an activated installation')
+            record = {
+                'schema': 2, 'project': installed['project'], 'minimumProtocol': minimum_protocol,
+                'authority': {'generation': generation, 'committed': initial, 'pending': None},
+            }
+            require_relay_recovery_artifact(record, installed, windows=WINDOWS)
+            # Persist the negative launch fence before creating the authority.
+            # An interrupted provision requires explicit recovery.
+            save(self.directory / RELAY_PROVISIONED_FILE, {'schema': 1, 'project': record['project']})
+            save(self.path, record)
+            return record['authority']
+
+    def snapshot(self, project, generation):
+        return self._read(project, generation)['authority']
+
+    def prepare(self, project, generation, current_head, proposed_head):
+        self._require_admin()
+        current = _relay_authority_head(current_head)
+        proposed = _relay_authority_head(proposed_head)
+        _require_relay_successor(current, proposed)
+        with lock(self.lock_file, timeout=5):
+            record = self._read(project, generation)
+            authority = record['authority']
+            if authority['committed'] != current:
+                raise ValueError('Relay authority checkpoint changed')
+            if authority['pending'] is not None:
+                if authority['pending'] == proposed:
+                    return authority
+                raise ValueError('Another Relay authority transition is pending')
+            authority['pending'] = proposed
+            save(self.path, record)
+            return authority
+
+    def finalize(self, project, generation, observed_head):
+        """Commit only an exact pending successor observed on the live Server."""
+        self._require_admin()
+        observed = _relay_authority_head(observed_head)
+        with lock(self.lock_file, timeout=5):
+            record = self._read(project, generation)
+            authority = record['authority']
+            if authority['pending'] is None and authority['committed'] == observed:
+                return authority
+            if authority['pending'] != observed:
+                raise ValueError('Observed Server checkpoint does not match the pending transition')
+            authority.update(committed=observed, pending=None)
+            save(self.path, record)
+            return authority
+
+    def _read(self, project, generation):
+        record = read_relay_recovery_floor(self.directory)
+        if record is None or record['schema'] != 2:
+            raise ValueError('Relay recovery authority is unavailable')
+        installed = read_relay_installation(self.directory)
+        if installed is None or installed.get('project') != project:
+            raise ValueError('Relay recovery authority does not match the installed project')
+        authority = record['authority']
+        if (set(authority) != {'generation', 'committed', 'pending'}
+                or not isinstance(authority['generation'], str)
+                or not re.fullmatch(r'[a-f0-9]{64}', authority['generation'])):
+            raise ValueError('Invalid Relay recovery authority')
+        if record['project'] != project or authority['generation'] != generation:
+            raise ValueError('Relay recovery authority belongs to a different installation or generation')
+        committed = _relay_authority_head(authority['committed'])
+        if authority['pending'] is not None:
+            _require_relay_successor(committed, _relay_authority_head(authority['pending']))
+        return record
+
+    @staticmethod
+    def _require_admin():
+        if not admin():
+            raise PermissionError('Relay recovery authority requires a Manager administrator')
 
 
 class Controller:
@@ -31,6 +148,7 @@ class Controller:
         self.template = self.root/'opt/pawtalk/compose.server.yaml'
         self.state_file = self.directory/'installed.json'
         self.journal = self.directory/'transaction.json'
+        self.relay_recovery = RelayRecoveryAuthority(self.directory)
         if runtime is None and WINDOWS:
             from .native import NativeRuntime
             runtime = NativeRuntime(self.root)
