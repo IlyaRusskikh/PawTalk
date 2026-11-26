@@ -24,6 +24,84 @@ app.whenReady().then(async () => {
   async function text(selector, expected) {
     await until(`document.querySelector(${JSON.stringify(selector)})?.textContent.trim() === ${JSON.stringify(expected)}`);
   }
+  async function profileButton(label) {
+    await run(`[...document.querySelectorAll('${main} button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+  }
+
+  async function checkContactCard(english) {
+    const copyLabel = english ? 'Copy contact card' : 'Скопировать карточку контакта';
+    const inspectLabel = english ? 'Check contact card' : 'Проверить карточку контакта';
+    const proof = '  pawtalk-friends:v1:synthetic-card  ';
+    const input = 'dialog textarea';
+    const submit = 'dialog button[type=submit]';
+    async function setValue(value) {
+      await run(`(() => {
+        const field = document.querySelector('${input}');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+    }
+    async function check() { await run(`document.querySelector('${submit}').click()`); }
+
+    assert.deepEqual(await run('[window.friendsFixture.cardCopies.length, window.friendsFixture.cardChecks.length]'), [0, 0]);
+    await profileButton(copyLabel);
+    await profileButton(copyLabel);
+    await text(main + ' [role=status]', english ? 'Copying contact card…' : 'Копируем карточку контакта…');
+    assert.deepEqual(await run('window.friendsFixture.cardCopies.map(copy => copy.profileId)'), [profileId]);
+    await run('window.friendsFixture.rejectCardCopy(0)');
+    await text(main + ' [role=alert]', english ? 'Could not copy the contact card. Try again.' :
+      'Не удалось скопировать карточку контакта. Попробуйте ещё раз.');
+    await profileButton(copyLabel);
+    await run('window.friendsFixture.resolveCardCopy(1)');
+    await text(main + ' [role=status]', english ? 'Copied to clipboard.' : 'Скопировано в буфер обмена.');
+
+    await profileButton(inspectLabel);
+    await until(`document.querySelector('dialog[open]') && document.activeElement === document.querySelector('${input}')`);
+    assert.equal(await run(`document.querySelector('${input}').value`), '');
+    assert.equal(await run(`document.querySelector('${submit}').disabled`), true);
+    await setValue('   ');
+    assert.equal(await run(`document.querySelector('${submit}').disabled`), true);
+    await setValue('a'.repeat(10975));
+    await text('dialog [role=alert]', english ? 'The contact card is too long.' : 'Карточка контакта слишком длинная.');
+    assert.equal(await run(`document.querySelector('${input}').value`), '', 'an oversized paste is discarded without truncation');
+    assert.equal(await run('window.friendsFixture.cardChecks.length'), 0);
+
+    await setValue(proof);
+    await check();
+    await run("document.querySelector('dialog form').requestSubmit()");
+    await text('dialog [role=status]', english ? 'Checking the card’s signature…' : 'Проверяем подпись карточки…');
+    assert.deepEqual(await run('window.friendsFixture.cardChecks.map(check => check.text)'), [proof]);
+    assert.equal(await run(`document.querySelector('${input}').readOnly`), true);
+    await run("window.friendsFixture.resolveCardCheck(0, 'invalid-card')");
+    await text('dialog [role=alert]', english ? 'The contact card is invalid.' : 'Карточка контакта недействительна.');
+    await check();
+    await run("window.friendsFixture.resolveCardCheck(1, 'card-expired')");
+    await text('dialog [role=alert]', english ? 'The contact card has expired. Ask for a new card.' :
+      'Срок действия карточки контакта истёк. Попросите новую карточку.');
+    await check();
+    await run('window.friendsFixture.rejectCardCheck(2)');
+    await text('dialog [role=alert]', english ? 'Could not check the contact card. Try again.' :
+      'Не удалось проверить карточку контакта. Попробуйте ещё раз.');
+    await check();
+    await run("window.friendsFixture.resolveCardCheck(3, 'verified-card')");
+    await text('dialog [role=status]', english ? 'The card’s signature is valid. Compare the profile ID with its owner through another channel.' :
+      'Подпись карточки действительна. Сверьте ID профиля с владельцем по другому каналу связи.');
+    assert.equal(await run("document.querySelector('dialog input[readonly]').value"), 'b'.repeat(64));
+    assert.equal(await run(`document.querySelector('${input}').value`), '');
+
+    await setValue(proof);
+    assert.equal(await run("!!document.querySelector('dialog input[readonly]')"), false, 'a changed draft clears the old preview');
+    await check();
+    await run("document.querySelector('dialog').dispatchEvent(new Event('cancel', { cancelable: true }))");
+    await until(`!document.querySelector('dialog') && document.activeElement.textContent.trim() === ${JSON.stringify(inspectLabel)}`);
+    await profileButton(inspectLabel);
+    await until(`document.querySelector('dialog[open]') && document.activeElement === document.querySelector('${input}')`);
+    await run("window.friendsFixture.resolveCardCheck(4, 'verified-card')");
+    assert.equal(await run("!!document.querySelector('dialog input[readonly]')"), false, 'late result stays with the closed dialog');
+    assert.equal(await run(`document.querySelector('${input}').value`), '');
+    await run("document.querySelector('dialog .modal-actions button[type=button]').click()");
+    await until("!document.querySelector('dialog')");
+  }
   const watchdog = setTimeout(() => app.exit(1), 45000);
 
   try {
@@ -94,6 +172,7 @@ app.whenReady().then(async () => {
       await run('window.friendsFixture.resolveCopy(1)');
       await text(main + ' [role=status]', english ? 'Copied to clipboard.' : 'Скопировано в буфер обмена.');
       assert.equal(await run(`document.activeElement === document.querySelector('${main} button')`), true);
+      await checkContactCard(english);
       assert.equal(await run('JSON.stringify(Object.entries(localStorage))'), storageBefore);
 
       await run("document.querySelector('.home-action-join').click(); document.querySelector('.home-action-create').click()");
@@ -128,7 +207,7 @@ app.whenReady().then(async () => {
       await run("document.querySelector('.home-action-join').click(); document.querySelector('.home-action-create').click()");
       assert.deepEqual(await run('window.friendsFixture.actions'), ['join', 'host']);
     }
-    console.log('PASS mounted PawTalk Home Friends profile onboarding and ID copy in RU/EN with synthetic IPC adapter');
+    console.log('PASS mounted PawTalk Home Friends onboarding, ID copy and contact-card copy/preview in RU/EN with synthetic IPC');
     clearTimeout(watchdog);
     app.exit(0);
   } catch (error) {

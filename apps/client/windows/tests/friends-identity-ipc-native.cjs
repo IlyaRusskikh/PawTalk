@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const { mkdirSync, mkdtempSync } = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, clipboard } = require('electron');
 
 if (process.platform !== 'win32' || app.isPackaged) {
   throw new Error('Friends identity IPC smoke requires development Electron on Windows');
@@ -19,6 +19,9 @@ app.setName('PawTalk Friends Identity IPC smoke');
 app.setPath('userData', profile);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-background-networking');
+// Exercise the real handler without replacing the desktop's clipboard.
+let copiedCard;
+clipboard.writeText = value => { copiedCard = value; };
 delete process.env.PAWTALK_DEV_URL;
 process.argv.push('--smoke', '--offscreen-smoke');
 
@@ -58,7 +61,7 @@ client.then(async window => {
   });
   try {
     await other.loadURL(renderer);
-    for (const method of ['getFriendsIdentity', 'createFriendsIdentity']) {
+    for (const method of ['getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsContactCard', 'inspectFriendsContactCard']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
       assert.equal(rejected, true, `an unrelated webContents cannot call ${method}`);
@@ -81,7 +84,27 @@ client.then(async window => {
   assert.deepEqual(await run('window.desktop.createFriendsIdentity()'), created, 'explicit retry returns the same root ID');
   assert.deepEqual(await credentialNames(), afterCreate);
 
-  console.log('PASS Friends identity IPC public-only read/create, serialized creation and unauthorized denial');
+  const credentialFile = path.join(credentials, afterCreate[0]);
+  const beforeCopy = await fs.readFile(credentialFile);
+  const beforeCopyStat = await fs.stat(credentialFile);
+  const otherId = created.profileId === 'a'.repeat(64) ? 'b'.repeat(64) : 'a'.repeat(64);
+  assert.equal(await run(`window.desktop.copyFriendsContactCard('${otherId}').then(
+    () => false, error => error.message.includes('FRIENDS_CONTACT_CARD_UNAVAILABLE'))`), true);
+  assert.equal(copiedCard, undefined);
+  assert.equal(await run(`window.desktop.copyFriendsContactCard('${created.profileId}')`), undefined);
+  assert.match(copiedCard, /^pawtalk-friends:v1:/);
+  const payload = JSON.parse(Buffer.from(copiedCard.split(':')[2], 'base64url').toString('utf8'));
+  assert.equal(payload.purpose, 'identity-only');
+  assert.deepEqual(payload.routes, []);
+  const preview = await run(`window.desktop.inspectFriendsContactCard(${JSON.stringify(copiedCard)})`);
+  assert.deepEqual(preview, { status: 'verified-card', profileId: created.profileId });
+  assert.deepEqual(await run("window.desktop.inspectFriendsContactCard('not a card')"), { status: 'invalid-card' });
+  assert.deepEqual(await credentialNames(), afterCreate);
+  assert.deepEqual(await fs.readFile(credentialFile), beforeCopy);
+  assert.equal((await fs.stat(credentialFile)).mtimeMs, beforeCopyStat.mtimeMs,
+    'copy and preview must not rewrite the stored profile');
+
+  console.log('PASS Friends identity and contact card IPC with real main, preload and protected root');
   clearTimeout(watchdog);
   app.exit(0);
 }).catch(error => {

@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import verifier from '../electron/friends-request-proof.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import contactCards from '../electron/friends-contact-card.cjs';
+import contactExchange from '../electron/friends-contact-exchange.cjs';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 
@@ -442,4 +443,29 @@ test('signed cards with unsafe, ambiguous or excessive route declarations are re
   }
   assert.deepEqual(verify(signCard(owner, nowMs, { purpose: 'identity-only', routes: [] })).identity.routes, []);
   assert.equal(verify({ ...card, signature: card.signature.slice(1) + '=' }).status, 'malformed-card');
+});
+
+test('clipboard exchange previews a canonical signed card without returning routes or the root', () => {
+  const owner = identity();
+  const nowMs = 1_700_000_000_000;
+  const card = signCard(owner, nowMs);
+  const { inspectContactCard, serializeContactCard } = contactExchange;
+  const text = serializeContactCard(card);
+  assert.deepEqual(inspectContactCard(' ' + text + '\n', nowMs),
+    { status: 'verified-card', profileId: owner.id });
+  assert.deepEqual(inspectContactCard(text, card.expiresAtMs), { status: 'card-expired' });
+
+  const prefix = 'pawtalk-friends:v1:';
+  const encoded = text.slice(prefix.length);
+  const json = Buffer.from(encoded, 'base64url').toString('utf8');
+  const pack = value => prefix + Buffer.from(value).toString('base64url');
+  for (const rejected of [
+    null, {}, text.replace(':v1:', ':v2:'), text + '=', text + ' '.repeat(500), prefix + 'a'.repeat(12_000),
+    pack(Buffer.from([0xff, 0xfe])), pack(json.replace('"version":1', '"version":1,"version":1')),
+    pack(' ' + json), pack(JSON.stringify({ bearer: 'unexpected', ...card })),
+    serializeContactCard({ ...card, purpose: 'identity-only' }),
+    serializeContactCard({ ...card, routes: [{ ...card.routes[0], origin: 'https://127.0.0.1' }] }),
+  ]) {
+    assert.deepEqual(inspectContactCard(rejected, nowMs), { status: 'invalid-card' });
+  }
 });

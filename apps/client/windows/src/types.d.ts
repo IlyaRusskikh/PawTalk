@@ -3,6 +3,8 @@ interface UpdateState { status: 'idle' | 'checking' | 'check-failed' | 'availabl
 interface AudioContext { setSinkId(sinkId: string): Promise<void>; }
 interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?: 2 | 3; e2ee?: boolean; name?: string; port?: number; mapped?: boolean; internet?: boolean; localAddress?: string; invitations?: string[]; message?: string; }
 interface PublicFriendsIdentity { profileId: string; }
+type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
+  | { status: 'invalid-card' | 'card-expired' };
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -13,6 +15,8 @@ interface Window {
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
+    copyFriendsContactCard?(profileId: string): Promise<void>;
+    inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     onMembershipServerEvent?(callback:(event:import('./membership').ServerEvent)=>void):()=>void;
     onMembershipLiveStatus?(callback:(event:{serverId:string;live:boolean})=>void):()=>void;
     onMembershipProtectedEvent?(callback:(event:import('./membership').ProtectedServerEvent)=>void):()=>void;

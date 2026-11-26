@@ -18,6 +18,7 @@ const { HostCheck } = require('./host-check.cjs');
 const { HostError, hostResult } = require('./host-errors.cjs');
 const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
+const { contactCardLifetimeMs, inspectContactCard, serializeContactCard } = require('./friends-contact-exchange.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
 const { UpdateRooms } = require('./update-rooms.cjs');
@@ -98,6 +99,31 @@ function registerIPC(friendsIdentity) {
       }
     });
   }
+  ipcMain.handle('friends-contact-card-copy', async (event, profileId, ...extra) => {
+    authorized(event);
+    if (extra.length || typeof profileId !== 'string' || profileId.length !== 64 || /[^0-9a-f]/.test(profileId)) {
+      throw new Error('FRIENDS_CONTACT_CARD_INVALID_INPUT');
+    }
+    const nowMs = Date.now();
+    let text;
+    try {
+      const result = await friendsIdentity.issuePrivateContactCard({
+        expectedProfileId: profileId, selectedRoutes: [], purpose: 'identity-only',
+        expiresAtMs: nowMs + contactCardLifetimeMs, maxLifetimeMs: contactCardLifetimeMs, clock: Date.now,
+      });
+      if (result.status !== 'issued-card') throw new Error('Card issuance unavailable');
+      text = serializeContactCard(result.card);
+    } catch {
+      throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
+    }
+    authorized(event);
+    clipboard.writeText(text);
+  });
+  ipcMain.handle('friends-contact-card-inspect', (event, text, ...extra) => {
+    authorized(event);
+    if (extra.length) return { status: 'invalid-card' };
+    return inspectContactCard(text, Date.now());
+  });
   require('./screen-capture.cjs').registerScreenCapture({ ipcMain, session: session.defaultSession, authorized, getWindow: () => win, native });
   if (screenDiagnostics) {
     const directory = path.join(app.getPath('userData'), 'diagnostics');

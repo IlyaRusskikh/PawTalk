@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
+import { FriendsContactCardDialog } from './FriendsContactCardDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -15,24 +16,35 @@ type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
   create(): Promise<PublicFriendsIdentity>;
   copy?(profileId: string): Promise<void>;
+  copyContactCard?(profileId: string): Promise<void>;
+  inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
 };
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
-  const { getFriendsIdentity, createFriendsIdentity, copyChatText } = window.desktop ?? {};
+  const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
-    ? { load: getFriendsIdentity, create: createFriendsIdentity, copy: copyChatText }
+    ? {
+      load: getFriendsIdentity, create: createFriendsIdentity, copy: copyChatText,
+      copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
+    }
     : null;
 }
 
-export function FriendsProfile({ load, create, copy, headingRef }: FriendsProfileAccess & {
+type CopyTarget = 'id' | 'card';
+type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
+
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, headingRef }: FriendsProfileAccess & {
   headingRef?: Ref<HTMLHeadingElement>;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
-  const [copyStatus, setCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
+  const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
+  const [inspectingContactCard, setInspectingContactCard] = useState(false);
   const createPending = useRef(false);
   const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
+  const inspectButton = useRef<HTMLButtonElement>(null);
+  const restoreInspectFocus = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -68,15 +80,23 @@ export function FriendsProfile({ load, create, copy, headingRef }: FriendsProfil
     }
   }
 
-  async function copyProfile(profileId: string) {
-    if (!copy || copyPending.current) return;
+  useLayoutEffect(() => {
+    if (!inspectingContactCard && restoreInspectFocus.current) {
+      restoreInspectFocus.current = false;
+      inspectButton.current?.focus();
+    }
+  }, [inspectingContactCard]);
+
+  async function copyProfile(profileId: string, target: CopyTarget) {
+    const copyValue = target === 'card' ? copyContactCard : copy;
+    if (!copyValue || copyPending.current) return;
     copyPending.current = true;
-    setCopyStatus('copying');
+    setCopyStatus({ status: 'copying', target });
     try {
-      await copy(profileId);
-      setCopyStatus('copied');
+      await copyValue(profileId);
+      setCopyStatus({ status: 'copied' });
     } catch {
-      setCopyStatus('error');
+      setCopyStatus({ status: 'error', target });
     } finally {
       copyPending.current = false;
     }
@@ -104,14 +124,33 @@ export function FriendsProfile({ load, create, copy, headingRef }: FriendsProfil
           <input ref={profileInput} value={state.profileId} readOnly
             onFocus={event => event.currentTarget.select()}/>
         </label>
-        {copy && <Button type="button" aria-disabled={copyStatus === 'copying' || undefined}
-          onClick={() => void copyProfile(state.profileId)}>
+        {copy && <Button type="button" aria-disabled={copyStatus.status === 'copying' || undefined}
+          onClick={() => void copyProfile(state.profileId, 'id')}>
           {t('Скопировать ID профиля')}
         </Button>}
-        {copyStatus === 'copied' && <p role="status">{t('Скопировано в буфер обмена.')}</p>}
-        {copyStatus === 'error' && <p className="text-error" role="alert">
-          {t('Не удалось скопировать. Выделите значение и нажмите Ctrl+C.')}
+        {copyContactCard && <Button type="button" aria-disabled={copyStatus.status === 'copying' || undefined}
+          onClick={() => void copyProfile(state.profileId, 'card')}>
+          {t('Скопировать карточку контакта')}
+        </Button>}
+        {copyStatus.status === 'copying' && copyStatus.target === 'card' &&
+          <p role="status">{t('Копируем карточку контакта…')}</p>}
+        {copyStatus.status === 'copied' && <p role="status">{t('Скопировано в буфер обмена.')}</p>}
+        {copyStatus.status === 'error' && <p className="text-error" role="alert">
+          {copyStatus.target === 'card' ? t('Не удалось скопировать карточку контакта. Попробуйте ещё раз.') :
+            t('Не удалось скопировать. Выделите значение и нажмите Ctrl+C.')}
         </p>}
+        {inspectContactCard && <>
+          <Button type="button" onClick={event => {
+            inspectButton.current = event.currentTarget;
+            setInspectingContactCard(true);
+          }}>
+            {t('Проверить карточку контакта')}
+          </Button>
+          {inspectingContactCard && <FriendsContactCardDialog inspect={inspectContactCard} onClose={() => {
+            restoreInspectFocus.current = true;
+            setInspectingContactCard(false);
+          }}/>}
+        </>}
       </>}
     </div>
   </section>;

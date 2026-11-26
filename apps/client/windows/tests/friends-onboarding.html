@@ -18,15 +18,19 @@
   const reads = [];
   const creates = [];
   const copies = [];
+  const cardCopies = [];
+  const cardChecks = [];
   const read = () => new Promise((resolve, reject) => reads.push({ resolve, reject }));
   const create = () => new Promise((resolve, reject) => creates.push({ resolve, reject }));
   const copy = text => new Promise((resolve, reject) => copies.push({ text, resolve, reject }));
+  const copyCard = profileId => new Promise((resolve, reject) => cardCopies.push({ profileId, resolve, reject }));
+  const inspectCard = text => new Promise((resolve, reject) => cardChecks.push({ text, resolve, reject }));
   const profile = { profileId: 'a'.repeat(64) };
   window.desktop = {
     getLanguage: async () => parameters.get('lang'),
     ...(mode === 'old' ? {} : { getFriendsIdentity: read }),
     ...(mode === 'old' || mode === 'partial' ? {} : { createFriendsIdentity: create }),
-    ...(mode === '' ? { copyChatText: copy } : {}),
+    ...(mode === '' ? { copyChatText: copy, copyFriendsContactCard: copyCard, inspectFriendsContactCard: inspectCard } : {}),
   };
 
   await initializeLanguage();
@@ -47,12 +51,19 @@
     reads,
     creates,
     copies,
+    cardCopies,
+    cardChecks,
     resolveRead: (index, exists) => reads[index].resolve(exists ? profile : null),
     rejectRead: (index, code) => reads[index].reject(new Error(code)),
     resolveCreate: index => creates[index].resolve(profile),
     rejectCreate: index => creates[index].reject(new Error('synthetic create failure')),
     resolveCopy: index => copies[index].resolve(),
     rejectCopy: index => copies[index].reject(new Error('synthetic copy failure')),
+    resolveCardCopy: index => cardCopies[index].resolve(),
+    rejectCardCopy: index => cardCopies[index].reject(new Error('synthetic card copy failure')),
+    resolveCardCheck: (index, status) => cardChecks[index].resolve(status === 'verified-card'
+      ? { status, profileId: 'b'.repeat(64) } : { status }),
+    rejectCardCheck: index => cardChecks[index].reject(new Error('synthetic card parser failure')),
     setHosting(value) { hosting = value; render(); },
     setDisabled(value) { disabled = value; render(); },
   };
