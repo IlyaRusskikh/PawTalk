@@ -74,15 +74,30 @@ with patch.object(controller, 'admin', return_value=True), patch.object(
             with controller.lock(authority.lock_file, timeout=5):
                 installed = authority._unused_installation_locked()
                 state = authority._provision_locked(installed, scope['generation'], 2, fixture['initial'], allow_genesis=True)
+    if phase == 'reset-stage':
+        manager.directory.mkdir(parents=True, exist_ok=True)
+        save(manager.state_file, {'project': scope['project'], 'image': release.IMAGE + '@' + digest,
+            'windows': {'sha256': windows}})
+        previous = fixture['previous']
+        with controller.lock(authority.lock_file, timeout=5):
+            installed = authority._unused_installation_locked()
+            authority._provision_locked(installed, previous['generation'], 2, fixture['previousHead'],
+                                         relay_id=previous['relayId'])
+            authority._quarantine_restore_locked()
+        authority.stage_reset(scope['project'], previous['relayId'], previous['generation'],
+                              scope['relayId'], scope['generation'], fixture['initial'], lambda: None)
+        state = release.read_relay_recovery_floor(manager.directory)['authority']
     if phase in ('pending', 'advanced', 'prepare'):
         state = authority.prepare(scope['project'], scope['generation'], fixture['initial'], fixture['next'])
     if phase in ('advanced', 'finalize'):
         state = authority.finalize(scope['project'], scope['generation'], fixture['next'])
-    if phase in ('clean', 'pending', 'advanced', 'observe', 'transition', 'genesis'):
+    if phase in ('clean', 'pending', 'advanced', 'observe', 'transition', 'genesis', 'reset'):
         try:
             exchange = {'transition': authority.transition_runtime, 'observe': authority.observe_runtime}.get(phase, authority.observe_runtime)
             if phase == 'genesis':
                 exchange = authority.authorize_genesis_runtime
+            elif phase == 'reset':
+                exchange = authority.reset_runtime
             proof = exchange(scope, fixture['request'], bytes.fromhex(fixture['key']), fixture['nowMs'])
         except (ValueError, PermissionError):
             print(json.dumps({'denied': True}))
@@ -500,5 +515,70 @@ func TestRelayGenesisInstallsOnlyAfterRealManagerProvision(t *testing.T) {
 	restoredAuthority := startupRelayAuthority(restored.store, binding)
 	if exists, err := restoredAuthority.hasRelayGenesis(ctx); err != nil || exists {
 		t.Fatalf("restored empty Server received authority: %v, %v", exists, err)
+	}
+}
+
+func TestRelayGenerationResetCoordinatesRealManagerAfterLostFinalize(t *testing.T) {
+	executable, source := relayManagerPython(t)
+	directory := t.TempDir()
+	fixture := newRelayRosterTestFixture(t)
+	previous := fixture.scope
+	oldAuthority := relayAuthorityDatabase{db: fixture.store.db, scope: previous, maxRows: 16}
+	oldGenesis := testRelayAuthorityGenesis(t, fixture, oldAuthority)
+	issueRelayRosterTestGrant(t, fixture, "old-relay-grant", fixture.claim.ProfileID)
+	binding := fixture.runtime(t, nil).hostBinding("pawtalk-123456789abc")
+	binding.Generation = strings.Repeat("e", 64)
+	authority := startupRelayAuthority(fixture.store, binding)
+	ctx := t.Context()
+	target, err := planRelayGenesis(ctx, authority.scope, strings.Repeat("d", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+		map[string]any{"binding": binding, "phase": "reset-stage", "initial": target, "previousHead": oldGenesis,
+			"previous": map[string]string{"relayId": previous.RelayID, "generation": previous.GenerationID}})
+	if err != nil || staged.Committed != oldGenesis {
+		t.Fatalf("stage reset in independent Manager state: %+v, %v", staged, err)
+	}
+	clock := func() time.Time { return fixture.now }
+	secret := [32]byte{4, 5, 6}
+	dropped := errors.New("lost reset finalize response")
+	var actions []string
+	call := func(ctx context.Context, phase string, request any) (relayHostObservationResponse, error) {
+		reply, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+			map[string]any{"binding": binding, "phase": phase, "request": request,
+				"key": hex.EncodeToString(secret[:]), "nowMs": fixture.now.UnixMilli()})
+		if err == nil && reply.Denied {
+			err = errRelayHostObservationDenied
+		}
+		return reply.relayHostObservationResponse, err
+	}
+	exchange := func(ctx context.Context, request relayHostResetRequest) (relayHostObservationResponse, error) {
+		actions = append(actions, request.Action)
+		reply, err := call(ctx, "reset", request)
+		if request.Action != relayHostResetFinalize || err != nil {
+			return reply, err
+		}
+		// The real Manager persists the new generation before this fixture
+		// discards the signed response.
+		return relayHostObservationResponse{}, dropped
+	}
+	observe := func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+		return call(ctx, "observe", request)
+	}
+	reset := func() error {
+		return coordinateRelayGenerationReset(ctx, fixture.store, binding, previous, target, secret, clock, exchange, observe)
+	}
+	if err := reset(); !errors.Is(err, dropped) {
+		t.Fatalf("expected loss after real Manager finalization, got %v", err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, authority, target, nil)
+	expectRelayAuthorityCurrent(t, fixture, oldAuthority, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)
+	expectRelayAuthorityGrantCount(t, fixture, 0)
+	if err := reset(); err != nil {
+		t.Fatalf("reconcile completed reset through ordinary observation: %v", err)
+	}
+	if !slices.Equal(actions, []string{relayHostResetAuthorize, relayHostResetFinalize}) {
+		t.Fatalf("reset retry repeated a host mutation: %v", actions)
 	}
 }

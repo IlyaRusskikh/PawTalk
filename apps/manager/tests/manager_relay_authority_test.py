@@ -54,6 +54,15 @@ def transition_mac(secret, kind, request, *, protocol='transition'):
     return fixture_mac(secret, fields)
 
 
+def reset_mac(secret, kind, request, *, protocol='reset'):
+    head = request['head']
+    fields = (f'pawtalk-relay-host-{protocol}-{kind}-v1', request['project'], request['relayId'],
+              request['generation'], request['runtimeId'], request['nonce'], request['action'], request['previousRelayId'],
+              request['previousGeneration'], str(head['revision']), head['operation'], head['digest'],
+              str(request['issuedAtMs']), str(request['expiresAtMs']))
+    return fixture_mac(secret, fields)
+
+
 def fixture_mac(secret, fields):
     encoded = [field.encode('utf-8') for field in fields]
     frame = b''.join(struct.pack('>I', len(field)) + field for field in encoded)
@@ -1082,6 +1091,200 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Invalid Relay recovery quarantine'):
                     self.manager._restore_snapshot(meta, archive, resume=True)
                 load.assert_not_called()
+
+    def reset_request(self, action, **changes):
+        binding = dict(project=self.project, relayId='b' * 64, generation='c' * 64, runtimeId='d' * 32)
+        request = dict(binding, action=action, previousRelayId='a' * 64, previousGeneration=self.generation,
+                       head=dict(revision=1, operation='e' * 64, digest='f' * 64),
+                       nonce='9' * 64, issuedAtMs=1000, expiresAtMs=6000)
+        request.update(changes)
+        secret = bytes(range(32))
+        request['mac'] = reset_mac(secret, 'request', request)
+        return binding, request, secret
+
+    def stage_fixture_reset(self, require_isolation=lambda: None, **changes):
+        _, request, _ = self.reset_request('authorize', **changes)
+        return self.authority.stage_reset(request['project'], request['previousRelayId'], request['previousGeneration'],
+                                          request['relayId'], request['generation'], request['head'], require_isolation)
+
+    def quarantined_reset_fixture(self):
+        self.provision()
+        record = json.loads(self.authority.path.read_text())
+        # The old pending transition is independent of the isolated replacement head.
+        record['authority'].update(relayId='a' * 64, quarantined=True, pending=self.next)
+        save(self.authority.path, record)
+        return record
+
+    def test_stage_reset_requires_qualified_quarantined_scope_and_fresh_isolation_only_once(self):
+        original = self.quarantined_reset_fixture()
+        count = 0
+
+        def isolated():
+            nonlocal count
+            count += 1
+            self.assertEqual(json.loads(self.authority.path.read_text()), original)
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with controller.lock(self.authority.lock_file, timeout=0):
+                    self.fail('isolation was checked without the host operation lock')
+
+        def denied():
+            raise ValueError('fixture target is not isolated')
+
+        with self.assertRaisesRegex(ValueError, 'not isolated'):
+            self.stage_fixture_reset(denied)
+        for result in (False, True):
+            with self.assertRaisesRegex(ValueError, 'isolation verifier did not explicitly succeed'):
+                self.stage_fixture_reset(lambda: result)
+        self.assertEqual(json.loads(self.authority.path.read_text()), original)
+        for changes in (dict(previousRelayId='7' * 64), dict(previousGeneration='7' * 64),
+                        dict(generation=self.generation), dict(head=dict(self.first, revision=2))):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.stage_fixture_reset(isolated, **changes)
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.stage_fixture_reset(isolated)
+        self.assertEqual(count, 0)
+
+        staged = self.stage_fixture_reset(isolated)
+        expected = {'relayId': 'b' * 64, 'generation': 'c' * 64,
+                    'head': dict(revision=1, operation='e' * 64, digest='f' * 64), 'phase': 'ready'}
+        self.assertEqual(staged, expected)
+        durable = self.authority.path.read_bytes()
+        with patch.object(controller, 'save', side_effect=AssertionError('exact retry must not rewrite reset intent')):
+            self.assertEqual(self.stage_fixture_reset(denied), expected)
+            with self.assertRaisesRegex(ValueError, 'different Relay reset'):
+                self.stage_fixture_reset(denied, generation='7' * 64)
+        self.assertEqual(count, 1)
+        self.assertEqual(self.authority.path.read_bytes(), durable)
+        self.assertEqual(json.loads(durable), dict(original, authority=dict(original['authority'], reset=expected)))
+
+    def test_reset_requires_exact_signed_scopes_intent_and_order_before_replacing_authority(self):
+        original = self.quarantined_reset_fixture()
+        _, old_observation, old_secret = self.observation_request()
+        binding, authorize, secret = self.reset_request('authorize')
+        _, finalize, _ = self.reset_request('finalize')
+        with self.assertRaisesRegex(ValueError, 'reset intent'):
+            self.authority.reset_runtime(binding, authorize, secret, 1000)
+        staged = self.stage_fixture_reset()
+        for changes in (dict(previousRelayId='8' * 64), dict(previousGeneration='8' * 64),
+                        dict(relayId='8' * 64), dict(generation='8' * 64), dict(head=dict(staged['head'], digest='8' * 64))):
+            _, wrong, _ = self.reset_request('authorize', **changes)
+            wrong_binding = {key: wrong[key] for key in binding}
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.authority.reset_runtime(wrong_binding, wrong, secret, 1000)
+        for wrong in (dict(authorize, action='finalize'), dict(authorize, extra=True),
+                      dict(authorize, mac=reset_mac(secret, 'response', authorize)),
+                      dict(authorize, mac=reset_mac(secret, 'request', authorize, protocol='genesis'))):
+            with self.assertRaises(ValueError):
+                self.authority.reset_runtime(binding, wrong, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'time window'):
+            self.authority.reset_runtime(binding, authorize, secret, authorize['expiresAtMs'])
+        with self.assertRaisesRegex(ValueError, 'phase'):
+            self.authority.reset_runtime(binding, finalize, secret, 1000)
+        self.assertEqual(self.authority.reset_runtime(binding, authorize, secret, 1000),
+                         {'mac': reset_mac(secret, 'response', authorize)})
+        self.assertEqual(self.stage_fixture_reset(lambda: self.fail('issued reset retried isolation')),
+                         dict(staged, phase='issued'))
+        with self.assertRaisesRegex(ValueError, 'phase'):
+            self.authority.reset_runtime(binding, authorize, secret, 1000)
+        old_binding = {key: old_observation[key] for key in binding}
+        with self.assertRaisesRegex(ValueError, 'quarantined'):
+            self.authority.observe_runtime(old_binding, old_observation, old_secret, 1000)
+
+        self.assertEqual(self.authority.reset_runtime(binding, finalize, secret, 1000),
+                         {'mac': reset_mac(secret, 'response', finalize)})
+        expected = dict(original, authority={'relayId': binding['relayId'], 'generation': binding['generation'],
+                                            'committed': staged['head'], 'pending': None})
+        self.assertEqual(json.loads(self.authority.path.read_text()), expected)
+        with self.assertRaises(ValueError):
+            self.authority.reset_runtime(binding, finalize, secret, 1000)
+        with self.assertRaises(ValueError):
+            self.authority.observe_runtime(old_binding, old_observation, old_secret, 1000)
+        _, observe, _ = self.observation_request(staged['head'], **binding)
+        self.assertEqual(self.authority.observe_runtime(binding, observe, secret, 1000),
+                         {'mac': observation_mac(secret, 'response', observe)})
+
+    def test_reset_after_lost_host_replies_uses_issued_intent_and_then_ordinary_observation(self):
+        self.quarantined_reset_fixture()
+        staged = self.stage_fixture_reset()
+        binding, authorize, secret = self.reset_request('authorize')
+        _, finalize, _ = self.reset_request('finalize')
+
+        def save_then_error(path, record):
+            save(path, record)
+            raise OSError('fixture ambiguous save after durable replacement')
+
+        with patch.object(controller, 'save', side_effect=save_then_error):
+            with self.assertRaisesRegex(OSError, 'ambiguous save'):
+                self.authority.reset_runtime(binding, authorize, secret, 1000)
+        self.assertEqual(json.loads(self.authority.path.read_text())['authority']['reset'], dict(staged, phase='issued'))
+        with self.assertRaisesRegex(ValueError, 'phase'):
+            self.authority.reset_runtime(binding, authorize, secret, 1000)
+        with patch.object(controller, 'save', side_effect=save_then_error):
+            with self.assertRaisesRegex(OSError, 'ambiguous save'):
+                self.authority.reset_runtime(binding, finalize, secret, 1000)
+        with self.assertRaises(ValueError):
+            self.authority.reset_runtime(binding, finalize, secret, 1000)
+        _, observe, _ = self.observation_request(staged['head'], **binding)
+        self.assertEqual(self.authority.observe_runtime(binding, observe, secret, 1000),
+                         {'mac': observation_mac(secret, 'response', observe)})
+
+    @requires_linux_peer
+    def test_reset_wire_operation_uses_exact_runtime_scope(self):
+        self.quarantined_reset_fixture()
+        self.stage_fixture_reset()
+        now = time.time_ns() // 1_000_000
+        for action in ('authorize', 'finalize'):
+            binding, request, secret = self.reset_request(action, issuedAtMs=now, expiresAtMs=now + 5000)
+            wire = socket_frame(json.dumps({'operation': 'reset', 'request': request}).encode())
+            response = self.exchange_runtime_socket(wire, binding, secret)
+            self.assertGreater(len(response), 4)
+            self.assertEqual(struct.unpack('>I', response[:4])[0], len(response) - 4)
+            self.assertEqual(json.loads(response[4:]), {'mac': reset_mac(secret, 'response', request)})
+            self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
+
+    def test_reset_without_registered_quarantine_and_malformed_intent_fails_closed(self):
+        self.provision()
+        with self.assertRaisesRegex(ValueError, 'quarantined registered authority'):
+            self.stage_fixture_reset()
+        original = json.loads(self.authority.path.read_text())
+        save(self.authority.path, dict(original, authority=dict(original['authority'], quarantined=True)))
+        with self.assertRaisesRegex(ValueError, 'quarantined registered authority'):
+            self.stage_fixture_reset()
+        original['authority'].update(relayId='a' * 64, reset=None)
+        save(self.authority.path, original)
+        binding, request, secret = self.observation_request()
+        with self.assertRaisesRegex(ValueError, 'reset intent without quarantine'):
+            self.authority.observe_runtime(binding, request, secret, 1000)
+        original['authority']['quarantined'] = True
+        save(self.authority.path, original)
+        with self.assertRaisesRegex(ValueError, 'Invalid Relay reset intent'):
+            self.stage_fixture_reset()
+
+    def test_later_restore_invalidates_ready_or_issued_isolation_before_candidate_import(self):
+        original = self.quarantined_reset_fixture()
+        meta, archive, _source = self.relay_restore_fixture()
+        binding, authorize, secret = self.reset_request('authorize')
+        _, finalize, _ = self.reset_request('finalize')
+
+        def import_candidate(_state, _archive):
+            self.assertEqual(json.loads(self.authority.path.read_text()), original)
+            raise OSError('fixture later restore failure')
+
+        for issued in (False, True):
+            with self.subTest(issued=issued):
+                self.stage_fixture_reset()
+                if issued:
+                    self.authority.reset_runtime(binding, authorize, secret, 1000)
+                with (patch.object(self.manager.runtime, 'import_backup', side_effect=import_candidate) as load,
+                      controller.lock(self.authority.lock_file, timeout=5)):
+                    with self.assertRaisesRegex(OSError, 'later restore failure'):
+                        self.manager._restore_snapshot(meta, archive, resume=True)
+                    load.assert_called_once()
+                for request in (authorize, finalize):
+                    with self.assertRaisesRegex(ValueError, 'Invalid Relay reset intent'):
+                        self.authority.reset_runtime(binding, request, secret, 1000)
+                self.assertEqual(json.loads(self.authority.path.read_text()), original)
 
     def test_provision_denies_unknown_artifact_or_missing_anchor_after_activation(self):
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):

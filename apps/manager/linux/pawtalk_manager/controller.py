@@ -40,10 +40,13 @@ _TRANSITION_REQUEST_DOMAIN = 'pawtalk-relay-host-transition-request-v1'
 _TRANSITION_RESPONSE_DOMAIN = 'pawtalk-relay-host-transition-response-v1'
 _GENESIS_REQUEST_DOMAIN = 'pawtalk-relay-host-genesis-request-v1'
 _GENESIS_RESPONSE_DOMAIN = 'pawtalk-relay-host-genesis-response-v1'
+_RESET_REQUEST_DOMAIN = 'pawtalk-relay-host-reset-request-v1'
+_RESET_RESPONSE_DOMAIN = 'pawtalk-relay-host-reset-response-v1'
 _BINDING_FIELDS = ('project', 'relayId', 'generation', 'runtimeId')
 _HOST_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'issuedAtMs', 'expiresAtMs', 'mac'}
 _OBSERVATION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'head'}
 _TRANSITION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'action', 'predecessor', 'successor'}
+_RESET_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'action', 'previousRelayId', 'previousGeneration', 'head'}
 _MAX_SAFE_INTEGER = 2**53 - 1
 _RELAY_HOST_SOCKET_LIMIT = 4096
 _RELAY_HOST_PEER = struct.Struct('iII')
@@ -71,6 +74,23 @@ def _relay_authority_quarantined(authority):
     if authority['quarantined'] is not True:
         raise ValueError('Invalid Relay recovery quarantine')
     return True
+
+
+def _relay_reset_head(value):
+    head = _relay_authority_head(value)
+    if head['revision'] != 1:
+        raise ValueError('Relay reset requires an exact initial checkpoint')
+    return head
+
+
+def _relay_reset_intent(authority):
+    intent = authority.get('reset')
+    if (not isinstance(intent, dict) or intent.keys() != {'relayId', 'generation', 'head', 'phase'}
+            or not _relay_observation_matches(intent['relayId'], r'[a-f0-9]{64}')
+            or not _relay_observation_matches(intent['generation'], r'[a-f0-9]{64}')
+            or intent['generation'] == authority['generation'] or intent['phase'] not in ('ready', 'issued')):
+        raise ValueError('Invalid Relay reset intent')
+    return dict(intent, head=_relay_reset_head(intent['head']))
 
 
 def _relay_host_mac(secret, domain, fields):
@@ -139,6 +159,22 @@ def _verify_relay_transition_request(binding, request, secret, now_ms):
     return scope, action, predecessor, successor, fields, expires - now_ms
 
 
+def _verify_relay_reset_request(binding, request, secret, now_ms):
+    scope, issued, expires = _relay_host_request_context(
+        binding, request, secret, now_ms, _RESET_REQUEST_FIELDS, 'reset')
+    action, previous_relay_id, previous_generation = request['action'], request['previousRelayId'], request['previousGeneration']
+    if (type(action) is not str or action not in ('authorize', 'finalize')
+            or not _relay_observation_matches(previous_relay_id, r'[a-f0-9]{64}')
+            or not _relay_observation_matches(previous_generation, r'[a-f0-9]{64}')
+            or previous_generation == scope[2]):
+        raise ValueError('Invalid Relay reset action or previous scope')
+    head = _relay_reset_head(request['head'])
+    fields = (*scope, request['nonce'], action, previous_relay_id, previous_generation, str(head['revision']),
+              head['operation'], head['digest'], str(issued), str(expires))
+    _require_relay_host_mac(secret, _RESET_REQUEST_DOMAIN, fields, request['mac'], 'reset')
+    return scope, action, previous_relay_id, previous_generation, head, fields, expires - now_ms
+
+
 def _remaining_relay_host_window(deadline, kind):
     remaining = deadline - monotonic()
     if remaining <= 0:
@@ -194,7 +230,8 @@ def _read_relay_socket_request(connection, deadline):
     envelope = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
                           parse_constant=_reject_relay_socket_json_constant)
     if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
-            or envelope['operation'] not in ('observe', 'transition', 'genesis') or type(envelope['request']) is not dict):
+            or envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset')
+            or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
     return envelope['operation'], envelope['request']
 
@@ -265,9 +302,34 @@ class RelayRecoveryAuthority:
         if record is None or record['schema'] != 2:
             return
         authority = record['authority']
-        if not _relay_authority_quarantined(authority):
-            authority['quarantined'] = True
+        if _relay_authority_quarantined(authority) and 'reset' not in authority:
+            return
+        authority['quarantined'] = True
+        # A new restore makes any earlier payload-isolation evidence stale.
+        authority.pop('reset', None)
+        save(self.path, record)
+
+    def stage_reset(self, project, previous_relay_id, previous_generation, relay_id, generation, head, require_isolation):
+        """Stage a new scope if the trusted verifier returns None; any exception denies."""
+        self._require_admin()
+        values = (previous_relay_id, previous_generation, relay_id, generation)
+        if (any(not _relay_observation_matches(value, r'[a-f0-9]{64}') for value in values)
+                or generation == previous_generation or not callable(require_isolation)):
+            raise ValueError('Invalid Relay reset scope or isolation verifier')
+        intent = {'relayId': relay_id, 'generation': generation, 'head': _relay_reset_head(head), 'phase': 'ready'}
+        with lock(self.lock_file, timeout=5):
+            record = self._read_reset_locked(project, previous_relay_id, previous_generation)
+            authority = record['authority']
+            if 'reset' in authority:
+                existing = _relay_reset_intent(authority)
+                if dict(existing, phase='ready') != intent:
+                    raise ValueError('A different Relay reset is already staged')
+                return existing
+            if require_isolation() is not None:
+                raise ValueError('Relay reset isolation verifier did not explicitly succeed')
+            authority['reset'] = intent
             save(self.path, record)
+            return intent
 
     def prepare(self, project, generation, current_head, proposed_head):
         self._require_admin()
@@ -394,6 +456,39 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'transition')
             return {'mac': mac}
 
+    def reset_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None, _require_live=None):
+        """Authorize once, then commit the exact isolated initial head of the new generation."""
+        started = monotonic()
+        self._require_admin()
+        scope, action, previous_relay_id, previous_generation, head, fields, remaining_ms = _verify_relay_reset_request(
+            binding, request, secret, now_ms)
+        project, relay_id, generation, _ = scope
+        deadline = started + remaining_ms / 1000
+        if _connection_deadline is not None:
+            deadline = min(deadline, _connection_deadline)
+        with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'reset')):
+            _remaining_relay_host_window(deadline, 'reset')
+            if _require_live is not None:
+                _require_live()
+            record = self._read_reset_locked(project, previous_relay_id, previous_generation)
+            authority = record['authority']
+            phase = 'ready' if action == 'authorize' else 'issued'
+            if _relay_reset_intent(authority) != {'relayId': relay_id, 'generation': generation, 'head': head, 'phase': phase}:
+                raise ValueError('Relay reset does not match the staged head or phase')
+            _remaining_relay_host_window(deadline, 'reset')
+            if _require_live is not None:
+                _require_live()
+            if action == 'authorize':
+                authority['reset']['phase'] = 'issued'
+            else:
+                record['authority'] = {'relayId': relay_id, 'generation': generation, 'committed': head, 'pending': None}
+            save(self.path, record)
+            mac = _relay_host_mac(secret, _RESET_RESPONSE_DOMAIN, fields)
+            if _require_live is not None:
+                _require_live()
+            _remaining_relay_host_window(deadline, 'reset')
+            return {'mac': mac}
+
     def serve_runtime_connection(self, connection, binding, secret, expected_peer, *, _process=None):
         """Own and close one accepted Linux Unix stream; denial writes no frame."""
         deadline = monotonic() + 5
@@ -410,7 +505,7 @@ class RelayRecoveryAuthority:
                 if _process is not None:
                     _process.require_live()
                 handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
-                           'genesis': self.authorize_genesis_runtime}[operation]
+                           'genesis': self.authorize_genesis_runtime, 'reset': self.reset_runtime}[operation]
                 _remaining_relay_host_window(deadline, 'host exchange')
                 response = handler(binding, request, secret, time.time_ns() // 1_000_000, **options)
                 data = json.dumps(response, separators=(',', ':')).encode('utf-8')
@@ -523,7 +618,7 @@ class RelayRecoveryAuthority:
             keep_directory = preserve_mount
             yield root / run_name, listener, secret
 
-    def _read(self, project, generation, *, require_artifact=False, relay_id=None):
+    def _read_scoped(self, project, generation, *, require_artifact=False, relay_id=None):
         record = read_relay_recovery_floor(self.directory)
         if record is None or record['schema'] != 2:
             raise ValueError('Relay recovery authority is unavailable')
@@ -531,10 +626,8 @@ class RelayRecoveryAuthority:
         if installed is None or installed.get('project') != project:
             raise ValueError('Relay recovery authority does not match the installed project')
         authority = record['authority']
-        if _relay_authority_quarantined(authority):
-            raise ValueError('Relay recovery authority is quarantined')
         fields = {'generation', 'committed', 'pending'}
-        if (not fields <= authority.keys() <= fields | {'genesisAvailable', 'relayId'}
+        if (not fields <= authority.keys() <= fields | {'genesisAvailable', 'relayId', 'quarantined', 'reset'}
                 or not isinstance(authority['generation'], str)
                 or not re.fullmatch(r'[a-f0-9]{64}', authority['generation'])):
             raise ValueError('Invalid Relay recovery authority')
@@ -545,14 +638,30 @@ class RelayRecoveryAuthority:
                 raise ValueError('Invalid registered Relay identity')
             if relay_id is not None and relay_id != authority['relayId']:
                 raise ValueError('Relay recovery authority belongs to a different Relay identity')
+        if require_artifact:
+            require_relay_recovery_artifact(record, installed, windows=WINDOWS)
+        return record
+
+    def _read_reset_locked(self, project, previous_relay_id, previous_generation):
+        record = self._read_scoped(project, previous_generation, require_artifact=True, relay_id=previous_relay_id)
+        authority = record['authority']
+        if not _relay_authority_quarantined(authority) or 'relayId' not in authority:
+            raise ValueError('Relay reset requires a quarantined registered authority')
+        return record
+
+    def _read(self, project, generation, *, require_artifact=False, relay_id=None):
+        record = self._read_scoped(project, generation, require_artifact=require_artifact, relay_id=relay_id)
+        authority = record['authority']
+        if _relay_authority_quarantined(authority):
+            raise ValueError('Relay recovery authority is quarantined')
+        if 'reset' in authority:
+            raise ValueError('Invalid Relay reset intent without quarantine')
         committed = _relay_authority_head(authority['committed'])
         if ('genesisAvailable' in authority and (authority['genesisAvailable'] is not True
                 or committed['revision'] != 1 or authority['pending'] is not None)):
             raise ValueError('Invalid Relay genesis authorization state')
         if authority['pending'] is not None:
             _require_relay_successor(committed, _relay_authority_head(authority['pending']))
-        if require_artifact:
-            require_relay_recovery_artifact(record, installed, windows=WINDOWS)
         return record
 
     @staticmethod

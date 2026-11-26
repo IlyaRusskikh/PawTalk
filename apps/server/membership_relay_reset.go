@@ -37,6 +37,11 @@ var relayScopedResetTables = []string{
 // attachment generations before using this operation.
 func (authority relayAuthorityDatabase) resetGeneration(ctx context.Context, previous relaypolicy.FriendCodeScope,
 	approved relayHostAuthorityHead) error {
+	return authority.resetGenerationWithPermit(ctx, previous, approved, ctx.Err)
+}
+
+func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Context, previous relaypolicy.FriendCodeScope,
+	approved relayHostAuthorityHead, checkPermit func() error) error {
 	if !authority.valid() || !validHexID(previous.RelayID, 64) || !validHexID(previous.GenerationID, 64) ||
 		previous.GenerationID == authority.scope.GenerationID {
 		return errRelayServerAuthorityMismatch
@@ -53,45 +58,42 @@ func (authority relayAuthorityDatabase) resetGeneration(ctx context.Context, pre
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkPermit(); err != nil {
+		return err
+	}
 	if err := verifyRelayResetWriteBoundary(ctx, tx); err != nil {
 		return err
 	}
-	var table bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
-		WHERE type='table' AND name='relay_server_authority')`).Scan(&table); err != nil {
+	current, found, err := relayResetScope(ctx, tx)
+	if err != nil {
 		return err
 	}
-	if table {
-		var current relaypolicy.FriendCodeScope
-		err := tx.QueryRowContext(ctx, `SELECT relay_id,generation_id FROM main.relay_server_authority WHERE id=1`).
-			Scan(&current.RelayID, &current.GenerationID)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			// A genuinely empty Server may never have completed first genesis.
-			// installGenesis below still rejects every surviving Relay row.
-		case err != nil:
+	switch {
+	case !found:
+		// A genuinely empty Server may never have completed first genesis.
+		// installGenesis below still rejects every surviving Relay row.
+	case current == authority.scope:
+		return authority.requireResetTarget(ctx, tx, approved)
+	case current != previous:
+		return errRelayServerAuthorityMismatch
+	default:
+		if err := checkPermit(); err != nil {
 			return err
-		case current == authority.scope:
-			head, err := authority.current(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if head != approved {
-				return errRelayServerAuthorityMismatch
-			}
-			return requirePristineRelayState(ctx, tx)
-		case current != previous:
-			return errRelayServerAuthorityMismatch
-		default:
-			if err := clearPreviousRelayState(ctx, tx, previous); err != nil {
-				return err
-			}
 		}
+		if err := clearPreviousRelayState(ctx, tx, previous); err != nil {
+			return err
+		}
+	}
+	if err := checkPermit(); err != nil {
+		return err
 	}
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		return err
 	}
 	if err := authority.installGenesis(ctx, tx, approved); err != nil {
+		return err
+	}
+	if err := checkPermit(); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -145,4 +147,51 @@ func verifyRelayResetWriteBoundary(ctx context.Context, tx *sql.Tx) error {
 		return errRelayServerAuthorityMismatch
 	}
 	return nil
+}
+
+func relayResetScope(ctx context.Context, tx *sql.Tx) (relaypolicy.FriendCodeScope, bool, error) {
+	var scope relaypolicy.FriendCodeScope
+	var table bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
+		WHERE type='table' AND name='relay_server_authority')`).Scan(&table)
+	if err != nil || !table {
+		return scope, false, err
+	}
+	err = tx.QueryRowContext(ctx, `SELECT relay_id,generation_id FROM main.relay_server_authority WHERE id=1`).
+		Scan(&scope.RelayID, &scope.GenerationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return scope, false, nil
+	}
+	return scope, err == nil, err
+}
+
+func (authority relayAuthorityDatabase) requireResetTarget(ctx context.Context, tx *sql.Tx, approved relayHostAuthorityHead) error {
+	head, err := authority.current(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if head != approved {
+		return errRelayServerAuthorityMismatch
+	}
+	return requirePristineRelayState(ctx, tx)
+}
+
+func (authority relayAuthorityDatabase) hasResetTarget(ctx context.Context, previous relaypolicy.FriendCodeScope,
+	approved relayHostAuthorityHead) (bool, error) {
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := verifyRelayResetWriteBoundary(ctx, tx); err != nil {
+		return false, err
+	}
+	current, found, err := relayResetScope(ctx, tx)
+	if err != nil || !found || current == previous {
+		return false, err
+	}
+	if current != authority.scope {
+		return false, errRelayServerAuthorityMismatch
+	}
+	return true, authority.requireResetTarget(ctx, tx, approved)
 }
