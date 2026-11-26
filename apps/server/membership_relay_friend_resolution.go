@@ -241,9 +241,10 @@ func (mailbox relayDeviceMailbox) acknowledgeFriendResolution(ctx context.Contex
 
 // The host may retire opaque reply bytes after ACK or expiry. The ledger
 // releases the active charge only after the broker confirms absence.
-func (mailbox relayDeviceMailbox) reconcileFriendResolutions(ctx context.Context, batch int) (int, error) {
+func (mailbox relayDeviceMailbox) reconcileFriendResolutions(ctx context.Context,
+	sweep *relaypolicy.FriendResolutionCleanupSweep, batch int) (int, error) {
 	broker, ok := mailbox.broker.(relaypolicy.DeviceMailboxCleanupBroker)
-	if !ok || !mailbox.friendResolutionEnabled() {
+	if !ok || !mailbox.friendResolutionEnabled() || sweep == nil {
 		return 0, errRelaySessionDenied
 	}
 	gate := mailbox.gate
@@ -252,33 +253,13 @@ func (mailbox relayDeviceMailbox) reconcileFriendResolutions(ctx context.Context
 		return 0, err
 	}
 	defer release()
-	scope := gate.authority.scope
-	var keys []relaypolicy.FriendRequestInboxKey
-	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
-		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
-			return err
-		}
-		var err error
-		keys, err = relaypolicy.ListFriendResolutionCleanup(ctx, tx, scope, gate.clock(), batch)
-		return err
-	})
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	var sweepErr error
-	for _, key := range keys {
-		if !gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {
-			return count, errors.Join(sweepErr, errRelaySessionDenied)
-		}
-		changed, err := relaypolicy.ReconcileFriendResolution(held, gate.authority.db, broker, scope, gate.clock(), key)
-		if err != nil {
-			sweepErr = errors.Join(sweepErr, err)
-			continue
-		}
-		if changed {
-			count++
-		}
-	}
-	return count, sweepErr
+	return sweep.Reconcile(held, gate.authority.db, broker, gate.authority.scope, gate.clock, batch,
+		func(ctx context.Context, tx *sql.Tx) error {
+			return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+		}, func() error {
+			if !gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {
+				return errRelaySessionDenied
+			}
+			return nil
+		})
 }

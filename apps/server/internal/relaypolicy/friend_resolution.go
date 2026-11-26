@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"sync"
 	"time"
 )
 
@@ -221,7 +222,66 @@ func updateFriendResolutionRecord(ctx context.Context, tx *sql.Tx, scope FriendC
 	return nil
 }
 
-func ListFriendResolutionCleanup(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+// FriendResolutionCleanupSweep retains bounded progress for a room. A
+// scheduler should keep one per room. Concurrent runs cannot mix cursors.
+type FriendResolutionCleanupSweep struct {
+	mu    sync.Mutex
+	scope FriendCodeScope
+	after FriendRequestInboxKey
+	end   FriendRequestInboxKey
+}
+
+// Reconcile selects a bounded batch in a verified authority snapshot. The
+// caller holds the host room fence for the entire operation.
+func (sweep *FriendResolutionCleanupSweep) Reconcile(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,
+	scope FriendCodeScope, clock func() time.Time, limit int, verifySnapshot func(context.Context, *sql.Tx) error,
+	beforeEffect func() error) (int, error) {
+	if db == nil || broker == nil || clock == nil || verifySnapshot == nil || beforeEffect == nil {
+		return 0, ErrFriendResolutionUnavailable
+	}
+	sweep.mu.Lock()
+	defer sweep.mu.Unlock()
+	keys, err := func() ([]FriendRequestInboxKey, error) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if err := verifySnapshot(ctx, tx); err != nil {
+			return nil, err
+		}
+		keys, err := sweep.candidates(ctx, tx, scope, clock(), limit)
+		if err != nil {
+			return nil, err
+		}
+		return keys, tx.Commit()
+	}()
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	var sweepErr error
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return count, errors.Join(sweepErr, err)
+		}
+		if err := beforeEffect(); err != nil {
+			return count, errors.Join(sweepErr, err)
+		}
+		changed, err := ReconcileFriendResolution(ctx, db, broker, scope, clock(), key)
+		// A broker conflict stays charged and is retried on the next pass.
+		sweep.after = key
+		if err != nil {
+			sweepErr = errors.Join(sweepErr, err)
+		}
+		if changed {
+			count++
+		}
+	}
+	return count, sweepErr
+}
+
+func (sweep *FriendResolutionCleanupSweep) candidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	now time.Time, limit int) ([]FriendRequestInboxKey, error) {
 	if tx == nil || !scope.valid() || now.UnixMilli() <= 0 || limit < 1 || limit > maxFriendRequestCleanupBatch {
 		return nil, ErrFriendResolutionUnavailable
@@ -233,9 +293,29 @@ func ListFriendResolutionCleanup(ctx context.Context, tx *sql.Tx, scope FriendCo
 	if !present {
 		return nil, ErrFriendRequestJournal
 	}
+	if scope != sweep.scope {
+		sweep.scope = scope
+		sweep.after, sweep.end = FriendRequestInboxKey{}, FriendRequestInboxKey{}
+	}
+	if sweep.end == (FriendRequestInboxKey{}) {
+		// Snapshot the upper key so newly appended rows cannot keep one pass
+		// open indefinitely. The next pass includes them.
+		err := tx.QueryRowContext(ctx, `SELECT requester_id,request_id FROM main.relay_friend_resolutions
+			WHERE relay_id=? AND generation_id=?
+			ORDER BY requester_id DESC,request_id DESC LIMIT 1`, scope.RelayID, scope.GenerationID).
+			Scan(&sweep.end.RequesterID, &sweep.end.RequestID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT requester_id,request_id FROM main.relay_friend_resolutions
 		WHERE relay_id=? AND generation_id=? AND released=0 AND (acknowledged=1 OR expires_at_ms<=?)
-		ORDER BY expires_at_ms,requester_id,request_id LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(), limit)
+		  AND (requester_id,request_id)>(?,?) AND (requester_id,request_id)<=(?,?)
+		ORDER BY requester_id,request_id LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(),
+		sweep.after.RequesterID, sweep.after.RequestID, sweep.end.RequesterID, sweep.end.RequestID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -248,5 +328,11 @@ func ListFriendResolutionCleanup(ctx context.Context, tx *sql.Tx, scope FriendCo
 		}
 		keys = append(keys, key)
 	}
-	return keys, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		sweep.after, sweep.end = FriendRequestInboxKey{}, FriendRequestInboxKey{}
+	}
+	return keys, nil
 }

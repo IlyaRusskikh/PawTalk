@@ -78,12 +78,13 @@ func TestRelayFriendResolutionSharesQueueAndRetainsExactResponseAfterCleanup(t *
 	changed := append([]byte(nil), response...)
 	changed[0] ^= 1
 	reserve(expires, changed, false, ErrFriendRequestConflict)
+	var sweep FriendResolutionCleanupSweep
 	err := grantTxn(ctx, f.db, func(tx *sql.Tx) error {
-		keys, err := ListFriendResolutionCleanup(ctx, tx, f.scope, f.now, 1)
+		keys, err := sweep.candidates(ctx, tx, f.scope, f.now, 1)
 		if err != nil || len(keys) != 0 {
 			t.Fatalf("live resolution selected for cleanup = %+v, %v", keys, err)
 		}
-		keys, err = ListFriendResolutionCleanup(ctx, tx, f.scope, expires, 1)
+		keys, err = sweep.candidates(ctx, tx, f.scope, expires, 1)
 		if err != nil || len(keys) != 1 || keys[0] != key {
 			t.Fatalf("expired resolution omitted from cleanup = %+v, %v", keys, err)
 		}
@@ -120,7 +121,7 @@ func TestRelayFriendResolutionSharesQueueAndRetainsExactResponseAfterCleanup(t *
 				t.Fatalf("exact ACK = %v, %v", deadline, err)
 			}
 		}
-		keys, err := ListFriendResolutionCleanup(ctx, tx, f.scope, f.now, 1)
+		keys, err := sweep.candidates(ctx, tx, f.scope, f.now, 1)
 		if err != nil || len(keys) != 1 || keys[0] != key {
 			t.Fatalf("eligible cleanup = %+v, %v", keys, err)
 		}
@@ -185,8 +186,9 @@ func TestRelayFriendResolutionCleanupRequiresProvisionedLedger(t *testing.T) {
 	if _, err := f.db.ExecContext(ctx, `DROP TABLE main.relay_friend_resolutions`); err != nil {
 		t.Fatal(err)
 	}
+	var sweep FriendResolutionCleanupSweep
 	err := grantTxn(ctx, f.db, func(tx *sql.Tx) error {
-		_, err := ListFriendResolutionCleanup(ctx, tx, f.scope, f.now, 1)
+		_, err := sweep.candidates(ctx, tx, f.scope, f.now, 1)
 		return err
 	})
 	if !errors.Is(err, ErrFriendRequestJournal) {
