@@ -4,6 +4,8 @@ import historyService from '../electron/friends-history-service.cjs';
 
 const { registerFriendsHistoryIPC } = historyService;
 const channel = 'friends-history-read';
+const listChannel = 'friends-conversations-list';
+const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
 const page = Object.freeze({
   status: 'ready',
@@ -14,6 +16,7 @@ const page = Object.freeze({
 function fixture(read = async () => page, mayReply = () => true) {
   const handlers = new Map();
   const reads = [];
+  const lists = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
   const event = { allowed: true };
@@ -29,16 +32,21 @@ function fixture(read = async () => page, mayReply = () => true) {
     },
     history: {
       guardReply: () => mayReply,
+      async list(...args) {
+        lists.push(args);
+        return listPage;
+      },
       read(...args) {
         reads.push(args);
         return read(...args);
       },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel]);
+  assert.deepEqual([...handlers.keys()], [channel, listChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, checks, denied,
+    event, reads, lists, checks, denied,
+    invokeList: (...args) => Promise.resolve().then(() => handlers.get(listChannel)(event, ...args)),
     invoke: (...args) => Promise.resolve().then(() => handler(event, ...args)),
   };
 }
@@ -90,4 +98,16 @@ test('a revoked epoch with the same authorized frame cannot receive a ready page
   const { invoke, checks } = fixture(async () => page, () => false);
   assert.deepEqual(await invoke(request), { status: 'locked' });
   assert.deepEqual(checks, [true, true]);
+});
+
+
+test('the conversation handler routes to list and checks authority before returning peers', async () => {
+  const { invokeList, lists, reads, checks } = fixture(async () => page, () => false);
+  const input = { cursor: null };
+  assert.deepEqual(await invokeList(input, request), { status: 'invalid-request' });
+  assert.deepEqual(lists, []);
+  assert.deepEqual(await invokeList(input), { status: 'locked' });
+  assert.deepEqual(lists, [[input]]);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(checks, [true, true, true]);
 });

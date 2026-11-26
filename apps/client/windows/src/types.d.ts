@@ -10,6 +10,8 @@ type FriendsHistoryPage = {
   items: { messageId: string; text: string; sequence: number | null }[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
+type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
+  | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -23,6 +25,7 @@ interface Window {
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
+    listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     onFriendsHistoryCleared?(callback: () => void): () => void;
     onMembershipServerEvent?(callback:(event:import('./membership').ServerEvent)=>void):()=>void;
     onMembershipLiveStatus?(callback:(event:{serverId:string;live:boolean})=>void):()=>void;

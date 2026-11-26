@@ -204,6 +204,30 @@ function openTransaction(connection, profileId) {
         };
       });
     },
+    listIncomingConversations({ profileId: owner, cursor = null, limit = 25 }) {
+      if (profileId === null || identifier(owner) !== profileId || typeof connection.listInboxPeers !== 'function') {
+        throw new Error('DM inbox conversations unavailable');
+      }
+      if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM conversation page size');
+      const before = cursor === null ? '' : identifier(cursor);
+      return run(async () => {
+        const page = await connection.listInboxPeers(profileId, before, limit);
+        if (!Array.isArray(page?.peers) || page.peers.length > limit) throw new Error('Invalid DM conversation page');
+        let previous = before;
+        const peers = [];
+        for (const value of page.peers) {
+          const peer = identifier(value);
+          if (previous && peer >= previous) throw new Error('Invalid DM conversation order');
+          peers.push(peer);
+          previous = peer;
+        }
+        const nextCursor = page.nextBefore === null ? null : identifier(page.nextBefore);
+        if (nextCursor !== null && ((before && nextCursor >= before) || (previous && nextCursor > previous))) {
+          throw new Error('Invalid DM conversation cursor');
+        }
+        return { peers, nextCursor };
+      });
+    },
     getOutgoing(address) {
       const key = addressKey(address);
       return run(async () => {
@@ -298,6 +322,13 @@ class DMTransactionalState {
     }
     const boundCursor = cursor == null ? cursor : { phase: cursor.phase, before: cursor.before };
     return this.transaction(tx => tx.readIncomingHistory({ profileId, peerId, cursor: boundCursor, limit }));
+  }
+
+  listIncomingConversations({ profileId, cursor, limit }) {
+    if (this.#profileId === null || profileId !== this.#profileId) {
+      return Promise.reject(new Error('DM inbox conversations unavailable'));
+    }
+    return this.transaction(tx => tx.listIncomingConversations({ profileId, cursor, limit }));
   }
 
   transaction(callback) {

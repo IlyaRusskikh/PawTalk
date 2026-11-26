@@ -13,8 +13,10 @@ enum {
     record_blob_limit = 1024 * 1024,
     inbox_namespace_length = 8,
     inbox_profile_length = 64,
+    inbox_sender_prefix_length = inbox_namespace_length + inbox_profile_length + 1,
     inbox_prefix_length = inbox_namespace_length + 2 * (inbox_profile_length + 1),
     inbox_page_limit = 41,
+    inbox_peer_page_limit = 40,
     inbox_history_value_length = 32,
     inbox_legacy_value_limit = 64 * 1024,
     path_limit = 32760,
@@ -416,6 +418,111 @@ static napi_value list_inbox(napi_env env, napi_callback_info callback) {
     return result;
 }
 
+static bool inbox_profile(napi_env env, napi_value value, char encoded[inbox_profile_length + 1],
+                          size_t *length, bool allow_empty) {
+    size_t copied;
+    return napi_get_value_string_utf8(env, value, NULL, 0, length) == napi_ok &&
+        (*length == inbox_profile_length || (allow_empty && *length == 0)) &&
+        napi_get_value_string_utf8(env, value, encoded, inbox_profile_length + 1, &copied) == napi_ok &&
+        copied == *length && inbox_digits(encoded, copied, true);
+}
+
+static int seek_inbox_key(sqlite3_stmt *statement, const char *lower, int lower_length,
+                          const char *upper, int upper_length, char *sender) {
+    int rc = sqlite3_bind_text(statement, 1, lower, lower_length, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(statement, 2, upper, upper_length, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_step(statement);
+    if (rc == SQLITE_ROW) {
+        const char *key = sqlite3_column_type(statement, 0) == SQLITE_TEXT
+            ? (const char *) sqlite3_column_text(statement, 0) : NULL;
+        if (!key || sqlite3_column_bytes(statement, 0) != inbox_prefix_length + inbox_profile_length ||
+            memcmp(key, lower, lower_length) != 0 ||
+            key[inbox_sender_prefix_length - 1] != '.' || key[inbox_prefix_length - 1] != '.' ||
+            !inbox_digits(key + inbox_namespace_length, inbox_profile_length, true) ||
+            !inbox_digits(key + inbox_sender_prefix_length, inbox_profile_length, true) ||
+            !inbox_digits(key + inbox_prefix_length, inbox_profile_length, true)) {
+            rc = SQLITE_CORRUPT;
+        } else if (sender) {
+            memcpy(sender, key + inbox_namespace_length, inbox_profile_length);
+        }
+    }
+    const int reset = sqlite3_reset(statement);
+    return reset == SQLITE_OK ? rc : reset;
+}
+
+static napi_value list_inbox_peers(napi_env env, napi_callback_info callback) {
+    napi_value values[4], receiver;
+    char profile[inbox_profile_length + 1], sender[inbox_profile_length + 1];
+    size_t profile_length, before_length;
+    double limit;
+    if (!arguments(env, callback, 3, values, &receiver) ||
+        !inbox_profile(env, values[0], profile, &profile_length, false) ||
+        !inbox_profile(env, values[1], sender, &before_length, true) ||
+        napi_get_value_double(env, values[2], &limit) != napi_ok || !(limit >= 1 && limit <= inbox_peer_page_limit) ||
+        limit != (int) limit) return invalid(env);
+    storage_handle *handle = unwrap(env, receiver);
+    if (!in_transaction(handle)) return invalid_state(env);
+
+    static const char message_prefix[] = "message.";
+    static const char query[] =
+        "SELECT record_key FROM dm_storage_records "
+        "WHERE record_key COLLATE BINARY >= ?1 AND record_key COLLATE BINARY < ?2 "
+        "ORDER BY record_key COLLATE BINARY DESC LIMIT 1";
+    char upper[inbox_sender_prefix_length] = "message/";
+    char pair[inbox_prefix_length], pair_upper[inbox_prefix_length];
+    int upper_length = inbox_namespace_length;
+    if (before_length != 0) {
+        memcpy(upper, message_prefix, inbox_namespace_length);
+        memcpy(upper + inbox_namespace_length, sender, inbox_profile_length);
+        upper[inbox_sender_prefix_length - 1] = '.';
+        upper_length = inbox_sender_prefix_length;
+    }
+
+    napi_value peers;
+    if (napi_create_array(env, &peers) != napi_ok) return database_error(env);
+    sqlite3_stmt *statement = NULL;
+    int rc = sqlite3_prepare_v2(handle->db, query, -1, &statement, NULL);
+    int scanned = 0;
+    uint32_t matched = 0;
+    while (rc == SQLITE_OK && scanned < (int) limit) {
+        rc = seek_inbox_key(statement, message_prefix, inbox_namespace_length, upper, upper_length, sender);
+        if (rc != SQLITE_ROW) break;
+        scanned++;
+
+        // Seek below the whole sender range for the next candidate.
+        memcpy(upper, message_prefix, inbox_namespace_length);
+        memcpy(upper + inbox_namespace_length, sender, inbox_profile_length);
+        upper[inbox_sender_prefix_length - 1] = '.';
+        upper_length = inbox_sender_prefix_length;
+        memcpy(pair, upper, inbox_sender_prefix_length);
+        memcpy(pair + inbox_sender_prefix_length, profile, profile_length);
+        pair[inbox_prefix_length - 1] = '.';
+        memcpy(pair_upper, pair, inbox_prefix_length);
+        pair_upper[inbox_prefix_length - 1] = '/';
+        rc = seek_inbox_key(statement, pair, inbox_prefix_length, pair_upper, inbox_prefix_length, NULL);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) break;
+        if (rc == SQLITE_ROW) {
+            napi_value peer;
+            if (napi_create_string_utf8(env, sender, inbox_profile_length, &peer) != napi_ok ||
+                napi_set_element(env, peers, matched++, peer) != napi_ok) {
+                rc = SQLITE_ERROR;
+                break;
+            }
+        }
+        rc = SQLITE_OK;
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK || (rc != SQLITE_DONE && rc != SQLITE_OK)) return database_error(env);
+
+    napi_value result, next;
+    const napi_status next_status = scanned == (int) limit
+        ? napi_create_string_utf8(env, sender, inbox_profile_length, &next)
+        : napi_get_null(env, &next);
+    if (next_status != napi_ok || napi_create_object(env, &result) != napi_ok ||
+        napi_set_named_property(env, result, "peers", peers) != napi_ok ||
+        napi_set_named_property(env, result, "nextBefore", next) != napi_ok) return database_error(env);
+    return result;
+}
+
 static napi_value put(napi_env env, napi_callback_info callback) {
     napi_value values[4], receiver;
     char key[record_key_limit + 1];
@@ -517,6 +624,7 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
         { .utf8name = "rollback", .method = rollback },
         { .utf8name = "get", .method = get },
         { .utf8name = "listInbox", .method = list_inbox },
+        { .utf8name = "listInboxPeers", .method = list_inbox_peers },
         { .utf8name = "put", .method = put },
         { .utf8name = "remove", .method = remove_record },
         { .utf8name = "close", .method = close_database },

@@ -7,13 +7,13 @@ const cursorPattern = /^[a-f0-9]{32}$/;
 const pageSize = 25;
 const maxCursors = 128;
 
-function readRequest(request) {
+function readRequest(request, conversations) {
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
-      Object.keys(request).some(key => key !== 'peerId' && key !== 'cursor') ||
-      typeof request.peerId !== 'string' || !profilePattern.test(request.peerId)) return null;
+      Object.keys(request).some(key => key !== 'cursor' && (conversations || key !== 'peerId'))) return null;
+  if (!conversations && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
   const cursor = request.cursor === undefined ? null : request.cursor;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
-  return { peerId: request.peerId, cursor };
+  return { peerId: conversations ? null : request.peerId, cursor };
 }
 
 function projectPage(page) {
@@ -28,13 +28,30 @@ function projectPage(page) {
     return { messageId, text, sequence };
   });
   const cursor = page.nextCursor;
-  if (cursor === null) return { items, cursor };
+  if (cursor === null) return { payload: { items }, cursor };
   if (typeof cursor?.before !== 'string' ||
       !((cursor.phase === 'recent' && /^\d{16}$/.test(cursor.before)) ||
         (cursor.phase === 'legacy' && (cursor.before === '' || profilePattern.test(cursor.before))))) {
     throw new Error('Invalid Friends history cursor');
   }
-  return { items, cursor: { phase: cursor.phase, before: cursor.before } };
+  return { payload: { items }, cursor: { phase: cursor.phase, before: cursor.before } };
+}
+
+function projectConversations(page) {
+  if (!Array.isArray(page?.peers) || page.peers.length > pageSize) throw new Error('Invalid Friends conversation page');
+  let previous;
+  const peers = page.peers.map(peer => {
+    if (typeof peer !== 'string' || !profilePattern.test(peer) || (previous && peer >= previous)) {
+      throw new Error('Invalid Friends conversation peer');
+    }
+    previous = peer;
+    return peer;
+  });
+  const cursor = page.nextCursor;
+  if (cursor !== null && (typeof cursor !== 'string' || !profilePattern.test(cursor) || (previous && cursor > previous))) {
+    throw new Error('Invalid Friends conversation cursor');
+  }
+  return { payload: { peers }, cursor };
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
@@ -116,20 +133,21 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
       }
-      const page = await current.store.readIncomingHistory({
-        profileId, peerId: request.peerId, cursor: seek?.cursor ?? null, limit: pageSize,
-      });
+      const options = { profileId, cursor: seek?.cursor ?? null, limit: pageSize };
+      const page = request.peerId === null
+        ? await current.store.listIncomingConversations(options)
+        : await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
       if (!allowed(epoch)) return revokedStatus();
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
-      const { items, cursor } = projectPage(page);
+      const { payload, cursor } = request.peerId === null ? projectConversations(page) : projectPage(page);
       let nextCursor = null;
       if (cursor !== null) {
         nextCursor = randomBytes(16).toString('hex');
         cursors.set(nextCursor, { cursor, profileId, peerId: request.peerId });
         if (cursors.size > maxCursors) cursors.delete(cursors.keys().next().value);
       }
-      return { status: 'ready', items, nextCursor };
+      return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
       if (epoch !== revision || !foreground()) return revokedStatus();
       void revoke();
@@ -137,16 +155,19 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
     }
   }
 
+  function read(input, conversations) {
+    const request = readRequest(input, conversations);
+    if (!request) return Promise.resolve({ status: 'invalid-request' });
+    if (ended || failed) return Promise.resolve({ status: 'unavailable' });
+    if (active) return Promise.resolve({ status: 'busy' });
+    const task = readPage(request, revision);
+    active = task;
+    return task.finally(() => { active = undefined; });
+  }
+
   return Object.freeze({
-    read(input) {
-      const request = readRequest(input);
-      if (!request) return Promise.resolve({ status: 'invalid-request' });
-      if (ended || failed) return Promise.resolve({ status: 'unavailable' });
-      if (active) return Promise.resolve({ status: 'busy' });
-      const task = readPage(request, revision);
-      active = task;
-      return task.finally(() => { active = undefined; });
-    },
+    read: input => read(input, false),
+    list: input => read(input, true),
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -160,15 +181,17 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
 }
 
 function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
-  ipcMain.handle('friends-history-read', async (event, ...args) => {
-    authorized(event);
-    if (args.length !== 1) return { status: 'invalid-request' };
-    const mayReply = history.guardReply();
-    const result = await history.read(args[0]);
-    authorized(event);
-    if (result.status === 'ready' && !mayReply()) return { status: 'locked' };
-    return result;
-  });
+  for (const [channel, method] of [['friends-history-read', 'read'], ['friends-conversations-list', 'list']]) {
+    ipcMain.handle(channel, async (event, ...args) => {
+      authorized(event);
+      if (args.length !== 1) return { status: 'invalid-request' };
+      const mayReply = history.guardReply();
+      const result = await history[method](args[0]);
+      authorized(event);
+      if (result.status === 'ready' && !mayReply()) return { status: 'locked' };
+      return result;
+    });
+  }
 }
 
 module.exports = { createFriendsHistoryService, registerFriendsHistoryIPC };

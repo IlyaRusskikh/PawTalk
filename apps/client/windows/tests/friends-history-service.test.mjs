@@ -17,6 +17,7 @@ function fixture(t, overrides = {}) {
   let allowed = true;
   const store = {
     readIncomingHistory: t.mock.fn(async () => ({ items: [item], nextCursor: null })),
+    listIncomingConversations: t.mock.fn(async () => ({ peers: [peerId], nextCursor: null })),
     close: t.mock.fn(async () => {}),
   };
   const openStore = t.mock.fn(overrides.openStore ?? (async () => store));
@@ -184,4 +185,26 @@ test('invalid read parameters do not open a database and close permanently revok
   await service.close();
   assert.deepEqual(await service.read({ peerId, cursor: null }), { status: 'unavailable' });
   assert.equal(openStore.mock.callCount(), 0);
+});
+
+
+test('list cursors are opaque and scoped to the active profile and the list operation', async t => {
+  const { service, store, changeProfile } = fixture(t);
+  store.listIncomingConversations.mock.mockImplementation(async ({ cursor }) => ({
+    peers: cursor === null ? [otherPeerId] : [peerId],
+    nextCursor: cursor === null ? otherPeerId : null,
+    privateData: item,
+  }));
+  assert.deepEqual(await service.list({ profileId, cursor: null }), { status: 'invalid-request' });
+  const first = await service.list({ cursor: null });
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(first, { status: 'ready', peers: [otherPeerId], nextCursor: first.nextCursor });
+  assert.deepEqual(await service.read({ peerId, cursor: first.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.list({ cursor: first.nextCursor }),
+    { status: 'ready', peers: [peerId], nextCursor: null });
+  assert.deepEqual(store.listIncomingConversations.mock.calls.map(call => call.arguments), [
+    [{ profileId, cursor: null, limit: 25 }], [{ profileId, cursor: otherPeerId, limit: 25 }],
+  ]);
+  changeProfile();
+  assert.deepEqual(await service.list({ cursor: first.nextCursor }), { status: 'invalid-request' });
 });

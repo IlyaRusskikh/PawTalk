@@ -41,6 +41,12 @@ pairs within that range. Main-process code checks the opened profile and
 interprets the records before using the results. Legacy scans may return indexed
 records so the caller can bound both scan work and page bytes.
 
+In an active transaction, `listInboxPeers(profileId, before, limit)` scans up to
+40 distinct sender ranges. The cursor is a sender ID or the empty string for
+the first page. The result contains descending sender IDs with an exact incoming
+message key for the profile and a `nextBefore` cursor or `null`. An empty page
+can advance the cursor. The query reads record keys only.
+
 Database opens and closes, including read-only verification and finalization,
 are serialized within the addon. The last successfully closed handle shuts
 down the addon's private SQLite library. Another open handle keeps SQLite
