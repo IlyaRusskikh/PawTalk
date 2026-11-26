@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,8 +17,9 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func TestRelayHostObservationMatchesRealManagerProof(t *testing.T) {
-	executable := os.Getenv("PAWTALK_PYTHON")
+func relayManagerPython(t *testing.T) (executable, source string) {
+	t.Helper()
+	executable = os.Getenv("PAWTALK_PYTHON")
 	if executable == "" {
 		var err error
 		executable, err = exec.LookPath("python3")
@@ -29,10 +31,13 @@ func TestRelayHostObservationMatchesRealManagerProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fixture uses the real Manager authority writer, with isolated temp
-	// state and a synthetic approved artifact/admin. Only this loopback child
-	// receives the ephemeral fixture key via stdin.
-	const python = `
+	return executable, source
+}
+
+// The fixture uses the real Manager authority writer, with isolated temp
+// state and a synthetic approved artifact/admin. Only this test child
+// receives the ephemeral fixture key via stdin.
+const relayManagerAuthorityFixture = `
 import json
 from pathlib import Path
 import sys
@@ -44,28 +49,69 @@ from pawtalk_manager.config import save
 
 fixture = json.load(sys.stdin)
 manager = controller.Controller(Path(sys.argv[2]))
-manager.directory.mkdir(parents=True, exist_ok=True)
 scope = fixture['binding']
+phase = fixture['phase']
 digest = 'sha256:' + 'a' * 64
 windows = 'b' * 64
-save(manager.state_file, {'project': scope['project'], 'image': release.IMAGE + '@' + digest,
-    'windows': {'sha256': windows}})
 authority = manager.relay_recovery
 
 with patch.object(controller, 'admin', return_value=True), patch.object(
         release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 2}, 'windows': {windows: 2}}):
-    authority.provision(scope['generation'], 2, fixture['initial'])
-    if fixture['phase'] != 'clean':
-        authority.prepare(scope['project'], scope['generation'], fixture['initial'], fixture['next'])
-        if fixture['phase'] == 'advanced':
-            authority.finalize(scope['project'], scope['generation'], fixture['next'])
-    try:
-        proof = authority.observe_runtime(scope, fixture['request'], bytes.fromhex(fixture['key']), fixture['nowMs'])
-    except (ValueError, PermissionError):
-        print(json.dumps({'denied': True}))
+    if phase in ('clean', 'pending', 'advanced', 'provision'):
+        manager.directory.mkdir(parents=True, exist_ok=True)
+        save(manager.state_file, {'project': scope['project'], 'image': release.IMAGE + '@' + digest,
+            'windows': {'sha256': windows}})
+        state = authority.provision(scope['generation'], 2, fixture['initial'])
+    if phase in ('pending', 'advanced', 'prepare'):
+        state = authority.prepare(scope['project'], scope['generation'], fixture['initial'], fixture['next'])
+    if phase in ('advanced', 'finalize'):
+        state = authority.finalize(scope['project'], scope['generation'], fixture['next'])
+    if phase in ('clean', 'pending', 'advanced', 'observe'):
+        try:
+            proof = authority.observe_runtime(scope, fixture['request'], bytes.fromhex(fixture['key']), fixture['nowMs'])
+        except (ValueError, PermissionError):
+            print(json.dumps({'denied': True}))
+        else:
+            print(json.dumps(proof))
     else:
-        print(json.dumps(proof))
+        print(json.dumps(state))
 `
+
+type relayManagerFixtureResponse struct {
+	relayHostObservationResponse
+	Denied    bool                    `json:"denied"`
+	Committed relayHostAuthorityHead  `json:"committed"`
+	Pending   *relayHostAuthorityHead `json:"pending"`
+}
+
+func runRelayManagerAuthorityFixture(t *testing.T, ctx context.Context, executable, source, directory string,
+	fixture map[string]any) (relayManagerFixtureResponse, error) {
+	t.Helper()
+	var wire relayManagerFixtureResponse
+	input, err := json.Marshal(fixture)
+	if err != nil {
+		return wire, err
+	}
+	child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", relayManagerAuthorityFixture, source, directory)
+	child.Stdin = bytes.NewReader(input)
+	output, err := child.Output()
+	if err != nil {
+		if failure, ok := err.(*exec.ExitError); ok {
+			t.Logf("Manager fixture failed: %s", failure.Stderr)
+		}
+		return wire, err
+	}
+	if err := json.Unmarshal(output, &wire); err != nil {
+		return wire, err
+	}
+	if wire.Denied {
+		return wire, errRelayHostObservationDenied
+	}
+	return wire, nil
+}
+
+func TestRelayHostObservationMatchesRealManagerProof(t *testing.T) {
+	executable, source := relayManagerPython(t)
 	key := [32]byte{1, 2, 3}
 	project := "pawtalk-" + strings.Repeat("1", 12)
 	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("2", 64), GenerationID: strings.Repeat("3", 64)}
@@ -96,31 +142,10 @@ with patch.object(controller, 'admin', return_value=True), patch.object(
 		t.Run(test.name, func(t *testing.T) {
 			directory := t.TempDir()
 			exchange := func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
-				input, err := json.Marshal(map[string]any{"binding": binding, "initial": initial, "next": next,
-					"phase": test.phase, "key": hex.EncodeToString(key[:]), "request": request, "nowMs": now.UnixMilli()})
-				if err != nil {
-					return relayHostObservationResponse{}, err
-				}
-				child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", python, source, directory)
-				child.Stdin = bytes.NewReader(input)
-				output, err := child.Output()
-				if err != nil {
-					if failure, ok := err.(*exec.ExitError); ok {
-						t.Logf("Manager fixture failed: %s", failure.Stderr)
-					}
-					return relayHostObservationResponse{}, err
-				}
-				var wire struct {
-					relayHostObservationResponse
-					Denied bool `json:"denied"`
-				}
-				if err := json.Unmarshal(output, &wire); err != nil {
-					return relayHostObservationResponse{}, err
-				}
-				if wire.Denied {
-					return relayHostObservationResponse{}, errRelayHostObservationDenied
-				}
-				return wire.relayHostObservationResponse, nil
+				wire, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+					map[string]any{"binding": binding, "initial": initial, "next": next,
+						"phase": test.phase, "key": hex.EncodeToString(key[:]), "request": request, "nowMs": now.UnixMilli()})
+				return wire.relayHostObservationResponse, err
 			}
 			observation, err := queryRelayHostObservation(t.Context(), binding, test.head, key,
 				clock, exchange)
@@ -139,4 +164,185 @@ with patch.object(controller, 'admin', return_value=True), patch.object(
 			}
 		})
 	}
+}
+
+func TestRelayAuthorityTransitionMatchesRealManager(t *testing.T) {
+	executable, source := relayManagerPython(t)
+	ctx := t.Context()
+	directory := t.TempDir()
+	project := "pawtalk-" + strings.Repeat("1", 12)
+	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("2", 64), GenerationID: strings.Repeat("3", 64)}
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	deny := func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
+		relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
+		return relaySessionAuthority{}, errRelaySessionDenied
+	}
+	runtime, err := newRelaySessionRuntime(scope, relaySessionLimits{
+		MaxPending: 1, MaxActive: 1, ChallengeTTL: time.Minute, SessionTTL: time.Minute,
+	}, clock, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.stop)
+	binding := runtime.hostBinding(project)
+	key := [32]byte{4, 5, 6}
+	query := func(head relayHostAuthorityHead) (verifiedRelayHostObservation, error) {
+		return queryRelayHostObservation(ctx, binding, head, key, clock,
+			func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+				wire, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+					map[string]any{"binding": binding, "phase": "observe", "request": request,
+						"key": hex.EncodeToString(key[:]), "nowMs": now.UnixMilli()})
+				return wire.relayHostObservationResponse, err
+			})
+	}
+	managerTransition := func(phase string, initial, next relayHostAuthorityHead) relayManagerFixtureResponse {
+		t.Helper()
+		wire, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+			map[string]any{"phase": phase, "binding": binding, "initial": initial, "next": next})
+		if err != nil {
+			t.Fatalf("Manager %s: %v", phase, err)
+		}
+		return wire
+	}
+	openAuthority := func(path string) relayAuthorityDatabase {
+		t.Helper()
+		store, err := openMembershipStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.db.Close() })
+		return relayAuthorityDatabase{db: store.db, scope: scope, maxRows: 128}
+	}
+	withWriter := func(authority relayAuthorityDatabase, run func(*sql.Tx)) {
+		t.Helper()
+		tx, err := authority.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		run(tx)
+	}
+	inspect := func(authority relayAuthorityDatabase, wantHead relayHostAuthorityHead, wantGrants int) {
+		t.Helper()
+		withWriter(authority, func(tx *sql.Tx) {
+			if got, err := authority.current(ctx, tx); err != nil || got != wantHead {
+				t.Fatalf("Server head = %+v, %v; want %+v", got, err, wantHead)
+			}
+			var grants int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM relay_admission_grants").Scan(&grants); err != nil || grants != wantGrants {
+				t.Fatalf("grant count = %d, %v; want %d", grants, err, wantGrants)
+			}
+		})
+	}
+
+	authority := openAuthority(filepath.Join(directory, "server.sqlite"))
+	genesis := relayHostAuthorityHead{Revision: 1, Operation: strings.Repeat("4", 64)}
+	withWriter(authority, func(tx *sql.Tx) {
+		if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		genesis.Digest, err = authority.authorityDigest(ctx, tx)
+		if err != nil || !genesis.valid() {
+			t.Fatalf("compute exact SQLite genesis digest: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if state := managerTransition("provision", genesis, relayHostAuthorityHead{}); state.Committed != genesis || state.Pending != nil {
+		t.Fatal("Manager did not provision exact Server genesis")
+	}
+	withWriter(authority, func(tx *sql.Tx) {
+		if err := authority.installGenesis(ctx, tx, genesis); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	inspect(authority, genesis, 0)
+	backupPath := filepath.Join(directory, "before-grant.sqlite")
+	if _, err := authority.db.ExecContext(ctx, "VACUUM INTO ?", backupPath); err != nil {
+		t.Fatal(err)
+	}
+
+	grant := relaypolicy.GrantRequest{ID: "fixture-grant", ProfileID: strings.Repeat("5", 64),
+		Source: relaypolicy.OperatorGrant, ExpiresAt: now.Add(time.Hour)}
+	policy := relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: 2},
+		Grants: relaypolicy.GrantLimits{ActivePerProfile: 2, ActivePerIssuer: 2, StoredRecords: 4, MaxLifetime: time.Hour}}
+	mutation := func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, now, policy, grant)
+	}
+	proposed, err := authority.plan(ctx, genesis, strings.Repeat("6", 64), mutation)
+	if err != nil || proposed.Revision != 2 || proposed.Digest == genesis.Digest {
+		t.Fatalf("plan did not derive a new digest from the real grant: %+v, %v", proposed, err)
+	}
+	inspect(authority, genesis, 0)
+	if state := managerTransition("prepare", genesis, proposed); state.Committed != genesis || state.Pending == nil || *state.Pending != proposed {
+		t.Fatal("Manager did not prepare the exact rolled-back proposal")
+	}
+	for _, head := range []relayHostAuthorityHead{genesis, proposed} {
+		if _, err := query(head); !errors.Is(err, errRelayHostObservationDenied) {
+			t.Fatalf("Manager authorized an observation during PREPARE: %v", err)
+		}
+	}
+	otherMutation := func(ctx context.Context, tx *sql.Tx) error {
+		changed := grant
+		changed.ID = "different-fixture-grant"
+		return relaypolicy.IssueGrant(ctx, tx, now, policy, changed)
+	}
+	if err := authority.commitPrepared(ctx, genesis, proposed, otherMutation); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("Server accepted a different mutation than Manager prepared: %v", err)
+	}
+	inspect(authority, genesis, 0)
+	if err := authority.commitPrepared(ctx, genesis, proposed, mutation); err != nil {
+		t.Fatal(err)
+	}
+	inspect(authority, proposed, 1)
+	if _, err := query(proposed); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("local commit alone must not authorize while Manager remains pending: %v", err)
+	}
+	var current relayHostAuthorityHead
+	withWriter(authority, func(tx *sql.Tx) {
+		var err error
+		current, err = authority.current(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if state := managerTransition("finalize", genesis, current); state.Committed != proposed || state.Pending != nil {
+		t.Fatal("Manager did not finalize the exact committed Server head")
+	}
+	if _, err := query(genesis); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("Manager accepted restored genesis after finalization: %v", err)
+	}
+	observation, err := query(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withWriter(authority, func(tx *sql.Tx) {
+		if err := authority.verifyHost(ctx, tx, runtime, project, observation); err != nil {
+			t.Fatalf("CLEAN Manager proof did not verify in Server writer: %v", err)
+		}
+		var profile string
+		if err := tx.QueryRowContext(ctx, "SELECT profile_id FROM relay_admission_grants WHERE grant_id=?", grant.ID).Scan(&profile); err != nil || profile != grant.ProfileID {
+			t.Fatalf("verified writer does not contain the exact grant: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE relay_admission_grants SET expires_at_ms=expires_at_ms+1 WHERE grant_id=?", grant.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := authority.verifyHost(ctx, tx, runtime, project, observation); !errors.Is(err, errRelayServerAuthorityMismatch) {
+			t.Fatalf("tampered Server authority row retained permission under the same proof: %v", err)
+		}
+	})
+	inspect(authority, proposed, 1)
+	stale := openAuthority(backupPath)
+	inspect(stale, genesis, 0)
+	withWriter(stale, func(tx *sql.Tx) {
+		if err := stale.verifyHost(ctx, tx, runtime, project, observation); !errors.Is(err, errRelayHostObservationDenied) {
+			t.Fatalf("fresh Manager proof authorized earlier SQLite backup: %v", err)
+		}
+	})
 }

@@ -1,0 +1,275 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+var errRelayServerAuthorityMismatch = errors.New("relay Server authority checkpoint does not match")
+
+type relayAuthorityDatabase struct {
+	db      *sql.DB
+	scope   relaypolicy.FriendCodeScope
+	maxRows int
+}
+
+func (authority relayAuthorityDatabase) valid() bool {
+	return authority.db != nil && validHexID(authority.scope.RelayID, 64) &&
+		validHexID(authority.scope.GenerationID, 64) && authority.maxRows > 0 && int64(authority.maxRows) <= relayHostSafeInteger
+}
+
+type relayAuthorityRows struct {
+	label  string
+	query  string
+	scoped bool
+}
+
+// Preserve this projection as part of the checkpoint format. Code consumption
+// is authority state: restoring an old use could resurrect a spent code.
+// Broker payload, publication and queue cleanup remain separate journals.
+var relayAuthorityProjection = []relayAuthorityRows{
+	{"schema", `SELECT json_array(id,version) FROM relay_policy_schema ORDER BY id`, false},
+	{"grants", `SELECT json_array(grant_id,profile_id,source,membership_incarnation,parent_grant_id,issuer_profile_id,
+		issued_at_ms,expires_at_ms,delegation_depth,revoked_at_ms)
+		FROM relay_admission_grants ORDER BY grant_id`, false},
+	{"memberships", `SELECT json_array(incarnation,community_api,community_profile_id,relay_profile_id,ended_at_ms)
+		FROM relay_community_memberships ORDER BY incarnation`, false},
+	{"membership-revocations", `SELECT json_array(incarnation,revoked_at_ms)
+		FROM relay_membership_revocations ORDER BY incarnation`, false},
+	{"friend-codes", `SELECT json_array(code_id,hex(code_digest),recipient_id,issuer_grant_id,issued_at_ms,expires_at_ms,use_limit,revoked_at_ms)
+		FROM relay_friend_codes WHERE relay_id=? AND generation_id=? ORDER BY code_id`, true},
+	{"friend-code-uses", `SELECT json_array(requester_id,request_id,code_id,hex(ciphertext_digest),expires_at_ms)
+		FROM relay_friend_code_uses WHERE relay_id=? AND generation_id=? ORDER BY requester_id,request_id`, true},
+	{"device-rosters", `SELECT json_array(profile_id,proof,before_authority,quarantined)
+		FROM relay_session_rosters WHERE relay_id=? AND generation_id=? ORDER BY profile_id`, true},
+}
+
+func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx *sql.Tx) (string, error) {
+	if !authority.valid() || tx == nil {
+		return "", errRelayServerAuthorityMismatch
+	}
+	digest := sha256.New()
+	writeFrame := func(fields ...string) error {
+		frame, err := signatureFrame(fields...)
+		if err == nil {
+			digest.Write(frame)
+		}
+		return err
+	}
+	if err := writeFrame("pawtalk-relay-server-authority-prototype-v1", authority.scope.RelayID, authority.scope.GenerationID); err != nil {
+		return "", err
+	}
+	remaining := authority.maxRows
+	for _, projection := range relayAuthorityProjection {
+		if err := writeFrame("table", projection.label); err != nil {
+			return "", err
+		}
+		err := func() error {
+			args := make([]any, 0, 3)
+			if projection.scoped {
+				args = append(args, authority.scope.RelayID, authority.scope.GenerationID)
+			}
+			args = append(args, int64(remaining)+1)
+			// Read one sentinel row past the remaining budget without int overflow.
+			rows, err := tx.QueryContext(ctx, projection.query+" LIMIT ?", args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				if remaining == 0 {
+					return errRelayServerAuthorityMismatch
+				}
+				remaining--
+				var row string
+				if err := rows.Scan(&row); err != nil {
+					return err
+				}
+				if err := writeFrame("row", row); err != nil {
+					return err
+				}
+			}
+			return rows.Err()
+		}()
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// current must use the same writer snapshot as a protected Relay action.
+func (authority relayAuthorityDatabase) current(ctx context.Context, tx *sql.Tx) (relayHostAuthorityHead, error) {
+	var head relayHostAuthorityHead
+	if !authority.valid() || tx == nil {
+		return head, errRelayServerAuthorityMismatch
+	}
+	err := tx.QueryRowContext(ctx, `SELECT revision,operation,digest FROM relay_server_authority
+		WHERE id=1 AND relay_id=? AND generation_id=?`, authority.scope.RelayID, authority.scope.GenerationID).
+		Scan(&head.Revision, &head.Operation, &head.Digest)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !head.valid()) {
+		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
+	}
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	digest, err := authority.authorityDigest(ctx, tx)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if digest != head.Digest {
+		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
+	}
+	return head, nil
+}
+
+// installGenesis is called only after explicit host provisioning for an unused
+// authority slot. Existing authority must be retired before a generation reset;
+// approving the digest of old grants cannot install a new genesis.
+func (authority relayAuthorityDatabase) installGenesis(ctx context.Context, tx *sql.Tx, approved relayHostAuthorityHead) error {
+	if !approved.valid() || approved.Revision != 1 {
+		return errRelayServerAuthorityMismatch
+	}
+	digest, err := authority.authorityDigest(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if digest != approved.Digest {
+		return errRelayServerAuthorityMismatch
+	}
+	var existingAuthority bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM relay_admission_grants
+			UNION ALL SELECT 1 FROM relay_community_memberships
+			UNION ALL SELECT 1 FROM relay_membership_revocations
+			UNION ALL SELECT 1 FROM relay_friend_codes WHERE relay_id=? AND generation_id=?
+			UNION ALL SELECT 1 FROM relay_friend_code_uses WHERE relay_id=? AND generation_id=?
+			UNION ALL SELECT 1 FROM relay_session_rosters WHERE relay_id=? AND generation_id=?
+		)`, authority.scope.RelayID, authority.scope.GenerationID,
+		authority.scope.RelayID, authority.scope.GenerationID,
+		authority.scope.RelayID, authority.scope.GenerationID).Scan(&existingAuthority)
+	if err != nil {
+		return err
+	}
+	if existingAuthority {
+		return errRelayServerAuthorityMismatch
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO relay_server_authority (id,relay_id,generation_id,revision,operation,digest)
+		VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+		authority.scope.RelayID, authority.scope.GenerationID, approved.Revision, approved.Operation, approved.Digest)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return errRelayServerAuthorityMismatch
+	}
+	return err
+}
+
+// A mutation must be deterministic for its captured input, including times,
+// and must perform only work inside the supplied SQLite transaction.
+type relayAuthorityMutation func(context.Context, *sql.Tx) error
+
+func (authority relayAuthorityDatabase) stage(ctx context.Context, tx *sql.Tx, predecessor relayHostAuthorityHead,
+	operation string, mutate relayAuthorityMutation) (relayHostAuthorityHead, error) {
+	if !predecessor.valid() || predecessor.Revision == relayHostSafeInteger ||
+		!validHexID(operation, 64) || operation == predecessor.Operation || mutate == nil {
+		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
+	}
+	current, err := authority.current(ctx, tx)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if current != predecessor {
+		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
+	}
+	if err := mutate(ctx, tx); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	digest, err := authority.authorityDigest(ctx, tx)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	return relayHostAuthorityHead{Revision: predecessor.Revision + 1, Operation: operation, Digest: digest}, nil
+}
+
+// plan executes a deterministic mutation speculatively. The Server must not
+// send the proposed head to Manager until the local rollback succeeds.
+func (authority relayAuthorityDatabase) plan(ctx context.Context, predecessor relayHostAuthorityHead,
+	operation string, mutate relayAuthorityMutation) (relayHostAuthorityHead, error) {
+	if !authority.valid() {
+		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
+	}
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	defer tx.Rollback()
+	next, err := authority.stage(ctx, tx, predecessor, operation, mutate)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if err := tx.Rollback(); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	return next, nil
+}
+
+// commitPrepared is called only under the runtime generation fence after an
+// independently authenticated Manager PREPARED decision for these exact heads.
+// It owns the writer transaction: any failure rolls back data and checkpoint.
+func (authority relayAuthorityDatabase) commitPrepared(ctx context.Context, predecessor, prepared relayHostAuthorityHead,
+	mutate relayAuthorityMutation) error {
+	if !authority.valid() || !prepared.valid() || prepared.Revision != predecessor.Revision+1 {
+		return errRelayServerAuthorityMismatch
+	}
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	next, err := authority.stage(ctx, tx, predecessor, prepared.Operation, mutate)
+	if err != nil {
+		return err
+	}
+	if next != prepared {
+		return errRelayServerAuthorityMismatch
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE relay_server_authority SET revision=?, operation=?, digest=?
+		WHERE id=1 AND relay_id=? AND generation_id=? AND revision=? AND operation=? AND digest=?`,
+		next.Revision, next.Operation, next.Digest, authority.scope.RelayID, authority.scope.GenerationID,
+		predecessor.Revision, predecessor.Operation, predecessor.Digest)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errRelayServerAuthorityMismatch
+	}
+	return tx.Commit()
+}
+
+func (authority relayAuthorityDatabase) verifyHost(ctx context.Context, tx *sql.Tx, runtime *relaySessionRuntime,
+	project string, observation verifiedRelayHostObservation) error {
+	if runtime == nil || runtime.scope != authority.scope {
+		return errRelayServerAuthorityMismatch
+	}
+	head, err := authority.current(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !runtime.matchesHostObservation(project, head, observation) {
+		return errRelayHostObservationDenied
+	}
+	return nil
+}

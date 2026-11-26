@@ -108,3 +108,12 @@ CREATE TABLE IF NOT EXISTS relay_session_rosters (
     quarantined INTEGER NOT NULL CHECK (quarantined IN (0, 1)),
     PRIMARY KEY (relay_id, generation_id, profile_id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_server_authority (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    operation TEXT NOT NULL,
+    digest TEXT NOT NULL
+) STRICT;
