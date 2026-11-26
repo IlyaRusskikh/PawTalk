@@ -166,6 +166,48 @@ test('exact mailbox replay and independently addressed duplicate preserve one in
   await store.close();
 });
 
+test('incoming read progress is monotone, profile and peer scoped, and excludes legacy and duplicate rows', async () => {
+  const connection = memoryHistoryConnection(new Map([
+    [legacyKey(profileId, peerId, id('9')), legacyBody('pre-index message')],
+  ]));
+  const store = new DMTransactionalState(connection, profileId);
+  const scope = { profileId, peerId };
+  const progress = (target = scope) => store.transaction(tx => tx.readIncomingUnread(target));
+  const mark = through => store.transaction(tx => tx.markIncomingRead({ ...scope, through }));
+  assert.deepEqual(await progress(), { head: 0, readThrough: 0 });
+
+  await store.transaction(async tx => {
+    await tx.saveIncoming(address(id('1')), state(id('a'), 'first'));
+    await tx.saveIncoming(address(id('2'), id('d')), state(id('a'), 'first'));
+    await tx.saveIncoming(address(id('3')), state(id('b'), 'second'));
+  });
+  assert.deepEqual(await progress(), { head: 2, readThrough: 0 });
+  await assert.rejects(mark(3), /exceeds history/);
+  await assert.rejects(progress({ profileId: otherProfile, peerId }), /Wrong DM unread profile/);
+  await assert.rejects(store.transaction(async tx => {
+    await tx.markIncomingRead({ ...scope, through: 2 });
+    throw new Error('synthetic cancellation before commit');
+  }), /synthetic cancellation/);
+  assert.deepEqual(await progress(), { head: 2, readThrough: 0 });
+  await mark(2);
+  await mark(2);
+  await mark(1);
+  await store.transaction(tx => tx.saveIncoming(address(id('4')), state(id('c'), 'third')));
+  assert.deepEqual(await progress(), { head: 3, readThrough: 2 });
+  assert.deepEqual(await progress({ profileId, peerId: otherPeer }), { head: 0, readThrough: 0 });
+  await store.close();
+
+  const reopenedConnection = memoryHistoryConnection(connection.records);
+  const reopened = new DMTransactionalState(reopenedConnection, profileId);
+  assert.deepEqual(await reopened.transaction(tx => tx.readIncomingUnread(scope)), { head: 3, readThrough: 2 });
+  const key = 'history-read.' + profileId + '.' + peerId;
+  const corrupt = Buffer.alloc(8);
+  corrupt.writeBigUInt64BE(4n);
+  reopenedConnection.records.set(key, corrupt);
+  await assert.rejects(reopened.transaction(tx => tx.readIncomingUnread(scope)), /Invalid DM read progress/);
+  await reopened.close();
+});
+
 test('rollback discards the history index and exact legacy text replay keeps its old row', async () => {
   const prior = state(id('a'), 'сохранённое сообщение');
   const key = legacyKey(profileId, peerId, prior.messageId);

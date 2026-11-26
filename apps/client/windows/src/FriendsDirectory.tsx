@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -10,15 +10,18 @@ export type FriendsDirectoryAccess = {
 type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
 
-export function FriendsDirectory({ kind, list, onClear, onOpen }: FriendsDirectoryAccess & {
+export function FriendsDirectory({ kind, list, onClear, onOpen, unreadOnly, onUnreadOnlyChange }: FriendsDirectoryAccess & {
   kind: 'friends' | 'requests';
   onOpen?(peerId: string): void;
+  unreadOnly?: boolean;
+  onUnreadOnlyChange?(value: boolean): void;
 }) {
   const [view, setView] = useState<View>({ status: 'locked' });
   const [loadingMore, setLoadingMore] = useState(false);
   const [now, setNow] = useState(Date.now);
   const generation = useRef(0);
   const pending = useRef(false);
+  const id = useId();
   const foreground = () => !document.hidden && document.hasFocus();
 
   const load = useCallback(async (previous?: DirectoryPage) => {
@@ -79,6 +82,7 @@ export function FriendsDirectory({ kind, list, onClear, onOpen }: FriendsDirecto
   }, [load, onClear]);
 
   const rows = view.status === 'ready' ? view.rows.filter(row => !('expiresAtMs' in row) || row.expiresAtMs > now) : [];
+  const visibleRows = unreadOnly ? rows.filter(row => 'unread' in row && (row.unread ?? 0) > 0) : rows;
   const deadline = rows.reduce((earliest, row) => 'expiresAtMs' in row ? Math.min(earliest, row.expiresAtMs) : earliest, Infinity);
 
   useEffect(() => {
@@ -105,19 +109,29 @@ export function FriendsDirectory({ kind, list, onClear, onOpen }: FriendsDirecto
       <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>
     </>}
     {view.status === 'ready' && <>
-      {rows.length > 0 && <ul className="friends-directory-rows">{rows.map(row => {
+      {onUnreadOnlyChange && <Button type="button" aria-pressed={unreadOnly ?? false}
+        onClick={() => onUnreadOnlyChange(!unreadOnly)}>{t('Только непрочитанные')}</Button>}
+      {visibleRows.length > 0 && <ul className="friends-directory-rows">{visibleRows.map(row => {
         const alias = kind === 'friends' && 'alias' in row ? row.alias : undefined;
+        const unread = kind === 'friends' && 'unread' in row ? row.unread ?? 0 : 0;
+        const countId = unread > 0 ? id + '-unread-' + row.peerId : undefined;
         const publicId = <bdi dir="ltr">{row.peerId}</bdi>;
         const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
         return <li key={row.peerId}>
           {kind === 'friends' && onOpen
-            ? <Button type="button" disabled={loadingMore} onClick={() => onOpen(row.peerId)}>{label}</Button>
+            ? <Button type="button" disabled={loadingMore} aria-describedby={countId}
+              onClick={() => onOpen(row.peerId)}>{label}</Button>
             : label}
           {alias && publicId}
+          {countId && <span id={countId} className="friends-directory-unread" role="img"
+            aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>}
           {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
         </li>;
       })}</ul>}
-      {!rows.length && view.nextCursor === null && <p role="status">
+      {!visibleRows.length && unreadOnly && <p role="status">
+        {t(view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
+      </p>}
+      {!rows.length && !unreadOnly && view.nextCursor === null && <p role="status">
         {t(kind === 'friends' ? 'Подтверждённых друзей пока нет.' : 'Активных запросов пока нет.')}
       </p>}
       {view.nextCursor !== null && <Button type="button" disabled={loadingMore} onClick={() => void load(view)}>

@@ -42,7 +42,7 @@ function logicalMessageKey(address, messageId) {
 function inboxKeys({ recipientProfileId, senderProfileId }) {
   const pair = recipientProfileId + '.' + senderProfileId;
   return { head: 'history-head.' + pair, recent: 'history.' + pair + '.', order: 'history-order.' + pair + '.',
-    legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.' };
+    legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair };
 }
 
 function sequenceNumber(value) {
@@ -102,6 +102,22 @@ function openTransaction(connection, profileId) {
   async function read(key, maximum, minimum = 1) {
     const value = await connection.get(key);
     return value === null ? null : Buffer.from(blob(value, maximum, minimum));
+  }
+
+  function unreadKeys(owner, peerId) {
+    if (profileId === null || identifier(owner) !== profileId || peerId === owner) {
+      throw new Error('Wrong DM unread profile or peer');
+    }
+    return inboxKeys({ recipientProfileId: owner, senderProfileId: identifier(peerId) });
+  }
+
+  async function readInboxProgress(history) {
+    const headRecord = await read(history.head, 8, 8);
+    const readRecord = await read(history.readThrough, 8, 8);
+    const head = headRecord === null ? 0 : sequenceNumber(headRecord.readBigUInt64BE());
+    const readThrough = readRecord === null ? 0 : sequenceNumber(readRecord.readBigUInt64BE());
+    if (readThrough > head) throw new Error('Invalid DM read progress');
+    return { head, readThrough };
   }
 
   async function list(prefix, before, limit, recent) {
@@ -212,6 +228,23 @@ function openTransaction(connection, profileId) {
             ? { phase: 'legacy', before: remaining === 0 ? legacyBefore : legacy[remaining - 1][0] }
             : null,
         };
+      });
+    },
+    readIncomingUnread({ profileId: owner, peerId }) {
+      const history = unreadKeys(owner, peerId);
+      return run(() => readInboxProgress(history));
+    },
+    markIncomingRead({ profileId: owner, peerId, through }) {
+      const history = unreadKeys(owner, peerId);
+      if (!Number.isSafeInteger(through) || through <= 0) throw new Error('Invalid DM read progress');
+      return run(async () => {
+        const { head, readThrough } = await readInboxProgress(history);
+        if (through > head) throw new Error('DM read progress exceeds history');
+        if (through > readThrough) {
+          const record = Buffer.alloc(8);
+          record.writeBigUInt64BE(BigInt(through));
+          await connection.put(history.readThrough, record, false);
+        }
       });
     },
     listIncomingConversations({ profileId: owner, cursor = null, limit = 25 }) {

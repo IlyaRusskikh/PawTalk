@@ -30,6 +30,7 @@ const opens = [];
 const resumes = [];
 const requests = [];
 const aliases = [];
+const marks = [];
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -190,11 +191,13 @@ async function run() {
   await click(labels.more);
   const expiry = Date.now() + 400;
   (await request(requests, 1, ['directory-next'])).resolve({
-    status: 'ready', rows: [{ peerId, alias: 'Private request injection', direction: 'incoming', expiresAtMs: expiry }],
+    status: 'ready', rows: [{ peerId, alias: 'Private request injection', unread: 3,
+      direction: 'incoming', expiresAtMs: expiry }],
     nextCursor: null,
   });
   await until(() => shown(peerId) && shown('Входящий запрос'), 'Pending request did not appear');
   check(!shown('Private request injection') && !button('Изменить псевдоним'), 'Requests revealed a private alias');
+  check(!profile()?.querySelector('.friends-directory-unread'), 'Requests revealed a private unread count');
   await until(() => !shown(peerId) && shown('Активных запросов пока нет.'), 'Expired request stayed visible');
   window.dispatchEvent(new Event('blur'));
   await click('Обновить список');
@@ -276,16 +279,19 @@ async function run() {
     return request(aliases, index, [peerId, value]);
   }
   window.desktop.setFriendsContactAlias = (...args) => deferred(aliases, args);
-  async function enterConfirmed(alias) {
+  async function enterFriends(rows, resume = { status:'none' }) {
     showPage('profile');
     await until(() => shown('Личный профиль PawTalk'), 'Previous private view did not unmount');
     const resumeIndex = resumes.length;
     const listIndex = contacts.length;
     showPage('friends');
-    (await request(resumes, resumeIndex, [])).resolve({ status:'none' });
-    (await request(contacts, listIndex, [null])).resolve({
-      status:'ready', rows:[{ peerId, ...(alias === undefined ? {} : { alias }) }], nextCursor:null,
-    });
+    (await request(resumes, resumeIndex, [])).resolve(resume);
+    if (resume.status === 'none') {
+      (await request(contacts, listIndex, [null])).resolve({ status:'ready', rows, nextCursor:null });
+    }
+  }
+  async function enterConfirmed(alias) {
+    await enterFriends([{ peerId, ...(alias === undefined ? {} : { alias }) }]);
     const choice = alias ?? peerId;
     await until(() => button(choice) && shown(peerId), 'Confirmed list did not show the alias and full public ID');
     const openIndex = opens.length;
@@ -341,6 +347,132 @@ async function run() {
   await beginAliasEdit('Revoked friend edit');
   (await saveAlias(4, 'Revoked friend edit')).resolve({ status:'none' });
   await until(() => !dialog() && !button(editorLabel) && !shown(originalAlias), 'Ended friendship kept its private alias editor');
+
+  window.desktop.markFriendsConversationRead = (...args) => deferred(marks, args);
+  const unreadBadge = () => profile()?.querySelector('.friends-directory-unread');
+  const unreadBoundary = () => profile()?.querySelector('.friends-conversations-unread');
+  // Chrome's virtual-time DOM dump does not paint every frame. Release frame
+  // callbacks explicitly after checking what React has committed to the DOM.
+  const animationFrames = new Map();
+  let frameId = 0;
+  window.requestAnimationFrame = callback => { animationFrames.set(++frameId, callback); return frameId; };
+  window.cancelAnimationFrame = id => { animationFrames.delete(id); };
+  function repaint() {
+    for (const [id, callback] of [...animationFrames]) {
+      if (animationFrames.delete(id)) callback(performance.now());
+    }
+  }
+  const unreadCursor = 'unread-page-cursor';
+  const token = 'fixture-unread-read-token';
+  const message = (id, sequence, text) => ({ messageId:id.repeat(64), sequence, text });
+  const newest = {
+    status:'ready', peerId, unreadFrom:3, nextCursor:unreadCursor,
+    items:[message('e',5,'Unread newest'), message('d',4,'Unread next')],
+  };
+  const boundaryPage = {
+    status:'ready', peerId, unreadFrom:3, readToken:token, nextCursor:null,
+    items:[message('c',3,'First unread'), message('b',2,'Previously read'), message('a',null,'Legacy message')],
+  };
+
+  await enterFriends([{ peerId, alias:originalAlias, unread:3 }, { peerId:secondPeer, unread:0 }]);
+  const badge = await until(unreadBadge, 'Confirmed Friends unread count was not visible');
+  check(badge.textContent.trim() === '3' && badge.getAttribute('aria-label') === 'Непрочитанных сообщений: 3'
+    && profile().querySelectorAll('.friends-directory-unread').length === 1 && button(secondPeer), 'Unread badge was missing, inaccessible, or shown for zero');
+  await click('Только непрочитанные');
+  await until(() => !button(secondPeer) && button('Только непрочитанные')?.getAttribute('aria-pressed') === 'true',
+    'Unread filter did not hide the read friend');
+  const unreadOpen = opens.length;
+  await click(originalAlias);
+  (await request(opens, unreadOpen, [peerId, null])).resolve({ ...newest, alias:originalAlias });
+  await until(() => shown('Unread newest') && shown('Unread next'), 'Newest unread page did not appear');
+  repaint();
+  check(!unreadBoundary() && marks.length === 0, 'Newest page marked read before its unread boundary was loaded');
+  const olderPageIndex = opens.length;
+  await click(labels.more);
+  (await request(opens, olderPageIndex, [peerId, unreadCursor])).resolve({ ...boundaryPage, alias:originalAlias });
+  const boundary = await until(() => animationFrames.size && unreadBoundary(), 'Unread boundary was not committed before scheduling mark');
+  check(marks.length === 0, 'Unread marking ran before the scheduled post-commit callback');
+  const timeline = boundary.closest('ol')?.textContent ?? profile().textContent;
+  check(boundary.textContent.trim() === 'Новые сообщения' && timeline.includes('Legacy message') &&
+    timeline.indexOf('Previously read') < timeline.indexOf('Новые сообщения') &&
+    timeline.indexOf('Новые сообщения') < timeline.indexOf('First unread') &&
+    timeline.indexOf('First unread') < timeline.indexOf('Unread newest'), 'Unread boundary did not split the confirmed timeline in reading order');
+  repaint();
+  const mark = await request(marks, 0, [token]);
+  const archiveList = lists.length;
+  const archiveRead = reads.length;
+  const contactsAfterMark = contacts.length;
+  await click('Друзья');
+  await until(() => !shown('Unread newest') && !unreadBoundary(), 'Back kept private history visible during mark');
+  await delay(50);
+  repaint();
+  check(contacts.length === contactsAfterMark && marks.length === 1 && !button(labels.open),
+    'Back raced the pending mark, reopened the archive, or repeated the mark');
+  mark.resolve({ status:'marked' });
+  (await request(contacts, contactsAfterMark, [null])).resolve({ status:'ready', rows:[{ peerId }], nextCursor:null });
+  await until(() => button(labels.open), 'Friends did not reopen after marking read');
+  await openPeers(archiveList, [peerId]);
+  await click(peerId);
+  (await request(reads, archiveRead, [peerId, null])).resolve({
+    status:'ready', unreadFrom:3, readToken:'fixture-archive-injection', nextCursor:null,
+    items:[message('e',5,'Archive newest'), message('c',3,'Archive older'), message('a',null,'Archive legacy')],
+  });
+  await until(() => shown('Archive legacy'), 'Manual archive did not load');
+  await delay(50);
+  repaint();
+  const archiveText = profile().textContent;
+  check(archiveText.indexOf('Archive newest') < archiveText.indexOf('Archive older') &&
+    archiveText.indexOf('Archive older') < archiveText.indexOf('Archive legacy') &&
+    !unreadBoundary() && marks.length === 1, 'Manual archive changed ordering or disclosed unread state');
+
+  for (const trigger of [
+    () => window.dispatchEvent(new Event('blur')),
+    () => { for (const listener of listeners) listener(); },
+  ]) {
+    await enterFriends([], newest);
+    await until(() => shown('Unread newest') && button(labels.more), 'Resumed unread page did not appear');
+    const pendingIndex = opens.length;
+    await click(labels.more);
+    const pendingBoundary = await request(opens, pendingIndex, [peerId, unreadCursor]);
+    trigger();
+    await until(() => !shown('Unread newest') && !unreadBoundary() && !unreadBadge(), 'Revocation did not clear unread UI');
+    window.dispatchEvent(new Event('focus'));
+    pendingBoundary.resolve({ ...boundaryPage, readToken:'stale-read-token' });
+    await delay(80);
+    repaint();
+    check(!shown('First unread') && !unreadBoundary() && marks.length === 1, 'Stale unread page was shown or marked after revocation');
+  }
+
+  await enterFriends([], boundaryPage);
+  await until(() => animationFrames.size && unreadBoundary(), 'Resumed boundary did not queue a frame');
+  for (const listener of listeners) listener();
+  await until(() => !unreadBoundary(), 'Revocation did not clear the committed boundary');
+  repaint();
+  check(marks.length === 1, 'Revocation before the scheduled frame still sent a read mark');
+
+  const requestsMarkToken = 'requests-navigation-read-token';
+  await enterFriends([], { ...boundaryPage, readToken:requestsMarkToken });
+  await until(() => animationFrames.size && unreadBoundary(), 'Private conversation did not schedule mark for navigation test');
+  repaint();
+  const requestsMark = await request(marks, 1, [requestsMarkToken]);
+  const pendingRequests = requests.length;
+  const pendingResumes = resumes.length;
+  showPage('requests');
+  await until(() => profile()?.querySelector('h1')?.textContent === 'Запросы' && !unreadBoundary(),
+    'Requests navigation left protected conversation visible');
+  await delay(50);
+  check(requests.length === pendingRequests, 'Requests read raced an in-flight mark');
+  showPage('friends');
+  await until(() => profile()?.querySelector('h1')?.textContent === 'Друзья', 'Friends navigation did not proceed while mark settled');
+  await delay(50);
+  check(resumes.length === pendingResumes && !unreadBoundary(), 'Re-entry resumed before the in-flight mark settled');
+  showPage('requests');
+  await until(() => profile()?.querySelector('h1')?.textContent === 'Запросы', 'Requests re-entry did not show its page');
+  requestsMark.resolve({ status:'marked' });
+  (await request(requests, pendingRequests, [null])).resolve({ status:'ready', rows:[], nextCursor:null });
+  await until(() => shown('Активных запросов пока нет.'), 'Requests did not load after mark settled');
+  check(requests.length === pendingRequests + 1 && resumes.length === pendingResumes && marks.length === 2,
+    'Requests navigation triggered repeated reads, resume, or marks after settlement');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
 }
 

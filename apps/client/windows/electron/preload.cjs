@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('desktop', {
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   openFriendsConversation: (peerId, cursor = null) => ipcRenderer.invoke('friends-conversation-open', { peerId, cursor }),
   resumeFriendsConversation: () => ipcRenderer.invoke('friends-conversation-resume'),
+  markFriendsConversationRead: token => ipcRenderer.invoke('friends-conversation-mark-read', token),
   setFriendsContactAlias: (peerId, alias) => ipcRenderer.invoke('friends-contact-alias-set', { peerId, alias }),
   listFriendsConversations: (cursor = null) => ipcRenderer.invoke('friends-conversations-list', { cursor }),
   listFriendsContacts: (cursor = null) => ipcRenderer.invoke('friends-contacts-list', { cursor }),

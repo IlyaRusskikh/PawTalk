@@ -358,17 +358,38 @@ test('an older native module without directory enumeration leaves history cursor
 
 function conversationFixture(t) {
   let storageRows = new Map();
+  const mailboxes = new Map();
   let owner = profileId;
   let foreground = true;
   const aliasWrite = t.mock.fn(async () => {});
+  const markWrite = t.mock.fn(async () => {});
   const now = 100_000;
-  const page = t.mock.fn(async ({ cursor }) => ({ items: [item], nextCursor: cursor ? null : storageCursor }));
+  const page = t.mock.fn(async ({ profileId, peerId, cursor, limit }) => {
+    const mailbox = mailboxes.get(profileId + '.' + peerId);
+    if (!mailbox) return { items: [item], nextCursor: cursor ? null : storageCursor };
+    const sequences = mailbox.sequences.filter(sequence => !cursor || sequence < Number(cursor.before));
+    return {
+      items: sequences.slice(0, limit).map(sequence => ({ ...item, sequence })),
+      nextCursor: sequences.length > limit ? { phase: 'recent', before: String(sequences[limit - 1]).padStart(16, '0') } : null,
+    };
+  });
   const store = {
     readIncomingHistory: page,
     async transaction(callback) {
       const rows = new Map(storageRows);
       const tx = {
         readIncomingHistory: page,
+        async readIncomingUnread({ profileId, peerId }) {
+          const key = profileId + '.' + peerId;
+          return { head: mailboxes.get(key)?.head ?? 0, readThrough: rows.get('read:' + key) ?? 0 };
+        },
+        async markIncomingRead({ profileId, peerId, through }) {
+          const key = 'read:' + profileId + '.' + peerId;
+          if (through > (rows.get(key) ?? 0)) {
+            rows.set(key, through);
+            await markWrite(through);
+          }
+        },
         async getState(namespace, key) { return rows.get(namespace + ':' + key) ?? null; },
         async putState(namespace, key, value) {
           rows.set(namespace + ':' + key, Buffer.from(value));
@@ -425,10 +446,14 @@ function conversationFixture(t) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite,
+    start, peer, setFriend, page, aliasWrite, markWrite,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
     writeAliasRecord(peerId, record) { storageRows.set('friends-contact-alias:' + owner + '.' + peerId, record); },
+    setMailbox(peerId, head, missing = []) {
+      const sequences = Array.from({ length: head }, (_, offset) => head - offset);
+      mailboxes.set(owner + '.' + peerId, { head, sequences: sequences.filter(sequence => !missing.includes(sequence)) });
+    },
   };
 }
 
@@ -636,3 +661,104 @@ for (const reason of ['profile change', 'foreground revocation']) {
     assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
   });
 }
+
+test('marking requires coverage across pages and leaves messages arriving after the snapshot unread', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setMailbox(contact.id, 53);
+  const service = setup.start();
+  const request = { peerId: contact.id };
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id, unread: 53 }]);
+  const head = await service.conversation(request);
+  assert.equal(head.items[0].sequence, 53);
+  assert.equal(head.items.at(-1).sequence, 29);
+  assert.equal(head.unreadFrom, 1);
+  assert.equal(head.readToken, undefined);
+  assert.deepEqual(await service.markConversationRead(head.nextCursor), { status: 'invalid-request' });
+  setup.setMailbox(contact.id, 54);
+  const middle = await service.conversation({ ...request, cursor: head.nextCursor });
+  assert.equal(middle.items.at(-1).sequence, 4);
+  assert.equal(middle.unreadFrom, 1);
+  assert.equal(middle.readToken, undefined);
+  assert.equal((await service.read(request)).unreadFrom, undefined);
+  const tail = await service.conversation({ ...request, cursor: middle.nextCursor });
+  assert.equal(tail.items.at(-1).sequence, 1);
+  assert.equal(tail.unreadFrom, 1);
+  assert.match(tail.readToken, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.conversation({ ...request, cursor: tail.readToken }), { status: 'invalid-request' });
+  assert.deepEqual(await service.markConversationRead(tail.readToken), { status: 'marked' });
+  assert.deepEqual(await service.markConversationRead(tail.readToken), { status: 'marked' });
+  assert.deepEqual(setup.markWrite.mock.calls.map(call => call.arguments), [[53]]);
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id, unread: 1 }]);
+  const resumed = await service.resumeConversation();
+  assert.equal(resumed.unreadFrom, 54);
+  assert.match(resumed.readToken, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.markConversationRead(resumed.readToken), { status: 'marked' });
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
+});
+
+test('missing indexed unread sequence prevents a read token even when later pages reach unreadFrom', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setMailbox(contact.id, 30, [7]);
+  const service = setup.start();
+  const first = await service.conversation({ peerId: contact.id });
+  assert.equal(first.unreadFrom, 1);
+  assert.equal(first.readToken, undefined);
+  const tail = await service.conversation({ peerId: contact.id, cursor: first.nextCursor });
+  assert.equal(tail.items.at(-1).sequence, 1);
+  assert.equal(tail.unreadFrom, 1);
+  assert.equal(tail.readToken, undefined);
+  assert.equal(setup.markWrite.mock.callCount(), 0);
+});
+
+test('read tokens lose authority on blocked and reconfirmed friendships, profile changes, and invalidation', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setMailbox(contact.id, 1);
+  const service = setup.start();
+  const first = await service.conversation({ peerId: contact.id });
+  assert.match(first.readToken, /^[a-f0-9]{32}$/);
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await service.markConversationRead(first.readToken), { status: 'none' });
+  await setup.setFriend(contact, 20);
+  assert.deepEqual(await service.markConversationRead(first.readToken), { status: 'none' });
+  const second = await service.conversation({ peerId: contact.id });
+  assert.notEqual(second.readToken, first.readToken);
+  setup.switchProfile();
+  assert.deepEqual(await service.markConversationRead(second.readToken), { status: 'invalid-request' });
+  assert.equal(setup.markWrite.mock.callCount(), 0);
+  setup.switchProfile(profileId);
+  const remaining = await service.resumeConversation();
+  assert.equal(remaining.unreadFrom, 1);
+  await service.invalidate();
+  assert.deepEqual(await service.markConversationRead(remaining.readToken), { status: 'invalid-request' });
+});
+
+test('foreground loss rolls back a staged mark and leaves the unread boundary intact',
+  { timeout: 3000 }, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 10);
+    setup.setMailbox(contact.id, 1);
+    const service = setup.start();
+    const first = await service.conversation({ peerId: contact.id });
+    const entered = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    setup.markWrite.mock.mockImplementationOnce(async () => {
+      entered.resolve();
+      await finish.promise;
+    });
+    const pending = service.markConversationRead(first.readToken);
+    await entered.promise;
+    setup.setForeground(false);
+    const revoked = service.invalidate();
+    finish.resolve();
+    assert.deepEqual(await pending, { status: 'locked' });
+    await revoked;
+    setup.setForeground(true);
+    assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id, unread: 1 }]);
+  });

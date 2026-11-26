@@ -7,6 +7,7 @@ const channel = 'friends-history-read';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
+const markChannel = 'friends-conversation-mark-read';
 const contactsChannel = 'friends-contacts-list';
 const aliasChannel = 'friends-contact-alias-set';
 const requestsChannel = 'friends-requests-list';
@@ -58,6 +59,10 @@ function fixture(read = async () => page, mayReply = () => true) {
         conversations.push(['resume', ...args]);
         return { status: 'none' };
       },
+      async markConversationRead(...args) {
+        conversations.push(['mark', ...args]);
+        return { status: 'marked' };
+      },
       async friends(...args) {
         directories.push(['friends', ...args]);
         return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
@@ -76,7 +81,7 @@ function fixture(read = async () => page, mayReply = () => true) {
       },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, listChannel, openChannel, resumeChannel,
+  assert.deepEqual([...handlers.keys()], [channel, listChannel, openChannel, resumeChannel, markChannel,
     contactsChannel, aliasChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
@@ -84,6 +89,7 @@ function fixture(read = async () => page, mayReply = () => true) {
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     open: (...args) => Promise.resolve().then(() => handlers.get(openChannel)(event, ...args)),
     resume: (...args) => Promise.resolve().then(() => handlers.get(resumeChannel)(event, ...args)),
+    mark: (...args) => Promise.resolve().then(() => handlers.get(markChannel)(event, ...args)),
     contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
     requests: (...args) => Promise.resolve().then(() => handlers.get(requestsChannel)(event, ...args)),
     initialize: (...args) => Promise.resolve().then(() => handlers.get(initializeChannel)(event, ...args)),
@@ -194,5 +200,18 @@ test('contact alias IPC checks one argument and suppresses the private alias aft
   allowed = false;
   assert.deepEqual(await setAlias(input), { status: 'locked' });
   assert.deepEqual(aliasRequests, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('mark read IPC accepts one opaque argument and fences the completed response', async () => {
+  let allowed = true;
+  const { mark, conversations, checks } = fixture(async () => page, () => allowed);
+  const token = 'e'.repeat(32);
+  assert.deepEqual(await mark(), { status: 'invalid-request' });
+  assert.deepEqual(await mark(token, request), { status: 'invalid-request' });
+  assert.deepEqual(await mark(token), { status: 'marked' });
+  allowed = false;
+  assert.deepEqual(await mark(token), { status: 'locked' });
+  assert.deepEqual(conversations, [['mark', token], ['mark', token]]);
   assert.deepEqual(checks, Array(6).fill(true));
 });

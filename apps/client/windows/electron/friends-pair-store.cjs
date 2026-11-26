@@ -131,7 +131,11 @@ class FriendsPairStore {
         if (kind === 'friends') {
           if (pair.friendSinceMs !== null) {
             const alias = await this.readAliasFromTransaction(tx, local, peerId);
-            rows.push(alias === null ? { peerId } : { peerId, alias });
+            const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
+            const row = { peerId };
+            if (alias !== null) row.alias = alias;
+            if (head > readThrough) row.unread = head - readThrough;
+            rows.push(row);
           }
           continue;
         }

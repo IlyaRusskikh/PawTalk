@@ -9,6 +9,7 @@ const pageSize = 25;
 // Pair snapshots can be up to 1 MiB each. Keep directory decode work bounded separately.
 const directoryScanSize = 12;
 const maxCursors = 128;
+const maxReadTokens = 128;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
@@ -69,6 +70,19 @@ function projectPage(page) {
   return { payload: { items }, cursor: { phase: cursor.phase, before: cursor.before } };
 }
 
+function coverUnread(snapshot, items) {
+  if (!snapshot || snapshot.nextSequence === null) return { snapshot, markThrough: null };
+  let nextSequence = snapshot.nextSequence;
+  for (const { sequence } of items) {
+    if (sequence !== nextSequence) return { snapshot: { ...snapshot, nextSequence: null }, markThrough: null };
+    if (sequence === snapshot.unreadFrom) {
+      return { snapshot: { ...snapshot, nextSequence: null }, markThrough: snapshot.head };
+    }
+    nextSequence--;
+  }
+  return { snapshot: { ...snapshot, nextSequence }, markThrough: null };
+}
+
 function projectConversations(page) {
   if (!Array.isArray(page?.peers) || page.peers.length > pageSize) throw new Error('Invalid Friends conversation page');
   let previous;
@@ -88,6 +102,7 @@ function projectConversations(page) {
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now }) {
   const cursors = new Map();
+  const readTokens = new Map();
   let revision = 0;
   let current;
   let active;
@@ -105,6 +120,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function revoke() {
     revision++;
     cursors.clear();
+    readTokens.clear();
     const store = current?.store;
     current = undefined;
     return closeStore(store);
@@ -139,21 +155,21 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return pair;
   }
 
-  function updateAlias(store, profileId, request, epoch) {
-    const { peerId, alias } = request;
+  function updateFriend(store, profileId, peerId, epoch, update) {
     if (peerId === profileId) return { status: 'invalid-request' };
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     return store.transaction(async tx => {
       if (!allowed(epoch)) return { status: 'locked' };
-      if (!await readCurrentFriend(tx, pairs, profileId, peerId)) return { status: 'none' };
+      const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+      if (!pair) return { status: 'none' };
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
-      await pairs.writeAliasFromTransaction(tx, profileId, peerId, alias);
+      const result = await update(tx, pairs, pair);
       const beforeCommit = await readIdentity();
       if (!allowed(epoch) || beforeCommit?.profileId !== profileId) {
-        throw Object.assign(new Error('Friends alias update revoked'), { code: 'FRIENDS_ALIAS_REVOKED' });
+        throw Object.assign(new Error('Friends update revoked'), { code: 'FRIENDS_UPDATE_REVOKED' });
       }
-      return { status: 'updated', alias };
+      return result;
     });
   }
 
@@ -174,6 +190,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!allowed(epoch)) return { status: 'locked' };
       const alias = await pairs.readAliasFromTransaction(tx, profileId, peerId);
       if (!allowed(epoch)) return { status: 'locked' };
+      let unread = seek?.unread ?? null;
+      if (!seek) {
+        const { head, readThrough } = await tx.readIncomingUnread({ profileId, peerId });
+        if (head > readThrough) unread = { head, unreadFrom: readThrough + 1, nextSequence: head };
+      }
+      if (!allowed(epoch)) return { status: 'locked' };
       const { payload, cursor } = projectPage(await tx.readIncomingHistory({ ...options, peerId }));
       if (!allowed(epoch)) return { status: 'locked' };
       if (!resume && !seek) {
@@ -182,7 +204,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         await tx.putState(lastConversationNamespace, profileId, encodeLastConversation(peerId, friendSinceMs));
         if (!allowed(epoch)) throw new Error('Friends conversation selection revoked');
       }
-      return { payload: alias === null ? { peerId, ...payload } : { peerId, alias, ...payload }, cursor, friendSinceMs };
+      const { snapshot, markThrough } = coverUnread(unread, payload.items);
+      const reply = { peerId, ...payload };
+      if (alias !== null) reply.alias = alias;
+      if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
+      return { payload: reply, cursor, friendSinceMs, unread: snapshot, markThrough };
     });
   }
 
@@ -200,6 +226,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
       if (current && current.profileId !== profileId) {
         cursors.clear();
+        readTokens.clear();
         const store = current.store;
         current = undefined;
         await closeStore(store);
@@ -209,6 +236,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation || seek.peerId !== request.peerId)) {
         return { status: 'invalid-request' };
       }
+      const mark = operation === 'mark' ? readTokens.get(request.token) : null;
+      if (operation === 'mark' && (!mark || mark.profileId !== profileId)) return { status: 'invalid-request' };
 
       if (!current) {
         let store;
@@ -239,7 +268,16 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const readAt = directory ? now() : null;
       let page;
       if (operation === 'alias') {
-        page = await updateAlias(current.store, profileId, request, epoch);
+        page = await updateFriend(current.store, profileId, request.peerId, epoch, async (tx, pairs) => {
+          await pairs.writeAliasFromTransaction(tx, profileId, request.peerId, request.alias);
+          return { status: 'updated', alias: request.alias };
+        });
+      } else if (mark) {
+        page = await updateFriend(current.store, profileId, mark.peerId, epoch, async (tx, pairs, pair) => {
+          if (pair.friendSinceMs !== mark.friendSinceMs) return { status: 'none' };
+          await tx.markIncomingRead({ profileId, peerId: mark.peerId, through: mark.through });
+          return { status: 'marked' };
+        });
       } else if (conversation) {
         page = await readConfirmedConversation(current.store, options, request, seek, epoch, resume);
       } else if (directory) {
@@ -253,7 +291,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!allowed(epoch)) return revokedStatus();
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
-      if ((operation === 'alias' || conversation) && page.status) return page.status === 'locked' ? revokedStatus() : page;
+      if ((operation === 'alias' || mark || conversation) && page.status) {
+        return page.status === 'locked' ? revokedStatus() : page;
+      }
       const replyAt = directory ? now() : null;
       if (directory && (!Number.isSafeInteger(replyAt) || replyAt < readAt)) return { status: 'unavailable' };
       let projection = page;
@@ -269,13 +309,21 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         nextCursor = randomBytes(16).toString('hex');
         cursors.set(nextCursor, {
           cursor, profileId, peerId: conversation ? payload.peerId : request.peerId,
-          operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs,
+          operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs, unread: projection.unread,
         });
         if (cursors.size > maxCursors) cursors.delete(cursors.keys().next().value);
       }
+      if (conversation && projection.markThrough !== null) {
+        const token = randomBytes(16).toString('hex');
+        readTokens.set(token, {
+          profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs, through: projection.markThrough,
+        });
+        if (readTokens.size > maxReadTokens) readTokens.delete(readTokens.keys().next().value);
+        payload.readToken = token;
+      }
       return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
-      if (epoch !== revision || !foreground() || error?.code === 'FRIENDS_ALIAS_REVOKED') return revokedStatus();
+      if (epoch !== revision || !foreground() || error?.code === 'FRIENDS_UPDATE_REVOKED') return revokedStatus();
       if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE') return { status: 'unavailable' };
       void revoke();
       return { status: error?.code === 'DM_STORAGE_UNINITIALIZED' ? 'storage-uninitialized' : 'unavailable' };
@@ -283,8 +331,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function read(input, operation) {
-    const request = operation === 'initialize' || operation === 'resume'
-      ? { peerId: null, cursor: null } : operation === 'alias' ? readAliasRequest(input) : readRequest(input, operation);
+    let request;
+    if (operation === 'initialize' || operation === 'resume') request = { peerId: null, cursor: null };
+    else if (operation === 'alias') request = readAliasRequest(input);
+    else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
+      request = { token: input, cursor: null };
+    } else if (operation !== 'mark') request = readRequest(input, operation);
     if (!request) return Promise.resolve({ status: 'invalid-request' });
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
     if (active) return Promise.resolve({ status: 'busy' });
@@ -298,6 +350,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     list: input => read(input, 'list'),
     conversation: input => read(input, 'conversation'),
     resumeConversation: () => read(undefined, 'resume'),
+    markConversationRead: token => read(token, 'mark'),
     friends: input => read(input, 'friends'),
     setContactAlias: input => read(input, 'alias'),
     requests: input => read(input, 'requests'),
@@ -320,6 +373,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-conversations-list', 'list', 1],
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],
+    ['friends-conversation-mark-read', 'markConversationRead', 1],
     ['friends-contacts-list', 'friends', 1],
     ['friends-contact-alias-set', 'setContactAlias', 1],
     ['friends-requests-list', 'requests', 1],
@@ -331,7 +385,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated'].includes(result.status) && !mayReply()) {
+      if (['ready', 'initialized', 'none', 'updated', 'marked'].includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }
       return result;
