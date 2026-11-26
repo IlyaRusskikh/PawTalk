@@ -11,6 +11,8 @@ function listen(channel, callback) {
 }
 contextBridge.exposeInMainWorld('desktop', {
   membership: (action,input) => ipcRenderer.invoke('membership',action,input),
+  getFriendsIdentity: () => ipcRenderer.invoke('friends-identity-get'),
+  createFriendsIdentity: () => ipcRenderer.invoke('friends-identity-create'),
   recordClientPerformance: (stage, ms) => { void ipcRenderer.invoke('client-performance', stage, ms).catch(() => {}); },
   onMembershipServerEvent: callback=>listen('membership-server-event',callback),
   onMembershipLiveStatus: callback=>listen('membership-live-status',callback),

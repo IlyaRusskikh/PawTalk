@@ -1,0 +1,91 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { mkdirSync, mkdtempSync } = require('node:fs');
+const path = require('node:path');
+const { app, BrowserWindow } = require('electron');
+
+if (process.platform !== 'win32' || app.isPackaged) {
+  throw new Error('Friends identity IPC smoke requires development Electron on Windows');
+}
+
+const qaDirectory = path.resolve(__dirname, '../../../../release/qa');
+mkdirSync(qaDirectory, { recursive: true });
+const profile = mkdtempSync(path.join(qaDirectory, 'friends-identity-ipc-'));
+const credentials = path.join(profile, 'credentials');
+const preload = path.resolve(__dirname, '../electron/preload.cjs');
+const renderer = 'data:text/html;charset=utf-8,' + encodeURIComponent('<!doctype html><title>Friends identity IPC fixture</title>');
+
+app.setName('PawTalk Friends Identity IPC smoke');
+app.setPath('userData', profile);
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('disable-background-networking');
+delete process.env.PAWTALK_DEV_URL;
+process.argv.push('--smoke', '--offscreen-smoke');
+
+const watchdog = setTimeout(() => {
+  console.error('Friends identity IPC smoke timed out');
+  app.exit(1);
+}, 20000);
+
+const client = new Promise(resolve => {
+  app.once('browser-window-created', (_event, window) => {
+    // Exercise the real main/preload without starting unrelated UI work.
+    window.loadFile = () => window.loadURL(renderer);
+    window.webContents.once('did-finish-load', () => resolve(window));
+  });
+});
+require('../electron/main.cjs');
+
+async function credentialNames() {
+  try {
+    return (await fs.readdir(credentials)).sort();
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+client.then(async window => {
+  const run = code => window.webContents.executeJavaScript(code);
+  const before = await credentialNames();
+  assert.deepEqual(before, [], 'the fresh profile has no saved credentials');
+  assert.equal(await run('window.desktop.getFriendsIdentity()'), null);
+  assert.deepEqual(await credentialNames(), before, 'reading the missing root must not write');
+
+  const other = new BrowserWindow({
+    show: false,
+    webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+  try {
+    await other.loadURL(renderer);
+    for (const method of ['getFriendsIdentity', 'createFriendsIdentity']) {
+      const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
+        () => false, error => error.message.includes('Unauthorized IPC'))`);
+      assert.equal(rejected, true, `an unrelated webContents cannot call ${method}`);
+    }
+  } finally {
+    other.destroy();
+  }
+  assert.deepEqual(await credentialNames(), before, 'unauthorized creation must not write');
+
+  const [created, concurrentlyCreated] = await run(
+    'Promise.all([window.desktop.createFriendsIdentity(), window.desktop.createFriendsIdentity()])',
+  );
+  assert.deepEqual(Object.keys(created), ['profileId']);
+  assert.match(created.profileId, /^[a-f0-9]{64}$/);
+  assert.deepEqual(concurrentlyCreated, created);
+  assert.deepEqual(await run('window.desktop.getFriendsIdentity()'), created);
+  const afterCreate = await credentialNames();
+  assert.equal(afterCreate.length, 1, 'explicit creation adds one protected credential');
+  assert.match(afterCreate[0], /^[a-f0-9]{64}\.secret$/);
+  assert.deepEqual(await run('window.desktop.createFriendsIdentity()'), created, 'explicit retry returns the same root ID');
+  assert.deepEqual(await credentialNames(), afterCreate);
+
+  console.log('PASS Friends identity IPC public-only read/create, serialized creation and unauthorized denial');
+  clearTimeout(watchdog);
+  app.exit(0);
+}).catch(error => {
+  clearTimeout(watchdog);
+  console.error(error);
+  app.exit(1);
+});

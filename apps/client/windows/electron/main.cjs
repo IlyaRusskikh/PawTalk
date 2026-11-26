@@ -17,6 +17,7 @@ const { SelfHost } = require('./selfhost.cjs');
 const { HostCheck } = require('./host-check.cjs');
 const { HostError, hostResult } = require('./host-errors.cjs');
 const { CredentialStore } = require('./credentials.cjs');
+const { FriendsIdentity } = require('./friends-identity.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
 const { UpdateRooms } = require('./update-rooms.cjs');
@@ -82,7 +83,21 @@ function restoreAudio() { clearTimeout(duckTimer); try { native?.setDucking(1); 
 function authorized(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Unauthorized IPC');
 }
-function registerIPC() {
+function registerIPC(friendsIdentity) {
+  for (const method of ['get', 'create']) {
+    ipcMain.handle(`friends-identity-${method}`, async (event, ...args) => {
+      authorized(event);
+      if (args.length) throw new Error('FRIENDS_IDENTITY_INVALID_INPUT');
+      try {
+        const identity = await friendsIdentity[method]();
+        return identity === null ? null : { profileId: identity.profileId };
+      } catch (error) {
+        const code = error?.code;
+        if (code === 'SECURE_STORAGE_UNAVAILABLE' || code === 'FRIENDS_ROOT_INVALID') throw new Error(code);
+        throw new Error('FRIENDS_IDENTITY_UNAVAILABLE');
+      }
+    });
+  }
   require('./screen-capture.cjs').registerScreenCapture({ ipcMain, session: session.defaultSession, authorized, getWindow: () => win, native });
   if (screenDiagnostics) {
     const directory = path.join(app.getPath('userData'), 'diagnostics');
@@ -357,7 +372,7 @@ else {
     win.webContents.on('will-navigate', event => event.preventDefault());
     win.webContents.on('render-process-gone', restoreAudio);
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
-    registerIPC();
+    registerIPC(new FriendsIdentity(credentials));
     if (showOnLaunch) win.show();
     membershipIPC.start();
     if (native) {
