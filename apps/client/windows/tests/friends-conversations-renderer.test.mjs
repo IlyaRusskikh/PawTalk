@@ -25,6 +25,7 @@ const listCursor = 'list-page-token';
 const historyCursor = 'history-page-token';
 const lists = [];
 const reads = [];
+const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
   return new Promise(resolve => queue.push({ args, resolve }));
@@ -35,13 +36,14 @@ window.desktop = {
   createFriendsIdentity: () => { throw new Error('Unexpected profile creation'); },
   listFriendsConversations: (...args) => deferred(lists,args),
   readFriendsHistory: (...args) => deferred(reads,args),
+  initializeFriendsStorage: (...args) => deferred(initializations,args),
   onFriendsHistoryCleared(callback) {
     listeners.add(callback);
     return () => listeners.delete(callback);
   },
 };
 const labels = { open:'Личные диалоги', more:'Показать ещё', back:'Назад к диалогам',
-  close:'Закрыть', retry:'Повторить' };
+  close:'Закрыть', retry:'Повторить', setup:'Создать хранилище' };
 const profile = () => document.querySelector('.home-friends-profile');
 const button = label => [...(profile()?.querySelectorAll('button') ?? [])]
   .find(element => element.textContent.trim() === label && !element.disabled
@@ -82,7 +84,8 @@ async function run() {
     onHost() { throw new Error('Unexpected Community host'); },
   }));
   await until(() => button(labels.open), 'Missing Friends entry');
-  check(lists.length === 0 && reads.length === 0, 'Home read secure history before selection');
+  check(lists.length === 0 && reads.length === 0 && initializations.length === 0,
+    'Home accessed secure history before selection');
   const persisted = JSON.stringify(Object.entries(localStorage));
 
   await openPeers(0,[peerId],listCursor);
@@ -146,9 +149,34 @@ async function run() {
   (await request(reads,8,[peerId,historyCursor])).resolve({ status:'unavailable' });
   await until(() => shown('Локальная история недоступна.') && !shown('Synthetic text before terminal failure')
     && !shown(peerId), 'Terminal failure retained private data or lacked status');
+  check(!shown(labels.setup) && initializations.length === 0, 'Generic unavailable offered or started storage setup');
   await click(labels.retry);
   (await request(lists,7,[null])).resolve(ready([]));
   await until(() => shown('Сохранённых входящих сообщений пока нет.'), 'Retry did not restart the first list page');
+
+  await click(labels.close);
+  await click(labels.open);
+  (await request(lists,8,[null])).resolve({ status:'storage-uninitialized' });
+  await until(() => button(labels.setup), 'Missing explicit storage setup');
+  check(initializations.length === 0, 'Uninitialized storage led to automatic creation');
+  await click(labels.setup);
+  const setup = await request(initializations,0,[]);
+  check(lists.length === 9, 'The list reloaded before storage setup finished');
+  setup.resolve({ status:'initialized' });
+  (await request(lists,9,[null])).resolve(ready([secondPeer]));
+  await until(() => button(secondPeer) && !shown(labels.setup), 'Successful setup did not load the list');
+
+  await click(labels.close);
+  await click(labels.open);
+  (await request(lists,10,[null])).resolve({ status:'storage-uninitialized' });
+  await click(labels.setup);
+  const clearedSetup = await request(initializations,1,[]);
+  for (const listener of listeners) listener();
+  await until(() => button(labels.open)?.getAttribute('aria-expanded') === 'false', 'IPC clear retained setup');
+  clearedSetup.resolve({ status:'initialized' });
+  await delay(50);
+  check(lists.length === 11 && initializations.length === 2 && !shown(secondPeer) && !shown(labels.setup)
+    && button(labels.open)?.getAttribute('aria-expanded') === 'false', 'Late setup completion reloaded or reopened history');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
 }
 

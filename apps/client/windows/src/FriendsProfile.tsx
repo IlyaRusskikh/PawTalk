@@ -24,13 +24,13 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
-    listFriendsConversations, readFriendsHistory, onFriendsHistoryCleared } = window.desktop ?? {};
+    listFriendsConversations, readFriendsHistory, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity, copy: copyChatText,
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
-        ? { list: listFriendsConversations, read: readFriendsHistory, onClear: onFriendsHistoryCleared } : undefined,
+        ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage, onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
 }

@@ -99,12 +99,14 @@ function configureFriendsHistory(identity, documentUrl) {
   let documentReady = false;
   let screenLocked = false;
   let suspended = false;
+  const openStore = (profileId, initialize) => {
+    if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
+    return openDMTransactionalState({ keyProvider, native: require(nativePath), profileId, initialize });
+  };
   const history = createFriendsHistoryService({
     readIdentity: () => identity.get(),
-    openStore: profileId => {
-      if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
-      return openDMTransactionalState({ keyProvider, native: require(nativePath), profileId });
-    },
+    openStore: profileId => openStore(profileId, false),
+    initializeStore: profileId => openStore(profileId, true),
     mayRead: () => {
       if (process.platform !== 'win32' || quitting || suspended || screenLocked || !documentReady ||
           !win || win.isDestroyed() || contents.isDestroyed() || win.webContents !== contents ||

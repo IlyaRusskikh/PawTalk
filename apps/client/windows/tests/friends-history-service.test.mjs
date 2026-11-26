@@ -11,6 +11,7 @@ const otherPeerId = id('d');
 const messageId = id('e');
 const item = { messageId, text: 'Private fixture message', sequence: 2 };
 const storageCursor = { phase: 'recent', before: '0000000000000002' };
+const storageError = code => Object.assign(new Error('synthetic storage error'), { code });
 
 function fixture(t, overrides = {}) {
   let identity = { profileId };
@@ -21,9 +22,11 @@ function fixture(t, overrides = {}) {
     close: t.mock.fn(async () => {}),
   };
   const openStore = t.mock.fn(overrides.openStore ?? (async () => store));
+  const initializeStore = t.mock.fn(overrides.initializeStore ?? (async () => store));
   const mayRead = t.mock.fn(overrides.mayRead ?? (() => allowed));
   const service = createFriendsHistoryService({
     openStore,
+    initializeStore,
     mayRead,
     readIdentity: overrides.readIdentity ?? (async () => identity),
   });
@@ -31,6 +34,7 @@ function fixture(t, overrides = {}) {
     service,
     store,
     openStore,
+    initializeStore,
     mayRead,
     deny() { allowed = false; },
     changeProfile() { identity = { profileId: otherProfileId }; },
@@ -77,7 +81,102 @@ test('identity and storage absence produce status only', async t => {
   });
   t.after(() => uninitialized.service.close());
   assert.deepEqual(await uninitialized.service.read({ peerId }), { status: 'storage-uninitialized' });
+  assert.equal(uninitialized.initializeStore.mock.callCount(), 0);
 });
+
+test('explicit initialization opens first and reuses both the active and persisted store', async t => {
+  let persisted = false;
+  const { service, store, openStore, initializeStore } = fixture(t, {
+    async openStore() {
+      if (!persisted) throw storageError('DM_STORAGE_UNINITIALIZED');
+      return store;
+    },
+    async initializeStore() {
+      persisted = true;
+      return store;
+    },
+  });
+  t.after(() => service.close());
+
+  assert.deepEqual(await service.initialize(), { status: 'initialized' });
+  assert.deepEqual(openStore.mock.calls.map(call => call.arguments), [[profileId]]);
+  assert.deepEqual(initializeStore.mock.calls.map(call => call.arguments), [[profileId]]);
+  assert.deepEqual(await service.initialize(), { status: 'initialized' });
+  assert.deepEqual(await service.read({ peerId }), { status: 'ready', items: [item], nextCursor: null });
+  assert.equal(openStore.mock.callCount(), 1);
+
+  await service.invalidate();
+  assert.equal(store.close.mock.callCount(), 1);
+  assert.deepEqual(await service.initialize(), { status: 'initialized' });
+  assert.deepEqual(openStore.mock.calls.map(call => call.arguments), [[profileId], [profileId]]);
+  assert.equal(initializeStore.mock.callCount(), 1);
+});
+
+test('initialization never writes on unavailable storage or recovery errors', async t => {
+  for (const errorCode of [null, 'DM_STORAGE_RECOVERY_REQUIRED', 'DM_STORAGE_UNAVAILABLE']) {
+    const { service, openStore, initializeStore } = fixture(t, {
+      async openStore() {
+        if (errorCode !== null) throw storageError(errorCode);
+        return null;
+      },
+    });
+    t.after(() => service.close());
+    assert.deepEqual(await service.initialize(), { status: 'unavailable' }, errorCode ?? 'missing native store');
+    assert.equal(openStore.mock.callCount(), 1);
+    assert.equal(initializeStore.mock.callCount(), 0);
+  }
+});
+
+for (const [reason, revoke] of [['permission revocation', 'deny'], ['a profile change', 'changeProfile']]) {
+  test(`initialization never creates a store after ${reason}`, { timeout: 3000 }, async t => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const setup = fixture(t, {
+      async openStore() {
+        entered.resolve();
+        await release.promise;
+        throw storageError('DM_STORAGE_UNINITIALIZED');
+      },
+    });
+    t.after(() => setup.service.close());
+
+    const pending = setup.service.initialize();
+    await entered.promise;
+    setup[revoke]();
+    release.resolve();
+    assert.deepEqual(await pending, { status: 'locked' });
+    assert.equal(setup.initializeStore.mock.callCount(), 0);
+  });
+
+  test(`initialization suppresses results and closes the newly created handle after ${reason}`, { timeout: 3000 }, async t => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const setup = fixture(t, {
+      async openStore() { throw storageError('DM_STORAGE_UNINITIALIZED'); },
+      async initializeStore() {
+        entered.resolve();
+        await release.promise;
+        return setup.store;
+      },
+    });
+    t.after(() => setup.service.close());
+
+    const pending = setup.service.initialize();
+    await entered.promise;
+    try {
+      assert.deepEqual(await setup.service.read({ peerId }), { status: 'busy' });
+      assert.deepEqual(await setup.service.initialize(), { status: 'busy' });
+      setup[revoke]();
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await pending, { status: 'locked' });
+    assert.deepEqual(setup.initializeStore.mock.calls.map(call => call.arguments), [[profileId]]);
+    await setup.service.invalidate();
+    assert.equal(setup.store.close.mock.callCount(), 1);
+    assert.equal(setup.store.readIncomingHistory.mock.callCount(), 0);
+  });
+}
 
 test('a second read is busy and a changed identity suppresses the completed storage page', { timeout: 3000 }, async t => {
   const entered = Promise.withResolvers();

@@ -796,6 +796,8 @@
   "Назад к диалогам": "Back to conversations",
   "Сохранённых входящих сообщений пока нет.": "No saved incoming messages yet.",
   "Локальная история недоступна.": "Local history is unavailable.",
+  "Защищённое хранилище для этого профиля ещё не создано.": "Protected storage has not been created for this profile yet.",
+  "Создать хранилище": "Create storage",
   "Скопировать карточку контакта": "Copy contact card",
   "Копируем карточку контакта…": "Copying contact card…",
   "Не удалось скопировать карточку контакта. Попробуйте ещё раз.": "Could not copy the contact card. Try again.",

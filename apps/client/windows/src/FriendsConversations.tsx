@@ -5,10 +5,11 @@ import { Button } from './ui/Button';
 export type FriendsHistoryAccess = {
   list(cursor: string | null): Promise<FriendsConversationPage>;
   read(peerId: string, cursor: string | null): Promise<FriendsHistoryPage>;
+  initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
 
-type Page = { cursor: string | null; status: 'loading' | 'ready' | 'error' };
+type Page = { cursor: string | null; status: 'loading' | 'ready' | 'error' | 'uninitialized' };
 type ListView = Page & { kind: 'list'; peers: string[] };
 type HistoryView = Page & { kind: 'history'; peerId: string; items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'] };
 type View = ListView | HistoryView;
@@ -17,7 +18,7 @@ function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, onClear }: FriendsHistoryAccess) {
+export function FriendsConversations({ list, read, initialize, onClear }: FriendsHistoryAccess) {
   const [view, setView] = useState<View | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const entry = useRef<HTMLButtonElement>(null);
@@ -57,7 +58,7 @@ export function FriendsConversations({ list, read, onClear }: FriendsHistoryAcce
     entry.current?.focus();
   }
 
-  async function load(next: View) {
+  async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current) return;
     pending.current = true;
     const current = ++request.current;
@@ -76,10 +77,18 @@ export function FriendsConversations({ list, read, onClear }: FriendsHistoryAcce
       if (status === 'locked') setView(null);
       else if (status === 'identity-required') close();
       else if (status === 'busy') setView({ ...next, status: 'error' });
-      else setView(listView('error'));
+      else setView(listView(status === 'storage-uninitialized' && initialize ? 'uninitialized' : 'error'));
     }
 
     try {
+      if (provision) {
+        const result = await provision();
+        if (!mayDisplay()) return;
+        if (result.status !== 'initialized') {
+          showFailure(result.status);
+          return;
+        }
+      }
       if (next.kind === 'list') {
         const page = await list(next.cursor);
         if (!mayDisplay()) return;
@@ -145,6 +154,12 @@ export function FriendsConversations({ list, read, onClear }: FriendsHistoryAcce
       {view.status === 'ready' && view.cursor === null &&
         (view.kind === 'list' ? view.peers.length === 0 : view.items.length === 0) &&
         <p role="status">{t('Сохранённых входящих сообщений пока нет.')}</p>}
+      {view.status === 'uninitialized' && <>
+        <p role="status">{t('Защищённое хранилище для этого профиля ещё не создано.')}</p>
+        <Button type="button" onClick={() => void load(listView('loading'), initialize)}>
+          {t('Создать хранилище')}
+        </Button>
+      </>}
       {view.status === 'error' && <p role="status">{t('Локальная история недоступна.')}</p>}
       {view.status === 'error' && <Button type="button" onClick={() => void load(view)}>{t('Повторить')}</Button>}
       {view.status !== 'error' && view.cursor !== null &&

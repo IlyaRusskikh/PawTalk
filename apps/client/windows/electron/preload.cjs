@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('desktop', {
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   listFriendsConversations: (cursor = null) => ipcRenderer.invoke('friends-conversations-list', { cursor }),
+  initializeFriendsStorage: () => ipcRenderer.invoke('friends-storage-initialize'),
   onFriendsHistoryCleared: callback => listen('friends-history-cleared', callback),
   recordClientPerformance: (stage, ms) => { void ipcRenderer.invoke('client-performance', stage, ms).catch(() => {}); },
   onMembershipServerEvent: callback=>listen('membership-server-event',callback),

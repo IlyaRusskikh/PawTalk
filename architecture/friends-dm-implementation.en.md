@@ -196,6 +196,8 @@ A separate protected operation lists the peer IDs with locally saved incoming me
 
 From the active personal profile on Home, Direct conversations opens the local incoming list and lets the user read messages by peer. The view uses full peer IDs and loads pages on demand. Closing the view, receiving invalidation from main, hiding or blurring the window clears displayed pages and discards pending replies. The user explicitly reopens the view.
 
+For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

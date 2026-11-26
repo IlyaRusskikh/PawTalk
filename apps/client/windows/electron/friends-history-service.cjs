@@ -54,7 +54,7 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead }) {
   const cursors = new Map();
   let revision = 0;
   let current;
@@ -98,7 +98,7 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
     return { status: ended || failed ? 'unavailable' : 'locked' };
   }
 
-  async function readPage(request, epoch) {
+  async function readPage(request, epoch, operation) {
     try {
       await closure;
       if (!allowed(epoch)) return revokedStatus();
@@ -123,7 +123,17 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
       }
 
       if (!current) {
-        const store = await openStore(profileId);
+        let store;
+        try {
+          store = await openStore(profileId);
+        } catch (error) {
+          if (operation !== 'initialize' || error?.code !== 'DM_STORAGE_UNINITIALIZED' ||
+              typeof initializeStore !== 'function') throw error;
+          if (!allowed(epoch)) return revokedStatus();
+          const confirmed = await readIdentity();
+          if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
+          store = await initializeStore(profileId);
+        }
         if (!allowed(epoch)) {
           await closeStore(store);
           return revokedStatus();
@@ -133,6 +143,7 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
       }
+      if (operation === 'initialize') return { status: 'initialized' };
       const options = { profileId, cursor: seek?.cursor ?? null, limit: pageSize };
       const page = request.peerId === null
         ? await current.store.listIncomingConversations(options)
@@ -155,19 +166,20 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
     }
   }
 
-  function read(input, conversations) {
-    const request = readRequest(input, conversations);
+  function read(input, operation) {
+    const request = operation === 'initialize' ? { peerId: null, cursor: null } : readRequest(input, operation === 'list');
     if (!request) return Promise.resolve({ status: 'invalid-request' });
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
     if (active) return Promise.resolve({ status: 'busy' });
-    const task = readPage(request, revision);
+    const task = readPage(request, revision, operation);
     active = task;
     return task.finally(() => { active = undefined; });
   }
 
   return Object.freeze({
-    read: input => read(input, false),
-    list: input => read(input, true),
+    read: input => read(input, 'read'),
+    list: input => read(input, 'list'),
+    initialize: () => read(undefined, 'initialize'),
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -181,14 +193,18 @@ function createFriendsHistoryService({ readIdentity, openStore, mayRead }) {
 }
 
 function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
-  for (const [channel, method] of [['friends-history-read', 'read'], ['friends-conversations-list', 'list']]) {
+  for (const [channel, method, arity] of [
+    ['friends-history-read', 'read', 1],
+    ['friends-conversations-list', 'list', 1],
+    ['friends-storage-initialize', 'initialize', 0],
+  ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);
-      if (args.length !== 1) return { status: 'invalid-request' };
+      if (args.length !== arity) return { status: 'invalid-request' };
       const mayReply = history.guardReply();
-      const result = await history[method](args[0]);
+      const result = await history[method](...args);
       authorized(event);
-      if (result.status === 'ready' && !mayReply()) return { status: 'locked' };
+      if ((result.status === 'ready' || result.status === 'initialized') && !mayReply()) return { status: 'locked' };
       return result;
     });
   }

@@ -5,6 +5,7 @@ import historyService from '../electron/friends-history-service.cjs';
 const { registerFriendsHistoryIPC } = historyService;
 const channel = 'friends-history-read';
 const listChannel = 'friends-conversations-list';
+const initializeChannel = 'friends-storage-initialize';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
 const page = Object.freeze({
@@ -17,6 +18,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const handlers = new Map();
   const reads = [];
   const lists = [];
+  const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
   const event = { allowed: true };
@@ -32,6 +34,10 @@ function fixture(read = async () => page, mayReply = () => true) {
     },
     history: {
       guardReply: () => mayReply,
+      async initialize(...args) {
+        starts.push(args);
+        return { status: 'initialized' };
+      },
       async list(...args) {
         lists.push(args);
         return listPage;
@@ -42,10 +48,11 @@ function fixture(read = async () => page, mayReply = () => true) {
       },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, listChannel]);
+  assert.deepEqual([...handlers.keys()], [channel, listChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, lists, checks, denied,
+    event, reads, lists, starts, checks, denied,
+    initialize: (...args) => Promise.resolve().then(() => handlers.get(initializeChannel)(event, ...args)),
     invokeList: (...args) => Promise.resolve().then(() => handlers.get(listChannel)(event, ...args)),
     invoke: (...args) => Promise.resolve().then(() => handler(event, ...args)),
   };
@@ -109,5 +116,14 @@ test('the conversation handler routes to list and checks authority before return
   assert.deepEqual(await invokeList(input), { status: 'locked' });
   assert.deepEqual(lists, [[input]]);
   assert.deepEqual(reads, []);
+  assert.deepEqual(checks, [true, true, true]);
+});
+
+test('storage setup accepts no renderer parameters and fences a revoked reply', async () => {
+  const { initialize, starts, checks } = fixture(async () => page, () => false);
+  assert.deepEqual(await initialize({ profileId: request.peerId }), { status: 'invalid-request' });
+  assert.deepEqual(starts, []);
+  assert.deepEqual(await initialize(), { status: 'locked' });
+  assert.deepEqual(starts, [[]]);
   assert.deepEqual(checks, [true, true, true]);
 });
