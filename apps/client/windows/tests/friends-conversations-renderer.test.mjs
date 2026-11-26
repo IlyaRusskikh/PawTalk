@@ -31,6 +31,7 @@ const resumes = [];
 const requests = [];
 const aliases = [];
 const marks = [];
+const favorites = [];
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -279,7 +280,7 @@ async function run() {
     return request(aliases, index, [peerId, value]);
   }
   window.desktop.setFriendsContactAlias = (...args) => deferred(aliases, args);
-  async function enterFriends(rows, resume = { status:'none' }) {
+  async function enterFriends(rows, resume = { status:'none' }, nextCursor = null) {
     showPage('profile');
     await until(() => shown('Личный профиль PawTalk'), 'Previous private view did not unmount');
     const resumeIndex = resumes.length;
@@ -287,7 +288,7 @@ async function run() {
     showPage('friends');
     (await request(resumes, resumeIndex, [])).resolve(resume);
     if (resume.status === 'none') {
-      (await request(contacts, listIndex, [null])).resolve({ status:'ready', rows, nextCursor:null });
+      (await request(contacts, listIndex, [null])).resolve({ status:'ready', rows, nextCursor });
     }
   }
   async function enterConfirmed(alias) {
@@ -473,6 +474,111 @@ async function run() {
   await until(() => shown('Активных запросов пока нет.'), 'Requests did not load after mark settled');
   check(requests.length === pendingRequests + 1 && resumes.length === pendingResumes && marks.length === 2,
     'Requests navigation triggered repeated reads, resume, or marks after settlement');
+
+  window.desktop.setFriendsContactFavorite = (...args) => deferred(favorites, args);
+  const addFavorite = 'Добавить в избранное';
+  const removeFavorite = 'Убрать из избранного';
+  const favoriteBadge = () => profile()?.querySelector('.friends-directory-favorite');
+  const rankedAlias = 'Ranked fixture friend';
+  const rankedPeer = { peerId:secondPeer, alias:rankedAlias, unread:1 };
+  const target = { peerId, alias:originalAlias, unread:3 };
+  const pinned = { ...target, favorite:true };
+  const favoriteCursor = 'favorite-fixture-cursor';
+  function position(first, second) {
+    const before = button(first);
+    const after = button(second);
+    return Boolean(before && after && (before.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING));
+  }
+  const favoritePage = rows => ({ status:'ready', rows, nextCursor:null });
+  const favoriteConversation = favorite => ({
+    ...history('e', 'Synthetic favorite history'), peerId, alias:originalAlias, ...(favorite ? { favorite:true } : {}),
+  });
+  async function openFavoriteConversation(favorite) {
+    const index = opens.length;
+    await click(originalAlias);
+    (await request(opens, index, [peerId, null])).resolve(favoriteConversation(favorite));
+    await until(() => button(favorite ? removeFavorite : addFavorite) && shown(originalAlias) && shown(peerId),
+      'Live conversation did not expose its correct favorite action, alias and public ID');
+  }
+
+  await enterFriends([rankedPeer], { status:'none' }, favoriteCursor);
+  const nextFavorites = contacts.length;
+  await click(labels.more);
+  (await request(contacts, nextFavorites, [favoriteCursor])).resolve(favoritePage([target]));
+  await until(() => button(rankedAlias) && button(originalAlias), 'Sorted Friends page did not preserve earlier rows');
+  check(position(rankedAlias, originalAlias) && !favoriteBadge() && profile().querySelectorAll('.friends-directory-unread').length === 2,
+    'Favorite fixture reset backend order, aliases or unread counts');
+  await openFavoriteConversation(false);
+  await click(addFavorite);
+  (await request(favorites, 0, [peerId, true])).resolve({ status:'unavailable' });
+  await until(() => button(addFavorite) && shown('Не удалось изменить избранное. Попробуйте ещё раз.'),
+    'Failed favorite update discarded the conversation or displayed an optimistic result');
+  await click(addFavorite);
+  (await request(favorites, 1, [peerId, true])).resolve({ status:'updated', favorite:true });
+  await until(() => button(removeFavorite) && shown('Synthetic favorite history') && shown(originalAlias),
+    'Successful favorite update did not retain the confirmed conversation');
+  const favoriteFirstPage = contacts.length;
+  await click('Друзья');
+  (await request(contacts, favoriteFirstPage, [null])).resolve(favoritePage([pinned, rankedPeer]));
+  const pinnedBadge = await until(favoriteBadge, 'Favorite indication did not appear after first-page refresh');
+  check(position(originalAlias, rankedAlias) && pinnedBadge.getAttribute('aria-label') === 'Избранное' &&
+    pinnedBadge.id && button(originalAlias)?.getAttribute('aria-describedby')?.split(' ').includes(pinnedBadge.id) &&
+    profile().querySelectorAll('.friends-directory-unread').length === 2,
+    'Favorite row lost backend ordering, accessible indication, alias or unread badges');
+
+  await openFavoriteConversation(true);
+  await click(removeFavorite);
+  const unpin = await request(favorites, 2, [peerId, false]);
+  const unpinnedFirstPage = contacts.length;
+  await click('Друзья');
+  await until(() => !shown('Synthetic favorite history') && !button(removeFavorite), 'Back kept private favorite history while writing');
+  await delay(50);
+  check(contacts.length === unpinnedFirstPage && !button(labels.open), 'Back raced a pending favorite or enabled archive too early');
+  unpin.resolve({ status:'updated', favorite:false });
+  (await request(contacts, unpinnedFirstPage, [null])).resolve(favoritePage([rankedPeer, target]));
+  await until(() => position(rankedAlias, originalAlias) && !favoriteBadge(), 'Unfavorite did not refetch the first page in backend order');
+
+  const favoriteArchiveList = lists.length;
+  const favoriteArchiveRead = reads.length;
+  await openPeers(favoriteArchiveList, [peerId]);
+  await click(peerId);
+  (await request(reads, favoriteArchiveRead, [peerId, null])).resolve({ ...favoriteConversation(true) });
+  await until(() => shown('Synthetic favorite history'), 'Archived fixture history did not load');
+  check(!button(addFavorite) && !button(removeFavorite) && !favoriteBadge(), 'Archive exposed favorite metadata or actions');
+
+  const favoriteRequests = requests.length;
+  showPage('requests');
+  (await request(requests, favoriteRequests, [null])).resolve(favoritePage([
+    { peerId, direction:'incoming', expiresAtMs:Date.now() + 60_000, favorite:true },
+  ]));
+  await until(() => shown('Входящий запрос'), 'Requests fixture with unexpected favorite did not render');
+  check(!button(addFavorite) && !button(removeFavorite) && !favoriteBadge(), 'Requests exposed favorite metadata or actions');
+
+  for (const trigger of [
+    () => window.dispatchEvent(new Event('blur')),
+    () => { for (const listener of listeners) listener(); },
+  ]) {
+    await enterFriends([target]);
+    await openFavoriteConversation(false);
+    const favoriteIndex = favorites.length;
+    await click(addFavorite);
+    const awaitingFavorite = await request(favorites, favoriteIndex, [peerId, true]);
+    trigger();
+    await until(() => !shown('Synthetic favorite history') && !shown(originalAlias) && !favoriteBadge(),
+      'Revocation did not clear private favorite UI');
+    window.dispatchEvent(new Event('focus'));
+    awaitingFavorite.resolve({ status:'updated', favorite:true });
+    await delay(70);
+    check(!button(removeFavorite) && !favoriteBadge() && !shown(originalAlias),
+      'Late favorite response restored private data after revocation');
+  }
+
+  await enterFriends([target]);
+  await openFavoriteConversation(false);
+  const ineligibleFavorite = favorites.length;
+  await click(addFavorite);
+  (await request(favorites, ineligibleFavorite, [peerId, true])).resolve({ status:'none' });
+  await until(() => !shown('Synthetic favorite history') && !button(addFavorite), 'Ineligible friend left its private favorite action open');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   await runNavigationBadges();

@@ -11,6 +11,7 @@ export type FriendsHistoryAccess = {
   resume?(): Promise<FriendsOpenConversationPage>;
   markRead?: NonNullable<NonNullable<Window['desktop']>['markFriendsConversationRead']>;
   setAlias?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactAlias']>;
+  setFavorite?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactFavorite']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -21,6 +22,7 @@ type HistoryView = Page & {
   kind: 'history' | 'conversation';
   peerId: string;
   alias?: string;
+  favorite?: boolean;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   unreadFrom?: number;
   readToken?: string;
@@ -32,13 +34,14 @@ function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, initialize, onClear, contacts }: FriendsHistoryAccess & {
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, initialize, onClear, contacts }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [checkingResume, setCheckingResume] = useState(Boolean(open && resume));
   const [unreadOnly, setUnreadOnly] = useState(false);
-  const [markingRead, setMarkingRead] = useState(false);
+  const [writingConversation, setWritingConversation] = useState(false);
+  const [favoriteError, setFavoriteError] = useState(false);
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const archive = useRef<HTMLDivElement>(null);
@@ -48,7 +51,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const restoreAliasFocus = useRef(false);
   const request = useRef(0);
   const pending = useRef(false);
-  const markInFlight = useRef(false);
+  const writeInFlight = useRef(false);
   const mounted = useRef(false);
   const id = useId();
   const screen = view?.kind;
@@ -65,6 +68,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       aliasTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
+      setFavoriteError(false);
       setView(null);
     }
     function visibilityChanged() {
@@ -81,7 +85,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (document.hidden || !document.hasFocus()) return;
           const page = await resume();
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
-            setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias,
+            setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -125,19 +129,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreFocus.current = true;
     restoreAliasFocus.current = false;
     setAliasEditor(null);
+    setFavoriteError(false);
     setView(null);
   }, []);
 
   useEffect(() => {
-    if (!markRead || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
+    if (!markRead || writingConversation || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const token = view.readToken;
     const current = request.current;
     const frame = requestAnimationFrame(async () => {
-      if (current !== request.current || pending.current || markInFlight.current || document.hidden || !document.hasFocus()) return;
+      if (current !== request.current || pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
       pending.current = true;
-      markInFlight.current = true;
-      setMarkingRead(true);
+      writeInFlight.current = true;
+      setWritingConversation(true);
       try {
         const result = await markRead(token);
         if (current === request.current &&
@@ -145,8 +150,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       } catch {
         // The stored unread count is authoritative when the write fails.
       } finally {
-        markInFlight.current = false;
-        if (mounted.current) setMarkingRead(false);
+        writeInFlight.current = false;
+        if (mounted.current) setWritingConversation(false);
         if (current === request.current) {
           pending.current = false;
           setView(previous => previous === view ? { ...view, readToken: undefined } : previous);
@@ -154,10 +159,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [close, editingAlias, markRead, view]);
+  }, [close, editingAlias, markRead, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
-    if (pending.current || markInFlight.current || document.hidden || !document.hasFocus()) return;
+    if (pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++request.current;
     setView({ ...next, status: 'loading' });
@@ -211,7 +216,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return;
         }
         const seen = new Set(next.items.map(item => item.messageId));
-        setView({ kind: next.kind, peerId: next.peerId, alias: confirmed?.alias,
+        setView({ kind: next.kind, peerId: next.peerId, alias: confirmed?.alias, favorite: confirmed?.favorite,
           unreadFrom: next.unreadFrom ?? confirmed?.unreadFrom, readToken: confirmed?.readToken ?? next.readToken,
           items: [...next.items, ...page.items.filter(item => !seen.has(item.messageId))],
           cursor: page.nextCursor, status: 'ready' });
@@ -234,7 +239,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function saveAlias(value: string | null) {
     if (!setAlias || !aliasEditor || view?.kind !== 'conversation' || view.status !== 'ready' ||
-        pending.current || markInFlight.current || document.hidden || !document.hasFocus()) return;
+        pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++request.current;
     setAliasEditor({ ...aliasEditor, status: 'saving' });
@@ -261,6 +266,30 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  async function toggleFavorite() {
+    if (!setFavorite || editingAlias || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        pending.current || writeInFlight.current || document.hidden || !document.hasFocus()) return;
+    pending.current = true;
+    writeInFlight.current = true;
+    const current = ++request.current;
+    setWritingConversation(true);
+    setFavoriteError(false);
+    try {
+      const result = await setFavorite(view.peerId, !view.favorite);
+      if (current !== request.current) return;
+      if (document.hidden || !document.hasFocus()) setView(null);
+      else if (result.status === 'updated') setView({ ...view, favorite: result.favorite });
+      else if (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required') close();
+      else setFavoriteError(true);
+    } catch {
+      if (current === request.current && !document.hidden && document.hasFocus()) setFavoriteError(true);
+    } finally {
+      writeInFlight.current = false;
+      if (mounted.current) setWritingConversation(false);
+      if (current === request.current) pending.current = false;
+    }
+  }
+
   if (checkingResume) return <p role="status">{t('Загружаем историю…')}</p>;
 
   const aliasDraft = aliasEditor?.draft ?? '';
@@ -271,13 +300,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const savingAlias = aliasEditor?.status === 'saving';
 
   return <>
-    {!view && contacts && markingRead && <p role="status">{t('Загружаем список…')}</p>}
-    {!view && contacts && !markingRead && <FriendsDirectory kind="friends" {...contacts}
+    {!view && contacts && writingConversation && <p role="status">{t('Загружаем список…')}</p>}
+    {!view && contacts && !writingConversation && <FriendsDirectory kind="friends" {...contacts}
       unreadOnly={markRead ? unreadOnly : undefined} onUnreadOnlyChange={markRead ? setUnreadOnly : undefined}
       onOpen={open && (peerId => void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' }))}/>}
     <div className="friends-conversations" ref={archive}>
       {screen !== 'conversation' && <Button type="button" aria-expanded={view !== null} aria-controls={view ? id : undefined}
-        aria-disabled={markingRead || undefined}
+        aria-disabled={writingConversation || undefined}
         onClick={() => {
           if (view) close();
           else showList();
@@ -292,13 +321,19 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.kind === 'history' && <Button type="button" aria-disabled={view.status === 'loading' || undefined}
             onClick={showList}>{t('Назад к диалогам')}</Button>}
           <Button type="button" onClick={close}>{t(view.kind === 'conversation' && contacts ? 'Друзья' : 'Закрыть')}</Button>
+          {view.kind === 'conversation' && view.status === 'ready' && setFavorite &&
+            <Button type="button" aria-disabled={writingConversation || undefined} onClick={() => void toggleFavorite()}>
+              {t(view.favorite ? 'Убрать из избранного' : 'Добавить в избранное')}
+            </Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setAlias &&
-            <Button type="button" aria-disabled={markingRead || undefined} onClick={event => {
-              if (pending.current || markingRead || markInFlight.current) return;
+            <Button type="button" aria-disabled={writingConversation || undefined} onClick={event => {
+              if (pending.current || writingConversation || writeInFlight.current) return;
               aliasTrigger.current = event.currentTarget;
               setAliasEditor({ draft: view.alias ?? '', status: 'editing' });
             }}>{t('Изменить псевдоним')}</Button>}
         </div>
+        {view.kind === 'conversation' && favoriteError &&
+          <p className="text-error" role="alert">{t('Не удалось изменить избранное. Попробуйте ещё раз.')}</p>}
         {view.kind === 'list' && view.peers.length > 0 && <ul className="friends-conversations-peers">
           {view.peers.map(peerId => <li key={peerId}>
             <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load({
@@ -331,7 +366,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.status === 'error' && <p role="status">{t('Локальная история недоступна.')}</p>}
         {view.status === 'error' && <Button type="button" onClick={() => void load(view)}>{t('Повторить')}</Button>}
         {view.status !== 'error' && view.cursor !== null &&
-          <Button type="button" aria-disabled={view.status === 'loading' || markingRead || undefined}
+          <Button type="button" aria-disabled={view.status === 'loading' || writingConversation || undefined}
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
         {view.kind === 'conversation' && aliasEditor &&
           <Modal title={t('Изменить псевдоним')}

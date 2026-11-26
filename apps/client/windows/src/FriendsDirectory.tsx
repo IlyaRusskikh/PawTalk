@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Icon } from './Controls';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -115,14 +116,19 @@ export function FriendsDirectory({ kind, list, onClear, onOpen, unreadOnly, onUn
         const alias = kind === 'friends' && 'alias' in row ? row.alias : undefined;
         const unread = kind === 'friends' && 'unread' in row ? row.unread ?? 0 : 0;
         const countId = unread > 0 ? id + '-unread-' + row.peerId : undefined;
+        const favoriteId = kind === 'friends' && 'favorite' in row && row.favorite ? id + '-favorite-' + row.peerId : undefined;
+        const description = [favoriteId, countId].filter(Boolean).join(' ') || undefined;
         const publicId = <bdi dir="ltr">{row.peerId}</bdi>;
         const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
         return <li key={row.peerId}>
           {kind === 'friends' && onOpen
-            ? <Button type="button" disabled={loadingMore} aria-describedby={countId}
+            ? <Button type="button" disabled={loadingMore} aria-describedby={description}
               onClick={() => onOpen(row.peerId)}>{label}</Button>
             : label}
           {alias && publicId}
+          {favoriteId && <span id={favoriteId} className="friends-directory-favorite" role="img" aria-label={t('Избранное')}>
+            <Icon name="star" size={14}/>
+          </span>}
           {countId && <span id={countId} className="friends-directory-unread" role="img"
             aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>}
           {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}

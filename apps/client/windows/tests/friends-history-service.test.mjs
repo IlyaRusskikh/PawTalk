@@ -384,6 +384,7 @@ function conversationFixture(t, onBadgeChanged) {
       const rows = new Map(storageRows);
       const tx = {
         readIncomingHistory: page,
+        async readConversationActivity() { return 0; },
         async readIncomingUnread({ profileId, peerId }) {
           const key = profileId + '.' + peerId;
           return { head: mailboxes.get(key)?.head ?? 0, readThrough: rows.get('read:' + key) ?? 0 };
@@ -579,6 +580,7 @@ test('opening, resuming, or updating a contact does not initialize missing prote
   assert.deepEqual(await setup.service.conversation({ peerId }), { status: 'storage-uninitialized' });
   assert.deepEqual(await setup.service.resumeConversation(), { status: 'storage-uninitialized' });
   assert.deepEqual(await setup.service.setContactAlias({ peerId, alias: 'Alias' }), { status: 'storage-uninitialized' });
+  assert.deepEqual(await setup.service.setContactFavorite({ peerId, favorite: true }), { status: 'storage-uninitialized' });
   assert.equal(setup.initializeStore.mock.callCount(), 0);
 });
 
@@ -691,6 +693,69 @@ test('private aliases normalize once, survive a service restart, and are confine
   assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'alias'), false);
   assert.deepEqual((await restarted.friends({})).rows, [{ peerId: contact.id }]);
 });
+
+test('private favorites only project for confirmed contacts, survive restart, and are scoped to the active profile', async t => {
+  const setup = conversationFixture(t);
+  const alice = setup.peer();
+  const bob = setup.peer();
+  await setup.setFriend(alice, 10);
+  await setup.setFriend(bob, 20);
+  const service = setup.start();
+  const input = { peerId: alice.id, favorite: true };
+  assert.deepEqual(await service.setContactFavorite({ ...input, favorite: 'true' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setContactFavorite({ peerId: alice.id }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setContactFavorite({ ...input, profileId }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setContactFavorite(input), { status: 'updated', favorite: true });
+  assert.deepEqual((await service.friends({})).rows, [{ peerId: alice.id, favorite: true }, { peerId: bob.id }]);
+  assert.equal((await service.conversation({ peerId: alice.id })).favorite, true);
+  assert.equal(Object.hasOwn(await service.read({ peerId: alice.id }), 'favorite'), false);
+  await service.close();
+
+  const restarted = setup.start();
+  assert.equal((await restarted.resumeConversation()).favorite, true);
+  setup.switchProfile();
+  await setup.setFriend(alice, 10);
+  assert.deepEqual((await restarted.friends({})).rows, [{ peerId: alice.id }]);
+  setup.switchProfile(profileId);
+  await setup.setFriend(alice, null, true);
+  assert.deepEqual(await restarted.setContactFavorite({ ...input, favorite: false }), { status: 'none' });
+  assert.deepEqual((await restarted.friends({})).rows, [{ peerId: bob.id }]);
+  assert.deepEqual(await restarted.conversation({ peerId: alice.id }), { status: 'none' });
+  await setup.setFriend(alice, 30);
+  assert.equal((await restarted.conversation({ peerId: alice.id })).favorite, true);
+  assert.deepEqual(await restarted.setContactFavorite({ ...input, favorite: false }), { status: 'updated', favorite: false });
+  assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'favorite'), false);
+});
+
+for (const revoke of [false, true]) {
+  test(`Requests waits for the Friends rank scan and ${revoke ? 'rejects a stale foreground epoch' : 'then loads normally'}`,
+    { timeout: 3000 }, async t => {
+      const setup = conversationFixture(t);
+      const contact = setup.peer();
+      await setup.setFriend(contact, 10);
+      const service = setup.start();
+      const scanning = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      setup.scanPairs.mock.mockImplementationOnce(async () => {
+        scanning.resolve();
+        await resume.promise;
+      });
+      const friends = service.friends({});
+      await scanning.promise;
+      let settled = false;
+      const requests = service.requests({}).then(result => {
+        settled = true;
+        return result;
+      });
+      await Promise.resolve();
+      assert.equal(settled, false);
+      const invalidated = revoke ? service.invalidate() : undefined;
+      resume.resolve();
+      assert.equal((await friends).status, revoke ? 'locked' : 'ready');
+      assert.deepEqual(await requests, revoke ? { status: 'locked' } : { status: 'ready', rows: [], nextCursor: null });
+      await invalidated;
+    });
+}
 
 test('alias requests strictly bound raw input and accept the 64-code-point NFC boundary', async t => {
   const setup = conversationFixture(t);

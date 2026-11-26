@@ -13,6 +13,7 @@ type FriendsHistoryPage = {
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
   alias?: string;
+  favorite?: true;
   unreadFrom?: number;
   readToken?: string;
 })
@@ -20,9 +21,11 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
 type FriendsConversationReadResult = { status: 'marked' } | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsContactAliasResult = { status: 'updated'; alias: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
+type FriendsContactFavoriteResult = { status: 'updated'; favorite: boolean }
+  | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number }
+type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true }
   | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -45,6 +48,7 @@ interface Window {
     resumeFriendsConversation?(): Promise<FriendsOpenConversationPage>;
     markFriendsConversationRead?(token: string): Promise<FriendsConversationReadResult>;
     setFriendsContactAlias?(peerId: string, alias: string | null): Promise<FriendsContactAliasResult>;
+    setFriendsContactFavorite?(peerId: string, favorite: boolean): Promise<FriendsContactFavoriteResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;

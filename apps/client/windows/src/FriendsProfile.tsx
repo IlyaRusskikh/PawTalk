@@ -31,7 +31,7 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
-    openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
+    openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias, setFriendsContactFavorite,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
@@ -42,7 +42,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
         ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage,
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
-          markRead: markFriendsConversationRead,
+          markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite,
           onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
@@ -62,27 +62,33 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const [attempt, setAttempt] = useState(0);
   const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
   const [inspectingContactCard, setInspectingContactCard] = useState(false);
-  const [readMark, setReadMark] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
+  const [conversationWrite, setConversationWrite] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
   const createPending = useRef(false);
   const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
   const restoreInspectFocus = useRef(false);
   const persistReadMark = history?.markRead;
-  const markRead = useCallback(async (token: string): Promise<FriendsConversationReadResult> => {
-    if (!persistReadMark) return { status: 'unavailable' };
+  const persistFavorite = history?.setFavorite;
+  const runConversationWrite = useCallback(async <Result,>(write: () => Promise<Result>): Promise<Result> => {
     // A navigation click can commit before the scheduled frame's other state updates.
-    flushSync(() => setReadMark('in-conversation'));
+    flushSync(() => setConversationWrite('in-conversation'));
     try {
-      return await persistReadMark(token);
+      return await write();
     } finally {
-      setReadMark('idle');
+      setConversationWrite('idle');
     }
-  }, [persistReadMark]);
+  }, []);
+  const markRead = useCallback(async (token: string) =>
+    persistReadMark ? runConversationWrite(() => persistReadMark(token)) : { status: 'unavailable' as const },
+  [persistReadMark, runConversationWrite]);
+  const setFavorite = useCallback(async (peerId: string, favorite: boolean) =>
+    persistFavorite ? runConversationWrite(() => persistFavorite(peerId, favorite)) : { status: 'unavailable' as const },
+  [persistFavorite, runConversationWrite]);
 
   useLayoutEffect(() => {
-    if (page !== 'friends' && readMark === 'in-conversation') setReadMark('awaiting-navigation');
-  }, [page, readMark]);
+    if (page !== 'friends' && conversationWrite === 'in-conversation') setConversationWrite('awaiting-navigation');
+  }, [page, conversationWrite]);
 
   useEffect(() => {
     let active = true;
@@ -143,8 +149,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }
 
   const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' : 'Друзья';
-  const waitForReadMark = (page === 'requests' && readMark !== 'idle') ||
-    (page === 'friends' && readMark === 'awaiting-navigation');
+  const waitForConversationWrite = (page === 'requests' && conversationWrite !== 'idle') ||
+    (page === 'friends' && conversationWrite === 'awaiting-navigation');
 
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
     <h1 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t(title)}</h1>
@@ -197,12 +203,13 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
-    {state.status === 'ready' && waitForReadMark && <p role="status">{t('Загружаем список…')}</p>}
-    {state.status === 'ready' && !waitForReadMark && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
+    {state.status === 'ready' && waitForConversationWrite && <p role="status">{t('Загружаем список…')}</p>}
+    {state.status === 'ready' && !waitForConversationWrite && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
       key={state.profileId + ':' + page} kind={page}
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}/>}
-    {state.status === 'ready' && !waitForReadMark && page === 'friends' && (history
+    {state.status === 'ready' && !waitForConversationWrite && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
+        setFavorite={persistFavorite ? setFavorite : undefined}
         contacts={directory && { list: directory.contacts, onClear: directory.onClear }}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;

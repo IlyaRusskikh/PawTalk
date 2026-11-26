@@ -10,6 +10,7 @@ const resumeChannel = 'friends-conversation-resume';
 const markChannel = 'friends-conversation-mark-read';
 const contactsChannel = 'friends-contacts-list';
 const aliasChannel = 'friends-contact-alias-set';
+const favoriteChannel = 'friends-contact-favorite-set';
 const requestsChannel = 'friends-requests-list';
 const initializeChannel = 'friends-storage-initialize';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
@@ -27,6 +28,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const directories = [];
   const conversations = [];
   const aliasRequests = [];
+  const favoriteRequests = [];
   const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
@@ -71,6 +73,10 @@ function fixture(read = async () => page, mayReply = () => true) {
         aliasRequests.push(args);
         return { status: 'updated', alias: args[0].alias };
       },
+      async setContactFavorite(...args) {
+        favoriteRequests.push(args);
+        return { status: 'updated', favorite: args[0].favorite };
+      },
       async requests(...args) {
         directories.push(['requests', ...args]);
         return { status: 'ready', rows: [], nextCursor: null };
@@ -82,11 +88,12 @@ function fixture(read = async () => page, mayReply = () => true) {
     },
   });
   assert.deepEqual([...handlers.keys()], [channel, listChannel, openChannel, resumeChannel, markChannel,
-    contactsChannel, aliasChannel, requestsChannel, initializeChannel]);
+    contactsChannel, aliasChannel, favoriteChannel, requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
-    event, reads, lists, starts, checks, denied, directories, conversations, aliasRequests,
+    event, reads, lists, starts, checks, denied, directories, conversations, aliasRequests, favoriteRequests,
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
+    setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     open: (...args) => Promise.resolve().then(() => handlers.get(openChannel)(event, ...args)),
     resume: (...args) => Promise.resolve().then(() => handlers.get(resumeChannel)(event, ...args)),
     mark: (...args) => Promise.resolve().then(() => handlers.get(markChannel)(event, ...args)),
@@ -200,6 +207,19 @@ test('contact alias IPC checks one argument and suppresses the private alias aft
   allowed = false;
   assert.deepEqual(await setAlias(input), { status: 'locked' });
   assert.deepEqual(aliasRequests, [[input], [input]]);
+  assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('contact favorite IPC authorizes the single request and suppresses the update result after revocation', async () => {
+  let allowed = true;
+  const { setFavorite, favoriteRequests, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId, favorite: false };
+  assert.deepEqual(await setFavorite(), { status: 'invalid-request' });
+  assert.deepEqual(await setFavorite(input, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await setFavorite(input), { status: 'updated', favorite: false });
+  allowed = false;
+  assert.deepEqual(await setFavorite(input), { status: 'locked' });
+  assert.deepEqual(favoriteRequests, [[input], [input]]);
   assert.deepEqual(checks, Array(6).fill(true));
 });
 

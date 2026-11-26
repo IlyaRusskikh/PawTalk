@@ -77,6 +77,8 @@
 .friends-directory-rows bdi { min-width: 0; overflow-wrap: anywhere; font-family: monospace; }
 .friends-directory-rows .friends-directory-alias { font-family: inherit; }
 .friends-directory-rows span { color: var(--muted); }
+.friends-directory-rows .friends-directory-favorite { color: var(--accent); }
+.friends-directory-favorite svg { vertical-align: text-bottom; fill: currentColor; }
 .friends-directory-rows .friends-directory-unread { border-radius: 999px; padding: 2px 8px; color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 .friends-conversations { margin-top: 16px; }
 .friends-conversations-actions { display: flex; flex-wrap: wrap; gap: 8px; }

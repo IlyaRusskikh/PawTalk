@@ -42,7 +42,8 @@ function logicalMessageKey(address, messageId) {
 function inboxKeys({ recipientProfileId, senderProfileId }) {
   const pair = recipientProfileId + '.' + senderProfileId;
   return { head: 'history-head.' + pair, recent: 'history.' + pair + '.', order: 'history-order.' + pair + '.',
-    legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair };
+    legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair,
+    activityHead: 'history-activity-head.' + recipientProfileId, activity: 'history-activity.' + pair };
 }
 
 function sequenceNumber(value) {
@@ -112,12 +113,25 @@ function openTransaction(connection, profileId) {
   }
 
   async function readInboxProgress(history) {
-    const headRecord = await read(history.head, 8, 8);
-    const readRecord = await read(history.readThrough, 8, 8);
-    const head = headRecord === null ? 0 : sequenceNumber(headRecord.readBigUInt64BE());
-    const readThrough = readRecord === null ? 0 : sequenceNumber(readRecord.readBigUInt64BE());
+    const head = await readSequence(history.head);
+    const readThrough = await readSequence(history.readThrough);
     if (readThrough > head) throw new Error('Invalid DM read progress');
     return { head, readThrough };
+  }
+
+  async function readSequence(key) {
+    const record = await read(key, 8, 8);
+    return record === null ? 0 : sequenceNumber(record.readBigUInt64BE());
+  }
+
+  async function advanceActivity(history) {
+    const previous = await readSequence(history.activityHead);
+    const activity = await readSequence(history.activity);
+    if (activity > previous) throw new Error('Invalid DM conversation activity');
+    const record = Buffer.alloc(8);
+    record.writeBigUInt64BE(BigInt(sequenceNumber(previous + 1)));
+    await connection.put(history.activity, record, false);
+    await connection.put(history.activityHead, record, false);
   }
 
   async function list(prefix, before, limit, recent) {
@@ -182,6 +196,7 @@ function openTransaction(connection, profileId) {
             await connection.put(history.recent + sequenceSuffix(sequence), Buffer.from(messageId, 'hex'), true);
             await connection.put(history.order + messageId, order, true);
             await connection.put(history.head, order, false);
+            await advanceActivity(history);
           }
         }
         await connection.put(key, record, true);
@@ -233,6 +248,16 @@ function openTransaction(connection, profileId) {
     readIncomingUnread({ profileId: owner, peerId }) {
       const history = unreadKeys(owner, peerId);
       return run(() => readInboxProgress(history));
+    },
+    readConversationActivity({ profileId: owner, peerId }) {
+      const history = unreadKeys(owner, peerId);
+      return run(async () => {
+        const activity = await readSequence(history.activity);
+        if (activity > 0 && activity > await readSequence(history.activityHead)) {
+          throw new Error('Invalid DM conversation activity');
+        }
+        return activity;
+      });
     },
     markIncomingRead({ profileId: owner, peerId, through }) {
       const history = unreadKeys(owner, peerId);

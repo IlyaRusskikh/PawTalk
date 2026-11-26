@@ -93,6 +93,37 @@ async function collect(store, input, cursor = null) {
   return { items, pages };
 }
 
+test('trusted inbox commits give each peer a local profile-wide activity order with rollback and replay safety', async t => {
+  const connection = memoryHistoryConnection(new Map([
+    [legacyKey(profileId, otherPeer, id('9')), legacyBody('old message without activity')],
+  ]));
+  const store = new DMTransactionalState(connection, profileId);
+  t.after(() => store.close());
+  const activity = peer => store.transaction(tx => tx.readConversationActivity({ profileId, peerId: peer }));
+  const append = (tx, peer, envelopeId, payload) =>
+    tx.saveIncoming({ ...address(envelopeId), senderProfileId: peer }, payload);
+
+  assert.equal(await activity(otherPeer), 0);
+  await store.transaction(tx => append(tx, peerId, id('5'), state(id('a'), 'first')));
+  await store.transaction(tx => append(tx, otherPeer, id('6'), state(id('a'), 'other peer')));
+  assert.equal(await activity(peerId), 1);
+  assert.equal(await activity(otherPeer), 2);
+
+  await store.transaction(tx => append(tx, peerId, id('7'), state(id('a'), 'first')));
+  assert.equal(await activity(peerId), 1);
+  await assert.rejects(store.transaction(async tx => {
+    await append(tx, peerId, id('8'), state(id('b'), 'rolled back'));
+    throw new Error('synthetic rollback');
+  }), /synthetic rollback/);
+  assert.equal(await activity(peerId), 1);
+
+  await store.transaction(tx => append(tx, peerId, id('8'), state(id('b'), 'committed')));
+  assert.equal(await activity(peerId), 3);
+  assert.equal(await activity(otherPeer), 2);
+  await assert.rejects(store.transaction(tx => tx.readConversationActivity({ profileId: otherProfile, peerId })),
+    /Wrong DM unread profile or peer/);
+});
+
 test('incoming pages use received sequence before deterministic legacy IDs and stay inside the exact profile pair', async () => {
   const connection = memoryHistoryConnection(new Map([
     [legacyKey(profileId, peerId, id('8')), legacyBody('legacy middle')],

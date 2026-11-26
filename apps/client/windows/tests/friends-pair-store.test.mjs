@@ -83,6 +83,14 @@ function fixture(t, local = identity()) {
         put.run(key + pair, bytes);
       }
     },
+    setActivity(peer, ordinal) {
+      const head = 'history-activity-head.' + local.id;
+      const record = Buffer.alloc(8);
+      record.writeBigUInt64BE(BigInt(ordinal));
+      put.run('history-activity.' + local.id + '.' + peer.id, record);
+      const previous = select.get(head);
+      if (!previous || Buffer.from(previous.value).readBigUInt64BE() < BigInt(ordinal)) put.run(head, record);
+    },
   };
 }
 
@@ -314,6 +322,81 @@ async function seedBadgePair(setup, peer, kind, { changedAtMs = now, expiresAtMs
     },
   }), true);
 }
+
+test('friends use an opaque globally sorted favorite and activity keyset without changing Requests', async t => {
+  const setup = fixture(t);
+  const peers = Array.from({ length: 30 }, identity).sort((a, b) => a.id < b.id ? -1 : 1);
+  const confirmed = peers.slice(0, -3);
+  const [outgoing, blocked, future] = peers.slice(-3);
+  for (const peer of confirmed) await seedBadgePair(setup, peer, 'confirmed');
+  await seedBadgePair(setup, outgoing, 'outgoing');
+  await seedBadgePair(setup, blocked, 'blocked');
+  await seedBadgePair(setup, future, 'confirmed', { changedAtMs: now + 1 });
+  const [favoriteWithActivity, favoriteWithoutActivity, recent, older] =
+    [confirmed.at(-1), confirmed[1], confirmed[9], confirmed[17]];
+  await setup.storage.transaction(async tx => {
+    await setup.store.writeFavoriteFromTransaction(tx, setup.local.id, favoriteWithActivity.id, true);
+    await setup.store.writeFavoriteFromTransaction(tx, setup.local.id, favoriteWithoutActivity.id, true);
+    await setup.store.writeFavoriteFromTransaction(tx, setup.local.id, blocked.id, true);
+    await setup.store.writeAliasFromTransaction(tx, setup.local.id, recent.id, 'Local name');
+  });
+  setup.setActivity(recent, 100);
+  setup.setActivity(older, 50);
+  setup.setActivity(favoriteWithActivity, 20);
+  setup.setProgress(recent, 10, 7);
+  setup.setActivity(future, 101);
+
+  const ordered = [favoriteWithActivity, favoriteWithoutActivity, recent, older];
+  const remaining = confirmed.filter(peer => !ordered.includes(peer));
+  const expected = [...ordered, ...remaining].map(peer => peer.id);
+  const input = { kind: 'friends', nowMs: now, limit: 5 };
+  const first = await setup.store.listDirectory(input);
+  assert.deepEqual(first.rows.slice(0, 4), [
+    { peerId: favoriteWithActivity.id, favorite: true },
+    { peerId: favoriteWithoutActivity.id, favorite: true },
+    { peerId: recent.id, alias: 'Local name', unread: 3 },
+    { peerId: older.id },
+  ]);
+  assert.deepEqual(first.nextCursor, { favorite: false, activity: 0, peerId: remaining[0].id });
+  assert.equal(setup.scans.length, 3, 'ordering reaches every raw keyset before selecting the first page');
+  assert.ok(setup.scans.every(({ owner, limit }) => owner === setup.local.id && limit === 13));
+  assert.equal(setup.reads.filter(key => key.startsWith('state.friends-contact-alias.')).length, 5);
+  const collected = first.rows.map(row => row.peerId);
+  for (let cursor = first.nextCursor; cursor !== null;) {
+    const page = await setup.store.listDirectory({ ...input, cursor });
+    collected.push(...page.rows.map(row => row.peerId));
+    cursor = page.nextCursor;
+  }
+  assert.deepEqual(collected, expected);
+
+  const service = historyService.createFriendsHistoryService({
+    readIdentity: async () => ({ profileId: setup.local.id }), openStore: async () => setup.storage,
+    mayRead: () => true, now: () => now,
+  });
+  t.after(() => service.close());
+  const projected = await service.friends({});
+  assert.match(projected.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(projected.rows.map(row => row.peerId), expected.slice(0, 12));
+  assert.ok(projected.rows.every(row => !Object.hasOwn(row, 'activity')));
+  assert.deepEqual(await service.requests({ cursor: projected.nextCursor }), { status: 'invalid-request' });
+  const requests = await setup.store.listDirectory({ kind: 'requests', nowMs: now, limit: 40 });
+  assert.deepEqual(requests.rows, [{ peerId: outgoing.id, direction: 'outgoing', expiresAtMs: now + 100 }]);
+
+  const moved = confirmed[12];
+  setup.setActivity(moved, 130);
+  const fresh = await service.friends({});
+  assert.deepEqual(fresh.rows.slice(0, 4).map(row => row.peerId),
+    [favoriteWithActivity.id, favoriteWithoutActivity.id, moved.id, recent.id]);
+  const continuation = await setup.store.listDirectory({ ...input, cursor: first.nextCursor });
+  assert.ok(continuation.rows.every(row => row.peerId !== moved.id));
+
+  setup.scans.length = 0;
+  let allowed = true;
+  const pending = setup.store.listDirectory({ ...input, mayRead: () => allowed });
+  setImmediate(() => { allowed = false; });
+  assert.equal(await pending, null);
+  assert.equal(setup.scans.length, 1, 'foreground revocation prevents the next rank batch');
+});
 
 test('badge scans use one time, count only eligible incoming requests and confirmed unread, and yield across keysets', async t => {
   const setup = fixture(t);

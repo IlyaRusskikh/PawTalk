@@ -7,10 +7,12 @@ const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.m
 const version = 1;
 const namespace = 'friends-pair';
 const aliasNamespace = 'friends-contact-alias';
+const favoriteNamespace = 'friends-contact-favorite';
+const favoriteRecord = Buffer.from([1]);
 const maxRecordBytes = 1024 * 1024;
 const maxAliasCodePoints = 64;
 const maxAliasInputUnits = 512;
-const badgeBatchSize = 12;
+const pairBatchSize = 12;
 const badgeCountCap = 100;
 const isID = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
@@ -25,6 +27,21 @@ function normalizeContactAlias(value) {
 
 function invalidPair() {
   return Object.assign(new Error('Invalid stored Friends pair'), { code: 'FRIENDS_PAIR_INVALID' });
+}
+
+function readAllowed(mayRead) {
+  try { return mayRead() === true; } catch { return false; }
+}
+
+function validRank(rank) {
+  return rank && typeof rank === 'object' && Reflect.ownKeys(rank).length === 3 &&
+    typeof rank.favorite === 'boolean' && Number.isSafeInteger(rank.activity) && rank.activity >= 0 && isID(rank.peerId);
+}
+
+function compareRank(left, right) {
+  if (left.favorite !== right.favorite) return left.favorite ? -1 : 1;
+  if (left.activity !== right.activity) return right.activity - left.activity;
+  return left.peerId < right.peerId ? -1 : left.peerId > right.peerId ? 1 : 0;
 }
 
 function encode(snapshot, local, peer) {
@@ -117,12 +134,88 @@ class FriendsPairStore {
     else await tx.putState(aliasNamespace, key, Buffer.from(alias, 'utf8'));
   }
 
-  async listDirectory({ kind, cursor = null, limit, nowMs }) {
+  async readFavoriteFromTransaction(tx, local, peer) {
+    const record = await tx.getState(favoriteNamespace, this.#key(local, peer));
+    return Buffer.isBuffer(record) && record.equals(favoriteRecord);
+  }
+
+  async writeFavoriteFromTransaction(tx, local, peer, favorite) {
+    const key = this.#key(local, peer);
+    if (typeof favorite !== 'boolean') throw new Error('Invalid Friends contact favorite');
+    if (favorite) await tx.putState(favoriteNamespace, key, favoriteRecord);
+    else await tx.removeState(favoriteNamespace, key);
+  }
+
+  async #readConfirmedRank(tx, peerId, nowMs) {
     const local = this.#localProfileId;
-    if ((kind !== 'friends' && kind !== 'requests') || (cursor !== null && !isID(cursor)) ||
+    const snapshot = await this.readPairFromTransaction(tx, local, peerId);
+    if (!snapshot) throw invalidPair();
+    const { pair } = snapshot;
+    if (pair.blocked || pair.friendSinceMs === null || pair.changedAtMs > nowMs) return null;
+    const favorite = await this.readFavoriteFromTransaction(tx, local, peerId);
+    const activity = await tx.readConversationActivity({ profileId: local, peerId });
+    if (!Number.isSafeInteger(activity) || activity < 0) throw invalidPair();
+    return { favorite, activity, peerId };
+  }
+
+  async #listConfirmed({ cursor, limit, nowMs, mayRead }) {
+    const local = this.#localProfileId;
+    const ranked = [];
+    let before = '';
+    while (readAllowed(mayRead)) {
+      const next = await this.#storage.transaction(async tx => {
+        if (!readAllowed(mayRead)) return null;
+        const peers = await tx.listFriendsPairPeers(local, before, pairBatchSize + 1);
+        for (const peerId of peers.slice(0, pairBatchSize)) {
+          if (!readAllowed(mayRead)) return null;
+          const rank = await this.#readConfirmedRank(tx, peerId, nowMs);
+          if (!rank || (cursor && compareRank(rank, cursor) <= 0) ||
+              (ranked.length > limit && compareRank(rank, ranked.at(-1)) >= 0)) continue;
+          ranked.push(rank);
+          ranked.sort(compareRank);
+          if (ranked.length > limit + 1) ranked.pop();
+        }
+        return peers.length > pairBatchSize ? peers[pairBatchSize - 1] : '';
+      });
+      if (next === null || !readAllowed(mayRead)) return null;
+      if (next === '') break;
+      before = next;
+      await yieldToEventLoop();
+    }
+
+    const selected = ranked.slice(0, limit);
+    const rows = [];
+    for (let offset = 0; offset < selected.length; offset += pairBatchSize) {
+      if (!readAllowed(mayRead)) return null;
+      await this.#storage.transaction(async tx => {
+        for (const rank of selected.slice(offset, offset + pairBatchSize)) {
+          if (!readAllowed(mayRead)) break;
+          const { peerId } = rank;
+          const current = await this.#readConfirmedRank(tx, peerId, nowMs);
+          if (!current || compareRank(current, rank) !== 0) continue;
+          const alias = await this.readAliasFromTransaction(tx, local, peerId);
+          const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
+          const row = { peerId };
+          if (rank.favorite) row.favorite = true;
+          if (alias !== null) row.alias = alias;
+          if (head > readThrough) row.unread = head - readThrough;
+          rows.push(row);
+        }
+      });
+      if (offset + pairBatchSize < selected.length) await yieldToEventLoop();
+    }
+    if (!readAllowed(mayRead)) return null;
+    return { rows, nextCursor: ranked.length > limit ? ranked[limit - 1] : null };
+  }
+
+  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true }) {
+    const validCursor = cursor === null || (kind === 'friends' ? validRank(cursor) : isID(cursor));
+    if ((kind !== 'friends' && kind !== 'requests') || !validCursor ||
         !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0) {
       throw invalidPair();
     }
+    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead });
+    const local = this.#localProfileId;
     return this.#storage.transaction(async tx => {
       const peers = await tx.listFriendsPairPeers(local, cursor ?? '', limit + 1);
       const rows = [];
@@ -131,17 +224,6 @@ class FriendsPairStore {
         if (!snapshot) throw invalidPair();
         const { pair } = snapshot;
         if (pair.blocked || pair.changedAtMs > nowMs) continue;
-        if (kind === 'friends') {
-          if (pair.friendSinceMs !== null) {
-            const alias = await this.readAliasFromTransaction(tx, local, peerId);
-            const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
-            const row = { peerId };
-            if (alias !== null) row.alias = alias;
-            if (head > readThrough) row.unread = head - readThrough;
-            rows.push(row);
-          }
-          continue;
-        }
         const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
         if (request) rows.push({ peerId, direction: request.senderProfileId === local ? 'outgoing' : 'incoming',
           expiresAtMs: request.expiresAtMs });
@@ -151,9 +233,7 @@ class FriendsPairStore {
   }
 
   async readBadgeSnapshot({ mayRead, now = Date.now }) {
-    const allowed = () => {
-      try { return mayRead() === true; } catch { return false; }
-    };
+    const allowed = () => readAllowed(mayRead);
     if (!allowed()) return null;
     const nowMs = now();
     if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw invalidPair();
@@ -164,8 +244,8 @@ class FriendsPairStore {
     for (;;) {
       const next = await this.#storage.transaction(async tx => {
         if (!allowed()) return null;
-        const peers = await tx.listFriendsPairPeers(local, before, badgeBatchSize + 1);
-        for (const peerId of peers.slice(0, badgeBatchSize)) {
+        const peers = await tx.listFriendsPairPeers(local, before, pairBatchSize + 1);
+        for (const peerId of peers.slice(0, pairBatchSize)) {
           if (!allowed()) return null;
           const snapshot = await this.readPairFromTransaction(tx, local, peerId);
           if (!snapshot) throw invalidPair();
@@ -184,7 +264,7 @@ class FriendsPairStore {
           }
           if (saturated()) break;
         }
-        return peers.length > badgeBatchSize ? peers[badgeBatchSize - 1] : '';
+        return peers.length > pairBatchSize ? peers[pairBatchSize - 1] : '';
       });
       if (next === null || !allowed()) return null;
       if (next === '' || saturated()) return totals;
