@@ -79,27 +79,43 @@ func friendCodeIssuerExpiry(ctx context.Context, tx *sql.Tx, nowMS int64, recipi
 	return expiry, err
 }
 
-// IssueFriendCode requires the live, authenticated owner and verified Relay
-// policy from its caller. Return the bearer only after the writer commits.
-// A repeated issue ID cannot mint another code or recover the prior bearer.
+// IssueFriendCode creates a new bearer in a single writer transaction.
+// Return it to the caller only after durable commit.
 func IssueFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, limits FriendCodeLimits, issue FriendCodeIssue) (string, error) {
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", err
+	}
+	defer clear(secret[:])
+	if _, err := RecordFriendCode(ctx, tx, scope, now, limits, issue, sha256.Sum256(secret[:])); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(secret[:]), nil
+}
+
+// RecordFriendCode records the digest of a freshly generated secret supplied
+// by the trusted server adapter. An authority transition must supply the same
+// digest and issue time during planning and commit. An issue ID cannot mint a
+// second code or recover a previously issued bearer.
+func RecordFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	limits FriendCodeLimits, issue FriendCodeIssue, digest [32]byte) (time.Time, error) {
 	nowMS := now.UnixMilli()
 	expiry := issue.ExpiresAt.UnixMilli()
-	if !scope.valid() || nowMS <= 0 ||
+	if tx == nil || digest == [32]byte{} || !scope.valid() || nowMS <= 0 ||
 		!validGrantID(issue.CodeID) || !validGrantID(issue.RecipientID) || !validGrantID(issue.IssuerGrantID) ||
 		limits.MaxLifetime.Milliseconds() <= 0 ||
 		limits.MaxStoredCodes <= 0 || issue.UseLimit <= 0 || issue.UseLimit > limits.MaxUsesPerCode {
-		return "", ErrFriendCodeUnavailable
+		return time.Time{}, ErrFriendCodeUnavailable
 	}
 	issuerExpiry, err := friendCodeIssuerExpiry(ctx, tx, nowMS, issue.RecipientID, issue.IssuerGrantID)
 	if err != nil {
-		return "", err
+		return time.Time{}, err
 	}
 	if issue.ExpiresAt.IsZero() {
 		expiry = min(issuerExpiry, now.Truncate(time.Millisecond).Add(min(DefaultFriendCodeLifetime, limits.MaxLifetime)).UnixMilli())
 	}
 	if expiry <= nowMS || expiry-nowMS > limits.MaxLifetime.Milliseconds() || expiry > issuerExpiry {
-		return "", ErrFriendCodeUnavailable
+		return time.Time{}, ErrFriendCodeUnavailable
 	}
 
 	var alreadyUsed bool
@@ -109,29 +125,24 @@ func IssueFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now
 		       (SELECT COUNT(*) FROM relay_friend_codes)`,
 		scope.RelayID, scope.GenerationID, issue.CodeID).Scan(&alreadyUsed, &stored)
 	if err != nil {
-		return "", err
+		return time.Time{}, err
 	}
 	if alreadyUsed {
-		return "", ErrFriendCodeExists
+		return time.Time{}, ErrFriendCodeExists
 	}
 	if stored >= limits.MaxStoredCodes {
-		return "", ErrFriendCodeCapacity
+		return time.Time{}, ErrFriendCodeCapacity
 	}
 
-	var secret [32]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256(secret[:])
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO relay_friend_codes (relay_id, generation_id, code_id, code_digest, recipient_id, issuer_grant_id,
 			issued_at_ms, expires_at_ms, use_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		scope.RelayID, scope.GenerationID, issue.CodeID, digest[:], issue.RecipientID, issue.IssuerGrantID,
 		nowMS, expiry, issue.UseLimit)
 	if err != nil {
-		return "", err
+		return time.Time{}, err
 	}
-	return base64.RawURLEncoding.EncodeToString(secret[:]), nil
+	return time.UnixMilli(expiry), nil
 }
 
 type FriendCodeUse struct {

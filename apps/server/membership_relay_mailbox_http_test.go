@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -63,8 +62,6 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 	}
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: scope, maxRows: 32}
 	genesis := testRelayAuthorityGenesis(t, fixture, authority)
-	secretBytes := bytes.Repeat([]byte{0x69}, 32)
-	bearerDigest := sha256.Sum256(secretBytes)
 	type rosterEntry struct {
 		roster verifiedRelayRoster
 		proof  relayRosterProof
@@ -94,13 +91,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 			}
 		}
 		if friendRequest {
-			// Deterministic test seed committed with the initial host checkpoint.
-			_, err := tx.ExecContext(ctx, `INSERT INTO relay_friend_codes
-				(relay_id, generation_id, code_id, code_digest, recipient_id, issuer_grant_id, issued_at_ms, expires_at_ms, use_limit)
-				VALUES (?, ?, 'https-targeted-code', ?, ?, ?, ?, ?, 1)`,
-				scope.RelayID, scope.GenerationID, bearerDigest[:], recipientRoster.profileID, recipientGrantID,
-				now.UnixMilli(), now.Add(10*time.Minute).UnixMilli())
-			return err
+			return nil
 		}
 		return storeRelayDirectRoute(ctx, tx, scope, now, 0, route)
 	}
@@ -162,6 +153,9 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 				if request.Successor != prepared {
 					return relayHostObservationResponse{}, errors.New("test Manager received an unprepared checkpoint")
 				}
+				if len(transitions) == 5 {
+					return relayHostObservationResponse{}, errors.New("test Manager cannot finalize the second issuance")
+				}
 				head = prepared
 				prepared = relayHostAuthorityHead{}
 			default:
@@ -178,9 +172,12 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		authorize: authorizeStoredRelayDirectRoute,
 	}
 	if friendRequest {
-		mailbox.friendRequests = &relayFriendRequestPolicy{limits: mailbox.limits, maxTTL: time.Minute}
+		mailbox.friendRequests = &relayFriendRequestPolicy{
+			limits: mailbox.limits, maxTTL: time.Minute,
+			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 7 * 24 * time.Hour},
+		}
 		broker.beforePut = func() error {
-			if len(transitions) != 2 || transitions[1] != relayHostFinalize {
+			if len(transitions) != 4 || transitions[3] != relayHostFinalize {
 				return errors.New("request reached broker before Manager finalize")
 			}
 			var uses, reservations int
@@ -222,16 +219,13 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 	const envelopeID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	expires := time.Now().Add(45 * time.Second).Truncate(time.Millisecond)
 	ciphertext := []byte("synthetic opaque mailbox packet\x00\xff")
-	friendCode := ""
 	var foreignDevice *relayMailboxHTTPClientDevice
 	if friendRequest {
-		friendCode = base64.RawURLEncoding.EncodeToString(secretBytes)
 		x := device(foreignRoster, foreign.device, relayRequestReceive)
 		foreignDevice = &x
 	}
 	input, err := json.Marshal(struct {
 		Foreign     *relayMailboxHTTPClientDevice `json:"foreign,omitempty"`
-		FriendCode  string                        `json:"friendCode,omitempty"`
 		Origin      string                        `json:"origin"`
 		CertPEM     string                        `json:"certPem"`
 		Sender      relayMailboxHTTPClientDevice  `json:"sender"`
@@ -242,7 +236,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		Ciphertext  []byte                        `json:"ciphertext"`
 	}{
 		Origin: testServer.URL, CertPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
-		Foreign: foreignDevice, FriendCode: friendCode, Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
+		Foreign: foreignDevice, Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
 		Sibling: device(recipientRoster, sibling, recipientScopes), EnvelopeID: envelopeID,
 		ExpiresAtMS: expires.UnixMilli(), Ciphertext: ciphertext,
 	})
@@ -262,18 +256,21 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool) {
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
 	if friendRequest {
-		if len(transitions) != 2 || transitions[0] != relayHostPrepare || transitions[1] != relayHostFinalize {
-			t.Fatalf("expected one authority transition for the first use, got %v", transitions)
+		if len(transitions) != 5 || transitions[0] != relayHostPrepare || transitions[1] != relayHostFinalize ||
+			transitions[2] != relayHostPrepare || transitions[3] != relayHostFinalize ||
+			transitions[4] != relayHostPrepare || !runtime.authorityUncertain || prepared.Revision != head.Revision+1 {
+			t.Fatalf("expected one finalized issuance, one finalized use, then an uncertain issuance: %v", transitions)
 		}
-		var uses, reserved, published, direct int
+		var codes, uses, reserved, published, direct int
 		err := fixture.store.db.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM relay_friend_codes),
 			(SELECT count(*) FROM relay_friend_code_uses),
 			(SELECT count(*) FROM relay_friend_request_reservations),
 			(SELECT count(*) FROM relay_friend_request_publications),
-			(SELECT count(*) FROM relay_device_mailbox)`).Scan(&uses, &reserved, &published, &direct)
-		if err != nil || uses != 1 || reserved != 1 || published != 1 || direct != 0 || broker.gets != 2 {
-			t.Fatalf("unexpected request state: uses=%d reserved=%d published=%d direct=%d reads=%d err=%v",
-				uses, reserved, published, direct, broker.gets, err)
+			(SELECT count(*) FROM relay_device_mailbox)`).Scan(&codes, &uses, &reserved, &published, &direct)
+		if err != nil || codes != 2 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || broker.gets != 2 {
+			t.Fatalf("unexpected request state: codes=%d uses=%d reserved=%d published=%d direct=%d reads=%d err=%v",
+				codes, uses, reserved, published, direct, broker.gets, err)
 		}
 		return
 	}

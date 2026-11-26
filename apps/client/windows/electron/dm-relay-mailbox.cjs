@@ -72,6 +72,12 @@ function sequenceFrom(reply) {
   return requireSequence(reply.sequence);
 }
 
+function friendCodeIssueFrom(reply) {
+  if (!isShape(reply, ['friendCode', 'expiresAtMs']) || !base64url(reply.friendCode, 32)
+    || !timestamp(reply.expiresAtMs)) throw mailboxError('PROTOCOL');
+  return { friendCode: reply.friendCode, expiresAtMs: reply.expiresAtMs };
+}
+
 function friendRequestAcceptanceFrom(reply, requestedExpiry) {
   if (!isShape(reply, ['sequence', 'expiresAtMs']) || !timestamp(reply.expiresAtMs)
     || reply.expiresAtMs > requestedExpiry) throw mailboxError('PROTOCOL');
@@ -338,6 +344,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async fetch(input, beforeSend) {
       return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, beforeSend);
+    },
+    async issueFriendCode(codeId, { signal: operationSignal, beforeSend } = {}) {
+      if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!hex(codeId) || (beforeSend !== undefined && typeof beforeSend !== 'function')) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'issueFriendCode', codeId }), friendCodeIssueFrom,
+        maxControlBytes, beforeSend, operationSignal);
     },
     async submitFriendRequest(input, { signal: operationSignal, beforeSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');

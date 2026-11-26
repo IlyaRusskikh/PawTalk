@@ -56,7 +56,7 @@ type relayMailboxHTTPRequest struct {
 	digest                               string
 	cursor                               *string
 	signalPublicKey                      string
-	requestID, friendCode                string
+	requestID, friendCode, codeID        string
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -67,7 +67,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
-		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode,
+		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -100,6 +100,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"nonce", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "issueFriendCode":
+		expected = []string{"codeId"}
 	case "submitFriend":
 		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
 	case "fetchFriend":
@@ -277,6 +279,12 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return err
 		}
 		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "issueFriendCode" {
+		return mailbox.issueFriendCode(ctx, binding, credential, request.codeID,
+			func(handoff context.Context, issued relayIssuedFriendCode) error {
+				return relayMailboxHandoff(handoff, controller, func() error { return reply(issued) })
+			})
 	}
 	if request.op == "submitFriend" {
 		if mailbox.friendRequests == nil || !validHexID(request.recipientID, 64) || !validHexID(request.requestID, 64) ||

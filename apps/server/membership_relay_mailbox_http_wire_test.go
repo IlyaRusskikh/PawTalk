@@ -20,6 +20,9 @@ func TestRelayMailboxHTTPRejectsAmbiguousOperations(t *testing.T) {
 		`{"op":"pendingFriend","cursor":null,"recipientId":"foreign"}`,
 		`{"op":"pendingFriend","cursor":null,"cursor":"other"}`,
 		`{"op":"pendingFriend","cursor":123}`,
+		`{"op":"issueFriendCode","codeId":"a","recipientId":"foreign"}`,
+		`{"op":"issueFriendCode","codeId":"a","friendCode":"chosen"}`,
+		`{"op":"issueFriendCode"}`,
 	} {
 		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); err == nil {
 			t.Fatalf("accepted malformed operation %s", body)

@@ -12,8 +12,9 @@ import (
 var errRelayFriendRequestAlreadyReserved = errors.New("friend request already reserved")
 
 type relayFriendRequestPolicy struct {
-	limits relaypolicy.FriendRequestQueueLimits
-	maxTTL time.Duration
+	issuance *relaypolicy.FriendCodeLimits
+	limits   relaypolicy.FriendRequestQueueLimits
+	maxTTL   time.Duration
 }
 
 type relayFriendRequestSubmission struct {

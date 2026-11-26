@@ -70,10 +70,14 @@ async function main() {
       recipientId: fixture.recipient.expected.profileId, recipientDeviceId: fixture.recipient.expected.deviceId,
       envelopeId, expiresAtMs, ciphertext
     };
-    if (fixture.friendCode) {
+    if (fixture.foreign) {
       const foreign = await open(fixture.foreign);
+      const codeId = 'f'.repeat(64);
+      const issued = await recipient.issueFriendCode(codeId);
+      assert(issued.expiresAtMs > expiresAtMs);
+      await assert.rejects(sibling.issueFriendCode(codeId), deny);
       const first = { recipientId: submission.recipientId, requestId: envelopeId,
-        friendCode: fixture.friendCode, expiresAtMs, ciphertext };
+        friendCode: issued.friendCode, expiresAtMs, ciphertext };
       const target = { senderId: key.senderId, requestId: envelopeId };
       const empty = { items: [], nextCursor: null };
       assert.deepEqual(await recipient.pendingFriendRequests(), empty);
@@ -97,6 +101,8 @@ async function main() {
       assert.deepEqual(await recipient.fetchFriendRequest(target), { ciphertext, expiresAtMs });
       // The current request queue is profile-addressed, unlike the DM mailbox.
       assert.deepEqual(await sibling.fetchFriendRequest(target), { ciphertext, expiresAtMs });
+      await assert.rejects(recipient.issueFriendCode('9'.repeat(64)), deny);
+      await assert.rejects(recipient.pendingFriendRequests(), deny);
       return;
     }
     const { profileId, deviceId, rosterHead } = fixture.sender.expected;

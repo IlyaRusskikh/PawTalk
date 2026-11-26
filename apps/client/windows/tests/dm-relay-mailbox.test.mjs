@@ -206,6 +206,7 @@ test('friend request scope, target, and bearer validation precede any network se
   const outbound = await sender.open();
   await assert.rejects(outbound.fetchFriendRequest(friendReference), denied);
   await assert.rejects(outbound.pendingFriendRequests(), denied);
+  await assert.rejects(outbound.issueFriendCode(hexId('9')), denied);
   for (const input of [
     { ...friendRequest, friendCode: 'A'.repeat(42) + 'B' },
     { ...friendRequest, recipientId: sender.expected.profileId },
@@ -219,7 +220,55 @@ test('friend request scope, target, and bearer validation precede any network se
   await assert.rejects(inbound.fetchFriendRequest({ ...friendReference, senderId: receiver.expected.profileId }), invalid);
   await assert.rejects(inbound.pendingFriendRequests('invalid'), invalid);
   await assert.rejects(inbound.pendingFriendRequests(null, { beforeSend: true }), invalid);
+  await assert.rejects(inbound.issueFriendCode(hexId('A')), invalid);
+  await assert.rejects(inbound.issueFriendCode(hexId('9'), { beforeSend: true }), invalid);
+  await assert.rejects(inbound.issueFriendCode(hexId('9'), { signal: AbortSignal.abort() }), closed);
   assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('friend code issuance sends only the attempt ID on the authenticated connection', async t => {
+  const codeId = hexId('9');
+  const issued = { friendCode: friendRequest.friendCode, expiresAtMs: friendRequest.expiresAtMs };
+  let attempts = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'issueFriendCode') return false;
+    if (++attempts === 1) reply(response, 403, { error: 'denied' });
+    else reply(response, 200, issued);
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.issueFriendCode(hexId('8')), denied);
+  await assert.rejects(mailbox.issueFriendCode(codeId, {
+    beforeSend() { throw new Error('local guard stopped issuance'); },
+  }), /local guard stopped issuance/);
+  assert.deepEqual(await mailbox.issueFriendCode(codeId), issued);
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'issueFriendCode', codeId: hexId('8') },
+    { op: 'issueFriendCode', codeId },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('friend code issuance rejects malformed sensitive replies without exposing the code', async t => {
+  const issued = { friendCode: friendRequest.friendCode, expiresAtMs: friendRequest.expiresAtMs };
+  for (const responseBody of [
+    { ...issued, friendCode: 'A'.repeat(42) + 'B' },
+    { ...issued, friendCode: issued.friendCode + '=' },
+    { ...issued, expiresAtMs: 0 },
+    { ...issued, expiresAtMs: Number.MAX_SAFE_INTEGER + 1 },
+    { ...issued, codeId: hexId('9') },
+  ]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      if (input.op !== 'issueFriendCode') return false;
+      reply(response, 200, responseBody);
+      return true;
+    }, undefined, { scopes: 2 });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.issueFriendCode(hexId('9')), {
+      ...protocol, message: 'Relay mailbox protocol',
+    });
+    await assert.rejects(mailbox.issueFriendCode(hexId('9')), closed);
+  }
 });
 
 test('pending friend requests use one authenticated connection and follow an empty continuation', async t => {
