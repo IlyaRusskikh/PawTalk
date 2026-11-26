@@ -137,6 +137,13 @@ func (fixture relayResetTestFixture) seedPreKeyClaim(ctx context.Context, tx *sq
 		RequesterID: senderID, RequestID: requestID, RecipientID: fixture.claim.ProfileID,
 		RecipientDeviceID: fixture.claim.DeviceID, RequireAddress: true,
 	}, "issuer-grant", sha256.Sum256(ciphertext))
+	if err != nil {
+		return err
+	}
+	_, _, err = relaypolicy.ReserveFriendResolution(ctx, tx, fixture.scope, fixture.now,
+		relaypolicy.FriendRequestInboxKey{RequesterID: senderID, RequestID: requestID},
+		relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64, MaxReservedBytes: 256, MaxReservations: 3},
+		fixture.now.Add(time.Minute), []byte("fixture-only response ciphertext"))
 	return err
 }
 
@@ -152,6 +159,7 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 		{relaypolicy.SignalPreKeyPublicationTable, 1}, {relaypolicy.SignalPreKeyClaimTable, 1},
 		{relaypolicy.FriendRequestAddressTable, 1}, {relaypolicy.FriendRequestSettlementTable, 1},
 		{relaypolicy.FriendRequestSenderRosterTable, 1},
+		{relaypolicy.FriendResolutionTable, 1},
 		{relayRosterHistoryTable, 1},
 	} {
 		if !retained {
@@ -215,6 +223,19 @@ func TestRelayResetClearsOnlyOldGenerationAndDoesNotTrustOldDigest(t *testing.T)
 	ctx := t.Context()
 	var version int
 	if err := fixture.store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	// Response reservation metadata participates in the host digest even
+	// though physical broker state can be reconciled without a host write.
+	if _, err := fixture.store.db.ExecContext(ctx, "UPDATE relay_friend_resolutions SET broker_sequence=43"); err != nil {
+		t.Fatal(err)
+	}
+	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, old, nil)
+	if _, err := fixture.store.db.ExecContext(ctx, "UPDATE relay_friend_resolutions SET ciphertext_bytes=ciphertext_bytes+1"); err != nil {
+		t.Fatal(err)
+	}
+	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)
+	if _, err := fixture.store.db.ExecContext(ctx, "UPDATE relay_friend_resolutions SET ciphertext_bytes=ciphertext_bytes-1"); err != nil {
 		t.Fatal(err)
 	}
 	// A historical verification timestamp is covered by the authority digest.

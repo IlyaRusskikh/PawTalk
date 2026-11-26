@@ -8,10 +8,19 @@ import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
-const { openRelayMailbox, readAuthenticatedFriendRequestRoute } = require('../electron/dm-relay-mailbox.cjs');
+const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
+  require('../electron/dm-relay-mailbox.cjs');
 const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
+const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
+const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
+const { stageFirstContactResolution } = require('../electron/friends-first-contact-resolution-send.cjs');
+const { saveFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
+const { preparePrivateFriendResolution } = require('../electron/friends-request-proof.cjs');
+const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
+const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 
 const hexId = digit => digit.repeat(64);
 const bytes = Buffer.from([0, 0x80, 0xff, 0x0a]);
@@ -49,7 +58,8 @@ function fixtureCertificate() {
     + '\n-----END CERTIFICATE-----\n', fingerprint: createHash('sha256').update(certificate).digest('hex') };
 }
 
-async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true) {
+async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
+  friendResolution = false) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -91,7 +101,10 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
         case 'finish':
           assert.equal(request.headers.authorization, undefined);
           assert.deepEqual(input, { op: 'finish', nonce, signature });
-          reply(response, 200, { credential: token }, rosterChain ? { 'PawTalk-Friend-Roster-Chain': '1' } : {});
+          reply(response, 200, { credential: token }, {
+            ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
+            ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
+          });
           break;
         default:
           assert.equal(request.headers.authorization === 'Bearer ' + token, true);
@@ -136,13 +149,13 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
         assert.deepEqual(input.challenge, challenge);
         return { nonce, signature };
       }, async openTLS(selectedOrigin, _fingerprint, { signal }) {
-        assert.equal(selectedOrigin, origin);
+        assert.equal(selectedOrigin, options.origin ?? origin);
         tlsOpened++;
         const socket = tls.connect({ host: '127.0.0.1', port: server.address().port, rejectUnauthorized: false,
           minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', signal });
         injectedSocket = socket;
         await once(socket, 'secureConnect');
-        return { socket, origin };
+        return { socket, origin: selectedOrigin };
       }, ...options });
     },
   };
@@ -444,6 +457,229 @@ test('older Relays omit chain support and keep the existing session usable', asy
   await assert.rejects(mailbox.fetchFriendRequestRosterChain(friendRosterRange), denied);
   assert.deepEqual(await mailbox.pendingFriendRequests(null), { items: [], nextCursor: null });
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'pendingFriend']);
+});
+
+test('response protocol uses the scoped roles on the existing authenticated socket', async t => {
+  const submit = { requesterId: hexId('d'), requestId: hexId('b'), expiresAtMs: destination.expiresAtMs, ciphertext: bytes };
+  const reference = { requestId: submit.requestId };
+  const acknowledgement = { ...reference, digest };
+  const responder = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'submitFriendResolution', ...submit, ciphertext: bytes.toString('base64') });
+    reply(response, 200, { sequence: '17', expiresAtMs: submit.expiresAtMs - 1 });
+    return true;
+  }, undefined, { scopes: 2 }, true, true);
+  const sender = await responder.open();
+  assert.equal(sender.supportsFriendResolution, true);
+  const scoped = { profileId: responder.expected.profileId, deviceId: responder.expected.deviceId };
+  assert.equal(readAuthenticatedFriendResolutionRoute(sender, scoped, 'send').origin, responder.origin);
+  assert.throws(() => readAuthenticatedFriendResolutionRoute(sender, scoped, 'receive'), denied);
+  assert.throws(() => readAuthenticatedFriendResolutionRoute(sender, { ...scoped, deviceId: hexId('f') }, 'send'), denied);
+  await assert.rejects(sender.submitFriendResolution({ ...submit, requesterId: scoped.profileId }), invalid);
+  await assert.rejects(sender.submitFriendResolution({ ...submit, extra: 'wire fields are exact' }), invalid);
+  await assert.rejects(sender.fetchFriendResolution(reference), denied);
+  await assert.rejects(sender.acknowledgeFriendResolution(acknowledgement), denied);
+  assert.deepEqual(await sender.submitFriendResolution(submit, { withSend(start) { start(); } }),
+    { sequence: '17', expiresAtMs: submit.expiresAtMs - 1 });
+
+  const requester = await fixture(t, (input, response, reply) => {
+    if (input.op === 'fetchFriendResolution') {
+      assert.deepEqual(input, { op: 'fetchFriendResolution', ...reference });
+      reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs: submit.expiresAtMs - 1 });
+    } else {
+      assert.deepEqual(input, { op: 'acknowledgeFriendResolution', ...acknowledgement });
+      reply(response, 200, { ok: true });
+    }
+    return true;
+  }, undefined, { scopes: 1 }, true, true);
+  const receiver = await requester.open();
+  assert.equal(readAuthenticatedFriendResolutionRoute(receiver, requester.expected, 'receive').origin, requester.origin);
+  await assert.rejects(receiver.submitFriendResolution(submit), denied);
+  await assert.rejects(receiver.fetchFriendResolution({ ...reference, peerDeviceId: hexId('c') }), invalid);
+  await assert.rejects(receiver.acknowledgeFriendResolution({ ...acknowledgement, digest: 'bad' }), invalid);
+  assert.deepEqual(await receiver.fetchFriendResolution(reference),
+    { ciphertext: bytes, expiresAtMs: submit.expiresAtMs - 1 });
+  await receiver.acknowledgeFriendResolution(acknowledgement);
+  assert.equal(responder.counts().connects, 1);
+  assert.equal(requester.counts().connects, 1);
+});
+
+test('a relay without response capability leaves the existing request session usable', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'pendingFriend', cursor: null });
+    reply(response, 200, { items: [], nextCursor: null });
+    return true;
+  }, undefined, { scopes: 3 });
+  const mailbox = await relay.open();
+  const requestId = hexId('a');
+  assert.equal(mailbox.supportsFriendResolution, false);
+  await assert.rejects(mailbox.submitFriendResolution({ requesterId: hexId('c'), requestId, expiresAtMs: destination.expiresAtMs,
+    ciphertext: bytes }), denied);
+  await assert.rejects(mailbox.fetchFriendResolution({ requestId }), denied);
+  await assert.rejects(mailbox.acknowledgeFriendResolution({ requestId, digest }), denied);
+  assert.deepEqual(await mailbox.pendingFriendRequests(), { items: [], nextCursor: null });
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'pendingFriend']);
+});
+
+function resolutionProfile(deviceId) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const root = publicKey.export({ format: 'jwk' }).x;
+  return { root, privateKey, profileId: friendsProfileIdForRoot(root), deviceId, registrationId: 15 };
+}
+
+function resolutionStorage(t, localProfileId) {
+  const persisted = new Map();
+  let working;
+  const storage = new DMTransactionalState({
+    begin() { working = new Map(persisted); },
+    commit() {
+      persisted.clear();
+      for (const [key, value] of working) persisted.set(key, value);
+      working = undefined;
+    },
+    rollback() { working = undefined; },
+    get(key) { return working.has(key) ? Buffer.from(working.get(key)) : null; },
+    put(key, value, insertOnly) {
+      if (insertOnly && working.has(key)) throw new Error('duplicate fixture key');
+      working.set(key, Buffer.from(value));
+    },
+    remove(key) { working.delete(key); },
+    close() {},
+  }, localProfileId);
+  t.after(() => storage.close());
+  return storage;
+}
+
+async function seedResolution(t, local, peer, route, direction, nowMs, requestId) {
+  const expiresAtMs = nowMs + 60_000;
+  const locator = { direction, localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId,
+    peerDeviceId: peer.deviceId, requestId, requestDigest: hexId('9'), expiresAtMs, peerRoot: peer.root,
+    peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'), route };
+  const outgoing = direction === 'outgoing';
+  const request = { requestId, requestDigest: locator.requestDigest, senderProfileId: outgoing ? local.profileId : peer.profileId,
+    recipientProfileId: outgoing ? peer.profileId : local.profileId, issuedAtMs: nowMs - 2000, expiresAtMs, status: 'pending' };
+  const pair = { peerRoot: peer.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: peer.profileId,
+    blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: request.issuedAtMs, friendSinceMs: null, requests: [request] } };
+  const storage = resolutionStorage(t, local.profileId);
+  const pairs = new FriendsPairStore({ storage, localProfileId: local.profileId });
+  await storage.transaction(async tx => {
+    assert.equal(await saveFirstContactReturnFromTransaction(tx, locator), true);
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, local.profileId, peer.profileId, null, pair), true);
+  });
+  return { request, locator, storage, pairs };
+}
+
+test('response transport commits a signed result before ACK and retries after socket loss without fetching again', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const encodedCiphertext = bytes.toString('base64');
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 30_000;
+  let fetches = 0;
+  let acks = 0;
+  const relay = await fixture(t, async (input, response, reply) => {
+    if (input.op === 'fetchFriendResolution') {
+      fetches++;
+      assert.deepEqual(input, { op: 'fetchFriendResolution', requestId });
+      reply(response, 200, { ciphertext: encodedCiphertext, expiresAtMs });
+    } else {
+      assert.deepEqual(input, { op: 'acknowledgeFriendResolution', requestId, digest });
+      const saved = await pairs.readPair(local.profileId, peer.profileId);
+      assert.equal(saved.pair.requests[0].status, 'accepted');
+      assert.deepEqual(await storage.transaction(tx => tx.getState('response-test', 'ratchet')), Buffer.of(1));
+      if (++acks === 1) response.destroy();
+      else reply(response, 200, { ok: true });
+    }
+    return true;
+  }, undefined, { scopes: 1, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  const origin = 'https://relay.pawtalk.net';
+  const mailbox = await relay.open({ origin });
+  const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'receive');
+  const { request, locator, storage, pairs } = await seedResolution(t, local, peer, route, 'outgoing', nowMs, requestId);
+  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: peer.profileId,
+    actorRoot: peer.root, issuedAtMs: nowMs - 1000 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, peer.privateKey).toString('base64url') };
+  let opened = 0;
+  let held = false;
+  let authorized = true;
+  const worker = connection => createFirstContactResolutionTransport({ storage, mailbox: connection, local, localRoot: local.root,
+    now: () => nowMs, policy: 'community-members', maximumRequests: 8,
+    authorizePending: actual => held && actual.requestDigest === request.requestDigest,
+    async withCurrent(expected, callback) {
+      assert.deepEqual(expected, locator);
+      assert.equal(held, false);
+      held = true;
+      try { return await callback(); } finally { held = false; }
+    },
+    requireCurrent(expected) { assert.deepEqual(expected, locator); return held && authorized; },
+    async openPacket({ tx, address: packet, ciphertext, peerSignalPublicKey }) {
+      assert.equal(held, true);
+      assert.equal(packet.senderDeviceId, peer.deviceId);
+      assert.equal(packet.recipientDeviceId, local.deviceId);
+      assert.equal(peerSignalPublicKey, locator.peerSignalPublicKey);
+      assert.deepEqual(ciphertext, bytes);
+      opened++;
+      await tx.insertState('response-test', 'ratchet', Buffer.of(1));
+      return encodeFirstContactResolutionPacket(proof);
+    } });
+  const selection = { peerProfileId: peer.profileId, requestId };
+  assert.deepEqual(await worker(mailbox).receive(selection), { status: 'committed', decision: 'friends', acknowledged: false });
+  const reconnected = await relay.open({ origin });
+  authorized = false;
+  assert.deepEqual(await worker(reconnected).receive(selection), { status: 'authority-expired' });
+  authorized = true;
+  assert.deepEqual(await worker(reconnected).receive(selection), { status: 'duplicate', acknowledged: true });
+  assert.equal(fetches, 1);
+  assert.equal(opened, 1);
+  assert.equal(acks, 2);
+  const alternate = await relay.open({ origin: 'https://other.pawtalk.net' });
+  assert.deepEqual(await worker(alternate).receive(selection), { status: 'route-unavailable' });
+  assert.equal(acks, 2);
+});
+
+test('response transport resends exactly the already sealed packet', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const nowMs = 1_800_000_000_000;
+  let submissions = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'submitFriendResolution', requestId, requesterId: peer.profileId,
+      ciphertext: bytes.toString('base64'), expiresAtMs: nowMs + 60_000 });
+    if (++submissions === 1) response.destroy();
+    else reply(response, 200, { sequence: '8', expiresAtMs: nowMs + 50_000 });
+    return true;
+  }, undefined, { scopes: 2, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
+  const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
+  const { request, storage } = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId);
+  const selection = { peerProfileId: peer.profileId, requestId };
+  let encrypted = 0;
+  const staged = await stageFirstContactResolution({ storage, local, localRoot: local.root, ...selection, kind: 'accept',
+    expectedPairRevision: 1, authorityExpiresAtMs: nowMs + 45_000, requireCurrent: () => true,
+    authorizePending: actual => actual.requestDigest === request.requestDigest, policy: 'community-members', maximumRequests: 8,
+    now: () => nowMs,
+    issueResolution({ issuedAtMs, kind }) {
+      const prepared = preparePrivateFriendResolution({ request, kind, actorProfileId: local.profileId, actorRoot: local.root, issuedAtMs });
+      return { status: 'issued-resolution', proof: { ...prepared.proof,
+        signature: sign(null, prepared.frame, local.privateKey).toString('base64url') } };
+    },
+    api: { CiphertextMessageType: { Whisper: bytes[0] }, PublicKey: { deserialize: raw => ({ serialize: () => raw }) } },
+    bindSignal: () => () => ({ encryptMessage() { encrypted++; return bytes; } }),
+  });
+  assert.deepEqual(staged, { status: 'staged', envelopeId: requestId });
+  let authorized = true;
+  const worker = connection => createFirstContactResolutionTransport({ storage, mailbox: connection, local,
+    now: () => nowMs, requireCurrent: () => authorized, withCurrent: (_locator, callback) => callback() });
+  const accepted = { status: 'relay-accepted', sequence: '8', expiresAtMs: nowMs + 50_000 };
+  assert.deepEqual(await worker(mailbox).submit(selection), { status: 'retry' });
+  const reconnected = await relay.open({ origin: route.origin });
+  authorized = false;
+  assert.deepEqual(await worker(reconnected).submit(selection), { status: 'authority-expired' });
+  authorized = true;
+  assert.deepEqual(await worker(reconnected).submit(selection), accepted);
+  assert.equal(submissions, 2);
+  assert.equal(encrypted, 1);
 });
 
 test('an authenticated receive mailbox exports only its own pinned route', async t => {

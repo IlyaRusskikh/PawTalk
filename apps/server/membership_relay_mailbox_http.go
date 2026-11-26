@@ -60,6 +60,7 @@ type relayMailboxHTTPRequest struct {
 	knownHead                            string
 	preKeyProof                          json.RawMessage
 	requestID, friendCode, codeID        string
+	requesterID                          string
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -72,6 +73,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
+		"requesterId": &request.requesterID,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -113,6 +115,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			"expiresAtMs", "ciphertext", "rosterHead", "signalPublicKey", "signature"}
 	case "acknowledgeFriend":
 		expected = []string{"senderId", "requestId", "digest"}
+	case "submitFriendResolution":
+		expected = []string{"requesterId", "requestId", "expiresAtMs", "ciphertext"}
+	case "fetchFriendResolution":
+		expected = []string{"requestId"}
+	case "acknowledgeFriendResolution":
+		expected = []string{"requestId", "digest"}
 	case "fetchFriend", "getFriendIdentity":
 		expected = []string{"senderId", "requestId"}
 	case "getFriendRosterChain":
@@ -219,6 +227,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		written = true
 		if request.op == "finish" && handler.mailbox.friendRequests != nil && handler.mailbox.signalPreKeys != nil {
 			w.Header().Set("PawTalk-Friend-Roster-Chain", "1")
+		}
+		if request.op == "finish" && handler.mailbox.friendResolutionEnabled() {
+			w.Header().Set("PawTalk-Friend-Resolution", "1")
 		}
 		return writeRelayMailboxHTTP(w, http.StatusOK, value)
 	}
@@ -363,6 +374,45 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return errRelaySessionDenied
 		}
 		return mailbox.acknowledgeFriendRequest(ctx, binding, credential, request.senderID, request.requestID, digest,
+			func(handoff context.Context) error {
+				return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
+			})
+	}
+	if request.op == "submitFriendResolution" {
+		ciphertext, err := decodeRelayMailboxCiphertext(request.ciphertext)
+		if err != nil {
+			return err
+		}
+		key := relaypolicy.FriendRequestInboxKey{RequesterID: request.requesterID, RequestID: request.requestID}
+		accepted, err := mailbox.submitFriendResolution(ctx, binding, credential, key, time.UnixMilli(request.expiresAtMS), ciphertext)
+		if err != nil {
+			return err
+		}
+		return reply(struct {
+			Sequence    string `json:"sequence"`
+			ExpiresAtMS int64  `json:"expiresAtMs"`
+		}{Sequence: strconv.FormatUint(accepted.Sequence, 10), ExpiresAtMS: accepted.ExpiresAt.UnixMilli()})
+	}
+	if request.op == "fetchFriendResolution" {
+		return mailbox.fetchFriendResolution(ctx, binding, credential, request.requestID,
+			func(handoff context.Context, ciphertext []byte, expires time.Time) error {
+				if len(ciphertext) == 0 || len(ciphertext) > relayMailboxCiphertextLimit {
+					return errRelaySessionDenied
+				}
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(relayMailboxCiphertextReply{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
+				})
+			})
+	}
+	if request.op == "acknowledgeFriendResolution" {
+		if !validHexID(request.digest, 64) {
+			return errRelaySessionDenied
+		}
+		var digest [32]byte
+		if _, err := hex.Decode(digest[:], []byte(request.digest)); err != nil {
+			return errRelaySessionDenied
+		}
+		return mailbox.acknowledgeFriendResolution(ctx, binding, credential, request.requestID, digest,
 			func(handoff context.Context) error {
 				return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
 			})

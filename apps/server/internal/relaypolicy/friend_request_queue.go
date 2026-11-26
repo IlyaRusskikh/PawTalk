@@ -117,25 +117,11 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	if retainedLimit <= 0 {
 		return FriendRequestAdmission{}, ErrFriendCodeUnavailable
 	}
-	hasSettlements, err := friendRequestTrackingTablePresent(ctx, tx, FriendRequestSettlementTable)
+	queue, err := friendRequestActiveQueueCTE(ctx, tx)
 	if err != nil {
 		return FriendRequestAdmission{}, err
 	}
-	var releaseFilter string
-	if hasSettlements {
-		releaseFilter = ` AND NOT EXISTS (
-			SELECT 1 FROM main.relay_friend_request_settlements AS s
-			WHERE s.relay_id=r.relay_id AND s.generation_id=r.generation_id
-			  AND s.requester_id=r.requester_id AND s.request_id=r.request_id AND s.released=1
-		)`
-	}
-	result, err := tx.ExecContext(ctx, `
-		WITH retained AS (
-			SELECT * FROM main.relay_friend_request_reservations
-			WHERE relay_id=:relay AND generation_id=:generation
-		), active AS (
-			SELECT r.ciphertext_bytes FROM retained AS r WHERE 1=1`+releaseFilter+`
-		)
+	result, err := tx.ExecContext(ctx, queue+`
 		INSERT INTO main.relay_friend_request_reservations
 			(relay_id, generation_id, requester_id, request_id, recipient_id, ciphertext_bytes)
 		SELECT :relay, :generation, :requester, :request, :recipient, :size
@@ -163,4 +149,35 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 		}
 	}
 	return admission, nil
+}
+
+func friendRequestActiveQueueCTE(ctx context.Context, tx *sql.Tx) (string, error) {
+	hasSettlements, err := friendRequestTrackingTablePresent(ctx, tx, FriendRequestSettlementTable)
+	if err != nil {
+		return "", err
+	}
+	var releaseFilter string
+	if hasSettlements {
+		releaseFilter = ` AND NOT EXISTS (
+			SELECT 1 FROM main.relay_friend_request_settlements AS s
+			WHERE s.relay_id=r.relay_id AND s.generation_id=r.generation_id
+			  AND s.requester_id=r.requester_id AND s.request_id=r.request_id AND s.released=1
+		)`
+	}
+	hasResolutions, err := friendRequestTrackingTablePresent(ctx, tx, FriendResolutionTable)
+	if err != nil {
+		return "", err
+	}
+	var resolutions string
+	if hasResolutions {
+		resolutions = ` UNION ALL SELECT ciphertext_bytes FROM main.relay_friend_resolutions
+			WHERE relay_id=:relay AND generation_id=:generation AND released=0`
+	}
+	return `
+		WITH retained AS (
+			SELECT * FROM main.relay_friend_request_reservations
+			WHERE relay_id=:relay AND generation_id=:generation
+		), active AS (
+			SELECT r.ciphertext_bytes FROM retained AS r WHERE 1=1` + releaseFilter + resolutions + `
+		)`, nil
 }

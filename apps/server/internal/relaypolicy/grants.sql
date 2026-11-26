@@ -147,6 +147,27 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_settlements (
         REFERENCES relay_friend_request_addresses(relay_id, generation_id, requester_id, request_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_friend_resolutions (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    ciphertext_bytes INTEGER NOT NULL CHECK (ciphertext_bytes > 0),
+    ciphertext_digest BLOB NOT NULL CHECK (length(ciphertext_digest) = 32),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    broker_sequence INTEGER NOT NULL DEFAULT 0 CHECK (broker_sequence >= 0),
+    acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0, 1)),
+    released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
+    CHECK (acknowledged = 0 OR broker_sequence > 0),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
+        REFERENCES relay_friend_request_addresses(relay_id, generation_id, requester_id, request_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS relay_friend_resolution_cleanup
+    ON relay_friend_resolutions(relay_id, generation_id, acknowledged, expires_at_ms)
+    WHERE released = 0;
+
 CREATE TABLE IF NOT EXISTS relay_session_rosters (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

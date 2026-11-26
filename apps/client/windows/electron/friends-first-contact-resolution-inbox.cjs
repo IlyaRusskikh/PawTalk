@@ -49,10 +49,10 @@ function readPacket(plaintext) {
   }
 }
 
-function validScope({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId, expiresAtMs }) {
+function validScope({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId }) {
   // There is one reverse envelope per original request in this namespace.
   return [localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId].every(isId) &&
-    envelopeId === requestId && localProfileId !== peerProfileId && isTime(expiresAtMs);
+    envelopeId === requestId && localProfileId !== peerProfileId;
 }
 
 function receiptKey({ localProfileId, peerProfileId, requestId }) {
@@ -109,7 +109,7 @@ async function commitFirstContactResolutionPacket({
 }) {
   const routeDigest = exactRouteDigest(route);
   const scope = { localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId, expiresAtMs, routeDigest };
-  if (!routeDigest || !validScope(scope) || friendsProfileIdForRoot(localRoot) !== localProfileId || !Buffer.isBuffer(ciphertext) ||
+  if (!routeDigest || !validScope(scope) || !isTime(expiresAtMs) || friendsProfileIdForRoot(localRoot) !== localProfileId || !Buffer.isBuffer(ciphertext) ||
       ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes || typeof openPacket !== 'function' ||
       typeof requireCurrent !== 'function' || typeof now !== 'function') return { status: 'invalid-packet' };
 
@@ -189,12 +189,17 @@ async function commitFirstContactResolutionPacket({
 async function loadFirstContactResolutionReceipt({ storage, route, now = Date.now, ...input }) {
   const routeDigest = exactRouteDigest(route);
   const scope = { ...input, routeDigest };
-  if (!routeDigest || !validScope(scope)) return null;
+  const { expiresAtMs } = scope;
+  if (!routeDigest || !validScope(scope) || (expiresAtMs !== undefined && !isTime(expiresAtMs))) return null;
   return storage.transaction(async tx => {
     const at = now();
-    if (!isTime(at) || at >= scope.expiresAtMs) return null;
+    if (!isTime(at)) return null;
     const receipt = readReceipt(await tx.getState(namespace, receiptKey(scope)));
-    return sameReceiptScope(receipt, scope) ? { digest: receipt.digest } : null;
+    if (!receipt || at >= receipt.expiresAtMs ||
+        !sameReceiptScope(receipt, { ...scope, expiresAtMs: expiresAtMs ?? receipt.expiresAtMs })) return null;
+    // If the relay has already settled the response, fetch can no longer
+    // recover its accepted expiry. Only the protected exact receipt can.
+    return expiresAtMs === undefined ? { digest: receipt.digest, expiresAtMs: receipt.expiresAtMs } : { digest: receipt.digest };
   });
 }
 

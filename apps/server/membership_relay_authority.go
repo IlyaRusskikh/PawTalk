@@ -164,6 +164,19 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendResolutionTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"friend-resolutions", `
+			SELECT json_array(requester_id,request_id,ciphertext_bytes,hex(ciphertext_digest),expires_at_ms)
+			FROM main.relay_friend_resolutions WHERE relay_id=? AND generation_id=?
+			ORDER BY requester_id,request_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendRequestSenderRosterTable)
 	if err != nil {
 		return "", err
