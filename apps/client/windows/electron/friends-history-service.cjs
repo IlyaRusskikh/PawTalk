@@ -9,15 +9,35 @@ const pageSize = 25;
 // Pair snapshots can be up to 1 MiB each. Keep directory decode work bounded separately.
 const directoryScanSize = 12;
 const maxCursors = 128;
+const lastConversationNamespace = 'friends-last-conversation';
+const lastConversationVersion = 1;
+const friendSinceOffset = 1 + 32;
+const lastConversationSize = friendSinceOffset + 8;
 
 function readRequest(request, operation) {
-  const addressed = operation === 'read';
+  const addressed = operation === 'read' || operation === 'conversation';
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
       Object.keys(request).some(key => key !== 'cursor' && (!addressed || key !== 'peerId'))) return null;
   if (addressed && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
   const cursor = request.cursor === undefined ? null : request.cursor;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
   return { peerId: addressed ? request.peerId : null, cursor };
+}
+
+function readLastConversation(record) {
+  if (!Buffer.isBuffer(record) || record.length !== lastConversationSize ||
+      record[0] !== lastConversationVersion) return null;
+  const friendSinceMs = Number(record.readBigUInt64BE(friendSinceOffset));
+  if (!Number.isSafeInteger(friendSinceMs) || friendSinceMs <= 0) return null;
+  return { peerId: record.toString('hex', 1, friendSinceOffset), friendSinceMs };
+}
+
+function encodeLastConversation(peerId, friendSinceMs) {
+  const record = Buffer.alloc(lastConversationSize);
+  record[0] = lastConversationVersion;
+  record.write(peerId, 1, 32, 'hex');
+  record.writeBigUInt64BE(BigInt(friendSinceMs), friendSinceOffset);
+  return record;
 }
 
 function projectPage(page) {
@@ -102,6 +122,37 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return { status: ended || failed ? 'unavailable' : 'locked' };
   }
 
+  function readConfirmedConversation(store, options, request, seek, epoch, resume) {
+    const { profileId } = options;
+    const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+    return store.transaction(async tx => {
+      if (!allowed(epoch)) return { status: 'locked' };
+      const selection = resume ? readLastConversation(await tx.getState(lastConversationNamespace, profileId)) : request;
+      if (!selection || selection.peerId === profileId) return { status: resume ? 'none' : 'invalid-request' };
+      if (!allowed(epoch)) return { status: 'locked' };
+
+      const { peerId } = selection;
+      const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
+      const readAt = now();
+      if (!Number.isSafeInteger(readAt) || readAt <= 0) throw new Error('Invalid Friends clock');
+      const pair = snapshot?.pair;
+      if (!pair || pair.blocked || pair.friendSinceMs === null || pair.changedAtMs > readAt ||
+          (resume && selection.friendSinceMs !== pair.friendSinceMs)) return { status: 'none' };
+      const { friendSinceMs } = pair;
+      if (seek && seek.friendSinceMs !== friendSinceMs) return { status: 'invalid-request' };
+      if (!allowed(epoch)) return { status: 'locked' };
+      const { payload, cursor } = projectPage(await tx.readIncomingHistory({ ...options, peerId }));
+      if (!allowed(epoch)) return { status: 'locked' };
+      if (!resume && !seek) {
+        const confirmed = await readIdentity();
+        if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
+        await tx.putState(lastConversationNamespace, profileId, encodeLastConversation(peerId, friendSinceMs));
+        if (!allowed(epoch)) throw new Error('Friends conversation selection revoked');
+      }
+      return { payload: { peerId, ...payload }, cursor, friendSinceMs };
+    });
+  }
+
   async function readPage(request, epoch, operation) {
     try {
       await closure;
@@ -149,28 +200,42 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (operation === 'initialize') return { status: 'initialized' };
       const directory = operation === 'friends' || operation === 'requests';
+      const resume = operation === 'resume';
+      const conversation = operation === 'conversation' || resume;
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
-      const page = directory
-        ? await new FriendsPairStore({ storage: current.store, localProfileId: profileId })
-          .listDirectory({ ...options, kind: operation, nowMs: readAt })
-        : operation === 'list'
-          ? await current.store.listIncomingConversations(options)
-          : await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
+      let page;
+      if (conversation) {
+        page = await readConfirmedConversation(current.store, options, request, seek, epoch, resume);
+      } else if (directory) {
+        const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
+        page = await pairs.listDirectory({ ...options, kind: operation, nowMs: readAt });
+      } else if (operation === 'list') {
+        page = await current.store.listIncomingConversations(options);
+      } else {
+        page = await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
+      }
       if (!allowed(epoch)) return revokedStatus();
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
+      if (conversation && page.status) return page.status === 'locked' ? revokedStatus() : page;
       const replyAt = directory ? now() : null;
       if (directory && (!Number.isSafeInteger(replyAt) || replyAt < readAt)) return { status: 'unavailable' };
-      const projection = directory
-        ? { payload: { rows: operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt) : page.rows },
-          cursor: page.nextCursor }
-        : operation === 'list' ? projectConversations(page) : projectPage(page);
+      let projection = page;
+      if (directory) {
+        const rows = operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt) : page.rows;
+        projection = { payload: { rows }, cursor: page.nextCursor };
+      } else if (!conversation) {
+        projection = operation === 'list' ? projectConversations(page) : projectPage(page);
+      }
       const { payload, cursor } = projection;
       let nextCursor = null;
       if (cursor !== null) {
         nextCursor = randomBytes(16).toString('hex');
-        cursors.set(nextCursor, { cursor, profileId, peerId: request.peerId, operation });
+        cursors.set(nextCursor, {
+          cursor, profileId, peerId: conversation ? payload.peerId : request.peerId,
+          operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs,
+        });
         if (cursors.size > maxCursors) cursors.delete(cursors.keys().next().value);
       }
       return { status: 'ready', ...payload, nextCursor };
@@ -183,7 +248,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function read(input, operation) {
-    const request = operation === 'initialize' ? { peerId: null, cursor: null } : readRequest(input, operation);
+    const request = operation === 'initialize' || operation === 'resume'
+      ? { peerId: null, cursor: null } : readRequest(input, operation);
     if (!request) return Promise.resolve({ status: 'invalid-request' });
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
     if (active) return Promise.resolve({ status: 'busy' });
@@ -195,6 +261,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   return Object.freeze({
     read: input => read(input, 'read'),
     list: input => read(input, 'list'),
+    conversation: input => read(input, 'conversation'),
+    resumeConversation: () => read(undefined, 'resume'),
     friends: input => read(input, 'friends'),
     requests: input => read(input, 'requests'),
     initialize: () => read(undefined, 'initialize'),
@@ -214,6 +282,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
   for (const [channel, method, arity] of [
     ['friends-history-read', 'read', 1],
     ['friends-conversations-list', 'list', 1],
+    ['friends-conversation-open', 'conversation', 1],
+    ['friends-conversation-resume', 'resumeConversation', 0],
     ['friends-contacts-list', 'friends', 1],
     ['friends-requests-list', 'requests', 1],
     ['friends-storage-initialize', 'initialize', 0],
@@ -224,7 +294,9 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if ((result.status === 'ready' || result.status === 'initialized') && !mayReply()) return { status: 'locked' };
+      if ((result.status === 'ready' || result.status === 'initialized' || result.status === 'none') && !mayReply()) {
+        return { status: 'locked' };
+      }
       return result;
     });
   }

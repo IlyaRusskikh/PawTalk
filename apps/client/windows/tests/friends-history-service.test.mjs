@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import history from '../electron/friends-history-service.cjs';
+import pairs from '../electron/friends-pair-store.cjs';
+import publicIdentity from '../electron/friends-root-public.cjs';
 
 const { createFriendsHistoryService } = history;
+const { FriendsPairStore } = pairs;
+const { friendsProfileIdForRoot } = publicIdentity;
 const id = character => character.repeat(64);
 const profileId = id('a');
 const otherProfileId = id('b');
@@ -350,3 +355,160 @@ test('an older native module without directory enumeration leaves history cursor
   assert.equal(setup.openStore.mock.callCount(), 1);
   assert.equal(setup.store.close.mock.callCount(), 0);
 });
+
+function conversationFixture(t) {
+  const storageRows = new Map();
+  let owner = profileId;
+  let foreground = true;
+  const now = 100_000;
+  const page = t.mock.fn(async ({ cursor }) => ({ items: [item], nextCursor: cursor ? null : storageCursor }));
+  const store = {
+    readIncomingHistory: page,
+    async transaction(callback) {
+      const rows = new Map(storageRows);
+      const tx = {
+        readIncomingHistory: page,
+        async getState(namespace, key) { return rows.get(namespace + ':' + key) ?? null; },
+        async putState(namespace, key, value) { rows.set(namespace + ':' + key, Buffer.from(value)); },
+        async insertState(namespace, key, value) {
+          assert.equal(await this.getState(namespace, key), null);
+          await this.putState(namespace, key, value);
+        },
+      };
+      const result = await callback(tx);
+      for (const [key, value] of rows) storageRows.set(key, value);
+      return result;
+    },
+    async close() {},
+  };
+  function start() {
+    const service = createFriendsHistoryService({
+      async readIdentity() { return { profileId: owner }; },
+      async openStore() { return store; },
+      mayRead: () => foreground,
+      now: () => now,
+    });
+    t.after(() => service.close());
+    return service;
+  }
+  function peer() {
+    const root = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+    return { root, id: friendsProfileIdForRoot(root) };
+  }
+  async function setFriend(contact, friendSinceMs, blocked = false) {
+    const pairStore = new FriendsPairStore({ storage: store, localProfileId: owner });
+    const previous = await pairStore.readPair(owner, contact.id);
+    const changedAtMs = friendSinceMs ?? previous.pair.changedAtMs + 1;
+    const requests = friendSinceMs === null
+      ? previous.pair.requests.map(request => ({ ...request, status: 'closed' }))
+      : [...(previous?.pair.requests ?? []), {
+        requestId: id(previous ? 'f' : 'e'), requestDigest: id('d'),
+        issuedAtMs: friendSinceMs - 1, expiresAtMs: now + 1,
+        senderProfileId: owner, recipientProfileId: contact.id, status: 'accepted',
+      }];
+    assert.equal(await pairStore.compareAndSetPair(owner, contact.id, previous, {
+      peerRoot: contact.root, peerTrust: 'tofu',
+      pair: { localProfileId: owner, peerProfileId: contact.id, blocked, friendSinceMs, changedAtMs, requests,
+        closedThroughMs: friendSinceMs === null ? changedAtMs : previous?.pair.closedThroughMs ?? 0,
+        revision: (previous?.pair.revision ?? 0) + 1 },
+    }), true);
+  }
+  return {
+    start, peer, setFriend, page,
+    switchProfile() { owner = otherProfileId; },
+    setForeground(value) { foreground = value; },
+  };
+}
+
+test('opening or resuming a conversation does not initialize missing protected storage', async t => {
+  const setup = fixture(t, {
+    async openStore() { throw storageError('DM_STORAGE_UNINITIALIZED'); },
+  });
+  t.after(() => setup.service.close());
+  assert.deepEqual(await setup.service.conversation({ peerId }), { status: 'storage-uninitialized' });
+  assert.deepEqual(await setup.service.resumeConversation(), { status: 'storage-uninitialized' });
+  assert.equal(setup.initializeStore.mock.callCount(), 0);
+});
+
+test('the latest explicitly opened confirmed conversation is restored for its own profile after restart', async t => {
+  const setup = conversationFixture(t);
+  const alice = setup.peer();
+  const bob = setup.peer();
+  await setup.setFriend(alice, 10);
+  await setup.setFriend(bob, 20);
+  const first = setup.start();
+  assert.deepEqual(await first.resumeConversation(), { status: 'none' });
+  assert.equal(setup.page.mock.callCount(), 0);
+  const old = await first.conversation({ peerId: alice.id });
+  assert.equal(old.status, 'ready');
+  assert.equal((await first.conversation({ peerId: bob.id })).peerId, bob.id);
+  assert.equal((await first.conversation({ peerId: alice.id, cursor: old.nextCursor })).status, 'ready');
+  assert.equal((await first.read({ peerId: alice.id })).status, 'ready');
+  await first.close();
+
+  const second = setup.start();
+  const resumed = await second.resumeConversation();
+  assert.deepEqual(resumed, { status: 'ready', peerId: bob.id, items: [item], nextCursor: resumed.nextCursor });
+  assert.match(resumed.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await second.conversation({ peerId: bob.id, cursor: resumed.nextCursor }),
+    { status: 'ready', peerId: bob.id, items: [item], nextCursor: null });
+  assert.deepEqual(await second.read({ peerId: bob.id, cursor: resumed.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await second.conversation({ peerId: alice.id, cursor: resumed.nextCursor }),
+    { status: 'invalid-request' });
+  setup.switchProfile();
+  assert.deepEqual(await second.resumeConversation(), { status: 'none' });
+  assert.deepEqual(await second.conversation({ peerId: bob.id, cursor: resumed.nextCursor }),
+    { status: 'invalid-request' });
+});
+
+for (const blocked of [true, false]) {
+  test(`a ${blocked ? 'blocked' : 'removed'} contact drops out of conversation resume while history remains readable`, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 10);
+    const service = setup.start();
+    const initial = await service.conversation({ peerId: contact.id });
+    assert.equal(initial.status, 'ready');
+    await setup.setFriend(contact, null, blocked);
+    assert.deepEqual(await service.resumeConversation(), { status: 'none' });
+    assert.deepEqual(await service.conversation({ peerId: contact.id }), { status: 'none' });
+    assert.deepEqual(await service.conversation({ peerId: contact.id, cursor: initial.nextCursor }), { status: 'none' });
+    assert.equal(setup.page.mock.callCount(), 1, 'ineligible conversation must never access historical messages');
+    assert.equal((await service.read({ peerId: contact.id })).status, 'ready');
+    await setup.setFriend(contact, 20);
+    assert.deepEqual(await service.resumeConversation(), { status: 'none' });
+    assert.deepEqual(await service.conversation({ peerId: contact.id, cursor: initial.nextCursor }),
+      { status: 'invalid-request' });
+    assert.equal((await service.conversation({ peerId: contact.id })).status, 'ready');
+    assert.equal((await service.resumeConversation()).peerId, contact.id);
+  });
+}
+
+test('invalidating an open conversation during its read suppresses the page and preserves the earlier selection',
+  { timeout: 3000 }, async t => {
+    const setup = conversationFixture(t);
+    const alice = setup.peer();
+    const bob = setup.peer();
+    await setup.setFriend(alice, 10);
+    await setup.setFriend(bob, 20);
+    const service = setup.start();
+    const initial = await service.conversation({ peerId: alice.id });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    setup.page.mock.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return { items: [item], nextCursor: storageCursor };
+    });
+    const pending = service.conversation({ peerId: bob.id });
+    await entered.promise;
+    setup.setForeground(false);
+    const invalidation = service.invalidate();
+    release.resolve();
+    assert.deepEqual(await pending, { status: 'locked' });
+    await invalidation;
+    setup.setForeground(true);
+    assert.equal((await service.resumeConversation()).peerId, alice.id);
+    assert.deepEqual(await service.conversation({ peerId: alice.id, cursor: initial.nextCursor }),
+      { status: 'invalid-request' });
+  });

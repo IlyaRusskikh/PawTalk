@@ -25,6 +25,9 @@ const listCursor = 'list-page-token';
 const historyCursor = 'history-page-token';
 const lists = [];
 const reads = [];
+const contacts = [];
+const opens = [];
+const resumes = [];
 const requests = [];
 const initializations = [];
 const listeners = new Set();
@@ -199,6 +202,54 @@ async function run() {
   });
   await until(() => button('Обновить список'), 'Directory invalidation did not clear the view');
   check(!shown(secondPeer), 'An invalidated directory response appeared');
+
+  window.desktop.listFriendsContacts = cursor => deferred(contacts, [cursor]);
+  window.desktop.openFriendsConversation = (...args) => deferred(opens, args);
+  window.desktop.resumeFriendsConversation = (...args) => deferred(resumes, args);
+  function showPage(page) {
+    root.render(createElement(FriendsProfile, {
+      ...getFriendsProfileAccess(), page, onCreated() { throw new Error('Unexpected profile creation'); },
+    }));
+  }
+  const directoryPage = peer => ({ status:'ready', rows:[{ peerId:peer }], nextCursor:null });
+  showPage('friends');
+  const initialResume = await request(resumes, 0, []);
+  check(contacts.length === 0, 'Directory read competed with resume');
+  initialResume.resolve({ status:'none' });
+  (await request(contacts, 0, [null])).resolve(directoryPage(peerId));
+  await click(peerId);
+  (await request(opens, 0, [peerId, null])).resolve({ status:'ready', peerId, nextCursor:null, items:[] });
+  await until(() => shown('Сохранённых входящих сообщений пока нет.') && button('Друзья'),
+    'Confirmed contact did not open empty protected history');
+  check(document.activeElement?.textContent === 'Входящие сообщения' && !button(labels.open),
+    'Conversation did not receive heading focus or left the archive button visible');
+  await click('Друзья');
+  (await request(contacts, 1, [null])).resolve(directoryPage(peerId));
+  await until(() => button(peerId) && !shown('Входящие сообщения'), 'Back did not restore the Friends list');
+  check(resumes.length === 1, 'Returning to the list unexpectedly resumed history');
+
+  showPage('profile');
+  await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
+  showPage('friends');
+  (await request(resumes, 1, [])).resolve({ ...history('f','Synthetic resumed private message', historyCursor), peerId });
+  await until(() => shown('Synthetic resumed private message'), 'New Friends entry did not restore the latest conversation');
+  check(contacts.length === 2 && reads.length === 9, 'Resumed history started an independent directory or archive read');
+  await click(labels.more);
+  (await request(opens, 1, [peerId, historyCursor])).resolve({ ...history('e','Synthetic resumed older message'), peerId });
+  await until(() => shown('Synthetic resumed older message'), 'Resumed conversation could not page history');
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !shown('Synthetic resumed private message') && !shown('Synthetic resumed older message'),
+    'Window blur retained resumed private history');
+  check(resumes.length === 2, 'Local clear reopened private history');
+
+  showPage('profile');
+  await until(() => shown('Личный профиль PawTalk'), 'Navigation did not unmount private history');
+  showPage('friends');
+  const staleResume = await request(resumes, 2, []);
+  for (const listener of listeners) listener();
+  staleResume.resolve({ ...history('f','Synthetic late resume'), peerId });
+  await until(() => button(labels.open), 'Invalidated resume did not return to Friends');
+  check(!shown('Synthetic late resume'), 'Stale resume revealed private history');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
 }
 

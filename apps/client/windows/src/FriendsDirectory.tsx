@@ -10,7 +10,10 @@ export type FriendsDirectoryAccess = {
 type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
 
-export function FriendsDirectory({ kind, list, onClear }: FriendsDirectoryAccess & { kind: 'friends' | 'requests' }) {
+export function FriendsDirectory({ kind, list, onClear, onOpen }: FriendsDirectoryAccess & {
+  kind: 'friends' | 'requests';
+  onOpen?(peerId: string): void;
+}) {
   const [view, setView] = useState<View>({ status: 'locked' });
   const [loadingMore, setLoadingMore] = useState(false);
   const [now, setNow] = useState(Date.now);
@@ -103,7 +106,9 @@ export function FriendsDirectory({ kind, list, onClear }: FriendsDirectoryAccess
     </>}
     {view.status === 'ready' && <>
       {rows.length > 0 && <ul className="friends-directory-rows">{rows.map(row => <li key={row.peerId}>
-        <bdi dir="ltr">{row.peerId}</bdi>
+        {kind === 'friends' && onOpen
+          ? <Button type="button" disabled={loadingMore} onClick={() => onOpen(row.peerId)}><bdi dir="ltr">{row.peerId}</bdi></Button>
+          : <bdi dir="ltr">{row.peerId}</bdi>}
         {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
       </li>)}</ul>}
       {!rows.length && view.nextCursor === null && <p role="status">

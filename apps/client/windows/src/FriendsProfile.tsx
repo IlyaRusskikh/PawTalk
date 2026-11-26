@@ -30,6 +30,7 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsContactCard, inspectFriendsContactCard,
+    openFriendsConversation, resumeFriendsConversation,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
@@ -38,7 +39,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, onClear: onFriendsHistoryCleared } : undefined,
       history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
-        ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage, onClear: onFriendsHistoryCleared } : undefined,
+        ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage,
+          open: openFriendsConversation, resume: resumeFriendsConversation, onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
 }
@@ -174,11 +176,12 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
-    {state.status === 'ready' && page !== 'profile' && directory && <FriendsDirectory
+    {state.status === 'ready' && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
       key={state.profileId + ':' + page} kind={page}
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}/>}
     {state.status === 'ready' && page === 'friends' && (history
-      ? <FriendsConversations key={state.profileId} {...history}/>
+      ? <FriendsConversations key={state.profileId} {...history}
+        contacts={directory && { list: directory.contacts, onClear: directory.onClear }}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;
 }

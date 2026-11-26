@@ -57,6 +57,7 @@
 .home-friends-profile input { min-width: 0; font-family: monospace; }
 .friends-directory-rows { display: grid; gap: 8px; padding: 0; list-style: none; }
 .friends-directory-rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+.friends-directory-rows button { min-width: 0; max-width: 100%; white-space: normal; }
 .friends-directory-rows bdi { min-width: 0; overflow-wrap: anywhere; font-family: monospace; }
 .friends-directory-rows span { color: var(--muted); }
 .friends-conversations { margin-top: 16px; }

@@ -10,6 +10,8 @@ type FriendsHistoryPage = {
   items: { messageId: string; text: string; sequence: number | null }[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
+type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & { peerId: string })
+  | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryRow = { peerId: string } | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
@@ -29,6 +31,8 @@ interface Window {
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
+    openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;
+    resumeFriendsConversation?(): Promise<FriendsOpenConversationPage>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;
