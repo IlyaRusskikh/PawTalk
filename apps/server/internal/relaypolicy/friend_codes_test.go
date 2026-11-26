@@ -177,24 +177,33 @@ func TestRelayFriendCodeExpiryAndRevocation(t *testing.T) {
 	}
 	admitTestFriendCode(t, db, scope, issue.ExpiresAt, bearer, use, ErrFriendCodeUnavailable)
 	ctx := t.Context()
-	revoke := func(scope FriendCodeScope, recipient string) error {
+	const otherGrant = "other-recipient-grant"
+	addFriendCodeGrant(t, db, now, otherGrant, issue.RecipientID)
+	revoke := func(scope FriendCodeScope, recipient, grant string, wantChanged bool) error {
 		return grantTxn(ctx, db, func(tx *sql.Tx) error {
-			return RevokeFriendCode(ctx, tx, scope, now.Add(time.Second), recipient, issue.CodeID)
+			changed, err := RevokeFriendCode(ctx, tx, scope, now.Add(time.Second), recipient, grant, issue.CodeID)
+			if changed != wantChanged {
+				t.Errorf("revoke changed=%t, want %t (error %v)", changed, wantChanged, err)
+			}
+			return err
 		})
 	}
-	if err := revoke(scope, "wrong-recipient"); !errors.Is(err, ErrFriendCodeUnavailable) {
+	if err := revoke(scope, "wrong-recipient", issue.IssuerGrantID, false); !errors.Is(err, ErrFriendCodeUnavailable) {
 		t.Fatalf("wrong recipient revoke = %v", err)
+	}
+	if err := revoke(scope, issue.RecipientID, otherGrant, false); !errors.Is(err, ErrFriendCodeUnavailable) {
+		t.Fatalf("wrong issuer grant revoke = %v", err)
 	}
 	wrongScope := scope
 	wrongScope.GenerationID = "generation-2"
-	if err := revoke(wrongScope, issue.RecipientID); !errors.Is(err, ErrFriendCodeUnavailable) {
+	if err := revoke(wrongScope, issue.RecipientID, issue.IssuerGrantID, false); !errors.Is(err, ErrFriendCodeUnavailable) {
 		t.Fatalf("wrong generation revoke = %v", err)
 	}
 	if got := admitTestFriendCode(t, db, scope, now.Add(time.Second), bearer, use, nil); !got.Duplicate {
 		t.Fatal("invalid revocation affected the code")
 	}
-	for range 2 {
-		if err := revoke(scope, issue.RecipientID); err != nil {
+	for _, wantChanged := range []bool{true, false} {
+		if err := revoke(scope, issue.RecipientID, issue.IssuerGrantID, wantChanged); err != nil {
 			t.Fatal(err)
 		}
 	}

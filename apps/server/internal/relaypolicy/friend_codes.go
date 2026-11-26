@@ -235,24 +235,46 @@ func admitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, 
 	return FriendRequestAdmission{ExpiresAt: time.UnixMilli(expiry)}, nil
 }
 
-// RevokeFriendCode is authorized for the exact authenticated issuer. It does
-// not restore uses or delete replay evidence. Already queued requests have an
-// independent lifecycle.
-func RevokeFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, recipientID, codeID string) error {
+// RevokeFriendCode closes admissions through the exact issuer grant. It keeps
+// the record and its uses so published requests can finish independently.
+// The result reports whether this transaction changed the revocation state.
+func RevokeFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	recipientID, grantID, codeID string) (bool, error) {
 	nowMS := now.UnixMilli()
-	if !scope.valid() || nowMS <= 0 || !validGrantID(recipientID) || !validGrantID(codeID) {
-		return ErrFriendCodeUnavailable
+	if tx == nil || !scope.valid() || nowMS <= 0 || !validGrantID(codeID) {
+		return false, ErrFriendCodeUnavailable
+	}
+	if _, err := friendCodeIssuerExpiry(ctx, tx, nowMS, recipientID, grantID); err != nil {
+		return false, err
+	}
+	var revokedAt sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		SELECT revoked_at_ms FROM relay_friend_codes
+		WHERE relay_id = ? AND generation_id = ? AND code_id = ?
+		  AND recipient_id = ? AND issuer_grant_id = ? AND issued_at_ms <= ?`,
+		scope.RelayID, scope.GenerationID, codeID, recipientID, grantID, nowMS).Scan(&revokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrFriendCodeUnavailable
+	}
+	if err != nil {
+		return false, err
+	}
+	if revokedAt.Valid {
+		if revokedAt.Int64 > nowMS {
+			return false, ErrFriendCodeUnavailable
+		}
+		return false, nil
 	}
 	result, err := tx.ExecContext(ctx, `
-		UPDATE relay_friend_codes SET revoked_at_ms = COALESCE(revoked_at_ms, ?)
-		WHERE relay_id = ? AND generation_id = ? AND code_id = ? AND recipient_id = ? AND issued_at_ms <= ?`,
-		nowMS, scope.RelayID, scope.GenerationID, codeID, recipientID, nowMS)
+		UPDATE relay_friend_codes SET revoked_at_ms = ?
+		WHERE relay_id = ? AND generation_id = ? AND code_id = ? AND revoked_at_ms IS NULL`,
+		nowMS, scope.RelayID, scope.GenerationID, codeID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	count, err := result.RowsAffected()
 	if err == nil && count != 1 {
-		return ErrFriendCodeUnavailable
+		return false, ErrFriendCodeUnavailable
 	}
-	return err
+	return err == nil, err
 }

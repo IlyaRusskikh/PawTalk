@@ -94,6 +94,12 @@ async function main() {
       await assert.rejects(sender.fetchFriendRequest(target), { code: 'DM_RELAY_MAILBOX_INVALID' });
       await assert.rejects(sender.submit(submission), deny);
       await assert.rejects(foreign.fetchFriendRequest(target), deny);
+      await assert.rejects(foreign.revokeFriendCode(codeId), deny);
+      await assert.rejects(recipient.revokeFriendCode('2'.repeat(64)), deny);
+      assert.deepEqual(await sender.submitFriendRequest(first), accepted);
+      await recipient.revokeFriendCode(codeId);
+      await sibling.revokeFriendCode(codeId);
+      await assert.rejects(sender.submitFriendRequest(first), deny);
       assert.deepEqual(await foreign.pendingFriendRequests(), empty);
       const pending = { items: [{ ...target, expiresAtMs }], nextCursor: null };
       assert.deepEqual(await recipient.pendingFriendRequests(), pending);

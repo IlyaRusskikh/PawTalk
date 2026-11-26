@@ -207,6 +207,7 @@ test('friend request scope, target, and bearer validation precede any network se
   await assert.rejects(outbound.fetchFriendRequest(friendReference), denied);
   await assert.rejects(outbound.pendingFriendRequests(), denied);
   await assert.rejects(outbound.issueFriendCode(hexId('9')), denied);
+  await assert.rejects(outbound.revokeFriendCode(hexId('9')), denied);
   for (const input of [
     { ...friendRequest, friendCode: 'A'.repeat(42) + 'B' },
     { ...friendRequest, recipientId: sender.expected.profileId },
@@ -223,6 +224,9 @@ test('friend request scope, target, and bearer validation precede any network se
   await assert.rejects(inbound.issueFriendCode(hexId('A')), invalid);
   await assert.rejects(inbound.issueFriendCode(hexId('9'), { beforeSend: true }), invalid);
   await assert.rejects(inbound.issueFriendCode(hexId('9'), { signal: AbortSignal.abort() }), closed);
+  await assert.rejects(inbound.revokeFriendCode(hexId('A')), invalid);
+  await assert.rejects(inbound.revokeFriendCode(hexId('9'), { beforeSend: true }), invalid);
+  await assert.rejects(inbound.revokeFriendCode(hexId('9'), { signal: AbortSignal.abort() }), closed);
   assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
 });
 
@@ -268,6 +272,42 @@ test('friend code issuance rejects malformed sensitive replies without exposing 
       ...protocol, message: 'Relay mailbox protocol',
     });
     await assert.rejects(mailbox.issueFriendCode(hexId('9')), closed);
+  }
+});
+
+test('friend code revocation sends only the code ID and accepts an exact acknowledgement', async t => {
+  const codeId = hexId('9');
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'revokeFriendCode') return false;
+    if (input.codeId === codeId) reply(response, 200, { ok: true });
+    else reply(response, 403, { error: 'denied' });
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.revokeFriendCode(hexId('8')), denied);
+  await assert.rejects(mailbox.revokeFriendCode(codeId, {
+    beforeSend() { throw new Error('local guard stopped revocation'); },
+  }), /local guard stopped revocation/);
+  await mailbox.revokeFriendCode(codeId);
+  await mailbox.revokeFriendCode(codeId);
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'revokeFriendCode', codeId: hexId('8') },
+    { op: 'revokeFriendCode', codeId },
+    { op: 'revokeFriendCode', codeId },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('friend code revocation closes the mailbox on a false or ambiguous acknowledgement', async t => {
+  for (const responseBody of [{ ok: false }, { ok: true, codeId: hexId('9') }]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      if (input.op !== 'revokeFriendCode') return false;
+      reply(response, 200, responseBody);
+      return true;
+    }, undefined, { scopes: 2 });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.revokeFriendCode(hexId('9')), protocol);
+    await assert.rejects(mailbox.revokeFriendCode(hexId('9')), closed);
   }
 });
 

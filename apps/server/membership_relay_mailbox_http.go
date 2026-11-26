@@ -100,7 +100,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"nonce", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
-	case "issueFriendCode":
+	case "issueFriendCode", "revokeFriendCode":
 		expected = []string{"codeId"}
 	case "submitFriend":
 		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
@@ -285,6 +285,11 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			func(handoff context.Context, issued relayIssuedFriendCode) error {
 				return relayMailboxHandoff(handoff, controller, func() error { return reply(issued) })
 			})
+	}
+	if request.op == "revokeFriendCode" {
+		return mailbox.revokeFriendCode(ctx, binding, credential, request.codeID, func(handoff context.Context) error {
+			return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
+		})
 	}
 	if request.op == "submitFriend" {
 		if mailbox.friendRequests == nil || !validHexID(request.recipientID, 64) || !validHexID(request.requestID, 64) ||
