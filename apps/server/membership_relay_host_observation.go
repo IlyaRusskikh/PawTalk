@@ -55,10 +55,14 @@ type relayHostObservationResponse struct {
 }
 
 func (request relayHostObservationRequest) mac(secret [32]byte, domain string) ([]byte, error) {
-	frame, err := signatureFrame(domain, request.Project, request.RelayID, request.Generation,
+	return relayHostMAC(secret, domain, request.Project, request.RelayID, request.Generation,
 		request.RuntimeID, request.Nonce, strconv.FormatInt(request.Head.Revision, 10),
 		request.Head.Operation, request.Head.Digest, strconv.FormatInt(request.IssuedAtMS, 10),
 		strconv.FormatInt(request.ExpiresAtMS, 10))
+}
+
+func relayHostMAC(secret [32]byte, fields ...string) ([]byte, error) {
+	frame, err := signatureFrame(fields...)
 	if err != nil {
 		return nil, err
 	}

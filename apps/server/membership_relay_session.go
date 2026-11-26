@@ -113,16 +113,18 @@ type relaySessionEntry struct {
 }
 
 type relaySessionRuntime struct {
-	mu        sync.Mutex
-	scope     relaypolicy.FriendCodeScope
-	id        string
-	limits    relaySessionLimits
-	clock     func() time.Time
-	authorize authorizeRelaySession
-	closed    bool
-	lastMS    int64
-	pending   map[string]relaySessionChallenge
-	active    map[[sha256.Size]byte]relaySessionEntry
+	authorityEffects   sync.Mutex // orders shutdown with database authority operations
+	authorityUncertain bool       // guarded by authorityEffects
+	mu                 sync.Mutex
+	scope              relaypolicy.FriendCodeScope
+	id                 string
+	limits             relaySessionLimits
+	clock              func() time.Time
+	authorize          authorizeRelaySession
+	closed             bool
+	lastMS             int64
+	pending            map[string]relaySessionChallenge
+	active             map[[sha256.Size]byte]relaySessionEntry
 }
 
 func newRelaySessionRuntime(scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
@@ -154,6 +156,8 @@ func (runtime *relaySessionRuntime) nowLocked() time.Time {
 }
 
 func (runtime *relaySessionRuntime) stop() {
+	runtime.authorityEffects.Lock()
+	defer runtime.authorityEffects.Unlock()
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	runtime.closed = true

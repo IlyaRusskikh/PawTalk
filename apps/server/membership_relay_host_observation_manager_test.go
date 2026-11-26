@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,9 +67,10 @@ with patch.object(controller, 'admin', return_value=True), patch.object(
         state = authority.prepare(scope['project'], scope['generation'], fixture['initial'], fixture['next'])
     if phase in ('advanced', 'finalize'):
         state = authority.finalize(scope['project'], scope['generation'], fixture['next'])
-    if phase in ('clean', 'pending', 'advanced', 'observe'):
+    if phase in ('clean', 'pending', 'advanced', 'observe', 'transition'):
         try:
-            proof = authority.observe_runtime(scope, fixture['request'], bytes.fromhex(fixture['key']), fixture['nowMs'])
+            exchange = authority.transition_runtime if phase == 'transition' else authority.observe_runtime
+            proof = exchange(scope, fixture['request'], bytes.fromhex(fixture['key']), fixture['nowMs'])
         except (ValueError, PermissionError):
             print(json.dumps({'denied': True}))
         else:
@@ -82,6 +84,87 @@ type relayManagerFixtureResponse struct {
 	Denied    bool                    `json:"denied"`
 	Committed relayHostAuthorityHead  `json:"committed"`
 	Pending   *relayHostAuthorityHead `json:"pending"`
+}
+
+func TestRelayAuthorityGateCoordinatesRealManagerAndClosesOnLostFinalize(t *testing.T) {
+	executable, source := relayManagerPython(t)
+	directory := t.TempDir()
+	fixture := newRelayRosterTestFixture(t)
+	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 32}
+	genesis := testRelayAuthorityGenesis(t, fixture, authority)
+	project := "pawtalk-123456789abc"
+	runtime := fixture.runtime(t, nil)
+	binding := runtime.hostBinding(project)
+	clock := func() time.Time { return fixture.now }
+	secret := [32]byte{7, 8, 9}
+	key := hex.EncodeToString(secret[:])
+	ctx := t.Context()
+	provisioned, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+		map[string]any{"binding": binding, "phase": "provision", "initial": genesis})
+	if err != nil || provisioned.Committed != genesis || provisioned.Pending != nil {
+		t.Fatalf("provision Manager at Server genesis: %v", err)
+	}
+	exchange := func(ctx context.Context, phase string, request any) (relayHostObservationResponse, error) {
+		wire, err := runRelayManagerAuthorityFixture(t, ctx, executable, source, directory,
+			map[string]any{"binding": binding, "phase": phase, "request": request, "key": key, "nowMs": fixture.now.UnixMilli()})
+		return wire.relayHostObservationResponse, err
+	}
+	observe := func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+		return exchange(ctx, "observe", request)
+	}
+	var actions []string
+	loseFinalize := false
+	lost := errors.New("fixture lost finalize acknowledgment")
+	transition := func(ctx context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
+		actions = append(actions, request.Action)
+		response, err := exchange(ctx, "transition", request)
+		if err == nil && loseFinalize && request.Action == "finalize" {
+			return relayHostObservationResponse{}, lost
+		}
+		return response, err
+	}
+	gate := relayAuthorityGate{authority: authority, runtime: runtime, project: project, secret: secret,
+		clock: clock, observe: observe, transition: transition}
+	first, err := gate.change(ctx, strings.Repeat("b", 64), relayAuthorityTestGrantMutation(fixture, "first-coordinated-grant"))
+	if err != nil || first.Revision != 2 {
+		t.Fatalf("authenticated transition = (%+v, %v)", first, err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, authority, first, nil)
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM relay_admission_grants WHERE grant_id='first-coordinated-grant'").Scan(&count); err != nil {
+			return err
+		}
+		if count != 1 {
+			return errors.New("verified writer did not contain the coordinated grant")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("protected work after clean coordination: %v", err)
+	}
+
+	loseFinalize = true
+	second, err := authority.plan(ctx, first, strings.Repeat("c", 64), relayAuthorityTestGrantMutation(fixture, "second-coordinated-grant"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.change(ctx, second.Operation, relayAuthorityTestGrantMutation(fixture, "second-coordinated-grant")); err == nil {
+		t.Fatal("lost finalize acknowledgment was reported as success")
+	}
+	if !slices.Equal(actions, []string{"prepare", "finalize", "prepare", "finalize"}) {
+		t.Fatalf("unexpected Manager transitions: %v", actions)
+	}
+	expectRelayAuthorityCurrent(t, fixture, authority, second, nil)
+	expectRelayAuthorityGrantCount(t, fixture, 2)
+	if _, err := queryRelayHostObservation(ctx, binding, second, secret, clock, observe); err != nil {
+		t.Fatalf("Manager did not independently confirm the committed successor after the lost reply: %v", err)
+	}
+	if err := gate.withCurrent(ctx, func(context.Context, *sql.Tx) error {
+		t.Error("protected work ran after the coordinator lost finalize acknowledgment")
+		return nil
+	}); err == nil {
+		t.Fatal("coordinator did not stay closed after losing finalize acknowledgment")
+	}
 }
 
 func runRelayManagerAuthorityFixture(t *testing.T, ctx context.Context, executable, source, directory string,

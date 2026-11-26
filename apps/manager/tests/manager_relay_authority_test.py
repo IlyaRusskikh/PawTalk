@@ -22,6 +22,20 @@ def observation_mac(secret, kind, request):
     fields = (f'pawtalk-relay-host-observation-{kind}-v1', request['project'], request['relayId'],
               request['generation'], request['runtimeId'], request['nonce'], str(head['revision']),
               head['operation'], head['digest'], str(request['issuedAtMs']), str(request['expiresAtMs']))
+    return fixture_mac(secret, fields)
+
+
+def transition_mac(secret, kind, request, *, protocol='transition'):
+    predecessor, successor = request['predecessor'], request['successor']
+    fields = (f'pawtalk-relay-host-{protocol}-{kind}-v1', request['project'], request['relayId'],
+              request['generation'], request['runtimeId'], request['nonce'], request['action'],
+              str(predecessor['revision']), predecessor['operation'], predecessor['digest'],
+              str(successor['revision']), successor['operation'], successor['digest'],
+              str(request['issuedAtMs']), str(request['expiresAtMs']))
+    return fixture_mac(secret, fields)
+
+
+def fixture_mac(secret, fields):
     encoded = [field.encode('utf-8') for field in fields]
     frame = b''.join(struct.pack('>I', len(field)) + field for field in encoded)
     return hmac.new(secret, frame, 'sha256').hexdigest()
@@ -63,6 +77,112 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         request.update(changes)
         request['mac'] = observation_mac(secret, 'request', request)
         return binding, request, secret
+
+    def transition_request(self, action, **changes):
+        binding = dict(project=self.project, relayId='a' * 64, generation=self.generation, runtimeId='b' * 32)
+        secret = bytes(range(32))
+        request = dict(binding, action=action, predecessor=dict(self.first), successor=dict(self.next),
+                       nonce='c' * 64, issuedAtMs=1000, expiresAtMs=6000)
+        request.update(changes)
+        request['mac'] = transition_mac(secret, 'request', request)
+        return binding, request, secret
+
+    def apply_transition(self, action, **changes):
+        binding, request, secret = self.transition_request(action, **changes)
+        self.assertEqual(self.authority.transition_runtime(binding, request, secret, 1000),
+                         {'mac': transition_mac(secret, 'response', request)})
+
+    def test_runtime_transition_prepares_exact_heads_and_observes_clean_finalize_recovery(self):
+        self.provision()
+        with self.assertRaisesRegex(ValueError, 'pending transition'):
+            self.apply_transition('finalize')
+        with patch.object(controller, 'lock', wraps=controller.lock) as operation_lock:
+            self.apply_transition('prepare')
+            operation_lock.assert_called_once()
+            self.assertEqual(operation_lock.call_args.args, (self.authority.lock_file,))
+        prepared = self.authority.path.read_bytes()
+        self.assertEqual(self.snapshot()['committed'], self.first)
+        self.assertEqual(self.snapshot()['pending'], self.next)
+        with patch.object(controller, 'save', side_effect=AssertionError('idempotent retry wrote the floor')):
+            self.apply_transition('prepare', nonce='d' * 64)
+        with self.assertRaisesRegex(ValueError, 'Another Relay authority transition is pending'):
+            self.apply_transition('prepare', successor=self.other)
+        with self.assertRaisesRegex(ValueError, 'checkpoint changed'):
+            self.apply_transition('prepare', predecessor=dict(self.first, digest='a' * 64))
+        for changes in (dict(successor=self.other), dict(predecessor=dict(self.first, digest='a' * 64))):
+            with self.assertRaisesRegex(ValueError, 'pending transition'):
+                self.apply_transition('finalize', **changes)
+        self.assertEqual(self.authority.path.read_bytes(), prepared)
+
+        self.apply_transition('finalize')
+        self.assertEqual(self.snapshot()['committed'], self.next)
+        self.assertIsNone(self.snapshot()['pending'])
+        clean = self.authority.path.read_bytes()
+        for predecessor in (self.first, dict(self.first, digest='a' * 64)):
+            with self.assertRaisesRegex(ValueError, 'pending transition'):
+                self.apply_transition('finalize', nonce='e' * 64, predecessor=predecessor)
+        binding, observation, secret = self.observation_request(head=self.next)
+        self.assertEqual(self.authority.observe_runtime(binding, observation, secret, 1000),
+                         {'mac': observation_mac(secret, 'response', observation)})
+        binding, stale, secret = self.observation_request(head=self.first)
+        with self.assertRaisesRegex(ValueError, 'committed authority'):
+            self.authority.observe_runtime(binding, stale, secret, 1000)
+        self.assertEqual(self.authority.finalize(self.project, self.generation, self.next)['committed'], self.next)
+        self.assertEqual(self.authority.path.read_bytes(), clean)
+        with self.assertRaisesRegex(ValueError, 'checkpoint changed'):
+            self.apply_transition('prepare')
+        future = dict(revision=3, operation='9' * 64, digest='0' * 64)
+        self.apply_transition('prepare', predecessor=self.next, successor=future)
+        with self.assertRaisesRegex(ValueError, 'pending transition'):
+            self.apply_transition('finalize')
+        self.assertEqual(self.snapshot()['pending'], future)
+
+    def test_runtime_transition_denies_forged_action_domains_heads_and_binding(self):
+        self.provision()
+        binding, prepare, secret = self.transition_request('prepare')
+        original = self.authority.path.read_bytes()
+        _, wrong_runtime, _ = self.transition_request('prepare', runtimeId='f' * 32)
+        _, wrong_generation, _ = self.transition_request('prepare', generation='f' * 64)
+        _, wrong_successor, _ = self.transition_request('prepare', successor=dict(self.next, revision=3))
+        _, wrong_action, _ = self.transition_request('publish')
+        for invalid in (dict(prepare, action='finalize'), dict(prepare, successor=self.other),
+                        dict(prepare, predecessor=dict(self.first, extra=True)), wrong_successor, wrong_action,
+                        dict(prepare, mac='a' * 64), dict(prepare, mac=transition_mac(secret, 'response', prepare)),
+                        dict(prepare, mac=transition_mac(secret, 'request', prepare, protocol='observation')),
+                        dict(prepare, extra=True), wrong_runtime, wrong_generation):
+            with self.assertRaises(ValueError):
+                self.authority.transition_runtime(binding, invalid, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'different installation or generation'):
+            self.authority.transition_runtime(dict(binding, generation=wrong_generation['generation']), wrong_generation, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'host binding'):
+            self.authority.transition_runtime(dict(binding, relayId='z' * 64), prepare, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'credential'):
+            self.authority.transition_runtime(binding, prepare, bytes(32), 1000)
+        with patch.object(controller, 'admin', return_value=False), self.assertRaises(PermissionError):
+            self.authority.transition_runtime(binding, prepare, secret, 1000)
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.authority.transition_runtime(binding, prepare, secret, 1000)
+        self.assertEqual(self.authority.path.read_bytes(), original)
+
+    def test_runtime_transition_expiry_blocks_late_mutation_or_reply(self):
+        self.provision()
+        binding, request, secret = self.transition_request('prepare', expiresAtMs=1200)
+        with self.assertRaisesRegex(ValueError, 'time window'):
+            self.authority.transition_runtime(binding, request, secret, 1200)
+        for clocks in ((10, 10.05, 10.21), (10, 10.05, 10.08, 10.21)):
+            with (patch.object(controller, 'monotonic', side_effect=clocks),
+                  patch.object(controller, 'lock', wraps=controller.lock) as operation_lock,
+                  self.assertRaisesRegex(ValueError, 'transition expired')):
+                self.authority.transition_runtime(binding, request, secret, 1000)
+            self.assertAlmostEqual(operation_lock.call_args.kwargs['timeout'], 0.15)
+            self.assertIsNone(self.snapshot()['pending'])
+
+        with (patch.object(controller, 'monotonic', side_effect=(10, 10.05, 10.08, 10.09, 10.21)),
+              self.assertRaisesRegex(ValueError, 'transition expired')):
+            self.authority.transition_runtime(binding, request, secret, 1000)
+        self.assertEqual(self.snapshot()['pending'], self.next, 'a durable write remains after a missed response window')
+        self.apply_transition('prepare', nonce='d' * 64)
 
     def test_runtime_observation_signs_only_exact_current_live_request(self):
         self.provision()

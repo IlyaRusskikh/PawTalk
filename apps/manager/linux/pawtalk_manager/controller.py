@@ -29,8 +29,12 @@ def checksum(file):
 
 _REQUEST_DOMAIN = 'pawtalk-relay-host-observation-request-v1'
 _RESPONSE_DOMAIN = 'pawtalk-relay-host-observation-response-v1'
+_TRANSITION_REQUEST_DOMAIN = 'pawtalk-relay-host-transition-request-v1'
+_TRANSITION_RESPONSE_DOMAIN = 'pawtalk-relay-host-transition-response-v1'
 _BINDING_FIELDS = ('project', 'relayId', 'generation', 'runtimeId')
-_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'head', 'issuedAtMs', 'expiresAtMs', 'mac'}
+_HOST_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'issuedAtMs', 'expiresAtMs', 'mac'}
+_OBSERVATION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'head'}
+_TRANSITION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'action', 'predecessor', 'successor'}
 _MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -50,7 +54,7 @@ def _relay_authority_head(value):
     return dict(value)
 
 
-def _observation_mac(secret, domain, fields):
+def _relay_host_mac(secret, domain, fields):
     frame = bytearray()
     for field in (domain, *fields):
         value = field.encode('utf-8')
@@ -59,41 +63,68 @@ def _observation_mac(secret, domain, fields):
     return hmac.digest(secret, frame, 'sha256').hex()
 
 
-def _verify_relay_observation_request(binding, request, secret, now_ms):
+def _relay_host_request_context(binding, request, secret, now_ms, request_fields, kind):
     if (type(binding) is not dict or binding.keys() != set(_BINDING_FIELDS)
             or not _relay_observation_matches(binding['project'], r'pawtalk-[a-f0-9]{12}')
             or not _relay_observation_matches(binding['relayId'], r'[a-f0-9]{64}')
             or not _relay_observation_matches(binding['generation'], r'[a-f0-9]{64}')
             or not _relay_observation_matches(binding['runtimeId'], r'[a-f0-9]{32}')):
-        raise ValueError('Invalid Relay observation host binding')
+        raise ValueError(f'Invalid Relay {kind} host binding')
     scope = tuple(binding[key] for key in _BINDING_FIELDS)
-    if (type(request) is not dict or request.keys() != _REQUEST_FIELDS
+    if (type(request) is not dict or request.keys() != request_fields
             or tuple(request[key] for key in _BINDING_FIELDS) != scope
             or not _relay_observation_matches(request['nonce'], r'[a-f0-9]{64}')
             or not _relay_observation_matches(request['mac'], r'[a-f0-9]{64}')):
-        raise ValueError('Invalid Relay observation request')
+        raise ValueError(f'Invalid Relay {kind} request')
     if type(secret) is not bytes or len(secret) != 32 or secret == bytes(32):
-        raise ValueError('Invalid Relay observation credential')
+        raise ValueError(f'Invalid Relay {kind} credential')
     issued, expires = request['issuedAtMs'], request['expiresAtMs']
     if (not all(_relay_observation_integer(value) for value in (now_ms, issued, expires))
             or not issued <= now_ms < expires or not 1 <= expires - issued <= 5000):
-        raise ValueError('Invalid Relay observation time window')
+        raise ValueError(f'Invalid Relay {kind} time window')
+    return scope, issued, expires
+
+
+def _require_relay_host_mac(secret, domain, fields, mac, kind):
+    if not hmac.compare_digest(mac, _relay_host_mac(secret, domain, fields)):
+        raise ValueError(f'Invalid Relay {kind} request authentication')
+
+
+def _verify_relay_observation_request(binding, request, secret, now_ms):
+    scope, issued, expires = _relay_host_request_context(
+        binding, request, secret, now_ms, _OBSERVATION_REQUEST_FIELDS, 'observation')
     head = _relay_authority_head(request['head'])
     fields = (*scope, request['nonce'], str(head['revision']), head['operation'], head['digest'],
               str(issued), str(expires))
-    expected = _observation_mac(secret, _REQUEST_DOMAIN, fields)
-    if not hmac.compare_digest(request['mac'], expected):
-        raise ValueError('Invalid Relay observation request authentication')
+    _require_relay_host_mac(secret, _REQUEST_DOMAIN, fields, request['mac'], 'observation')
     return scope, head, fields, expires - now_ms
-
-
-def _relay_observation_response_mac(secret, fields):
-    return _observation_mac(secret, _RESPONSE_DOMAIN, fields)
 
 
 def _require_relay_successor(committed, candidate):
     if candidate['revision'] != committed['revision'] + 1 or candidate['operation'] == committed['operation']:
         raise ValueError('Invalid successor for Relay authority')
+
+
+def _verify_relay_transition_request(binding, request, secret, now_ms):
+    scope, issued, expires = _relay_host_request_context(
+        binding, request, secret, now_ms, _TRANSITION_REQUEST_FIELDS, 'transition')
+    action = request['action']
+    if type(action) is not str or action not in ('prepare', 'finalize'):
+        raise ValueError('Invalid Relay transition action')
+    predecessor = _relay_authority_head(request['predecessor'])
+    successor = _relay_authority_head(request['successor'])
+    _require_relay_successor(predecessor, successor)
+    fields = (*scope, request['nonce'], action, str(predecessor['revision']), predecessor['operation'], predecessor['digest'],
+              str(successor['revision']), successor['operation'], successor['digest'], str(issued), str(expires))
+    _require_relay_host_mac(secret, _TRANSITION_REQUEST_DOMAIN, fields, request['mac'], 'transition')
+    return scope, action, predecessor, successor, fields, expires - now_ms
+
+
+def _remaining_relay_host_window(deadline, kind):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError(f'Relay {kind} expired')
+    return remaining
 
 
 class RelayRecoveryAuthority:
@@ -145,16 +176,19 @@ class RelayRecoveryAuthority:
         _require_relay_successor(current, proposed)
         with lock(self.lock_file, timeout=5):
             record = self._read(project, generation)
-            authority = record['authority']
-            if authority['committed'] != current:
-                raise ValueError('Relay authority checkpoint changed')
-            if authority['pending'] is not None:
-                if authority['pending'] == proposed:
-                    return authority
+            return self._prepare_locked(record, current, proposed)
+
+    def _prepare_locked(self, record, current, proposed):
+        authority = record['authority']
+        if authority['committed'] != current:
+            raise ValueError('Relay authority checkpoint changed')
+        if authority['pending'] is not None:
+            if authority['pending'] != proposed:
                 raise ValueError('Another Relay authority transition is pending')
-            authority['pending'] = proposed
-            save(self.path, record)
             return authority
+        authority['pending'] = proposed
+        save(self.path, record)
+        return authority
 
     def finalize(self, project, generation, observed_head):
         """Commit only an exact pending successor observed on the live Server."""
@@ -162,14 +196,20 @@ class RelayRecoveryAuthority:
         observed = _relay_authority_head(observed_head)
         with lock(self.lock_file, timeout=5):
             record = self._read(project, generation)
-            authority = record['authority']
-            if authority['pending'] is None and authority['committed'] == observed:
-                return authority
-            if authority['pending'] != observed:
-                raise ValueError('Observed Server checkpoint does not match the pending transition')
-            authority.update(committed=observed, pending=None)
-            save(self.path, record)
+            return self._finalize_locked(record, observed)
+
+    def _finalize_locked(self, record, observed, *, predecessor=None):
+        authority = record['authority']
+        # A clean record cannot attest to a particular predecessor. Runtime
+        # recovery uses an observation of the committed successor instead.
+        if predecessor is None and authority['pending'] is None and authority['committed'] == observed:
             return authority
+        if (authority['pending'] != observed
+                or (predecessor is not None and authority['committed'] != predecessor)):
+            raise ValueError('Observed Server checkpoint does not match the pending transition')
+        authority.update(committed=observed, pending=None)
+        save(self.path, record)
+        return authority
 
     def observe_runtime(self, binding, request, secret, now_ms):
         """Authenticate one observation from the trusted local host transport."""
@@ -178,18 +218,33 @@ class RelayRecoveryAuthority:
         scope, head, fields, remaining_ms = _verify_relay_observation_request(binding, request, secret, now_ms)
         project, _, generation, _ = scope
         deadline = started + remaining_ms / 1000
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise ValueError('Relay observation expired')
-        with lock(self.lock_file, timeout=remaining):
-            if monotonic() >= deadline:
-                raise ValueError('Relay observation expired')
+        with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'observation')):
+            _remaining_relay_host_window(deadline, 'observation')
             authority = self._read(project, generation, require_artifact=True)['authority']
             if authority['pending'] is not None or authority['committed'] != head:
                 raise ValueError('Relay observation does not match the committed authority')
-            mac = _relay_observation_response_mac(secret, fields)
-            if monotonic() >= deadline:
-                raise ValueError('Relay observation expired')
+            mac = _relay_host_mac(secret, _RESPONSE_DOMAIN, fields)
+            _remaining_relay_host_window(deadline, 'observation')
+            return {'mac': mac}
+
+    def transition_runtime(self, binding, request, secret, now_ms):
+        """Apply an authenticated checkpoint transition from the trusted host transport."""
+        started = monotonic()
+        self._require_admin()
+        scope, action, predecessor, successor, fields, remaining_ms = _verify_relay_transition_request(
+            binding, request, secret, now_ms)
+        project, _, generation, _ = scope
+        deadline = started + remaining_ms / 1000
+        with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'transition')):
+            _remaining_relay_host_window(deadline, 'transition')
+            record = self._read(project, generation, require_artifact=True)
+            _remaining_relay_host_window(deadline, 'transition')
+            if action == 'prepare':
+                self._prepare_locked(record, predecessor, successor)
+            else:
+                self._finalize_locked(record, successor, predecessor=predecessor)
+            mac = _relay_host_mac(secret, _TRANSITION_RESPONSE_DOMAIN, fields)
+            _remaining_relay_host_window(deadline, 'transition')
             return {'mac': mac}
 
     def _read(self, project, generation, *, require_artifact=False):

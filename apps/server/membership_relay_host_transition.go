@@ -1,0 +1,205 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"database/sql"
+	"encoding/hex"
+	"strconv"
+	"time"
+)
+
+const (
+	relayHostPrepare                  = "prepare"
+	relayHostFinalize                 = "finalize"
+	relayHostTransitionRequestDomain  = "pawtalk-relay-host-transition-request-v1"
+	relayHostTransitionResponseDomain = "pawtalk-relay-host-transition-response-v1"
+)
+
+type relayHostTransitionRequest struct {
+	relayHostBinding
+	Nonce       string                 `json:"nonce"`
+	Action      string                 `json:"action"`
+	Predecessor relayHostAuthorityHead `json:"predecessor"`
+	Successor   relayHostAuthorityHead `json:"successor"`
+	IssuedAtMS  int64                  `json:"issuedAtMs"`
+	ExpiresAtMS int64                  `json:"expiresAtMs"`
+	MAC         string                 `json:"mac"`
+}
+
+func (request relayHostTransitionRequest) mac(secret [32]byte, domain string) ([]byte, error) {
+	return relayHostMAC(secret, domain, request.Project, request.RelayID, request.Generation,
+		request.RuntimeID, request.Nonce, request.Action,
+		strconv.FormatInt(request.Predecessor.Revision, 10), request.Predecessor.Operation, request.Predecessor.Digest,
+		strconv.FormatInt(request.Successor.Revision, 10), request.Successor.Operation, request.Successor.Digest,
+		strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10))
+}
+
+type exchangeRelayHostTransition func(context.Context, relayHostTransitionRequest) (relayHostObservationResponse, error)
+
+func queryRelayHostTransition(ctx context.Context, binding relayHostBinding, action string,
+	predecessor, successor relayHostAuthorityHead, secret [32]byte, clock func() time.Time,
+	exchange exchangeRelayHostTransition) error {
+	if !binding.valid() || (action != relayHostPrepare && action != relayHostFinalize) ||
+		!predecessor.valid() || !successor.valid() || successor.Revision != predecessor.Revision+1 ||
+		successor.Operation == predecessor.Operation || secret == [32]byte{} || clock == nil ||
+		exchange == nil || ctx.Err() != nil {
+		return errRelayHostObservationDenied
+	}
+	deadline := time.Now().Add(relayHostObservationMaxMillis * time.Millisecond)
+	nowMS := clock().UnixMilli()
+	if nowMS <= 0 || nowMS > relayHostSafeInteger-relayHostObservationMaxMillis {
+		return errRelayHostObservationDenied
+	}
+	nonce, err := randomHex(32)
+	if err != nil {
+		return err
+	}
+	request := relayHostTransitionRequest{relayHostBinding: binding, Nonce: nonce, Action: action,
+		Predecessor: predecessor, Successor: successor, IssuedAtMS: nowMS,
+		ExpiresAtMS: nowMS + relayHostObservationMaxMillis}
+	mac, err := request.mac(secret, relayHostTransitionRequestDomain)
+	if err != nil {
+		return err
+	}
+	request.MAC = hex.EncodeToString(mac)
+	callCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	response, err := exchange(callCtx, request)
+	if err != nil {
+		return err
+	}
+	if !validHexID(response.MAC, 64) {
+		return errRelayHostObservationDenied
+	}
+	proof, err := hex.DecodeString(response.MAC)
+	if err != nil {
+		return errRelayHostObservationDenied
+	}
+	expected, err := request.mac(secret, relayHostTransitionResponseDomain)
+	afterMS := clock().UnixMilli()
+	if err != nil || !hmac.Equal(proof, expected) || callCtx.Err() != nil || !time.Now().Before(deadline) ||
+		afterMS < nowMS || afterMS >= request.ExpiresAtMS {
+		return errRelayHostObservationDenied
+	}
+	return nil
+}
+
+// The authenticated runtime orders local authority mutations and
+// checked SQLite operations. The host must fence competing runtime instances.
+// Callbacks may only do bounded database work and must not reenter the gate or stop the runtime.
+type relayAuthorityGate struct {
+	authority  relayAuthorityDatabase
+	runtime    *relaySessionRuntime
+	project    string
+	secret     [32]byte
+	clock      func() time.Time
+	observe    exchangeRelayHostObservation
+	transition exchangeRelayHostTransition
+}
+
+func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
+	var head relayHostAuthorityHead
+	var observation verifiedRelayHostObservation
+	if gate.runtime.authorityUncertain || gate.runtime.scope != gate.authority.scope || !gate.authority.valid() {
+		return head, observation, errRelayHostObservationDenied
+	}
+	err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		head, err = gate.authority.current(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return head, observation, err
+	}
+	observation, err = queryRelayHostObservation(ctx, gate.runtime.hostBinding(gate.project), head,
+		gate.secret, gate.clock, gate.observe)
+	if err == nil && !gate.runtime.matchesHostObservation(gate.project, head, observation) {
+		err = errRelayHostObservationDenied
+	}
+	return head, observation, err
+}
+
+func (gate *relayAuthorityGate) authorityTransaction(ctx context.Context, work relayAuthorityMutation) error {
+	tx, err := gate.authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := work(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (gate *relayAuthorityGate) withCurrent(ctx context.Context, work relayAuthorityMutation) error {
+	if work == nil || gate.runtime == nil {
+		return errRelayHostObservationDenied
+	}
+	gate.runtime.authorityEffects.Lock()
+	defer gate.runtime.authorityEffects.Unlock()
+	_, observation, err := gate.observeCurrent(ctx)
+	if err != nil {
+		return err
+	}
+	return gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		if err := work(ctx, tx); err != nil {
+			return err
+		}
+		// Roll back if the callback modified authority or the proof expired.
+		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+	})
+}
+
+func (gate *relayAuthorityGate) change(ctx context.Context, operation string, mutate relayAuthorityMutation) (relayHostAuthorityHead, error) {
+	if gate.runtime == nil {
+		return relayHostAuthorityHead{}, errRelayHostObservationDenied
+	}
+	gate.runtime.authorityEffects.Lock()
+	defer gate.runtime.authorityEffects.Unlock()
+	predecessor, observation, err := gate.observeCurrent(ctx)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	successor, err := gate.authority.plan(ctx, predecessor, operation, mutate)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if gate.transition == nil || !gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
+		return relayHostAuthorityHead{}, errRelayHostObservationDenied
+	}
+
+	// A lost response can hide a durable host write. Leave this gate closed
+	// until the runtime is recovered regardless of which later step failed.
+	gate.runtime.authorityUncertain = true
+	binding := gate.runtime.hostBinding(gate.project)
+	if err := queryRelayHostTransition(ctx, binding, relayHostPrepare, predecessor, successor,
+		gate.secret, gate.clock, gate.transition); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if !gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
+		return relayHostAuthorityHead{}, errRelayHostObservationDenied
+	}
+	if err := gate.authority.commitPrepared(ctx, predecessor, successor, mutate); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if err := queryRelayHostTransition(ctx, binding, relayHostFinalize, predecessor, successor,
+		gate.secret, gate.clock, gate.transition); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	finalized, err := queryRelayHostObservation(ctx, binding, successor, gate.secret, gate.clock, gate.observe)
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	err = gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, finalized)
+	})
+	if err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	gate.runtime.authorityUncertain = false
+	return successor, nil
+}
