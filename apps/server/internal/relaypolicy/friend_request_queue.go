@@ -24,17 +24,19 @@ type FriendRequestQueueLimits struct {
 }
 
 type FriendRequestEnvelope struct {
-	RequesterID         string // authenticated by the isolated request endpoint
-	RequesterDeviceID   string
-	RequesterGrantID    string
-	RequirePreKeyClaim  bool
-	RecipientRosterHead string
-	RecipientID         string
-	RecipientDeviceID   string
-	RequestID           string
-	SenderSignalProof   string
-	QueueExpiresAt      time.Time // trusted deadline capped by verified signed validity
-	Ciphertext          []byte
+	RequesterID              string // authenticated by the isolated request endpoint
+	RequesterDeviceID        string
+	RequesterGrantID         string
+	RequirePreKeyClaim       bool
+	RecipientRosterHead      string
+	RecipientID              string
+	RecipientDeviceID        string
+	RequestID                string
+	SenderSignalProof        string
+	SenderRoster             string
+	SenderRosterVerifiedAtMS int64
+	QueueExpiresAt           time.Time // trusted deadline capped by verified signed validity
+	Ciphertext               []byte
 }
 
 // ReserveFriendRequest records only metadata. The caller must run this in an
@@ -58,7 +60,7 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	address := envelope.address()
 	addressed := address != (FriendRequestAddress{})
 	if addressed {
-		if !address.valid() {
+		if !address.valid() || (address.SenderRoster != "" && address.SenderRosterVerifiedAtMS > now.UnixMilli()) {
 			return FriendRequestAdmission{}, ErrFriendCodeUnavailable
 		}
 		if _, err := ActiveGrantExpiry(ctx, tx, now.UnixMilli(), envelope.RequesterID, address.RequesterGrantID); err != nil {
@@ -101,7 +103,7 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 		if err != nil {
 			return FriendRequestAdmission{}, err
 		}
-		if storedAddress != address {
+		if !storedAddress.matchesRetry(address) {
 			return FriendRequestAdmission{}, ErrFriendRequestConflict
 		}
 		return admission, nil

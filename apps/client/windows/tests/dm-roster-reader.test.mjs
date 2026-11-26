@@ -11,7 +11,7 @@ import { friendsRosterWriterFrame, friendsRosterRecordFrame } from '../../../../
 const require = createRequire(import.meta.url);
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
-const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { DMRosterReader, readSignedRosterDevice } = require('../electron/dm-roster-reader.cjs');
 const { readTrustedFriendsDevice } = require('../electron/friends-trusted-device.cjs');
 
 function keys() {
@@ -399,6 +399,37 @@ test('current-device reads do not advance on a newer proof or authorize from a s
   assert.equal((await f.observe(fork, next, genesis)).decision, 'conflict');
   assert.equal((await f.store.load(f.scope)).quarantined, true);
   assert.equal(await read(next, writerDevice.deviceId), null);
+});
+
+test('signed historical device inspection leaves the current roster and device revocation in force', async t => {
+  const f = await fixture(t);
+  const writerDevice = deviceEntry(f.first);
+  const removed = deviceEntry(f.next);
+  const authority = authorizeV2(f.root, writerDevice);
+  const devices = [writerDevice, removed].sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const historical = rosterV2(f.root, f.first, authority, null, devices);
+  const current = rosterV2(f.root, f.first, authority, historical);
+  assert.equal((await f.observe(historical)).decision, 'accepted');
+  assert.equal((await f.observe(current, historical)).decision, 'accepted');
+  const before = await f.store.load(f.scope);
+
+  const lookup = { pinnedRoot: f.scope.pinnedRoot, proof: historical, deviceId: removed.deviceId, nowMs: 100 };
+  const historicalDevice = readSignedRosterDevice(lookup);
+  assert.deepEqual(historicalDevice, {
+    ...removed, rosterHead: historical.digest, expiresAtMs: historical.record.expiresAtMs, revision: 1,
+  });
+  assert.equal(Object.isFrozen(historicalDevice), true);
+  assert.equal(readSignedRosterDevice({ ...lookup, nowMs: historical.record.expiresAtMs }), null);
+  assert.equal(readSignedRosterDevice({ ...lookup, pinnedRoot: keys().publicKey }), null);
+  assert.equal(readSignedRosterDevice({ ...lookup, proof: current }), null);
+  assert.equal(readSignedRosterDevice({ ...lookup, proof: f.genesis }), null);
+  const tampered = { ...historical, record: { ...historical.record, signature: Buffer.alloc(64).toString('base64url') } };
+  assert.equal(readSignedRosterDevice({ ...lookup, proof: tampered }), null);
+
+  const reader = new DMRosterReader(f.makeStore());
+  assert.equal(await reader.readCurrentDevice({ ...f.scope, ...lookup }), null);
+  assert.equal(await reader.readCurrentDevice({ ...f.scope, ...lookup, proof: current }), null);
+  assert.deepEqual(await f.store.load(f.scope), before);
 });
 
 test('an exact durable v1 head stays inspection-only for device key reads', async t => {

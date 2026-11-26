@@ -76,7 +76,7 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 		}
 		var recipientHead string
 		var rosterUntil time.Time
-		var senderProof string
+		var senderProof, senderRoster string
 		if addressed {
 			roster, err := loadRelayRoster(ctx, tx, gate.authority.scope, input.RecipientID)
 			if err != nil {
@@ -101,6 +101,11 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			if err := verifyRelaySignalIdentity(proof, sender, now); err != nil {
 				return err
 			}
+			encodedRoster, err := json.Marshal(sender.proof)
+			if err != nil {
+				return err
+			}
+			senderRoster = string(encodedRoster)
 			encoded, err := json.Marshal(proof)
 			if err != nil {
 				return err
@@ -114,6 +119,12 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
 			RequestID: input.RequestID, SenderSignalProof: senderProof,
 			QueueExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
+		if addressed {
+			// Keep the capture time fixed across the Manager plan and commit.
+			// The live checks above still run at both stages.
+			envelope.SenderRoster = senderRoster
+			envelope.SenderRosterVerifiedAtMS = started.UnixMilli()
+		}
 		admitted, err = relaypolicy.ReserveFriendRequest(ctx, tx, gate.authority.scope, now,
 			input.FriendCode, policy.limits, envelope)
 		if err != nil {

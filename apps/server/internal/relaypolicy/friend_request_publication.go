@@ -145,8 +145,9 @@ func PublishReservedFriendRequest(ctx context.Context, db *sql.DB, broker Friend
 	if err != nil {
 		return 0, err
 	}
+	address := envelope.address()
 	if row.recipient != envelope.RecipientID || row.size != int64(len(envelope.Ciphertext)) ||
-		row.address != envelope.address() {
+		(address != (FriendRequestAddress{}) && !address.valid()) || !row.address.matchesRetry(address) {
 		return 0, ErrFriendRequestConflict
 	}
 	ciphertext := bytes.Clone(envelope.Ciphertext)

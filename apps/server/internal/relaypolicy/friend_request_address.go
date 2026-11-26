@@ -10,16 +10,22 @@ import (
 )
 
 const FriendRequestAddressTable = "relay_friend_request_addresses"
+const FriendRequestSenderRosterTable = "relay_friend_request_sender_rosters"
 
 const maxFriendRequestSenderProofBytes = 1024
+const maxFriendRequestSenderRosterBytes = 8192
 
-// FriendRequestAddress is immutable after reservation. SenderSignalProof is
-// compact public metadata verified by the authenticated submit adapter.
+// FriendRequestAddress is immutable after reservation. SenderSignalProof and
+// SenderRoster are public evidence verified by the authenticated submit adapter.
+// Addresses reserved before roster snapshots were supported have neither roster
+// bytes nor a verification timestamp.
 type FriendRequestAddress struct {
-	RecipientDeviceID string
-	RequesterDeviceID string
-	RequesterGrantID  string
-	SenderSignalProof string
+	RecipientDeviceID        string
+	RequesterDeviceID        string
+	RequesterGrantID         string
+	SenderSignalProof        string
+	SenderRoster             string
+	SenderRosterVerifiedAtMS int64
 }
 
 func validFriendRequestDeviceID(id string) bool {
@@ -27,23 +33,41 @@ func validFriendRequestDeviceID(id string) bool {
 }
 
 func (address FriendRequestAddress) valid() bool {
-	proof := address.SenderSignalProof
 	return validFriendRequestDeviceID(address.RecipientDeviceID) &&
 		validFriendRequestDeviceID(address.RequesterDeviceID) &&
-		validGrantID(address.RequesterGrantID) && len(proof) >= 2 &&
-		len(proof) <= maxFriendRequestSenderProofBytes && proof[0] == '{' &&
-		proof[len(proof)-1] == '}' && json.Valid([]byte(proof))
+		validGrantID(address.RequesterGrantID) &&
+		validFriendRequestJSONObject(address.SenderSignalProof, maxFriendRequestSenderProofBytes) &&
+		((address.SenderRoster == "" && address.SenderRosterVerifiedAtMS == 0) ||
+			(address.SenderRosterVerifiedAtMS > 0 && validFriendRequestJSONObject(address.SenderRoster, maxFriendRequestSenderRosterBytes)))
+}
+
+func validFriendRequestJSONObject(value string, limit int) bool {
+	return len(value) >= 2 && len(value) <= limit && value[0] == '{' &&
+		value[len(value)-1] == '}' && json.Valid([]byte(value))
+}
+
+func (address FriendRequestAddress) matchesRetry(retry FriendRequestAddress) bool {
+	// An older address can be retried after upgrade, but a retry must never
+	// add a historical verification record to an existing address.
+	if address.SenderRoster == "" {
+		retry.SenderRoster = ""
+	}
+	retry.SenderRosterVerifiedAtMS = address.SenderRosterVerifiedAtMS
+	return address == retry
 }
 
 func (envelope FriendRequestEnvelope) address() FriendRequestAddress {
-	if envelope.RecipientDeviceID == "" && envelope.SenderSignalProof == "" {
+	if envelope.RecipientDeviceID == "" && envelope.SenderSignalProof == "" &&
+		envelope.SenderRoster == "" && envelope.SenderRosterVerifiedAtMS == 0 {
 		return FriendRequestAddress{}
 	}
 	return FriendRequestAddress{
-		RecipientDeviceID: envelope.RecipientDeviceID,
-		RequesterDeviceID: envelope.RequesterDeviceID,
-		RequesterGrantID:  envelope.RequesterGrantID,
-		SenderSignalProof: envelope.SenderSignalProof,
+		RecipientDeviceID:        envelope.RecipientDeviceID,
+		RequesterDeviceID:        envelope.RequesterDeviceID,
+		RequesterGrantID:         envelope.RequesterGrantID,
+		SenderSignalProof:        envelope.SenderSignalProof,
+		SenderRoster:             envelope.SenderRoster,
+		SenderRosterVerifiedAtMS: envelope.SenderRosterVerifiedAtMS,
 	}
 }
 
@@ -89,6 +113,20 @@ func readFriendRequestAddress(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 	if err != nil {
 		return FriendRequestAddress{}, err
 	}
+	present, err = friendRequestTrackingTablePresent(ctx, tx, FriendRequestSenderRosterTable)
+	if err != nil {
+		return FriendRequestAddress{}, err
+	}
+	if present {
+		err = tx.QueryRowContext(ctx, `
+			SELECT sender_roster, verified_at_ms FROM main.relay_friend_request_sender_rosters
+			WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?`,
+			scope.RelayID, scope.GenerationID, requesterID, requestID).
+			Scan(&address.SenderRoster, &address.SenderRosterVerifiedAtMS)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return FriendRequestAddress{}, err
+		}
+	}
 	if storedRecipient != recipientID || !address.valid() {
 		return FriendRequestAddress{}, ErrFriendRequestJournal
 	}
@@ -104,6 +142,21 @@ func insertFriendRequestAddress(ctx context.Context, tx *sql.Tx, scope FriendCod
 		scope.RelayID, scope.GenerationID, envelope.RequesterID, envelope.RequestID,
 		envelope.RecipientID, address.RecipientDeviceID, address.RequesterDeviceID,
 		address.RequesterGrantID, address.SenderSignalProof)
+	if err != nil || address.SenderRoster == "" {
+		return err
+	}
+	present, err := friendRequestTrackingTablePresent(ctx, tx, FriendRequestSenderRosterTable)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return ErrFriendRequestJournal
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO main.relay_friend_request_sender_rosters
+		(relay_id,generation_id,requester_id,request_id,sender_roster,verified_at_ms) VALUES (?,?,?,?,?,?)`,
+		scope.RelayID, scope.GenerationID, envelope.RequesterID, envelope.RequestID,
+		address.SenderRoster, address.SenderRosterVerifiedAtMS)
 	return err
 }
 

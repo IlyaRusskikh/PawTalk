@@ -11,7 +11,7 @@ const maxControlBytes = 4096;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
 const maxSignalIdentityBytes = 1024;
-const maxFriendSenderBytes = 8192 + maxSignalIdentityBytes;
+const maxFriendSenderBytes = 2 * 8192 + maxSignalIdentityBytes + 128;
 const requestTimeoutMs = 5000;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
@@ -160,10 +160,7 @@ function validSendGuards(beforeSend, withSend) {
     : beforeSend === undefined && typeof withSend === 'function';
 }
 
-function friendRequestSenderFrom(reply, senderId) {
-  const proof = isShape(reply, ['proof', 'roster']) ? signalIdentityProof(reply.proof) : null;
-  if (!proof || proof.profileId !== senderId) throw mailboxError('PROTOCOL');
-  const { roster } = reply;
+function friendSenderRoster(roster, senderDeviceId) {
   if (!isShape(roster, ['version', 'root', 'approval', 'record']) || roster.version !== 2
     || !base64url(roster.root, 32)) throw mailboxError('PROTOCOL');
   const { approval, record } = roster;
@@ -187,12 +184,27 @@ function friendRequestSenderFrom(reply, senderId) {
     previous = device.deviceId;
     Object.freeze(device);
   }
-  if (!record.devices.some(device => device.deviceId === proof.deviceId)) throw mailboxError('PROTOCOL');
+  if (!record.devices.some(device => device.deviceId === senderDeviceId)) throw mailboxError('PROTOCOL');
   Object.freeze(record.devices);
   Object.freeze(record);
   Object.freeze(approval);
+  return Object.freeze(roster);
+}
+
+function friendRequestSenderFrom(reply, senderId) {
+  const hasHistory = isShape(reply, ['proof', 'roster', 'previousRoster', 'verifiedAtMs']);
+  const proof = hasHistory || isShape(reply, ['proof', 'roster']) ? signalIdentityProof(reply.proof) : null;
+  if (!proof || proof.profileId !== senderId) throw mailboxError('PROTOCOL');
+  const roster = friendSenderRoster(reply.roster, proof.deviceId);
   // These public facts still require roster and signature verification.
-  return Object.freeze({ proof: Object.freeze(proof), roster: Object.freeze(roster) });
+  if (!hasHistory) return Object.freeze({ proof: Object.freeze(proof), roster });
+  const previousRoster = friendSenderRoster(reply.previousRoster, proof.deviceId);
+  const { verifiedAtMs } = reply;
+  if (!timestamp(verifiedAtMs) || verifiedAtMs >= previousRoster.record.expiresAtMs
+    || previousRoster.root !== roster.root || previousRoster.record.revision >= roster.record.revision) {
+    throw mailboxError('PROTOCOL');
+  }
+  return Object.freeze({ proof: Object.freeze(proof), roster, previousRoster, verifiedAtMs });
 }
 
 function acknowledgementFrom(reply) {

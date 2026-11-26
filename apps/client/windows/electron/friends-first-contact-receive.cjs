@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
+const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -71,24 +72,33 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     if (friendsProfileIdForRoot(senderRoot) !== senderId || metadata.proof?.profileId !== senderId || !id(senderDeviceId)) {
       return 'rejected';
     }
-    const entries = metadata.roster.record?.devices;
-    const claimedDevice = Array.isArray(entries) && entries.length <= 10 &&
-      entries.find(entry => entry?.deviceId === senderDeviceId);
-    if (!claimedDevice) return 'rejected';
-    const claimed = { peerProfileId: senderId, deviceId: senderDeviceId, deviceKey: claimedDevice.deviceKey,
-      rosterHead: metadata.proof.rosterHead, expiresAtMs: metadata.roster.record.expiresAtMs };
-    // A valid device signature alone does not authorize the key. The signed
-    // roster must still prove this exact entry and pass the checkpoint check.
-    const peer = verifyFriendsSignalIdentityProof({ api, proof: metadata.proof, device: claimed,
-      peerProfileId: senderId, nowMs: readTime() });
+    const checkAt = readTime();
+    const { previousRoster, verifiedAtMs } = metadata;
+    const historical = previousRoster !== undefined || verifiedAtMs !== undefined;
+    if (historical && (previousRoster?.root !== senderRoot || !time(verifiedAtMs) || verifiedAtMs > checkAt)) return 'rejected';
+    const deviceInput = { pinnedRoot: senderRoot, deviceId: senderDeviceId };
+    const claimed = readSignedRosterDevice({ ...deviceInput, proof: metadata.roster, nowMs: checkAt });
+    const signedBy = historical ? readSignedRosterDevice({ ...deviceInput, proof: previousRoster, nowMs: verifiedAtMs }) : claimed;
+    if (!claimed || !signedBy || claimed.deviceKey !== signedBy.deviceKey) return 'rejected';
+    if (historical && (signedBy.revision >= claimed.revision ||
+        (signedBy.revision + 1 === claimed.revision && metadata.roster.record.predecessor !== signedBy.rosterHead))) {
+      return 'rejected';
+    }
+    // The Relay timestamp can only place the old signature inside its signed
+    // window. Current authorization comes from the independently verified head.
+    const peer = verifyFriendsSignalIdentityProof({ api, proof: metadata.proof,
+      device: { ...signedBy, peerProfileId: senderId }, peerProfileId: senderId, nowMs: historical ? verifiedAtMs : checkAt });
     if (!peer) return 'rejected';
     const pair = await pairs.readPair(receiver.profileId, senderId);
     if (pair?.pair.blocked || (pair && pair.peerRoot !== senderRoot)) return 'rejected';
-    const rosterInput = { localProfileId: receiver.profileId, pinnedRoot: senderRoot,
-      proof: metadata.roster, deviceId: senderDeviceId };
+    const rosterInput = { ...deviceInput, localProfileId: receiver.profileId, proof: metadata.roster };
     const history = await readRosterHistory?.({ ...rosterInput, signal });
-    const observed = await rosters.observe({ ...rosterInput, nowMs: readTime(),
+    let observed = await rosters.observe({ ...rosterInput, nowMs: readTime(),
       headProof: history?.headProof ?? metadata.roster, predecessorProof: history?.predecessorProof });
+    if (observed.decision === 'missing-authority-proof' && historical && !history?.headProof) {
+      observed = await rosters.observe({ ...rosterInput, nowMs: readTime(),
+        headProof: previousRoster, predecessorProof: history?.predecessorProof });
+    }
     if (!['accepted', 'unchanged'].includes(observed.decision)) return 'deferred';
     const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });
     if (!sameRosterDevice(device, claimed)) return 'rejected';

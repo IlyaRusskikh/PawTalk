@@ -32,7 +32,7 @@ function signFriendsSignalIdentityProof({ profileId, deviceId, rosterHead, signa
   return Object.freeze({ ...payload, signature });
 }
 
-// device comes from the trusted reader for a pinned friend's current roster.
+// The caller verifies the signed roster and enforces current authorization.
 // Proof fields, including the Signal key, can come from an untrusted Relay.
 function verifyFriendsSignalIdentityProof({ api, proof, device, peerProfileId, nowMs }) {
   if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.keys(proof).length !== shape.length ||

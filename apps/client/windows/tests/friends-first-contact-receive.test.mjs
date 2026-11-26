@@ -47,7 +47,7 @@ function signed(fields, frame, signer) {
   return { value: { ...fields, signature: signature.toString('base64url') }, digest: digest(frame, signature) };
 }
 
-function example() {
+function example({ initialExpiry = at + 400_000 } = {}) {
   const sender = ed25519();
   const writer = ed25519();
   const senderDevice = ed25519();
@@ -56,14 +56,18 @@ function example() {
   const approvalFields = { writerDevice: writer.device.deviceId, writerKey: writer.root,
     afterRevision: 0, afterDigest: '', formerAuthority: '', validUntilMs: at + 600_000 };
   const approval = signed(approvalFields, friendsRosterWriterFrame(sender.root, approvalFields), sender);
-  function roster(revision, predecessor, devices) {
-    const recordFields = { revision, predecessor, expiresAtMs: at + 400_000,
+  function roster(revision, predecessor, devices, expiresAtMs = at + 400_000) {
+    const recordFields = { revision, predecessor, expiresAtMs,
       devices: devices.toSorted((left, right) => left.deviceId < right.deviceId ? -1 : 1) };
     const record = signed(recordFields, friendsRosterRecordFrame(sender.root, approval.digest, recordFields), writer);
     return { proof: { version: 2, root: sender.root, approval: approval.value, record: record.value }, head: record.digest };
   }
-  const initial = roster(1, '', [writer.device, senderDevice.device]);
+  const initial = roster(1, '', [writer.device, senderDevice.device], initialExpiry);
+  const renewed = roster(2, initial.head, [writer.device, senderDevice.device]);
+  const newest = roster(3, renewed.head, [writer.device, senderDevice.device]);
+  const competing = roster(2, initial.head, [writer.device, senderDevice.device], at + 500_000);
   const updated = roster(2, initial.head, [writer.device]);
+  const conflicting = roster(2, keyId(90), [writer.device, senderDevice.device]);
   const reference = { senderId: sender.profileId, requestId: keyId(7), expiresAtMs: at + 200_000 };
   const signalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 27)]).toString('base64url');
   const senderIdentity = signFriendsSignalIdentityProof({
@@ -85,7 +89,8 @@ function example() {
   }));
   const cipher = Buffer.from([3, 52, 22, 18]);
   return { local, localRoot: recipient.root, sender, senderDevice, signalPublicKey, reference,
-    initial, updated, plaintext, cipher, metadata: { proof: senderIdentity, roster: initial.proof } };
+    initial, renewed, newest, competing, updated, conflicting, plaintext, cipher,
+    metadata: { proof: senderIdentity, roster: initial.proof } };
 }
 
 function openStorage(profileId, path) {
@@ -123,6 +128,7 @@ function receiver(setup) {
   let packetExpiry = reference.expiresAtMs;
   let opens = 0;
   let rotateWhen;
+  let knownHead;
   let loseNextAck = false;
   class FixturePublicKey {
     static deserialize(bytes) { return new FixturePublicKey(bytes); }
@@ -136,8 +142,9 @@ function receiver(setup) {
     assert.equal(observation.decision, 'accepted');
   }
 
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(checkpointCredentials));
+
   async function process(storage) {
-    const rosters = new DMRosterReader(new DMRosterCheckpointStore(checkpointCredentials));
     const expectedTarget = { senderId: sender.profileId, requestId: reference.requestId };
     const mailbox = {
       async pendingFriendRequests(cursor, { beforeSend }) {
@@ -180,6 +187,7 @@ function receiver(setup) {
     return processFirstContactInboxPage({
       mailbox, local, localRoot, storage, rosters, api, leaseExpiresAtMs: at + 120_000,
       requireCurrent: () => true, policy: 'community-members', maximumRequests: 8, now: () => now,
+      readRosterHistory: () => knownHead && { headProof: knownHead },
       bindSignal({ api: supplied, local: recipient, peer }) {
         assert.equal(supplied, api);
         assert.deepEqual(recipient, local);
@@ -202,6 +210,8 @@ function receiver(setup) {
     });
   }
   return { process, relayCalls, openCount: () => opens, checkpointCount: () => rosterSlots.size,
+    seedRoster: (proof, nowMs, headProof) => rosters.observe({ ...scope, proof, nowMs, headProof }),
+    withKnownHead: value => { knownHead = value; },
     withCiphertext: value => { ciphertext = value; },
     withMetadata: value => { metadata = value; }, withExpiry: value => { packetExpiry = value; },
     rotateRoster: value => { rotateWhen = value; },
@@ -247,6 +257,77 @@ test('first contact authenticates sender and exact recipient, commits once, and 
     await storage.close();
     unlinkSync(path);
     rmdirSync(directory);
+  }
+});
+
+test('an expired sender roster authenticates its queued packet only with a current authorized device', async t => {
+  for (const scenario of ['first observation', 'known old head', 'known renewed head', 'revoked', 'fork', 'future capture', 'expired at capture']) {
+    await t.test(scenario, async () => {
+      const setup = example({ initialExpiry: at + 15_000 });
+      const fixture = receiver(setup);
+      const storage = openStorage(setup.local.profileId, ':memory:');
+      try {
+        if (scenario === 'known old head') {
+          assert.equal((await fixture.seedRoster(setup.initial.proof, at + 10_000)).decision, 'accepted');
+        }
+        if (scenario === 'known renewed head') {
+          assert.equal((await fixture.seedRoster(setup.renewed.proof, now)).decision, 'accepted');
+        }
+        const current = scenario === 'revoked' ? setup.updated : scenario === 'fork' ? setup.conflicting : setup.renewed;
+        const verifiedAtMs = scenario === 'future capture' ? now + 1 : scenario === 'expired at capture' ? at + 15_000 : at + 5_000;
+        fixture.withMetadata({ ...setup.metadata, roster: current.proof, previousRoster: setup.initial.proof, verifiedAtMs });
+        if (['revoked', 'fork', 'future capture', 'expired at capture'].includes(scenario)) {
+          assert.deepEqual(await fixture.process(storage), counts({ rejected: 1 }));
+          assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof']);
+          assert.equal(fixture.openCount(), 0);
+        } else {
+          assert.deepEqual(await fixture.process(storage), counts({ committed: 1, settled: 1 }));
+          assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'ciphertext', 'acknowledge']);
+          assert.equal(fixture.openCount(), 1);
+        }
+      } finally {
+        await storage.close();
+      }
+    });
+  }
+});
+
+test('delayed sender evidence cannot bypass quarantine after a known fork', async () => {
+  const setup = example({ initialExpiry: at + 15_000 });
+  const fixture = receiver(setup);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  try {
+    assert.equal((await fixture.seedRoster(setup.renewed.proof, now)).decision, 'accepted');
+    fixture.withKnownHead(setup.renewed.proof);
+    const history = { ...setup.metadata, previousRoster: setup.initial.proof, verifiedAtMs: at + 5_000 };
+    fixture.withMetadata({ ...history, roster: setup.competing.proof });
+    assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+    fixture.withMetadata({ ...history, roster: setup.renewed.proof });
+    assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+    assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'list', 'sender-proof']);
+    assert.equal(fixture.openCount(), 0);
+  } finally {
+    await storage.close();
+  }
+});
+
+test('delayed sender evidence waits for a missing intermediate checkpoint', async () => {
+  const setup = example({ initialExpiry: at + 15_000 });
+  const fixture = receiver(setup);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  try {
+    assert.equal((await fixture.seedRoster(setup.initial.proof, at + 10_000)).decision, 'accepted');
+    fixture.withMetadata({ ...setup.metadata, roster: setup.newest.proof,
+      previousRoster: setup.initial.proof, verifiedAtMs: at + 5_000 });
+    assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+    assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof']);
+    assert.equal(fixture.openCount(), 0);
+    assert.equal((await fixture.seedRoster(setup.renewed.proof, now, setup.initial.proof)).decision, 'accepted');
+    fixture.withKnownHead(setup.renewed.proof);
+    assert.deepEqual(await fixture.process(storage), counts({ committed: 1, settled: 1 }));
+    assert.equal(fixture.openCount(), 1);
+  } finally {
+    await storage.close();
   }
 });
 

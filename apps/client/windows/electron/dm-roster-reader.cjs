@@ -95,6 +95,17 @@ function namesHead(proof, revision, digest) {
   return proof?.checkpoint.revision === revision && proof.checkpoint.digest === digest;
 }
 
+// Verifies signed membership at the supplied time without consulting a checkpoint.
+function readSignedRosterDevice({ pinnedRoot, proof, deviceId, nowMs }) {
+  if (!positiveTime(nowMs) || !isHex(deviceId, 64)) return null;
+  const roster = readVerifiedProof(pinnedRoot, proof);
+  if (!roster?.deviceEntries || roster.expiresAtMs <= nowMs) return null;
+  const device = roster.deviceEntries.find(entry => entry.deviceId === deviceId);
+  if (!device) return null;
+  const { digest: rosterHead, revision } = roster.checkpoint;
+  return Object.freeze({ ...device, rosterHead, expiresAtMs: roster.expiresAtMs, revision });
+}
+
 function verifyAuthority(known, candidate, predecessor) {
   if (known.authorityId === candidate.authorityId) return null;
   const head = known.checkpoint;
@@ -145,17 +156,16 @@ class DMRosterReader {
   }
 
   #lookupDevice({ localProfileId, pinnedRoot, proof, deviceId, nowMs }) {
-    if (!positiveTime(nowMs) || !isHex(localProfileId, 64) || !isHex(deviceId, 64)) return null;
-    const roster = readVerifiedProof(pinnedRoot, proof);
-    if (!roster?.deviceEntries || roster.expiresAtMs <= nowMs) return null;
-    const device = roster.deviceEntries.find(entry => entry.deviceId === deviceId);
-    if (!device) return null;
+    if (!isHex(localProfileId, 64)) return null;
+    const signedDevice = readSignedRosterDevice({ pinnedRoot, proof, deviceId, nowMs });
+    if (!signedDevice) return null;
+    const { revision, ...device } = signedDevice;
     return {
       scope: { localProfileId, pinnedRoot },
       project(current) {
         if (!current || current.quarantined || current.head.root !== pinnedRoot ||
-            !namesHead(roster, current.head.revision, current.head.digest)) return null;
-        return Object.freeze({ ...device, rosterHead: roster.checkpoint.digest, expiresAtMs: roster.expiresAtMs });
+            current.head.revision !== revision || current.head.digest !== device.rosterHead) return null;
+        return Object.freeze(device);
       },
     };
   }
@@ -202,4 +212,4 @@ class DMRosterReader {
   }
 }
 
-module.exports = { DMRosterReader };
+module.exports = { DMRosterReader, readSignedRosterDevice };

@@ -110,6 +110,19 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_addresses (
 CREATE INDEX IF NOT EXISTS relay_friend_request_device_recipient
     ON relay_friend_request_addresses(relay_id, generation_id, recipient_id, recipient_device_id, requester_id, request_id);
 
+CREATE TABLE IF NOT EXISTS relay_friend_request_sender_rosters (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    sender_roster TEXT NOT NULL CHECK (length(CAST(sender_roster AS BLOB)) BETWEEN 2 AND 8192
+        AND json_valid(sender_roster) AND json_type(sender_roster) = 'object'),
+    verified_at_ms INTEGER NOT NULL CHECK (verified_at_ms > 0),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
+        REFERENCES relay_friend_request_addresses(relay_id, generation_id, requester_id, request_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_friend_request_publications (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

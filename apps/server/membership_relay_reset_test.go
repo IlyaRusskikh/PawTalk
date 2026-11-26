@@ -112,7 +112,8 @@ func (fixture relayResetTestFixture) seedPreKeyClaim(ctx context.Context, tx *sq
 			RequesterGrantID: senderGrant, RecipientID: fixture.claim.ProfileID, RecipientDeviceID: fixture.claim.DeviceID,
 			RecipientRosterHead: fixture.claim.RosterHead, RequirePreKeyClaim: true, RequestID: requestID,
 			SenderSignalProof: `{"fixture":"authenticated-before-reset"}`,
-			QueueExpiresAt:    fixture.now.Add(time.Minute), Ciphertext: ciphertext})
+			SenderRoster:      `{"fixture":"sender-roster-before-reset"}`, SenderRosterVerifiedAtMS: fixture.now.UnixMilli(),
+			QueueExpiresAt: fixture.now.Add(time.Minute), Ciphertext: ciphertext})
 	if err != nil {
 		return err
 	}
@@ -139,6 +140,7 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 		{"relay_friend_request_publications", 2}, {"relay_session_rosters", 1},
 		{relaypolicy.SignalPreKeyPublicationTable, 1}, {relaypolicy.SignalPreKeyClaimTable, 1},
 		{relaypolicy.FriendRequestAddressTable, 1}, {relaypolicy.FriendRequestSettlementTable, 1},
+		{relaypolicy.FriendRequestSenderRosterTable, 1},
 	} {
 		if !retained {
 			tc.count = 0
@@ -195,16 +197,17 @@ func expectRelayResetMailboxBrokerRows(t *testing.T, fixture relayResetTestFixtu
 func TestRelayResetClearsOnlyOldGenerationAndDoesNotTrustOldDigest(t *testing.T) {
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	community := bootstrapTestServer(t, fixture.store, newTestMemberSigner(1))
-	fixture.seedOldAuthority(t, community.Access.ProfileID)
+	old := fixture.seedOldAuthority(t, community.Access.ProfileID)
 	expectRelayResetMetadata(t, fixture, true)
+	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, old, nil)
 	ctx := t.Context()
 	var version int
 	if err := fixture.store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	// Recovery has independent host approval. The old database need not still
-	// match its once-committed digest, but its stored scope must be exact.
-	if _, err := fixture.store.db.ExecContext(ctx, "UPDATE relay_server_authority SET digest=?", strings.Repeat("4", 64)); err != nil {
+	// A historical verification timestamp is covered by the authority digest.
+	// Recovery has independent approval and can still retire that exact scope.
+	if _, err := fixture.store.db.ExecContext(ctx, "UPDATE relay_friend_request_sender_rosters SET verified_at_ms=verified_at_ms+1"); err != nil {
 		t.Fatal(err)
 	}
 	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)

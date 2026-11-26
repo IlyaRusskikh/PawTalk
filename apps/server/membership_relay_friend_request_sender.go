@@ -4,14 +4,51 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
 
 type relayFriendRequestSenderProof struct {
-	Proof  relaySignalIdentityProof `json:"proof"`
-	Roster relayRosterProof         `json:"roster"`
+	Proof          relaySignalIdentityProof `json:"proof"`
+	Roster         relayRosterProof         `json:"roster"`
+	PreviousRoster *relayRosterProof        `json:"previousRoster,omitempty"`
+	VerifiedAtMS   int64                    `json:"verifiedAtMs,omitempty"`
+}
+
+func resolveFriendRequestSenderProof(proof relaySignalIdentityProof, address relaypolicy.FriendRequestAddress,
+	current storedRelayRoster, now time.Time) (relayFriendRequestSenderProof, error) {
+	reply := relayFriendRequestSenderProof{Proof: proof, Roster: current.proof}
+	if proof.RosterHead == current.head {
+		return reply, verifyRelaySignalIdentity(proof, current, now)
+	}
+	if current.quarantined || current.profileID != proof.ProfileID || current.proof.Record.ExpiresMS <= now.UnixMilli() {
+		return relayFriendRequestSenderProof{}, errRelayRosterDenied
+	}
+	var previous relayRosterProof
+	verifiedAt := address.SenderRosterVerifiedAtMS
+	if verifiedAt <= 0 || verifiedAt > now.UnixMilli() || len(address.SenderRoster) > relayRosterProofLimit ||
+		json.Unmarshal([]byte(address.SenderRoster), &previous) != nil {
+		return relayFriendRequestSenderProof{}, errRelayRosterDenied
+	}
+	archived, err := verifyRelayRoster(previous)
+	if err != nil || previous.Root != current.proof.Root || previous.Record.Revision >= current.proof.Record.Revision ||
+		(previous.Record.Revision+1 == current.proof.Record.Revision && current.proof.Record.Predecessor != archived.head) {
+		return relayFriendRequestSenderProof{}, errRelayRosterDenied
+	}
+	if err := verifyRelaySignalIdentity(proof, storedRelayRoster{verifiedRelayRoster: archived}, time.UnixMilli(verifiedAt)); err != nil {
+		return relayFriendRequestSenderProof{}, err
+	}
+	index := slices.IndexFunc(previous.Record.Devices, func(device relayRosterDevice) bool {
+		return device.DeviceID == proof.DeviceID
+	})
+	if index < 0 || !slices.Contains(current.proof.Record.Devices, previous.Record.Devices[index]) {
+		return relayFriendRequestSenderProof{}, errRelayRosterDenied
+	}
+	reply.PreviousRoster = &previous
+	reply.VerifiedAtMS = verifiedAt
+	return reply, nil
 }
 
 // A current recipient device can read sender authentication material only
@@ -58,10 +95,10 @@ func (mailbox relayDeviceMailbox) friendRequestSender(ctx context.Context, bindi
 		if err != nil {
 			return err
 		}
-		if err := verifyRelaySignalIdentity(reply.Proof, roster, now); err != nil {
+		reply, err = resolveFriendRequestSenderProof(reply.Proof, address, roster, now)
+		if err != nil {
 			return err
 		}
-		reply.Roster = roster.proof
 		deadline = time.UnixMilli(min(session.ExpiresMS, expires.UnixMilli(), senderExpiry, roster.proof.Record.ExpiresMS))
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	})

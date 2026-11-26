@@ -250,6 +250,15 @@ function friendSenderFacts() {
   };
 }
 
+function renewedFriendSenderFacts() {
+  const { proof, roster: previousRoster } = friendSenderFacts();
+  const roster = {
+    ...previousRoster,
+    record: { ...previousRoster.record, revision: 2, predecessor: proof.rosterHead },
+  };
+  return { proof, roster, previousRoster, verifiedAtMs: previousRoster.record.expiresAtMs - 500 };
+}
+
 test('addressed friend request snapshots its device proof and receives separate public sender facts', async t => {
   const facts = friendSenderFacts();
   const acceptance = { sequence: '7', expiresAtMs: friendRequest.expiresAtMs - 500 };
@@ -319,8 +328,38 @@ test('addressed friend request rejects invalid device proofs and scope before tr
   assert.deepEqual(receiver.seen.map(({ op }) => op), ['begin', 'finish']);
 });
 
+test('first-contact sender metadata can include a separate frozen signed roster snapshot', async t => {
+  const facts = renewedFriendSenderFacts();
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'getFriendIdentity', ...friendReference });
+    reply(response, 200, facts);
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  const sender = await mailbox.fetchFriendRequestSender(friendReference);
+  assert.deepEqual(sender, facts);
+  assert.equal(Object.isFrozen(sender.previousRoster), true);
+  assert.equal(Object.isFrozen(sender.previousRoster.approval), true);
+  assert.equal(Object.isFrozen(sender.previousRoster.record), true);
+  assert.equal(Object.isFrozen(sender.previousRoster.record.devices[0]), true);
+});
+
+test('oversized first-contact sender metadata closes the mailbox even with a valid response shape', async t => {
+  const body = Buffer.from(JSON.stringify(renewedFriendSenderFacts()) + ' '.repeat(18_000));
+  const relay = await fixture(t, (input, response) => {
+    assert.deepEqual(input, { op: 'getFriendIdentity', ...friendReference });
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(body);
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.fetchFriendRequestSender(friendReference), protocol);
+  await assert.rejects(mailbox.fetchFriendRequestSender(friendReference), closed);
+});
+
 test('malformed first-contact sender facts close the mailbox without revealing peer-supplied details', async t => {
   const facts = friendSenderFacts();
+  const renewed = renewedFriendSenderFacts();
   for (const [name, response] of [
     ['wrong sender', { ...facts, proof: { ...facts.proof, profileId: hexId('7') } }],
     ['sender device absent', { ...facts, proof: { ...facts.proof, deviceId: hexId('7') } }],
@@ -328,7 +367,13 @@ test('malformed first-contact sender facts close the mailbox without revealing p
     ['extra roster field', { ...facts, roster: { ...facts.roster, credential: token } }],
     ['extra nested field', { ...facts, roster: { ...facts.roster, approval: { ...facts.roster.approval, credential: token } } }],
     ['unsafe deadline', { ...facts, roster: { ...facts.roster, record: { ...facts.roster.record, expiresAtMs: 2 ** 53 } } }],
-    ['oversized body', { ...facts, padding: token.repeat(400) }],
+    ['previous roster without verification time', { ...facts, previousRoster: renewed.previousRoster }],
+    ['verification time without previous roster', { ...facts, verifiedAtMs: renewed.verifiedAtMs }],
+    ['invalid previous roster', { ...renewed, previousRoster: { ...renewed.previousRoster, version: 1 } }],
+    ['unrelated previous root', { ...renewed, previousRoster: { ...renewed.previousRoster, root: Buffer.alloc(32, 6).toString('base64url') } }],
+    ['non-advancing current revision', { ...renewed, roster: renewed.previousRoster }],
+    ['unsafe verification time', { ...renewed, verifiedAtMs: 2 ** 53 }],
+    ['verification after signed window', { ...renewed, verifiedAtMs: renewed.previousRoster.record.expiresAtMs }],
   ]) {
     await t.test(name, async child => {
       const relay = await fixture(child, (input, replyTo, reply) => {

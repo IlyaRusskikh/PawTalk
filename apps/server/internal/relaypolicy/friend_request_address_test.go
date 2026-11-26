@@ -21,6 +21,9 @@ func addressedFriendRequest(claim SignalPreKeyClaim, now time.Time) FriendReques
 
 func TestRelayFriendRequestAddressRequiresClaimAndBindsRetries(t *testing.T) {
 	f := newSignalPreKeyClaimFixture(t)
+	if _, err := f.db.ExecContext(t.Context(), `DROP TABLE main.relay_friend_request_sender_rosters`); err != nil {
+		t.Fatal(err)
+	}
 	envelope := addressedFriendRequest(f.claim, f.now)
 	f.publish(t, f.claim.RecipientDeviceID, f.claim.RecipientRosterHead, 8, f.now.Add(5*time.Minute))
 	reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), envelope, ErrFriendCodeUnavailable)
@@ -30,12 +33,19 @@ func TestRelayFriendRequestAddressRequiresClaimAndBindsRetries(t *testing.T) {
 	sibling := envelope
 	sibling.RecipientDeviceID = strings.Repeat("a", 64)
 	reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), sibling, ErrFriendCodeUnavailable)
+	qualified := envelope
+	qualified.SenderRoster = `{"fixture":"new roster evidence"}`
+	qualified.SenderRosterVerifiedAtMS = f.now.UnixMilli()
+	reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), qualified, ErrFriendRequestJournal)
 	expectFriendRequestCharges(t, f.db, 0, 0, 0)
 	if result := reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), envelope, nil); result.Duplicate {
 		t.Fatal("first reservation was a duplicate")
 	}
-	if result := reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), envelope, nil); !result.Duplicate {
-		t.Fatal("exact retry did not match")
+	if _, err := f.db.ExecContext(t.Context(), grantsSchema); err != nil {
+		t.Fatal(err)
+	}
+	if result := reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), qualified, nil); !result.Duplicate {
+		t.Fatal("exact retry did not match the legacy reservation")
 	}
 	changed := envelope
 	changed.SenderSignalProof = `{"fixture":"replacement sender proof"}`
@@ -52,6 +62,13 @@ func TestRelayFriendRequestAddressRequiresClaimAndBindsRetries(t *testing.T) {
 	if broker.puts != 0 || broker.lookups != 0 {
 		t.Fatal("mismatched publication accessed the broker")
 	}
+	if sequence, err := PublishReservedFriendRequest(t.Context(), f.db, broker, f.scope, clock, qualified); err != nil || sequence != 41 {
+		t.Fatalf("legacy publication: sequence=%d, %v", sequence, err)
+	}
+	var retained int
+	if err := f.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM main.relay_friend_request_sender_rosters`).Scan(&retained); err != nil || retained != 0 {
+		t.Fatalf("legacy retry created a roster snapshot: count=%d, %v", retained, err)
+	}
 }
 
 func TestRelayFriendRequestAddressScopesDiscoveryAndDelivery(t *testing.T) {
@@ -61,7 +78,20 @@ func TestRelayFriendRequestAddressScopesDiscoveryAndDelivery(t *testing.T) {
 		t.Fatalf("claim inserted=%t, %v", claimed.Inserted, err)
 	}
 	envelope := addressedFriendRequest(f.claim, f.now)
+	envelope.SenderRoster = `{"fixture":"archived roster"}`
+	envelope.SenderRosterVerifiedAtMS = f.now.UnixMilli()
+	for _, invalid := range []string{"", "[]", `{"fixture":"` + strings.Repeat("x", 8192) + `"}`} {
+		changed := envelope
+		changed.SenderRoster = invalid
+		reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), changed, ErrFriendCodeUnavailable)
+	}
 	admitted := reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), envelope, nil)
+	retryAt := f.now.Add(time.Second)
+	retry := envelope
+	retry.SenderRosterVerifiedAtMS = retryAt.UnixMilli()
+	if result := reserveTestFriendRequest(t, f.db, f.scope, retryAt, f.claim.FriendCode, publicationTestQueue(), retry, nil); !result.Duplicate {
+		t.Fatal("later retry did not match")
+	}
 	target := FriendRequestDeliveryTarget{RequesterID: envelope.RequesterID, RequestID: envelope.RequestID,
 		RecipientID: envelope.RecipientID, RecipientDeviceID: envelope.RecipientDeviceID, RequireAddress: true}
 	clock := func() time.Time { return f.now }
@@ -81,7 +111,21 @@ func TestRelayFriendRequestAddressScopesDiscoveryAndDelivery(t *testing.T) {
 	}
 	lookup(target, f.issue.IssuerGrantID, FriendRequestAddress{}, time.Time{}, ErrFriendRequestNotPublished)
 	broker := &publicationTestBroker{}
-	sequence, err := PublishReservedFriendRequest(t.Context(), f.db, broker, f.scope, clock, envelope)
+	for _, value := range []string{"", `{"fixture":"different roster"}`} {
+		conflict := retry
+		conflict.SenderRoster = value
+		if value == "" {
+			conflict.SenderRosterVerifiedAtMS = 0
+		}
+		reserveTestFriendRequest(t, f.db, f.scope, retryAt, f.claim.FriendCode, publicationTestQueue(), conflict, ErrFriendRequestConflict)
+		if _, err := PublishReservedFriendRequest(t.Context(), f.db, broker, f.scope, clock, conflict); !errors.Is(err, ErrFriendRequestConflict) {
+			t.Fatalf("publication accepted changed roster evidence: %v", err)
+		}
+	}
+	if broker.puts != 0 || broker.lookups != 0 {
+		t.Fatal("mismatched publication accessed the broker")
+	}
+	sequence, err := PublishReservedFriendRequest(t.Context(), f.db, broker, f.scope, func() time.Time { return retryAt }, retry)
 	if err != nil || sequence != 41 {
 		t.Fatalf("publish: sequence=%d, %v", sequence, err)
 	}

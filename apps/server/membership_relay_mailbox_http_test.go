@@ -338,11 +338,13 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 			}
 		}
 		for _, mutation := range []struct {
-			remove          string
+			queries         []string
 			clearSettlement bool
 		}{
-			{remove: "DELETE FROM relay_signal_prekey_claims"},
-			{remove: "DELETE FROM relay_friend_request_addresses", clearSettlement: true},
+			{queries: []string{"DELETE FROM relay_signal_prekey_claims"}},
+			{queries: []string{"DELETE FROM relay_friend_request_sender_rosters"}},
+			{queries: []string{"UPDATE relay_friend_request_addresses SET sender_signal_proof='{}'"}},
+			{queries: []string{"DELETE FROM relay_friend_request_sender_rosters", "DELETE FROM relay_friend_request_addresses"}, clearSettlement: true},
 		} {
 			tx := fixture.tx(t)
 			if mutation.clearSettlement {
@@ -355,13 +357,15 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 					t.Fatalf("changing the payload settlement changed the authority head: %v", err)
 				}
 			}
-			if _, err := tx.ExecContext(ctx, mutation.remove); err != nil {
-				_ = tx.Rollback()
-				t.Fatal(err)
+			for _, query := range mutation.queries {
+				if _, err := tx.ExecContext(ctx, query); err != nil {
+					_ = tx.Rollback()
+					t.Fatal(err)
+				}
 			}
 			_, err := authority.current(ctx, tx)
 			if rollbackErr := tx.Rollback(); rollbackErr != nil || !errors.Is(err, errRelayServerAuthorityMismatch) {
-				t.Fatalf("omitting a finalized request binding did not change verified authority: %v, %v", err, rollbackErr)
+				t.Fatalf("changing finalized request metadata did not change verified authority: %v, %v", err, rollbackErr)
 			}
 		}
 		return
