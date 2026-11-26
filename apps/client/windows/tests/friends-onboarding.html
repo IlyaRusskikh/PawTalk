@@ -4,9 +4,10 @@
 <body>
 <div id="root" style="height:100vh;display:flex;flex-direction:column"></div>
 <script type="module">
-  import { createElement } from 'react';
+  import { createElement, Fragment } from 'react';
   import { createRoot } from 'react-dom/client';
   import { HomeScreen } from '../src/HomeScreen';
+  import { FriendsProfile, getFriendsProfileAccess } from '../src/FriendsProfile';
   import { initializeLanguage } from '../src/i18n';
   import { applyTheme, defaultTheme, themePresets } from '../src/theme';
   import '../src/style.css';
@@ -40,10 +41,14 @@
   let disabled = false;
 
   function render() {
-    root.render(createElement(HomeScreen, {
-      hosting, disabled, onJoin: () => actions.push('join'),
-      onHost: () => actions.push(hosting ? 'manage' : 'host'),
-    }));
+    const access = getFriendsProfileAccess();
+    root.render(createElement(Fragment, null,
+      createElement(HomeScreen, {
+        hosting, disabled, onJoin: () => actions.push('join'),
+        onHost: () => actions.push(hosting ? 'manage' : 'host'),
+      }),
+      access && createElement(FriendsProfile, { ...access, page: 'profile', onCreated() {} }),
+    ));
   }
 
   window.friendsFixture = {

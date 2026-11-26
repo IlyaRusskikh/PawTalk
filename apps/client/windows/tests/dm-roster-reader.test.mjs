@@ -96,17 +96,20 @@ async function fixture(t) {
 
   // Actual CredentialStore files with a synthetic encryption adapter. The
   // proof and signature operations use real Node Ed25519 keys.
-  const makeStore = () => new DMRosterCheckpointStore(new CredentialStore(directory, {
+  const makeCredentials = () => new CredentialStore(directory, {
     isEncryptionAvailable: async () => true,
     encryptString: async value => Buffer.from(value, 'utf8'),
     decryptString: async value => value.toString('utf8'),
-  }));
-  const store = makeStore();
+  });
+  const credentials = makeCredentials();
+  const makeStore = () => new DMRosterCheckpointStore(makeCredentials());
+  const makeSiblingStore = () => new DMRosterCheckpointStore(credentials);
+  const store = makeSiblingStore();
   const reader = new DMRosterReader(store);
   const observe = (proof, headProof, predecessorProof, nowMs = 100) => reader.observe({
     ...scope, proof, headProof, predecessorProof, nowMs,
   });
-  return { root, first, next, firstApproval, nextApproval, genesis, transferred, direct, scope, store, makeStore, observe };
+  return { root, first, next, firstApproval, nextApproval, genesis, transferred, direct, scope, store, makeStore, makeSiblingStore, observe };
 }
 
 test('records a real signed observation and reopens the exact proof without asserting freshness', async t => {
@@ -514,7 +517,7 @@ test('a roster transition waits until protected device work releases the same sc
     [writer, removed].sort((left, right) => left.deviceId.localeCompare(right.deviceId)));
   const changed = rosterV2(f.root, f.first, authority, initial);
   assert.equal((await f.observe(initial)).decision, 'accepted');
-  const reader = new DMRosterReader(f.makeStore());
+  const reader = new DMRosterReader(f.makeSiblingStore());
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const request = { ...f.scope, proof: initial, deviceId: removed.deviceId, nowMs: 100 };

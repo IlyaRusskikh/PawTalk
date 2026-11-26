@@ -31,8 +31,8 @@ try {
  ws.addEventListener('message', e=>{const v=JSON.parse(e.data);if(pending.has(v.id)){const {resolve,reject,timer}=pending.get(v.id);clearTimeout(timer);pending.delete(v.id);if(v.error)reject(Error(JSON.stringify(v.error)));else resolve(v.result);}});
  const send=(method,params={})=>new Promise((resolve,reject)=>{const id=++next;const timer=setTimeout(()=>{pending.delete(id);reject(Error('CDP timeout: '+method));},8000);pending.set(id,{resolve,reject,timer});ws.send(JSON.stringify({id,method,params}));});
  const evaluate=async expression=>{const result=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(result.exceptionDetails)throw Error(JSON.stringify(result.exceptionDetails));return result.result.value;};
- for(let i=0;i<60;i++){if(await evaluate(`!!document.querySelector('.home-actions')`))break;await sleep(100);}
- assert.equal(await evaluate(`document.querySelector('h1').textContent`),'Разговор начинается здесь.');
+ for(let i=0;i<60;i++){if(await evaluate(`!!document.querySelector('.friends-workspace')`))break;await sleep(100);}
+ assert.equal(await evaluate(`document.querySelector('h1').textContent`),'Друзья');
  assert.equal(await evaluate(`document.querySelector('.rail img').naturalWidth > 0`),true,'packaged logo loads');
  const capabilities=await evaluate('window.desktop.capabilities()');assert.equal(capabilities.packaged,true);assert.equal(capabilities.native,true,'packaged native audio module loads');
  assert.equal(await evaluate(`typeof window.desktop.copyDiagnosticCommand`),'function');
@@ -51,9 +51,9 @@ try {
  assert.equal(languageFile.language,'en','desktop persists language outside app directory');
  assert.match(await (await import('node:fs/promises')).readFile('release/win-unpacked/resources/updates/install-update.ps1','utf8'), /--updated --force-run/);
  await send('Page.reload');
- for(let i=0;i<60;i++){if(await evaluate("document.querySelector('h1')?.textContent === 'The conversation starts here.'"))break;await sleep(100);}
+ for(let i=0;i<60;i++){if(await evaluate("document.querySelector('h1')?.textContent === 'Friends'"))break;await sleep(100);}
  assert.equal(await evaluate('document.documentElement.lang'),'en');
- assert.equal(await evaluate("document.querySelector('h1').textContent"),'The conversation starts here.');
+ assert.equal(await evaluate("document.querySelector('h1').textContent"),'Friends');
  console.log('PASS packaged PawTalk: launch, preload, native module, logo, settings modal, language IPC/persistence, packaged update helper.');
  await send('Browser.close').catch(()=>{});
 } finally {

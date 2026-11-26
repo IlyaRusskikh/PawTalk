@@ -36,10 +36,12 @@ app.on('browser-window-created',(_event,win)=>{
   const until=async code=>{for(let i=0;i<400;i++){if(await run(code))return;await new Promise(r=>setTimeout(r,50));}throw Error('native connect UI timed out');};
   try {
    assert.equal(new URL(win.webContents.getURL()).origin,ui.origin,'actual harness renderer, independent of Client dist');
-   await until(`!!document.querySelector('.home-actions')`);
+   await until(`!!document.querySelector('.friends-workspace')`);
    await run(`document.querySelector('.onboarding-actions .quiet')?.click()`);
    const link=bare+'#password='+encodeURIComponent(password);
-   await run(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent.startsWith('Присоединиться к комнате')).click()`);
+   await run("document.querySelector('.member-server-actions').click()");
+   await until("!!document.querySelector('.member-server-actions-modal[open]')");
+   await run("[...document.querySelectorAll('.member-server-actions-modal button')].find(b=>b.textContent==='Присоединиться к серверу').click()");
    await run(`(()=>{const el=document.querySelector('dialog input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,${JSON.stringify(link)});el.dispatchEvent(new Event('input',{bubbles:true}));})()`);
    await run(`document.querySelector('.join-submit').click()`);
    await until(`document.querySelectorAll('dialog:last-of-type input[type=password]').length===2`);

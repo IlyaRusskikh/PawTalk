@@ -1,7 +1,7 @@
 import {notificationAvatar} from './notificationAvatar';
 import {loadPeerAudio,savePeerAudio,projectPeerAudio,type PeerAudio} from './peerAudio.mjs';
 import { HomeScreen } from './HomeScreen';
-import { getFriendsProfileAccess } from './FriendsProfile';
+import { FriendsProfile, getFriendsProfileAccess, type FriendsPage } from './FriendsProfile';
 import {ServerAvatarDialog, type AvatarServer} from './ServerAvatarDialog';
 import { AvatarStrip } from './ui/AvatarStrip';
 import { useReorderDrag, setTransparentDragImage } from './ui/useReorderDrag';
@@ -9,7 +9,7 @@ import { AudioStatusIcons } from './ui/AudioStatusIcons';
 import { Button } from './ui/Button';
 import { ProtectedNicknameDialog } from './ProtectedNicknameDialog';
 import { ProtectedServerProfile } from './ProtectedServerProfile';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ConnectionStatus } from './ConnectionStatus';
 import { Avatar } from './Avatar';
 import { AudioQuickMenu } from './AudioQuickMenu';
@@ -129,7 +129,23 @@ export function ServerApp() {
   const voiceParticipantDrag = useRef<{ target: VoiceSidebarTarget; choices: Promise<string[]>; destinations?: string[] }>(undefined);
   const [voiceDropChannel, setVoiceDropChannel] = useState<string>();
   const [servers, setServers] = useState<ServerRecord[]>([]), [states, setStates] = useState<Record<string, ServerState>>({}), [selected, setSelected] = useState(''), [chatIDs, setChatIDs] = useState<Record<string, string>>(()=>storedJSON('pawtalk.v2.channels',{}));
-  const profileHeading = useRef<HTMLHeadingElement>(null);
+  const [friendsPage, setFriendsPage] = useState<FriendsPage>('friends');
+  const friendsHeading = useRef<HTMLHeadingElement>(null);
+  const focusFriendsHeading = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusFriendsHeading.current) return;
+    focusFriendsHeading.current = false;
+    friendsHeading.current?.focus();
+  }, [friendsPage]);
+
+  function openFriendsPage(page: FriendsPage) {
+    if (page === friendsPage) {
+      friendsHeading.current?.focus();
+      return;
+    }
+    focusFriendsHeading.current = true;
+    setFriendsPage(page);
+  }
   const [homeAvatar,setHomeAvatar]=useState(()=>{const value=localStorage.getItem(avatarStorageKey)||'';return validAvatar(value)?value:undefined;});
   const [onboarding,setOnboarding]=useState(()=>localStorage.getItem('pawtalk.onboarding')==='pending'||(!localStorage.getItem('pawtalk.onboarding')&&!localStorage.getItem('pawtalk.nickname')));
   const onboardingActive=useRef(onboarding);onboardingActive.current=onboarding;
@@ -143,7 +159,7 @@ export function ServerApp() {
   const [departures,setDepartures]=useState<{serverId:string;name:string;kind:'kick'|'ban'|'device-revoked'|'profile-unlinked';expiresAt?:number|null;reason?:string}[]>([]);
   const [protectedModeration, setProtectedModeration] = useState<{serverId: string; profileId: string; name: string; action: 'kick' | 'ban'}>();
   const [roster, setRoster] = useState(() => localStorage.getItem('pawtalk.v2.roster') !== 'hidden'), [error, setError] = useState(''), [busy, setBusy] = useState(false);
-  const [modal, setModal] = useState<'join'|'invite'|'protected-invites'|'protected-bans'|'protected-ownership'|'protected-profile-link'|'protected-linked-profiles'|'protected-scope-handover'|'device-bind-request'|'recovery-setup'|'recover-device'|'link'|'devices'|'bans'|'settings'|'create'|'host-share'|null>(onboarding?'settings':null), [address, setAddress] = useState(''), [linkText, setLinkText] = useState(''), [nickname, setNickname] = useState(() => localStorage.getItem('pawtalk.nickname') || t('Гость'));
+  const [modal, setModal] = useState<'server-actions'|'join'|'invite'|'protected-invites'|'protected-bans'|'protected-ownership'|'protected-profile-link'|'protected-linked-profiles'|'protected-scope-handover'|'device-bind-request'|'recovery-setup'|'recover-device'|'link'|'devices'|'bans'|'settings'|'create'|'host-share'|null>(onboarding?'settings':null), [address, setAddress] = useState(''), [linkText, setLinkText] = useState(''), [nickname, setNickname] = useState(() => localStorage.getItem('pawtalk.nickname') || t('Гость'));
   const [recoveryServer, setRecoveryServer] = useState<ServerRecord>();
   const [ownershipServer, setOwnershipServer] = useState<ServerRecord & { profileId: string }>();
   const [bindingServer, setBindingServer] = useState<ServerRecord>();
@@ -1303,19 +1319,33 @@ export function ServerApp() {
   const previewedCall = voice && hoveredProtectedState?.serverId === voice.serverId &&
     snapshot.state === 'connected' && voiceProtection?.serverId === voice.serverId && voiceProtection.channelId === voice.channelId
     ? { channelId: voice.channelId, people } : undefined;
-  const profileAccess = !selected ? getFriendsProfileAccess() : null;
+  const friendsAccess = getFriendsProfileAccess();
+  const showFriends = !selected && friendsAccess;
+  const pawLabel = t(friendsAccess ? 'Личное пространство' : 'Главная');
+  const addServerLabel = t(friendsAccess ? 'Добавить сервер' : 'Присоединиться к серверу');
+  const hostAction = hostRunning ? t('Мой сервер') : t('Создать сервер');
+  function openJoinDialog() {
+    setAddress('');
+    setError('');
+    setModal('join');
+  }
+  function openHostDialog() {
+    setError('');
+    setModal(hostRunning ? 'host-share' : 'create');
+  }
   const serverLayout = <div className="server-app" onKeyDown={event=>{if(event.key==='Escape')setPreview(undefined);}}>
-    <nav className="member-rail" aria-label={t('Серверы')} inert={!!activeRoleView}><button className={`member-orb member-home ${!selected ? 'selected' : ''}`} aria-current={!selected ? 'page' : undefined} aria-label={t('Главная')} title={t('Главная')} onClick={() => setSelected('')}><Icon name="paw" size={28}/></button><div className="member-rail-line"/><div className="member-server-list" {...serverDrag.list}>{servers.map(server => {
+    <nav className="member-rail" aria-label={t('Серверы')} inert={!!activeRoleView}><button className={`member-orb member-home ${!selected ? 'selected' : ''}`} aria-current={!selected ? 'page' : undefined} aria-label={pawLabel} title={pawLabel} onClick={() => setSelected('')}><Icon name="paw" size={28}/></button><div className="member-rail-line"/><div className="member-server-list" {...serverDrag.list}>{servers.map(server => {
       const count = Object.entries(unread).filter(([key]) => key.startsWith(server.serverId + ':')).reduce((total, [, value]) => total + value, 0);
       const avatar = protectedStates[server.serverId]?.communityAvatar?.avatar ?? states[server.serverId]?.avatar;
       return <button draggable {...serverDrag.item(server.serverId)} onDragStart={event=>{serverDrag.start(event,server.serverId);setPreview(undefined);}} onDragEnd={serverDrag.end} className={`member-orb ${selected === server.serverId ? 'selected' : ''}`} key={server.serverId} aria-current={selected === server.serverId ? 'page' : undefined} aria-label={`${server.name}${isServerMuted(server.serverId)?` · ${t('Уведомления отключены')}`:''}`} aria-describedby={preview?.serverId===server.serverId?'server-voice-preview':undefined} onMouseEnter={event=>{if(serverDrag.suppressClick())return;const box=event.currentTarget.getBoundingClientRect();setPreview({serverId:server.serverId,anchor:{right:box.right,top:box.top}});}} onMouseLeave={()=>setPreview(undefined)} onFocus={event=>{const box=event.currentTarget.getBoundingClientRect();setPreview({serverId:server.serverId,anchor:{right:box.right,top:box.top}});}} onBlur={()=>setPreview(undefined)} onClick={() => {if(serverDrag.suppressClick())return;setPreview(undefined); openServer(server.serverId); setError(''); }} onContextMenu={event => serverMenu(event, server)}>{avatar?<img className="member-server-avatar" src={avatar} alt=""/>:server.name.slice(0, 2).toUpperCase()}<i className={`member-status ${server.status}`}/>{count > 0 && <b className={`member-unread-badge ${isServerMuted(server.serverId)?'notifications-muted':''} ${Object.entries(mentionIDs).some(([key,ids])=>key.startsWith(server.serverId+':')&&ids.length)?'has-mention':''}`}>{count > 99 ? '99+' : count}</b>}</button>;
     })}</div>
-    <button className="member-orb" aria-label={t('Присоединиться к серверу')} title={t('Присоединиться к серверу')} onClick={() => { setAddress(''); setModal('join'); }}><Icon name="plus"/></button><div className="member-rail-actions"><UpdateNotice blocked={onboarding||!!bindingServer||(!!modal&&modal!=='settings')||!!addressServer||!!renameServer||!!channelDialog||!!moderation||!!leaveServer||!!muteServer||busy} active={active} hosting={hostRunning}/><button className="icon-button member-rail-settings" aria-label={t('Настройки')} title={t('Настройки')} onClick={() => setModal('settings')}><Icon name="settings"/></button></div></nav>
+    <button className="member-orb member-server-actions" aria-haspopup="dialog"
+      aria-label={addServerLabel} title={addServerLabel} onClick={friendsAccess ? () => setModal('server-actions') : openJoinDialog}><Icon name="plus"/></button><div className="member-rail-actions"><UpdateNotice blocked={onboarding||!!bindingServer||(!!modal&&modal!=='settings')||!!addressServer||!!renameServer||!!channelDialog||!!moderation||!!leaveServer||!!muteServer||busy} active={active} hosting={hostRunning}/><button className="icon-button member-rail-settings" aria-label={t('Настройки')} title={t('Настройки')} onClick={() => setModal('settings')}><Icon name="settings"/></button></div></nav>
     <aside id="server-channels" className="member-channels" style={{width:sidebarPixels}}><div className="member-server-title">
       {protectedState ? <button className="protected-server-title" aria-haspopup="menu" aria-expanded={!!menu?.anchor}
         aria-disabled={!!activeRoleView} onClick={activeRoleView ? undefined : openProtectedServerMenu}>
         <span>{protectedState.community?.name ?? record?.name ?? t('Сервер')}</span><Icon name="chevron" size={16}/>
-      </button> : <strong>{state?.name || record?.name || 'PawTalk'}</strong>}
+      </button> : <strong>{state?.name || record?.name || (showFriends ? pawLabel : 'PawTalk')}</strong>}
       {displayedCanListInvites && <button className="icon-button" title={t('Пригласить участников')} disabled={!!activeRoleView}
         aria-label={t('Пригласить участников')} onClick={() => setModal('protected-invites')}><Icon name="invite" size={18}/></button>}
       {!protectedState && record && <button className="icon-button" aria-label={t('Меню сервера')} onClick={event => serverMenu(event, record)}><Icon name="more" size={18}/></button>}</div>
@@ -1498,10 +1528,14 @@ export function ServerApp() {
             </>;
             }}/>
         </section>;
-      }) : selected ? !state ? <p className="member-empty" role="status">{t('Подключение…')}</p> : <>{(['voice', 'text'] as const).map(kind => <section className="member-channel-group" key={kind} {...(kind==='voice'?voiceDrag:textDrag).list}><div className="member-channel-caption"><h2>{kind === 'voice' ? t('Голосовые каналы') : t('Текстовые чаты')}</h2>{admin && <button className="icon-button" title={t('Создать канал')} aria-label={t('Создать канал')} onClick={() => { setChannelName(''); setChannelDialog({ kind }); }}><Icon name="plus" size={16}/></button>}</div>{state.channels.filter(channel => channel.kind === kind).map(channel => <div key={channel.id} {...(kind==='voice'?voiceDrag:textDrag).item(channel.id)}><button draggable={admin} onDragStart={event=>{if(!admin){event.preventDefault();return;}(kind==='voice'?voiceDrag:textDrag).start(event,channel.id);}} onDragEnd={(kind==='voice'?voiceDrag:textDrag).end} className={`member-channel ${(unread[`${selected}:${channel.id}`]||0)>0&&!notificationsMuted(selected,channel.id)?'has-unread':''} ${(kind === 'text' && chat?.id === channel.id) || (kind === 'voice' && voice?.serverId === selected && voice.channelId === channel.id) ? 'selected' : ''}`} disabled={busy && kind === 'voice'} onClick={() => { if((kind==='voice'?voiceDrag:textDrag).suppressClick())return; if (kind === 'voice') { if (!(voice?.serverId === selected && voice.channelId === channel.id)) void joinVoice(channel); } else { setChatIDs(previous => ({ ...previous, [selected]: channel.id }));  } }} onContextMenu={event => channelMenu(event, channel)}><Icon name={kind === 'voice' ? 'sound' : 'chat'} size={18}/><span>{channel.name}</span>{(unread[`${selected}:${channel.id}`] || 0) > 0 && <b className={`member-channel-count ${notificationsMuted(selected,channel.id)?'notifications-muted':''} ${mentionIDs[`${selected}:${channel.id}`]?.length?'has-mention':''}`}>{unread[`${selected}:${channel.id}`]}</b>}</button>{kind === 'voice' && renderLegacyVoiceMembers(channel.id)}</div>)}</section>)}</> : <div className="member-home-navigation"><button onClick={() => setModal('join')}><Icon name="invite"/>{t('Присоединиться')}</button><button onClick={() => setModal(hostRunning ? 'host-share' : 'create')}><Icon name="plus"/>{hostRunning ? t('Мой сервер') : t('Создать сервер')}</button>
-        {profileAccess && <button type="button" className="member-home-friends" onClick={() => profileHeading.current?.focus()}>
-          <Icon name="paw"/>{t('Личный профиль PawTalk')}
-        </button>}
+      }) : selected ? !state ? <p className="member-empty" role="status">{t('Подключение…')}</p> : <>{(['voice', 'text'] as const).map(kind => <section className="member-channel-group" key={kind} {...(kind==='voice'?voiceDrag:textDrag).list}><div className="member-channel-caption"><h2>{kind === 'voice' ? t('Голосовые каналы') : t('Текстовые чаты')}</h2>{admin && <button className="icon-button" title={t('Создать канал')} aria-label={t('Создать канал')} onClick={() => { setChannelName(''); setChannelDialog({ kind }); }}><Icon name="plus" size={16}/></button>}</div>{state.channels.filter(channel => channel.kind === kind).map(channel => <div key={channel.id} {...(kind==='voice'?voiceDrag:textDrag).item(channel.id)}><button draggable={admin} onDragStart={event=>{if(!admin){event.preventDefault();return;}(kind==='voice'?voiceDrag:textDrag).start(event,channel.id);}} onDragEnd={(kind==='voice'?voiceDrag:textDrag).end} className={`member-channel ${(unread[`${selected}:${channel.id}`]||0)>0&&!notificationsMuted(selected,channel.id)?'has-unread':''} ${(kind === 'text' && chat?.id === channel.id) || (kind === 'voice' && voice?.serverId === selected && voice.channelId === channel.id) ? 'selected' : ''}`} disabled={busy && kind === 'voice'} onClick={() => { if((kind==='voice'?voiceDrag:textDrag).suppressClick())return; if (kind === 'voice') { if (!(voice?.serverId === selected && voice.channelId === channel.id)) void joinVoice(channel); } else { setChatIDs(previous => ({ ...previous, [selected]: channel.id }));  } }} onContextMenu={event => channelMenu(event, channel)}><Icon name={kind === 'voice' ? 'sound' : 'chat'} size={18}/><span>{channel.name}</span>{(unread[`${selected}:${channel.id}`] || 0) > 0 && <b className={`member-channel-count ${notificationsMuted(selected,channel.id)?'notifications-muted':''} ${mentionIDs[`${selected}:${channel.id}`]?.length?'has-mention':''}`}>{unread[`${selected}:${channel.id}`]}</b>}</button>{kind === 'voice' && renderLegacyVoiceMembers(channel.id)}</div>)}</section>)}</> : showFriends ? <nav className="member-home-navigation friends-navigation" aria-label={pawLabel}>
+        <button type="button" className="member-channel friends-nav-friends" aria-current={friendsPage === 'friends' ? 'page' : undefined}
+          onClick={() => openFriendsPage('friends')}><Icon name="paw"/><span>{t('Друзья')}</span></button>
+        <button type="button" className="member-channel friends-nav-profile" aria-current={friendsPage === 'profile' ? 'page' : undefined}
+          onClick={() => openFriendsPage('profile')}><Icon name="invite"/><span>{t('Моя карточка профиля')}</span></button>
+      </nav> : <div className="member-home-navigation">
+        <button type="button" onClick={openJoinDialog}><Icon name="invite"/>{t('Присоединиться')}</button>
+        <button type="button" onClick={openHostDialog}><Icon name="plus"/>{hostAction}</button>
       </div>}</div>
       <div className="member-user-panel" inert={!!activeRoleView} onContextMenu={event => { if (activeRoleView) return; if (state) memberMenu(event, state.self.effectiveProfileId); else context(event,[{label:t('Скопировать ID профиля'),action:()=>void membership<{profileId:string}>('identity').then(value=>membership('copy',{text:value.profileId})).catch(error=>setError(error.message))}]); }}><div className="member-user-identity"><button className="member-user-name" onClick={() => setModal('settings')}><span className="member-avatar-wrap"><Avatar name={own?.nickname || ownProtectedProfile?.name || nickname} image={state ? own?.avatar : ownAvatar}/><i className={`member-status ${selected&&record?.status!=='online'?'offline':idle?'away':'online'}`}/></span><span className="member-user-text"><strong>{own?.nickname || ownProtectedProfile?.name || nickname}</strong><small>{selected ? record?.status === 'online' ? idle?t('Отошел'):t('В сети') : t('Нет соединения') : idle?t('Отошел'):t('В сети')}</small></span></button></div><div className="member-audio-buttons">{!activeRoleView&&voice&&<ConnectionStatus name={onlineVoice?.name||nickname} delay={snapshot.rtt} loss={snapshot.packetLoss} diagnostics={snapshot.people.find(person=>person.local)?.diagnostics}/>}{audioControls}
       {!activeRoleView && voice && voice.serverId !== selected && controller.current &&
@@ -1603,7 +1637,9 @@ export function ServerApp() {
         <p>{t('Сервер ждёт подтверждения владельца для перехода на API 3.')}</p>
         <Button variant="primary" onClick={() => setMigrationDialog(selected)}>{t('Перенос сервера на API 3')}</Button>
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
-    </div> : <HomeScreen profileAccess={profileAccess} profileHeading={profileHeading} hosting={hostRunning} disabled={busy} onJoin={() => setModal('join')} onHost={() => setModal(hostRunning ? 'host-share' : 'create')}/> }</main>
+    </div> : showFriends ? <div className="friends-workspace">
+      <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} onCreated={() => setFriendsPage('profile')}/>
+    </div> : <HomeScreen hosting={hostRunning} disabled={busy} onJoin={openJoinDialog} onHost={openHostDialog}/>}</main>
   </div>;
   return <>
     {!activeRoleView && serverLayout}
@@ -1810,6 +1846,12 @@ export function ServerApp() {
       name:ownProtectedProfile?.name, avatar:ownAvatar, avatarSupported:protectedState.profileAvatarSupported,
       avatarRevision:protectedState.profileAvatar?.revision,
     } : undefined} nickname={nickname} onNickname={setNickname} onClose={() => {if(onboarding){localStorage.setItem('pawtalk.onboarding','done');setOnboarding(false);setModal(address?'join':null);}else setModal(null);}} onRefresh={() => {const value=localStorage.getItem(avatarStorageKey)||'';setHomeAvatar(validAvatar(value)?value:undefined);void refresh();}} native={native} keyError={keyError} active={active} voiceMic={controller.current?.mic} voiceSnapshot={snapshot}/>}
+    {modal === 'server-actions' && <Modal className="member-server-actions-modal" title={t('Добавить сервер')} onClose={() => setModal(null)}>
+      <div className="form-fields">
+        <Button type="button" disabled={busy} onClick={openJoinDialog}>{t('Присоединиться к серверу')}</Button>
+        <Button type="button" disabled={busy} onClick={openHostDialog}>{hostAction}</Button>
+      </div>
+    </Modal>}
     {modal === 'join' && <Modal className="member-join-modal" error={error} title={t('Присоединиться к серверу')} onClose={() => setModal(null)}><form onSubmit={event => { event.preventDefault(); try { if (new URL(address).hash.includes('link=')) { setLinkText(address); setModal('link'); } else void join(address).catch(() => {}); } catch { setError(t('Неверная ссылка приглашения.')); } }}><div className="form-fields member-join-row"><label>{t('Ссылка приглашения или строка привязки')}<input autoFocus required type="text" autoComplete="off" spellCheck={false} value={address} onChange={event => setAddress(event.target.value)}/></label><Button variant="primary" disabled={busy || !address.trim()}>{busy ? t('Подключение…') : t('Присоединиться')}</Button></div></form>
       <div className="modal-actions member-join-alternatives">
         <Button disabled={busy} onClick={() => { setError(''); setModal('device-bind-request'); }}>{t('Привязать к существующему профилю')}</Button>

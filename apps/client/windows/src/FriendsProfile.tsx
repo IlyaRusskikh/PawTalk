@@ -38,8 +38,12 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
 type CopyTarget = 'id' | 'card';
 type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, headingRef }: FriendsProfileAccess & {
+export type FriendsPage = 'friends' | 'profile';
+
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, page, headingRef, onCreated }: FriendsProfileAccess & {
+  page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
+  onCreated(): void;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
@@ -77,7 +81,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     setState({ status: 'creating' });
     try {
       const { profileId } = await create();
-      setState({ status: 'ready', profileId, focusId: document.activeElement === button });
+      const focusId = document.activeElement === button;
+      setState({ status: 'ready', profileId, focusId });
+      if (focusId) onCreated();
     } catch (error) {
       setState({ status: 'create-error', storageUnavailable: storageUnavailable(error) });
     } finally {
@@ -108,7 +114,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }
 
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
-    <h2 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t('Личный профиль PawTalk')}</h2>
+    <h1 id="home-friends-title" ref={headingRef} tabIndex={-1}>{t(page === 'profile' ? 'Личный профиль PawTalk' : 'Друзья')}</h1>
     <div className="form-fields">
       {state.status === 'loading' && <p role="status">{t('Загружаем личный профиль…')}</p>}
       {(state.status === 'load-error' || state.status === 'create-error') &&
@@ -123,7 +129,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           onClick={event => void createProfile(event.currentTarget)}>
           {t(state.status === 'creating' ? 'Создаём личный профиль…' : 'Создать личный профиль')}
         </Button>}
-      {state.status === 'ready' && <>
+      {state.status === 'ready' && page === 'profile' && <>
         <label>
           {t('ID профиля')}
           <input ref={profileInput} value={state.profileId} readOnly
@@ -158,6 +164,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
-    {state.status === 'ready' && history && <FriendsConversations key={state.profileId} {...history}/>}
+    {state.status === 'ready' && page === 'friends' && (history
+      ? <FriendsConversations key={state.profileId} {...history}/>
+      : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;
 }

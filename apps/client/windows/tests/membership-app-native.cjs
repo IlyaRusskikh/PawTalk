@@ -31,18 +31,28 @@ async function test(window) {
   const saveDialog=dialog.showSaveDialog;
   try {
   const fixture = JSON.parse(await fs.readFile(process.env.PAWTALK_APP_TEST_INPUT, 'utf8'));
-  const run = code => window.webContents.executeJavaScript(code, true), wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const run = async code => {
+    try { return await window.webContents.executeJavaScript(code, true); }
+    catch (error) { throw new Error('Renderer command failed: ' + code.slice(0, 200), { cause: error }); }
+  };
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function until(code, label) { for (let count = 0; count < 160; count++) { if (await run(code)) return; await wait(100); } throw Error(label + ': ' + await run('document.body.innerText.slice(-2200)')); }
   const set = (selector, value) => run(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing input');Object.getOwnPropertyDescriptor(e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  async function openServerAction(label) {
+    await run("document.querySelector('.member-server-actions').click()");
+    await until("!!document.querySelector('.member-server-actions-modal[open]')", 'server actions');
+    await run(`[...document.querySelectorAll('.member-server-actions-modal button')].find(b=>b.textContent===${JSON.stringify(label)}).click()`);
+  }
   async function openPersonalProfile() {
     await run("document.querySelector('.member-home').click()");
-    await until("document.querySelector('.member-home')?.getAttribute('aria-current')==='page' && !!document.querySelector('.member-home-friends')", 'Paw workspace and personal profile action');
+    await until("document.querySelector('.member-home')?.getAttribute('aria-current')==='page' && !!document.querySelector('.friends-nav-profile')", 'Paw workspace and personal profile action');
     assert.equal(await run("document.querySelector('.member-server-list [aria-current]')"), null);
-    await run("document.querySelector('.member-home-friends').click()");
-    await until("document.activeElement.id==='home-friends-title'", 'personal profile action focuses its heading');
+    await run("document.querySelector('.friends-nav-profile').click()");
+    await until("document.querySelector('.friends-nav-profile')?.getAttribute('aria-current')==='page'", 'profile page selected');
+    assert.equal(await run("document.activeElement.id"), 'home-friends-title');
     assert.equal(await run("document.activeElement.textContent"), 'Личный профиль PawTalk');
   }
-  await until("!!document.querySelector('.home-screen')", 'home');
+  await until("!!document.querySelector('.friends-nav-friends[aria-current=page]')", 'first Paw visit opens Friends');
   window.hide();
   const secondEnv={...process.env};delete secondEnv.ELECTRON_RUN_AS_NODE;
   const second=require('node:child_process').spawn(process.execPath,[path.join(__dirname,'second-instance-native.cjs'),'--smoke'],{env:secondEnv,windowsHide:true,stdio:'ignore'});
@@ -73,16 +83,24 @@ async function test(window) {
   await run("document.querySelector('dialog .modal-actions .primary').click()");
   await run("document.querySelector('#settings-tab-appearance').click()");await set('dialog input[type="range"][max="24"]','24');
   await run("document.querySelector('dialog .modal-heading button').click()");
-  assert.ok(await run("parseFloat(getComputedStyle(document.querySelector('.home-action')).borderTopLeftRadius)>10"),'home action honors maximum rounding');
+  assert.ok(await run("parseFloat(getComputedStyle(document.querySelector('.home-friends-profile')).borderTopLeftRadius)>10"),'Friends card honors maximum rounding');
   await openPersonalProfile();
-  await run("document.querySelector('.home-action-join').click()");
+  await until("[...document.querySelectorAll('.home-friends-profile button')].some(b=>b.textContent==='Создать личный профиль')", 'profile setup is available');
+  await run("(() => { const b=document.querySelector('.home-friends-profile button'); b.focus(); b.click(); })()");
+  await until("/^[a-f0-9]{64}$/.test(document.querySelector('.home-friends-profile input')?.value ?? '')", 'created Friends identity is shown on its card');
+  assert.equal(await run("window.desktop.getFriendsIdentity().then(i=>i.profileId)"), await run("document.querySelector('.home-friends-profile input').value"));
+  await run("document.querySelector('.friends-nav-friends').click()");
+  await until("[...document.querySelectorAll('.home-friends-profile button')].some(b=>b.textContent==='Личные диалоги')", 'Friends page offers protected history');
+  assert.equal(await run("document.activeElement.id"), 'home-friends-title');
+  assert.equal(await run("!!document.querySelector('.home-friends-profile input')"), false, 'profile card only appears on its page');
+  await openServerAction('Присоединиться к серверу');
   await until("!!document.querySelector('dialog form input')", 'Home action opens the existing join dialog');
   await run("document.querySelector('dialog .modal-heading button').click()");
-  await run("document.querySelector('.home-action-create').click()");
+  await openServerAction('Создать сервер');
   await until("document.querySelector('dialog .modal-heading')?.textContent.includes('Создать комнату')", 'Home action opens the existing create dialog');
   await run("document.querySelector('dialog .modal-heading button').click()");
   await until("!document.querySelector('dialog')", 'Home dialogs close without submitting');
-  await run("document.querySelector('.member-rail button[aria-label=\"Присоединиться к серверу\"]').click()");
+  await openServerAction('Присоединиться к серверу');
   assert.equal(await run("document.querySelectorAll('dialog input').length"),1,'joining cannot edit the profile name');
   assert.equal(await run("document.querySelectorAll('dialog textarea').length"),0,'invitation is single-line');
   assert.equal(await run("(()=>{const input=document.querySelector('dialog input').getBoundingClientRect(),button=document.querySelector('dialog form button').getBoundingClientRect();return Math.abs(input.bottom-button.bottom)<1&&document.querySelector('dialog').getBoundingClientRect().width<=560})()"),true,'compact join aligns input and action');
@@ -576,11 +594,22 @@ async function test(window) {
   await until("!!document.querySelector('.mic-test-button')&&!document.querySelector('.mic-test-button').disabled",'voice settings reuse the connected microphone');
   await run("document.querySelector('dialog .modal-heading button').click()");
   assert.equal(await run("!!document.querySelector('.member-audio-buttons .person-network')"),true,'closing settings preserves active microphone and voice');
+  const nonDefaultChat = currentState.channels.filter(channel => channel.kind === 'text')[1];
+  assert.ok(nonDefaultChat, 'fixture has a non-default text channel');
+  await run("[...document.querySelectorAll('.member-channel')].find(b=>b.querySelector('span')?.textContent===" + JSON.stringify(nonDefaultChat.name) + ").click()");
+  const sameChat = "document.querySelector('.member-chat')?.getAttribute('aria-label')===" + JSON.stringify(nonDefaultChat.name);
+  await until(sameChat, 'selected the non-default Community channel');
   await openPersonalProfile();
   assert.equal(await run("!!document.querySelector('.member-audio-buttons .person-network') && !!document.querySelector('.member-user-panel .member-voice-disconnect')"), true, 'personal profile navigation preserves shared voice controls');
   await run("document.querySelector('.member-server-list button').click()");
   await until("!!document.querySelector('.member-composer') && !!document.querySelector('.member-server-list [aria-current=page]') && !!document.querySelector('.member-audio-buttons .person-network')", 'Community chat is selected while voice stays connected');
-  assert.equal(await run("!!document.querySelector('.member-home[aria-current], .member-home-friends')"), false, 'personal workspace navigation is hidden inside Community');
+  assert.equal(await run("!!document.querySelector('.member-home[aria-current], .friends-nav-profile')"), false, 'personal workspace navigation is hidden inside Community');
+  assert.equal(await run(sameChat), true, 'first return restores the non-default channel');
+  await run("document.querySelector('.member-home').click()");
+  await until("!!document.querySelector('.friends-nav-profile[aria-current=page]')", 'Paw remembers the last personal page');
+  await run("document.querySelector('.member-server-list button').click()");
+  await until("!!document.querySelector('.member-composer')", 'return to the Community channel after revisiting Paw');
+  assert.equal(await run(sameChat), true, 'second return restores the non-default channel');
   await run("[...document.querySelectorAll('.member-channel')].find(e=>e.textContent.includes('QA voice')).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:220,clientY:150}))");
   await run("[...document.querySelectorAll('[role=menuitem]')].find(e=>e.textContent.includes('Удалить канал')).click()");
   assert.equal(await run("(()=>{const b=[...document.querySelectorAll('dialog .modal-actions button')].map(e=>e.getBoundingClientRect());return b.length===2&&Math.abs(b[0].top+b[0].height/2-b[1].top-b[1].height/2)<1})()"),true,'confirmation button centers');

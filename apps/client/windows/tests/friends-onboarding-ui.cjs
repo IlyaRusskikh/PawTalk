@@ -108,7 +108,7 @@ app.whenReady().then(async () => {
     for (const lang of ['ru', 'en']) {
       const english = lang === 'en';
       await load(lang);
-      await text(main + ' h2', english ? 'PawTalk personal profile' : 'Личный профиль PawTalk');
+      await text(main + ' h1', english ? 'PawTalk personal profile' : 'Личный профиль PawTalk');
       await text(main + ' [role=status]', english ? 'Loading your personal profile…' : 'Загружаем личный профиль…');
       await until('window.friendsFixture.reads.length === 1');
       const storageBefore = await run('JSON.stringify(Object.entries(localStorage))');

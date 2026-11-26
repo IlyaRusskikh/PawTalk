@@ -18,12 +18,14 @@ async function test(window){
  const until=async(code,label)=>{for(let i=0;i<600;i++){if(await run(code))return;await wait(100);}throw Error(label+': '+await run('document.body.innerText.slice(-1500)'));};
  const occupied=net.createServer();let port,host;
  try{
-  await until("!!document.querySelector('.home-screen')",'home');
+  await until("!!document.querySelector('.friends-workspace')",'home');
   await run("document.querySelector('.onboarding-actions .quiet')?.click()");
   await until("!document.querySelector('dialog')",'finish setup');
   window.webContents.debugger.attach('1.3');await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:reduced?'reduce':'no-preference'}]});
   assert.equal(await run('document.documentElement.lang'),language);
-  await run(`[...document.querySelectorAll('.member-home-navigation button')].find(e=>e.textContent.includes(${JSON.stringify(t('Создать сервер'))})).click()`);
+  await run("document.querySelector('.member-server-actions').click()");
+  await until("!!document.querySelector('.member-server-actions-modal[open]')",'server actions from Paw');
+  await run(`[...document.querySelectorAll('.member-server-actions-modal button')].find(e=>e.textContent.includes(${JSON.stringify(t('Создать сервер'))})).click()`);
   assert.equal(await run("getComputedStyle(document.querySelector('dialog .form-fields')).gap"),'20px');
   assert.equal(await run("!!document.querySelector('dialog input[type=password],dialog .encryption-toggle')"),false);
   assert.equal(await run("!!document.querySelector('dialog form select')"),false,'the host form offers only protected access');

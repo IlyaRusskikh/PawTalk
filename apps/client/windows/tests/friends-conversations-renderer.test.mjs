@@ -15,7 +15,7 @@ const fixture = `<!doctype html><html lang="ru"><head><meta charset="UTF-8"></he
 <script type="module">
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { HomeScreen } from '/src/HomeScreen.tsx';
+import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 
 const profileId = 'a'.repeat(64);
@@ -78,10 +78,8 @@ async function openPeers(index, peers, cursor = null) {
 }
 async function run() {
   await initializeLanguage();
-  createRoot(document.getElementById('root')).render(createElement(HomeScreen, {
-    hosting:false, disabled:false,
-    onJoin() { throw new Error('Unexpected Community join'); },
-    onHost() { throw new Error('Unexpected Community host'); },
+  createRoot(document.getElementById('root')).render(createElement(FriendsProfile, {
+    ...getFriendsProfileAccess(), page: 'friends', onCreated() { throw new Error('Unexpected profile creation'); },
   }));
   await until(() => button(labels.open), 'Missing Friends entry');
   check(lists.length === 0 && reads.length === 0 && initializations.length === 0,
