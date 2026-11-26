@@ -32,7 +32,7 @@ DEC-03 and DEC-05 set the shared SQLite metadata boundary and capacity rule afte
 
 DEC-01 adopts a separate Friends root. The Client core creates it only on explicit invocation, in its own OS-protected slot. Two separate Windows Electron invocations verified creation and reopening. Public profile fields are the only return values. Roster authorization, rendering and identity-only recovery require further work.
 
-The EAR-01 and EAR-02 replies were checked against the local code and upstream sources. DEC-06 and DEC-08 authorize isolated experiments. DEC-07 leaves fallback policy open until evidence is available. Production library and encrypted DB approval, atomic ratchet persistence, freshness, and restore gates remain open.
+The EAR-01 and EAR-02 replies were checked against the local code and upstream sources. DEC-06 and DEC-08 authorize isolated experiments. DEC-07 requires waiting for ordinary one-time keys without automatic fallback. Production library and encrypted DB approval, atomic ratchet persistence, freshness, and restore gates remain open.
 
 Container integration used actual TLS sockets with simulated DNS in an isolated network. It verified checked-address fallback and pin rejection. The isolated JetStream also verified stable subject lookup after its duplicate window, with reuse after cleanup requiring PawTalk journal tombstones. Neither test covers external-network operation. The existing native Community suite stopped at a presence hover assertion before its voice branch. Separate real API 3 lifecycle and deafen/rejoin tests passed.
 
@@ -45,3 +45,11 @@ The roster checkpoint rejects observed rollback and commits a sticky quarantine 
 The isolated libsignal 0.108.7 package ran in Windows Electron 45.2.1. An actual protocol exchange with a test SQLite adapter demonstrated rollback and reuse of the same ciphertext, committed ratchet and prekey changes, and retained duplicate handling. Vodozemac 0.11.2 passed the Olm single-use and state restore tests in a Linux container. DEC-09 permits continuing libsignal qualification with a PawTalk-maintained adapter. Production dependency approval, the required vectors and combined encrypted-store verification remain open.
 
 SQLCipher CE 4.20.0 with OpenSSL 3.5.9 passed its Linux engine run for key rejection, Unicode FTS, database and WAL encryption checks, and process-restart consistency. This is environment-specific evidence. Windows Electron packaging, the protected DB key lifecycle, encrypted-file reconciliation and real ratchet persistence still require verification.
+
+### Admission budgets and combined Windows qualification
+
+The grant store enforces explicit active-per-profile, delegated-per-issuer, lifetime and retained-record budgets. Expected admission denials leave no partial enrollment even when a surrounding transaction commits other work. Revocation can still run when capacity is exhausted. Production requires safe retention with restore freshness so expiration and ordinary churn can release retained metadata.
+
+The local relay scheduler bounds handed-out leases and rotates among ready relay work. A shortened in-flight authorization cannot later regain time. The initial session policy follows [DEC-07](../agents/decisions/018-first-session-prekeys.en.md). Eligible one-time keys are required for new sessions; exhaustion leaves the message in the outbox without automatic last-resort negotiation. Runtime scope checks, authenticated route state, protected outbox and UX remain to be connected.
+
+Exact SQLCipher/OpenSSL passed standalone Windows x64 validation. A separate Windows Electron probe connected the exact libsignal package to that SQLCipher engine in a test helper. Its protocol transaction rolled back under a real SQL constraint error. The same ciphertext then committed authentication, ratchet, prekeys, inbox and receipt together; a subsequent normal reply decrypted. The test helper is not the intended installer integration. Native addon packaging, DPAPI handling for the database key, power loss, vector coverage and production dependency approvals remain separate.

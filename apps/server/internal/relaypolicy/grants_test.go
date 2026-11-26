@@ -56,14 +56,20 @@ func grantTime() time.Time {
 	return time.Unix(1_800_000_000, 0)
 }
 
+func testGrantPolicy(capacity Capacity) AdmissionPolicy {
+	return AdmissionPolicy{Capacity: capacity, Grants: GrantLimits{
+		ActivePerProfile: 16, ActivePerIssuer: 32, StoredRecords: 1024, MaxLifetime: 24 * time.Hour,
+	}}
+}
+
 func issueTestGrant(t *testing.T, db *sql.DB, now time.Time, capacity Capacity, request GrantRequest, want error) {
 	t.Helper()
 	ctx := t.Context()
 	err := grantTxn(ctx, db, func(tx *sql.Tx) error {
 		if request.Source == MembershipGrant {
-			return IssueCommunityGrant(ctx, tx, now, capacity, 2, request.ProfileID, request)
+			return IssueCommunityGrant(ctx, tx, now, testGrantPolicy(capacity), 2, request.ProfileID, request)
 		}
-		return IssueGrant(ctx, tx, now, capacity, request)
+		return IssueGrant(ctx, tx, now, testGrantPolicy(capacity), request)
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("issue %s = %v, want %v", request.ID, err, want)
@@ -193,7 +199,7 @@ func TestRelayGrantConcurrentLastSlot(t *testing.T) {
 				go func() {
 					<-start
 					outcomes <- grantTxn(ctx, db, func(tx *sql.Tx) error {
-						return IssueGrant(ctx, tx, now, scenario.capacity, GrantRequest{
+						return IssueGrant(ctx, tx, now, testGrantPolicy(scenario.capacity), GrantRequest{
 							ID: fmt.Sprintf("grant-%d", index), ProfileID: fmt.Sprintf("profile-%d", index),
 							Source: OperatorGrant, ExpiresAt: now.Add(time.Hour),
 						})
@@ -459,23 +465,23 @@ func TestRelayGrantProfileLookupUsesIndex(t *testing.T) {
 func TestRelayGrantMembershipRequiresExactEnrollment(t *testing.T) {
 	db := newGrantTestDB(t)
 	ctx, now := t.Context(), grantTime()
-	capacity := Capacity{TotalProfiles: 3}
+	policy := testGrantPolicy(Capacity{TotalProfiles: 3})
 	request := GrantRequest{ID: "member-basis", ProfileID: "bound-relay-profile", Source: MembershipGrant,
 		MembershipIncarnation: "enrollment", ExpiresAt: now.Add(time.Hour)}
 	if err := grantTxn(ctx, db, func(tx *sql.Tx) error {
-		return IssueGrant(ctx, tx, now, capacity, request)
+		return IssueGrant(ctx, tx, now, policy, request)
 	}); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("unbound membership issuance: %v", err)
 	}
 	if err := grantTxn(ctx, db, func(tx *sql.Tx) error {
-		return IssueCommunityGrant(ctx, tx, now, capacity, 2, "community-profile", request)
+		return IssueCommunityGrant(ctx, tx, now, policy, 2, "community-profile", request)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	imposter := request
 	imposter.ID, imposter.ProfileID = "wrong-grant", "wrong-relay-profile"
 	if err := grantTxn(ctx, db, func(tx *sql.Tx) error {
-		return IssueCommunityGrant(ctx, tx, now, capacity, 2, "community-profile", imposter)
+		return IssueCommunityGrant(ctx, tx, now, policy, 2, "community-profile", imposter)
 	}); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("rebound membership enrollment: %v", err)
 	}

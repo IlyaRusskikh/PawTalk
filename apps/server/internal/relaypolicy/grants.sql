@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS relay_admission_grants (
     delegation_depth INTEGER NOT NULL CHECK (delegation_depth >= 0),
     revoked_at_ms INTEGER CHECK (revoked_at_ms > 0),
     FOREIGN KEY (membership_incarnation,profile_id)
-        REFERENCES relay_community_memberships(incarnation,relay_profile_id),
+        REFERENCES relay_community_memberships(incarnation,relay_profile_id) DEFERRABLE INITIALLY DEFERRED,
     CHECK (
         (source = 1 AND membership_incarnation IS NULL AND parent_grant_id IS NULL AND issuer_profile_id IS NULL)
         OR
@@ -43,3 +43,5 @@ CREATE INDEX IF NOT EXISTS relay_community_memberships_profile
     ON relay_community_memberships (community_api, community_profile_id) WHERE ended_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS relay_admission_grants_live_profile ON relay_admission_grants (profile_id, expires_at_ms)
     WHERE revoked_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS relay_admission_grants_live_issuer ON relay_admission_grants (issuer_profile_id, expires_at_ms)
+    WHERE revoked_at_ms IS NULL AND issuer_profile_id IS NOT NULL;

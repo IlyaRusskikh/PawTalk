@@ -274,7 +274,7 @@ func TestRecoveryEnrollmentTransactions(t *testing.T) {
 	if err := relaypolicy.EnsureSchema(ctx, relayTx); err != nil {
 		t.Fatal(err)
 	}
-	if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, now, relaypolicy.Capacity{TotalProfiles: 2}, 3, profile,
+	if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, now, testRelayAdmissionPolicy(2), 3, profile,
 		relaypolicy.GrantRequest{ID: "relay-grant", ProfileID: "relay-profile", Source: relaypolicy.MembershipGrant,
 			MembershipIncarnation: "relay-incarnation", ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)

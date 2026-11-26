@@ -9,6 +9,12 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
+func testRelayAdmissionPolicy(capacity relaypolicy.Capacity) relaypolicy.AdmissionPolicy {
+	return relaypolicy.AdmissionPolicy{Capacity: capacity, Grants: relaypolicy.GrantLimits{
+		ActivePerProfile: 16, ActivePerIssuer: 32, StoredRecords: 1024, MaxLifetime: 24 * time.Hour,
+	}}
+}
+
 func TestMembershipBanRevokesRelayGrantBasesForLinkedMembers(t *testing.T) {
 	store := testMembershipStore(t)
 	ctx := t.Context()
@@ -33,13 +39,13 @@ func TestMembershipBanRevokesRelayGrantBasesForLinkedMembers(t *testing.T) {
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
-	capacity := relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 3}
+	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 3})
 	expires := now.Add(time.Hour)
 	for _, subject := range []struct{ community, relay string }{
 		{root.ProfileID, "relay-root"},
 		{linked.ProfileID, "relay-linked"},
 	} {
-		err = relaypolicy.IssueCommunityGrant(ctx, tx, now, capacity, 2, subject.community, relaypolicy.GrantRequest{
+		err = relaypolicy.IssueCommunityGrant(ctx, tx, now, policy, 2, subject.community, relaypolicy.GrantRequest{
 			ID: subject.relay + "-member", ProfileID: subject.relay, Source: relaypolicy.MembershipGrant,
 			MembershipIncarnation: subject.relay + "-incarnation", ExpiresAt: expires,
 		})
@@ -48,7 +54,7 @@ func TestMembershipBanRevokesRelayGrantBasesForLinkedMembers(t *testing.T) {
 		}
 	}
 	for _, profile := range []string{"relay-existing-external", "relay-linked"} {
-		if err := relaypolicy.IssueGrant(ctx, tx, now, capacity, relaypolicy.GrantRequest{
+		if err := relaypolicy.IssueGrant(ctx, tx, now, policy, relaypolicy.GrantRequest{
 			ID: profile + "-independent", ProfileID: profile, Source: relaypolicy.OperatorGrant, ExpiresAt: expires,
 		}); err != nil {
 			t.Fatal(err)
@@ -75,7 +81,7 @@ func TestMembershipBanRevokesRelayGrantBasesForLinkedMembers(t *testing.T) {
 			t.Fatalf("%s tier = %v, %v; want %v", profile, got, err, want)
 		}
 	}
-	err = relaypolicy.IssueGrant(ctx, afterBan, store.now(), capacity, relaypolicy.GrantRequest{
+	err = relaypolicy.IssueGrant(ctx, afterBan, store.now(), policy, relaypolicy.GrantRequest{
 		ID: "new-external-grant", ProfileID: "new-external", Source: relaypolicy.OperatorGrant, ExpiresAt: expires,
 	})
 	if !errors.Is(err, relaypolicy.ErrExternalLimit) {

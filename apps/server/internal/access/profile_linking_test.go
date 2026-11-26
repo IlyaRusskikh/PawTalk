@@ -17,6 +17,12 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
+func testRelayAdmissionPolicy(total int) relaypolicy.AdmissionPolicy {
+	return relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: total}, Grants: relaypolicy.GrantLimits{
+		ActivePerProfile: 16, ActivePerIssuer: 32, StoredRecords: 1024, MaxLifetime: 24 * time.Hour,
+	}}
+}
+
 func profileLinkFixture(t *testing.T) (State, Principal, Principal, Principal) {
 	t.Helper()
 	state := State{RoleSnapshot: RoleSnapshot{
@@ -257,7 +263,7 @@ func TestCommitProfileLinkingBindsBothConsentsAndRotatesOnUnlink(t *testing.T) {
 		if err := relaypolicy.EnsureSchema(ctx, relayTx); err != nil {
 			t.Fatal(err)
 		}
-		if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, now, relaypolicy.Capacity{TotalProfiles: 4}, 3, who.ProfileID,
+		if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, now, testRelayAdmissionPolicy(4), 3, who.ProfileID,
 			relaypolicy.GrantRequest{ID: id, ProfileID: profile, Source: relaypolicy.MembershipGrant,
 				MembershipIncarnation: id, ExpiresAt: now.Add(time.Hour)}); err != nil {
 			t.Fatal(err)

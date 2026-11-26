@@ -10,7 +10,7 @@ import (
 // IssueCommunityGrant records the exact Community source used to issue a relay
 // grant. The caller must verify both identities, current membership and consent
 // in this transaction. Each re-enrollment requires a fresh incarnation.
-func IssueCommunityGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacity Capacity,
+func IssueCommunityGrant(ctx context.Context, tx *sql.Tx, now time.Time, policy AdmissionPolicy,
 	communityAPI int, communityProfile string, request GrantRequest) error {
 	if (communityAPI != 2 && communityAPI != 3) || !validGrantID(communityProfile) ||
 		request.Source != MembershipGrant || !request.valid(now.UnixMilli()) {
@@ -26,19 +26,22 @@ func IssueCommunityGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacit
 		if priorAPI != communityAPI || priorProfile != communityProfile || priorRelayProfile != request.ProfileID {
 			return ErrInvalidGrant
 		}
-		return issueGrant(ctx, tx, now, capacity, request)
+		return issueGrant(ctx, tx, now, policy, request, false)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 
+	// Evaluate admission and write the grant before the enrollment. A policy
+	// rejection changes neither table. The deferred foreign key prevents an
+	// unbound grant from committing if the enrollment write itself fails.
+	if err = issueGrant(ctx, tx, now, policy, request, true); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO relay_community_memberships(
 		incarnation,community_api,community_profile_id,relay_profile_id
 	) VALUES(?,?,?,?)`, request.MembershipIncarnation, communityAPI, communityProfile, request.ProfileID)
-	if err != nil {
-		return err
-	}
-	return issueGrant(ctx, tx, now, capacity, request)
+	return err
 }
 
 // RevokeCommunityMemberships runs in the Community departure transaction. An

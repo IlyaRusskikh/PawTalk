@@ -712,7 +712,7 @@ func TestProtectedMigrationHistoryTLSClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayNow := time.Now()
-	relayCapacity := relaypolicy.Capacity{TotalProfiles: 2}
+	relayCapacity := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 2})
 	relayGrant := relaypolicy.GrantRequest{ID: "relay-legacy-basis", ProfileID: "relay-profile",
 		Source: relaypolicy.MembershipGrant, MembershipIncarnation: "relay-legacy-incarnation", ExpiresAt: relayNow.Add(time.Hour)}
 	if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, relayNow, relayCapacity, 2, report.OwnerProfileID, relayGrant); err != nil {

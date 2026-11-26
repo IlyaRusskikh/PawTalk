@@ -247,14 +247,14 @@ func checkDelegation(ctx context.Context, tx *sql.Tx, nowMS int64, request Grant
 
 // IssueGrant reserves operator or delegated admission in the caller's writer
 // transaction. The caller verifies the issuer and runtime policy.
-func IssueGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacity Capacity, request GrantRequest) error {
+func IssueGrant(ctx context.Context, tx *sql.Tx, now time.Time, policy AdmissionPolicy, request GrantRequest) error {
 	if request.Source == MembershipGrant {
 		return ErrInvalidGrant
 	}
-	return issueGrant(ctx, tx, now, capacity, request)
+	return issueGrant(ctx, tx, now, policy, request, false)
 }
 
-func issueGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacity Capacity, request GrantRequest) error {
+func issueGrant(ctx context.Context, tx *sql.Tx, now time.Time, policy AdmissionPolicy, request GrantRequest, newEnrollment bool) error {
 	nowMS := now.UnixMilli()
 	if !request.valid(nowMS) {
 		return ErrInvalidGrant
@@ -285,7 +285,10 @@ func issueGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacity Capacit
 	if before == MemberAccess || request.Source == MembershipGrant {
 		after = MemberAccess
 	}
-	if err = capacity.CheckAdmission(count, before, after); err != nil {
+	if err = policy.Capacity.CheckAdmission(count, before, after); err != nil {
+		return err
+	}
+	if err = policy.Grants.check(ctx, tx, now, request, newEnrollment); err != nil {
 		return err
 	}
 
