@@ -294,6 +294,98 @@ test('passes the raw origin to the strict connector and rejects a wrong TLS pin 
   assert.equal(supplied, raw);
 });
 
+function pendingItem(senderId, senderDeviceId, envelopeId) {
+  return { senderId, senderDeviceId, envelopeId, expiresAtMs: destination.expiresAtMs };
+}
+
+test('pending discovers sorted references through bounded sparse pages on the authenticated socket', async t => {
+  const items = Array.from({ length: 14 }, (_, index) =>
+    pendingItem(hexId('a'), hexId('b'), index.toString(16).padStart(64, '0')));
+  items.push(pendingItem(hexId('a'), hexId('c'), hexId('0')), pendingItem(hexId('b'), hexId('0'), hexId('0')));
+  const firstCursor = hexId('1'), secondCursor = hexId('2');
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'pending') return false;
+    if (input.cursor === null) reply(response, 200, { items, nextCursor: firstCursor });
+    else if (input.cursor === firstCursor) reply(response, 200, { items: [], nextCursor: secondCursor });
+    else {
+      assert.equal(input.cursor, secondCursor);
+      reply(response, 200, { items: [], nextCursor: null });
+    }
+    return true;
+  });
+  const mailbox = await relay.open();
+  const first = await mailbox.pending();
+  assert.deepEqual(first, { items, nextCursor: firstCursor });
+  const [second, packet] = await Promise.all([mailbox.pending(first.nextCursor), mailbox.fetch(address)]);
+  assert.deepEqual(second, { items: [], nextCursor: secondCursor });
+  assert.deepEqual(packet, { ciphertext: bytes, expiresAtMs: destination.expiresAtMs });
+  assert.deepEqual(await mailbox.pending(second.nextCursor), { items: [], nextCursor: null });
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'pending', cursor: null }, { op: 'pending', cursor: firstCursor },
+    { op: 'fetch', ...address }, { op: 'pending', cursor: secondCursor },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+  mailbox.close();
+});
+
+test('pending rejects bad request cursors and requires direct receive scope without sending traffic', async t => {
+  const relay = await fixture(t, undefined, undefined, { scopes: 4 });
+  const mailbox = await relay.open();
+  for (const cursor of ['', '1'.repeat(63), hexId('A'), { cursor: null }, 1]) {
+    await assert.rejects(mailbox.pending(cursor), invalid);
+  }
+  await assert.rejects(mailbox.pending(null), denied);
+  assert.deepEqual(relay.seen.slice(2), []);
+  mailbox.close();
+});
+
+test('pending closes the mailbox on malformed pages and repeated cursors', async t => {
+  const cursor = hexId('1');
+  const first = pendingItem(hexId('a'), hexId('b'), hexId('c'));
+  const laterDevice = pendingItem(first.senderId, hexId('c'), hexId('a'));
+  const laterEnvelope = pendingItem(first.senderId, first.senderDeviceId, hexId('d'));
+  const cases = [
+    ['cursor repeats', { items: [], nextCursor: cursor }],
+    ['cursor is not canonical', { items: [], nextCursor: hexId('A') }],
+    ['missing terminal cursor', { items: [] }],
+    ['extra top-level field', { items: [], nextCursor: null, unexpected: true }],
+    ['items are not an array', { items: {}, nextCursor: null }],
+    ['page exceeds 16 rows', { items: Array.from({ length: 17 }, (_, index) =>
+      pendingItem(first.senderId, first.senderDeviceId, index.toString(16).padStart(64, '0'))), nextCursor: null }],
+    ['duplicate address', { items: [first, { ...first, expiresAtMs: first.expiresAtMs + 1 }], nextCursor: null }],
+    ['device order reversed', { items: [laterDevice, first], nextCursor: null }],
+    ['envelope order reversed', { items: [laterEnvelope, first], nextCursor: null }],
+    ['invalid sender device', { items: [{ ...first, senderDeviceId: hexId('A') }], nextCursor: null }],
+    ['extra row field', { items: [{ ...first, ciphertext: bytes.toString('base64') }], nextCursor: null }],
+    ['unsafe expiry', { items: [{ ...first, expiresAtMs: Number.MAX_SAFE_INTEGER + 1 }], nextCursor: null }],
+  ];
+  for (const [name, page] of cases) {
+    await t.test(name, async child => {
+      const relay = await fixture(child, (input, response, reply) => {
+        assert.deepEqual(input, { op: 'pending', cursor });
+        reply(response, 200, page);
+        return true;
+      });
+      const mailbox = await relay.open();
+      await assert.rejects(mailbox.pending(cursor), protocol);
+      await assert.rejects(mailbox.pending(null), closed);
+      assert.equal(relay.seen.length, 3);
+    });
+  }
+});
+
+test('pending refuses a declared page larger than 8192 bytes before receiving its payload', { timeout: 3000 }, async t => {
+  const relay = await fixture(t, (input, response) => {
+    assert.deepEqual(input, { op: 'pending', cursor: null });
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 8193 });
+    response.flushHeaders();
+    return true;
+  });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.pending(), protocol);
+  await assert.rejects(mailbox.pending(), closed);
+});
+
 const transfer = {
   envelopeId: address.envelopeId, senderProfileId: address.senderId, senderDeviceId: address.senderDeviceId,
   recipientProfileId: destination.recipientId, recipientDeviceId: destination.recipientDeviceId,

@@ -160,6 +160,10 @@ CREATE TABLE IF NOT EXISTS relay_device_mailbox_released (
 CREATE INDEX IF NOT EXISTS relay_device_mailbox_expiry
     ON relay_device_mailbox(relay_id, generation_id, expires_at_ms);
 
+CREATE INDEX IF NOT EXISTS relay_device_mailbox_inbox
+    ON relay_device_mailbox(relay_id, generation_id, recipient_id, recipient_device_id,
+        recipient_grant_id, sender_id, sender_device_id, envelope_id);
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox_broker_budget (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

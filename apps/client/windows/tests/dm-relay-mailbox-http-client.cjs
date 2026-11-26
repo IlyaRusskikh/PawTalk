@@ -70,6 +70,11 @@ async function main() {
     assert.equal(sequence, '41');
     assert.equal(await sender.submit({ ...submission, ciphertext: Buffer.from(ciphertext) }), sequence);
 
+    const empty = { items: [], nextCursor: null };
+    await assert.rejects(sender.pending(null), deny);
+    assert.deepEqual(await sibling.pending(null), empty);
+    assert.deepEqual(await recipient.pending(null), { items: [{ ...key, expiresAtMs }], nextCursor: null });
+
     const ciphertextDigest = digest(ciphertext);
     await assert.rejects(sibling.fetch(key), deny);
     await assert.rejects(sibling.acknowledge(key, ciphertextDigest), deny);
@@ -78,6 +83,7 @@ async function main() {
     assert.deepEqual(await recipient.fetch(key), { ciphertext, expiresAtMs });
     await recipient.acknowledge(key, ciphertextDigest);
     await recipient.acknowledge(key, ciphertextDigest);
+    assert.deepEqual(await recipient.pending(null), empty);
     await assert.rejects(recipient.fetch(key), deny);
     assert.equal(await sender.submit(submission), sequence);
   } finally {

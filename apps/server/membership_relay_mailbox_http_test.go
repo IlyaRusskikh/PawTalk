@@ -176,8 +176,12 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 		t.Fatalf("Node mailbox HTTPS integration: %v\n%s", err, output)
 	}
 	if broker.record == nil || broker.record.Sequence != 41 || !bytes.Equal(broker.bytes, ciphertext) ||
-		!broker.record.ExpiresAt.Equal(expires) || broker.gets != 2 {
-		t.Fatalf("unexpected broker publication or reads: record=%t, reads=%d", broker.record != nil, broker.gets)
+		!broker.record.ExpiresAt.Equal(expires) {
+		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
+	}
+	// Only the two successful explicit fetches may read ciphertext from the broker.
+	if broker.gets != 2 {
+		t.Fatalf("pending discovery or denied fetch accessed broker ciphertext: total reads=%d, want 2", broker.gets)
 	}
 	var (
 		queued, settled int

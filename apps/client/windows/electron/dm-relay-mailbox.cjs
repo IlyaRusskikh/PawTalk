@@ -7,6 +7,8 @@ const endpoint = '/api/dm/v1/mailbox';
 const maxCiphertextBytes = 256 * 1024;
 const maxWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 1024;
 const maxControlBytes = 4096;
+const maxPendingPageBytes = 8192;
+const maxPendingPageItems = 16;
 const requestTimeoutMs = 5000;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
@@ -75,6 +77,24 @@ function envelopeFrom(reply) {
     throw mailboxError('PROTOCOL');
   }
   return { ciphertext: decoded, expiresAtMs: reply.expiresAtMs };
+}
+
+function pendingFrom(reply, cursor) {
+  if (!isShape(reply, ['items', 'nextCursor']) || !Array.isArray(reply.items)
+      || reply.items.length > maxPendingPageItems
+      || (reply.nextCursor !== null && (!hex(reply.nextCursor) || reply.nextCursor === cursor))) {
+    throw mailboxError('PROTOCOL');
+  }
+  let previous = '';
+  for (const item of reply.items) {
+    if (!isShape(item, ['senderId', 'senderDeviceId', 'envelopeId', 'expiresAtMs'])
+        || !hex(item.senderId) || !hex(item.senderDeviceId) || !hex(item.envelopeId)
+        || !timestamp(item.expiresAtMs)) throw mailboxError('PROTOCOL');
+    const key = item.senderId + item.senderDeviceId + item.envelopeId;
+    if (key <= previous) throw mailboxError('PROTOCOL');
+    previous = key;
+  }
+  return reply;
 }
 
 function requireDirectMailbox(mailbox, profileId, deviceId, operation) {
@@ -265,6 +285,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async fetch(input) {
       return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes);
+    },
+    async pending(cursor = null) {
+      if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
+      if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      return serial(() => ({ op: 'pending', cursor }), reply => pendingFrom(reply, cursor), maxPendingPageBytes);
     },
     async acknowledge(input, digestHex) {
       if (!hex(digestHex)) throw mailboxError('INVALID');

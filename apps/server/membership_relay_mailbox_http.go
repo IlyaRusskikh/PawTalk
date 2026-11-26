@@ -24,8 +24,9 @@ const (
 )
 
 type relayMailboxHTTPHandler struct {
-	mailbox relayDeviceMailbox
-	slots   chan struct{}
+	mailbox      relayDeviceMailbox
+	slots        chan struct{}
+	inboxCursors relayInboxCursors
 }
 
 // The caller must register this only for a qualified, supervised Relay. Slots
@@ -47,6 +48,7 @@ type relayMailboxHTTPRequest struct {
 	expiresAtMS                          int64
 	ciphertext                           string
 	digest                               string
+	cursor                               *string
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -56,7 +58,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"rosterHead": &request.rosterHead, "scopes": &request.scopes, "nonce": &request.nonce,
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
-		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest,
+		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -89,6 +91,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"nonce", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "pending":
+		expected = []string{"cursor"}
 	case "fetch":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
 	case "acknowledge":
@@ -224,6 +228,30 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return errRelaySessionDenied
 	}
 	credential := strings.TrimPrefix(authorization[0], "Bearer ")
+	if request.op == "pending" {
+		scope := relayInboxScope(binding, credential)
+		after, err := handler.inboxCursors.resolve(request.cursor, scope)
+		if err != nil {
+			return err
+		}
+		return mailbox.discover(ctx, binding, credential, after,
+			func(handoff context.Context, items []relayPendingEnvelope, next *relaypolicy.DeviceEnvelopeKey) error {
+				var cursor *string
+				if next != nil {
+					token, err := handler.inboxCursors.issue(scope, *next)
+					if err != nil {
+						return err
+					}
+					cursor = &token
+				}
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(struct {
+						Items      []relayPendingEnvelope `json:"items"`
+						NextCursor *string                `json:"nextCursor"`
+					}{Items: items, NextCursor: cursor})
+				})
+			})
+	}
 	if !validHexID(request.envelopeID, 64) {
 		return errRelaySessionDenied
 	}
@@ -266,26 +294,32 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return reply(map[string]bool{"ok": true})
 	}
 	return mailbox.dispatch(ctx, binding, credential, key, func(handoff context.Context, ciphertext []byte, expires time.Time) error {
-		deadline, _ := handoff.Deadline()
-		if err := controller.SetWriteDeadline(deadline); err != nil {
-			return err
-		}
-		if err := handoff.Err(); err != nil {
-			return err
-		}
-		interrupted := make(chan struct{})
-		stop := context.AfterFunc(handoff, func() {
-			_ = controller.SetWriteDeadline(time.Now())
-			close(interrupted)
+		return relayMailboxHandoff(handoff, controller, func() error {
+			return reply(struct {
+				Ciphertext  []byte `json:"ciphertext"`
+				ExpiresAtMS int64  `json:"expiresAtMs"`
+			}{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
 		})
-		defer func() {
-			if !stop() {
-				<-interrupted
-			}
-		}()
-		return reply(struct {
-			Ciphertext  []byte `json:"ciphertext"`
-			ExpiresAtMS int64  `json:"expiresAtMs"`
-		}{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
 	})
+}
+
+func relayMailboxHandoff(handoff context.Context, controller *http.ResponseController, write func() error) error {
+	deadline, _ := handoff.Deadline()
+	if err := controller.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	if err := handoff.Err(); err != nil {
+		return err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(handoff, func() {
+		_ = controller.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
+	return write()
 }
