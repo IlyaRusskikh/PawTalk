@@ -163,6 +163,8 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
     after = json.loads(new_runtime.compose(state,config,'config','--format','json'))
     # Compose includes its source filename in labels on some versions; service
     # config itself is otherwise deterministic. Normal config output omits those labels.
+    if before != after:
+        controller.require_compatible_server(state)
     entry = controller.transaction(state,config,'manager-update')
     try:
         if before != after:

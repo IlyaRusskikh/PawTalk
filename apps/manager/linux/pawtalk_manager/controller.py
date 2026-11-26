@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 from .config import atomic, read_config, remove, save, validate, write_config
-from .release import IMAGE, semver, supports_protected_server
+from .release import IMAGE, semver, supports_protected_server, require_compatible_relay_server
 from .runtime import Runtime, run
 from .platforms import WINDOWS, secure, sync_directory
 
@@ -34,10 +34,13 @@ class Controller:
         if runtime is None and WINDOWS:
             from .native import NativeRuntime
             runtime = NativeRuntime(self.root)
-        self.runtime = runtime or Runtime(self.template)
+        self.runtime = runtime or Runtime(self.template, self.directory)
 
     def state(self):
         return json.loads(self.state_file.read_text())
+
+    def require_compatible_server(self, state):
+        require_compatible_relay_server(self.directory, state, windows=WINDOWS)
 
     def config(self):
         return read_config(self.etc/'config.env')
@@ -88,6 +91,8 @@ class Controller:
 
     def backup(self,entry,resume=True):
         state,config = entry['previous'],entry['config']
+        if resume:
+            self.require_compatible_server(state)
         # Ensure failed copies, full disks and interrupted backups cannot claim success.
         self.backups.mkdir(parents=True,exist_ok=True,mode=0o700)
         # Reserve space for both the stopped backup and a fresh restore volume.
@@ -155,9 +160,14 @@ class Controller:
         return meta,archive
 
     def restore_data(self,name,resume=True):
-        meta,archive = self.snapshot(name)
+        return self._restore_snapshot(*self.snapshot(name), resume=resume)
+
+    def _restore_snapshot(self,meta,archive,*,resume):
         previous = meta['state']
+        self.require_compatible_server(previous)
         restored = {**previous,'volume':previous['project']+'-restore-'+uuid.uuid4().hex[:12]}
+        if self.state_file.exists() and self.state().get('relayRecoveryActivated', False) is not False:
+            restored['relayRecoveryActivated'] = True
         self.runtime.import_backup(restored,archive)
         atomic(self.template,base64.b64decode(meta['template'],validate=True))
         write_config(self.etc/'config.env',meta['config'])
@@ -182,13 +192,16 @@ class Controller:
             return True
         state,config = entry['previous'],entry['config']
         if entry['phase'] == 'applying' and entry.get('backup'):
+            restored, archive = self.snapshot(entry['backup'])
+            self.require_compatible_server(restored['state'])
             # A new image may have changed SQLite. Always restore the data/image pair.
             try:
                 self.runtime.stop(state,config)
             except (RuntimeError,ValueError):
                 pass
-            self.restore_data(entry['backup'],resume=entry.get('resume',True))
+            self._restore_snapshot(restored,archive,resume=entry.get('resume',True))
         else:
+            self.require_compatible_server(state)
             atomic(self.template,base64.b64decode(entry['template'],validate=True))
             write_config(self.etc/'config.env',config)
             if entry.get('resume',True):
@@ -272,6 +285,7 @@ class Controller:
     def prepare_protected_migration(self):
         if self.migration_status()['phase'] == 'migration-prepared':
             entry = json.loads(self.journal.read_text())
+            self.require_compatible_server(entry['previous'])
             self.runtime.verify_image(entry['previous'])
             checkpoint = entry['checkpoint']
             archive_sha256,archive = self.migration_backup(entry)
@@ -283,6 +297,7 @@ class Controller:
             return self.migration_status()
         self.recover()
         state,config = self.state(),self.config()
+        self.require_compatible_server(state)
         self.runtime.verify_image(state)
         report = json.loads(self.runtime.migration_command(state,config,'migration-check'))
         if (not isinstance(report,dict) or report.get('dataSchema') != 2 or report.get('maintenance')
@@ -315,6 +330,7 @@ class Controller:
             archive_sha256,_ = self.migration_backup(entry)
             if archive_sha256 != entry['checkpoint']['backupArchiveSha256']:
                 raise ValueError('Migration backup differs from the confirmed checkpoint')
+            self.require_compatible_server(entry['previous'])
             entry['phase'] = 'applying'
             save(self.journal,entry)
         self.recover()
@@ -331,6 +347,7 @@ class Controller:
         archive_sha256,_ = self.migration_backup(entry)
         if archive_sha256 != checkpoint['backupArchiveSha256']:
             raise ValueError('Migration backup differs from the confirmed checkpoint')
+        self.require_compatible_server(source)
         self.runtime.verify_image(source)
         current = self.state()
         if current != source and current != {**source,'protectedRuntime':entry.get('activation')}:
@@ -375,6 +392,7 @@ class Controller:
         if self.state_file.exists():
             self.recover()
             state = self.state()
+            self.require_compatible_server(state)
             if 'identity' not in state:
                 self.runtime.create_volume(state)
             # Reinstall never resets data, identities, configuration or installed digest.
@@ -390,6 +408,7 @@ class Controller:
         if 'windows' in manifest:
             state['windows'] = manifest['windows']
         state['volume'] = state['project']
+        self.require_compatible_server(state)
         self.runtime.pull(state)
         write_config(self.etc/'config.env',config)
         atomic(self.template,Path(template).read_bytes())
@@ -403,8 +422,11 @@ class Controller:
 
     def create_backup(self):
         self.recover()
-        entry = self.transaction(self.state(),self.config(),'backup')
-        entry['resume'] = bool(self.runtime.container(self.state(),self.config())['State'].get('Running'))
+        state,config = self.state(),self.config()
+        was_running = bool(self.runtime.container(state,config)['State'].get('Running'))
+        if was_running:
+            self.require_compatible_server(state)
+        entry = self.transaction(state,config,'backup',resume=was_running)
         save(self.journal,entry)
         try:
             name = self.backup(entry,resume=entry['resume'])
@@ -463,6 +485,7 @@ class Controller:
             candidate['windows'] = manifest['windows']
         elif WINDOWS:
             raise ValueError('Server release has no Windows artifact')
+        self.require_compatible_server(candidate)
         if protected is None and not WINDOWS and candidate['image'] == state['image']:
             save(self.state_file,candidate)
             return False
@@ -500,6 +523,7 @@ class Controller:
         if all(new[key] == old[key] for key in runtime_keys):
             write_config(self.etc/'config.env',new)
             return False
+        self.require_compatible_server(state)
         was_running = bool(self.runtime.container(state,old)['State'].get('Running'))
         entry = self.transaction(state,old,'configure')
         entry['resume'] = was_running
@@ -527,6 +551,7 @@ class Controller:
 
     def restore(self,name):
         meta,_ = self.snapshot(name) # Verify completely before interrupting a running room.
+        self.require_compatible_server(meta['state'])
         if self.state_file.exists():
             installed = self.state()
             if installed.get('protectedRuntime') and not meta['state'].get('protectedRuntime'):
@@ -572,6 +597,7 @@ class Controller:
             return 'starting'
         if health['attempts'] >= 3 or now < health['next']:
             return 'backoff; run pawtalkctl doctor'
+        self.require_compatible_server(state)
         save(file,dict(attempts=health['attempts']+1,next=now+min(3600,300*2**health['attempts'])))
         self.runtime.compose(state,config,'restart','server')
         return 'restarted unhealthy room'

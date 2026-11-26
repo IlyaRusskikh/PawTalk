@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from .config import atomic, save, source_file
 from .platforms import host, admin, protect, secure
-from .release import REPO, fetch
+from .release import REPO, fetch, require_compatible_relay_server
 
 
 SERVER_FILES={'pawtalk-server.exe','livekit-server.exe','LICENSE','THIRD_PARTY_NOTICES.md','GO-LICENSE','LIVEKIT-LICENSE','GO-DEPENDENCIES-LICENSE'}
@@ -302,6 +302,7 @@ class NativeRuntime:
             raise ValueError('Data directory ownership mismatch')
 
     def prepare(self,state,config):
+        require_compatible_relay_server(self.control, state, windows=True)
         self.check_volume(state)
         self.verify_image(state)
         save(self.control/'runtime.json',dict(state=state,config=config))
@@ -388,6 +389,7 @@ class NativeRuntime:
 
     def compose(self,state,config,*args):
         if args == ('restart','server'):
+            require_compatible_relay_server(self.control, state, windows=True)
             self.stop(state,config)
             self.start(state,config)
             return b''
@@ -402,6 +404,7 @@ def serve(root):
     control = runtime.control
     selected = json.loads((control/'runtime.json').read_text())
     state,config = selected['state'],selected['config']
+    require_compatible_relay_server(control, state, windows=True)
     runtime.verify_image(state)
     logs = Path(root)/'var/log/pawtalk'
     logs.mkdir(parents=True,exist_ok=True)

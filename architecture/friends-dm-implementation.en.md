@@ -77,3 +77,11 @@ The existing native Windows Community suite passed after the test brought its wi
 [DEC-12 and DEC-13](../agents/decisions/019-relay-recovery-authority.en.md) adopt a host-local recovery record outside Server backups, quarantine on unverifiable restoration, a new generation with fresh authorization, and a managed downgrade floor. Host IPC, durable writes and platform restoration tests are implementation gates.
 
 On Home, the Windows Client can read or explicitly create a Friends profile through the existing protected credential storage. The built Electron renderer test verified no credential on initial read, one credential on explicit creation, and the same public ID after reload. RU/EN loading, error, retry and controls were also tested with simulated IPC.
+
+### Managed Server compatibility and protected roster state
+
+The Manager checks an independent local compatibility floor before managed start, restart, update and restore. A selected release must match an exact qualified artifact, and Compose start or restart must also match the existing container image. The Windows SCM child rechecks the floor and prior activation before spawning Server. Existing Community installations without Relay activation can start without a floor. The floor is outside Server backup data.
+
+The test catalog uses synthetic qualified artifacts. Production artifact qualification, host provisioning, old Manager pointer recovery, Docker daemon restart and real SCM recovery remain separate gates. The current guard does not authorize any Relay traffic.
+
+The Windows Client has main-process storage for the last verified roster checkpoint, scoped to the local Friends profile and pinned remote root. It serializes updates and preserves quarantine following an observed fork. A native two-process fixture using protected credentials verified quarantine on reopen and rejection of corrupt data. Verification of the roster, freshness and whole-device rollback remains outside this storage layer.

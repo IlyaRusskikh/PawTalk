@@ -2,8 +2,10 @@
 import base64
 import http.client
 import json
+import os
 import re
 import ssl
+import stat
 import subprocess
 import tempfile
 import time
@@ -55,6 +57,85 @@ def no_duplicates(pairs):
 
 def loads(raw):
     return json.loads(raw, object_pairs_hook=no_duplicates)
+
+
+FLOOR_FILE = 'relay-recovery-floor.json'
+_FLOOR_LIMIT = 4096
+
+# Add exact artifacts after their recovery protocol is qualified. Version
+# numbers and metadata restored from a Server backup cannot certify support.
+RELAY_RECOVERY_ARTIFACTS = {
+    'compose': {},
+    'windows': {},
+}
+
+
+def _read_relay_record(path, limit, label):
+    try:
+        expected = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError('Unable to inspect ' + label) from error
+    if (not stat.S_ISREG(expected.st_mode) or expected.st_nlink != 1
+            or getattr(expected, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('Unsafe ' + label)
+    try:
+        with path.open('rb') as record:
+            if not os.path.samestat(expected, os.fstat(record.fileno())):
+                raise ValueError(label + ' changed during verification')
+            raw = record.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(label + ' is too large')
+        value = loads(raw.decode('utf-8'))
+        if not isinstance(value, dict):
+            raise ValueError('Invalid ' + label)
+        return value
+    except (OSError, ValueError) as error:
+        raise ValueError('Unable to read ' + label) from error
+
+
+def _validate_floor(floor):
+    if (not isinstance(floor, dict) or set(floor) != {'schema', 'project', 'minimumProtocol'}
+            or type(floor['schema']) is not int or floor['schema'] != 1
+            or not isinstance(floor['project'], str)
+            or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', floor['project'])
+            or type(floor['minimumProtocol']) is not int
+            or not 1 <= floor['minimumProtocol'] <= 65535):
+        raise ValueError('Invalid Relay recovery floor')
+
+
+def require_compatible_relay_server(directory, state, *, windows):
+    """Fence managed launches after Relay provisioning, without opening Relay."""
+    floor = _read_relay_record(directory / FLOOR_FILE, _FLOOR_LIMIT, 'Relay recovery floor')
+    if floor is None:
+        # This is a negative-only signal. A backup can never authorize startup
+        # by asserting a compatible protocol or by clearing an existing floor.
+        installed = _read_relay_record(directory / 'installed.json', 4 * 1024 * 1024, 'installed Server state')
+        if (state.get('relayRecoveryActivated', False) is not False
+                or (installed or {}).get('relayRecoveryActivated', False) is not False):
+            raise ValueError('Missing Relay recovery floor for an activated installation')
+        return False
+    _validate_floor(floor)
+    if floor['project'] != state.get('project'):
+        raise ValueError('Relay recovery floor belongs to another installation')
+
+    if windows:
+        artifact = state.get('windows')
+        checksum = artifact.get('sha256') if isinstance(artifact, dict) else None
+        if (state.get('localPackage') or not isinstance(checksum, str)
+                or not re.fullmatch(r'[a-f0-9]{64}', checksum)):
+            raise ValueError('Unverified Server package for Relay recovery')
+        protocol = RELAY_RECOVERY_ARTIFACTS['windows'].get(checksum, 0)
+    else:
+        image = state.get('image')
+        prefix = IMAGE + '@'
+        if not isinstance(image, str) or not image.startswith(prefix) or not DIGEST.fullmatch(image[len(prefix):]):
+            raise ValueError('Unverified Server image for Relay recovery')
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image[len(prefix):], 0)
+    if protocol < floor['minimumProtocol']:
+        raise ValueError('Server does not meet the Relay recovery protocol floor')
+    return True
 
 
 def allowed_url(url, api=False):

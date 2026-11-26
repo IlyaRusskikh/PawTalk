@@ -5,7 +5,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from .release import DIGEST, IMAGE
+from .release import DIGEST, IMAGE, require_compatible_relay_server
 
 
 def run(args, *, input=None, stdin=None, timeout=180, output=None):
@@ -26,8 +26,9 @@ def protected_host_identity(protected, command):
 
 
 class Runtime:
-    def __init__(self, template):
+    def __init__(self, template, control=None):
         self.template = Path(template)
+        self.control = control
 
     def command(self, state, config, *args):
         container = self.container(state, config)['Id']
@@ -61,6 +62,15 @@ class Runtime:
 
     def compose(self, state, config, *args):
         image = self.pinned_image(state)
+        if self.control is not None and args[0] in ('up', 'start', 'restart'):
+            fenced = require_compatible_relay_server(self.control, state, windows=False)
+            if fenced and args[0] != 'up':
+                # Compose starts or restarts an existing container regardless
+                # of the digest selected in the desired room configuration.
+                installed = self.container(state, config).get('Image')
+                expected = run(['docker','image','inspect','--format','{{.Id}}',image]).decode().strip()
+                if not DIGEST.fullmatch(expected) or installed != expected:
+                    raise ValueError('Existing Server container does not match the qualified image')
         # Config travels only through the child environment; never execute/source it.
         import os
         env = {'PATH':os.environ.get('PATH','/usr/bin:/bin'), 'HOME':os.environ.get('HOME','/root'),

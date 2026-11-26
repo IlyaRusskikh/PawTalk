@@ -517,6 +517,86 @@ class ControllerTests(unittest.TestCase):
                 self.c.restore(bad)
         self.assertTrue(self.room.running)
 
+
+    def test_recovery_floor_checks_backup_and_update_before_runtime_changes(self):
+        backup = self.c.create_backup()
+        floor = self.c.directory/'relay-recovery-floor.json'
+        save(floor, dict(schema=1, project=self.c.state()['project'], minimumProtocol=2))
+        first_starts = self.room.starts[:]
+        newer = {**self.manifest, 'version': '0.9.1', 'digest': 'sha256:'+'b'*64}
+        with patch.object(self.room, 'pull') as pull, patch.object(self.room, 'stop') as stop:
+            with patch.object(self.room, 'import_backup') as load:
+                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                    self.c.restore(backup)
+                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                    self.c.restore_data(backup, resume=False)
+                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                    self.c.update_server(newer)
+                self.assertTrue(self.room.running)
+                pull.assert_not_called()
+                stop.assert_not_called()
+                load.assert_not_called()
+        self.assertEqual(self.room.starts, first_starts)
+        self.assertFalse(self.c.journal.exists())
+
+    def test_legacy_backup_does_not_clear_expected_floor(self):
+        backup = self.c.create_backup()
+        state = {**self.c.state(), 'relayRecoveryActivated': True}
+        save(self.c.state_file, state)
+        with patch.object(self.room, 'pull') as pull, patch.object(self.room, 'stop') as stop:
+            with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                self.c.restore(backup)
+            pull.assert_not_called()
+            stop.assert_not_called()
+        self.assertEqual(self.c.state(), state)
+
+
+    def test_interrupted_rollback_keeps_running_room_and_journal_when_old_image_is_fenced(self):
+        backup = self.c.create_backup()
+        entry = self.c.transaction(self.c.state(), self.c.config(), 'server-update')
+        entry.update(phase='applying', backup=backup)
+        save(self.c.journal, entry)
+        save(self.c.directory/'relay-recovery-floor.json',
+             dict(schema=1, project=self.c.state()['project'], minimumProtocol=2))
+        with patch.object(self.room, 'stop') as stop, patch.object(self.room, 'import_backup') as load:
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.c.recover()
+            stop.assert_not_called()
+            load.assert_not_called()
+        self.assertTrue(self.room.running)
+        self.assertEqual(json.loads(self.c.journal.read_text()), entry)
+
+    def test_qualified_restore_preserves_activation_marker_from_the_host(self):
+        backup = self.c.create_backup()
+        installed = {**self.c.state(), 'relayRecoveryActivated': True}
+        save(self.c.state_file, installed)
+        floor = dict(schema=1, project=installed['project'], minimumProtocol=2)
+        path = self.c.directory/'relay-recovery-floor.json'
+        save(path, floor)
+        qualified = {'compose': {self.manifest['digest']: 2}, 'windows': {self.manifest['windows']['sha256']: 2}}
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', qualified):
+            restored = self.c.restore_data(backup, resume=False)
+        self.assertEqual(self.c.state(), restored)
+        self.assertTrue(restored['relayRecoveryActivated'])
+        self.assertNotEqual(installed['volume'], restored['volume'])
+        self.assertEqual(json.loads(path.read_text()), floor)
+
+
+    def test_fenced_runtime_changes_do_not_stop_community_or_prepare_journal(self):
+        save(self.c.directory/'relay-recovery-floor.json',
+             dict(schema=1, project=self.c.state()['project'], minimumProtocol=2))
+        with patch.object(self.room, 'stop') as stop:
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.c.configure({'PAWTALK_CHAT_MAX_MB': '200'})
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.c.create_backup()
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.c.prepare_protected_migration()
+            self.assertFalse(self.c.configure({'PAWTALK_LANGUAGE': 'en'}))
+            stop.assert_not_called()
+        self.assertTrue(self.room.running)
+        self.assertFalse(self.c.journal.exists())
+
     def test_restore_cannot_replace_another_existing_project(self):
         name = self.c.create_backup()
         file = self.c.backups/name/'metadata.json'
