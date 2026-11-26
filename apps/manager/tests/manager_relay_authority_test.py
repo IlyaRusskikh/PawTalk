@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import json
+import hmac
+import struct
 import subprocess
 import sys
 import time
@@ -13,6 +15,16 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
+
+
+def observation_mac(secret, kind, request):
+    head = request['head']
+    fields = (f'pawtalk-relay-host-observation-{kind}-v1', request['project'], request['relayId'],
+              request['generation'], request['runtimeId'], request['nonce'], str(head['revision']),
+              head['operation'], head['digest'], str(request['issuedAtMs']), str(request['expiresAtMs']))
+    encoded = [field.encode('utf-8') for field in fields]
+    frame = b''.join(struct.pack('>I', len(field)) + field for field in encoded)
+    return hmac.new(secret, frame, 'sha256').hexdigest()
 
 
 class RelayRecoveryAuthorityTests(unittest.TestCase):
@@ -42,6 +54,103 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
 
     def snapshot(self):
         return self.authority.snapshot(self.project, self.generation)
+
+    def observation_request(self, head=None, **changes):
+        binding = dict(project=self.project, relayId='a' * 64, generation=self.generation, runtimeId='b' * 32)
+        secret = bytes(range(32))
+        request = dict(binding, head=dict(self.first if head is None else head), nonce='c' * 64,
+                       issuedAtMs=1000, expiresAtMs=1200)
+        request.update(changes)
+        request['mac'] = observation_mac(secret, 'request', request)
+        return binding, request, secret
+
+    def test_runtime_observation_signs_only_exact_current_live_request(self):
+        self.provision()
+        binding, request, secret = self.observation_request(expiresAtMs=6000)
+        original = self.authority.path.read_bytes()
+        installed = self.manager.state_file.read_bytes()
+        want = observation_mac(secret, 'response', request)
+        self.assertEqual(self.authority.observe_runtime(binding, request, secret, 1000), {'mac': want})
+        with patch.object(controller, 'monotonic', return_value=10):
+            self.assertEqual(self.authority.observe_runtime(binding, request, secret, 5999), {'mac': want})
+        self.assertNotEqual(want, request['mac'])
+        self.assertEqual(self.authority.path.read_bytes(), original)
+        self.assertEqual(self.manager.state_file.read_bytes(), installed)
+        with patch.object(controller, 'admin', return_value=False):
+            with self.assertRaises(PermissionError):
+                self.authority.observe_runtime(binding, request, secret, 1000)
+
+    def test_runtime_observation_denies_signed_wrong_binding_and_tampering(self):
+        self.provision()
+        binding, request, secret = self.observation_request()
+        for field, alternate in (('project', 'pawtalk-' + 'f' * 12), ('relayId', 'd' * 64),
+                                 ('generation', 'e' * 64), ('runtimeId', 'f' * 32)):
+            with self.subTest(field=field):
+                _, signed_for_other, _ = self.observation_request(**{field: alternate})
+                with self.assertRaisesRegex(ValueError, 'Invalid Relay observation request'):
+                    self.authority.observe_runtime(binding, signed_for_other, secret, 1000)
+                with self.assertRaises(ValueError):
+                    self.authority.observe_runtime(dict(binding, **{field: alternate}), request, secret, 1000)
+
+        for invalid in (dict(request, unexpected='extra'), dict(request, nonce='5' * 64),
+                        dict(request, mac='0' * 64), dict(request, mac='A' * 64),
+                        dict(request, mac=observation_mac(secret, 'response', request)),
+                        dict(request, head=dict(self.first, digest='f' * 64)), dict(request, head=dict(self.first, extra=True))):
+            with self.assertRaises(ValueError):
+                self.authority.observe_runtime(binding, invalid, secret, 1000)
+        for invalid in (dict(binding, extra=True), dict(binding, runtimeId='b' * 64), dict(binding, relayId='A' * 64)):
+            with self.assertRaisesRegex(ValueError, 'host binding'):
+                self.authority.observe_runtime(invalid, request, secret, 1000)
+        for invalid in (bytes(32), secret[:-1], bytearray(secret), bytes(reversed(secret))):
+            with self.assertRaises(ValueError):
+                self.authority.observe_runtime(binding, request, invalid, 1000)
+
+    def test_runtime_observation_denies_expiry_future_or_invalid_times(self):
+        self.provision()
+        binding, request, secret = self.observation_request()
+        for invalid in (True, 1000.0, 999, 1200, 1201, 0, 2**53):
+            with self.subTest(now=invalid), self.assertRaisesRegex(ValueError, 'time window'):
+                self.authority.observe_runtime(binding, request, secret, invalid)
+        for issued, expires in ((1000, 1000), (1000, 6001), (0, 1200), (True, 1200), (1000, 2**53)):
+            _, bad, _ = self.observation_request(issuedAtMs=issued, expiresAtMs=expires)
+            with self.subTest(issued=issued, expires=expires), self.assertRaisesRegex(ValueError, 'time window'):
+                self.authority.observe_runtime(binding, bad, secret, 1000)
+
+    def test_runtime_observation_lock_wait_and_io_cannot_extend_the_signed_window(self):
+        self.provision()
+        binding, request, secret = self.observation_request()
+        for clocks in ((10, 10.05, 10.21), (10, 10.05, 10.08, 10.21)):
+            with (self.subTest(clocks=clocks),
+                  patch.object(controller, 'monotonic', side_effect=clocks),
+                  patch.object(controller, 'lock', wraps=controller.lock) as operation_lock,
+                  self.assertRaisesRegex(ValueError, 'observation expired')):
+                self.authority.observe_runtime(binding, request, secret, 1000)
+            operation_lock.assert_called_once()
+            self.assertEqual(operation_lock.call_args.args, (self.authority.lock_file,))
+            self.assertAlmostEqual(operation_lock.call_args.kwargs['timeout'], 0.15)
+
+    def test_runtime_observation_denies_pending_stale_generation_and_artifact_downgrade(self):
+        self.provision()
+        binding, first, secret = self.observation_request()
+        _, successor, _ = self.observation_request(self.next)
+        self.authority.prepare(self.project, self.generation, self.first, self.next)
+        for request in (first, successor):
+            with self.assertRaisesRegex(ValueError, 'committed authority'):
+                self.authority.observe_runtime(binding, request, secret, 1000)
+        self.authority.finalize(self.project, self.generation, self.next)
+        with self.assertRaisesRegex(ValueError, 'committed authority'):
+            self.authority.observe_runtime(binding, first, secret, 1000)
+        self.assertEqual(self.authority.observe_runtime(binding, successor, secret, 1000),
+                         {'mac': observation_mac(secret, 'response', successor)})
+        _, wrong_generation, _ = self.observation_request(self.next, generation='d' * 64)
+        with self.assertRaisesRegex(ValueError, 'different installation or generation'):
+            self.authority.observe_runtime(dict(binding, generation='d' * 64), wrong_generation, secret, 1000)
+        _, wrong_project, _ = self.observation_request(self.next, project='pawtalk-' + 'f' * 12)
+        with self.assertRaisesRegex(ValueError, 'installed project'):
+            self.authority.observe_runtime(dict(binding, project='pawtalk-' + 'f' * 12), wrong_project, secret, 1000)
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.authority.observe_runtime(binding, successor, secret, 1000)
 
     def test_provision_keeps_compatibility_and_authority_in_one_host_record(self):
         initial = self.provision()

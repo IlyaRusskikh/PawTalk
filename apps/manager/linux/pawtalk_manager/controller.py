@@ -1,6 +1,7 @@
 """Durable room transactions. All callers hold the same exclusive host lock."""
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor,
@@ -25,13 +27,68 @@ def checksum(file):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
+_REQUEST_DOMAIN = 'pawtalk-relay-host-observation-request-v1'
+_RESPONSE_DOMAIN = 'pawtalk-relay-host-observation-response-v1'
+_BINDING_FIELDS = ('project', 'relayId', 'generation', 'runtimeId')
+_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'head', 'issuedAtMs', 'expiresAtMs', 'mac'}
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _relay_observation_matches(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def _relay_observation_integer(value):
+    return type(value) is int and 1 <= value <= _MAX_SAFE_INTEGER
+
+
 def _relay_authority_head(value):
-    if (not isinstance(value, dict) or set(value) != {'revision', 'operation', 'digest'}
-            or type(value['revision']) is not int or not 1 <= value['revision'] <= 2**53 - 1
-            or any(not isinstance(value[key], str) or not re.fullmatch(r'[a-f0-9]{64}', value[key])
-                   for key in ('operation', 'digest'))):
+    if (not isinstance(value, dict) or value.keys() != {'revision', 'operation', 'digest'}
+            or not _relay_observation_integer(value['revision'])
+            or any(not _relay_observation_matches(value[key], r'[a-f0-9]{64}') for key in ('operation', 'digest'))):
         raise ValueError('Invalid Relay authority checkpoint')
     return dict(value)
+
+
+def _observation_mac(secret, domain, fields):
+    frame = bytearray()
+    for field in (domain, *fields):
+        value = field.encode('utf-8')
+        frame.extend(len(value).to_bytes(4, 'big'))
+        frame.extend(value)
+    return hmac.digest(secret, frame, 'sha256').hex()
+
+
+def _verify_relay_observation_request(binding, request, secret, now_ms):
+    if (type(binding) is not dict or binding.keys() != set(_BINDING_FIELDS)
+            or not _relay_observation_matches(binding['project'], r'pawtalk-[a-f0-9]{12}')
+            or not _relay_observation_matches(binding['relayId'], r'[a-f0-9]{64}')
+            or not _relay_observation_matches(binding['generation'], r'[a-f0-9]{64}')
+            or not _relay_observation_matches(binding['runtimeId'], r'[a-f0-9]{32}')):
+        raise ValueError('Invalid Relay observation host binding')
+    scope = tuple(binding[key] for key in _BINDING_FIELDS)
+    if (type(request) is not dict or request.keys() != _REQUEST_FIELDS
+            or tuple(request[key] for key in _BINDING_FIELDS) != scope
+            or not _relay_observation_matches(request['nonce'], r'[a-f0-9]{64}')
+            or not _relay_observation_matches(request['mac'], r'[a-f0-9]{64}')):
+        raise ValueError('Invalid Relay observation request')
+    if type(secret) is not bytes or len(secret) != 32 or secret == bytes(32):
+        raise ValueError('Invalid Relay observation credential')
+    issued, expires = request['issuedAtMs'], request['expiresAtMs']
+    if (not all(_relay_observation_integer(value) for value in (now_ms, issued, expires))
+            or not issued <= now_ms < expires or not 1 <= expires - issued <= 5000):
+        raise ValueError('Invalid Relay observation time window')
+    head = _relay_authority_head(request['head'])
+    fields = (*scope, request['nonce'], str(head['revision']), head['operation'], head['digest'],
+              str(issued), str(expires))
+    expected = _observation_mac(secret, _REQUEST_DOMAIN, fields)
+    if not hmac.compare_digest(request['mac'], expected):
+        raise ValueError('Invalid Relay observation request authentication')
+    return scope, head, fields, expires - now_ms
+
+
+def _relay_observation_response_mac(secret, fields):
+    return _observation_mac(secret, _RESPONSE_DOMAIN, fields)
 
 
 def _require_relay_successor(committed, candidate):
@@ -114,7 +171,28 @@ class RelayRecoveryAuthority:
             save(self.path, record)
             return authority
 
-    def _read(self, project, generation):
+    def observe_runtime(self, binding, request, secret, now_ms):
+        """Authenticate one observation from the trusted local host transport."""
+        started = monotonic()
+        self._require_admin()
+        scope, head, fields, remaining_ms = _verify_relay_observation_request(binding, request, secret, now_ms)
+        project, _, generation, _ = scope
+        deadline = started + remaining_ms / 1000
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ValueError('Relay observation expired')
+        with lock(self.lock_file, timeout=remaining):
+            if monotonic() >= deadline:
+                raise ValueError('Relay observation expired')
+            authority = self._read(project, generation, require_artifact=True)['authority']
+            if authority['pending'] is not None or authority['committed'] != head:
+                raise ValueError('Relay observation does not match the committed authority')
+            mac = _relay_observation_response_mac(secret, fields)
+            if monotonic() >= deadline:
+                raise ValueError('Relay observation expired')
+            return {'mac': mac}
+
+    def _read(self, project, generation, *, require_artifact=False):
         record = read_relay_recovery_floor(self.directory)
         if record is None or record['schema'] != 2:
             raise ValueError('Relay recovery authority is unavailable')
@@ -131,6 +209,8 @@ class RelayRecoveryAuthority:
         committed = _relay_authority_head(authority['committed'])
         if authority['pending'] is not None:
             _require_relay_successor(committed, _relay_authority_head(authority['pending']))
+        if require_artifact:
+            require_relay_recovery_artifact(record, installed, windows=WINDOWS)
         return record
 
     @staticmethod
