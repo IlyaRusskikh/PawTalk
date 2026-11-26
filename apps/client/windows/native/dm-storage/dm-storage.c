@@ -27,6 +27,8 @@ static const char schema[] =
     "value BLOB NOT NULL CHECK(length(value) <= 1048576)) STRICT, WITHOUT ROWID";
 static const int application_id = 0x5054444d;
 static const int schema_version = 1;
+static SRWLOCK database_lifecycle = SRWLOCK_INIT;
+static size_t live_databases = 0;
 
 static napi_value fail(napi_env env, const char *code, const char *message) {
     napi_throw_error(env, code, message);
@@ -208,13 +210,17 @@ static bool secure_settings(sqlite3 *db) {
         integer_matches(db, "PRAGMA mmap_size", 0) && text_matches(db, "PRAGMA cipher_memory_security", "1");
 }
 
-static int open_database(sqlite3 **db, const char *path, enum open_mode mode, const unsigned char key[storage_key_bytes]) {
+static int open_database(sqlite3 **db, const char *path, enum open_mode mode, const unsigned char key[storage_key_bytes],
+    bool first_database) {
     const int flags = (mode == open_verify ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) |
         SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW;
     int rc = sqlite3_open_v2(path, db, flags, NULL);
     if (rc != SQLITE_OK) return rc;
     if (sqlite3_db_readonly(*db, "main") != (mode == open_verify ? 1 : 0)) return SQLITE_CANTOPEN;
-    if (sqlite3_exec(*db, "PRAGMA cipher_memory_security=ON", NULL, NULL, NULL) != SQLITE_OK) return SQLITE_MISMATCH;
+    // The SQLCipher memory-security setting is library-wide. Set it before any
+    // handle can run a record operation, then verify it on every open.
+    if (first_database && sqlite3_exec(*db, "PRAGMA cipher_memory_security=ON", NULL, NULL, NULL) != SQLITE_OK)
+        return SQLITE_MISMATCH;
     rc = apply_storage_key(*db, key);
     if (rc != SQLITE_OK) return rc;
     if (!text_matches(*db, "PRAGMA cipher_version", "4.20.0 community") ||
@@ -229,6 +235,40 @@ static int open_database(sqlite3 **db, const char *path, enum open_mode mode, co
     if (mode == open_initialize) return writable_settings(*db) && initialize_schema(*db) ? SQLITE_OK : SQLITE_ERROR;
     if (!exact_schema(*db)) return SQLITE_CORRUPT;
     return mode == open_verify || writable_settings(*db) ? SQLITE_OK : SQLITE_ERROR;
+}
+
+// Call with database_lifecycle held. The addon privately links SQLite, and
+// its synchronous record methods retain their own counted handle throughout
+// each operation. Strict close keeps a busy handle counted until it closes.
+static int close_database_locked(sqlite3 **db) {
+    if (*db) {
+        const int rc = sqlite3_close(*db);
+        if (rc != SQLITE_OK) return rc;
+        *db = NULL;
+        --live_databases;
+    }
+    return live_databases == 0 ? sqlite3_shutdown() : SQLITE_OK;
+}
+
+static int release_database(sqlite3 **db) {
+    if (!*db) return SQLITE_OK;
+    AcquireSRWLockExclusive(&database_lifecycle);
+    const int rc = close_database_locked(db);
+    ReleaseSRWLockExclusive(&database_lifecycle);
+    return rc;
+}
+
+static int open_managed_database(sqlite3 **db, const char *path, enum open_mode mode,
+    const unsigned char key[storage_key_bytes]) {
+    AcquireSRWLockExclusive(&database_lifecycle);
+    int rc = open_database(db, path, mode, key, live_databases == 0);
+    if (*db) ++live_databases;
+    if (rc != SQLITE_OK || mode == open_verify) {
+        const int closed = close_database_locked(db);
+        if (rc == SQLITE_OK) rc = closed;
+    }
+    ReleaseSRWLockExclusive(&database_lifecycle);
+    return rc;
 }
 
 static bool in_transaction(storage_handle *handle) {
@@ -334,16 +374,14 @@ static napi_value close_database(napi_env env, napi_callback_info callback) {
     if (!arguments(env, callback, 0, values, &receiver)) return invalid(env);
     storage_handle *handle = unwrap(env, receiver);
     if (!handle) return invalid_state(env);
-    if (handle->db && sqlite3_close_v2(handle->db) != SQLITE_OK) return database_error(env);
-    handle->db = NULL;
-    return undefined(env);
+    return release_database(&handle->db) == SQLITE_OK ? undefined(env) : database_error(env);
 }
 
 static void finalize_handle(napi_env env, void *data, void *hint) {
     (void) env;
     (void) hint;
     storage_handle *handle = data;
-    sqlite3_close_v2(handle->db);
+    release_database(&handle->db);
     free(handle);
 }
 
@@ -371,19 +409,18 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
     const bool accessible = prepare_file(wide, mode);
     free(wide);
     sqlite3 *db = NULL;
-    const int rc = accessible ? open_database(&db, path, mode, key) : SQLITE_CANTOPEN;
+    const int rc = accessible ? open_managed_database(&db, path, mode, key) : SQLITE_CANTOPEN;
     free(path);
     if (rc != SQLITE_OK) {
-        sqlite3_close_v2(db);
         if (rc == SQLITE_MISMATCH)
             return fail(env, "DM_STORAGE_NATIVE_UNAVAILABLE", "Required SQLCipher provider is unavailable");
         return database_error(env);
     }
-    if (mode == open_verify) return sqlite3_close_v2(db) == SQLITE_OK ? undefined(env) : database_error(env);
+    if (mode == open_verify) return undefined(env);
 
     storage_handle *handle = malloc(sizeof(*handle));
     if (!handle) {
-        sqlite3_close_v2(db);
+        release_database(&db);
         return database_error(env);
     }
     handle->db = db;

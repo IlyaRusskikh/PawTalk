@@ -1,0 +1,276 @@
+'use strict';
+
+const hexId = /^[a-f0-9]{64}$/;
+const maxWireBytes = 256 * 1024;
+const nativeDevice = 1;
+const spentMarker = Buffer.from([1]);
+
+function deviceName(device) {
+  const { profileId, deviceId } = device ?? {};
+  if (![profileId, deviceId].every(id => typeof id === 'string' && hexId.test(id))) {
+    throw new Error('Invalid Friends Signal device');
+  }
+  return profileId + '.' + deviceId;
+}
+
+function number(value, max, description) {
+  if (!Number.isInteger(value) || value < 0 || value > max) throw new Error('Invalid ' + description);
+  return value;
+}
+
+function registrationId(device) {
+  return number(device.registrationId, 0x3fff, 'Signal registration ID');
+}
+
+function preKeyId(value) {
+  return number(value, 0xffffffff, 'Signal prekey ID');
+}
+
+const idBytes = id => {
+  const bytes = Buffer.alloc(4);
+  bytes.writeUInt32BE(id);
+  return bytes;
+};
+
+async function requireState(tx, namespace, key) {
+  const value = await tx.getState(namespace, key);
+  if (value === null) throw new Error('Required Signal state is missing');
+  return value;
+}
+
+async function readRecord(tx, namespace, key, recordType, required = false) {
+  const bytes = required ? await requireState(tx, namespace, key) : await tx.getState(namespace, key);
+  if (bytes === null) return null;
+  try {
+    return recordType.deserialize(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+async function saveRecord(tx, namespace, key, record, insertOnly = false) {
+  const raw = record.serialize();
+  try {
+    const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (insertOnly) await tx.insertState(namespace, key, bytes);
+    else await tx.putState(namespace, key, bytes);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+async function requireMissing(tx, namespace, key) {
+  const bytes = await tx.getState(namespace, key);
+  if (bytes !== null) {
+    bytes.fill(0);
+    throw new Error('Signal state already exists');
+  }
+}
+
+async function provisionDMSignalIdentity(tx, local, privateKey) {
+  const name = deviceName(local);
+  const registration = registrationId(local);
+  await requireMissing(tx, 'identity-local', name);
+  await requireMissing(tx, 'identity-registration', name);
+  await saveRecord(tx, 'identity-local', name, privateKey, true);
+  await tx.insertState('identity-registration', name, idBytes(registration));
+}
+
+// Signed prekeys may be reused unchanged when publishing a fresh pool. Once
+// either one-time key is consumed its ID stays reserved on this device.
+async function provisionDMSignalPreKeys(tx, local, { ec, signed, kyber }) {
+  const name = deviceName(local);
+  await requireState(tx, 'identity-local', name).then(bytes => bytes.fill(0));
+  const ecKey = name + ':' + preKeyId(ec.id());
+  const signedKey = name + ':' + preKeyId(signed.id());
+  const kyberKey = name + ':' + preKeyId(kyber.id());
+  await requireMissing(tx, 'prekey-ec', ecKey);
+  await requireMissing(tx, 'prekey-ec-spent', ecKey);
+  await requireMissing(tx, 'prekey-pq', kyberKey);
+  await requireMissing(tx, 'prekey-pq-spent', kyberKey);
+  await requireMissing(tx, 'prekey-pq-pair', kyberKey);
+  const storedSigned = await tx.getState('prekey-signed', signedKey);
+  if (storedSigned !== null) {
+    const raw = signed.serialize();
+    try {
+      if (!storedSigned.equals(raw)) throw new Error('Conflicting Signal signed prekey');
+    } finally {
+      storedSigned.fill(0);
+      raw.fill(0);
+    }
+  }
+  // Reserve each ordinary ID for the lifetime of this device before writing
+  // any of its key material. Consumption never removes these reservations.
+  await tx.insertState('prekey-ec-id', ecKey, spentMarker);
+  await tx.insertState('prekey-pq-id', kyberKey, spentMarker);
+  if (storedSigned === null) await saveRecord(tx, 'prekey-signed', signedKey, signed, true);
+  await saveRecord(tx, 'prekey-ec', ecKey, ec, true);
+  await saveRecord(tx, 'prekey-pq', kyberKey, kyber, true);
+  await tx.insertState('prekey-pq-pair', kyberKey, Buffer.concat([idBytes(ec.id()), idBytes(signed.id())]));
+}
+
+// The caller supplies an authenticated remote Signal key for this exact
+// Friends device; a Relay or a received prekey message cannot establish trust.
+function createDMSignalBinding({ api, local, peer }) {
+  const localName = deviceName(local);
+  const remoteName = deviceName(peer);
+  const localRegistration = registrationId(local);
+  if (!(peer.publicKey instanceof api.PublicKey) || localName === remoteName) {
+    throw new Error('Verified remote Signal identity is required');
+  }
+  const remoteKey = peer.publicKey;
+  const localAddress = api.ProtocolAddress.new(localName, nativeDevice);
+  const remoteAddress = api.ProtocolAddress.new(remoteName, nativeDevice);
+  const peerRecord = localName + ':' + remoteName;
+
+  function requireRemote(address) {
+    if (address.name() !== remoteName || address.deviceId() !== nativeDevice) {
+      throw new Error('Unexpected remote Signal address');
+    }
+  }
+
+  function requireDirection(address, localSends) {
+    const from = deviceName({ profileId: address.senderProfileId, deviceId: address.senderDeviceId });
+    const to = deviceName({ profileId: address.recipientProfileId, deviceId: address.recipientDeviceId });
+    if (from !== (localSends ? localName : remoteName) || to !== (localSends ? remoteName : localName)) {
+      throw new Error('Unexpected Friends device pair');
+    }
+  }
+
+  return tx => {
+    const keyFor = id => localName + ':' + preKeyId(id);
+
+    async function consume(namespace, key) {
+      await requireState(tx, namespace, key).then(bytes => bytes.fill(0));
+      await requireMissing(tx, namespace + '-spent', key);
+      await tx.insertState(namespace + '-spent', key, spentMarker);
+      await tx.removeState(namespace, key);
+    }
+
+    class Sessions extends api.SessionStore {
+      async saveSession(address, record) {
+        requireRemote(address);
+        await saveRecord(tx, 'session', peerRecord, record);
+      }
+      async getSession(address) {
+        requireRemote(address);
+        return readRecord(tx, 'session', peerRecord, api.SessionRecord);
+      }
+      async getExistingSessions(addresses) {
+        const sessions = [];
+        for (const address of addresses) {
+          const session = await this.getSession(address);
+          if (session === null) throw new Error('Existing Signal session is missing');
+          sessions.push(session);
+        }
+        return sessions;
+      }
+    }
+    class Identity extends api.IdentityKeyStore {
+      async getIdentityKey() {
+        return readRecord(tx, 'identity-local', localName, api.PrivateKey, true);
+      }
+      async getLocalRegistrationId() {
+        const bytes = await requireState(tx, 'identity-registration', localName);
+        if (bytes.length !== 4 || bytes.readUInt32BE() !== localRegistration) throw new Error('Signal registration changed');
+        return localRegistration;
+      }
+      async getIdentity(address) {
+        requireRemote(address);
+        return readRecord(tx, 'identity-peer', peerRecord, api.PublicKey);
+      }
+      async isTrustedIdentity(address, key) {
+        const stored = await this.getIdentity(address);
+        return key.equals(remoteKey) && (!stored || stored.equals(key));
+      }
+      async saveIdentity(address, key) {
+        if (!await this.isTrustedIdentity(address, key)) throw new Error('Signal identity changed');
+        if (!await this.getIdentity(address)) await saveRecord(tx, 'identity-peer', peerRecord, key);
+        return api.IdentityChange.NewOrUnchanged;
+      }
+      async recordReceivedIdentity(address, key) {
+        if (!await this.isTrustedIdentity(address, key)) throw new Error('Archived Signal identity changed');
+      }
+    }
+    class PreKeys extends api.PreKeyStore {
+      async savePreKey() { throw new Error('Signal prekey provisioning requires an explicit operation'); }
+      async getPreKey(id) {
+        return readRecord(tx, 'prekey-ec', keyFor(id), api.PreKeyRecord, true);
+      }
+      async removePreKey(id) { await consume('prekey-ec', keyFor(id)); }
+    }
+    class Signed extends api.SignedPreKeyStore {
+      async saveSignedPreKey() { throw new Error('Signal signed prekey provisioning requires an explicit operation'); }
+      async getSignedPreKey(id) {
+        return readRecord(tx, 'prekey-signed', keyFor(id), api.SignedPreKeyRecord, true);
+      }
+    }
+    class Kyber extends api.KyberPreKeyStore {
+      constructor(expectedEc) {
+        super();
+        this.expectedEc = expectedEc;
+      }
+      async saveKyberPreKey() { throw new Error('Signal post-quantum prekey provisioning requires an explicit operation'); }
+      async getKyberPreKey(id) {
+        return readRecord(tx, 'prekey-pq', keyFor(id), api.KyberPreKeyRecord, true);
+      }
+      async markKyberPreKeyUsed(id, signedId) {
+        const key = keyFor(id);
+        const pair = await requireState(tx, 'prekey-pq-pair', key);
+        if (!pair.equals(Buffer.concat([idBytes(this.expectedEc), idBytes(preKeyId(signedId))]))) {
+          throw new Error('Signal post-quantum prekey binding changed');
+        }
+        await consume('prekey-pq', key);
+        await tx.removeState('prekey-pq-pair', key);
+      }
+    }
+
+    const sessions = new Sessions();
+    const identity = new Identity();
+
+    async function encrypt(address, plaintext, localSends) {
+      requireDirection(address, localSends);
+      const encrypted = await api.signalEncrypt(plaintext, remoteAddress, localAddress, sessions, identity);
+      const type = encrypted.type();
+      const wire = Buffer.concat([Buffer.from([type]), encrypted.serialize()]);
+      if (wire.length > maxWireBytes ||
+        (type !== api.CiphertextMessageType.PreKey && type !== api.CiphertextMessageType.Whisper)) {
+        throw new Error('Invalid Signal ciphertext type or size');
+      }
+      return wire;
+    }
+
+    async function decrypt(address, wire, localSends) {
+      requireDirection(address, localSends);
+      if (!Buffer.isBuffer(wire) || wire.length < 2 || wire.length > maxWireBytes) throw new Error('Invalid Signal packet size');
+      const ciphertext = wire.subarray(1);
+      if (wire[0] === api.CiphertextMessageType.Whisper) {
+        return Buffer.from(await api.signalDecrypt(api.SignalMessage.deserialize(ciphertext),
+          remoteAddress, localAddress, sessions, identity));
+      }
+      if (wire[0] !== api.CiphertextMessageType.PreKey) throw new Error('Unknown Signal ciphertext type');
+      const message = api.PreKeySignalMessage.deserialize(ciphertext);
+      const ec = message.preKeyId();
+      if (ec === null) throw new Error('Signal one-time prekey is required');
+      return Buffer.from(await api.signalDecryptPreKey(message, remoteAddress, localAddress, sessions, identity,
+        new PreKeys(), new Signed(), new Kyber(preKeyId(ec))));
+    }
+
+    return Object.freeze({
+      async prepareSession(bundle) {
+        if (!(bundle instanceof api.PreKeyBundle) || bundle.deviceId() !== nativeDevice || !bundle.identityKey().equals(remoteKey) ||
+          bundle.preKeyId() === null || bundle.preKeyPublic() === null || !bundle.kyberPreKeyPublic()) {
+          throw new Error('Verified Signal one-time prekey bundle is required');
+        }
+        if ((await sessions.getSession(remoteAddress))?.hasCurrentState()) throw new Error('Active Signal session already exists');
+        await api.processPreKeyBundle(bundle, remoteAddress, localAddress, sessions, identity);
+      },
+      encryptMessage: (address, plaintext) => encrypt(address, plaintext, true),
+      decryptMessage: (address, wire) => decrypt(address, wire, false),
+      encryptReceipt: (address, plaintext) => encrypt(address, plaintext, false),
+      decryptReceipt: (address, wire) => decrypt(address, wire, true),
+    });
+  };
+}
+
+module.exports = { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys };

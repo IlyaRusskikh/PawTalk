@@ -133,6 +133,11 @@ function openTransaction(connection) {
       const bytes = Buffer.from(blob(value, maxStateBytes));
       return run(() => connection.put(record, bytes, false), () => bytes.fill(0));
     },
+    insertState(namespace, key, value) {
+      const record = stateKey(namespace, key);
+      const bytes = Buffer.from(blob(value, maxStateBytes));
+      return run(() => connection.put(record, bytes, true), () => bytes.fill(0));
+    },
     removeState(namespace, key) {
       const record = stateKey(namespace, key);
       return run(() => connection.remove(record));

@@ -33,3 +33,9 @@ returns a copy or `null`. `put(key, value, insertOnly)` accepts Buffers up to
 idempotent. `close()` releases the handle and rolls back any unfinished
 transaction. Initialize or open failures require inspection by the main-process
 recovery flow. The addon only uses fixed internal SQL.
+
+Database opens and closes, including read-only verification and finalization,
+are serialized within the addon. The last successfully closed handle shuts
+down the addon's private SQLite library. Another open handle keeps SQLite
+available, and a subsequent open can initialize it again. The addon leaves
+OpenSSL cleanup to the provider's normal lifecycle.
