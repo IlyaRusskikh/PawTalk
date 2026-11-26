@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+
+const { FriendsIdentity } = createRequire(import.meta.url)('../electron/friends-identity.cjs');
+const slot = 'pawtalk:friends:root:v1';
+const community = 'pawtalk:identity:v2';
+
+function credentialFixture(records = new Map()) {
+  const writes = [];
+  let available = true;
+  return {
+    records,
+    writes,
+    setAvailable(value) { available = value; },
+    async load(key, { required } = {}) {
+      assert.equal(required, true);
+      assert.equal(key, slot);
+      if (!available) throw Object.assign(new Error('Storage unavailable'), { code: 'SECURE_STORAGE_UNAVAILABLE' });
+      return records.get(key) ?? null;
+    },
+    async save(key, payload) {
+      assert.equal(key, slot);
+      writes.push(key);
+      records.set(key, payload);
+    },
+  };
+}
+
+test('the Friends root is created explicitly in its own credential slot', async () => {
+  const credentials = credentialFixture(new Map([[community, 'synthetic Community credential']]));
+  const first = new FriendsIdentity(credentials);
+  assert.equal(await first.get(), null);
+  assert.deepEqual(credentials.writes, []);
+  const created = await first.create();
+  assert.match(created.profileId, /^[a-f0-9]{64}$/);
+  assert.equal(Buffer.from(created.profileKey, 'base64url').length, 32);
+  assert.deepEqual(Object.keys(created).sort(), ['profileId', 'profileKey']);
+  assert.equal(Object.isFrozen(created), true);
+
+  const reopened = new FriendsIdentity(credentials);
+  assert.deepEqual(await reopened.get(), created);
+  assert.deepEqual(await reopened.create(), created);
+  assert.notEqual((await new FriendsIdentity(credentialFixture()).create()).profileId, created.profileId);
+  assert.deepEqual(credentials.writes, [slot]);
+  assert.equal(credentials.records.get(community), 'synthetic Community credential');
+});
+
+test('concurrent onboarding shares one durable root', async () => {
+  const credentials = credentialFixture();
+  const identity = new FriendsIdentity(credentials);
+  const [first, second, read] = await Promise.all([identity.create(), identity.create(), identity.get()]);
+  assert.deepEqual(first, second);
+  assert.deepEqual(first, read);
+  assert.deepEqual(credentials.writes, [slot]);
+});
+
+test('missing protected storage never creates or replaces a root', async () => {
+  const credentials = credentialFixture();
+  const identity = new FriendsIdentity(credentials);
+  credentials.setAvailable(false);
+  await assert.rejects(identity.get(), { code: 'SECURE_STORAGE_UNAVAILABLE' });
+  await assert.rejects(identity.create(), { code: 'SECURE_STORAGE_UNAVAILABLE' });
+  assert.deepEqual(credentials.writes, []);
+
+  credentials.setAvailable(true);
+  await identity.create();
+  assert.deepEqual(credentials.writes, [slot]);
+});
+
+test('invalid or wrong-type credentials fail closed', async () => {
+  const { privateKey } = generateKeyPairSync('x25519');
+  const wrongType = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url');
+  for (const encoded of ['', 'not-der', wrongType, 'X'.repeat(129)]) {
+    const credentials = credentialFixture(new Map([[slot, encoded]]));
+    const identity = new FriendsIdentity(credentials);
+    await assert.rejects(identity.get(), { code: 'FRIENDS_ROOT_INVALID' });
+    await assert.rejects(identity.create(), { code: 'FRIENDS_ROOT_INVALID' });
+    assert.equal(credentials.records.get(slot), encoded);
+    assert.deepEqual(credentials.writes, []);
+  }
+});
+
+test('a failed protected write reports failure and allows an explicit retry', async () => {
+  const credentials = credentialFixture();
+  const identity = new FriendsIdentity(credentials);
+  const save = credentials.save.bind(credentials);
+  credentials.save = async () => { throw new Error('synthetic storage write failure'); };
+  await assert.rejects(identity.create(), /synthetic storage write failure/);
+  assert.equal(await identity.get(), null);
+  credentials.save = save;
+  assert.deepEqual(await identity.create(), await identity.get());
+});
