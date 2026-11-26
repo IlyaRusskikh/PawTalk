@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import json
 import hmac
+import os
+import socket
 import struct
 import subprocess
 import sys
@@ -15,6 +17,14 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
+
+
+requires_linux_peer = unittest.skipUnless(sys.platform == 'linux' and hasattr(socket, 'SO_PEERCRED'),
+                                         'Linux Unix peer credentials are required')
+
+
+def socket_frame(payload):
+    return struct.pack('>I', len(payload)) + payload
 
 
 def observation_mac(secret, kind, request):
@@ -183,6 +193,105 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             self.authority.transition_runtime(binding, request, secret, 1000)
         self.assertEqual(self.snapshot()['pending'], self.next, 'a durable write remains after a missed response window')
         self.apply_transition('prepare', nonce='d' * 64)
+
+    def exchange_runtime_socket(self, wire, binding, secret, expected_peer=None):
+        if expected_peer is None:
+            expected_peer = (os.getpid(), os.getuid(), os.getgid())
+        with TemporaryDirectory(dir=self.root) as directory:
+            address = str(Path(directory) / 'host.sock')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                listener.bind(address)
+                listener.listen(1)
+                listener.settimeout(2)
+                peer.settimeout(2)
+                peer.connect(address)
+                accepted, _ = listener.accept()
+                with accepted:
+                    peer.sendall(wire)
+                    peer.shutdown(socket.SHUT_WR)
+                    self.authority.serve_runtime_connection(accepted, binding, secret, expected_peer)
+                    self.assertEqual(accepted.fileno(), -1, 'the adapter owns and closes the accepted socket')
+                    result = bytearray()
+                    try:
+                        while chunk := peer.recv(512):
+                            result.extend(chunk)
+                    except ConnectionResetError:
+                        self.assertFalse(result, 'a denied request must not emit response bytes before reset')
+                    return bytes(result)
+
+    @requires_linux_peer
+    def test_runtime_socket_authenticated_linux_observation_and_transition(self):
+        self.provision()
+        now = time.time_ns() // 1_000_000
+        for operation, (binding, request, secret) in (
+            ('observe', self.observation_request(issuedAtMs=now, expiresAtMs=now + 5000)),
+            ('transition', self.transition_request('prepare', issuedAtMs=now, expiresAtMs=now + 5000)),
+        ):
+            wire = socket_frame(json.dumps({'operation': operation, 'request': request}).encode('utf-8'))
+            response = self.exchange_runtime_socket(wire, binding, secret)
+            self.assertGreater(len(response), 4)
+            self.assertEqual(struct.unpack('>I', response[:4])[0], len(response) - 4)
+            mac = observation_mac if operation == 'observe' else transition_mac
+            self.assertEqual(json.loads(response[4:]), {'mac': mac(secret, 'response', request)})
+        self.assertEqual(self.snapshot()['pending'], self.next)
+
+    @requires_linux_peer
+    def test_runtime_socket_rejects_each_wrong_linux_peer_credential_before_authority(self):
+        self.provision()
+        binding, request, secret = self.observation_request()
+        wire = socket_frame(json.dumps({'operation': 'observe', 'request': request}).encode('utf-8'))
+        pid, uid, gid = os.getpid(), os.getuid(), os.getgid()
+        with (patch.object(self.authority, 'observe_runtime') as observe,
+              patch.object(self.authority, 'transition_runtime') as transition):
+            for peer in ((pid + 1, uid, gid), (pid, uid + 1, gid), (pid, uid, gid + 1),
+                         (0, uid, gid), (pid, 2**32, gid), (pid, uid, -1)):
+                with self.subTest(peer=peer):
+                    self.assertEqual(self.exchange_runtime_socket(wire, binding, secret, peer), b'')
+            accepted, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with accepted, other:
+                self.authority.serve_runtime_connection(accepted, binding, secret, (pid, uid, gid))
+                self.assertEqual(accepted.fileno(), -1)
+            observe.assert_not_called()
+            transition.assert_not_called()
+
+    @requires_linux_peer
+    def test_runtime_socket_rejects_invalid_frames_before_authority(self):
+        self.provision()
+        binding, request, secret = self.observation_request()
+        encoded = json.dumps({'operation': 'observe', 'request': request}).encode('utf-8')
+        valid_frame = socket_frame(encoded)
+        invalid = {
+            'empty EOF': b'', 'short header': valid_frame[:3], 'short body': valid_frame[:-1],
+            'zero length': struct.pack('>I', 0), 'too long': struct.pack('>I', 4097),
+            'bad UTF-8': socket_frame(b'\xff'), 'bad JSON': socket_frame(b'{'),
+            'unexpected envelope field': socket_frame(b'{"operation":"observe","request":{},"extra":0}'),
+            'duplicate operation': socket_frame(b'{"operation":"observe","operation":"transition","request":{}}'),
+            'nested duplicate': socket_frame(b'{"operation":"observe","request":{"head":{"digest":1,"digest":2}}}'),
+            'non-JSON constant': socket_frame(b'{"operation":"observe","request":{"value":NaN}}'),
+            'invalid operation': socket_frame(b'{"operation":"finalize","request":{}}'),
+            'invalid request shape': socket_frame(b'{"operation":"observe","request":[]}'),
+            'trailing data': valid_frame + b'x', 'second request': valid_frame + valid_frame,
+        }
+        with (patch.object(self.authority, 'observe_runtime') as observe,
+              patch.object(self.authority, 'transition_runtime') as transition):
+            for reason, wire in invalid.items():
+                with self.subTest(reason=reason):
+                    self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
+            observe.assert_not_called()
+            transition.assert_not_called()
+
+    @requires_linux_peer
+    def test_runtime_socket_deadline_covers_request_processing_and_response(self):
+        binding, request, secret = self.observation_request()
+        wire = socket_frame(json.dumps({'operation': 'observe', 'request': request}).encode('utf-8'))
+        with (patch.object(controller, 'monotonic', side_effect=(10, 10.1, 10.2, 10.3, 15)),
+              patch.object(self.authority, 'observe_runtime') as observe):
+            self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
+            observe.assert_not_called()
+        with (patch.object(controller, 'monotonic', side_effect=(10, 10.1, 10.2, 10.3, 10.4, 15)),
+              patch.object(self.authority, 'observe_runtime', return_value={'mac': 'a' * 64}) as observe):
+            self.assertEqual(self.exchange_runtime_socket(wire, binding, secret), b'')
+            self.assertEqual(observe.call_args.kwargs, {'_connection_deadline': 15})
 
     def test_runtime_observation_signs_only_exact_current_live_request(self):
         self.provision()

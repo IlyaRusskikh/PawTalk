@@ -6,7 +6,10 @@ import json
 import os
 import re
 import shutil
+import socket
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -36,6 +39,8 @@ _HOST_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'issuedAtMs', 'expiresAtMs', 
 _OBSERVATION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'head'}
 _TRANSITION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'action', 'predecessor', 'successor'}
 _MAX_SAFE_INTEGER = 2**53 - 1
+_RELAY_HOST_SOCKET_LIMIT = 4096
+_RELAY_HOST_PEER = struct.Struct('iII')
 
 
 def _relay_observation_matches(value, pattern):
@@ -127,6 +132,59 @@ def _remaining_relay_host_window(deadline, kind):
     return remaining
 
 
+def _require_relay_socket_peer(connection, expected_peer):
+    if (sys.platform != 'linux' or not hasattr(socket, 'SO_PEERCRED')
+            or connection.family != socket.AF_UNIX
+            or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM):
+        raise ValueError('Invalid Relay host socket')
+    if (type(expected_peer) is not tuple or len(expected_peer) != 3
+            or any(type(value) is not int for value in expected_peer)
+            or not 1 <= expected_peer[0] < 2**31
+            or any(not 0 <= value < 2**32 for value in expected_peer[1:])):
+        raise ValueError('Invalid Relay host socket peer')
+    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _RELAY_HOST_PEER.size)
+    if len(credentials) != _RELAY_HOST_PEER.size or _RELAY_HOST_PEER.unpack(credentials) != expected_peer:
+        raise ValueError('Invalid Relay host socket peer')
+
+
+def _recv_relay_socket_frame_bytes(connection, length, deadline):
+    data = bytearray()
+    while len(data) < length:
+        connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
+        chunk = connection.recv(length - len(data))
+        if not chunk:
+            raise ValueError('Incomplete Relay host socket frame')
+        data.extend(chunk)
+    return data
+
+
+def _unique_relay_socket_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate Relay host socket JSON key')
+    return result
+
+
+def _reject_relay_socket_json_constant(_value):
+    raise ValueError('Invalid Relay host socket JSON constant')
+
+
+def _read_relay_socket_request(connection, deadline):
+    length = int.from_bytes(_recv_relay_socket_frame_bytes(connection, 4, deadline), 'big')
+    if not 1 <= length <= _RELAY_HOST_SOCKET_LIMIT:
+        raise ValueError('Invalid Relay host socket frame length')
+    data = _recv_relay_socket_frame_bytes(connection, length, deadline)
+    connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
+    if connection.recv(1):
+        raise ValueError('Trailing Relay host socket bytes')
+    envelope = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                          parse_constant=_reject_relay_socket_json_constant)
+    if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
+            or envelope['operation'] not in ('observe', 'transition') or type(envelope['request']) is not dict):
+        raise ValueError('Invalid Relay host socket envelope')
+    return envelope['operation'], envelope['request']
+
+
 class RelayRecoveryAuthority:
     """Host record for one managed installation, outside the Server volume.
 
@@ -211,13 +269,15 @@ class RelayRecoveryAuthority:
         save(self.path, record)
         return authority
 
-    def observe_runtime(self, binding, request, secret, now_ms):
+    def observe_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None):
         """Authenticate one observation from the trusted local host transport."""
         started = monotonic()
         self._require_admin()
         scope, head, fields, remaining_ms = _verify_relay_observation_request(binding, request, secret, now_ms)
         project, _, generation, _ = scope
         deadline = started + remaining_ms / 1000
+        if _connection_deadline is not None:
+            deadline = min(deadline, _connection_deadline)
         with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'observation')):
             _remaining_relay_host_window(deadline, 'observation')
             authority = self._read(project, generation, require_artifact=True)['authority']
@@ -227,7 +287,7 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'observation')
             return {'mac': mac}
 
-    def transition_runtime(self, binding, request, secret, now_ms):
+    def transition_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None):
         """Apply an authenticated checkpoint transition from the trusted host transport."""
         started = monotonic()
         self._require_admin()
@@ -235,6 +295,8 @@ class RelayRecoveryAuthority:
             binding, request, secret, now_ms)
         project, _, generation, _ = scope
         deadline = started + remaining_ms / 1000
+        if _connection_deadline is not None:
+            deadline = min(deadline, _connection_deadline)
         with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'transition')):
             _remaining_relay_host_window(deadline, 'transition')
             record = self._read(project, generation, require_artifact=True)
@@ -246,6 +308,23 @@ class RelayRecoveryAuthority:
             mac = _relay_host_mac(secret, _TRANSITION_RESPONSE_DOMAIN, fields)
             _remaining_relay_host_window(deadline, 'transition')
             return {'mac': mac}
+
+    def serve_runtime_connection(self, connection, binding, secret, expected_peer):
+        """Own and close one accepted Linux Unix stream; denial writes no frame."""
+        deadline = monotonic() + 5
+        with connection:
+            try:
+                _require_relay_socket_peer(connection, expected_peer)
+                operation, request = _read_relay_socket_request(connection, deadline)
+                handler = self.observe_runtime if operation == 'observe' else self.transition_runtime
+                _remaining_relay_host_window(deadline, 'host exchange')
+                response = handler(binding, request, secret, time.time_ns() // 1_000_000,
+                                   _connection_deadline=deadline)
+                data = json.dumps(response, separators=(',', ':')).encode('utf-8')
+                connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
+                connection.sendall(len(data).to_bytes(4, 'big') + data)
+            except (OSError, ValueError, RecursionError):
+                return
 
     def _read(self, project, generation, *, require_artifact=False):
         record = read_relay_recovery_floor(self.directory)
