@@ -232,13 +232,15 @@ class RelayRecoveryAuthority:
             raise ValueError('Missing Relay recovery floor for an activated installation')
         return installed
 
-    def _provision_locked(self, installed, generation, minimum_protocol, initial, *, allow_genesis=False):
+    def _provision_locked(self, installed, generation, minimum_protocol, initial, *, allow_genesis=False, relay_id=None):
         record = {
             'schema': 2, 'project': installed['project'], 'minimumProtocol': minimum_protocol,
             'authority': {'generation': generation, 'committed': initial, 'pending': None},
         }
         if allow_genesis:
             record['authority']['genesisAvailable'] = True
+        if relay_id is not None:
+            record['authority']['relayId'] = relay_id
         require_relay_recovery_artifact(record, installed, windows=WINDOWS)
         # Persist the negative launch fence before creating the authority.
         # An interrupted provision requires explicit recovery.
@@ -302,7 +304,7 @@ class RelayRecoveryAuthority:
         started = monotonic()
         self._require_admin()
         scope, head, fields, remaining_ms = _verify_relay_observation_request(binding, request, secret, now_ms)
-        project, _, generation, _ = scope
+        project, relay_id, generation, _ = scope
         deadline = started + remaining_ms / 1000
         if _connection_deadline is not None:
             deadline = min(deadline, _connection_deadline)
@@ -310,7 +312,7 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'observation')
             if _require_live is not None:
                 _require_live()
-            authority = self._read(project, generation, require_artifact=True)['authority']
+            authority = self._read(project, generation, require_artifact=True, relay_id=relay_id)['authority']
             if authority['pending'] is not None or authority['committed'] != head or authority.get('genesisAvailable') is True:
                 raise ValueError('Relay observation does not match the committed authority')
             mac = _relay_host_mac(secret, _RESPONSE_DOMAIN, fields)
@@ -325,7 +327,7 @@ class RelayRecoveryAuthority:
         self._require_admin()
         scope, head, fields, remaining_ms = _verify_relay_observation_request(
             binding, request, secret, now_ms, kind='genesis', domain=_GENESIS_REQUEST_DOMAIN)
-        project, _, generation, _ = scope
+        project, relay_id, generation, _ = scope
         deadline = started + remaining_ms / 1000
         if _connection_deadline is not None:
             deadline = min(deadline, _connection_deadline)
@@ -333,7 +335,7 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'genesis')
             if _require_live is not None:
                 _require_live()
-            record = self._read(project, generation, require_artifact=True)
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
             authority = record['authority']
             if authority.get('genesisAvailable') is not True or authority['committed'] != head:
                 raise ValueError('Relay genesis authorization is unavailable for this head')
@@ -354,7 +356,7 @@ class RelayRecoveryAuthority:
         self._require_admin()
         scope, action, predecessor, successor, fields, remaining_ms = _verify_relay_transition_request(
             binding, request, secret, now_ms)
-        project, _, generation, _ = scope
+        project, relay_id, generation, _ = scope
         deadline = started + remaining_ms / 1000
         if _connection_deadline is not None:
             deadline = min(deadline, _connection_deadline)
@@ -362,7 +364,7 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'transition')
             if _require_live is not None:
                 _require_live()
-            record = self._read(project, generation, require_artifact=True)
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
             _remaining_relay_host_window(deadline, 'transition')
             if action == 'prepare':
                 self._prepare_locked(record, predecessor, successor, require_live=_require_live)
@@ -433,12 +435,13 @@ class RelayRecoveryAuthority:
             return
 
     @contextmanager
-    def runtime_socket(self, runtime_root, server_gid):
+    def runtime_socket(self, runtime_root, server_gid, *, preserve_mount=False):
         """Create one ephemeral Linux authority socket for the trusted launcher.
 
         The launcher mounts this run directory read-only for Server. The
         runtime root stays private to the host; this helper starts no process
-        and creates no session or backup.
+        and creates no session or backup. A retained mount is empty so Docker
+        can restart the existing Community container without Relay credentials.
         """
         if sys.platform != 'linux':
             raise PermissionError('Relay runtime socket requires Linux')
@@ -459,7 +462,13 @@ class RelayRecoveryAuthority:
 
             run_name = 'authority-' + secrets.token_hex(16)
             os.mkdir(run_name, 0o700, dir_fd=root_fd)
-            cleanup.callback(os.rmdir, run_name, dir_fd=root_fd)
+            keep_directory = False
+
+            def remove_directory():
+                if not keep_directory:
+                    os.rmdir(run_name, dir_fd=root_fd)
+
+            cleanup.callback(remove_directory)
             run_fd = os.open(run_name, directory_flags, dir_fd=root_fd)
             cleanup.callback(os.close, run_fd)
 
@@ -493,9 +502,10 @@ class RelayRecoveryAuthority:
 
             os.fchown(run_fd, 0, server_gid)
             os.fchmod(run_fd, 0o750)
+            keep_directory = preserve_mount
             yield root / run_name, listener, secret
 
-    def _read(self, project, generation, *, require_artifact=False):
+    def _read(self, project, generation, *, require_artifact=False, relay_id=None):
         record = read_relay_recovery_floor(self.directory)
         if record is None or record['schema'] != 2:
             raise ValueError('Relay recovery authority is unavailable')
@@ -504,12 +514,17 @@ class RelayRecoveryAuthority:
             raise ValueError('Relay recovery authority does not match the installed project')
         authority = record['authority']
         fields = {'generation', 'committed', 'pending'}
-        if (authority.keys() not in (fields, fields | {'genesisAvailable'})
+        if (not fields <= authority.keys() <= fields | {'genesisAvailable', 'relayId'}
                 or not isinstance(authority['generation'], str)
                 or not re.fullmatch(r'[a-f0-9]{64}', authority['generation'])):
             raise ValueError('Invalid Relay recovery authority')
         if record['project'] != project or authority['generation'] != generation:
             raise ValueError('Relay recovery authority belongs to a different installation or generation')
+        if 'relayId' in authority:
+            if not _relay_observation_matches(authority['relayId'], r'[a-f0-9]{64}'):
+                raise ValueError('Invalid registered Relay identity')
+            if relay_id is not None and relay_id != authority['relayId']:
+                raise ValueError('Relay recovery authority belongs to a different Relay identity')
         committed = _relay_authority_head(authority['committed'])
         if ('genesisAvailable' in authority and (authority['genesisAvailable'] is not True
                 or committed['revision'] != 1 or authority['pending'] is not None)):
@@ -573,31 +588,47 @@ class Controller:
                 raise ValueError('Invalid Relay genesis plan') from None
             if initial['revision'] != 1 or initial['operation'] != operation:
                 raise ValueError('Relay genesis plan does not match the requested operation')
-            return self.relay_recovery._provision_locked(installed, generation, 2, initial, allow_genesis=True)
+            return self.relay_recovery._provision_locked(installed, generation, 2, initial,
+                                                        allow_genesis=True, relay_id=relay_id)
 
-    def serve_relay_authority(self, runtime_root, relay_id):
+    def _qualified_relay_authority_locked(self, *, relay_id=None):
+        state = read_relay_installation(self.directory)
+        floor = read_relay_recovery_floor(self.directory)
+        if state is None or floor is None or floor['schema'] != 2:
+            raise ValueError('Relay recovery authority is not provisioned')
+        generation = floor['authority'].get('generation')
+        authority = self.relay_recovery._read(state.get('project'), generation, require_artifact=True,
+                                             relay_id=relay_id)['authority']
+        if authority['pending'] is not None:
+            raise ValueError('Resolve the pending Relay checkpoint before starting')
+        return state, authority
+
+    def registered_relay_id(self):
+        """Return the durable Relay identity of this qualified Linux installation."""
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux':
+            raise ValueError('Registered Relay service requires Linux')
+        with lock(self.relay_recovery.lock_file, timeout=5):
+            _, authority = self._qualified_relay_authority_locked()
+            if 'relayId' not in authority:
+                raise ValueError('No registered Relay identity')
+            return authority['relayId']
+
+    def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False):
         """Run one supervised Relay launch. A successor requires a fresh invocation."""
         self.relay_recovery._require_admin()
         if sys.platform != 'linux' or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}'):
             raise ValueError('Invalid managed Linux Relay identity')
-        with (
-            lock(self.directory / 'relay-supervisor.lock', timeout=0),
-            self.relay_recovery.runtime_socket(runtime_root, 65532) as (run_directory, listener, secret),
-        ):
+        with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
             with lock(self.relay_recovery.lock_file, timeout=5):
-                state = read_relay_installation(self.directory)
-                floor = read_relay_recovery_floor(self.directory)
-                if state is None or floor is None or floor['schema'] != 2:
-                    raise ValueError('Relay recovery authority is not provisioned')
-                generation = floor['authority'].get('generation')
-                authority = self.relay_recovery._read(state['project'], generation, require_artifact=True)['authority']
-                if authority['pending'] is not None:
-                    raise ValueError('Resolve the pending Relay checkpoint before starting')
-                binding = {'project': state['project'], 'relayId': relay_id, 'generation': generation,
+                state, authority = self._qualified_relay_authority_locked(relay_id=relay_id)
+                binding = {'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
                            'runtimeId': secrets.token_hex(16)}
                 config = self.config()
                 committed = authority['committed']
                 bootstrap = {'genesis_operation': committed['operation']} if authority.get('genesisAvailable') is True else {}
+                run_directory, listener, secret = resources.enter_context(
+                    self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
                 self.runtime.start_relay(state, config, run_directory, binding, **bootstrap)
             with self.runtime.relay_process(state, config, run_directory) as process:
                 self.relay_recovery.serve_runtime_process(listener, binding, secret, process)

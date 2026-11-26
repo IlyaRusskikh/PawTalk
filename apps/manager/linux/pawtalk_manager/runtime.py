@@ -337,11 +337,13 @@ class Runtime:
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
             raise ValueError('Missing matching Relay recovery authority')
         require_relay_recovery_artifact(floor, state, windows=False)
+        authority = floor['authority']
+        if 'relayId' in authority and authority['relayId'] != binding['relayId']:
+            raise ValueError('Relay Compose identity does not match the registered authority')
         if genesis_operation is not None:
-            authority = floor['authority']
             committed = authority.get('committed')
             if (not isinstance(genesis_operation, str) or not re.fullmatch(r'[a-f0-9]{64}', genesis_operation)
-                    or authority.keys() != {'generation', 'committed', 'pending', 'genesisAvailable'}
+                    or authority.keys() - {'relayId'} != {'generation', 'committed', 'pending', 'genesisAvailable'}
                     or authority['genesisAvailable'] is not True or authority['pending'] is not None
                     or not isinstance(committed, dict) or committed.keys() != {'revision', 'operation', 'digest'}
                     or type(committed['revision']) is not int or committed['revision'] != 1

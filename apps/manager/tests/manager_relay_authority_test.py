@@ -476,6 +476,9 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             self.manager.serve_relay_authority(runtime_root, relay_id)
             self.manager.serve_relay_authority(runtime_root, relay_id)
             self.assertEqual(started.call_count, 2)
+            with self.assertRaisesRegex(ValueError, 'different Relay identity'):
+                self.manager.serve_relay_authority(runtime_root, 'e' * 64)
+            self.assertEqual(started.call_count, 2)
             self.authority.prepare(self.project, self.generation, self.first, self.next)
             with self.assertRaisesRegex(ValueError, 'pending Relay checkpoint'):
                 self.manager.serve_relay_authority(runtime_root, relay_id)
@@ -490,6 +493,46 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         self.assertNotEqual(launches[0][0], launches[1][0])
         self.assertNotEqual(launches[0][2], launches[1][2])
         self.assertEqual(list(runtime_root.iterdir()), [])
+
+    @requires_linux_root
+    def test_registered_supervisor_preserves_only_empty_mount_sources_on_exit(self):
+        self.explicit_genesis_fixture()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        relay_id = self.manager.registered_relay_id()
+        launched = []
+        listeners = []
+
+        def start(_state, _config, directory, _binding, **_options):
+            self.assertEqual({entry.name for entry in directory.iterdir()}, {'authority.sock', 'runtime.key'})
+            launched.append(directory)
+
+        @contextmanager
+        def pin(_state, _config, _directory):
+            yield object()
+
+        def serve(listener, _binding, _secret, _process):
+            listeners.append(listener)
+            if len(listeners) == 2:
+                raise RuntimeError('synthetic supervisor failure after launch')
+
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=start),
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(self.authority, 'serve_runtime_process', side_effect=serve)):
+            self.manager.serve_relay_authority(runtime_root, relay_id, preserve_mount=True)
+            with self.assertRaisesRegex(RuntimeError, 'supervisor failure'):
+                self.manager.serve_relay_authority(runtime_root, relay_id, preserve_mount=True)
+            with self.assertRaisesRegex(ValueError, 'different Relay identity'):
+                self.manager.serve_relay_authority(runtime_root, 'f' * 64, preserve_mount=True)
+        self.assertEqual(len(set(launched)), 2)
+        self.assertEqual(set(runtime_root.iterdir()), set(launched))
+        self.assertEqual([listener.fileno() for listener in listeners], [-1, -1])
+        for directory in launched:
+            info = directory.lstat()
+            self.assertTrue(stat.S_ISDIR(info.st_mode))
+            self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (0, 65532, 0o750))
+            self.assertEqual(list(directory.iterdir()), [])
 
     @requires_linux_root
     def test_runtime_socket_bootstrap_private_layout_live_socket_and_fresh_runs(self):
@@ -574,11 +617,12 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 raise OSError('synthetic publication failure')
             return fchmod(fd, mode)
 
-        with patch.object(controller.os, 'fchmod', side_effect=reject_publish):
-            with self.assertRaisesRegex(OSError, 'publication failure'):
-                with self.authority.runtime_socket(runtime_root, 65534):
-                    self.fail('partially prepared runtime was yielded')
-        self.assertEqual(list(runtime_root.iterdir()), [])
+        for preserve_mount in (False, True):
+            with self.subTest(preserve_mount=preserve_mount), patch.object(controller.os, 'fchmod', side_effect=reject_publish):
+                with self.assertRaisesRegex(OSError, 'publication failure'):
+                    with self.authority.runtime_socket(runtime_root, 65534, preserve_mount=preserve_mount):
+                        self.fail('partially prepared runtime was yielded')
+            self.assertEqual(list(runtime_root.iterdir()), [])
         with self.assertRaisesRegex(RuntimeError, 'launcher failed'):
             with self.authority.runtime_socket(runtime_root, 65534) as (run, listener, _):
                 self.assertTrue(run.is_dir())
@@ -725,8 +769,9 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             launch.assert_not_called()
         self.assertEqual(order, ['plan', release.RELAY_PROVISIONED_FILE, release.FLOOR_FILE])
         self.assertEqual(result, {'generation': self.generation, 'committed': initial, 'pending': None,
-                                  'genesisAvailable': True})
+                                  'genesisAvailable': True, 'relayId': relay_id})
         self.assertEqual(self.snapshot(), result)
+        self.assertEqual(self.manager.registered_relay_id(), relay_id)
         self.assertEqual(self.manager.state_file.read_bytes(), installed)
 
     @requires_linux_root
@@ -839,6 +884,61 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             save(self.authority.path, record)
             with self.assertRaisesRegex(ValueError, 'genesis authorization state'):
                 self.snapshot()
+
+    @requires_linux_root
+    def test_registered_relay_rejects_signed_other_identity_and_preserves_id_across_updates(self):
+        self.explicit_genesis_fixture()
+        binding, request, secret = self.genesis_request()
+        relay_id = binding['relayId']
+        wrong_id = 'f' * 64
+        wrong_binding = dict(binding, relayId=wrong_id)
+        _, wrong_genesis, _ = self.genesis_request(relayId=wrong_id)
+        self.assertEqual(self.manager.registered_relay_id(), relay_id)
+        original = self.authority.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'different Relay identity'):
+            self.authority.authorize_genesis_runtime(wrong_binding, wrong_genesis, secret, 1000)
+        self.assertEqual(self.authority.path.read_bytes(), original)
+
+        self.authority.authorize_genesis_runtime(binding, request, secret, 1000)
+        self.assertNotIn('genesisAvailable', self.snapshot())
+        self.assertEqual(self.snapshot()['relayId'], relay_id)
+        self.assertEqual(self.manager.registered_relay_id(), relay_id)
+        _, wrong_observation, _ = self.observation_request(relayId=wrong_id)
+        _, wrong_transition, _ = self.transition_request('prepare', relayId=wrong_id)
+        for handler, wrong_request in ((self.authority.observe_runtime, wrong_observation),
+                                       (self.authority.transition_runtime, wrong_transition)):
+            with self.assertRaisesRegex(ValueError, 'different Relay identity'):
+                handler(wrong_binding, wrong_request, secret, 1000)
+
+        self.apply_transition('prepare')
+        self.assertEqual(self.snapshot()['relayId'], relay_id)
+        with self.assertRaisesRegex(ValueError, 'pending Relay checkpoint'):
+            self.manager.registered_relay_id()
+        self.apply_transition('finalize')
+        self.assertEqual(self.snapshot()['relayId'], relay_id)
+        self.assertEqual(self.manager.registered_relay_id(), relay_id)
+
+    @requires_linux_root
+    def test_registered_relay_lookup_denies_unqualified_incomplete_or_legacy_floor(self):
+        with self.assertRaisesRegex(ValueError, 'not provisioned'):
+            self.manager.registered_relay_id()
+        self.provision()
+        self.assertEqual(self.snapshot()['committed'], self.first)
+        with self.assertRaisesRegex(ValueError, 'No registered Relay identity'):
+            self.manager.registered_relay_id()
+        record = json.loads(self.authority.path.read_text())
+        for invalid in (None, 1, 'a' * 63, 'A' * 64):
+            record['authority']['relayId'] = invalid
+            save(self.authority.path, record)
+            with self.assertRaisesRegex(ValueError, 'Invalid registered Relay identity'):
+                self.manager.registered_relay_id()
+        record['authority']['relayId'] = 'a' * 64
+        save(self.authority.path, record)
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.manager.registered_relay_id()
+        with patch.object(controller, 'admin', return_value=False), self.assertRaises(PermissionError):
+            self.manager.registered_relay_id()
 
     def test_provision_denies_unknown_artifact_or_missing_anchor_after_activation(self):
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):

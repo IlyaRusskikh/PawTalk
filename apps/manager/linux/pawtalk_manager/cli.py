@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -886,6 +888,81 @@ def windows_tui_operation(controller,lang,command):
         return 1,text('error',lang)+' '+str(error)
 
 
+_RELAY_SUPERVISOR_SERVICE = 'pawtalk-relay-authority.service'
+_RELAY_SUPERVISOR_RUNTIME = Path('/run/pawtalk-relay-authority')
+RELAY_SUPERVISOR_UNIT = b"""[Unit]
+Description=PawTalk Relay authority supervisor
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=exec
+ExecStart=/opt/pawtalk-manager/launcher relay-authority supervise
+RuntimeDirectory=pawtalk-relay-authority
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+Restart=no
+TimeoutStopSec=15s
+"""
+
+
+def _relay_supervisor_unit_path(controller):
+    return controller.root/'etc/systemd/system'/_RELAY_SUPERVISOR_SERVICE
+
+
+def _registered_relay_unit(controller, *, required=True):
+    unit = _relay_supervisor_unit_path(controller)
+    try:
+        status = unit.lstat()
+    except FileNotFoundError:
+        if required:
+            raise ValueError('Relay supervisor is not registered') from None
+        return None
+    if (not stat.S_ISREG(status.st_mode) or status.st_uid != 0
+            or stat.S_IMODE(status.st_mode) != 0o644 or status.st_size != len(RELAY_SUPERVISOR_UNIT)
+            or unit.read_bytes() != RELAY_SUPERVISOR_UNIT):
+        raise ValueError('Unexpected Relay supervisor unit')
+    return unit
+
+
+def relay_authority_command(controller, args):
+    """Dispatch one explicit operation against the installed local Manager."""
+    if sys.platform != 'linux' or WINDOWS or not admin() or controller.root != Path('/'):
+        raise ValueError('Relay authority requires the local Linux host Manager')
+    if args.action == 'provision':
+        controller.provision_relay_authority(args.relay_id, args.generation)
+        return 0
+    if args.no_systemd or not Path('/run/systemd/system').is_dir():
+        raise ValueError('Relay supervision requires systemd')
+    if args.action == 'register':
+        controller.registered_relay_id()
+        with lock(controller.directory/'relay-registration.lock', timeout=5):
+            if _registered_relay_unit(controller, required=False) is None:
+                atomic(_relay_supervisor_unit_path(controller), RELAY_SUPERVISOR_UNIT, 0o644)
+            run(['systemctl', 'daemon-reload'])
+        return 0
+    _registered_relay_unit(controller)
+    if args.action == 'stop':
+        run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
+        return 0
+    relay_id = controller.registered_relay_id()
+    if args.action == 'start':
+        run(['systemctl', 'start', _RELAY_SUPERVISOR_SERVICE])
+        return 0
+    if args.action != 'supervise':
+        raise ValueError('Unknown Relay authority operation')
+
+    def terminate(_signum, _frame):
+        raise SystemExit(0)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    return 0
+
 def arguments(argv):
     p = argparse.ArgumentParser(description='PawTalk VPS CLI / Управление VPS')
     p.add_argument('--root',default=default_root())
@@ -929,6 +1006,13 @@ def arguments(argv):
     migration.add_argument('action',choices=['prepare','status','activate','rollback'])
     migration.add_argument('--yes',action='store_true')
     migration.add_argument('--approval',type=Path)
+    relay_authority = sub.add_parser('relay-authority')
+    relay_action = relay_authority.add_subparsers(dest='action', required=True)
+    relay_provision = relay_action.add_parser('provision')
+    relay_provision.add_argument('--relay-id', required=True)
+    relay_provision.add_argument('--generation', required=True)
+    for name in ('register', 'start', 'stop', 'supervise'):
+        relay_action.add_parser(name)
     uninstall = sub.add_parser('uninstall')
     uninstall.add_argument('--keep-data',action='store_true',required=True)
     uninstall.add_argument('--yes',action='store_true')
@@ -1161,6 +1245,8 @@ def main(argv=None):
         if WINDOWS:
             protect(args.root)
         controller = Controller(args.root)
+        if args.command == 'relay-authority':
+            return relay_authority_command(controller, args)
         if args.command == 'tui':
             return tui_main(args,lang,controller)
         if args.command=='manager-install':

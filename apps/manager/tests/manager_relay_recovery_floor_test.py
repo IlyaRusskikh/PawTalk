@@ -327,8 +327,12 @@ class RecoveryFloorTests(unittest.TestCase):
                         compose.start_relay(self.state, {}, directory, binding, genesis_operation=operation)
                 preflight.assert_not_called()
                 launch.assert_not_called()
-                self.floor.write_text(json.dumps(dict(floor, authority=dict(floor['authority'], genesisAvailable=True))),
-                                      encoding='utf-8')
+                available = dict(floor['authority'], genesisAvailable=True, relayId=binding['relayId'])
+                self.floor.write_text(json.dumps(dict(floor, authority=available)), encoding='utf-8')
+                other_id = 'f' * 64 if binding['relayId'] != 'f' * 64 else 'e' * 64
+                with self.assertRaisesRegex(ValueError, 'registered authority'):
+                    compose.start_relay(self.state, {}, directory, dict(binding, relayId=other_id), genesis_operation=operation)
+                launch.assert_not_called()
                 compose.start_relay(self.state, {}, directory, binding, genesis_operation=operation)
                 override = json.loads(launch.call_args.kwargs['_override'])
                 self.assertEqual(override['services']['server']['environment']['PAWTALK_RELAY_GENESIS_OPERATION'], operation)
