@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import cards from '../electron/friends-contact-card.cjs';
+import inbox from '../electron/friends-first-contact-inbox.cjs';
+import pairs from '../electron/friends-pair-store.cjs';
+import service from '../electron/friends-proof-service.cjs';
+import requests from '../electron/friends-request-proof.cjs';
+import identity from '../electron/friends-root-public.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+
+const { preparePrivateContactCard } = cards;
+const { commitFirstContactPacket } = inbox;
+const { FriendsPairStore } = pairs;
+const { planPrivateFriendProof } = service;
+const { preparePrivateFriendRequest } = requests;
+const { friendsProfileIdForRoot } = identity;
+const { DMTransactionalState } = transactional;
+const namespace = 'friends-first-contact-inbox';
+const nowMs = 1_700_000_000_000;
+const day = 24 * 60 * 60 * 1000;
+const id = value => value.toString(16).padStart(64, '0');
+
+function rootKey() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const root = publicKey.export({ format: 'jwk' }).x;
+  return { root, privateKey, profile: friendsProfileIdForRoot(root) };
+}
+
+function fixture() {
+  const local = rootKey();
+  const sender = rootKey();
+  const issuedAtMs = nowMs - 2 * day;
+  const requestId = id(9);
+  const unsigned = preparePrivateFriendRequest({ requestId, senderProfileId: sender.profile,
+    senderRoot: sender.root, recipientProfileId: local.profile, issuedAtMs, expiresAtMs: nowMs + 60_000 });
+  const proof = { ...unsigned.proof, signature: sign(null, unsigned.frame, sender.privateKey).toString('base64url') };
+  const makeCard = (time = issuedAtMs + 1000, purpose = 'identity-only') => {
+    const unsignedCard = preparePrivateContactCard({ profileId: sender.profile, profileRoot: sender.root, purpose, routes: [],
+      expiresAtMs: time + 15_000, maxLifetimeMs: day, clock: () => time });
+    assert.equal(unsignedCard.status, 'prepared-card');
+    return { ...unsignedCard.card, signature: sign(null, unsignedCard.frame, sender.privateKey).toString('base64url') };
+  };
+  const senderCard = makeCard();
+  const packet = { version: 1, kind: 'friend-request', proof, senderCard };
+  const input = { localProfileId: local.profile, localRoot: local.root, localDeviceId: id(1), senderProfileId: sender.profile,
+    senderRoot: sender.root, senderDeviceId: id(2), requestId, ciphertext: Buffer.alloc(12, 7), expiresAtMs: nowMs + 30_000,
+    now: () => nowMs, requireCurrent: () => true, policy: 'community-members', maximumRequests: 8 };
+  return { packet, input, makeCard };
+}
+
+function storeFixture(t, profileId, path = ':memory:') {
+  const sqlite = new DatabaseSync(path);
+  sqlite.exec('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
+  const get = sqlite.prepare('SELECT value FROM records WHERE key = ?');
+  const insert = sqlite.prepare('INSERT INTO records VALUES (?, ?)');
+  const put = sqlite.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  const remove = sqlite.prepare('DELETE FROM records WHERE key = ?');
+  let rejectReceipt = false;
+  const storage = new DMTransactionalState({
+    begin() { sqlite.exec('BEGIN IMMEDIATE'); },
+    commit() { sqlite.exec('COMMIT'); },
+    rollback() { sqlite.exec('ROLLBACK'); },
+    get(key) { const row = get.get(key); return row ? Buffer.from(row.value) : null; },
+    put(key, value, insertOnly) {
+      (insertOnly ? insert : put).run(key, value);
+      if (rejectReceipt && key.startsWith('state.' + namespace + '.')) throw new Error('Fixture receipt write failed');
+    },
+    remove(key) { remove.run(key); },
+    close() { sqlite.close(); },
+  }, profileId);
+  t.after(() => storage.close());
+  return { storage, rejectReceipt: () => { rejectReceipt = true; }, permitReceipt: () => { rejectReceipt = false; } };
+}
+
+function replayKey(input) {
+  return [input.localProfileId, input.senderProfileId, input.requestId].join('.');
+}
+
+function opener(input, content, flip = () => {}) {
+  let returned;
+  let calls = 0;
+  return {
+    async openPacket({ tx, address, ciphertext }) {
+      calls++;
+      assert.deepEqual(address, { senderProfileId: input.senderProfileId, senderDeviceId: input.senderDeviceId,
+        recipientProfileId: input.localProfileId, recipientDeviceId: input.localDeviceId, envelopeId: input.requestId });
+      assert.deepEqual(ciphertext, input.ciphertext);
+      await tx.insertState('fixture-native', 'session', Buffer.of(1));
+      await tx.insertState('fixture-native', 'ec-spent', Buffer.of(1));
+      await tx.insertState('fixture-native', 'pq-spent', Buffer.of(1));
+      flip();
+      returned = Buffer.from(typeof content === 'string' ? content : JSON.stringify(content));
+      return returned;
+    },
+    calls: () => calls,
+    wiped: () => returned?.every(byte => byte === 0),
+  };
+}
+
+async function assertEmpty(storage, input) {
+  assert.equal(await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
+    .readPair(input.localProfileId, input.senderProfileId), null);
+  await storage.transaction(async tx => {
+    for (const item of ['session', 'ec-spent', 'pq-spent']) assert.equal(await tx.getState('fixture-native', item), null);
+    assert.equal(await tx.getState(namespace, replayKey(input)), null);
+  });
+}
+
+test('a delayed sender card authenticates the queued request and exact replay survives SQLite reopen', async t => {
+  const { packet, input } = fixture();
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-first-contact-inbox-'));
+  const path = join(directory, 'test.sqlite');
+  const first = storeFixture(t, input.localProfileId, path);
+  let reopened;
+  const spy = opener(input, packet);
+  try {
+    assert.deepEqual(await commitFirstContactPacket({ ...input, storage: first.storage, openPacket: spy.openPacket }),
+      { status: 'committed', decision: 'pending' });
+    assert.equal(spy.calls(), 1);
+    assert.ok(spy.wiped());
+    await first.storage.close();
+    reopened = storeFixture(t, input.localProfileId, path);
+    const { storage } = reopened;
+    const replay = { ...input, storage, openPacket() { assert.fail('a retained request entered native decryption'); } };
+    assert.deepEqual(await commitFirstContactPacket(replay), { status: 'duplicate' });
+    assert.deepEqual(await commitFirstContactPacket({ ...replay, ciphertext: Buffer.alloc(12, 8) }),
+      { status: 'packet-conflict' });
+    assert.deepEqual(await commitFirstContactPacket({ ...replay, senderDeviceId: id(5) }), { status: 'packet-conflict' });
+    const pair = await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
+      .readPair(input.localProfileId, input.senderProfileId);
+    assert.equal(pair.peerRoot, input.senderRoot);
+    assert.equal(pair.pair.revision, 1);
+    assert.equal(pair.pair.requests[0].expiresAtMs, input.expiresAtMs);
+    await storage.transaction(async tx => {
+      for (const item of ['session', 'ec-spent', 'pq-spent']) {
+        assert.deepEqual(await tx.getState('fixture-native', item), Buffer.of(1));
+      }
+    });
+  } finally {
+    await first.storage.close();
+    await reopened?.storage.close();
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test('malformed or unauthorized decrypted packets roll back Signal state and wipe plaintext', async t => {
+  const { packet, input, makeCard } = fixture();
+  const { storage } = storeFixture(t, input.localProfileId);
+  const cases = [
+    [JSON.stringify(packet).replace('"version":1', '"version":1,"version":1'), 'invalid-packet'],
+    [' ' + JSON.stringify(packet), 'invalid-packet'],
+    [{ ...packet, proof: { ...packet.proof, requestId: id(8) } }, 'invalid-packet'],
+    [{ ...packet, senderCard: makeCard(nowMs, 'friend-request') }, 'invalid-packet'],
+    [{ ...packet, senderCard: makeCard(nowMs + 500) }, 'request-rejected', 'invalid-card-window'],
+    [{ ...packet, senderCard: makeCard(input.expiresAtMs) }, 'request-rejected', 'invalid-card-window'],
+    [{ ...packet, proof: { ...packet.proof, signature: Buffer.alloc(64).toString('base64url') } },
+      'request-rejected', 'invalid-signature'],
+    [{ ...packet, senderCard: { ...packet.senderCard, signature: Buffer.alloc(64).toString('base64url') } },
+      'request-rejected', 'invalid-card-signature'],
+  ];
+  for (const [content, status, decision] of cases) {
+    const spy = opener(input, content);
+    assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket: spy.openPacket }),
+      decision ? { status, decision } : { status });
+    assert.equal(spy.calls(), 1);
+    assert.ok(spy.wiped());
+    await assertEmpty(storage, input);
+  }
+  const plan = await planPrivateFriendProof({ store: { readPair: async () => null }, localProfileId: input.localProfileId,
+    localRoot: input.localRoot, peerProfileId: input.senderProfileId, peerCard: packet.senderCard,
+    maxCardLifetimeMs: day, actorProfileId: input.senderProfileId, nowMs, type: 'request', proof: packet.proof });
+  assert.equal(plan.status, 'card-expired', 'the default processor still checks expiry against current time');
+});
+
+test('authority loss and late writer failure roll back all held state', async t => {
+  const { packet, input } = fixture();
+  const { storage, rejectReceipt, permitReceipt } = storeFixture(t, input.localProfileId);
+  let live = true;
+  const revoked = opener(input, packet, () => { live = false; });
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket: revoked.openPacket,
+    requireCurrent: () => live }), { status: 'authority-expired' });
+  assert.ok(revoked.wiped());
+  await assertEmpty(storage, input);
+
+  let time = nowMs;
+  const expired = opener(input, packet, () => { time = input.expiresAtMs; });
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket: expired.openPacket,
+    now: () => time }), { status: 'authority-expired' });
+  assert.ok(expired.wiped());
+  await assertEmpty(storage, input);
+
+  rejectReceipt();
+  const fails = opener(input, packet);
+  await assert.rejects(commitFirstContactPacket({ ...input, storage, openPacket: fails.openPacket }), /receipt write failed/);
+  assert.ok(fails.wiped());
+  await assertEmpty(storage, input);
+  permitReceipt();
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket: fails.openPacket }),
+    { status: 'committed', decision: 'pending' });
+});
+
+test('a locally blocked pair stops the packet before any native decryption', async t => {
+  const { input } = fixture();
+  const { storage } = storeFixture(t, input.localProfileId);
+  const store = new FriendsPairStore({ storage, localProfileId: input.localProfileId });
+  assert.ok(await store.compareAndSetPair(input.localProfileId, input.senderProfileId, null, {
+    peerRoot: input.senderRoot, peerTrust: 'tofu', pair: { localProfileId: input.localProfileId,
+      peerProfileId: input.senderProfileId, blocked: true, closedThroughMs: nowMs - 1, revision: 1,
+      changedAtMs: nowMs - 1, friendSinceMs: null, requests: [] },
+  }));
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage,
+    openPacket() { assert.fail('blocked pair entered decryption'); } }),
+  { status: 'request-rejected', decision: 'blocked' });
+});
+
+test('crossed consent needs local authorization before any new state can commit', async t => {
+  const { packet, input } = fixture();
+  const { storage } = storeFixture(t, input.localProfileId);
+  const store = new FriendsPairStore({ storage, localProfileId: input.localProfileId });
+  const outgoing = { requestId: id(10), requestDigest: id(11), senderProfileId: input.localProfileId,
+    recipientProfileId: input.senderProfileId, issuedAtMs: nowMs - 2, expiresAtMs: nowMs + 20_000, status: 'pending' };
+  assert.ok(await store.compareAndSetPair(input.localProfileId, input.senderProfileId, null, {
+    peerRoot: input.senderRoot, peerTrust: 'tofu', pair: { localProfileId: input.localProfileId,
+      peerProfileId: input.senderProfileId, blocked: false, closedThroughMs: 0, revision: 1,
+      changedAtMs: nowMs - 1, friendSinceMs: null, requests: [outgoing] },
+  }));
+  const spy = opener(input, packet);
+  const args = { ...input, storage, openPacket: spy.openPacket };
+  assert.deepEqual(await commitFirstContactPacket(args), { status: 'request-rejected', decision: 'pending-admission-required' });
+  assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
+  let time = nowMs;
+  assert.deepEqual(await commitFirstContactPacket({ ...args, now: () => time, authorizePending() {
+    time = outgoing.expiresAtMs;
+    return true;
+  } }), { status: 'authority-expired' });
+  assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
+  assert.deepEqual(await commitFirstContactPacket({ ...args, authorizePending(pending) {
+    assert.deepEqual(pending, outgoing);
+    return true;
+  } }), { status: 'committed', decision: 'friends' });
+  const pair = await store.readPair(input.localProfileId, input.senderProfileId);
+  assert.equal(pair.pair.friendSinceMs, nowMs);
+  assert.deepEqual(pair.pair.requests.map(row => row.status), ['accepted', 'accepted']);
+});

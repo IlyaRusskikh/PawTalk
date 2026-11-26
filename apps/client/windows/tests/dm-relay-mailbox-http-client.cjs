@@ -152,7 +152,7 @@ async function main() {
       assert.deepEqual(metadata.proof, senderProof);
       assert.equal(metadata.roster.version, 2);
       assert(metadata.roster.record.devices.some(device => device.deviceId === senderProof.deviceId));
-      assert.deepEqual(await recipient.fetchFriendRequest(target), { ciphertext, expiresAtMs });
+      assert.deepEqual(await recipient.fetchFriendRequest(target, { withSend(start) { start(); } }), { ciphertext, expiresAtMs });
       if (fixture.failClaim) {
         const another = await recipient.issueFriendCode('9'.repeat(64));
         await recipient.publishSignalPreKey(signFriendsSignalPreKeyProof({ ...preKeyFields, ecPreKeyId: 5, pqPreKeyId: 6 }));

@@ -86,6 +86,7 @@ function openStorage(profileId, path) {
 
 function transport(setup) {
   const { route, local, device, senderCard, intent } = setup;
+  const { peerProfileId: _scope, ...rosterDevice } = device;
   const counts = { claim: 0, seal: 0, submit: 0, close: 0, release: 0 };
   const packets = [];
   let hasPreKey = false;
@@ -123,12 +124,12 @@ function transport(setup) {
         },
         async readCurrentDevice({ proof }) {
           assert.equal(proof, rosterProof);
-          if (rosterMismatch) return { ...device, deviceId: id(9) };
-          return rosterAdvanced ? { ...device, rosterHead: id(10) } : device;
+          if (rosterMismatch) return { ...rosterDevice, deviceId: id(9) };
+          return rosterAdvanced ? { ...rosterDevice, rosterHead: id(10) } : rosterDevice;
         },
         async useCurrentDevice({ proof }, action) {
           assert.equal(proof, rosterProof);
-          return action(device);
+          return action(rosterDevice);
         },
       },
       readSenderCard() { return senderCard; },

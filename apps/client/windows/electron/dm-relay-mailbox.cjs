@@ -465,11 +465,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       return serial(() => ({ op: 'getFriendIdentity', senderId, requestId }), reply => friendRequestSenderFrom(reply, senderId),
         maxFriendSenderBytes, beforeSend, operationSignal, withSend);
     },
-    async fetchFriendRequest(input, { signal: operationSignal } = {}) {
+    async fetchFriendRequest(input, { signal: operationSignal, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       const { senderId, requestId } = input ?? {};
-      if (!hex(senderId) || senderId === selected.profileId || !hex(requestId)) throw mailboxError('INVALID');
-      return serial(() => ({ op: 'fetchFriend', senderId, requestId }), envelopeFrom, maxWireBytes, undefined, operationSignal);
+      if (!hex(senderId) || senderId === selected.profileId || !hex(requestId)
+          || (withSend !== undefined && typeof withSend !== 'function')) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'fetchFriend', senderId, requestId }), envelopeFrom, maxWireBytes, undefined, operationSignal, withSend);
     },
     async pendingFriendRequests(cursor = null, { signal: operationSignal, beforeSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

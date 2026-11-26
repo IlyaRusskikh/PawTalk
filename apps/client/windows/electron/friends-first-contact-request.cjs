@@ -124,15 +124,14 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         predecessorProof: record.predecessorProof, nowMs: readTime() });
       if (!['accepted', 'unchanged'].includes(observed.decision)) return { status: 'roster-unavailable' };
       const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });
-      if (!device || device.peerProfileId !== peerProfileId || device.deviceId !== peerDeviceId) {
+      if (!device || device.deviceId !== peerDeviceId) {
         return { status: 'device-unavailable' };
       }
       const deadline = Math.min(routeDeadline, device.expiresAtMs);
       const routeBinding = bindRoute(intent, route, localRosterHead, device);
       const packetArgs = { storage, scope, envelopeId: requestId, routeBinding, now: readTime };
 
-      const sameDevice = current => current?.deviceId === device.deviceId && current.peerProfileId === peerProfileId &&
-        current.deviceKey === device.deviceKey && current.rosterHead === device.rosterHead;
+      const sameDevice = current => current?.deviceId === device.deviceId && current.deviceKey === device.deviceKey && current.rosterHead === device.rosterHead;
       async function handoff(start, check) {
         const valid = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, current => {
           if (!sameDevice(current) || !live(deadline)) return false;
@@ -160,7 +159,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         const senderCard = await readSenderCard({ local: sender, signal });
         const prepared = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, async current => {
           if (!sameDevice(current) || !live(deadline)) return { status: 'device-unavailable' };
-          const sealer = createSealer({ api, local: sender, device: current,
+          const sealer = createSealer({ api, local: sender, device: { ...current, peerProfileId },
             route, preKeyProof, senderCard, nowMs: readTime() });
           if (!sealer) return { status: 'prekey-proof-unavailable' };
           return stageOutgoingFriendProof({ ...packetArgs, expectedPairRevision: intent.expectedPairRevision,

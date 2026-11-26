@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../shared/friends-device-roster.mjs';
+import cardProtocol from '../electron/friends-contact-card.cjs';
+import checkpoints from '../electron/dm-roster-checkpoint-store.cjs';
+import firstContact from '../electron/friends-first-contact-receive.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import requestProtocol from '../electron/friends-request-proof.cjs';
+import publicIdentity from '../electron/friends-root-public.cjs';
+import rosterProtocol from '../electron/dm-roster-reader.cjs';
+import signalIdentity from '../electron/friends-signal-identity.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+
+const { preparePrivateContactCard } = cardProtocol;
+const { DMRosterCheckpointStore } = checkpoints;
+const { processFirstContactInboxPage } = firstContact;
+const { FriendsPairStore } = pairStore;
+const { preparePrivateFriendRequest } = requestProtocol;
+const { friendsProfileIdForRoot } = publicIdentity;
+const { DMRosterReader } = rosterProtocol;
+const { signFriendsSignalIdentityProof } = signalIdentity;
+const { DMTransactionalState } = transactional;
+
+const at = 1_700_000_000_000;
+const now = at + 30_000;
+const keyId = value => value.toString(16).padStart(64, '0');
+const digest = (...values) => {
+  const hash = createHash('sha256');
+  for (const value of values) hash.update(value);
+  return hash.digest('hex');
+};
+
+function ed25519() {
+  const keys = generateKeyPairSync('ed25519');
+  const root = keys.publicKey.export({ format: 'jwk' }).x;
+  const device = { deviceId: digest(Buffer.from(root, 'base64url')), deviceKey: root };
+  return { keys, root, device, profileId: friendsProfileIdForRoot(root) };
+}
+
+function signed(fields, frame, signer) {
+  const signature = sign(null, frame, signer.keys.privateKey);
+  return { value: { ...fields, signature: signature.toString('base64url') }, digest: digest(frame, signature) };
+}
+
+function example() {
+  const sender = ed25519();
+  const writer = ed25519();
+  const senderDevice = ed25519();
+  const recipient = ed25519();
+  const local = { profileId: recipient.profileId, deviceId: recipient.device.deviceId, registrationId: 17 };
+  const approvalFields = { writerDevice: writer.device.deviceId, writerKey: writer.root,
+    afterRevision: 0, afterDigest: '', formerAuthority: '', validUntilMs: at + 600_000 };
+  const approval = signed(approvalFields, friendsRosterWriterFrame(sender.root, approvalFields), sender);
+  function roster(revision, predecessor, devices) {
+    const recordFields = { revision, predecessor, expiresAtMs: at + 400_000,
+      devices: devices.toSorted((left, right) => left.deviceId < right.deviceId ? -1 : 1) };
+    const record = signed(recordFields, friendsRosterRecordFrame(sender.root, approval.digest, recordFields), writer);
+    return { proof: { version: 2, root: sender.root, approval: approval.value, record: record.value }, head: record.digest };
+  }
+  const initial = roster(1, '', [writer.device, senderDevice.device]);
+  const updated = roster(2, initial.head, [writer.device]);
+  const reference = { senderId: sender.profileId, requestId: keyId(7), expiresAtMs: at + 200_000 };
+  const signalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 27)]).toString('base64url');
+  const senderIdentity = signFriendsSignalIdentityProof({
+    profileId: sender.profileId, deviceId: senderDevice.device.deviceId, rosterHead: initial.head,
+    signalPublicKey, devicePrivateKey: senderDevice.keys.privateKey,
+  });
+  const request = preparePrivateFriendRequest({
+    requestId: reference.requestId, senderProfileId: sender.profileId, senderRoot: sender.root,
+    recipientProfileId: recipient.profileId, issuedAtMs: at, expiresAtMs: at + 300_000,
+  });
+  const card = preparePrivateContactCard({
+    profileId: sender.profileId, profileRoot: sender.root, purpose: 'identity-only', routes: [],
+    expiresAtMs: at + 20_000, maxLifetimeMs: 86400_000, clock: () => at + 1000,
+  });
+  assert.equal(card.status, 'prepared-card');
+  const plaintext = Buffer.from(JSON.stringify({ version: 1, kind: 'friend-request',
+    proof: signed(request.proof, request.frame, sender).value,
+    senderCard: signed(card.card, card.frame, sender).value,
+  }));
+  const cipher = Buffer.from([3, 52, 22, 18]);
+  return { local, localRoot: recipient.root, sender, senderDevice, signalPublicKey, reference,
+    initial, updated, plaintext, cipher, metadata: { proof: senderIdentity, roster: initial.proof } };
+}
+
+function openStorage(profileId, path) {
+  const sqlite = new DatabaseSync(path);
+  sqlite.exec('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
+  const select = sqlite.prepare('SELECT value FROM records WHERE key=?');
+  const insert = sqlite.prepare('INSERT INTO records VALUES (?, ?)');
+  const upsert = sqlite.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const remove = sqlite.prepare('DELETE FROM records WHERE key=?');
+  return new DMTransactionalState({
+    begin() { sqlite.exec('BEGIN IMMEDIATE'); },
+    commit() { sqlite.exec('COMMIT'); },
+    rollback() { sqlite.exec('ROLLBACK'); },
+    get(key) {
+      const row = select.get(key);
+      return row ? Buffer.from(row.value) : null;
+    },
+    put(key, value, insertOnly) { (insertOnly ? insert : upsert).run(key, value); },
+    remove(key) { remove.run(key); },
+    close() { sqlite.close(); },
+  }, profileId);
+}
+
+function receiver(setup) {
+  const { local, localRoot, sender, senderDevice, reference, plaintext, signalPublicKey, initial, updated } = setup;
+  const rosterSlots = new Map();
+  const checkpointCredentials = {
+    async load(slot) { return rosterSlots.get(slot) ?? null; },
+    async save(slot, value) { rosterSlots.set(slot, value); },
+  };
+  const scope = { localProfileId: local.profileId, pinnedRoot: sender.root };
+  const relayCalls = [];
+  let ciphertext = setup.cipher;
+  let metadata = setup.metadata;
+  let packetExpiry = reference.expiresAtMs;
+  let opens = 0;
+  let rotateWhen;
+  class FixturePublicKey {
+    static deserialize(bytes) { return new FixturePublicKey(bytes); }
+    constructor(bytes) { this.bytes = Buffer.from(bytes); }
+    serialize() { return this.bytes; }
+  }
+  const api = { PublicKey: FixturePublicKey, CiphertextMessageType: { PreKey: 3 } };
+
+  async function advanceRoster(rosters) {
+    const observation = await rosters.observe({ ...scope, proof: updated.proof, headProof: initial.proof, nowMs: now });
+    assert.equal(observation.decision, 'accepted');
+  }
+
+  async function process(storage) {
+    const rosters = new DMRosterReader(new DMRosterCheckpointStore(checkpointCredentials));
+    const expectedTarget = { senderId: sender.profileId, requestId: reference.requestId };
+    const mailbox = {
+      async pendingFriendRequests(cursor, { beforeSend }) {
+        assert.equal(cursor, null);
+        await beforeSend();
+        relayCalls.push('list');
+        return { items: [reference], nextCursor: null };
+      },
+      async fetchFriendRequestSender(target, { beforeSend }) {
+        assert.deepEqual(target, expectedTarget);
+        await beforeSend();
+        relayCalls.push('sender-proof');
+        return metadata;
+      },
+      async fetchFriendRequest(target, { withSend }) {
+        assert.deepEqual(target, expectedTarget);
+        if (rotateWhen === 'before') await advanceRoster(rosters);
+        await withSend(() => { relayCalls.push('ciphertext'); });
+        if (rotateWhen === 'after') await advanceRoster(rosters);
+        return { ciphertext, expiresAtMs: packetExpiry };
+      },
+    };
+    return processFirstContactInboxPage({
+      mailbox, local, localRoot, storage, rosters, api, leaseExpiresAtMs: at + 120_000,
+      requireCurrent: () => true, policy: 'community-members', maximumRequests: 8, now: () => now,
+      bindSignal({ api: supplied, local: recipient, peer }) {
+        assert.equal(supplied, api);
+        assert.deepEqual(recipient, local);
+        assert.equal(peer.profileId, sender.profileId);
+        assert.equal(peer.deviceId, senderDevice.device.deviceId);
+        assert.equal(peer.publicKey.serialize().toString('base64url'), signalPublicKey);
+        return tx => ({
+          async decryptMessage(address, bytes) {
+            opens++;
+            assert.deepEqual(address, {
+              senderProfileId: sender.profileId, recipientProfileId: local.profileId,
+              senderDeviceId: senderDevice.device.deviceId, recipientDeviceId: local.deviceId, envelopeId: reference.requestId,
+            });
+            assert.deepEqual(bytes, ciphertext);
+            await tx.insertState('fixture-native', reference.requestId, Buffer.from('session + prekey consumption'));
+            return Buffer.from(plaintext);
+          },
+        });
+      },
+    });
+  }
+  return { process, relayCalls, openCount: () => opens, checkpointCount: () => rosterSlots.size,
+    withCiphertext: value => { ciphertext = value; },
+    withMetadata: value => { metadata = value; }, withExpiry: value => { packetExpiry = value; },
+    rotateRoster: value => { rotateWhen = value; } };
+}
+
+const counts = overrides => ({ committed: 0, duplicate: 0, rejected: 0, deferred: 0, nextCursor: null, ...overrides });
+
+test('first contact authenticates sender and exact recipient, commits once, and replays safely across SQLite reopen', async () => {
+  const setup = example();
+  const fixture = receiver(setup);
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-contact-recv-'));
+  const path = join(directory, 'recv.sqlite');
+  let storage = openStorage(setup.local.profileId, path);
+  try {
+    assert.deepEqual(await fixture.process(storage), counts({ committed: 1 }));
+    const pairs = new FriendsPairStore({ storage, localProfileId: setup.local.profileId });
+    const saved = await pairs.readPair(setup.local.profileId, setup.sender.profileId);
+    assert.equal(saved.peerRoot, setup.sender.root);
+    assert.equal(saved.peerTrust, 'tofu');
+    assert.equal(saved.pair.requests.length, 1);
+    assert.equal(saved.pair.requests[0].status, 'pending');
+    assert.equal(saved.pair.requests[0].requestId, setup.reference.requestId);
+    assert.equal(saved.pair.requests[0].expiresAtMs, setup.reference.expiresAtMs);
+    await storage.close();
+    storage = openStorage(setup.local.profileId, path);
+
+    assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1 }));
+    fixture.withCiphertext(Buffer.from([3, 77, 76, 75]));
+    assert.deepEqual(await fixture.process(storage), counts({ rejected: 1 }));
+    assert.equal(fixture.openCount(), 1);
+    assert.deepEqual(fixture.relayCalls, Array(3).fill(['list', 'sender-proof', 'ciphertext']).flat());
+    assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-native', setup.reference.requestId)),
+      Buffer.from('session + prekey consumption'));
+    assert.deepEqual(await new FriendsPairStore({ storage, localProfileId: setup.local.profileId })
+      .readPair(setup.local.profileId, setup.sender.profileId), saved);
+  } finally {
+    await storage.close();
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test('known signed roster update fences fetch and commit', async t => {
+  for (const when of ['before', 'after']) {
+    await t.test(when, async () => {
+      const setup = example();
+      const fixture = receiver(setup);
+      const storage = openStorage(setup.local.profileId, ':memory:');
+      try {
+        fixture.rotateRoster(when);
+        assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+        assert.deepEqual(fixture.relayCalls, when === 'before' ? ['list', 'sender-proof'] : ['list', 'sender-proof', 'ciphertext']);
+        assert.equal(fixture.openCount(), 0);
+        assert.equal(await new FriendsPairStore({ storage, localProfileId: setup.local.profileId })
+          .readPair(setup.local.profileId, setup.sender.profileId), null);
+      } finally {
+        await storage.close();
+      }
+    });
+  }
+});
+
+test('bad sender proof or mismatched broker expiry does not open ciphertext', async t => {
+  for (const fault of ['identity signature', 'expiry']) {
+    await t.test(fault, async () => {
+      const setup = example();
+      const fixture = receiver(setup);
+      const storage = openStorage(setup.local.profileId, ':memory:');
+      try {
+        if (fault === 'identity signature') {
+          fixture.withMetadata({ ...setup.metadata, proof: { ...setup.metadata.proof, signature: Buffer.alloc(64).toString('base64url') } });
+        } else fixture.withExpiry(setup.reference.expiresAtMs + 1);
+        assert.deepEqual(await fixture.process(storage), counts({ rejected: 1 }));
+        assert.deepEqual(fixture.relayCalls, fault === 'identity signature'
+          ? ['list', 'sender-proof'] : ['list', 'sender-proof', 'ciphertext']);
+        assert.equal(fixture.openCount(), 0);
+        assert.equal(fixture.checkpointCount(), fault === 'identity signature' ? 0 : 1);
+      } finally {
+        await storage.close();
+      }
+    });
+  }
+});

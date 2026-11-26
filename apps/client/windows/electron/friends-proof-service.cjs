@@ -14,7 +14,7 @@ const friendship = import('../../../../shared/dm-friendship.mjs');
 // Result statuses are private and may reveal state about the pair.
 async function planPrivateFriendProof({
   store, localProfileId, localRoot, peerProfileId, peerCard, maxCardLifetimeMs, actorProfileId,
-  nowMs, policy, maximumRequests, admission, authorizePending, type, proof,
+  nowMs, policy, maximumRequests, admission, authorizePending, type, proof, historicalIdentityCard = false,
 }) {
   if (localProfileId === peerProfileId
     || (actorProfileId !== localProfileId && actorProfileId !== peerProfileId)) {
@@ -32,8 +32,19 @@ async function planPrivateFriendProof({
 
   let peerRoot = snapshot === null ? null : snapshot.peerRoot;
   if (peerCard !== undefined) {
+    let cardTime = nowMs;
+    if (historicalIdentityCard) {
+      // An identity-only card proves the sender root at packet creation. It
+      // conveys no route permission and cannot extend the signed request.
+      cardTime = Math.max(peerCard?.issuedAtMs, proof?.issuedAtMs);
+      if (type !== 'request' || actorProfileId !== peerProfileId || peerCard?.purpose !== 'identity-only' ||
+          !Array.isArray(peerCard.routes) || peerCard.routes.length !== 0 ||
+          !Number.isSafeInteger(cardTime) || cardTime > nowMs || cardTime >= proof?.expiresAtMs ||
+          cardTime >= admission?.expiresAtMs) return { status: 'invalid-card-window' };
+    }
     const result = verifyPrivateContactCard({
-      card: peerCard, expectedProfileId: peerProfileId, pinnedRoot: peerRoot, nowMs, maxLifetimeMs: maxCardLifetimeMs,
+      card: peerCard, expectedProfileId: peerProfileId, pinnedRoot: peerRoot, nowMs: cardTime,
+      maxLifetimeMs: maxCardLifetimeMs,
     });
     if (result.status !== 'verified-card') return { status: result.status };
     peerRoot = result.identity.profileRoot;

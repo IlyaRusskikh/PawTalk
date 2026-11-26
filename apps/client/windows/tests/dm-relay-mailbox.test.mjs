@@ -1594,3 +1594,21 @@ test('first-contact network handoff starts inside its guard and cannot be starte
     release.resolve();
   }
 });
+
+test('fetching first-contact ciphertext starts only in the recipient handoff guard', async t => {
+  const ciphertext = Buffer.from('fixture addressed ciphertext');
+  const expiresAtMs = Date.now() + 60_000;
+  const senderId = hexId('a');
+  const requestId = hexId('b');
+  const client = await deliveryMailbox(t, { ...recipientClaims, scopes: 2 }, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'fetchFriend', senderId, requestId });
+    reply(response, 200, { ciphertext: ciphertext.toString('base64'), expiresAtMs });
+    return true;
+  });
+  const target = { senderId, requestId };
+  await assert.rejects(client.mailbox.fetchFriendRequest(target, { withSend() { throw new Error('recipient revoked'); } }),
+    /recipient revoked/);
+  assert.deepEqual(client.requests(), []);
+  assert.deepEqual(await client.mailbox.fetchFriendRequest(target, { withSend(start) { start(); } }),
+    { ciphertext, expiresAtMs });
+});
