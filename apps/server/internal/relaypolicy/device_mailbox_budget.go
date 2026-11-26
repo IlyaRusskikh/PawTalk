@@ -1,0 +1,169 @@
+package relaypolicy
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+)
+
+// DeviceMailboxBrokerBudget is the validated storage policy for a private
+// stream. Byte bounds include the broker's encoded record overhead.
+type DeviceMailboxBrokerBudget struct {
+	StreamID             string
+	MaxRecords           int64
+	MaxBytes             int64
+	PayloadOverheadBytes int64
+	MarkerBytes          int64
+}
+
+func DeviceMailboxBrokerStreamID(scope FriendCodeScope) (string, error) {
+	if !scope.valid() {
+		return "", ErrDeviceEnvelopeUnavailable
+	}
+	digest := sha256.Sum256([]byte("pawtalk-mailbox-stream\x00" + scope.RelayID + "\x00" + scope.GenerationID))
+	return "PAWTALK_MAILBOX_" + hex.EncodeToString(digest[:]), nil
+}
+
+func (budget DeviceMailboxBrokerBudget) valid(scope FriendCodeScope) bool {
+	name, err := DeviceMailboxBrokerStreamID(scope)
+	return err == nil && budget.StreamID == name && budget.MaxRecords > 0 && budget.MaxBytes > 0 &&
+		budget.PayloadOverheadBytes > 0 && budget.PayloadOverheadBytes < budget.MaxBytes &&
+		budget.MarkerBytes > 0 && budget.MarkerBytes <= budget.MaxBytes
+}
+
+// ProvisionDeviceMailboxBrokerBudget pins a stream policy before submissions.
+// The caller owns an immediate transaction and must authorize this exact
+// generation. It must verify an empty, newly authorized stream before first
+// provisioning and verify the pinned stream and policy on subsequent startup.
+func ProvisionDeviceMailboxBrokerBudget(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, budget DeviceMailboxBrokerBudget) error {
+	if tx == nil || !budget.valid(scope) {
+		return ErrDeviceEnvelopeUnavailable
+	}
+	pinned, found, err := loadDeviceMailboxBrokerBudget(ctx, tx, scope)
+	if err != nil {
+		return err
+	}
+	if found {
+		if pinned != budget {
+			return ErrDeviceMailboxJournal
+		}
+		return verifyDeviceMailboxBrokerReservations(ctx, tx, scope, pinned)
+	}
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO main.relay_device_mailbox_broker_budget
+		    (relay_id, generation_id, stream_id, max_records, max_bytes, payload_overhead_bytes, marker_bytes)
+		SELECT ?, ?, ?, ?, ?, ?, ?
+		 WHERE NOT EXISTS (SELECT 1 FROM main.relay_device_mailbox WHERE relay_id = ? AND generation_id = ?)
+		   AND NOT EXISTS (SELECT 1 FROM main.relay_device_mailbox_broker_slots WHERE relay_id = ? AND generation_id = ?)`,
+		scope.RelayID, scope.GenerationID, budget.StreamID, budget.MaxRecords, budget.MaxBytes,
+		budget.PayloadOverheadBytes, budget.MarkerBytes, scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return ErrDeviceMailboxJournal
+	}
+	return err
+}
+
+func verifyDeviceMailboxBrokerReservations(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, budget DeviceMailboxBrokerBudget) error {
+	var invalid bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM main.relay_device_mailbox AS m
+			LEFT JOIN main.relay_device_mailbox_broker_slots AS s
+			   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+			WHERE m.relay_id = ? AND m.generation_id = ?
+			  AND (m.ciphertext_bytes > ? OR s.charged_bytes IS NOT max(m.ciphertext_bytes + ?, ?))
+		) OR EXISTS (
+			SELECT COUNT(*) FROM main.relay_device_mailbox_broker_slots
+			 WHERE relay_id = ? AND generation_id = ?
+			HAVING COUNT(*) > ? OR COALESCE(SUM(charged_bytes), 0) > ? OR MIN(charged_bytes) < ?
+		)`, scope.RelayID, scope.GenerationID, budget.MaxBytes-budget.PayloadOverheadBytes,
+		budget.PayloadOverheadBytes, budget.MarkerBytes,
+		scope.RelayID, scope.GenerationID, budget.MaxRecords, budget.MaxBytes, budget.MarkerBytes).Scan(&invalid)
+	if err == nil && invalid {
+		return ErrDeviceMailboxJournal
+	}
+	return err
+}
+
+func loadDeviceMailboxBrokerBudget(ctx context.Context, tx *sql.Tx, scope FriendCodeScope) (DeviceMailboxBrokerBudget, bool, error) {
+	var budget DeviceMailboxBrokerBudget
+	err := tx.QueryRowContext(ctx, `
+		SELECT stream_id, max_records, max_bytes, payload_overhead_bytes, marker_bytes
+		  FROM main.relay_device_mailbox_broker_budget WHERE relay_id = ? AND generation_id = ?`,
+		scope.RelayID, scope.GenerationID).
+		Scan(&budget.StreamID, &budget.MaxRecords, &budget.MaxBytes, &budget.PayloadOverheadBytes, &budget.MarkerBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return budget, false, nil
+	}
+	if err == nil && !budget.valid(scope) {
+		err = ErrDeviceMailboxJournal
+	}
+	return budget, err == nil, err
+}
+
+func checkDeviceMailboxBrokerBudget(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	configured *DeviceMailboxBrokerBudget, size int64) (DeviceMailboxBrokerBudget, int64, error) {
+	if configured != nil && !configured.valid(scope) {
+		return DeviceMailboxBrokerBudget{}, 0, ErrDeviceEnvelopeUnavailable
+	}
+	pinned, found, err := loadDeviceMailboxBrokerBudget(ctx, tx, scope)
+	if err != nil {
+		return pinned, 0, err
+	}
+	if !found && configured == nil {
+		var orphaned bool
+		err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM main.relay_device_mailbox_broker_slots
+			 WHERE relay_id = ? AND generation_id = ?)`, scope.RelayID, scope.GenerationID).Scan(&orphaned)
+		if err == nil && orphaned {
+			err = ErrDeviceMailboxJournal
+		}
+		return pinned, 0, err
+	}
+	if !found || configured == nil || pinned != *configured {
+		return pinned, 0, ErrDeviceMailboxJournal
+	}
+	if size > pinned.MaxBytes-pinned.PayloadOverheadBytes {
+		return pinned, 0, ErrDeviceMailboxFull
+	}
+	return pinned, max(size+pinned.PayloadOverheadBytes, pinned.MarkerBytes), nil
+}
+
+func deviceMailboxBrokerSlot(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, key DeviceEnvelopeKey) (int64, error) {
+	var charge int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT charged_bytes FROM main.relay_device_mailbox_broker_slots
+		 WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?`,
+		scope.RelayID, scope.GenerationID, key.SenderID, key.SenderDeviceID, key.EnvelopeID).Scan(&charge)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return charge, err
+}
+
+func reserveDeviceMailboxBrokerSlot(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, key DeviceEnvelopeKey,
+	budget DeviceMailboxBrokerBudget, charge int64) error {
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO main.relay_device_mailbox_broker_slots
+		   (relay_id, generation_id, sender_id, sender_device_id, envelope_id, charged_bytes)
+		SELECT ?, ?, ?, ?, ?, ?
+		 WHERE EXISTS (
+		    SELECT COUNT(*) FROM main.relay_device_mailbox_broker_slots WHERE relay_id = ? AND generation_id = ?
+		    HAVING COUNT(*) < ? AND COALESCE(SUM(charged_bytes), 0) <= ?
+		 )`, scope.RelayID, scope.GenerationID, key.SenderID, key.SenderDeviceID, key.EnvelopeID, charge,
+		scope.RelayID, scope.GenerationID, budget.MaxRecords, budget.MaxBytes-charge)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return ErrDeviceMailboxFull
+	}
+	return err
+}

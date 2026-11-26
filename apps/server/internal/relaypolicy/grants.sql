@@ -159,3 +159,25 @@ CREATE TABLE IF NOT EXISTS relay_device_mailbox_released (
 
 CREATE INDEX IF NOT EXISTS relay_device_mailbox_expiry
     ON relay_device_mailbox(relay_id, generation_id, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_broker_budget (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL UNIQUE,
+    max_records INTEGER NOT NULL CHECK (max_records > 0),
+    max_bytes INTEGER NOT NULL CHECK (max_bytes > 0),
+    payload_overhead_bytes INTEGER NOT NULL CHECK (payload_overhead_bytes > 0 AND payload_overhead_bytes < max_bytes),
+    marker_bytes INTEGER NOT NULL CHECK (marker_bytes > 0 AND marker_bytes <= max_bytes),
+    PRIMARY KEY (relay_id, generation_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_broker_slots (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    charged_bytes INTEGER NOT NULL CHECK (charged_bytes > 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id),
+    FOREIGN KEY (relay_id, generation_id) REFERENCES relay_device_mailbox_broker_budget(relay_id, generation_id)
+) STRICT;

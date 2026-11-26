@@ -25,6 +25,39 @@ type relayDeviceMailboxTestBroker struct {
 	confirmations int
 }
 
+func TestRelayDeviceMailboxRefusesIncompleteBrokerBudgetSchema(t *testing.T) {
+	ctx := t.Context()
+	fixture := newRelayRosterTestFixture(t)
+	tx, err := fixture.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, table := range []string{relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable} {
+		if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, "DROP TABLE main."+table); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureRelayDeviceMailbox(ctx, tx); !errors.Is(err, relaypolicy.ErrDeviceMailboxJournal) {
+			t.Fatalf("missing %s in an already installed schema: %v", table, err)
+		}
+		if exists, err := relayResetTableExists(ctx, tx, table); err != nil || exists {
+			t.Fatalf("missing table %s was silently reinstalled: %v, %v", table, exists, err)
+		}
+		if _, err := tx.ExecContext(ctx, "CREATE VIEW main."+table+" AS SELECT 1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureRelayDeviceMailbox(ctx, tx); !errors.Is(err, relaypolicy.ErrDeviceMailboxJournal) {
+			t.Fatalf("accepted view in place of %s: %v", table, err)
+		}
+		if _, err := tx.ExecContext(ctx, "DROP VIEW main."+table); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func (broker *relayDeviceMailboxTestBroker) Delete(_ context.Context, key string, sequence uint64) error {
 	if broker.record == nil || broker.key != key || broker.record.Sequence != sequence {
 		return errors.New("unbound broker delete")

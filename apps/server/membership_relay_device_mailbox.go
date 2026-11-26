@@ -185,9 +185,37 @@ func earlierRelayDeadline(left, right time.Time) time.Time {
 }
 
 func ensureRelayDeviceMailbox(ctx context.Context, tx *sql.Tx) error {
-	present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxReleasedTable)
-	if err != nil || present {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT lower(name), type, strict FROM pragma_table_list
+		 WHERE schema = 'main' AND lower(name) IN (?, ?, ?, ?, ?)`,
+		relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
+		relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable)
+	if err != nil {
 		return err
+	}
+	defer rows.Close()
+	tables := make(map[string]bool, len(relayOptionalMailboxTables))
+	for rows.Next() {
+		var table, kind string
+		var strict bool
+		if err := rows.Scan(&table, &kind, &strict); err != nil {
+			return err
+		}
+		if kind != "table" || !strict {
+			return relaypolicy.ErrDeviceMailboxJournal
+		}
+		tables[table] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	mailbox, ack, released := tables[relayDeviceMailboxTable], tables[relayDeviceMailboxAckTable], tables[relayDeviceMailboxReleasedTable]
+	budget, slots := tables[relayDeviceMailboxBudgetTable], tables[relayDeviceMailboxSlotsTable]
+	if budget != slots || mailbox != ack || released && !mailbox || budget && !released {
+		return relaypolicy.ErrDeviceMailboxJournal
+	}
+	if budget {
+		return nil
 	}
 	return relaypolicy.EnsureSchema(ctx, tx)
 }

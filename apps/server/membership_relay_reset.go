@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -15,9 +16,18 @@ const (
 	relayDeviceMailboxTable         = "relay_device_mailbox"
 	relayDeviceMailboxAckTable      = "relay_device_mailbox_ack"
 	relayDeviceMailboxReleasedTable = "relay_device_mailbox_released"
+	relayDeviceMailboxSlotsTable    = "relay_device_mailbox_broker_slots"
+	relayDeviceMailboxBudgetTable   = "relay_device_mailbox_broker_budget"
 )
 
+var relayOptionalMailboxTables = []string{
+	relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
+	relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable,
+}
+
 var relayResetTables = []string{
+	relayDeviceMailboxSlotsTable,
+	relayDeviceMailboxBudgetTable,
 	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
@@ -33,6 +43,8 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relayDeviceMailboxSlotsTable,
+	relayDeviceMailboxBudgetTable,
 	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
@@ -169,7 +181,7 @@ func requireRelayResetScopeRows(ctx context.Context, tx *sql.Tx, previous relayp
 }
 
 func optionalRelayMailboxTable(table string) bool {
-	return table == relayDeviceMailboxTable || table == relayDeviceMailboxAckTable || table == relayDeviceMailboxReleasedTable
+	return slices.Contains(relayOptionalMailboxTables, table)
 }
 
 func relayResetTableExists(ctx context.Context, tx *sql.Tx, table string) (bool, error) {

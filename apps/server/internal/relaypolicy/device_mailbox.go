@@ -52,7 +52,7 @@ type DeviceMailboxRecord struct {
 
 // ReserveDeviceEnvelope requires an immediate writer transaction. The caller
 // authenticates the devices and scope and supplies an already bounded absolute
-// deadline. Commit the reservation before sending ciphertext to the broker.
+// deadline. Roll back on error and commit before sending ciphertext to the broker.
 func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	limits FriendRequestQueueLimits, envelope DeviceEnvelope) (DeviceMailboxRecord, error) {
 	size := int64(len(envelope.Ciphertext))
@@ -77,6 +77,10 @@ func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 	if err := checkDeviceMailboxGrants(ctx, tx, nowMS, record); err != nil {
 		return DeviceMailboxRecord{}, err
 	}
+	budget, charge, err := checkDeviceMailboxBrokerBudget(ctx, tx, scope, limits.DeviceBrokerBudget, size)
+	if err != nil {
+		return DeviceMailboxRecord{}, err
+	}
 	existing, err := lookupDeviceEnvelope(ctx, tx, scope, DeviceEnvelopeAddress{DeviceEnvelopeKey: envelope.DeviceEnvelopeKey})
 	if err == nil {
 		record.Sequence = existing.Sequence
@@ -87,6 +91,13 @@ func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return DeviceMailboxRecord{}, err
+	}
+	slot, err := deviceMailboxBrokerSlot(ctx, tx, scope, envelope.DeviceEnvelopeKey)
+	if err != nil {
+		return DeviceMailboxRecord{}, err
+	}
+	if slot != 0 {
+		return DeviceMailboxRecord{}, ErrDeviceEnvelopeConflict
 	}
 
 	// Keep expired or unpublished reservations charged until a reconciler can
@@ -117,6 +128,11 @@ func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 	}
 	if inserted != 1 {
 		return DeviceMailboxRecord{}, ErrDeviceMailboxFull
+	}
+	if charge != 0 {
+		if err := reserveDeviceMailboxBrokerSlot(ctx, tx, scope, envelope.DeviceEnvelopeKey, budget, charge); err != nil {
+			return DeviceMailboxRecord{}, err
+		}
 	}
 	return record, nil
 }
@@ -149,20 +165,28 @@ func lookupDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	record := DeviceMailboxRecord{DeviceEnvelopeAddress: DeviceEnvelopeAddress{DeviceEnvelopeKey: address.DeviceEnvelopeKey}}
 	var digest []byte
 	var expiry, sequence int64
+	var validSlot bool
 	err := tx.QueryRowContext(ctx, `
 		SELECT recipient_id, recipient_device_id, sender_grant_id, recipient_grant_id, ciphertext_bytes,
-		       ciphertext_digest, expires_at_ms, COALESCE(broker_sequence, 0)
-		FROM relay_device_mailbox
-		WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?
+		       ciphertext_digest, expires_at_ms, COALESCE(broker_sequence, 0),
+		       CASE WHEN b.stream_id IS NULL THEN s.charged_bytes IS NULL
+		            ELSE ciphertext_bytes <= b.max_bytes - b.payload_overhead_bytes
+		                 AND s.charged_bytes IS max(ciphertext_bytes + b.payload_overhead_bytes, b.marker_bytes)
+		       END
+		FROM main.relay_device_mailbox AS m
+		LEFT JOIN main.relay_device_mailbox_broker_budget AS b USING (relay_id, generation_id)
+		LEFT JOIN main.relay_device_mailbox_broker_slots AS s
+		   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		WHERE m.relay_id = ? AND m.generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?
 		  AND (? = '' OR (recipient_id = ? AND recipient_device_id = ?))`,
 		scope.RelayID, scope.GenerationID, address.SenderID, address.SenderDeviceID, address.EnvelopeID,
 		address.RecipientID, address.RecipientID, address.RecipientDeviceID).Scan(
 		&record.RecipientID, &record.RecipientDeviceID, &record.SenderGrantID, &record.RecipientGrantID,
-		&record.CiphertextBytes, &digest, &expiry, &sequence)
+		&record.CiphertextBytes, &digest, &expiry, &sequence, &validSlot)
 	if err != nil {
 		return DeviceMailboxRecord{}, err
 	}
-	if !record.DeviceEnvelopeAddress.valid() || !validGrantID(record.SenderGrantID) || !validGrantID(record.RecipientGrantID) ||
+	if !validSlot || !record.DeviceEnvelopeAddress.valid() || !validGrantID(record.SenderGrantID) || !validGrantID(record.RecipientGrantID) ||
 		record.CiphertextBytes <= 0 || len(digest) != sha256.Size || expiry <= 0 || sequence < 0 {
 		return DeviceMailboxRecord{}, ErrDeviceMailboxJournal
 	}

@@ -91,6 +91,48 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 	}
 }
 
+func provisionResetTestMailboxBudget(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope) (relaypolicy.DeviceMailboxBrokerBudget, error) {
+	stream, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
+	if err != nil {
+		return relaypolicy.DeviceMailboxBrokerBudget{}, err
+	}
+	budget := relaypolicy.DeviceMailboxBrokerBudget{
+		StreamID: stream, MaxRecords: 4, MaxBytes: 1024, PayloadOverheadBytes: 20, MarkerBytes: 16,
+	}
+	return budget, relaypolicy.ProvisionDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+}
+
+func seedResetTestMailboxBrokerSlot(t *testing.T, fixture relayResetTestFixture, scope relaypolicy.FriendCodeScope) {
+	t.Helper()
+	ctx := t.Context()
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	if _, err := provisionResetTestMailboxBudget(ctx, tx, scope); err != nil {
+		t.Fatal(err)
+	}
+	// A retained broker slot can outlive its mailbox envelope.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_device_mailbox_broker_slots
+		(relay_id, generation_id, sender_id, sender_device_id, envelope_id, charged_bytes)
+		VALUES (?, ?, ?, ?, ?, 40)`, scope.RelayID, scope.GenerationID,
+		strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectRelayResetMailboxBrokerRows(t *testing.T, fixture relayResetTestFixture, budgets, slots int) {
+	t.Helper()
+	var gotBudgets, gotSlots int
+	err := fixture.store.db.QueryRowContext(t.Context(), `SELECT
+		(SELECT count(*) FROM relay_device_mailbox_broker_budget),
+		(SELECT count(*) FROM relay_device_mailbox_broker_slots)`).Scan(&gotBudgets, &gotSlots)
+	if err != nil || gotBudgets != budgets || gotSlots != slots {
+		t.Fatalf("mailbox broker budgets/slots = %d/%d, %v; want %d/%d", gotBudgets, gotSlots, err, budgets, slots)
+	}
+}
+
 func TestRelayResetClearsOnlyOldGenerationAndDoesNotTrustOldDigest(t *testing.T) {
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	community := bootstrapTestServer(t, fixture.store, newTestMemberSigner(1))
@@ -231,6 +273,7 @@ func TestRelayResetPreflightsUnexpectedDeleteActions(t *testing.T) {
 func TestRelayResetRollsBackAllDeletesIfNextGenesisCannotCommit(t *testing.T) {
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
+	seedResetTestMailboxBrokerSlot(t, fixture, fixture.previous.scope)
 	ctx := t.Context()
 	// A synthetic deferred reference fails only when the entire reset commits.
 	if _, err := fixture.store.db.ExecContext(ctx, `CREATE TABLE relay_reset_test_guard (
@@ -244,22 +287,34 @@ func TestRelayResetRollsBackAllDeletesIfNextGenesisCannotCommit(t *testing.T) {
 		t.Fatalf("expected late SQLite foreign key failure, got %v", err)
 	}
 	expectRelayResetMetadata(t, fixture, true)
+	expectRelayResetMailboxBrokerRows(t, fixture, 1, 1)
 	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, old, nil)
 	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)
 }
 
 func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
-	for _, schema := range []string{"current", "pre-mailbox", "case-variant"} {
+	for _, schema := range []string{"current", "pre-mailbox", "pre-broker-budget", "case-variant"} {
 		t.Run(schema, func(t *testing.T) {
 			fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+			community := bootstrapTestServer(t, fixture.store, newTestMemberSigner(1))
 			ctx := t.Context()
 			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
 			if schema == "pre-mailbox" {
-				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE relay_device_mailbox_released; DROP TABLE relay_device_mailbox_ack; DROP TABLE relay_device_mailbox"); err != nil {
+				if _, err := fixture.store.db.ExecContext(ctx, `DROP TABLE relay_device_mailbox_broker_slots;
+					DROP TABLE relay_device_mailbox_broker_budget; DROP TABLE relay_device_mailbox_released;
+					DROP TABLE relay_device_mailbox_ack; DROP TABLE relay_device_mailbox`); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				mutation := func(ctx context.Context, tx *sql.Tx) error {
+					limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64, MaxReservedBytes: 64, MaxReservations: 1}
+					if schema != "pre-broker-budget" {
+						budget, err := provisionResetTestMailboxBudget(ctx, tx, fixture.previous.scope)
+						if err != nil {
+							return err
+						}
+						limits.DeviceBrokerBudget = &budget
+					}
 					policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
 					sender, recipient := strings.Repeat("1", 64), strings.Repeat("2", 64)
 					for _, grant := range []relaypolicy.GrantRequest{
@@ -271,7 +326,7 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 						}
 					}
 					record, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, fixture.previous.scope, fixture.now,
-						relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64, MaxReservedBytes: 64, MaxReservations: 1},
+						limits,
 						relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: relaypolicy.DeviceEnvelopeAddress{
 							DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: sender,
 								SenderDeviceID: strings.Repeat("3", 64), EnvelopeID: strings.Repeat("4", 64)},
@@ -302,6 +357,15 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 				if err := fixture.previous.commitPrepared(ctx, genesis, head, mutation); err != nil {
 					t.Fatal(err)
 				}
+				if schema == "pre-broker-budget" {
+					expectRelayResetMailboxBrokerRows(t, fixture, 0, 0)
+					if _, err := fixture.store.db.ExecContext(ctx, `DROP TABLE relay_device_mailbox_broker_slots;
+						DROP TABLE relay_device_mailbox_broker_budget`); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					expectRelayResetMailboxBrokerRows(t, fixture, 1, 1)
+				}
 			}
 			if schema == "case-variant" {
 				for _, sql := range []string{
@@ -317,10 +381,33 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, fixture.approved, nil)
+			expectRelayResetMailboxBrokerRows(t, fixture, 0, 0)
 			var rows int
 			if err := fixture.store.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM relay_device_mailbox) + (SELECT count(*) FROM relay_device_mailbox_ack) + (SELECT count(*) FROM relay_device_mailbox_released)").Scan(&rows); err != nil || rows != 0 {
 				t.Fatalf("reset retained old mailbox state: %d, %v", rows, err)
 			}
+			tx := fixture.tx(t)
+			defer tx.Rollback()
+			member, err := fixture.store.sessionIdentity(ctx, tx, community.Token)
+			if err != nil || member.ProfileID != community.Access.ProfileID || member.SessionID != community.Access.SessionID {
+				t.Fatalf("mailbox reset changed the Community session: %v", err)
+			}
 		})
 	}
+}
+
+func TestRelayResetRejectsForeignMailboxBrokerScope(t *testing.T) {
+	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
+	seedResetTestMailboxBrokerSlot(t, fixture, fixture.previous.scope)
+	foreign := fixture.previous.scope
+	foreign.GenerationID = strings.Repeat("3", 64)
+	seedResetTestMailboxBrokerSlot(t, fixture, foreign)
+
+	if err := fixture.successor.resetGeneration(t.Context(), fixture.previous.scope, fixture.approved); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("reset with foreign mailbox broker metadata = %v", err)
+	}
+	expectRelayResetMailboxBrokerRows(t, fixture, 2, 2)
+	expectRelayResetMetadata(t, fixture, true)
+	expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.previous, old, nil)
 }

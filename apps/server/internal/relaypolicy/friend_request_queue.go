@@ -14,6 +14,8 @@ var (
 )
 
 type FriendRequestQueueLimits struct {
+	// DeviceBrokerBudget applies only to the device mailbox.
+	DeviceBrokerBudget *DeviceMailboxBrokerBudget
 	// MaxRetainedReservations caps Device Mailbox metadata, including released receipts. Zero uses MaxReservations.
 	MaxRetainedReservations int64
 	MaxEnvelopeBytes        int64
