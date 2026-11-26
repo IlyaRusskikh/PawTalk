@@ -1,0 +1,351 @@
+"""Relay reset orchestration with a real host journal and a fake container worker."""
+
+from contextlib import contextmanager, redirect_stderr
+import io
+import json
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+from pawtalk_manager import cli, controller, release
+from pawtalk_manager.config import save
+
+from manager_relay_authority_test import observation_mac, reset_mac, reset_worker_receipt
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host reset locks are required')
+class RelayResetOperationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.runtime = Mock()
+        self.manager = controller.Controller(self.root, self.runtime)
+        self.manager.directory.mkdir(parents=True)
+        self.authority = self.manager.relay_recovery
+        self.journal = self.manager.directory / 'relay-reset-operation.json'
+        self.previous_relay_id = 'a' * 64
+        self.previous_generation = 'b' * 64
+        self.relay_id = self.previous_relay_id
+        self.generation = 'c' * 64
+        self.args = (self.previous_relay_id, self.previous_generation, self.relay_id, self.generation)
+        self.project = 'pawtalk-' + '1' * 12
+        digest = 'sha256:' + 'd' * 64
+        self.installed = dict(project=self.project, image=release.IMAGE + '@' + digest, volume=self.project,
+                              identity='fictional-room-identity', dataSchema=2, version='1.2.3', managerVersion='1.2.3')
+        self.config = {'fixture': 'settings'}
+        save(self.manager.state_file, self.installed)
+        self.enterContext(patch.object(controller, 'admin', return_value=True))
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 2}, 'windows': {}}))
+        self.enterContext(patch.object(self.manager, 'config', return_value=self.config))
+        old = dict(revision=1, operation='e' * 64, digest='f' * 64)
+        self.authority.provision(self.previous_generation, 2, old)
+        floor = self.read_floor()
+        floor['authority'].update(relayId=self.previous_relay_id, quarantined=True)
+        save(self.authority.path, floor)
+        self.old_floor = floor
+        self.events = []
+        self.plans = []
+        self.bootstraps = []
+        self.actions = []
+        self.running = True
+        self.worker_failed = False
+        self.worker_exited = False
+        self.cleanup_uncertain = False
+        self.daemon_open = False
+        self.runtime.relay_reset_daemon.side_effect = self.daemon_guard
+        self.runtime.relay_reset_plan.side_effect = self.plan
+        self.runtime.relay_reset_room.side_effect = lambda _state, _config: self.running
+        self.runtime.stop.side_effect = self.stop_room
+        self.runtime.assert_no_reset_worker = Mock(side_effect=self.check_worker_cleanup)
+        self.runtime.run_relay_reset_worker.side_effect = self.run_worker
+        self.runtime.start.side_effect = self.start_room
+        self.runtime.healthy.return_value = self.installed['identity']
+
+    def read_floor(self):
+        return json.loads(self.authority.path.read_text(encoding='utf-8'))
+
+    @contextmanager
+    def daemon_guard(self):
+        self.assertFalse(self.daemon_open)
+        self.daemon_open = True
+        try:
+            yield
+        finally:
+            self.daemon_open = False
+
+    def plan(self, state, relay_id, generation, operation):
+        self.assertEqual((state, relay_id, generation), (self.installed, self.relay_id, self.generation))
+        self.assertIsNotNone(re.fullmatch(r'[a-f0-9]{64}', operation))
+        self.plans.append(operation)
+        return json.dumps(dict(revision=1, operation=operation, digest='9' * 64), separators=(',', ':')).encode()
+
+    def stop_room(self, state, config):
+        self.assertEqual((state, config), (self.installed, self.config))
+        journal = json.loads(self.journal.read_text(encoding='utf-8'))
+        self.assertEqual((journal['project'], journal['previousRelayId'], journal['previousGeneration'],
+                          journal['relayId'], journal['generation'], journal['head']['operation'], journal['resume']),
+                         (self.project, *self.args, self.plans[0], True))
+        self.events.append('stop')
+        self.running = False
+
+    def check_worker_cleanup(self, state):
+        self.assertEqual(state, self.installed)
+        self.events.append('check-worker')
+        if self.worker_exited and self.cleanup_uncertain:
+            raise RuntimeError('fixture cannot confirm worker cleanup')
+
+    def start_room(self, state, config):
+        self.assertEqual((state, config), (self.installed, self.config))
+        self.assertTrue(self.daemon_open)
+        self.assert_lifetime_leases_held()
+        self.events.append('start')
+        self.running = True
+
+    def assert_lifetime_leases_held(self):
+        for path in (self.authority.reset_lock_file, self.manager.directory / 'relay-supervisor.lock'):
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with controller.lock(path, timeout=0):
+                    self.fail(f'{path.name} released before worker cleanup and room resume')
+
+    def assert_worker_leases(self):
+        self.assert_lifetime_leases_held()
+        # The narrow authority lock must be available while the worker pipe
+        # is open, because the Manager drives several authority transactions.
+        with controller.lock(self.authority.lock_file, timeout=0):
+            pass
+
+    def run_worker(self, state, bootstrap, drive):
+        self.events.append('worker-enter')
+        self.assertEqual(state, self.installed)
+        self.assertTrue(self.daemon_open)
+        self.assertFalse(self.running)
+        self.assertTrue(self.journal.is_file())
+        self.assert_worker_leases()
+        if isinstance(bootstrap, bytes):
+            bootstrap = json.loads(bootstrap)
+        binding, head = bootstrap['binding'], bootstrap['head']
+        prior = (bootstrap['previousRelayId'], bootstrap['previousGeneration'])
+        self.assertEqual(prior, self.args[:2])
+        self.assertEqual((binding['project'], binding['relayId'], binding['generation']),
+                         (self.project, self.relay_id, self.generation))
+        self.assertEqual(head['operation'], self.plans[0])
+        self.assertNotIn(bootstrap['key'].encode(), self.journal.read_bytes())
+        self.bootstraps.append(head.copy())
+        if self.worker_failed:
+            raise OSError('fixture worker failed before sending isolation')
+
+        nonce, secret = bootstrap['nonce'], bytes.fromhex(bootstrap['key'])
+        now = time.time_ns() // 1_000_000
+        base = dict(binding, head=head, issuedAtMs=now, expiresAtMs=now + 5000)
+        isolated = reset_worker_receipt(secret, 'isolated', binding, nonce, *prior, head)
+        complete = reset_worker_receipt(secret, 'complete', binding, nonce, *prior, head)
+        current = self.read_floor()['authority']
+        if current['generation'] == self.generation:
+            observation = dict(base, nonce='4' * 64)
+            observation['mac'] = observation_mac(secret, 'request', observation)
+            commands = [{'operation': 'observe', 'request': observation}]
+        else:
+            commands = []
+            for index, action in enumerate(('authorize', 'finalize'), start=1):
+                request = dict(base, action=action, previousRelayId=prior[0], previousGeneration=prior[1],
+                               nonce=str(index) * 64)
+                request['mac'] = reset_mac(secret, 'request', request)
+                commands.append({'operation': 'reset', 'request': request})
+        frames = iter([isolated, *commands, complete])
+        replies = []
+
+        def read_frame():
+            self.assert_worker_leases()
+            frame = next(frames, None)
+            if frame and frame['operation'] in ('reset', 'observe'):
+                self.actions.append(frame['request'].get('action', 'observe'))
+            return frame
+
+        def write_frame(frame):
+            self.assert_worker_leases()
+            replies.append(frame)
+
+        drive(read_frame, write_frame)
+        self.assertEqual(replies[0], {'ready': True})
+        self.assertEqual(len(replies), 1 + len(commands))
+        self.assertTrue(all(set(reply) == {'mac'} for reply in replies[1:]))
+        self.assert_worker_leases()
+        self.events.append('worker-exit')
+        self.worker_exited = True
+
+    def test_success_restarts_only_after_worker_exit_and_confirmed_cleanup(self):
+        self.manager.reset_relay_authority(*self.args)
+        self.assertFalse(self.daemon_open)
+        self.assertEqual(self.actions, ['authorize', 'finalize'])
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.read_floor()['authority'], {'relayId': self.relay_id, 'generation': self.generation,
+                                                          'committed': self.bootstraps[0], 'pending': None})
+        worker_exit = self.events.index('worker-exit')
+        self.assertIn('check-worker', self.events[worker_exit + 1:self.events.index('start')])
+        self.runtime.stop.assert_called_once_with(self.installed, self.config)
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
+        for path in (self.authority.reset_lock_file, self.manager.directory / 'relay-supervisor.lock'):
+            with controller.lock(path, timeout=0):
+                pass
+
+    def test_cleanup_uncertainty_does_not_restart_and_retry_only_observes(self):
+        self.cleanup_uncertain = True
+        with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertTrue(self.journal.is_file())
+        self.assertFalse(self.running)
+        self.runtime.start.assert_not_called()
+        self.runtime.healthy.assert_not_called()
+        self.assertEqual(self.read_floor()['authority']['generation'], self.generation)
+        with self.assertRaisesRegex(ValueError, 'pending Relay generation reset'):
+            self.manager.registered_relay_id()
+        self.cleanup_uncertain = False
+        self.worker_exited = False
+        self.manager.reset_relay_authority(*self.args)
+        self.assertEqual(self.actions, ['authorize', 'finalize', 'observe'])
+        self.assertEqual(self.bootstraps[0], self.bootstraps[1])
+        self.assertEqual(len(set(self.plans)), 1)
+        self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, self.bootstraps[0])
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.assertFalse(self.journal.exists())
+
+    def test_worker_failure_retains_exact_retry_and_rejects_other_intent(self):
+        self.worker_failed = True
+        with self.assertRaisesRegex(OSError, 'worker failed before sending isolation'):
+            self.manager.reset_relay_authority(*self.args)
+        previous_journal = self.journal.read_bytes()
+        self.assertFalse(json.loads(previous_journal)['resume'])
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
+        self.assertTrue(self.running)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.manager.reset_relay_authority(*self.args[:3], '7' * 64)
+        self.assertEqual(self.journal.read_bytes(), previous_journal)
+        self.runtime.run_relay_reset_worker.assert_called_once()
+        self.worker_failed = False
+        self.manager.reset_relay_authority(*self.args)
+        self.assertEqual(self.bootstraps[0], self.bootstraps[1])
+        self.assertEqual(len(set(self.plans)), 1)
+        self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, self.bootstraps[0])
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.runtime.stop.call_count, 2)
+        self.assertEqual(self.runtime.start.call_count, 2)
+
+    def test_stop_failure_after_stopping_still_restores_community(self):
+        def stop_then_fail(state, config):
+            self.stop_room(state, config)
+            raise OSError('fixture stop reported failure after stopping')
+
+        self.runtime.stop.side_effect = stop_then_fail
+        with self.assertRaisesRegex(OSError, 'fixture stop reported failure'):
+            self.manager.reset_relay_authority(*self.args)
+        self.assertTrue(self.running)
+        self.runtime.run_relay_reset_worker.assert_not_called()
+        self.runtime.start.assert_called_once_with(self.installed, self.config)
+        self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
+        self.assertEqual(self.read_floor(), self.old_floor)
+        journal = json.loads(self.journal.read_text(encoding='utf-8'))
+        self.assertEqual(journal['head']['operation'], self.plans[0])
+        self.assertFalse(journal['resume'])
+
+    def test_restore_waits_for_stranded_worker_and_invalidates_exact_retry_before_import(self):
+        self.cleanup_uncertain = True
+        with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
+            self.manager.reset_relay_authority(*self.args)
+        snapshot = {'state': self.installed}
+        archive = self.root / 'fixture-backup'
+
+        def check_import(meta, source, *, resume):
+            self.assertEqual((meta, source, resume), (snapshot, archive, True))
+            self.assertFalse(self.journal.exists())
+            self.assertTrue(self.read_floor()['authority']['quarantined'])
+            return self.installed
+
+        with patch.object(self.manager, '_import_snapshot', side_effect=check_import) as import_snapshot:
+            with controller.lock(self.authority.lock_file, timeout=0):
+                with self.assertRaisesRegex(RuntimeError, 'cannot confirm worker cleanup'):
+                    self.manager._restore_snapshot(snapshot, archive, resume=True)
+                self.assertTrue(self.journal.is_file())
+                self.assertEqual(self.read_floor()['authority']['generation'], self.generation)
+                import_snapshot.assert_not_called()
+                self.cleanup_uncertain = False
+                self.assertEqual(self.manager._restore_snapshot(snapshot, archive, resume=True), self.installed)
+            import_snapshot.assert_called_once()
+
+    def test_wrong_previous_scope_does_not_stop_or_start_room(self):
+        for args in (('7' * 64, *self.args[1:]), (self.previous_relay_id, '7' * 64, *self.args[2:])):
+            with self.subTest(args=args), self.assertRaises((ValueError, RuntimeError)):
+                self.manager.reset_relay_authority(*args)
+        self.runtime.stop.assert_not_called()
+        self.runtime.start.assert_not_called()
+        self.runtime.run_relay_reset_worker.assert_not_called()
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.assertFalse(self.journal.exists())
+
+    def test_stopped_room_remains_stopped_after_successful_reset(self):
+        self.running = False
+        self.manager.reset_relay_authority(*self.args)
+        self.assertFalse(self.journal.exists())
+        self.runtime.stop.assert_not_called()
+        self.runtime.start.assert_not_called()
+        self.runtime.healthy.assert_not_called()
+
+    def test_reset_requires_an_installed_room(self):
+        self.manager.state_file.unlink()
+        with self.assertRaisesRegex(ValueError, 'installed room'):
+            self.manager.reset_relay_authority(*self.args)
+        self.runtime.relay_reset_plan.assert_not_called()
+        self.runtime.stop.assert_not_called()
+        self.runtime.run_relay_reset_worker.assert_not_called()
+        self.runtime.start.assert_not_called()
+        self.assertFalse(self.journal.exists())
+
+
+class RelayResetCLITests(unittest.TestCase):
+    options = ('--previous-relay-id', 'a' * 64, '--previous-generation', 'b' * 64,
+               '--relay-id', 'a' * 64, '--generation', 'c' * 64)
+
+    def test_reset_parser_requires_both_scopes_and_confirmation(self):
+        args = cli.arguments(['relay-authority', 'reset', *self.options, '--yes'])
+        self.assertEqual((args.action, args.previous_relay_id, args.previous_generation, args.relay_id, args.generation),
+                         ('reset', *self.options[1::2]))
+        self.assertTrue(args.yes)
+        for rest in (self.options, (*self.options[:-2], '--yes'), (*self.options, '--yes', '--worker', '/tmp/override')):
+            with self.subTest(rest=rest), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.arguments(['relay-authority', 'reset', *rest])
+
+    def test_reset_dispatch_requires_local_linux_root_and_never_calls_systemd(self):
+        args = cli.arguments(['--root', '/', 'relay-authority', 'reset', *self.options, '--yes'])
+        target = SimpleNamespace(root=Path('/'), reset_relay_authority=Mock())
+        for platform, is_admin, root in (('win32', True, '/'), ('linux', False, '/'), ('linux', True, '/elsewhere')):
+            with (
+                self.subTest(platform=platform, is_admin=is_admin, root=root),
+                patch.object(cli.sys, 'platform', platform), patch.object(cli, 'WINDOWS', platform == 'win32'),
+                patch.object(cli, 'admin', return_value=is_admin), patch.object(cli, 'run') as run,
+            ):
+                target.root = Path(root)
+                with self.assertRaises(ValueError):
+                    cli.relay_authority_command(target, args)
+                target.reset_relay_authority.assert_not_called()
+                run.assert_not_called()
+        target.root = Path('/')
+        with (patch.object(cli.sys, 'platform', 'linux'), patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, 'admin', return_value=True), patch.object(cli, 'run') as run,
+              patch.object(cli, 'atomic') as atomic):
+            self.assertEqual(cli.relay_authority_command(target, args), 0)
+            run.assert_not_called()
+            atomic.assert_not_called()
+        target.reset_relay_authority.assert_called_once_with(*self.options[1::2])
+
+
+if __name__ == '__main__':
+    unittest.main()

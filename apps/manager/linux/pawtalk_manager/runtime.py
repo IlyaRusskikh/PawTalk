@@ -9,13 +9,15 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from .release import (DIGEST, IMAGE, read_relay_recovery_floor, require_compatible_relay_server,
+from .release import (DIGEST, IMAGE, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
                       require_relay_recovery_artifact)
 
 
-def run(args, *, input=None, stdin=None, timeout=180, output=None):
-    result = subprocess.run(args,input=input,stdin=stdin,stdout=output or subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+def run(args, *, input=None, stdin=None, timeout=180, output=None, env=None):
+    options = {} if env is None else {'env': env}
+    result = subprocess.run(args,input=input,stdin=stdin,stdout=output or subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,**options)
     if result.returncode:
         # Docker output can include room credentials/config; keep it out of ordinary logs.
         raise RuntimeError(f'{args[0]} {args[1]} failed (exit {result.returncode}); run pawtalkctl doctor')
@@ -37,6 +39,133 @@ _RELAY_BINDING_PATTERNS = {
     'project': r'pawtalk-[a-f0-9]{12}', 'relayId': r'[a-f0-9]{64}',
     'generation': r'[a-f0-9]{64}', 'runtimeId': r'[a-f0-9]{32}',
 }
+_RELAY_RESET_LINE_LIMIT = 4096
+_RELAY_RESET_TIMEOUT = 45
+_RELAY_RESET_DOCKER_TIMEOUT = 15
+_RELAY_LOCAL_HOST = 'unix:///var/run/docker.sock'
+_RELAY_DOCKER_SCOPE = ContextVar('pawtalk_relay_local_docker', default=False)
+_RELAY_RESET_OPERATION_LABEL = 'io.pawtalk.relay-reset-operation'
+
+
+def _docker_cli_env():
+    return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': os.environ.get('HOME', '/root')}
+
+
+def _docker_args(*args):
+    prefix = ['docker', '--host', _RELAY_LOCAL_HOST] if _RELAY_DOCKER_SCOPE.get() else ['docker']
+    return [*prefix, *args]
+
+
+def _docker_run(*args, **options):
+    if _RELAY_DOCKER_SCOPE.get():
+        options['env'] = _docker_cli_env()
+    return run(_docker_args(*args), **options)
+
+
+def _relay_reset_hex(value):
+    return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) is not None
+
+
+def _canonical_relay_reset_bootstrap(state, bootstrap):
+    keys = {'binding', 'previousRelayId', 'previousGeneration', 'head', 'nonce', 'key'}
+    if type(bootstrap) is not dict or bootstrap.keys() != keys:
+        raise ValueError('Invalid Relay reset worker bootstrap')
+    binding, head = bootstrap['binding'], bootstrap['head']
+    if (type(binding) is not dict or binding.keys() != _RELAY_BINDING_PATTERNS.keys()
+            or any(not isinstance(binding[field], str) or not re.fullmatch(pattern, binding[field])
+                   for field, pattern in _RELAY_BINDING_PATTERNS.items())
+            or binding['project'] != state['project'] or binding['generation'] == bootstrap['previousGeneration']
+            or type(head) is not dict or head.keys() != {'revision', 'operation', 'digest'}
+            or type(head['revision']) is not int or head['revision'] != 1
+            or not all(_relay_reset_hex(value) for value in (bootstrap['previousRelayId'], bootstrap['previousGeneration'],
+                                                             head['operation'], head['digest'], bootstrap['nonce'], bootstrap['key']))
+            or bootstrap['key'] == '0' * 64):
+        raise ValueError('Invalid Relay reset worker bootstrap')
+    return {'binding': {key: binding[key] for key in _RELAY_BINDING_PATTERNS},
+            'previousRelayId': bootstrap['previousRelayId'], 'previousGeneration': bootstrap['previousGeneration'],
+            'head': {'revision': head['revision'], 'operation': head['operation'], 'digest': head['digest']},
+            'nonce': bootstrap['nonce'], 'key': bootstrap['key']}
+
+
+def _unique_relay_reset_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('Duplicate Relay reset worker JSON key')
+    return value
+
+
+def _reject_relay_reset_constant(_value):
+    raise ValueError('Invalid Relay reset worker JSON constant')
+
+
+class _RelayResetPipe:
+    def __init__(self, process, deadline):
+        self.input = process.stdin.fileno()
+        self.output = process.stdout.fileno()
+        self.deadline = deadline
+        self.received = bytearray()
+        self.eof = False
+        os.set_blocking(self.input, False)
+        os.set_blocking(self.output, False)
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Relay reset worker timed out')
+        return remaining
+
+    def _wait(self, fd, event):
+        watcher = select.poll()
+        watcher.register(fd, event)
+        if not watcher.poll(int(self.remaining() * 1000) + 1):
+            raise TimeoutError('Relay reset worker timed out')
+
+    def read_frame(self):
+        self.remaining()
+        while not self.eof:
+            newline = self.received.find(b'\n')
+            if newline >= 0:
+                line = self.received[:newline]
+                del self.received[:newline + 1]
+                value = json.loads(line.decode('utf-8'), object_pairs_hook=_unique_relay_reset_object,
+                                   parse_constant=_reject_relay_reset_constant)
+                if type(value) is not dict:
+                    raise ValueError('Invalid Relay reset worker frame')
+                return value
+            space = _RELAY_RESET_LINE_LIMIT - len(self.received)
+            if space == 0:
+                raise ValueError('Oversized Relay reset worker frame')
+            self.remaining()
+            try:
+                chunk = os.read(self.output, space)
+            except BlockingIOError:
+                self._wait(self.output, select.POLLIN)
+                continue
+            if chunk:
+                self.received.extend(chunk)
+            elif self.received:
+                raise ValueError('Truncated Relay reset worker frame')
+            else:
+                self.eof = True
+        return None
+
+    def write_frame(self, value):
+        if type(value) is not dict:
+            raise ValueError('Invalid Relay reset worker response')
+        payload = json.dumps(value, separators=(',', ':'), allow_nan=False).encode('utf-8') + b'\n'
+        if len(payload) > _RELAY_RESET_LINE_LIMIT:
+            raise ValueError('Oversized Relay reset worker response')
+        pending = memoryview(payload)
+        while pending:
+            self.remaining()
+            try:
+                written = os.write(self.input, pending)
+            except BlockingIOError:
+                self._wait(self.input, select.POLLOUT)
+                continue
+            if written <= 0:
+                raise OSError('Unable to write Relay reset worker frame')
+            pending = pending[written:]
 
 
 def _relay_runtime_directory(run_directory):
@@ -162,7 +291,7 @@ class Runtime:
 
     def command(self, state, config, *args):
         container = self.container(state, config)['Id']
-        return run(['docker', 'exec', container, '/pawtalk', 'serve', *args])
+        return _docker_run('exec', container, '/pawtalk', 'serve', *args)
 
     def relay_genesis_plan(self, state, config, relay_id, generation, operation):
         """Read the genesis plan from the exact qualified running Server container."""
@@ -188,6 +317,231 @@ class Runtime:
                 or len(data) != 1 or data[0].get('Type') != 'volume' or data[0].get('Name') != state['volume']):
             raise ValueError('Running Server does not match the qualified managed image and volume')
         return run(['docker', 'exec', container_id, '/pawtalk', 'serve', 'relay-genesis-plan', relay_id, generation, operation])
+
+    def _relay_reset_image(self, state):
+        if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
+            raise ValueError('Relay reset requires the local host Manager')
+        image = self.pinned_image(state)
+        installed = read_relay_installation(self.control)
+        floor = read_relay_recovery_floor(self.control)
+        if (installed is None or any(installed.get(key) != state[key] for key in ('project', 'volume', 'image'))
+                or floor is None or floor['schema'] != 2):
+            raise ValueError('Missing qualified installed Relay Server')
+        require_relay_recovery_artifact(floor, state, windows=False)
+        return image, floor['authority']
+
+    @contextmanager
+    def relay_reset_daemon(self):
+        """Keep every operation in a Relay reset on the verified local Docker daemon."""
+        if _RELAY_DOCKER_SCOPE.get():
+            yield
+            return
+        try:
+            endpoint = run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'],
+                           env=_docker_cli_env(), timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
+            raise ValueError('Unable to verify the local Docker daemon for Relay') from None
+        if endpoint not in (_RELAY_LOCAL_HOST, 'unix:///run/docker.sock'):
+            raise ValueError('Relay requires the local Docker daemon')
+        token = _RELAY_DOCKER_SCOPE.set(True)
+        try:
+            yield
+        finally:
+            _RELAY_DOCKER_SCOPE.reset(token)
+
+    def relay_reset_plan(self, state, relay_id, generation, operation):
+        """Derive a pristine Relay head without attaching the managed room volume."""
+        image, _ = self._relay_reset_image(state)
+        if not all(_relay_reset_hex(value) for value in (relay_id, generation, operation)):
+            raise ValueError('Invalid Relay reset plan scope')
+        args = ['run', '--rm', *self._relay_reset_container_options(), image,
+                'serve', 'relay-genesis-plan', relay_id, generation, operation]
+        with self.relay_reset_daemon():
+            try:
+                plan = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                raise RuntimeError('Unable to read the Relay reset plan') from None
+        if not 1 <= len(plan) <= _RELAY_RESET_LINE_LIMIT:
+            raise ValueError('Invalid Relay reset plan response')
+        return plan
+
+    @staticmethod
+    def _relay_reset_container_options():
+        return ['--pull=never', '--network', 'none', '--read-only', '--user', f'{_RELAY_SERVER_ID}:{_RELAY_SERVER_ID}',
+                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--log-driver', 'none', '--entrypoint', '/pawtalk']
+
+    def relay_reset_room(self, state, config):
+        """Identify the exact running room before an offline reset."""
+        image, _ = self._relay_reset_image(state)
+        with self.relay_reset_daemon():
+            return self._inspect_relay_reset_room(state, config, image)
+
+    def _inspect_relay_reset_room(self, state, config, image):
+        matches = self.compose(state, config, 'ps', '-a', '-q', 'server').decode().split()
+        if not matches:
+            return False
+        if len(matches) != 1 or not re.fullmatch(r'[a-f0-9]{12,64}', matches[0]):
+            raise ValueError('Expected exactly one managed Relay reset room')
+        info = self.container(state, config)
+        container_id, current = info.get('Id'), info.get('State') or {}
+        if (not _relay_reset_hex(container_id) or not container_id.startswith(matches[0])
+                or current.get('Restarting') is not False or current.get('Paused') is not False):
+            raise ValueError('Managed Relay reset room is changing state')
+        if current.get('Running') is False and current.get('Status') in ('created', 'exited') and current.get('Pid') == 0:
+            return False
+        if current.get('Running') is not True or current.get('Status') != 'running':
+            raise ValueError('Managed Relay reset room is changing state')
+        image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image,
+                               timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode().strip()
+        data = [entry for entry in info.get('Mounts') or [] if entry.get('Destination') == '/data']
+        if (not DIGEST.fullmatch(image_id) or info.get('Image') != image_id or len(data) != 1
+                or data[0].get('Type') != 'volume' or data[0].get('Name') != state['volume']):
+            raise ValueError('Running Relay reset room differs from the qualified image or managed volume')
+        self.check_volume(state)
+        return True
+
+    def _relay_reset_worker_ids(self, state):
+        self.names(state)
+        name = state['project'] + '-relay-reset'
+        return _docker_run('ps', '--all', '--quiet', '--no-trunc', '--filter', f'name=^/{name}$',
+                           timeout=_RELAY_RESET_DOCKER_TIMEOUT).split()
+
+    def assert_no_reset_worker(self, state):
+        with self.relay_reset_daemon():
+            if self._relay_reset_worker_ids(state):
+                raise ValueError('A Relay reset worker still exists for this managed room')
+
+    def recover_relay_reset_worker(self, state, head):
+        """Remove a stranded worker for the exact journal entry validated by the host."""
+        image, _ = self._relay_reset_image(state)
+        if (type(head) is not dict or head.keys() != {'revision', 'operation', 'digest'}
+                or type(head['revision']) is not int or head['revision'] != 1
+                or not _relay_reset_hex(head['operation']) or not _relay_reset_hex(head['digest'])):
+            raise ValueError('Invalid journaled Relay reset head')
+        with self.relay_reset_daemon():
+            ids = self._relay_reset_worker_ids(state)
+            if not ids:
+                return False
+            try:
+                if len(ids) != 1:
+                    raise ValueError
+                container_id = ids[0].decode('ascii')
+                if not _relay_reset_hex(container_id):
+                    raise ValueError
+                image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image,
+                                       timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
+                infos = json.loads(_docker_run('inspect', container_id, timeout=_RELAY_RESET_DOCKER_TIMEOUT),
+                                   object_pairs_hook=_unique_relay_reset_object)
+                if not DIGEST.fullmatch(image_id) or type(infos) is not list or len(infos) != 1:
+                    raise ValueError
+                self._require_journaled_reset_worker(infos[0], state, head['operation'], container_id, image_id)
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+                raise ValueError('Unable to verify the journaled Relay reset worker') from None
+            self._remove_relay_reset_worker(container_id)
+            return True
+
+    @staticmethod
+    def _require_journaled_reset_worker(info, state, operation, container_id, image_id):
+        config, host = info.get('Config') or {}, info.get('HostConfig') or {}
+        labels, mounts = config.get('Labels') or {}, info.get('Mounts') or []
+        specified = host.get('Mounts') or []
+        command = ['serve', 'relay-reset-worker']
+        if (info.get('Id') != container_id or info.get('Name') != '/' + state['project'] + '-relay-reset'
+                or info.get('Image') != image_id or info.get('Path') != '/pawtalk' or info.get('Args') != command
+                or labels.get('io.pawtalk.project') != state['project'] or labels.get(_RELAY_RESET_OPERATION_LABEL) != operation
+                or config.get('Entrypoint') != ['/pawtalk'] or config.get('Cmd') != command
+                or config.get('User') != f'{_RELAY_SERVER_ID}:{_RELAY_SERVER_ID}' or config.get('Tty') is not False
+                or config.get('OpenStdin') is not True or config.get('StdinOnce') is not True
+                or host.get('NetworkMode') != 'none' or host.get('ReadonlyRootfs') is not True
+                or host.get('Privileged') is not False or host.get('Init') not in (None, False)
+                or host.get('PidMode') != '' or host.get('UsernsMode') != ''
+                or host.get('CapDrop') != ['ALL'] or host.get('CapAdd')
+                or host.get('SecurityOpt') != ['no-new-privileges:true']
+                or (host.get('LogConfig') or {}).get('Type') != 'none'
+                or (host.get('RestartPolicy') or {}).get('Name') != 'no'
+                or host.get('Binds') or host.get('Tmpfs') or len(specified) != 1 or len(mounts) != 1):
+            raise ValueError('Unrecognized Relay reset worker container')
+        mount, requested = mounts[0], specified[0]
+        if (mount.get('Type') != 'volume' or mount.get('Name') != state['volume']
+                or mount.get('Destination') != '/data' or mount.get('RW') is not True
+                or requested.get('Type') != 'volume' or requested.get('Source') != state['volume']
+                or requested.get('Target') != '/data' or requested.get('ReadOnly', False) is not False
+                or (requested.get('VolumeOptions') or {}).get('NoCopy') is not True):
+            raise ValueError('Unrecognized Relay reset worker volume')
+
+    def _require_relay_reset_volume_offline(self, state):
+        self.check_volume(state)
+        if _docker_run('ps', '--quiet', '--no-trunc', '--filter', 'volume=' + state['volume'],
+                       timeout=_RELAY_RESET_DOCKER_TIMEOUT).strip():
+            raise ValueError('Managed Relay data volume is in use')
+
+    def run_relay_reset_worker(self, state, bootstrap, drive):
+        """Run one offline Docker helper and remove only its returned container ID."""
+        image, authority = self._relay_reset_image(state)
+        bootstrap = _canonical_relay_reset_bootstrap(state, bootstrap)
+        binding = bootstrap['binding']
+        quarantined = (authority.get('quarantined') is True and authority.get('relayId') == bootstrap['previousRelayId']
+                       and authority.get('generation') == bootstrap['previousGeneration'])
+        if quarantined and 'reset' in authority:
+            target = {'relayId': binding['relayId'], 'generation': binding['generation'], 'head': bootstrap['head']}
+            quarantined = authority['reset'] in (dict(target, phase='ready'), dict(target, phase='issued'))
+        clean = (authority == {'relayId': binding['relayId'], 'generation': binding['generation'],
+                               'committed': bootstrap['head'], 'pending': None}
+                 and type(authority['committed']['revision']) is int)
+        if not quarantined and not clean:
+            raise ValueError('Relay reset worker does not match an isolated or already finalized host scope')
+        with self.relay_reset_daemon():
+            self.assert_no_reset_worker(state)
+            self._require_relay_reset_volume_offline(state)
+            name = state['project'] + '-relay-reset'
+            mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
+            operation = bootstrap['head']['operation']
+            args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
+                    '--label', _RELAY_RESET_OPERATION_LABEL + '=' + operation,
+                    '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount, image, 'serve', 'relay-reset-worker']
+            try:
+                container_id = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
+            except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
+                raise RuntimeError('Unable to identify the created Relay reset worker') from None
+            if not _relay_reset_hex(container_id):
+                raise RuntimeError('Unable to identify the created Relay reset worker')
+            try:
+                self._require_relay_reset_volume_offline(state)
+                self._drive_relay_reset_worker(container_id, bootstrap, drive)
+            finally:
+                self._remove_relay_reset_worker(container_id)
+
+    @staticmethod
+    def _remove_relay_reset_worker(container_id):
+        try:
+            _docker_run('rm', '-f', container_id, timeout=_RELAY_RESET_DOCKER_TIMEOUT)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            raise RuntimeError('Unable to remove the exact Relay reset worker') from None
+
+    @staticmethod
+    def _drive_relay_reset_worker(container_id, bootstrap, drive):
+        deadline = time.monotonic() + _RELAY_RESET_TIMEOUT
+        try:
+            child = subprocess.Popen(_docker_args('start', '-a', '-i', container_id), stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=_docker_cli_env())
+            try:
+                pipe = _RelayResetPipe(child, deadline)
+                pipe.write_frame(bootstrap)
+                drive(pipe.read_frame, pipe.write_frame)
+                child.stdin.close()
+                if pipe.read_frame() is not None or child.wait(timeout=pipe.remaining()) != 0:
+                    raise ValueError('Relay reset worker did not finish its exchange')
+            finally:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=3)
+                finally:
+                    child.stdin.close()
+                    child.stdout.close()
+        except Exception:
+            # Callback or Docker failures can contain private pipe contents.
+            raise RuntimeError('Relay reset worker exchange failed') from None
 
     def migration_command(self,state,config,*args,archive=None):
         self.check_volume(state)
@@ -219,17 +573,25 @@ class Runtime:
         image = self.pinned_image(state)
         if self.control is not None and args[0] in ('up', 'start', 'restart'):
             fenced = require_compatible_relay_server(self.control, state, windows=False)
+            if fenced:
+                if not _RELAY_DOCKER_SCOPE.get():
+                    with self.relay_reset_daemon():
+                        return self.compose(state, config, *args, _override=_override)
+                self.assert_no_reset_worker(state)
             if fenced and args[0] != 'up':
                 # Compose starts or restarts an existing container regardless
                 # of the digest selected in the desired room configuration.
                 installed = self.container(state, config).get('Image')
-                expected = run(['docker','image','inspect','--format','{{.Id}}',image]).decode().strip()
+                expected = _docker_run('image', 'inspect', '--format', '{{.Id}}', image).decode().strip()
                 if not DIGEST.fullmatch(expected) or installed != expected:
                     raise ValueError('Existing Server container does not match the qualified image')
         # Config travels only through the child environment; never execute/source it.
         env = {'PATH':os.environ.get('PATH','/usr/bin:/bin'), 'HOME':os.environ.get('HOME','/root'),
                **config,'PAWTALK_IMAGE':image,'PAWTALK_DATA_VOLUME':state['volume']}
-        command = ['docker','compose','--project-name',state['project'],'--file',str(self.template)]
+        if _RELAY_DOCKER_SCOPE.get():
+            env = {key: value for key, value in env.items() if not key.startswith('DOCKER_')}
+            env.update(_docker_cli_env())
+        command = _docker_args('compose', '--project-name', state['project'], '--file', str(self.template))
         options = {'env': env, 'capture_output': True, 'timeout': 180}
         if _override is not None:
             command.extend(('--file', '-'))
@@ -256,7 +618,7 @@ class Runtime:
         ids = self.compose(state,config,'ps','-a','-q','server').decode().split()
         if len(ids) != 1 or not re.fullmatch(r'[a-f0-9]{12,64}',ids[0]):
             raise ValueError('Expected exactly one managed room container')
-        info = json.loads(run(['docker','inspect',ids[0]]))[0]
+        info = json.loads(_docker_run('inspect', ids[0]))[0]
         labels = info['Config'].get('Labels',{})
         if labels.get('io.pawtalk.managed') != 'compose-v1' or labels.get('com.docker.compose.project') != state['project']:
             raise ValueError('Container ownership mismatch')
@@ -270,22 +632,23 @@ class Runtime:
         run_directory = Path(run_directory)
         if not run_directory.is_absolute() or not require_compatible_relay_server(self.control, state, windows=False):
             raise ValueError('Missing verified Relay Compose launch')
-        image = self.pinned_image(state)
-        image_id = run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image]).decode().strip()
-        if not DIGEST.fullmatch(image_id):
-            raise ValueError('Unverified Relay Server image')
-        epoch = _relay_compose_epoch(self.container(state, config), image_id, run_directory)
-        container_id, pid, _ = epoch
-        process = RelayRuntimeProcess(pid)
-        try:
-            process.require_live()
-            _require_relay_compose_process(pid, container_id)
-            if _relay_compose_epoch(self.container(state, config), image_id, run_directory) != epoch:
-                raise ValueError('Relay Server process changed during attachment')
-            process.require_live()
-            yield process
-        finally:
-            process.close()
+        with self.relay_reset_daemon():
+            image = self.pinned_image(state)
+            image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image).decode().strip()
+            if not DIGEST.fullmatch(image_id):
+                raise ValueError('Unverified Relay Server image')
+            epoch = _relay_compose_epoch(self.container(state, config), image_id, run_directory)
+            container_id, pid, _ = epoch
+            process = RelayRuntimeProcess(pid)
+            try:
+                process.require_live()
+                _require_relay_compose_process(pid, container_id)
+                if _relay_compose_epoch(self.container(state, config), image_id, run_directory) != epoch:
+                    raise ValueError('Relay Server process changed during attachment')
+                process.require_live()
+                yield process
+            finally:
+                process.close()
 
     def create_volume(self,state):
         self.names(state)
@@ -302,7 +665,7 @@ class Runtime:
 
     def check_volume(self,state):
         self.names(state)
-        info = json.loads(run(['docker','volume','inspect',state['volume']]))[0]
+        info = json.loads(_docker_run('volume', 'inspect', state['volume']))[0]
         if (info.get('Labels') or {}).get('io.pawtalk.project') != state['project']:
             raise ValueError('Volume ownership mismatch')
 
@@ -320,6 +683,9 @@ class Runtime:
             self.container(state,config) # Refuse replacing an unowned service.
 
     def start(self,state,config):
+        if not _RELAY_DOCKER_SCOPE.get() and self.control is not None and require_compatible_relay_server(self.control, state, windows=False):
+            with self.relay_reset_daemon():
+                return self.start(state, config)
         self._check_managed_start(state, config)
         self.compose(state,config,'up','-d','--no-deps','server')
 
@@ -363,15 +729,16 @@ class Runtime:
             'volumes': [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
                          'read_only': True, 'bind': {'create_host_path': True}}],
         }}}
-        self._check_managed_start(state, config)
-        self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
-                     _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
-        return self.container(state, config)
+        with self.relay_reset_daemon():
+            self._check_managed_start(state, config)
+            self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
+                         _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
+            return self.container(state, config)
 
     def project_exists(self,state,config):
         if not re.fullmatch(r'pawtalk-[a-f0-9]{12}',state['project']):
             raise ValueError('Unsafe project name')
-        return bool(run(['docker','ps','-a','-q','--filter','label=com.docker.compose.project='+state['project']]).strip())
+        return bool(_docker_run('ps', '-a', '-q', '--filter', 'label=com.docker.compose.project='+state['project']).strip())
 
     def data_size(self,state):
         self.check_volume(state)
@@ -438,7 +805,7 @@ class Runtime:
             try:
                 info = self.container(state,config)
                 if info['State'].get('Health',{}).get('Status') == 'healthy':
-                    run(['docker','exec',info['Id'],'/pawtalk','serve','healthcheck'])
+                    _docker_run('exec', info['Id'], '/pawtalk', 'serve', 'healthcheck')
                     identity = self.identity(state,config)
                     if expected is not None and identity != expected:
                         raise ValueError('TLS/invitation identity changed')

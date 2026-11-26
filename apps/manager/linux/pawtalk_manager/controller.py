@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
-from .release import (FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, read_relay_installation,
+from .release import (FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, _read_relay_record, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor,
                       require_compatible_relay_server, require_relay_recovery_artifact, semver,
                       supports_protected_server)
@@ -760,6 +760,7 @@ class Controller:
         self.template = self.root/'opt/pawtalk/compose.server.yaml'
         self.state_file = self.directory/'installed.json'
         self.journal = self.directory/'transaction.json'
+        self.relay_reset_journal = self.directory/'relay-reset-operation.json'
         self.relay_recovery = RelayRecoveryAuthority(self.directory)
         if runtime is None and WINDOWS:
             from .native import NativeRuntime
@@ -801,7 +802,121 @@ class Controller:
             return self.relay_recovery._provision_locked(installed, generation, 2, initial,
                                                         allow_genesis=True, relay_id=relay_id)
 
+    def reset_relay_authority(self, previous_relay_id, previous_generation, relay_id, generation):
+        """Run an operator-confirmed reset against the exact managed Linux room."""
+        if (sys.platform != 'linux' or previous_generation == generation
+                or any(not _relay_observation_matches(value, r'[a-f0-9]{64}')
+                       for value in (previous_relay_id, previous_generation, relay_id, generation))):
+            raise ValueError('Invalid managed Linux Relay reset scope')
+        recovery = self.relay_recovery
+        with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
+              self.runtime.relay_reset_daemon()):
+            with lock(recovery.lock_file, timeout=5):
+                state, config, operation, running = self._prepare_relay_reset_locked(
+                    previous_relay_id, previous_generation, relay_id, generation)
+            binding = {'project': state['project'], 'relayId': relay_id, 'generation': generation,
+                       'runtimeId': secrets.token_hex(16)}
+            secret, nonce = secrets.token_bytes(32), secrets.token_hex(32)
+            head = operation['head']
+            bootstrap = {'binding': binding, 'previousRelayId': previous_relay_id,
+                         'previousGeneration': previous_generation, 'head': head, 'nonce': nonce, 'key': secret.hex()}
+
+            def drive(read_frame, write_frame):
+                recovery.drive_reset_worker(binding, previous_relay_id, previous_generation, head,
+                                            secret, nonce, read_frame, write_frame)
+
+            completed = False
+            try:
+                if running:
+                    with lock(recovery.lock_file, timeout=5):
+                        self.runtime.stop(state, config)
+                self.runtime.run_relay_reset_worker(state, bootstrap, drive)
+                recovery._confirm_reset_worker_head(state['project'], relay_id, generation, head)
+                completed = True
+            finally:
+                with lock(recovery.lock_file, timeout=5):
+                    self.runtime.assert_no_reset_worker(state)
+                    if operation['resume']:
+                        if not self.runtime.relay_reset_room(state, config):
+                            self.runtime.start(state, config)
+                        self.runtime.healthy(state, config, state.get('identity'))
+                    if completed:
+                        remove(self.relay_reset_journal)
+                    elif operation['resume']:
+                        # The Community room has been restored. A later retry
+                        # samples its run state again before stopping it.
+                        save(self.relay_reset_journal, {**operation, 'resume': False})
+
+    def _prepare_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation):
+        if self.journal.exists():
+            raise ValueError('Resolve the pending Manager transaction before resetting Relay')
+        state = read_relay_installation(self.directory)
+        floor = read_relay_recovery_floor(self.directory)
+        if state is None or floor is None or floor['schema'] != 2:
+            raise ValueError('Relay reset requires an installed room and a registered recovery floor')
+        require_relay_recovery_artifact(floor, state, windows=False)
+        scope = {'schema': 1, 'project': state['project'], 'image': state['image'], 'volume': state['volume'],
+                 'previousRelayId': previous_relay_id, 'previousGeneration': previous_generation,
+                 'relayId': relay_id, 'generation': generation}
+        operation = _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
+        if operation is not None:
+            if (operation.keys() != scope.keys() | {'head', 'resume'}
+                    or type(operation['schema']) is not int or type(operation['resume']) is not bool
+                    or any(operation[key] != value for key, value in scope.items())):
+                raise ValueError('Relay reset operation belongs to a different managed room or scope')
+            head = _relay_reset_head(operation['head'])
+
+        recovery = self.relay_recovery
+        if _relay_authority_quarantined(floor['authority']):
+            authority = recovery._read_reset_locked(scope['project'], previous_relay_id, previous_generation)['authority']
+            if 'reset' in authority:
+                intent = _relay_reset_intent(authority)
+                if operation is None or (intent['relayId'], intent['generation'], intent['head']) != (relay_id, generation, head):
+                    raise ValueError('Relay reset intent does not match the durable operation')
+        else:
+            authority = recovery._read(scope['project'], generation, require_artifact=True, relay_id=relay_id)['authority']
+            if (operation is None or authority.get('relayId') != relay_id or authority['committed'] != head
+                    or authority['pending'] is not None or 'genesisAvailable' in authority):
+                raise ValueError('Relay reset requires quarantine or the exact completed reset operation')
+
+        if operation is not None:
+            self.runtime.recover_relay_reset_worker(state, head)
+        self.runtime.assert_no_reset_worker(state)
+        config = self.config()
+        running = self.runtime.relay_reset_room(state, config)
+        if operation is None:
+            operation_id = secrets.token_hex(32)
+            wire = self.runtime.relay_reset_plan(state, relay_id, generation, operation_id)
+            if not isinstance(wire, bytes) or not 1 <= len(wire) <= _RELAY_HOST_SOCKET_LIMIT:
+                raise ValueError('Invalid Relay reset plan')
+            try:
+                decoded = json.loads(wire.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                                     parse_constant=_reject_relay_socket_json_constant)
+                head = _relay_reset_head(decoded)
+            except (ValueError, RecursionError):
+                raise ValueError('Invalid Relay reset plan') from None
+            if head['operation'] != operation_id:
+                raise ValueError('Relay reset plan does not match the requested operation')
+            operation = {**scope, 'head': head, 'resume': running}
+            save(self.relay_reset_journal, operation)
+        elif running and not operation['resume']:
+            operation = {**operation, 'resume': True}
+            save(self.relay_reset_journal, operation)
+        return state, config, operation, running
+
+    def require_no_stranded_relay_reset(self):
+        if sys.platform != 'linux':
+            return
+        operation = _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
+        if operation is not None:
+            state = read_relay_installation(self.directory)
+            if state is None or state.get('project') != operation.get('project'):
+                raise ValueError('Cannot verify a pending Relay generation reset')
+            self.runtime.assert_no_reset_worker(state)
+
     def _qualified_relay_authority_locked(self, *, relay_id=None):
+        if _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation') is not None:
+            raise ValueError('Complete the pending Relay generation reset before starting')
         state = read_relay_installation(self.directory)
         floor = read_relay_recovery_floor(self.directory)
         if state is None or floor is None or floor['schema'] != 2:
@@ -968,7 +1083,12 @@ class Controller:
             # The caller holds operation.lock. Never wait for a reset runtime
             # that may itself need operation.lock for authenticated IPC.
             with self.relay_recovery.reset_runtime_lease():
+                self.require_no_stranded_relay_reset()
                 self.relay_recovery._quarantine_restore_locked()
+                # The recovery barrier invalidates both the old permit and the
+                # host-side launcher intent before a different volume is selected.
+                if self.relay_reset_journal.exists():
+                    remove(self.relay_reset_journal)
                 return self._import_snapshot(meta, archive, resume=resume)
         return self._import_snapshot(meta, archive, resume=resume)
 

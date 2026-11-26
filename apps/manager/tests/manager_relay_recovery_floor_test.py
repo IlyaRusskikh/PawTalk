@@ -19,6 +19,8 @@ from pawtalk_manager.release import IMAGE
 
 requires_linux_root = unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'geteuid', lambda: -1)() == 0,
                                          'Linux root is required for Relay Compose bootstrap')
+LOCAL_DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
+LOCAL_CONTEXT = b'unix:///var/run/docker.sock\n'
 
 
 class RecoveryFloorTests(unittest.TestCase):
@@ -107,9 +109,16 @@ class RecoveryFloorTests(unittest.TestCase):
         qualified = {'compose': {self.digest: 2}, 'windows': {}}
         expected_id = 'sha256:' + '6' * 64
         old_id = 'sha256:' + '7' * 64
+        def docker(args, **_options):
+            if args[1] == 'context':
+                return LOCAL_CONTEXT
+            if args[3] == 'ps':
+                return b''
+            return expected_id.encode() + b'\n'
+
         with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', qualified):
             with patch.object(compose, 'container', return_value={'Image': old_id}) as container:
-                with patch.object(runtime, 'run', return_value=expected_id.encode() + b'\n') as inspect:
+                with patch.object(runtime, 'run', side_effect=docker) as inspect:
                     with patch.object(runtime.subprocess, 'run') as compose_run:
                         for action in ('restart', 'start'):
                             with self.assertRaisesRegex(ValueError, 'does not match the qualified image'):
@@ -173,11 +182,16 @@ class RecoveryFloorTests(unittest.TestCase):
         launches = []
         labels = {'io.pawtalk.managed': 'compose-v1', 'com.docker.compose.project': self.project}
 
-        def docker(args):
-            if args[:3] == ['docker', 'volume', 'inspect']:
+        def docker(args, **_options):
+            if args[1] == 'context':
+                return LOCAL_CONTEXT
+            self.assertEqual(args[:3], LOCAL_DOCKER)
+            if args[3] == 'ps':
+                return b''
+            if args[3:5] == ['volume', 'inspect']:
                 self.assertEqual(args[-1], self.state['volume'])
                 return json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
-            self.assertEqual(args[:2], ['docker', 'inspect'])
+            self.assertEqual(args[3], 'inspect')
             inspected.append(args[-1])
             return json.dumps([{'Id': args[-1], 'Config': {'Labels': labels}}]).encode()
 
@@ -197,7 +211,7 @@ class RecoveryFloorTests(unittest.TestCase):
         self.assertEqual(inspected, [before, after])
         self.assertEqual(len(launches), 1)
         command, options = launches[0]
-        self.assertEqual(command, ['docker', 'compose', '--project-name', self.project, '--file', str(compose.template),
+        self.assertEqual(command, [*LOCAL_DOCKER, 'compose', '--project-name', self.project, '--file', str(compose.template),
                                    '--file', '-', '--env-file', '/dev/null', 'up', '-d', '--no-deps', '--force-recreate', 'server'])
         canonical = json.dumps({key: binding[key] for key in ('project', 'relayId', 'generation', 'runtimeId')}, separators=(',', ':'))
         self.assertEqual(json.loads(options['input']), {'services': {'server': {
@@ -234,12 +248,12 @@ class RecoveryFloorTests(unittest.TestCase):
                         compose.start_relay(self.state, {}, directory, binding)
                 docker.assert_not_called()
                 compose_run.assert_not_called()
-            with (patch.object(runtime, 'run', return_value=b'[{"Labels":{}}]'), patch.object(compose, 'compose') as launch):
+            with (patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'[{"Labels":{}}]']), patch.object(compose, 'compose') as launch):
                 with self.assertRaisesRegex(ValueError, 'Volume ownership mismatch'):
                     compose.start_relay(self.state, {}, directory, binding)
                 launch.assert_not_called()
             owned_volume = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
-            with (patch.object(runtime, 'run', side_effect=[owned_volume, b'[{"Config":{"Labels":{}}}]']),
+            with (patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, owned_volume, b'[{"Config":{"Labels":{}}}]']),
                   patch.object(compose, 'compose', return_value=b'aaaaaaaaaaaa\n') as launch):
                 with self.assertRaisesRegex(ValueError, 'Container ownership mismatch'):
                     compose.start_relay(self.state, {}, directory, binding)
@@ -257,6 +271,7 @@ class RecoveryFloorTests(unittest.TestCase):
                     return SimpleNamespace(returncode=1, stdout=b'credential fixture', stderr=b'credential fixture')
 
                 with (self.subTest(timeout=timeout), patch.object(compose, 'check_volume'),
+                      patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'']),
                       patch.object(runtime.subprocess, 'run', side_effect=respond), self.assertRaises(RuntimeError) as error):
                     compose.start_relay(self.state, {}, directory, binding)
                 self.assertNotIn('credential fixture', str(error.exception))
@@ -316,6 +331,7 @@ class RecoveryFloorTests(unittest.TestCase):
             initial = floor['authority']['committed']
             operation = initial['operation']
             with (patch.object(compose, '_check_managed_start') as preflight,
+                  patch.object(runtime, 'run', return_value=LOCAL_CONTEXT),
                   patch.object(compose, 'compose') as launch,
                   patch.object(compose, 'container')):
                 for authority in (dict(floor['authority']), dict(floor['authority'], genesisAvailable=False),
@@ -336,6 +352,224 @@ class RecoveryFloorTests(unittest.TestCase):
                 compose.start_relay(self.state, {}, directory, binding, genesis_operation=operation)
                 override = json.loads(launch.call_args.kwargs['_override'])
                 self.assertEqual(override['services']['server']['environment']['PAWTALK_RELAY_GENESIS_OPERATION'], operation)
+
+    @contextmanager
+    def reset_worker_fixture(self):
+        self.previous = {'relayId': '1' * 64, 'generation': '2' * 64, 'pending': None, 'quarantined': True,
+                         'committed': {'revision': 4, 'operation': '3' * 64, 'digest': '4' * 64}}
+        self.write_floor(schema=2, authority=self.previous)
+        (self.control / recovery.RELAY_PROVISIONED_FILE).write_text(
+            json.dumps({'schema': 1, 'project': self.project}), encoding='utf-8')
+        (self.control / 'installed.json').write_text(json.dumps(self.state), encoding='utf-8')
+        bootstrap = {
+            'key': 'ab01' * 16, 'nonce': 'b' * 64,
+            'head': {'digest': 'c' * 64, 'operation': 'd' * 64, 'revision': 1},
+            'previousGeneration': self.previous['generation'], 'previousRelayId': self.previous['relayId'],
+            'binding': {'runtimeId': 'e' * 32, 'generation': 'f' * 64, 'relayId': '7' * 64, 'project': self.project},
+        }
+        self.worker_id = '5' * 64
+        self.worker_image_id = 'sha256:' + '6' * 64
+        with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 2}, 'windows': {}}):
+            yield runtime.Runtime(self.root / 'compose.server.yaml', self.control), bootstrap
+
+    def mock_reset_docker(self, args, **options):
+        self.assertEqual(set(options['env']), {'PATH', 'HOME'})
+        if args[1] == 'context':
+            return LOCAL_CONTEXT
+        self.assertEqual(args[:3], LOCAL_DOCKER)
+        if args[3] == 'volume':
+            return json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
+        if args[3] in ('ps', 'rm'):
+            return b''
+        if args[3] == 'create':
+            return (self.worker_id + '\n').encode()
+        self.fail(f'Unexpected synthetic Docker operation {args[3]!r}')
+
+    @requires_linux_root
+    def test_reset_worker_bounded_pipe_and_exact_offline_container(self):
+        child_script = """
+import json, sys
+source = sys.stdin.buffer.readline()
+value = json.loads(source)
+assert list(value) == ['binding', 'previousRelayId', 'previousGeneration', 'head', 'nonce', 'key']
+assert list(value['binding']) == ['project', 'relayId', 'generation', 'runtimeId']
+assert list(value['head']) == ['revision', 'operation', 'digest']
+assert source == json.dumps(value, separators=(',', ':')).encode() + b'\\n'
+assert value['key'] == 'ab01' * 16
+print('{"operation":"isolated","mac":"fixture"}', flush=True)
+assert sys.stdin.buffer.readline() == b'{"ready":true}\\n'
+print('{"operation":"complete","mac":"fixture"}', flush=True)
+"""
+
+        def drive(read, write):
+            self.assertEqual(read(), {'operation': 'isolated', 'mac': 'fixture'})
+            write({'ready': True})
+            self.assertEqual(read(), {'operation': 'complete', 'mac': 'fixture'})
+            self.assertIsNone(read())
+
+        real_popen = subprocess.Popen
+
+        def launch(args, **options):
+            self.assertEqual(args, [*LOCAL_DOCKER, 'start', '-a', '-i', self.worker_id])
+            self.assertEqual(set(options['env']), {'PATH', 'HOME'})
+            return real_popen([sys.executable, '-B', '-c', child_script], **options)
+
+        with (self.reset_worker_fixture() as (compose, bootstrap),
+              patch.dict(os.environ, {'DOCKER_HOST': 'tcp://bad.example:1234', 'DOCKER_CONTEXT': 'foreign',
+                                      'DOCKER_CONFIG': '/unsafe'}),
+              patch.object(runtime, 'run', side_effect=self.mock_reset_docker) as docker,
+              patch.object(runtime.subprocess, 'Popen', side_effect=launch) as spawn):
+            compose.run_relay_reset_worker(self.state, bootstrap, drive)
+            spawn.assert_called_once()
+        calls = [call.args[0] for call in docker.call_args_list]
+        self.assertEqual(calls[1], [*LOCAL_DOCKER, 'ps', '--all', '--quiet', '--no-trunc', '--filter',
+                                   'name=^/' + self.project + '-relay-reset$'])
+        self.assertEqual([row[3] for row in calls[2:]], ['volume', 'ps', 'create', 'volume', 'ps', 'rm'])
+        self.assertEqual(calls[3][-2:], ['--filter', 'volume=' + self.state['volume']])
+        self.assertEqual(calls[4][-5:], ['--mount', f'type=volume,source={self.state["volume"]},target=/data,volume-nocopy',
+                                        self.state['image'], 'serve', 'relay-reset-worker'])
+        self.assertIn('io.pawtalk.relay-reset-operation=' + bootstrap['head']['operation'], calls[4])
+        for flag in ('--pull=never', '--network', '--read-only', '--cap-drop', '--security-opt', '--log-driver', '-i'):
+            self.assertIn(flag, calls[4])
+        self.assertNotIn(bootstrap['key'], repr(calls))
+        self.assertEqual(calls[-1], [*LOCAL_DOCKER, 'rm', '-f', self.worker_id])
+
+    @requires_linux_root
+    def test_reset_pipe_rejects_duplicate_partial_oversized_and_nonzero_exit(self):
+        real_popen = subprocess.Popen
+        failures = [
+            ('duplicate', "sys.stdout.buffer.write(b'{\"nested\":{\"a\":1,\"a\":2}}\\n')"),
+            ('partial', "sys.stdout.buffer.write(b'{')"),
+            ('oversize', "sys.stdout.buffer.write(b' ' * 4096 + b'\\n')"),
+            ('exit', 'raise SystemExit(17)'),
+            ('timeout', 'import time; time.sleep(4)'),
+        ]
+        with self.reset_worker_fixture() as (compose, bootstrap):
+            for issue, action in failures:
+                def launch(_args, **options):
+                    return real_popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.buffer.readline(); ' + action],
+                                      **options)
+                with (self.subTest(issue=issue),
+                      patch.object(runtime, 'run', side_effect=self.mock_reset_docker) as docker,
+                      patch.object(runtime.subprocess, 'Popen', side_effect=launch),
+                      patch.object(runtime, '_RELAY_RESET_TIMEOUT', 0.3 if issue == 'timeout' else 5),
+                      self.assertRaisesRegex(RuntimeError, '^Relay reset worker exchange failed$')):
+                    compose.run_relay_reset_worker(self.state, bootstrap, lambda read, write: read())
+                self.assertEqual(docker.call_args.args[0], [*LOCAL_DOCKER, 'rm', '-f', self.worker_id])
+
+    @requires_linux_root
+    def test_reset_worker_fails_closed_on_busy_volume_invalid_id_and_cleanup(self):
+        with self.reset_worker_fixture() as (compose, bootstrap):
+            actions = [(('ps', '--quiet'), b'busy\n', ValueError, 'volume is in use', False),
+                       (('create', '--name'), b'invalid', RuntimeError, 'identify the created', False),
+                       (('rm', '-f'), RuntimeError('private synthetic data'), RuntimeError, 'remove the exact', True)]
+            for prefix, failure, kind, message, removed in actions:
+                def docker(args, **options):
+                    if tuple(args[3:5]) == prefix:
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+                    return self.mock_reset_docker(args, **options)
+                with (self.subTest(prefix=prefix), patch.object(runtime, 'run', side_effect=docker) as commands,
+                      patch.object(compose, '_drive_relay_reset_worker') as drive,
+                      self.assertRaisesRegex(kind, message) as error):
+                    compose.run_relay_reset_worker(self.state, bootstrap, lambda *_: None)
+                self.assertEqual(drive.called, removed)
+                self.assertEqual(any(command.args[0][3:4] == ['rm'] for command in commands.call_args_list), removed)
+                self.assertNotIn('private synthetic data', str(error.exception))
+            with patch.object(runtime, 'run', return_value=b'tcp://remote.example:2375\n') as commands:
+                with self.assertRaisesRegex(ValueError, 'local Docker daemon'):
+                    compose.run_relay_reset_worker(self.state, bootstrap, lambda *_: None)
+                self.assertEqual(commands.call_count, 1)
+
+    @requires_linux_root
+    def test_reset_plan_has_no_managed_mount_and_running_room_must_match(self):
+        with self.reset_worker_fixture() as (compose, bootstrap):
+            binding, head = bootstrap['binding'], bootstrap['head']
+            plan = json.dumps(head).encode()
+            with patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, plan]) as docker:
+                self.assertEqual(compose.relay_reset_plan(self.state, binding['relayId'], binding['generation'],
+                                                          head['operation']), plan)
+            command = docker.call_args.args[0]
+            self.assertEqual(command[:5], [*LOCAL_DOCKER, 'run', '--rm'])
+            self.assertEqual(command[-6:], [self.state['image'], 'serve', 'relay-genesis-plan', binding['relayId'],
+                                             binding['generation'], head['operation']])
+            self.assertNotIn('--mount', command)
+            self.assertNotIn('--publish', command)
+
+            running = {'Running': True, 'Paused': False, 'Restarting': False, 'Status': 'running', 'Pid': 17}
+            info = {'Id': self.worker_id, 'Image': self.worker_image_id, 'State': running,
+                    'Mounts': [{'Destination': '/data', 'Type': 'volume', 'Name': self.state['volume']}]}
+            cases = [(info, True), (dict(info, State=dict(running, Running=False, Status='exited', Pid=0), Mounts=[]), False),
+                     (dict(info, Image='sha256:' + '3' * 64), None), (dict(info, Mounts=[]), None),
+                     (dict(info, State=dict(running, Restarting=True)), None)]
+            for inspected, expected in cases:
+                with (self.subTest(expected=expected), patch.object(compose, 'compose', return_value=self.worker_id[:12].encode()),
+                      patch.object(compose, 'container', return_value=inspected),
+                      patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, self.worker_image_id.encode(),
+                                                                 json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()])):
+                    if expected is None:
+                        with self.assertRaises(ValueError):
+                            compose.relay_reset_room(self.state, {})
+                    else:
+                        self.assertIs(compose.relay_reset_room(self.state, {}), expected)
+
+    @requires_linux_root
+    def test_reset_recovery_removes_only_exact_journaled_worker(self):
+        with self.reset_worker_fixture() as (compose, bootstrap):
+            head = bootstrap['head']
+            cmd = ['serve', 'relay-reset-worker']
+            labels = {'io.pawtalk.project': self.project, 'io.pawtalk.relay-reset-operation': head['operation']}
+            config = {'Entrypoint': ['/pawtalk'], 'Cmd': cmd, 'Labels': labels, 'User': '65532:65532',
+                      'Tty': False, 'OpenStdin': True, 'StdinOnce': True}
+            mount = {'Type': 'volume', 'Source': self.state['volume'], 'Target': '/data',
+                     'VolumeOptions': {'NoCopy': True}}
+            host = {'NetworkMode': 'none', 'ReadonlyRootfs': True, 'Privileged': False, 'PidMode': '',
+                    'UsernsMode': '', 'CapDrop': ['ALL'], 'SecurityOpt': ['no-new-privileges:true'],
+                    'LogConfig': {'Type': 'none'}, 'RestartPolicy': {'Name': 'no'}, 'Mounts': [mount]}
+            inspect = {'Id': self.worker_id, 'Name': '/' + self.project + '-relay-reset', 'Image': self.worker_image_id,
+                       'Path': '/pawtalk', 'Args': cmd, 'Config': config, 'HostConfig': host,
+                       'Mounts': [{'Type': 'volume', 'Name': self.state['volume'], 'Destination': '/data', 'RW': True}]}
+            common = [LOCAL_CONTEXT, self.worker_id.encode(), self.worker_image_id.encode()]
+            wrong = [dict(inspect, Image='sha256:' + '3' * 64), dict(inspect, Args=['serve']),
+                     dict(inspect, Config=dict(config, Labels=dict(labels, **{'io.pawtalk.relay-reset-operation': '2' * 64}))),
+                     dict(inspect, HostConfig=dict(host, Privileged=True)),
+                     dict(inspect, HostConfig=dict(host, Mounts=[dict(mount, Source='different')]))]
+            for found in wrong:
+                with (patch.object(runtime, 'run', side_effect=[*common, json.dumps([found]).encode()]) as docker,
+                      self.assertRaisesRegex(ValueError, 'verify the journaled')):
+                    compose.recover_relay_reset_worker(self.state, head)
+                self.assertEqual(docker.call_count, 4)
+            with patch.object(runtime, 'run', side_effect=[*common, json.dumps([inspect]).encode(), b'']) as docker:
+                self.assertTrue(compose.recover_relay_reset_worker(self.state, head))
+            self.assertEqual(docker.call_args.args[0], [*LOCAL_DOCKER, 'rm', '-f', self.worker_id])
+            with patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'']):
+                self.assertFalse(compose.recover_relay_reset_worker(self.state, head))
+
+    @requires_linux_root
+    def test_qualified_stock_launch_uses_one_daemon_and_stranded_worker_blocks_relaunch(self):
+        with self.reset_worker_fixture() as (compose, _bootstrap):
+            def direct(args, **options):
+                if args[3:4] == ['inspect']:
+                    self.assertEqual(args, [*LOCAL_DOCKER, 'inspect', self.worker_id])
+                    self.assertEqual(set(options['env']), {'PATH', 'HOME'})
+                    return json.dumps([{'Config': {'Labels': {'io.pawtalk.managed': 'compose-v1',
+                                                               'com.docker.compose.project': self.project}}}]).encode()
+                if args[3:4] == ['ps']:
+                    return self.worker_id.encode()
+                return self.mock_reset_docker(args, **options)
+
+            with (patch.object(runtime, 'run', side_effect=direct) as docker,
+                  patch.object(runtime.subprocess, 'run', return_value=SimpleNamespace(returncode=0,
+                                                                                      stdout=self.worker_id.encode())) as cli,
+                  self.assertRaisesRegex(ValueError, 'reset worker still exists')):
+                compose.start(self.state, {'DOCKER_CONTEXT': 'foreign', 'DOCKER_HOST': 'tcp://foreign'})
+            self.assertEqual([args.args[0][3] for args in docker.call_args_list[1:]], ['volume', 'inspect', 'ps'])
+            for args in cli.call_args_list:
+                self.assertEqual(args.args[0][:4], [*LOCAL_DOCKER, 'compose'])
+                self.assertEqual(args.args[0][-4:], ['ps', '-a', '-q', 'server'])
+                self.assertNotIn('DOCKER_CONTEXT', args.kwargs['env'])
+                self.assertNotIn('DOCKER_HOST', args.kwargs['env'])
 
     def test_stock_start_keeps_owned_room_preflight_and_unmodified_compose_command(self):
         compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
@@ -375,7 +609,8 @@ class RecoveryFloorTests(unittest.TestCase):
             stack.enter_context(patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
                                              {'compose': {self.digest: 2}, 'windows': {}}))
             container = stack.enter_context(patch.object(compose, 'container', side_effect=snapshots))
-            inspect = stack.enter_context(patch.object(runtime, 'run', return_value=(image_id + '\n').encode()))
+            inspect = stack.enter_context(patch.object(runtime, 'run', side_effect=lambda args, **_options:
+                                                       LOCAL_CONTEXT if args[1] == 'context' else (image_id + '\n').encode()))
             proc = stack.enter_context(patch.object(runtime, 'RelayRuntimeProcess'))
             verify_proc = stack.enter_context(patch.object(runtime, '_require_relay_compose_process'))
             proc.return_value.peer = (4242, 65532, 65532)

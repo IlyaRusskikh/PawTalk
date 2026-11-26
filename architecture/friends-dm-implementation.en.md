@@ -76,6 +76,8 @@ The existing native Windows Community suite passed after the test brought its wi
 
 [DEC-12 and DEC-13](../agents/decisions/019-relay-recovery-authority.en.md) adopt a host-local recovery record outside Server backups, quarantine on unverifiable restoration, a new generation with fresh authorization, and a managed downgrade floor. Host IPC, durable writes and platform restoration tests are implementation gates.
 
+The private Linux Manager reset action requires the exact previous and next Relay scopes and explicit operator confirmation. It records the operation before stopping Community, and sends the per-run proof key to the offline worker over its private pipe. A retry checks the same selected room and checkpoint. It removes a stranded worker only after verifying container ownership, image, command and mounted volume against the saved operation. If Community was running, Manager resumes it after checking that the worker has exited and been removed. After a Manager interruption, the operator must repeat the exact reset to recover a stranded helper. Release artifact qualification and installed host recovery checks are still required before enabling Relay.
+
 On Home, the Windows Client can read or explicitly create a Friends profile through the existing protected credential storage. The built Electron renderer test verified no credential on initial read, one credential on explicit creation, and the same public ID after reload. RU/EN loading, error, retry and controls were also tested with simulated IPC.
 
 ### Managed Server compatibility and protected roster state

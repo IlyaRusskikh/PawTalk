@@ -933,6 +933,10 @@ def relay_authority_command(controller, args):
     if args.action == 'provision':
         controller.provision_relay_authority(args.relay_id, args.generation)
         return 0
+    if args.action == 'reset':
+        controller.reset_relay_authority(args.previous_relay_id, args.previous_generation,
+                                         args.relay_id, args.generation)
+        return 0
     if args.no_systemd or not Path('/run/systemd/system').is_dir():
         raise ValueError('Relay supervision requires systemd')
     if args.action == 'register':
@@ -1011,6 +1015,10 @@ def arguments(argv):
     relay_provision = relay_action.add_parser('provision')
     relay_provision.add_argument('--relay-id', required=True)
     relay_provision.add_argument('--generation', required=True)
+    relay_reset = relay_action.add_parser('reset')
+    for name in ('previous-relay-id', 'previous-generation', 'relay-id', 'generation'):
+        relay_reset.add_argument('--'+name, required=True)
+    relay_reset.add_argument('--yes', action='store_true', required=True)
     for name in ('register', 'start', 'stop', 'supervise'):
         relay_action.add_parser(name)
     uninstall = sub.add_parser('uninstall')
@@ -1266,6 +1274,11 @@ def main(argv=None):
         # Let the interactive invitation request wait; watchdog/mutations remain
         # nonblocking so stopping maintenance from a foreground operation cannot deadlock.
         with lock(controller.directory/'operation.lock',timeout=10 if args.command in ('initial-admin','settings') else 0) as release_lock:
+            if (not WINDOWS and args.command not in ('status', 'doctor')
+                    and controller.relay_recovery.reset_lock_file.exists()):
+                # Holding operation.lock also fences reset startup after this probe.
+                with controller.relay_recovery.reset_runtime_lease():
+                    controller.require_no_stranded_relay_reset()
             if args.lang is None and controller.state_file.exists():
                 lang = controller.config()['PAWTALK_LANGUAGE']
             if args.command == 'settings':
