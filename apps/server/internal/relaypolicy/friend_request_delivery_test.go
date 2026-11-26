@@ -33,31 +33,39 @@ func (reader *deliveryTestReader) Get(ctx context.Context, key string, sequence 
 }
 
 type deliveryTestGate struct {
-	scope    FriendCodeScope
-	device   string
-	disabled bool
-	holdErr  error
-	checks   int
-	holds    int
-	releases int
-	held     bool
+	scope        FriendCodeScope
+	device       string
+	authority    FriendRequestRecipientAuthority
+	disabled     bool
+	holdErr      error
+	holdFor      time.Duration
+	heldDeadline time.Time
+	lastDeadline time.Time
+	checks       int
+	holds        int
+	releases     int
+	held         bool
 }
 
-func (gate *deliveryTestGate) CheckRecipient(_ context.Context, _ *sql.Tx, scope FriendCodeScope, target FriendRequestDeliveryTarget) error {
+func (gate *deliveryTestGate) CheckRecipient(ctx context.Context, _ *sql.Tx, scope FriendCodeScope, target FriendRequestDeliveryTarget) (FriendRequestRecipientAuthority, error) {
 	gate.checks++
+	gate.lastDeadline, _ = ctx.Deadline()
 	if scope != gate.scope || target.RecipientDeviceID != gate.device || gate.disabled {
-		return ErrFriendRequestDeliveryDenied
+		return FriendRequestRecipientAuthority{}, ErrFriendRequestDeliveryDenied
 	}
-	return nil
+	return gate.authority, nil
 }
 
-func (gate *deliveryTestGate) HoldDelivery(_ context.Context, _ FriendCodeScope, _ FriendRequestDeliveryTarget) (func(), error) {
+func (gate *deliveryTestGate) HoldDelivery(ctx context.Context, _ FriendCodeScope, _ FriendRequestDeliveryTarget) (context.Context, func(), error) {
 	gate.holds++
 	if gate.holdErr != nil {
-		return nil, gate.holdErr
+		return nil, nil, gate.holdErr
 	}
+	held, cancel := context.WithTimeout(ctx, gate.holdFor)
+	gate.heldDeadline, _ = held.Deadline()
 	gate.held = true
-	return func() {
+	return held, func() {
+		cancel()
 		gate.releases++
 		gate.held = false
 	}, nil
@@ -83,7 +91,8 @@ func newDeliveryTestFixture(t *testing.T, publish bool) *deliveryTestFixture {
 	fixture := &deliveryTestFixture{db: db, now: now, scope: scope, envelope: envelope, grantID: issue.IssuerGrantID,
 		target: FriendRequestDeliveryTarget{RequesterID: envelope.RequesterID, RequestID: envelope.RequestID,
 			RecipientID: envelope.RecipientID, RecipientDeviceID: "recipient-device"},
-		gate: &deliveryTestGate{scope: scope, device: "recipient-device"}}
+		gate: &deliveryTestGate{scope: scope, device: "recipient-device", holdFor: 30 * time.Second,
+			authority: FriendRequestRecipientAuthority{GrantID: issue.IssuerGrantID, ExpiresAt: now.Add(time.Hour)}}}
 	broker := &publicationTestBroker{}
 	if publish {
 		if sequence, err := PublishReservedFriendRequest(t.Context(), db, broker, scope, fixture.clock, envelope); sequence != 41 || err != nil {
@@ -107,18 +116,23 @@ func TestRelayFriendRequestDeliveryDenialsBeforeRead(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		publish bool
-		change  func(*deliveryTestFixture)
+		change  func(*testing.T, *deliveryTestFixture)
 		want    error
 	}{
-		{"absent", true, func(f *deliveryTestFixture) { f.target.RequestID = "unknown-request" }, ErrFriendRequestDeliveryDenied},
-		{"unpublished", false, func(*deliveryTestFixture) {}, ErrFriendRequestNotPublished},
-		{"wrong recipient", true, func(f *deliveryTestFixture) { f.target.RecipientID = "other-recipient" }, ErrFriendRequestDeliveryDenied},
-		{"wrong device", true, func(f *deliveryTestFixture) { f.target.RecipientDeviceID = "other-device" }, ErrFriendRequestDeliveryDenied},
-		{"old generation", true, func(f *deliveryTestFixture) { f.scope.GenerationID = "old-generation" }, ErrFriendRequestDeliveryDenied},
+		{"absent", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RequestID = "unknown-request" }, ErrFriendRequestDeliveryDenied},
+		{"unpublished", false, func(*testing.T, *deliveryTestFixture) {}, ErrFriendRequestNotPublished},
+		{"wrong recipient", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RecipientID = "other-recipient" }, ErrFriendRequestDeliveryDenied},
+		{"wrong device", true, func(_ *testing.T, f *deliveryTestFixture) { f.target.RecipientDeviceID = "other-device" }, ErrFriendRequestDeliveryDenied},
+		{"old generation", true, func(_ *testing.T, f *deliveryTestFixture) { f.scope.GenerationID = "old-generation" }, ErrFriendRequestDeliveryDenied},
+		{"different active grant", true, func(t *testing.T, f *deliveryTestFixture) {
+			addFriendCodeGrant(t, f.db, f.now, "other-grant", f.target.RecipientID)
+			f.gate.authority.GrantID = "other-grant"
+		}, ErrFriendRequestDeliveryDenied},
+		{"expired session", true, func(_ *testing.T, f *deliveryTestFixture) { f.gate.authority.ExpiresAt = f.now }, ErrFriendRequestDeliveryDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newDeliveryTestFixture(t, tc.publish)
-			tc.change(fixture)
+			tc.change(t, fixture)
 			sent := 0
 			err := fixture.dispatch(t.Context(), func(context.Context, []byte, time.Time) error { sent++; return nil })
 			if !errors.Is(err, tc.want) || fixture.reader.calls != 0 || fixture.gate.holds != 0 || sent != 0 {
@@ -169,6 +183,7 @@ func TestRelayFriendRequestDeliveryRechecksAfterBlockedBrokerRead(t *testing.T) 
 		releases int
 	}{
 		{"recipient revoked", func(g *deliveryTestGate) { g.disabled = true }, 1},
+		{"session grant replaced", func(g *deliveryTestGate) { g.authority.GrantID = "other-grant" }, 1},
 		{"generation gate refuses handoff", func(g *deliveryTestGate) { g.holdErr = ErrFriendRequestDeliveryDenied }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,6 +226,82 @@ func TestRelayFriendRequestDeliveryRechecksAfterBlockedBrokerRead(t *testing.T) 
 			expectFriendRequestPublications(t, fixture.db, 1, 41)
 		})
 	}
+}
+
+func TestRelayFriendRequestDeliveryRechecksSessionExpiryAtHandoff(t *testing.T) {
+	for _, expireOnCall := range []int{2, 3} {
+		fixture := newDeliveryTestFixture(t, true)
+		fixture.gate.authority.ExpiresAt = fixture.now.Add(time.Second)
+		calls := 0
+		clock := func() time.Time {
+			calls++
+			if calls >= expireOnCall {
+				return fixture.gate.authority.ExpiresAt
+			}
+			return fixture.now
+		}
+		err := DispatchPublishedFriendRequest(t.Context(), fixture.db, fixture.reader, fixture.gate, fixture.scope,
+			clock, fixture.target, func(context.Context, []byte, time.Time) error {
+				t.Error("expired session reached send")
+				return nil
+			})
+		if !errors.Is(err, ErrFriendRequestDeliveryDenied) || fixture.reader.calls != 1 ||
+			fixture.gate.releases != 1 || fixture.gate.held {
+			t.Fatalf("on clock sample %d: dispatch = %v, reads %d, releases %d", expireOnCall, err, fixture.reader.calls, fixture.gate.releases)
+		}
+		expectFriendRequestPublications(t, fixture.db, 1, 41)
+	}
+}
+
+func TestRelayFriendRequestDeliveryHandoffUsesAuthorizationDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		session time.Duration
+		proof   time.Duration
+		caller  time.Duration
+	}{
+		{"session expiry", time.Second, 20 * time.Second, 20 * time.Second},
+		{"host proof expiry", time.Hour, time.Second, 20 * time.Second},
+		{"incoming deadline", time.Hour, 20 * time.Second, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newDeliveryTestFixture(t, true)
+			fixture.gate.authority.ExpiresAt = fixture.now.Add(tc.session)
+			fixture.gate.holdFor = tc.proof
+			ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
+			defer cancel()
+			err := fixture.dispatch(ctx, func(handoff context.Context, _ []byte, expiry time.Time) error {
+				deadline, ok := handoff.Deadline()
+				if remaining := time.Until(deadline); !ok || remaining <= 0 || remaining > time.Second {
+					t.Errorf("handoff has %v remaining, want at most one second", remaining)
+				}
+				if !fixture.gate.lastDeadline.Equal(fixture.gate.heldDeadline) || deadline.After(fixture.gate.heldDeadline) {
+					t.Error("final authorization and send did not inherit held deadline")
+				}
+				if !expiry.Equal(fixture.reader.request.ExpiresAt) {
+					t.Error("authorization deadline changed persisted envelope expiry")
+				}
+				return nil
+			})
+			if err != nil || fixture.gate.releases != 1 {
+				t.Fatalf("dispatch = %v, releases %d", err, fixture.gate.releases)
+			}
+		})
+	}
+}
+
+func TestRelayFriendRequestDeliveryReleasesExpiredHostHold(t *testing.T) {
+	fixture := newDeliveryTestFixture(t, true)
+	fixture.gate.holdFor = 0
+	err := fixture.dispatch(t.Context(), func(context.Context, []byte, time.Time) error {
+		t.Error("expired host hold reached send")
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || fixture.gate.checks != 1 ||
+		fixture.gate.releases != 1 || fixture.gate.held {
+		t.Fatalf("dispatch = %v, recipient checks %d, gate releases %d", err, fixture.gate.checks, fixture.gate.releases)
+	}
+	expectFriendRequestPublications(t, fixture.db, 1, 41)
 }
 
 func TestRelayFriendRequestDeliveryRejectsExpiredOrRevokedGrantAfterRead(t *testing.T) {

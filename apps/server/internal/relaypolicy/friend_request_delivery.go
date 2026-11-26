@@ -25,15 +25,21 @@ type FriendRequestDeliveryTarget struct {
 	RecipientDeviceID string
 }
 
+type FriendRequestRecipientAuthority struct {
+	GrantID   string
+	ExpiresAt time.Time
+}
+
 type FriendRequestDeliveryGate interface {
 	// CheckRecipient verifies the current Relay generation, receive scope and
 	// authorization of this device for the exact request in the writer snapshot.
 	// Use local state and authenticate the recipient independently of input fields.
-	CheckRecipient(context.Context, *sql.Tx, FriendCodeScope, FriendRequestDeliveryTarget) error
+	CheckRecipient(context.Context, *sql.Tx, FriendCodeScope, FriendRequestDeliveryTarget) (FriendRequestRecipientAuthority, error)
 	// HoldDelivery orders the final check and bounded handoff against local
 	// grant revocations, device revocations and generation transitions. Release after
 	// handoff, without holding the SQLite writer during the transport call.
-	HoldDelivery(context.Context, FriendCodeScope, FriendRequestDeliveryTarget) (release func(), err error)
+	// Return a child of the caller context with a finite authorization deadline.
+	HoldDelivery(context.Context, FriendCodeScope, FriendRequestDeliveryTarget) (held context.Context, release func(), err error)
 }
 
 type FriendRequestBrokerReader interface {
@@ -49,26 +55,34 @@ type FriendRequestBrokerDelivery struct {
 }
 
 func loadFriendRequestDelivery(ctx context.Context, db *sql.DB, gate FriendRequestDeliveryGate, scope FriendCodeScope,
-	clock func() time.Time, target FriendRequestDeliveryTarget) (friendRequestPublication, error) {
+	clock func() time.Time, target FriendRequestDeliveryTarget) (friendRequestPublication, time.Time, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return friendRequestPublication{}, err
+		return friendRequestPublication{}, time.Time{}, err
 	}
 	defer tx.Rollback()
-	if err := gate.CheckRecipient(ctx, tx, scope, target); err != nil {
-		return friendRequestPublication{}, err
+	authority, err := gate.CheckRecipient(ctx, tx, scope, target)
+	if err != nil {
+		return friendRequestPublication{}, time.Time{}, err
 	}
-	row, err := readFriendRequestPublication(ctx, tx, scope, clock().UnixMilli(), target.RequesterID, target.RequestID, target.RecipientID)
+	now := clock()
+	if !validGrantID(authority.GrantID) || !authority.ExpiresAt.After(now) {
+		return friendRequestPublication{}, time.Time{}, ErrFriendRequestDeliveryDenied
+	}
+	row, err := readFriendRequestPublication(ctx, tx, scope, now.UnixMilli(), target.RequesterID, target.RequestID, target.RecipientID)
 	if errors.Is(err, ErrFriendRequestJournal) {
-		return friendRequestPublication{}, ErrFriendRequestDeliveryDenied
+		return friendRequestPublication{}, time.Time{}, ErrFriendRequestDeliveryDenied
 	}
 	if err != nil {
-		return friendRequestPublication{}, err
+		return friendRequestPublication{}, time.Time{}, err
+	}
+	if authority.GrantID != row.grantID {
+		return friendRequestPublication{}, time.Time{}, ErrFriendRequestDeliveryDenied
 	}
 	if row.sequence == 0 {
-		return friendRequestPublication{}, ErrFriendRequestNotPublished
+		return friendRequestPublication{}, time.Time{}, ErrFriendRequestNotPublished
 	}
-	return row, tx.Commit()
+	return row, authority.ExpiresAt, tx.Commit()
 }
 
 // DispatchPublishedFriendRequest reads staged broker bytes only for a
@@ -83,7 +97,7 @@ func DispatchPublishedFriendRequest(ctx context.Context, db *sql.DB, broker Frie
 		!validGrantID(target.RecipientID) || !validGrantID(target.RecipientDeviceID) {
 		return ErrFriendRequestDeliveryDenied
 	}
-	row, err := loadFriendRequestDelivery(ctx, db, gate, scope, clock, target)
+	row, _, err := loadFriendRequestDelivery(ctx, db, gate, scope, clock, target)
 	if err != nil {
 		return err
 	}
@@ -104,7 +118,7 @@ func DispatchPublishedFriendRequest(ctx context.Context, db *sql.DB, broker Frie
 		return ErrFriendRequestBrokerConflict
 	}
 
-	release, err := gate.HoldDelivery(ctx, scope, target)
+	held, release, err := gate.HoldDelivery(ctx, scope, target)
 	if err != nil {
 		return err
 	}
@@ -112,7 +126,13 @@ func DispatchPublishedFriendRequest(ctx context.Context, db *sql.DB, broker Frie
 		return ErrFriendRequestDeliveryDenied
 	}
 	defer release()
-	current, err := loadFriendRequestDelivery(ctx, db, gate, scope, clock, target)
+	if held == nil {
+		return ErrFriendRequestDeliveryDenied
+	}
+	if _, ok := held.Deadline(); !ok {
+		return ErrFriendRequestDeliveryDenied
+	}
+	current, authorityExpiry, err := loadFriendRequestDelivery(held, db, gate, scope, clock, target)
 	if err != nil {
 		return err
 	}
@@ -123,12 +143,15 @@ func DispatchPublishedFriendRequest(ctx context.Context, db *sql.DB, broker Frie
 	if nowMS := now.UnixMilli(); nowMS <= 0 || nowMS >= row.expiresMS {
 		return ErrFriendCodeUnavailable
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if !authorityExpiry.After(now) {
+		return ErrFriendRequestDeliveryDenied
 	}
 	expiresAt := time.UnixMilli(row.expiresMS)
-	handoffCtx, cancel := context.WithTimeout(ctx, min(friendRequestHandoffLimit, expiresAt.Sub(now)))
+	handoffCtx, cancel := context.WithTimeout(held, min(friendRequestHandoffLimit, expiresAt.Sub(now), authorityExpiry.Sub(now)))
 	defer cancel()
+	if err := handoffCtx.Err(); err != nil {
+		return err
+	}
 	if err := send(handoffCtx, ciphertext, expiresAt); err != nil {
 		return err
 	}

@@ -112,6 +112,12 @@ type relaySessionEntry struct {
 	ExpiresMS int64
 }
 
+type relayResolvedSession struct {
+	Claim     relaySessionClaim
+	GrantID   string
+	ExpiresMS int64
+}
+
 type relaySessionRuntime struct {
 	authorityEffects   sync.Mutex // orders shutdown with database authority operations
 	authorityUncertain bool       // guarded by authorityEffects
@@ -263,18 +269,24 @@ func (runtime *relaySessionRuntime) finish(ctx context.Context, tx *sql.Tx, nonc
 	return relaySessionTokenPrefix + token, nil
 }
 
-// Resolve only authorizes the requested isolated operation in the supplied
-// snapshot. The adapter must hold generation fencing through the operation
-// and independently check the addressed request, target and device policy.
 func (runtime *relaySessionRuntime) resolve(ctx context.Context, tx *sql.Tx, credential string,
 	binding [32]byte, required relayRequestScope) (relaySessionClaim, error) {
+	session, err := runtime.resolveAuthorized(ctx, tx, credential, binding, required)
+	return session.Claim, err
+}
+
+// resolveAuthorized only authorizes the requested isolated operation in the supplied
+// snapshot. The adapter must hold generation fencing through the operation
+// and independently check the addressed request, target and device policy.
+func (runtime *relaySessionRuntime) resolveAuthorized(ctx context.Context, tx *sql.Tx, credential string,
+	binding [32]byte, required relayRequestScope) (relayResolvedSession, error) {
 	if tx == nil || !required.valid() || len(credential) != len(relaySessionTokenPrefix)+43 ||
 		!strings.HasPrefix(credential, relaySessionTokenPrefix) || binding == [32]byte{} {
-		return relaySessionClaim{}, errRelaySessionDenied
+		return relayResolvedSession{}, errRelaySessionDenied
 	}
 	secret, err := decodeFixed(credential[len(relaySessionTokenPrefix):], 32)
 	if err != nil {
-		return relaySessionClaim{}, errRelaySessionDenied
+		return relayResolvedSession{}, errRelaySessionDenied
 	}
 	digest := sha256.Sum256(secret)
 	clear(secret)
@@ -285,11 +297,11 @@ func (runtime *relaySessionRuntime) resolve(ctx context.Context, tx *sql.Tx, cre
 	runtime.mu.Unlock()
 	if !found || entry.Binding != binding || entry.Claim.Scopes&required != required ||
 		now.UnixMilli() < entry.IssuedMS || now.UnixMilli() >= entry.ExpiresMS {
-		return relaySessionClaim{}, errRelaySessionDenied
+		return relayResolvedSession{}, errRelaySessionDenied
 	}
 	authority, err := runtime.checkAuthority(ctx, tx, entry.Claim, required, now)
 	if err != nil {
-		return relaySessionClaim{}, err
+		return relayResolvedSession{}, err
 	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
@@ -297,9 +309,9 @@ func (runtime *relaySessionRuntime) resolve(ctx context.Context, tx *sql.Tx, cre
 	if runtime.closed || runtime.active[digest] != entry || authority.DeviceKey != entry.DeviceKey ||
 		authority.GrantID != entry.GrantID ||
 		nowMS < entry.IssuedMS || nowMS >= entry.ExpiresMS || nowMS >= authority.ExpiresMS || ctx.Err() != nil {
-		return relaySessionClaim{}, errRelaySessionDenied
+		return relayResolvedSession{}, errRelaySessionDenied
 	}
 	claim := entry.Claim
 	claim.Scopes = required
-	return claim, nil
+	return relayResolvedSession{Claim: claim, GrantID: entry.GrantID, ExpiresMS: min(entry.ExpiresMS, authority.ExpiresMS)}, nil
 }

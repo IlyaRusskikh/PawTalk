@@ -19,8 +19,8 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func relaySessionTransportBindings(t *testing.T, ctx context.Context, listener *net.TCPListener,
-	serverConfig, clientConfig *tls.Config) (serverBinding, clientBinding [32]byte) {
+func relaySessionTransportConnections(t *testing.T, ctx context.Context, listener *net.TCPListener,
+	serverConfig, clientConfig *tls.Config) (*tls.Conn, *tls.Conn) {
 	t.Helper()
 	var dialer net.Dialer
 	clientSocket, err := dialer.DialContext(ctx, "tcp4", listener.Addr().String())
@@ -50,7 +50,14 @@ func relaySessionTransportBindings(t *testing.T, ctx context.Context, listener *
 	if err := <-serverHandshake; err != nil {
 		t.Fatal(err)
 	}
-	serverBinding, err = relayConnectionBinding(server)
+	return server, client
+}
+
+func relaySessionTransportBindings(t *testing.T, ctx context.Context, listener *net.TCPListener,
+	serverConfig, clientConfig *tls.Config) (serverBinding, clientBinding [32]byte) {
+	t.Helper()
+	server, client := relaySessionTransportConnections(t, ctx, listener, serverConfig, clientConfig)
+	serverBinding, err := relayConnectionBinding(server)
 	if err != nil {
 		t.Fatal(err)
 	}

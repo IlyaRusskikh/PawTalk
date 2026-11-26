@@ -20,6 +20,7 @@ type relaySessionTestFixture struct {
 	key     ed25519.PrivateKey
 	scope   relaypolicy.FriendCodeScope
 	claim   relaySessionClaim
+	grantID string
 	binding [32]byte
 	limits  relaySessionLimits
 }
@@ -37,17 +38,19 @@ func newRelaySessionTestFixture(t *testing.T) *relaySessionTestFixture {
 		scope: relaypolicy.FriendCodeScope{RelayID: strings.Repeat("1", 64), GenerationID: strings.Repeat("2", 64)},
 		claim: relaySessionClaim{ProfileID: strings.Repeat("a", 64), DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)),
 			RosterHead: strings.Repeat("c", 64), Scopes: relayRequestSubmit},
+		grantID: strings.Repeat("d", 64),
 		binding: sha256.Sum256([]byte("synthetic connection binding")),
 		limits:  relaySessionLimits{MaxPending: 4, MaxActive: 4, ChallengeTTL: 30 * time.Second, SessionTTL: 2 * time.Minute},
 	}
 	if _, err := fixture.store.db.ExecContext(t.Context(), `CREATE TABLE relay_session_test_authority (
 		relay_id TEXT, generation_id TEXT, profile_id TEXT, device_id TEXT, roster_head TEXT,
-		device_key BLOB, allowed INTEGER, expires_ms INTEGER, enabled INTEGER) STRICT`); err != nil {
+		grant_id TEXT NOT NULL, device_key BLOB, allowed INTEGER, expires_ms INTEGER, enabled INTEGER) STRICT`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.store.db.ExecContext(t.Context(), "INSERT INTO relay_session_test_authority VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+	if _, err := fixture.store.db.ExecContext(t.Context(), "INSERT INTO relay_session_test_authority VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
 		fixture.scope.RelayID, fixture.scope.GenerationID, fixture.claim.ProfileID, fixture.claim.DeviceID, fixture.claim.RosterHead,
-		[]byte(key.Public().(ed25519.PublicKey)), int(relayRequestSubmit|relayRequestReceive), fixture.now.Add(time.Hour).UnixMilli()); err != nil {
+		fixture.grantID, []byte(key.Public().(ed25519.PublicKey)), int(relayRequestSubmit|relayRequestReceive),
+		fixture.now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	return fixture
@@ -58,10 +61,10 @@ func (fixture *relaySessionTestFixture) authorize(ctx context.Context, tx member
 ) (relaySessionAuthority, error) {
 	var authority relaySessionAuthority
 	var key []byte
-	err := tx.QueryRowContext(ctx, `SELECT relay_id, generation_id, device_key, allowed, expires_ms FROM relay_session_test_authority
+	err := tx.QueryRowContext(ctx, `SELECT relay_id, generation_id, grant_id, device_key, allowed, expires_ms FROM relay_session_test_authority
 		WHERE relay_id = ? AND generation_id = ? AND profile_id = ? AND device_id = ? AND roster_head = ? AND enabled = 1`,
 		scope.RelayID, scope.GenerationID, claim.ProfileID, claim.DeviceID, claim.RosterHead).
-		Scan(&authority.Scope.RelayID, &authority.Scope.GenerationID, &key, &authority.Allowed, &authority.ExpiresMS)
+		Scan(&authority.Scope.RelayID, &authority.Scope.GenerationID, &authority.GrantID, &key, &authority.Allowed, &authority.ExpiresMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return relaySessionAuthority{}, errRelaySessionDenied
 	}
@@ -222,6 +225,49 @@ func TestRelayDeviceSessionLimitsResolvedScopeAndAuthorityLifetime(t *testing.T)
 		t.Fatal(err)
 	}
 	resolveRelaySessionTestCredential(t, runtime, fixture, token, fixture.binding, relayRequestSubmit, errRelaySessionDenied)
+}
+
+func TestRelayDeviceSessionResolvedAuthorizationUsesExactGrantAndFreshExpiry(t *testing.T) {
+	fixture := newRelaySessionTestFixture(t)
+	fixture.claim.Scopes = relayRequestSubmit | relayRequestReceive
+	runtime := fixture.runtime(t, nil)
+	challenge := beginRelaySessionTestChallenge(t, runtime, fixture)
+	token := finishRelaySessionTestChallenge(t, runtime, fixture, challenge,
+		signRelaySessionTestChallenge(t, challenge, fixture.key), fixture.binding, nil)
+
+	const requested = relayRequestReceive
+	claim := fixture.claim
+	claim.Scopes = requested
+	want := relayResolvedSession{Claim: claim, GrantID: fixture.grantID, ExpiresMS: fixture.now.Add(fixture.limits.SessionTTL).UnixMilli()}
+	check := func(want relayResolvedSession, wantErr error) {
+		t.Helper()
+		tx := fixture.tx(t)
+		defer tx.Rollback()
+		got, err := runtime.resolveAuthorized(t.Context(), tx, token, fixture.binding, requested)
+		if !errors.Is(err, wantErr) || got != want {
+			t.Fatalf("resolveAuthorized = (%+v, %v), want (%+v, %v)", got, err, want, wantErr)
+		}
+	}
+	check(want, nil)
+	deadline := fixture.now.Add(15 * time.Second)
+	if _, err := fixture.store.db.ExecContext(t.Context(), "UPDATE relay_session_test_authority SET expires_ms = ?", deadline.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	want.ExpiresMS = deadline.UnixMilli()
+	check(want, nil)
+
+	// The alternate grant authorizes the same operation and principal.
+	if _, err := fixture.store.db.ExecContext(t.Context(), "UPDATE relay_session_test_authority SET grant_id = ?", strings.Repeat("e", 64)); err != nil {
+		t.Fatal(err)
+	}
+	check(relayResolvedSession{}, errRelaySessionDenied)
+	resolveRelaySessionTestCredential(t, runtime, fixture, token, fixture.binding, requested, errRelaySessionDenied)
+
+	if _, err := fixture.store.db.ExecContext(t.Context(), "UPDATE relay_session_test_authority SET grant_id = ?", fixture.grantID); err != nil {
+		t.Fatal(err)
+	}
+	fixture.now = deadline
+	check(relayResolvedSession{}, errRelaySessionDenied)
 }
 
 func TestRelayDeviceSessionRechecksCurrentAuthority(t *testing.T) {
