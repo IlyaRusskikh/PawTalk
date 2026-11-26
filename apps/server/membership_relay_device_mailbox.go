@@ -20,8 +20,10 @@ type authorizeRelayDirectRoute func(context.Context, membershipIdentityQuery, re
 	relaypolicy.DeviceEnvelopeAddress, time.Time) (relayDirectRouteWindow, error)
 
 type relayDirectRouteWindow struct {
+	SenderGrantID    string
 	RecipientGrantID string
 	ExpiresAt        time.Time
+	Revision         int64
 }
 
 type relayDeviceBroker interface {
@@ -44,9 +46,8 @@ type relayDeviceSubmission struct {
 	Ciphertext                     []byte
 }
 
-func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, address relaypolicy.DeviceEnvelopeAddress,
-	now time.Time) (relayDirectRouteWindow, error) {
-	scope := mailbox.gate.authority.scope
+func directRouteRosterDeadline(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+	address relaypolicy.DeviceEnvelopeAddress, now time.Time) (time.Time, error) {
 	var rosterExpiry time.Time
 	for _, identity := range [][2]string{
 		{address.SenderID, address.SenderDeviceID},
@@ -54,7 +55,7 @@ func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, ad
 	} {
 		roster, err := loadRelayRoster(ctx, tx, scope, identity[0])
 		if err != nil || roster.quarantined || roster.proof.Record.ExpiresMS <= now.UnixMilli() {
-			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+			return time.Time{}, errRelayDirectRouteDenied
 		}
 		found := false
 		for _, entry := range roster.proof.Record.Devices {
@@ -64,15 +65,26 @@ func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, ad
 			}
 		}
 		if !found {
-			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+			return time.Time{}, errRelayDirectRouteDenied
 		}
 		expires := time.UnixMilli(roster.proof.Record.ExpiresMS)
 		if rosterExpiry.IsZero() || expires.Before(rosterExpiry) {
 			rosterExpiry = expires
 		}
 	}
+	return rosterExpiry, nil
+}
+
+func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, address relaypolicy.DeviceEnvelopeAddress,
+	now time.Time) (relayDirectRouteWindow, error) {
+	scope := mailbox.gate.authority.scope
+	rosterExpiry, err := directRouteRosterDeadline(ctx, tx, scope, address, now)
+	if err != nil {
+		return relayDirectRouteWindow{}, err
+	}
 	window, err := mailbox.authorize(ctx, tx, scope, address, now)
-	if err != nil || window.RecipientGrantID == "" || !window.ExpiresAt.After(now) {
+	if err != nil || window.SenderGrantID == "" || window.RecipientGrantID == "" ||
+		window.Revision < 1 || !window.ExpiresAt.After(now) {
 		return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 	}
 	if rosterExpiry.Before(window.ExpiresAt) {
@@ -118,6 +130,9 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if err != nil {
 			return err
 		}
+		if session.GrantID != route.SenderGrantID {
+			return errRelayDirectRouteDenied
+		}
 		envelope = relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: address,
 			SenderGrantID: session.GrantID, RecipientGrantID: route.RecipientGrantID,
 			ExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
@@ -126,9 +141,19 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if err := ensureRelayDeviceMailbox(ctx, tx); err != nil {
 			return err
 		}
+		prior, err := storedRelayEnvelopeRoute(ctx, tx, gate.authority.scope, address.DeviceEnvelopeKey)
+		fresh := errors.Is(err, sql.ErrNoRows)
+		if !fresh && (err != nil || !prior.Valid || prior.Int64 != route.Revision) {
+			return errRelayDirectRouteDenied
+		}
 		record, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope)
 		if err != nil {
 			return err
+		}
+		if fresh {
+			if err := bindRelayEnvelopeRoute(ctx, tx, gate.authority.scope, address.DeviceEnvelopeKey, route.Revision); err != nil {
+				return err
+			}
 		}
 		acknowledged, err := relaypolicy.DeviceEnvelopeAcknowledged(ctx, tx, gate.authority.scope, address.DeviceEnvelopeKey)
 		if err != nil {
@@ -238,7 +263,12 @@ func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, 
 		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
 	}
 	route, err := mailbox.checkRoute(ctx, tx, address, now)
-	if err != nil || route.RecipientGrantID != record.RecipientGrantID || session.GrantID != record.RecipientGrantID {
+	if err != nil || route.SenderGrantID != record.SenderGrantID ||
+		route.RecipientGrantID != record.RecipientGrantID || session.GrantID != record.RecipientGrantID {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, errRelayDirectRouteDenied
+	}
+	bound, err := storedRelayEnvelopeRoute(ctx, tx, gate.authority.scope, key)
+	if err != nil || !bound.Valid || bound.Int64 != route.Revision {
 		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, errRelayDirectRouteDenied
 	}
 	return record, earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt), nil

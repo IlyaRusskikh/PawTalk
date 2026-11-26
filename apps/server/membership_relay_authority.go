@@ -65,38 +65,61 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		return "", err
 	}
 	remaining := authority.maxRows
-	for _, projection := range relayAuthorityProjection {
-		if err := writeFrame("table", projection.label); err != nil {
-			return "", err
-		}
-		err := func() error {
-			args := make([]any, 0, 3)
-			if projection.scoped {
-				args = append(args, authority.scope.RelayID, authority.scope.GenerationID)
-			}
-			args = append(args, int64(remaining)+1)
-			// Read one sentinel row past the remaining budget without int overflow.
-			rows, err := tx.QueryContext(ctx, projection.query+" LIMIT ?", args...)
-			if err != nil {
+	project := func(projection relayAuthorityRows, optional bool) error {
+		if !optional {
+			if err := writeFrame("table", projection.label); err != nil {
 				return err
 			}
-			defer rows.Close()
-			for rows.Next() {
-				if remaining == 0 {
-					return errRelayServerAuthorityMismatch
-				}
-				remaining--
-				var row string
-				if err := rows.Scan(&row); err != nil {
-					return err
-				}
-				if err := writeFrame("row", row); err != nil {
-					return err
-				}
-			}
-			return rows.Err()
-		}()
+		}
+		args := make([]any, 0, 3)
+		if projection.scoped {
+			args = append(args, authority.scope.RelayID, authority.scope.GenerationID)
+		}
+		args = append(args, int64(remaining)+1)
+		rows, err := tx.QueryContext(ctx, projection.query+" LIMIT ?", args...)
 		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if remaining == 0 {
+				return errRelayServerAuthorityMismatch
+			}
+			if optional {
+				if err := writeFrame("table", projection.label); err != nil {
+					return err
+				}
+				optional = false
+			}
+			remaining--
+			var row string
+			if err := rows.Scan(&row); err != nil {
+				return err
+			}
+			if err := writeFrame("row", row); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	}
+	for _, projection := range relayAuthorityProjection {
+		if err := project(projection, false); err != nil {
+			return "", err
+		}
+	}
+	// An empty additive ledger preserves the exact pre-feature authority
+	// digest. Once used, its retained revisions (including revokes) are hashed.
+	present, err := relayStrictRouteTablePresent(ctx, tx, relayDirectRoutePermissionTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"direct-routes", `
+			SELECT json_array(sender_id,sender_device_id,recipient_id,recipient_device_id,
+				sender_grant_id,recipient_grant_id,revision,expires_at_ms,revoked)
+			FROM main.relay_direct_route_permissions WHERE relay_id=? AND generation_id=?
+			ORDER BY sender_id,sender_device_id,recipient_id,recipient_device_id`, true}
+		if err := project(projection, true); err != nil {
 			return "", err
 		}
 	}

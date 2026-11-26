@@ -281,6 +281,11 @@ func observeRelayRoster(ctx context.Context, tx *sql.Tx, scope relaypolicy.Frien
 	if err != nil {
 		return "", err
 	}
+	if !first {
+		if err := revokeRemovedRelayDeviceRoutes(ctx, tx, scope, profileID, known.proof.Record.Devices, proof.Record.Devices); err != nil {
+			return "", err
+		}
+	}
 	return relayRosterAccepted, nil
 }
 

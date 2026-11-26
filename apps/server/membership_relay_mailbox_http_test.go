@@ -42,6 +42,12 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 	senderProof := signTestRelayRoster(t, sender.root, sender.device, verifiedRelayRoster{}, now)
 	recipientProof := signTestRelayRoster(t, recipient.root, recipient.device, verifiedRelayRoster{}, now, sibling)
 	senderRoster, recipientRoster := verifiedTestRelayRoster(t, senderProof), verifiedTestRelayRoster(t, recipientProof)
+	const senderGrantID, recipientGrantID = "https-sender-grant", "https-recipient-grant"
+	route := relayDirectRoutePermission{
+		SenderID: senderRoster.profileID, SenderDeviceID: senderProof.Approval.WriterDevice, SenderGrantID: senderGrantID,
+		RecipientID: recipientRoster.profileID, RecipientDeviceID: recipientProof.Approval.WriterDevice, RecipientGrantID: recipientGrantID,
+		Revision: 1, ExpiresAtMS: now.Add(2 * time.Minute).UnixMilli(),
+	}
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: scope, maxRows: 32}
 	genesis := testRelayAuthorityGenesis(t, fixture, authority)
 	mutation := func(ctx context.Context, tx *sql.Tx) error {
@@ -50,8 +56,8 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 			proof  relayRosterProof
 			grant  string
 		}{
-			{senderRoster, senderProof, "https-sender-grant"},
-			{recipientRoster, recipientProof, "https-recipient-grant"},
+			{senderRoster, senderProof, senderGrantID},
+			{recipientRoster, recipientProof, recipientGrantID},
 		} {
 			policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
 			if err := relaypolicy.IssueGrant(ctx, tx, now, policy, relaypolicy.GrantRequest{
@@ -70,7 +76,7 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 				return errRelayRosterDenied
 			}
 		}
-		return nil
+		return storeRelayDirectRoute(ctx, tx, scope, now, 0, route)
 	}
 	head, err := authority.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
 	if err != nil {
@@ -84,9 +90,9 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 		window := relayRosterSessionWindow{Scope: askedScope, Head: claim.RosterHead, ExpiresMS: at.Add(2 * time.Minute).UnixMilli()}
 		switch claim.ProfileID {
 		case senderRoster.profileID:
-			window.GrantID, window.Allowed = "https-sender-grant", relayDirectSend
+			window.GrantID, window.Allowed = senderGrantID, relayDirectSend
 		case recipientRoster.profileID:
-			window.GrantID, window.Allowed = "https-recipient-grant", relayDirectReceive
+			window.GrantID, window.Allowed = recipientGrantID, relayDirectReceive
 		default:
 			return relayRosterSessionWindow{}, errRelayRosterDenied
 		}
@@ -108,17 +114,9 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 		},
 	}
 	broker := &relayFriendRequestTestBroker{}
-	senderID, recipientID := senderProof.Approval.WriterDevice, recipientProof.Approval.WriterDevice
 	mailbox := relayDeviceMailbox{gate: gate, broker: broker, maxTTL: time.Minute,
-		limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
-		authorize: func(_ context.Context, _ membershipIdentityQuery, askedScope relaypolicy.FriendCodeScope,
-			address relaypolicy.DeviceEnvelopeAddress, at time.Time) (relayDirectRouteWindow, error) {
-			if askedScope != scope || address.SenderID != senderRoster.profileID || address.SenderDeviceID != senderID ||
-				address.RecipientID != recipientRoster.profileID || address.RecipientDeviceID != recipientID {
-				return relayDirectRouteWindow{}, errRelayDirectRouteDenied
-			}
-			return relayDirectRouteWindow{RecipientGrantID: "https-recipient-grant", ExpiresAt: at.Add(2 * time.Minute)}, nil
-		},
+		limits:    relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
+		authorize: authorizeStoredRelayDirectRoute,
 	}
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {

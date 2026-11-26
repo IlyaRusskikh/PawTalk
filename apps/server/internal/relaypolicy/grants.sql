@@ -131,6 +131,24 @@ CREATE TABLE IF NOT EXISTS relay_signal_identities (
         REFERENCES relay_session_rosters(relay_id, generation_id, profile_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_direct_route_permissions (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    recipient_device_id TEXT NOT NULL,
+    sender_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    recipient_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, recipient_id, recipient_device_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS relay_direct_route_permissions_recipient
+    ON relay_direct_route_permissions(relay_id, generation_id, recipient_id, recipient_device_id);
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,
@@ -146,6 +164,18 @@ CREATE TABLE IF NOT EXISTS relay_device_mailbox (
     expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
     broker_sequence INTEGER CHECK (broker_sequence > 0),
     PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_route_revision (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    route_revision INTEGER NOT NULL CHECK (route_revision > 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id),
+    FOREIGN KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+        REFERENCES relay_device_mailbox(relay_id, generation_id, sender_id, sender_device_id, envelope_id) ON DELETE CASCADE
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS relay_device_mailbox_ack (

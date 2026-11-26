@@ -156,6 +156,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	broker := &relayDeviceMailboxTestBroker{}
 	allowed := true
 	routeExpiry := now.Add(time.Minute)
+	routeRevision := int64(1)
 	var routeDelay time.Duration
 	senderID := senderProof.Approval.WriterDevice
 	recipientID := recipientProof.Approval.WriterDevice
@@ -168,7 +169,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 				return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 			}
 			elapsed += routeDelay
-			return relayDirectRouteWindow{RecipientGrantID: "recipient-grant", ExpiresAt: routeExpiry}, nil
+			return relayDirectRouteWindow{SenderGrantID: "sender-grant", RecipientGrantID: "recipient-grant", ExpiresAt: routeExpiry, Revision: routeRevision}, nil
 		}}
 
 	certificate, _, err := roomCertificate(nil)
@@ -357,5 +358,25 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	if count, err := mailbox.reconcile(ctx, &sweep, 1); err != nil || count != 0 ||
 		broker.deletes != 1 || broker.confirmations != 1 {
 		t.Fatalf("cleanup did not converge: count=%d deletes=%d error=%v", count, broker.deletes, err)
+	}
+	routeRevision = 2
+	previousReads := broker.gets
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, packet); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("old reservation passed with renewed route: %v", err)
+	}
+	if err := mailbox.dispatch(ctx, bindingFor(recipientServer), recipientToken, key, unexpected); !errors.Is(err, errRelayDirectRouteDenied) ||
+		broker.gets != previousReads {
+		t.Fatalf("renewed route exposed old reservation: %v, reads %d", err, broker.gets)
+	}
+	var bound int
+	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox_route_revision").Scan(&bound); err != nil || bound != 1 {
+		t.Fatalf("unexpired release lost route binding: %d, %v", bound, err)
+	}
+	// The cleanup transaction can be exercised at expiry without advancing the fixture's host lease clock.
+	if count, err := relaypolicy.ReconcileDeviceMailbox(ctx, fixture.store.db, broker, fixture.scope, packet.ExpiresAt, 1); err != nil || count != 1 {
+		t.Fatalf("route-bound expiry did not clean up: count=%d error=%v", count, err)
+	}
+	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox_route_revision").Scan(&bound); err != nil || bound != 0 {
+		t.Fatalf("expired envelope left route binding: %d, %v", bound, err)
 	}
 }

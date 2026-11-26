@@ -13,6 +13,8 @@ import (
 // Order follows foreign keys. Removing the old singleton last keeps the scope
 // available throughout the transaction. Broker data lives outside these tables.
 const (
+	relayDeviceMailboxRouteTable    = "relay_device_mailbox_route_revision"
+	relayDirectRoutePermissionTable = "relay_direct_route_permissions"
 	relaySignalIdentityTable        = "relay_signal_identities"
 	relayDeviceMailboxTable         = "relay_device_mailbox"
 	relayDeviceMailboxAckTable      = "relay_device_mailbox_ack"
@@ -22,12 +24,16 @@ const (
 )
 
 var relayOptionalMailboxTables = []string{
+	relayDeviceMailboxRouteTable,
+	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
 	relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
 	relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable,
 }
 
 var relayResetTables = []string{
+	relayDeviceMailboxRouteTable,
+	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
@@ -46,6 +52,8 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relayDeviceMailboxRouteTable,
+	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
