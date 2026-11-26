@@ -7,6 +7,7 @@ const ownedConnections = new WeakSet();
 const maxTextBytes = 64 * 1024;
 const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
+const historyPageLimit = 40;
 const hexId = /^[a-f0-9]{64}$/;
 
 function identifier(value) {
@@ -30,6 +31,41 @@ function logicalMessageKey(address, messageId) {
   return 'message.' + [address.senderProfileId, address.recipientProfileId, messageId].map(identifier).join('.');
 }
 
+function inboxKeys({ recipientProfileId, senderProfileId }) {
+  const pair = recipientProfileId + '.' + senderProfileId;
+  return { head: 'history-head.' + pair, recent: 'history.' + pair + '.', order: 'history-order.' + pair + '.',
+    legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.' };
+}
+
+function sequenceNumber(value) {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Invalid DM history sequence');
+  return number;
+}
+
+function sequenceSuffix(sequence) {
+  return String(sequence).padStart(16, '0');
+}
+
+function historyText(content) {
+  const text = JSON.parse(content.toString('utf8'));
+  if (typeof text !== 'string' || text.length === 0 || !Buffer.from(JSON.stringify(text)).equals(content)) {
+    throw new Error('Invalid DM history text');
+  }
+  return text;
+}
+
+function historyCursor(cursor) {
+  if (cursor === null) return { phase: 'recent', before: '' };
+  if (cursor?.phase === 'recent') {
+    if (typeof cursor.before !== 'string' || !/^\d{16}$/.test(cursor.before)) throw new Error('Invalid DM history cursor');
+    sequenceNumber(cursor.before);
+  } else if (cursor?.phase === 'legacy') {
+    if (cursor.before !== '') identifier(cursor.before);
+  } else throw new Error('Invalid DM history cursor');
+  return { phase: cursor.phase, before: cursor.before };
+}
+
 function stateKey(namespace, key) {
   if (typeof namespace !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(namespace) ||
     typeof key !== 'string' || !/^[A-Za-z0-9._:-]{1,400}$/.test(key)) {
@@ -40,9 +76,10 @@ function stateKey(namespace, key) {
 
 // A native connection owns the encrypted database and exposes fixed record
 // operations. Every request is queued within one SQLite writer transaction.
-function openTransaction(connection) {
+function openTransaction(connection, profileId) {
   let accepting = true;
   let commands = Promise.resolve();
+  const hasInboxHistory = profileId !== null && typeof connection.listInbox === 'function';
 
   function run(operation, cleanup) {
     let result = commands.then(operation);
@@ -59,17 +96,31 @@ function openTransaction(connection) {
     return value === null ? null : Buffer.from(blob(value, maximum, minimum));
   }
 
+  async function list(prefix, before, limit, recent) {
+    const rows = await connection.listInbox(prefix, before, limit);
+    if (!Array.isArray(rows) || rows.length > limit) throw new Error('Invalid DM history page');
+    let previous = before;
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid DM history row');
+      const [key, value] = row;
+      historyCursor({ phase: recent ? 'recent' : 'legacy', before: key });
+      if (key === '' || (previous && key >= previous)) throw new Error('Invalid DM history row order');
+      blob(value, recent ? 32 : maxTextBytes, recent ? 32 : 1);
+      previous = key;
+    }
+    return rows;
+  }
+
   const operations = {
     getIncoming(address) {
       const key = 'in.' + addressKey(address);
       const scope = { senderProfileId: address.senderProfileId, recipientProfileId: address.recipientProfileId };
+      if (profileId !== null && scope.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       return run(async () => {
         const value = await read(key, 64 + maxEnvelopeBytes, 65);
         if (!value) return null;
         const messageId = value.subarray(0, 32).toString('hex');
-        if (!await read(logicalMessageKey(scope, messageId), maxTextBytes)) {
-          throw new Error('Orphaned DM receipt');
-        }
+        if (!await read(logicalMessageKey(scope, messageId), maxTextBytes)) throw new Error('Orphaned DM receipt');
         return {
           messageId,
           digest: value.subarray(32, 64).toString('hex'),
@@ -80,6 +131,8 @@ function openTransaction(connection) {
     saveIncoming(address, { messageId, text, digest, receipt }) {
       const key = 'in.' + addressKey(address);
       const logical = logicalMessageKey(address, messageId);
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const history = inboxKeys(address);
       if (typeof text !== 'string' || !text.length || Buffer.byteLength(text) > maxTextBytes) {
         throw new Error('Invalid DM message text');
       }
@@ -88,9 +141,67 @@ function openTransaction(connection) {
         Buffer.from(identifier(digest), 'hex'), blob(receipt, maxEnvelopeBytes)]);
       return run(async () => {
         const existing = await read(logical, maxTextBytes);
-        if (existing === null) await connection.put(logical, content, true);
-        else if (!existing.equals(content)) throw new Error('Conflicting DM logical message');
+        if (existing !== null) {
+          if (!existing.equals(content)) throw new Error('Conflicting DM logical message');
+        } else {
+          await connection.put(logical, content, true);
+          if (hasInboxHistory) {
+            const head = await read(history.head, 8, 8);
+            const previous = head === null ? 0 : sequenceNumber(head.readBigUInt64BE());
+            const newest = await list(history.recent, '', 1, true);
+            if (newest.length && sequenceNumber(newest[0][0]) > previous) throw new Error('Invalid DM history head');
+            const sequence = sequenceNumber(previous + 1);
+            const order = Buffer.alloc(8);
+            order.writeBigUInt64BE(BigInt(sequence));
+            await connection.put(history.recent + sequenceSuffix(sequence), Buffer.from(messageId, 'hex'), true);
+            await connection.put(history.order + messageId, order, true);
+            await connection.put(history.head, order, false);
+          }
+        }
         await connection.put(key, record, true);
+      });
+    },
+    readIncomingHistory({ profileId: owner, peerId, cursor = null, limit = 25 }) {
+      if (!hasInboxHistory || identifier(owner) !== profileId) throw new Error('DM inbox history unavailable');
+      if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM history page size');
+      const scope = { senderProfileId: identifier(peerId), recipientProfileId: owner };
+      const history = inboxKeys(scope);
+      const { phase, before } = historyCursor(cursor);
+      return run(async () => {
+        const items = [];
+        if (phase === 'recent') {
+          const recent = await list(history.recent, before, limit + 1, true);
+          for (const [key, value] of recent.slice(0, limit)) {
+            const messageId = value.toString('hex');
+            const content = await read(logicalMessageKey(scope, messageId), maxTextBytes);
+            const order = await read(history.order + messageId, 8, 8);
+            const sequence = sequenceNumber(key);
+            if (content === null || order === null || sequence !== sequenceNumber(order.readBigUInt64BE())) {
+              throw new Error('Invalid DM history reference');
+            }
+            items.push({ messageId, text: historyText(content), sequence });
+          }
+          if (recent.length > limit) return { items, nextCursor: { phase: 'recent', before: recent[limit - 1][0] } };
+        }
+        const remaining = limit - items.length;
+        const legacyBefore = phase === 'legacy' ? before : '';
+        const legacy = await list(history.legacy, legacyBefore, remaining + 1, false);
+        for (const [messageId, content] of legacy.slice(0, remaining)) {
+          const order = await read(history.order + messageId, 8, 8);
+          if (order === null) {
+            items.push({ messageId, text: historyText(content), sequence: null });
+          } else {
+            const sequence = sequenceNumber(order.readBigUInt64BE());
+            const indexed = await read(history.recent + sequenceSuffix(sequence), 32, 32);
+            if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
+          }
+        }
+        return {
+          items,
+          nextCursor: legacy.length > remaining
+            ? { phase: 'legacy', before: remaining === 0 ? legacyBefore : legacy[remaining - 1][0] }
+            : null,
+        };
       });
     },
     getOutgoing(address) {
@@ -164,18 +275,29 @@ function openTransaction(connection) {
 
 class DMTransactionalState {
   #connection;
+  #profileId;
   #tail = Promise.resolve();
   #closing;
   #failed = false;
 
-  constructor(connection) {
+  constructor(connection, profileId = null) {
     if (!connection || !['begin', 'commit', 'rollback', 'get', 'put', 'remove', 'close']
       .every(method => typeof connection[method] === 'function')) {
       throw new TypeError('Invalid Messenger native database connection');
     }
     if (ownedConnections.has(connection)) throw new Error('Messenger database connection already owned');
+    this.#profileId = profileId === null ? null : identifier(profileId);
     ownedConnections.add(connection);
     this.#connection = connection;
+  }
+
+  readIncomingHistory(query) {
+    const { profileId, peerId, cursor, limit } = query;
+    if (this.#profileId === null || profileId !== this.#profileId) {
+      return Promise.reject(new Error('DM inbox history unavailable'));
+    }
+    const boundCursor = cursor == null ? cursor : { phase: cursor.phase, before: cursor.before };
+    return this.transaction(tx => tx.readIncomingHistory({ profileId, peerId, cursor: boundCursor, limit }));
   }
 
   transaction(callback) {
@@ -213,7 +335,7 @@ class DMTransactionalState {
       this.#failed = true;
       throw error;
     }
-    const scoped = openTransaction(connection);
+    const scoped = openTransaction(connection, this.#profileId);
     let committing = false;
     try {
       const result = await activeStore.run(this, () => callback(scoped.api));
@@ -251,7 +373,7 @@ async function openDMTransactionalState({ keyProvider, native, profileId, initia
       verifyDatabase: ({ databasePath, key }) => native.open(databasePath, key, 'verify'),
     });
     if (!connection) throw new Error('Messenger native database did not open');
-    return new DMTransactionalState(connection);
+    return new DMTransactionalState(connection, profileId);
   } catch (error) {
     if (connection && !ownedConnections.has(connection)) {
       try {

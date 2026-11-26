@@ -34,6 +34,13 @@ idempotent. `close()` releases the handle and rolls back any unfinished
 transaction. Initialize or open failures require inspection by the main-process
 recovery flow. The addon only uses fixed internal SQL.
 
+`listInbox(prefix, before, limit)` requires an active transaction. It accepts
+the exact two-profile `history.` and `message.` prefixes, a suffix cursor or
+an empty string, and up to 41 records. It returns descending suffix and Buffer
+pairs within that range. Main-process code checks the opened profile and
+interprets the records before using the results. Legacy scans may return indexed
+records so the caller can bound both scan work and page bytes.
+
 Database opens and closes, including read-only verification and finalization,
 are serialized within the addon. The last successfully closed handle shuts
 down the addon's private SQLite library. Another open handle keeps SQLite

@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import storage from '../electron/dm-transactional-state.cjs';
+import delivery from '../electron/dm-message-delivery.cjs';
+
+const { DMTransactionalState } = storage;
+const { encodeDMText, receiveDMText } = delivery;
+const id = char => char.repeat(64);
+const profileId = id('1');
+const peerId = id('2');
+const otherPeer = id('3');
+const otherProfile = id('4');
+const packet = Buffer.from('synthetic encrypted DM envelope');
+const receipt = Buffer.from('synthetic encrypted DM receipt');
+const digest = createHash('sha256').update(packet).digest('hex');
+const address = (envelopeId, senderDeviceId = id('e')) => ({
+  envelopeId, senderProfileId: peerId, senderDeviceId, recipientProfileId: profileId, recipientDeviceId: id('f'),
+});
+const legacyKey = (to, from, messageId) => 'message.' + [from, to, messageId].join('.');
+const legacyBody = text => Buffer.from(JSON.stringify(text));
+const state = (messageId, text) => ({ messageId, text, digest, receipt });
+const sortedDescending = (a, b) => (a > b ? -1 : a < b ? 1 : 0);
+
+function memoryHistoryConnection(records = new Map()) {
+  let pending;
+  return {
+    records,
+    scans: [],
+    async begin() {
+      assert.equal(pending, undefined);
+      pending = new Map(this.records);
+    },
+    async get(key) {
+      assert.ok(pending, 'KV read requires the transaction');
+      const bytes = pending.get(key);
+      return bytes ? Buffer.from(bytes) : null;
+    },
+    async put(key, bytes, insertOnly) {
+      assert.ok(pending, 'KV write requires the transaction');
+      if (insertOnly && pending.has(key)) throw new Error('synthetic duplicate key');
+      pending.set(key, Buffer.from(bytes));
+    },
+    async remove(key) {
+      assert.ok(pending, 'KV removal requires the transaction');
+      pending.delete(key);
+    },
+    async listInbox(prefix, before, limit) {
+      assert.equal(typeof prefix, 'string');
+      assert.ok(before === null || typeof before === 'string');
+      assert.ok(Number.isSafeInteger(limit) && limit > 0 && limit <= 41);
+      this.scans.push({ prefix, before, limit });
+      return [...(pending ?? this.records)]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, bytes]) => [key.slice(prefix.length), Buffer.from(bytes)])
+        .filter(([suffix]) => !before || suffix < before)
+        .sort(([a], [b]) => sortedDescending(a, b))
+        .slice(0, limit);
+    },
+    async commit() {
+      assert.ok(pending);
+      this.records = pending;
+      pending = undefined;
+    },
+    async rollback() {
+      assert.ok(pending);
+      pending = undefined;
+    },
+    async close() { assert.equal(pending, undefined); },
+  };
+}
+
+async function collect(store, input, cursor = null) {
+  const seenCursors = new Set();
+  const items = [];
+  let pages = 0;
+  do {
+    const page = await store.readIncomingHistory({ ...input, cursor });
+    pages++;
+    assert.ok(pages < 16, 'history pager must reach its end');
+    assert.ok(page.items.length <= input.limit, 'bounded history page');
+    items.push(...page.items);
+    cursor = page.nextCursor;
+    if (cursor) {
+      assert.ok(cursor.phase === 'recent' || cursor.phase === 'legacy');
+      assert.equal(typeof cursor.before, 'string');
+      if (cursor.phase === 'recent') assert.match(cursor.before, /^[0-9]{16}$/);
+      const signature = JSON.stringify(cursor);
+      assert.equal(seenCursors.has(signature), false, 'history cursor must advance, even through an empty page');
+      seenCursors.add(signature);
+    }
+  } while (cursor !== null);
+  return { items, pages };
+}
+
+test('incoming pages use received sequence before deterministic legacy IDs and stay inside the exact profile pair', async () => {
+  const connection = memoryHistoryConnection(new Map([
+    [legacyKey(profileId, peerId, id('8')), legacyBody('legacy middle')],
+    [legacyKey(profileId, peerId, id('9')), legacyBody('legacy newest ID')],
+    [legacyKey(profileId, peerId, id('7')), legacyBody('legacy oldest ID')],
+    [legacyKey(otherProfile, peerId, id('9')), legacyBody('different profile')],
+    [legacyKey(profileId, otherPeer, id('9')), legacyBody('different peer')],
+    [legacyKey(peerId, profileId, id('9')), legacyBody('reverse direction')],
+  ]));
+  const store = new DMTransactionalState(connection, profileId);
+  await store.transaction(async tx => {
+    await tx.saveIncoming(address(id('1')), state(id('f'), 'first committed'));
+    await tx.saveIncoming(address(id('2')), state(id('a'), 'second committed'));
+    await tx.saveIncoming(address(id('3')), state(id('d'), 'third committed'));
+  });
+
+  const request = { profileId, peerId, limit: 2 };
+  const { items, pages } = await collect(store, request);
+  assert.ok(pages >= 3);
+  assert.deepEqual(items, [
+    { messageId: id('d'), text: 'third committed', sequence: 3 },
+    { messageId: id('a'), text: 'second committed', sequence: 2 },
+    { messageId: id('f'), text: 'first committed', sequence: 1 },
+    { messageId: id('9'), text: 'legacy newest ID', sequence: null },
+    { messageId: id('8'), text: 'legacy middle', sequence: null },
+    { messageId: id('7'), text: 'legacy oldest ID', sequence: null },
+  ]);
+  const scans = connection.scans.length;
+  await assert.rejects(store.readIncomingHistory({ ...request, profileId: otherProfile }));
+  assert.equal(connection.scans.length, scans, 'away profile must not reach the native prefix scan');
+  assert.deepEqual((await collect(store, { ...request, peerId: otherPeer })).items, [
+    { messageId: id('9'), text: 'different peer', sequence: null },
+  ]);
+  await store.close();
+});
+
+test('exact mailbox replay and independently addressed duplicate preserve one incoming sequence', async () => {
+  const connection = memoryHistoryConnection();
+  const store = new DMTransactionalState(connection, profileId);
+  const original = address(id('1'));
+  const sameMessage = state(id('a'), 'verified incoming text');
+  let decryptions = 0;
+  const inbound = store.delivery(() => ({
+    async decryptMessage() {
+      decryptions++;
+      return encodeDMText(original, sameMessage.messageId, sameMessage.text);
+    },
+    async encryptReceipt() { return receipt; },
+  }));
+  const relay = {
+    async publishReceipt(_, bytes) { assert.deepEqual(bytes, receipt); },
+    async acknowledge(_, value) { assert.equal(value, digest); },
+  };
+  const input = { address: original, ciphertext: packet, storage: inbound, relay };
+  assert.deepEqual(await receiveDMText(input), { duplicate: false });
+  assert.deepEqual(await receiveDMText(input), { duplicate: true });
+  assert.equal(decryptions, 1);
+
+  const secondAddress = address(id('2'), id('d'));
+  const secondReceipt = Buffer.from('another independently addressed receipt');
+  await store.transaction(tx => tx.saveIncoming(secondAddress, { ...sameMessage, receipt: secondReceipt }));
+  await store.transaction(async tx => {
+    assert.deepEqual((await tx.getIncoming(original)).receipt, receipt);
+    assert.deepEqual((await tx.getIncoming(secondAddress)).receipt, secondReceipt);
+  });
+  await store.transaction(tx => tx.saveIncoming(address(id('3')), state(id('b'), 'next logical message')));
+  assert.deepEqual((await collect(store, { profileId, peerId, limit: 1 })).items, [
+    { messageId: id('b'), text: 'next logical message', sequence: 2 },
+    { messageId: sameMessage.messageId, text: sameMessage.text, sequence: 1 },
+  ]);
+  await store.close();
+});
+
+test('rollback discards the history index and exact legacy text replay keeps its old row', async () => {
+  const prior = state(id('a'), 'сохранённое сообщение');
+  const key = legacyKey(profileId, peerId, prior.messageId);
+  const connection = memoryHistoryConnection(new Map([[key, legacyBody(prior.text)]]));
+  const store = new DMTransactionalState(connection, profileId);
+  const oldEnvelope = address(id('1'));
+  await store.transaction(tx => tx.saveIncoming(oldEnvelope, prior));
+  assert.deepEqual(await store.transaction(tx => tx.getIncoming(oldEnvelope)),
+    { messageId: prior.messageId, digest, receipt });
+  assert.deepEqual(connection.records.get(key), legacyBody(prior.text));
+
+  const rolledBack = address(id('2'));
+  await assert.rejects(store.transaction(async tx => {
+    await tx.putState('ratchet', 'fixture-staged', Buffer.from('private temporary state'));
+    await tx.saveIncoming(rolledBack, state(id('b'), 'aborted history'));
+    throw new Error('synthetic rollback after indexing');
+  }), /synthetic rollback/);
+  await store.transaction(async tx => {
+    assert.equal(await tx.getState('ratchet', 'fixture-staged'), null);
+    assert.equal(await tx.getIncoming(rolledBack), null);
+    await tx.saveIncoming(address(id('3')), state(id('c'), 'replacement history'));
+  });
+  assert.deepEqual((await collect(store, { profileId, peerId, limit: 1 })).items, [
+    { messageId: id('c'), text: 'replacement history', sequence: 1 },
+    { messageId: prior.messageId, text: prior.text, sequence: null },
+  ]);
+  await store.close();
+});
+
+test('history is unavailable without a bound profile or a native reader, and after closing', async () => {
+  const query = { profileId, peerId };
+  const unscopedConnection = memoryHistoryConnection();
+  const unscoped = new DMTransactionalState(unscopedConnection);
+  await assert.rejects(unscoped.readIncomingHistory(query), /history unavailable/i);
+  assert.equal(unscopedConnection.scans.length, 0);
+  await unscoped.close();
+
+  const legacyConnection = memoryHistoryConnection(new Map([[legacyKey(profileId, peerId, id('a')), legacyBody('stored')]]));
+  delete legacyConnection.listInbox;
+  const legacy = new DMTransactionalState(legacyConnection, profileId);
+  await assert.rejects(legacy.readIncomingHistory(query), /history unavailable/i);
+  assert.equal(legacyConnection.records.size, 1);
+  await legacy.close();
+
+  const connection = memoryHistoryConnection();
+  const store = new DMTransactionalState(connection, profileId);
+  await store.close();
+  await assert.rejects(store.readIncomingHistory(query), /store is closed/i);
+  assert.equal(connection.scans.length, 0);
+});
+
+test('a legacy page containing only indexed rows advances to the older legacy message', async () => {
+  const legacy = { messageId: id('a'), text: 'legacy text beyond the first page', sequence: null };
+  const connection = memoryHistoryConnection(new Map([
+    [legacyKey(profileId, peerId, legacy.messageId), legacyBody(legacy.text)],
+  ]));
+  const store = new DMTransactionalState(connection, profileId);
+  await store.transaction(async tx => {
+    await tx.saveIncoming(address(id('1')), state(id('f'), 'indexed text with higher ID'));
+    await tx.saveIncoming(address(id('2')), state(id('d'), 'another indexed text with higher ID'));
+  });
+
+  const query = { profileId, peerId, limit: 2 };
+  const sparse = await store.readIncomingHistory({ ...query, cursor: { phase: 'legacy', before: '' } });
+  assert.deepEqual(sparse, { items: [], nextCursor: { phase: 'legacy', before: id('d') } });
+  assert.deepEqual(await store.readIncomingHistory({ ...query, cursor: sparse.nextCursor }),
+    { items: [legacy], nextCursor: null });
+  await store.close();
+});
+
+test('a corrupt recent history order rejects the entire page after a valid row', async () => {
+  const connection = memoryHistoryConnection();
+  const store = new DMTransactionalState(connection, profileId);
+  const older = state(id('a'), 'older indexed message');
+  const newer = state(id('b'), 'newer intact message');
+  await store.transaction(async tx => {
+    await tx.saveIncoming(address(id('1')), older);
+    await tx.saveIncoming(address(id('2')), newer);
+  });
+  const orderKey = ['history-order', profileId, peerId, older.messageId].join('.');
+  const correctOrder = connection.records.get(orderKey);
+  assert.equal(correctOrder.readBigUInt64BE(), 1n);
+  const corruptOrder = Buffer.alloc(8);
+  corruptOrder.writeBigUInt64BE(2n);
+  connection.records.set(orderKey, corruptOrder);
+
+  const query = { profileId, peerId, limit: 2 };
+  const scansBefore = connection.scans.length;
+  await assert.rejects(store.readIncomingHistory(query), /Invalid DM history reference/);
+  assert.equal(connection.scans.length, scansBefore + 1, 'invalid recent index does not fall back to the legacy query');
+  connection.records.set(orderKey, correctOrder);
+  assert.deepEqual((await store.readIncomingHistory(query)).items, [
+    { messageId: newer.messageId, text: newer.text, sequence: 2 },
+    { messageId: older.messageId, text: older.text, sequence: 1 },
+  ]);
+  await store.close();
+});
+
+test('a missing history head cannot allocate an already started local sequence', async () => {
+  const connection = memoryHistoryConnection();
+  const store = new DMTransactionalState(connection, profileId);
+  const headKey = ['history-head', profileId, peerId].join('.');
+  await store.transaction(async tx => {
+    await tx.saveIncoming(address(id('1')), state(id('a'), 'first'));
+    await tx.saveIncoming(address(id('2')), state(id('b'), 'second'));
+  });
+  connection.records.delete(['history', profileId, peerId, '0000000000000001'].join('.'));
+  const head = connection.records.get(headKey);
+  connection.records.delete(headKey);
+  await assert.rejects(store.transaction(tx => tx.saveIncoming(address(id('3')), state(id('c'), 'third'))),
+    /Invalid DM history head/);
+  assert.equal(connection.records.has(legacyKey(profileId, peerId, id('c'))), false);
+  assert.equal(connection.records.has(headKey), false);
+  connection.records.set(headKey, head);
+  await store.transaction(tx => tx.saveIncoming(address(id('3')), state(id('c'), 'third')));
+  const page = await store.readIncomingHistory({ profileId, peerId, limit: 1 });
+  assert.deepEqual(page.items, [{ messageId: id('c'), text: 'third', sequence: 3 }]);
+  await store.close();
+});
