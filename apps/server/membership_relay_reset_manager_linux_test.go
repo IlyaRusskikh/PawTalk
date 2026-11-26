@@ -20,12 +20,14 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
+from pawtalk_manager.runtime import _canonical_relay_reset_bootstrap
 
 fixture = json.load(sys.stdin)
 manager = controller.Controller(Path(sys.argv[2]))
@@ -34,9 +36,11 @@ manager.directory.mkdir(parents=True)
 image = 'sha256:' + 'a' * 64
 base = fixture['input']
 scope = base['binding']
-save(manager.state_file, {'project': scope['project'], 'image': release.IMAGE + '@' + image})
+installed_state = dict(project=scope['project'], image=release.IMAGE + '@' + image,
+                       volume=scope['project'], identity='synthetic Community room')
+save(manager.state_file, installed_state)
 
-def drive(config):
+def exchange_worker(config, manager_drive=None):
     env = dict(os.environ, PAWTALK_DATA_DIR=fixture['room'], PAWTALK_TEST_RELAY_RESET_WORKER='1')
     child = subprocess.Popen([fixture['executable'], '-test.run=^TestRelayResetWorkerManagerChild$', '-test.paniconexit0=false'],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
@@ -53,10 +57,13 @@ def drive(config):
                 raise ValueError('Invalid local reset frame')
             return json.loads(raw)
 
-        send(config)
-        options = {'restore_operation': config['restoreOperation']} if 'restoreOperation' in config else {}
-        authority.drive_reset_worker(config['binding'], config['previousRelayId'], config['previousGeneration'],
-                                     config['head'], bytes.fromhex(config['key']), config['nonce'], receive, send, **options)
+        send(_canonical_relay_reset_bootstrap(installed_state, config))
+        if manager_drive is None:
+            options = {'restore_operation': config['restoreOperation']} if 'restoreOperation' in config else {}
+            authority.drive_reset_worker(config['binding'], config['previousRelayId'], config['previousGeneration'],
+                                         config['head'], bytes.fromhex(config['key']), config['nonce'], receive, send, **options)
+        else:
+            manager_drive(receive, send)
         child.stdin.close()
         if child.wait(timeout=5) != 0:
             raise RuntimeError('Reset worker did not exit cleanly')
@@ -67,6 +74,80 @@ def drive(config):
         child.stdout.close()
         child.stdin.close()
 
+class FixtureInterruption(RuntimeError):
+    pass
+
+class PrivateCompose:
+    running = True
+    plans = 0
+    attempts = 0
+
+    def relay_reset_daemon(self):
+        return nullcontext()
+
+    def relay_reset_room(self, state, config):
+        assert state == installed_state and config == {}
+        return self.running
+
+    def relay_reset_plan(self, state, relay_id, generation, operation):
+        assert state == installed_state
+        self.plans += 1
+        return subprocess.run([fixture['executable'], '-test.run=^TestRelayResetWorkerManagerChild$', '-test.paniconexit0=false'],
+                              input=json.dumps([relay_id, generation, operation]).encode('ascii'),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True,
+                              env=dict(os.environ, PAWTALK_TEST_RELAY_RESET_WORKER='plan')).stdout
+
+    def stop(self, state, config):
+        assert state == installed_state and config == {} and self.running
+        self.running = False
+
+    def start(self, state, config):
+        assert state == installed_state and config == {} and not self.running
+        self.running = True
+
+    def healthy(self, state, config, identity):
+        assert state == installed_state and config == {} and self.running and identity == installed_state['identity']
+
+    def assert_no_reset_worker(self, state):
+        assert state == installed_state
+
+    def recover_relay_reset_worker(self, state, head):
+        assert state == installed_state and head == self.saved['head']
+
+    def run_relay_reset_worker(self, state, config, manager_drive):
+        assert state == installed_state and not self.running
+        self.attempts += 1
+        journal = manager._read_relay_reset_operation()
+        assert journal['generation'] == config['binding']['generation'] and journal['head'] == config['head']
+        assert journal['relayId'] == config['binding']['relayId'] == scope['relayId']
+        assert journal['previousRelayId'] == config['previousRelayId'] == base['previousRelayId']
+        assert journal['previousGeneration'] == config['previousGeneration'] == base['previousGeneration']
+        if self.attempts == 1:
+            self.saved = journal
+            raise FixtureInterruption('fixture stopped after the Manager wrote its generation')
+        assert journal == self.saved
+        exchange_worker(config, manager_drive)
+
+def run_managed_reset():
+    runtime = PrivateCompose()
+    manager.runtime = runtime
+    request = (base['previousRelayId'], base['previousGeneration'], scope['relayId'])
+    with patch.object(manager, 'config', return_value={}):
+        try:
+            manager.reset_relay_authority(*request)
+        except FixtureInterruption:
+            pass
+        else:
+            raise RuntimeError('Fixture did not exercise an interrupted managed reset')
+        saved = manager._read_relay_reset_operation()
+        assert saved == dict(runtime.saved, resume=False) and runtime.running
+        assert saved['generation'] not in (base['previousGeneration'], scope['generation'])
+        manager.reset_relay_authority(*request)
+    assert runtime.plans == 1 and runtime.attempts == 2 and runtime.running and not manager.relay_reset_journal.exists()
+    final = authority.snapshot(scope['project'], saved['generation'])
+    assert final == dict(relayId=scope['relayId'], generation=saved['generation'], committed=saved['head'], pending=None)
+    print(json.dumps({'generation': saved['generation'], 'head': saved['head']}))
+
 with patch.object(controller, 'admin', return_value=True), patch.object(
         release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {image: 2}, 'windows': {}}):
     with controller.lock(authority.lock_file, timeout=5):
@@ -74,21 +155,34 @@ with patch.object(controller, 'admin', return_value=True), patch.object(
         authority._provision_locked(installed, base['previousGeneration'], 2, fixture['previousHead'],
                                     relay_id=base['previousRelayId'])
         authority._quarantine_restore_locked()
-    with authority.reset_runtime_lease():
-        drive(base)
-    with authority.reset_runtime_lease():
-        drive(dict(base, binding=dict(scope, runtimeId='e' * 32), key='f' * 64, nonce='a' * 64))
-    final = authority.snapshot(scope['project'], scope['generation'])
-    if final != dict(relayId=scope['relayId'], generation=scope['generation'], committed=base['head'], pending=None):
-        raise RuntimeError('Manager did not finalize the exact reset')
-print('reset and replay matched')
+    if fixture.get('managed'):
+        run_managed_reset()
+    else:
+        with authority.reset_runtime_lease():
+            exchange_worker(base)
+        with authority.reset_runtime_lease():
+            exchange_worker(dict(base, binding=dict(scope, runtimeId='e' * 32), key='f' * 64, nonce='a' * 64))
+        final = authority.snapshot(scope['project'], scope['generation'])
+        if final != dict(relayId=scope['relayId'], generation=scope['generation'], committed=base['head'], pending=None):
+            raise RuntimeError('Manager did not finalize the exact reset')
+        print('reset and replay matched')
 `
 
 func TestRelayResetWorkerManagerChild(t *testing.T) {
-	if os.Getenv("PAWTALK_TEST_RELAY_RESET_WORKER") != "1" {
+	mode := os.Getenv("PAWTALK_TEST_RELAY_RESET_WORKER")
+	if mode != "1" && mode != "plan" {
 		t.Skip("helper process for the local reset fixture")
 	}
-	if err := standalone([]string{"relay-reset-worker"}); err != nil {
+	args := []string{"relay-reset-worker"}
+	if mode == "plan" {
+		var request []string
+		if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil || len(request) != 3 {
+			_, _ = fmt.Fprintln(os.Stderr, "invalid fixture plan request")
+			os.Exit(1)
+		}
+		args = append([]string{"relay-genesis-plan"}, request...)
+	}
+	if err := standalone(args); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -96,11 +190,12 @@ func TestRelayResetWorkerManagerChild(t *testing.T) {
 }
 
 func TestRelayResetWorkerWithRealManager(t *testing.T) {
-	t.Run("exact predecessor", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, false) })
-	t.Run("restored older generation", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, true) })
+	t.Run("exact predecessor", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, false, false) })
+	t.Run("restored older generation", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, true, false) })
+	t.Run("managed minted generation and retry", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, false, true) })
 }
 
-func testRelayResetWorkerWithRealManager(t *testing.T, restored bool) {
+func testRelayResetWorkerWithRealManager(t *testing.T, restored, managed bool) {
 	t.Helper()
 	python, source := relayManagerPython(t)
 	data := t.TempDir()
@@ -188,15 +283,33 @@ func testRelayResetWorkerWithRealManager(t *testing.T, restored bool) {
 		input.RestoreOperation = strings.Repeat("a", 64)
 	}
 	request, err := json.Marshal(map[string]any{"input": input, "previousHead": oldGenesis,
-		"room": data, "executable": executable})
+		"room": data, "executable": executable, "managed": managed})
 	if err != nil {
 		t.Fatal(err)
 	}
 	probe := exec.CommandContext(ctx, python, "-B", "-I", "-c", relayResetWorkerManagerScript, source, manager)
 	probe.Stdin = bytes.NewReader(request)
 	output, err := probe.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(output)) != "reset and replay matched" {
+	if err != nil {
 		t.Fatalf("real Manager/Server pipe reset: %v\n%s", err, output)
+	}
+	if managed {
+		var result struct {
+			Generation string                 `json:"generation"`
+			Head       relayHostAuthorityHead `json:"head"`
+		}
+		if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.Generation, 64) ||
+			result.Generation == binding.Generation || result.Generation == previous.GenerationID {
+			t.Fatalf("managed reset did not report the Manager-minted generation: %v", err)
+		}
+		binding.Generation = result.Generation
+		next = startupRelayAuthority(store, binding)
+		target, err = planRelayGenesis(ctx, next.scope, result.Head.Operation)
+		if err != nil || target != result.Head {
+			t.Fatalf("Manager and Server did not use the same minted-generation plan: %v", err)
+		}
+	} else if strings.TrimSpace(string(output)) != "reset and replay matched" {
+		t.Fatalf("unexpected direct Manager/Server pipe result: %s", output)
 	}
 	expectRelayAuthorityCurrent(t, fixture, next, target, nil)
 	expectRelayAuthorityGrantCount(t, fixture, 0)

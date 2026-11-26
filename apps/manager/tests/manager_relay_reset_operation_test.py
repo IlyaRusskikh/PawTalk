@@ -36,7 +36,7 @@ class RelayResetOperationTests(unittest.TestCase):
         self.previous_generation = 'b' * 64
         self.relay_id = self.previous_relay_id
         self.generation = 'c' * 64
-        self.args = (self.previous_relay_id, self.previous_generation, self.relay_id, self.generation)
+        self.args = (self.previous_relay_id, self.previous_generation, self.relay_id)
         self.project = 'pawtalk-' + '1' * 12
         digest = 'sha256:' + 'd' * 64
         self.installed = dict(project=self.project, image=release.IMAGE + '@' + digest, volume=self.project,
@@ -46,6 +46,8 @@ class RelayResetOperationTests(unittest.TestCase):
         self.enterContext(patch.object(controller, 'admin', return_value=True))
         self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 2}, 'windows': {}}))
         self.enterContext(patch.object(self.manager, 'config', return_value=self.config))
+        self.new_generation = self.enterContext(patch.object(
+            self.manager, '_new_relay_generation', side_effect=lambda: self.generation))
         old = dict(revision=1, operation='e' * 64, digest='f' * 64)
         self.authority.provision(self.previous_generation, 2, old)
         floor = self.read_floor()
@@ -130,7 +132,7 @@ class RelayResetOperationTests(unittest.TestCase):
         journal = json.loads(self.journal.read_text(encoding='utf-8'))
         self.assertEqual((journal['project'], journal['previousRelayId'], journal['previousGeneration'],
                           journal['relayId'], journal['generation'], journal['head']['operation'], journal['resume']),
-                         (self.project, *self.args, self.plans[0], True))
+                         (self.project, *self.args, self.generation, self.plans[0], True))
         self.events.append('stop')
         self.running = False
 
@@ -262,28 +264,52 @@ class RelayResetOperationTests(unittest.TestCase):
         self.assertEqual(self.actions, ['authorize', 'finalize', 'observe'])
         self.assertEqual(self.bootstraps[0], self.bootstraps[1])
         self.assertEqual(len(set(self.plans)), 1)
+        self.new_generation.assert_called_once_with()
         self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, self.bootstraps[0])
         self.runtime.start.assert_called_once_with(self.installed, self.config)
         self.assertFalse(self.journal.exists())
 
+    def test_new_reset_rejects_caller_selected_generations(self):
+        for generation, message in ((self.previous_generation, 'Invalid managed Linux Relay reset scope'),
+                                    ('7' * 64, 'Manager selects the generation')):
+            with self.subTest(generation=generation), self.assertRaisesRegex(ValueError, message):
+                self.manager.reset_relay_authority(*self.args, generation)
+        self.new_generation.assert_not_called()
+        self.runtime.relay_reset_plan.assert_not_called()
+        self.runtime.stop.assert_not_called()
+        self.runtime.run_relay_reset_worker.assert_not_called()
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.assertFalse(self.journal.exists())
+
     def test_worker_failure_retains_exact_retry_and_rejects_other_intent(self):
+        def mint_generation():
+            self.assert_lifetime_leases_held()
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with controller.lock(self.authority.lock_file, timeout=0):
+                    self.fail('Authority lock released before generation selection')
+            return self.generation
+
+        self.new_generation.side_effect = mint_generation
         self.worker_failed = True
         with self.assertRaisesRegex(OSError, 'worker failed before sending isolation'):
             self.manager.reset_relay_authority(*self.args)
         previous_journal = self.journal.read_bytes()
-        self.assertFalse(json.loads(previous_journal)['resume'])
+        operation = json.loads(previous_journal)
+        self.assertFalse(operation['resume'])
+        self.assertEqual(operation['generation'], self.generation)
         self.assertEqual(self.read_floor(), self.old_floor)
         self.runtime.start.assert_called_once_with(self.installed, self.config)
         self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
         self.assertTrue(self.running)
         with self.assertRaises((ValueError, RuntimeError)):
-            self.manager.reset_relay_authority(*self.args[:3], '7' * 64)
+            self.manager.reset_relay_authority(*self.args, '7' * 64)
         self.assertEqual(self.journal.read_bytes(), previous_journal)
         self.runtime.run_relay_reset_worker.assert_called_once()
         self.worker_failed = False
-        self.manager.reset_relay_authority(*self.args)
+        self.manager.reset_relay_authority(*self.args, self.generation)
         self.assertEqual(self.bootstraps[0], self.bootstraps[1])
-        self.assertEqual(len(set(self.plans)), 1)
+        self.assertEqual(self.plans, [operation['head']['operation']])
+        self.new_generation.assert_called_once_with()
         self.runtime.recover_relay_reset_worker.assert_called_once_with(self.installed, self.bootstraps[0])
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.runtime.stop.call_count, 2)
@@ -460,7 +486,7 @@ class RelayResetOperationTests(unittest.TestCase):
         with controller.lock(self.authority.lock_file, timeout=0):
             self.authority._quarantine_restore_locked()
             self.previous_generation, self.generation = self.generation, '8' * 64
-            self.args = (self.previous_relay_id, self.previous_generation, self.relay_id, self.generation)
+            self.args = (self.previous_relay_id, self.previous_generation, self.relay_id)
             _, _, operation, _ = self.manager._prepare_relay_reset_locked(*self.args)
         self.assertNotIn('restoreOperation', operation)
 
@@ -494,7 +520,7 @@ class RelayResetOperationTests(unittest.TestCase):
 
     def test_watchdog_recovers_only_community_and_retains_quarantined_reset(self):
         journal = self.interrupted_reset()
-        self.authority.stage_reset(self.project, *self.args, journal['head'], lambda: None)
+        self.authority.stage_reset(self.project, *self.args, self.generation, journal['head'], lambda: None)
         floor = self.authority.path.read_bytes()
 
         def recover_worker(state, head):
@@ -776,14 +802,21 @@ class RelayResetOperationTests(unittest.TestCase):
 
 class RelayResetCLITests(unittest.TestCase):
     options = ('--previous-relay-id', 'a' * 64, '--previous-generation', 'b' * 64,
-               '--relay-id', 'a' * 64, '--generation', 'c' * 64)
+               '--relay-id', 'a' * 64)
+    resume_option = ('--generation', 'c' * 64)
 
-    def test_reset_parser_requires_both_scopes_and_confirmation(self):
+    def test_reset_parser_requires_predecessor_relay_and_confirmation(self):
         args = cli.arguments(['relay-authority', 'reset', *self.options, '--yes'])
         self.assertEqual((args.action, args.previous_relay_id, args.previous_generation, args.relay_id, args.generation),
-                         ('reset', *self.options[1::2]))
+                         ('reset', *self.options[1::2], None))
         self.assertTrue(args.yes)
-        for rest in (self.options, (*self.options[:-2], '--yes'), (*self.options, '--yes', '--worker', '/tmp/override')):
+        resumed = cli.arguments(['relay-authority', 'reset', *self.options, *self.resume_option, '--yes'])
+        self.assertEqual(resumed.generation, self.resume_option[1])
+        missing_scope_options = [
+            (*self.options[:index], *self.options[index + 2:], '--yes')
+            for index in range(0, len(self.options), 2)
+        ]
+        for rest in (self.options, *missing_scope_options, (*self.options, '--yes', '--worker', '/tmp/override')):
             with self.subTest(rest=rest), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.arguments(['relay-authority', 'reset', *rest])
 
@@ -808,7 +841,7 @@ class RelayResetCLITests(unittest.TestCase):
             self.assertEqual(cli.relay_authority_command(target, args), 0)
             run.assert_not_called()
             atomic.assert_not_called()
-        target.reset_relay_authority.assert_called_once_with(*self.options[1::2])
+        target.reset_relay_authority.assert_called_once_with(*self.options[1::2], None)
 
 
 if __name__ == '__main__':

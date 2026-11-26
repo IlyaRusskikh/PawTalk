@@ -808,11 +808,12 @@ class Controller:
             return self.relay_recovery._provision_locked(installed, generation, 2, initial,
                                                         allow_genesis=True, relay_id=relay_id)
 
-    def reset_relay_authority(self, previous_relay_id, previous_generation, relay_id, generation):
+    def reset_relay_authority(self, previous_relay_id, previous_generation, relay_id, generation=None):
         """Run an operator-confirmed reset against the exact managed Linux room."""
         if (sys.platform != 'linux' or previous_generation == generation
                 or any(not _relay_observation_matches(value, r'[a-f0-9]{64}')
-                       for value in (previous_relay_id, previous_generation, relay_id, generation))):
+                       for value in (previous_relay_id, previous_generation, relay_id))
+                or generation is not None and not _relay_observation_matches(generation, r'[a-f0-9]{64}')):
             raise ValueError('Invalid managed Linux Relay reset scope')
         recovery = self.relay_recovery
         with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
@@ -820,6 +821,7 @@ class Controller:
             with lock(recovery.lock_file, timeout=5):
                 state, config, operation, running = self._prepare_relay_reset_locked(
                     previous_relay_id, previous_generation, relay_id, generation)
+            generation = operation['generation']
             binding = {'project': state['project'], 'relayId': relay_id, 'generation': generation,
                        'runtimeId': secrets.token_hex(16)}
             secret, nonce = secrets.token_bytes(32), secrets.token_hex(32)
@@ -925,8 +927,18 @@ class Controller:
     def _read_relay_reset_operation(self):
         return _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
 
-    def _prepare_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation):
+    @staticmethod
+    def _new_relay_generation():
+        return secrets.token_hex(32)
+
+    def _prepare_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation=None):
         operation = self._read_relay_reset_operation()
+        if operation is None:
+            if generation is not None:
+                raise ValueError('The Manager selects the generation for a new Relay reset')
+            generation = self._new_relay_generation()
+        elif generation is None:
+            generation = operation.get('generation')
         state, scope, receipt = self._validate_relay_reset_locked(
             previous_relay_id, previous_generation, relay_id, generation, operation)
         if receipt is not None:

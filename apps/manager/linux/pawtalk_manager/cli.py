@@ -1016,8 +1016,9 @@ def arguments(argv):
     relay_provision.add_argument('--relay-id', required=True)
     relay_provision.add_argument('--generation', required=True)
     relay_reset = relay_action.add_parser('reset')
-    for name in ('previous-relay-id', 'previous-generation', 'relay-id', 'generation'):
+    for name in ('previous-relay-id', 'previous-generation', 'relay-id'):
         relay_reset.add_argument('--'+name, required=True)
+    relay_reset.add_argument('--generation', help='resume only the reset with this recorded generation')
     relay_reset.add_argument('--yes', action='store_true', required=True)
     for name in ('register', 'start', 'stop', 'supervise'):
         relay_action.add_parser(name)
