@@ -251,6 +251,8 @@ func TestRelayRosterSessionUsesCurrentWriterAndExactGrant(t *testing.T) {
 	fixture.claim.RosterHead = newHead.head
 	oldDevice := beginRelaySessionTestChallenge(t, runtime, fixture)
 	finishRelaySessionTestChallenge(t, runtime, fixture, oldDevice, signRelaySessionTestChallenge(t, oldDevice, former), fixture.binding, errRelayRosterDenied)
+	// The successor's key is used from a separate TLS connection.
+	fixture.binding[0] ^= 1
 	fixture.claim.DeviceID = newProof.Approval.WriterDevice
 	newDevice := beginRelaySessionTestChallenge(t, runtime, fixture)
 	const receive = relayRequestReceive

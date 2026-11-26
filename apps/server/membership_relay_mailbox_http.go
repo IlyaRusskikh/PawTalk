@@ -1,0 +1,291 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+const (
+	relayMailboxHTTPPath        = "/api/dm/v1/mailbox"
+	relayMailboxCiphertextLimit = 256 * 1024
+	relayMailboxRequestLimit    = ((relayMailboxCiphertextLimit + 2) / 3 * 4) + 2048
+	relayMailboxRequestTimeout  = 5 * time.Second
+)
+
+type relayMailboxHTTPHandler struct {
+	mailbox relayDeviceMailbox
+	slots   chan struct{}
+}
+
+// The caller must register this only for a qualified, supervised Relay. Slots
+// bound simultaneous request bodies and room-fence contenders before any auth
+// work. A public listener also needs per-peer admission and connection bounds.
+func newRelayMailboxHTTPHandler(mailbox relayDeviceMailbox, maxInFlight int) http.Handler {
+	if maxInFlight <= 0 {
+		return http.NotFoundHandler()
+	}
+	return &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight)}
+}
+
+type relayMailboxHTTPRequest struct {
+	op, profileID, deviceID, rosterHead  string
+	scopes                               relayRequestScope
+	nonce, signature                     string
+	senderID, senderDeviceID, envelopeID string
+	recipientID, recipientDeviceID       string
+	expiresAtMS                          int64
+	ciphertext                           string
+	digest                               string
+}
+
+func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
+	var request relayMailboxHTTPRequest
+	fields := map[string]any{
+		"op": &request.op, "profileId": &request.profileID, "deviceId": &request.deviceID,
+		"rosterHead": &request.rosterHead, "scopes": &request.scopes, "nonce": &request.nonce,
+		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
+		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
+		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest,
+	}
+	decoder := json.NewDecoder(body)
+	open, err := decoder.Token()
+	if err != nil || open != json.Delim('{') {
+		return request, errRelaySessionDenied
+	}
+	seen := make(map[string]bool, 7)
+	for decoder.More() {
+		name, err := decoder.Token()
+		key, ok := name.(string)
+		target := fields[key]
+		if err != nil || !ok || target == nil || seen[key] || decoder.Decode(target) != nil {
+			return request, errRelaySessionDenied
+		}
+		seen[key] = true
+	}
+	closeToken, err := decoder.Token()
+	if err != nil || closeToken != json.Delim('}') {
+		return request, errRelaySessionDenied
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return request, errRelaySessionDenied
+	}
+
+	var expected []string
+	switch request.op {
+	case "begin":
+		expected = []string{"profileId", "deviceId", "rosterHead", "scopes"}
+	case "finish":
+		expected = []string{"nonce", "signature"}
+	case "submit":
+		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "fetch":
+		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
+	case "acknowledge":
+		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
+	default:
+		return request, errRelaySessionDenied
+	}
+	if len(seen) != len(expected)+1 {
+		return request, errRelaySessionDenied
+	}
+	for _, key := range expected {
+		if !seen[key] {
+			return request, errRelaySessionDenied
+		}
+	}
+	return request, nil
+}
+
+func writeRelayMailboxHTTP(w http.ResponseWriter, status int, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status)
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+	return http.NewResponseController(w).Flush()
+}
+
+func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != relayMailboxHTTPPath || r.URL.IsAbs() || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.NotFound(w, r)
+		return
+	}
+
+	controller := http.NewResponseController(w)
+	ctx, cancel := context.WithTimeout(r.Context(), relayMailboxRequestTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if controller.SetWriteDeadline(deadline) != nil || controller.SetReadDeadline(deadline) != nil {
+		panic(http.ErrAbortHandler)
+	}
+	defer func() {
+		_ = controller.SetWriteDeadline(time.Time{})
+		_ = controller.SetReadDeadline(time.Time{})
+	}()
+
+	// Require the HTTP/1.1 session used by the private Client transport and take
+	// the TLS exporter from the actual request, never a client-supplied header.
+	if r.Method != http.MethodPost || r.ProtoMajor != 1 || r.ProtoMinor != 1 ||
+		r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.Header.Get("Origin") != "" ||
+		r.Header.Get("Content-Type") != "application/json" || len(r.TransferEncoding) != 0 ||
+		r.ContentLength <= 0 || r.ContentLength > relayMailboxRequestLimit {
+		w.Header().Set("Connection", "close")
+		_ = writeRelayMailboxHTTP(w, http.StatusForbidden, map[string]string{"error": "denied"})
+		return
+	}
+
+	select {
+	case handler.slots <- struct{}{}:
+		defer func() { <-handler.slots }()
+	default:
+		w.Header().Set("Connection", "close")
+		_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, relayMailboxRequestLimit)
+	request, parseErr := readRelayMailboxHTTPRequest(body)
+	headers := r.Header.Values("Authorization")
+	binding, bindErr := relayTLSStateBinding(*r.TLS)
+	written := false
+	reply := func(value any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		written = true
+		return writeRelayMailboxHTTP(w, http.StatusOK, value)
+	}
+	if parseErr == nil && bindErr == nil {
+		if err := handler.handle(ctx, controller, request, headers, binding, reply); err == nil {
+			return
+		}
+	}
+	if written || ctx.Err() != nil {
+		// An incomplete success frame may already contain protected data.
+		// Close the connection instead of appending another response.
+		panic(http.ErrAbortHandler)
+	}
+	if parseErr != nil {
+		w.Header().Set("Connection", "close")
+	}
+	if err := writeRelayMailboxHTTP(w, http.StatusForbidden, map[string]string{"error": "denied"}); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *http.ResponseController,
+	request relayMailboxHTTPRequest, authorization []string, binding [32]byte, reply func(any) error) error {
+	mailbox := handler.mailbox
+	if request.op == "begin" || request.op == "finish" {
+		if len(authorization) != 0 {
+			return errRelaySessionDenied
+		}
+		if request.op == "begin" {
+			challenge, err := mailbox.gate.beginDeviceSession(ctx, binding, relaySessionClaim{
+				ProfileID: request.profileID, DeviceID: request.deviceID, RosterHead: request.rosterHead, Scopes: request.scopes,
+			})
+			if err != nil {
+				return err
+			}
+			if err := reply(map[string]relayDeviceChallenge{"challenge": challenge}); err != nil {
+				mailbox.gate.runtime.discardChallenge(challenge.Nonce)
+				return err
+			}
+			return nil
+		}
+		credential, err := mailbox.gate.finishDeviceSession(ctx, binding, request.nonce, request.signature)
+		if err != nil {
+			return err
+		}
+		if err := reply(map[string]string{"credential": credential}); err != nil {
+			mailbox.gate.runtime.discardCredential(credential)
+			return err
+		}
+		return nil
+	}
+	if len(authorization) != 1 || !strings.HasPrefix(authorization[0], "Bearer "+relaySessionTokenPrefix) ||
+		len(authorization[0]) != len("Bearer "+relaySessionTokenPrefix)+43 {
+		return errRelaySessionDenied
+	}
+	credential := strings.TrimPrefix(authorization[0], "Bearer ")
+	if !validHexID(request.envelopeID, 64) {
+		return errRelaySessionDenied
+	}
+	if request.op == "submit" {
+		if !validHexID(request.recipientID, 64) || !validHexID(request.recipientDeviceID, 64) || request.expiresAtMS <= 0 ||
+			len(request.ciphertext) > base64.StdEncoding.EncodedLen(relayMailboxCiphertextLimit) {
+			return errRelaySessionDenied
+		}
+		bytes, err := base64.StdEncoding.Strict().DecodeString(request.ciphertext)
+		if err != nil || len(bytes) == 0 || len(bytes) > relayMailboxCiphertextLimit ||
+			base64.StdEncoding.EncodeToString(bytes) != request.ciphertext {
+			return errRelaySessionDenied
+		}
+		sequence, err := mailbox.submit(ctx, binding, credential, relayDeviceSubmission{
+			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID, EnvelopeID: request.envelopeID,
+			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: bytes,
+		})
+		if err != nil {
+			return err
+		}
+		return reply(map[string]string{"sequence": strconv.FormatUint(sequence, 10)})
+	}
+	if !validHexID(request.senderID, 64) || !validHexID(request.senderDeviceID, 64) {
+		return errRelaySessionDenied
+	}
+	key := relaypolicy.DeviceEnvelopeKey{
+		SenderID: request.senderID, SenderDeviceID: request.senderDeviceID, EnvelopeID: request.envelopeID,
+	}
+	if request.op == "acknowledge" {
+		if !validHexID(request.digest, 64) {
+			return errRelaySessionDenied
+		}
+		var digest [32]byte
+		if _, err := hex.Decode(digest[:], []byte(request.digest)); err != nil {
+			return errRelaySessionDenied
+		}
+		if err := mailbox.acknowledge(ctx, binding, credential, key, digest); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
+	return mailbox.dispatch(ctx, binding, credential, key, func(handoff context.Context, ciphertext []byte, expires time.Time) error {
+		deadline, _ := handoff.Deadline()
+		if err := controller.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+		if err := handoff.Err(); err != nil {
+			return err
+		}
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(handoff, func() {
+			_ = controller.SetWriteDeadline(time.Now())
+			close(interrupted)
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
+		return reply(struct {
+			Ciphertext  []byte `json:"ciphertext"`
+			ExpiresAtMS int64  `json:"expiresAtMs"`
+		}{Ciphertext: ciphertext, ExpiresAtMS: expires.UnixMilli()})
+	})
+}

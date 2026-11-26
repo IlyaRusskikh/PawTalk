@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"database/sql"
 	"errors"
-	"io"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -86,13 +84,9 @@ func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, ad
 // submit commits metadata before an opaque packet can reach the broker.
 // The authenticated connection provides the sender identity. The gate holds
 // the same room fence used by grant/device revocation through broker I/O.
-func (mailbox relayDeviceMailbox) submit(ctx context.Context, conn *tls.Conn, credential string, input relayDeviceSubmission) (uint64, error) {
-	if mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || mailbox.maxTTL <= 0 {
+func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, credential string, input relayDeviceSubmission) (uint64, error) {
+	if binding == [32]byte{} || mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || mailbox.maxTTL <= 0 {
 		return 0, errRelayDirectRouteDenied
-	}
-	binding, err := relayConnectionBinding(conn)
-	if err != nil {
-		return 0, err
 	}
 	gate := mailbox.gate
 	held, observation, release, err := gate.holdCurrent(ctx)
@@ -200,14 +194,10 @@ func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, 
 
 // acknowledge settles only this relay's copy. The sender's delivery status
 // still requires its own end-to-end authenticated receipt from the device.
-func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, conn *tls.Conn, credential string,
+func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, binding [32]byte, credential string,
 	key relaypolicy.DeviceEnvelopeKey, digest [sha256.Size]byte) error {
-	if mailbox.gate == nil || mailbox.authorize == nil {
+	if binding == [32]byte{} || mailbox.gate == nil || mailbox.authorize == nil {
 		return errRelayDirectRouteDenied
-	}
-	binding, err := relayConnectionBinding(conn)
-	if err != nil {
-		return err
 	}
 	return mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		record, expires, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
@@ -247,23 +237,14 @@ func (mailbox relayDeviceMailbox) checkDispatch(ctx context.Context, tx *sql.Tx,
 // dispatch derives the exact receiving device from TLS and checks current
 // authority again after broker I/O. A successful write leaves the envelope
 // queued for a separately authenticated device receipt.
-func (mailbox relayDeviceMailbox) dispatch(ctx context.Context, conn *tls.Conn, credential string, key relaypolicy.DeviceEnvelopeKey,
-	priorWriteDeadline time.Time, send func(context.Context, io.Writer, []byte, time.Time) error) error {
-	if mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || send == nil {
+func (mailbox relayDeviceMailbox) dispatch(ctx context.Context, binding [32]byte, credential string, key relaypolicy.DeviceEnvelopeKey,
+	send func(context.Context, []byte, time.Time) error) error {
+	if binding == [32]byte{} || mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || send == nil {
 		return errRelayDirectRouteDenied
-	}
-	if !priorWriteDeadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, priorWriteDeadline)
-		defer cancel()
-	}
-	binding, err := relayConnectionBinding(conn)
-	if err != nil {
-		return err
 	}
 	gate := mailbox.gate
 	var record relaypolicy.DeviceMailboxRecord
-	err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
 		record, _, err = mailbox.checkDispatch(ctx, tx, binding, credential, key)
 		return err
@@ -301,9 +282,10 @@ func (mailbox relayDeviceMailbox) dispatch(ctx context.Context, conn *tls.Conn, 
 	now := gate.clock()
 	handoff, cancel := context.WithTimeout(held, min(record.ExpiresAt.Sub(now), expires.Sub(now)))
 	defer cancel()
-	if err := writeRelayTLSFrame(handoff, conn, priorWriteDeadline, func(writer io.Writer) error {
-		return send(handoff, writer, ciphertext, record.ExpiresAt)
-	}); err != nil {
+	if err := handoff.Err(); err != nil {
+		return err
+	}
+	if err := send(handoff, ciphertext, record.ExpiresAt); err != nil {
 		return err
 	}
 	return handoff.Err()

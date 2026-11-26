@@ -138,27 +138,40 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		serverBinding, err := relayConnectionBinding(server)
+		if err != nil || serverBinding != binding {
+			t.Fatalf("mismatched client and Server bindings: %v", err)
+		}
 		claim := relaySessionClaim{ProfileID: roster.profileID, RosterHead: roster.head,
 			DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)), Scopes: access}
-		wire, err := gate.beginDeviceSession(ctx, server, claim)
+		wire, err := gate.beginDeviceSession(ctx, serverBinding, claim)
 		if err != nil {
 			t.Fatal(err)
 		}
 		challenge := relaySessionChallenge{Scope: relaypolicy.FriendCodeScope{RelayID: wire.RelayID, GenerationID: wire.GenerationID},
 			RuntimeID: wire.RuntimeID, Claim: claim, Nonce: wire.Nonce, IssuedMS: wire.IssuedMS, ExpiresMS: wire.ExpiresMS, binding: binding}
 		proof := signRelaySessionTestChallenge(t, challenge, key)
-		token, err := gate.finishDeviceSession(ctx, server, wire.Nonce, proof)
+		token, err := gate.finishDeviceSession(ctx, serverBinding, wire.Nonce, proof)
 		if err != nil || token == "" {
 			t.Fatalf("Relay did not authorize the TLS device: %v", err)
 		}
-		if replay, err := gate.finishDeviceSession(ctx, server, wire.Nonce, proof); replay != "" || !errors.Is(err, errRelaySessionDenied) {
+		if replay, err := gate.finishDeviceSession(ctx, serverBinding, wire.Nonce, proof); replay != "" || !errors.Is(err, errRelaySessionDenied) {
 			t.Fatalf("Relay reissued device credentials: %v", err)
 		}
 		return server, client, token
 	}
+	bindingFor := func(conn *tls.Conn) [32]byte {
+		t.Helper()
+		binding, err := relayConnectionBinding(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binding
+	}
 	senderServer, _, senderToken := startSession(senderRoster, sender.device, relayDirectSend)
+	senderBinding := bindingFor(senderServer)
 	hostAvailable = false
-	denied, err := gate.beginDeviceSession(ctx, senderServer, relaySessionClaim{ProfileID: senderRoster.profileID,
+	denied, err := gate.beginDeviceSession(ctx, senderBinding, relaySessionClaim{ProfileID: senderRoster.profileID,
 		RosterHead: senderRoster.head, DeviceID: senderID, Scopes: relayDirectSend})
 	if denied.Nonce != "" || !errors.Is(err, errRelayHostObservationDenied) {
 		t.Fatalf("Relay issued a challenge without current host authority: %v", err)
@@ -170,40 +183,40 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	key := relaypolicy.DeviceEnvelopeKey{SenderID: senderRoster.profileID, SenderDeviceID: senderID, EnvelopeID: strings.Repeat("e", 64)}
 	packet := relayDeviceSubmission{RecipientID: recipientRoster.profileID, RecipientDeviceID: recipientID,
 		EnvelopeID: key.EnvelopeID, ExpiresAt: now.Add(time.Minute), Ciphertext: []byte("opaque queued packet")}
-	if _, err := mailbox.submit(ctx, requestServer, requestToken, packet); !errors.Is(err, errRelaySessionDenied) || broker.record != nil {
+	if _, err := mailbox.submit(ctx, bindingFor(requestServer), requestToken, packet); !errors.Is(err, errRelaySessionDenied) || broker.record != nil {
 		t.Fatalf("request-only token was allowed to submit a direct packet: %v", err)
 	}
 	tooLong := packet
 	tooLong.ExpiresAt = now.Add(time.Minute + time.Millisecond)
-	if _, err := mailbox.submit(ctx, senderServer, senderToken, tooLong); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) || broker.record != nil {
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, tooLong); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) || broker.record != nil {
 		t.Fatalf("packet bypassed the trusted queue lifetime: %v", err)
 	}
 	for range 2 {
-		if sequence, err := mailbox.submit(ctx, senderServer, senderToken, packet); err != nil || sequence != 41 {
+		if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
 			t.Fatalf("canonical send or retry: sequence %d, error %v", sequence, err)
 		}
 	}
 	readdressed := packet
 	readdressed.RecipientDeviceID = publicKeyID(sibling.Public().(ed25519.PublicKey))
-	if _, err := mailbox.submit(ctx, senderServer, senderToken, readdressed); !errors.Is(err, errRelayDirectRouteDenied) {
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, readdressed); !errors.Is(err, errRelayDirectRouteDenied) {
 		t.Fatalf("route authorization allowed another device: %v", err)
 	}
-	unexpected := func(context.Context, io.Writer, []byte, time.Time) error {
+	unexpected := func(context.Context, []byte, time.Time) error {
 		t.Fatal("denied device reached the transport")
 		return nil
 	}
-	if err := mailbox.dispatch(ctx, siblingServer, siblingToken, key, time.Time{}, unexpected); err == nil || broker.gets != 0 {
+	if err := mailbox.dispatch(ctx, bindingFor(siblingServer), siblingToken, key, unexpected); err == nil || broker.gets != 0 {
 		t.Fatalf("a different device of the same Friends profile accessed the broker: %v (%d reads)", err, broker.gets)
 	}
 	broker.before = func() { allowed = false }
-	if err := mailbox.dispatch(ctx, recipientServer, recipientToken, key, time.Time{}, unexpected); !errors.Is(err, errRelayDirectRouteDenied) || broker.gets != 1 {
+	if err := mailbox.dispatch(ctx, bindingFor(recipientServer), recipientToken, key, unexpected); !errors.Is(err, errRelayDirectRouteDenied) || broker.gets != 1 {
 		t.Fatalf("lost route allowed delivery after broker read: %v (%d reads)", err, broker.gets)
 	}
 	allowed = true
 	broker.before = nil
 	routeExpiry = now.Add(time.Second)
-	if err := mailbox.dispatch(ctx, recipientServer, recipientToken, key, time.Time{},
-		func(handoff context.Context, writer io.Writer, ciphertext []byte, deadline time.Time) error {
+	if err := mailbox.dispatch(ctx, bindingFor(recipientServer), recipientToken, key,
+		func(handoff context.Context, ciphertext []byte, deadline time.Time) error {
 			cutoff, ok := handoff.Deadline()
 			if !ok || time.Until(cutoff) > time.Second {
 				t.Fatal("handoff exceeded the verified route window")
@@ -211,8 +224,10 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 			if !deadline.Equal(packet.ExpiresAt) {
 				t.Fatal("transport did not carry original envelope expiry")
 			}
-			_, err := writer.Write(ciphertext)
-			return err
+			return writeRelayTLSFrame(handoff, recipientServer, time.Time{}, func(writer io.Writer) error {
+				_, err := writer.Write(ciphertext)
+				return err
+			})
 		}); err != nil {
 		t.Fatal(err)
 	}
@@ -225,36 +240,36 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		t.Fatalf("recipient TLS did not receive the exact opaque bytes: %v", err)
 	}
 	digest := sha256.Sum256(packet.Ciphertext)
-	if err := mailbox.acknowledge(ctx, siblingServer, siblingToken, key, digest); err == nil {
+	if err := mailbox.acknowledge(ctx, bindingFor(siblingServer), siblingToken, key, digest); err == nil {
 		t.Fatal("another device acknowledged the packet")
 	}
-	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, sha256.Sum256([]byte("different packet"))); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+	if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, sha256.Sum256([]byte("different packet"))); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
 		t.Fatalf("wrong digest was accepted: %v", err)
 	}
 	allowed = false
-	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); !errors.Is(err, errRelayDirectRouteDenied) {
+	if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, digest); !errors.Is(err, errRelayDirectRouteDenied) {
 		t.Fatalf("removed route allowed settlement: %v", err)
 	}
 	allowed = true
 	routeDelay = time.Second
-	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+	if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, digest); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
 		t.Fatalf("route expired before settlement: %v", err)
 	}
 	routeDelay = 0
 	elapsed = 0
 	broker.before = func() {
-		if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); err != nil {
+		if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, digest); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := mailbox.dispatch(ctx, recipientServer, recipientToken, key, time.Time{}, unexpected); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+	if err := mailbox.dispatch(ctx, bindingFor(recipientServer), recipientToken, key, unexpected); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
 		t.Fatalf("settled packet reached the write after broker lookup: %v", err)
 	}
 	broker.before = nil
-	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); err != nil {
+	if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, digest); err != nil {
 		t.Fatalf("duplicate acknowledgement did not converge: %v", err)
 	}
-	if sequence, err := mailbox.submit(ctx, senderServer, senderToken, packet); err != nil || sequence != 41 {
+	if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
 		t.Fatalf("exact retry after settlement: %d, %v", sequence, err)
 	}
 	var settled int

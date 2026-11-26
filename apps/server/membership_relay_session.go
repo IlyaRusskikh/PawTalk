@@ -81,11 +81,14 @@ type authorizeRelaySession func(context.Context, membershipIdentityQuery, relayp
 	relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error)
 
 func relayConnectionBinding(conn *tls.Conn) ([32]byte, error) {
-	var binding [32]byte
 	if conn == nil {
-		return binding, errRelaySessionDenied
+		return [32]byte{}, errRelaySessionDenied
 	}
-	state := conn.ConnectionState()
+	return relayTLSStateBinding(conn.ConnectionState())
+}
+
+func relayTLSStateBinding(state tls.ConnectionState) ([32]byte, error) {
+	var binding [32]byte
 	if !state.HandshakeComplete {
 		return binding, errRelaySessionDenied
 	}
@@ -192,6 +195,8 @@ func (runtime *relaySessionRuntime) begin(claim relaySessionClaim, binding [32]b
 	for key, challenge := range runtime.pending {
 		if challenge.ExpiresMS <= nowMS {
 			delete(runtime.pending, key)
+		} else if challenge.binding == binding {
+			return relaySessionChallenge{}, errRelaySessionCapacity
 		}
 	}
 	if _, exists := runtime.pending[nonce]; exists || len(runtime.pending) >= runtime.limits.MaxPending {
@@ -286,6 +291,12 @@ func (runtime *relaySessionRuntime) finishProof(ctx context.Context, tx *sql.Tx,
 	runtime.active[digest] = relaySessionEntry{Claim: challenge.Claim, GrantID: authority.GrantID, Binding: binding, DeviceKey: authority.DeviceKey,
 		IssuedMS: nowMS, ExpiresMS: min(authority.ExpiresMS, now.Add(runtime.limits.SessionTTL).UnixMilli())}
 	return relaySessionTokenPrefix + token, nil
+}
+
+func (runtime *relaySessionRuntime) discardChallenge(nonce string) {
+	runtime.mu.Lock()
+	delete(runtime.pending, nonce)
+	runtime.mu.Unlock()
 }
 
 func (runtime *relaySessionRuntime) discardCredential(credential string) {

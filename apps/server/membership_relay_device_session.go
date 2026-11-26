@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"database/sql"
 )
 
@@ -29,17 +28,13 @@ func (challenge relaySessionChallenge) deviceChallenge() relayDeviceChallenge {
 	}
 }
 
-func (gate *relayAuthorityGate) beginDeviceSession(ctx context.Context, conn *tls.Conn,
+func (gate *relayAuthorityGate) beginDeviceSession(ctx context.Context, binding [32]byte,
 	claim relaySessionClaim) (relayDeviceChallenge, error) {
-	if gate == nil || !claim.valid() {
+	if gate == nil || binding == [32]byte{} || !claim.valid() {
 		return relayDeviceChallenge{}, errRelaySessionDenied
 	}
-	binding, err := relayConnectionBinding(conn)
-	if err != nil {
-		return relayDeviceChallenge{}, err
-	}
 	var challenge relaySessionChallenge
-	err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := gate.runtime.checkAuthority(ctx, tx, claim, claim.Scopes, gate.clock()); err != nil {
 			return err
 		}
@@ -49,9 +44,7 @@ func (gate *relayAuthorityGate) beginDeviceSession(ctx context.Context, conn *tl
 	})
 	if err != nil {
 		if challenge.Nonce != "" {
-			gate.runtime.mu.Lock()
-			delete(gate.runtime.pending, challenge.Nonce)
-			gate.runtime.mu.Unlock()
+			gate.runtime.discardChallenge(challenge.Nonce)
 		}
 		return relayDeviceChallenge{}, err
 	}
@@ -60,13 +53,9 @@ func (gate *relayAuthorityGate) beginDeviceSession(ctx context.Context, conn *tl
 
 // Responding with credentials is permitted only after the current host state
 // and the exact device proof were checked in the same writer snapshot.
-func (gate *relayAuthorityGate) finishDeviceSession(ctx context.Context, conn *tls.Conn, nonce, signature string) (string, error) {
-	if gate == nil {
+func (gate *relayAuthorityGate) finishDeviceSession(ctx context.Context, binding [32]byte, nonce, signature string) (string, error) {
+	if gate == nil || binding == [32]byte{} {
 		return "", errRelaySessionDenied
-	}
-	binding, err := relayConnectionBinding(conn)
-	if err != nil {
-		return "", err
 	}
 	proof, err := decodeRelaySessionProof(nonce, signature)
 	if err != nil {

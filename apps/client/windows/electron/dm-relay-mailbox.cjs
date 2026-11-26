@@ -1,0 +1,270 @@
+'use strict';
+
+const https = require('node:https');
+const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
+
+const endpoint = '/api/dm/v1/mailbox';
+const maxCiphertextBytes = 256 * 1024;
+const maxWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 1024;
+const maxControlBytes = 4096;
+const requestTimeoutMs = 5000;
+const maxPendingCalls = 8;
+const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
+const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issuedMs', 'expiresMs'];
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function mailboxError(reason) {
+  return Object.assign(new Error('Relay mailbox ' + reason.toLowerCase()), { code: 'DM_RELAY_MAILBOX_' + reason });
+}
+
+function hex(value, size = 64) {
+  return typeof value === 'string' && value.length === size && !/[^a-f0-9]/.test(value);
+}
+
+function timestamp(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function isShape(value, keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function base64url(value, bytes) {
+  if (typeof value !== 'string' || value.length !== Math.ceil(bytes * 4 / 3)) return false;
+  const decoded = Buffer.from(value, 'base64url');
+  return decoded.length === bytes && decoded.toString('base64url') === value;
+}
+
+function challengeFrom(reply, expected) {
+  const challenge = reply?.challenge;
+  if (!isShape(reply, ['challenge']) || !isShape(challenge, challengeFields)
+    || !claimFields.every(field => challenge[field] === expected[field]) || challenge.scopes !== expected.scopes
+    || !hex(challenge.runtimeId, 32) || !hex(challenge.nonce)
+    || !timestamp(challenge.issuedMs) || !timestamp(challenge.expiresMs) || challenge.expiresMs <= challenge.issuedMs) {
+    throw mailboxError('PROTOCOL');
+  }
+  return Object.freeze(challenge);
+}
+
+function credentialFrom(reply) {
+  const token = reply?.credential;
+  if (!isShape(reply, ['credential']) || typeof token !== 'string' || !token.startsWith('ptrel1.')
+    || !base64url(token.slice('ptrel1.'.length), 32)) throw mailboxError('PROTOCOL');
+  return token;
+}
+
+function sequenceFrom(reply) {
+  const sequence = reply?.sequence;
+  if (!isShape(reply, ['sequence']) || typeof sequence !== 'string' || sequence.length > 19
+    || !/^[1-9]/.test(sequence) || /[^0-9]/.test(sequence)
+    || BigInt(sequence) > 9223372036854775807n) throw mailboxError('PROTOCOL');
+  return sequence;
+}
+
+function envelopeFrom(reply) {
+  const ciphertext = reply?.ciphertext;
+  if (!isShape(reply, ['ciphertext', 'expiresAtMs']) || !timestamp(reply.expiresAtMs)
+    || typeof ciphertext !== 'string' || !ciphertext.length || ciphertext.length > 4 * Math.ceil(maxCiphertextBytes / 3)) {
+    throw mailboxError('PROTOCOL');
+  }
+  const decoded = Buffer.from(ciphertext, 'base64');
+  if (!decoded.length || decoded.length > maxCiphertextBytes || decoded.toString('base64') !== ciphertext) {
+    throw mailboxError('PROTOCOL');
+  }
+  return { ciphertext: decoded, expiresAtMs: reply.expiresAtMs };
+}
+
+function senderAddress(input) {
+  const { senderId, senderDeviceId, envelopeId } = input ?? {};
+  if (![senderId, senderDeviceId, envelopeId].every(value => hex(value))) throw mailboxError('INVALID');
+  return { senderId, senderDeviceId, envelopeId };
+}
+
+// Node's HTTP parser provides HTTP/1.1 framing. The agent owns exactly this
+// one already connected socket. A miss in the keep-alive pool ends the session.
+class MailboxAgent extends https.Agent {
+  #socket;
+  #used = false;
+
+  constructor(socket) {
+    super({ keepAlive: true, maxSockets: 1, maxTotalSockets: 1, maxFreeSockets: 1 });
+    this.#socket = socket;
+  }
+
+  createConnection(_options, callback) {
+    if (this.#used || this.#socket.destroyed || !this.#socket.writable) {
+      queueMicrotask(() => callback(mailboxError('CLOSED')));
+      return undefined;
+    }
+    this.#used = true;
+    return this.#socket;
+  }
+}
+
+function readMailboxResponse(response, socket, maxBytes, resolve, reject) {
+  response.once('aborted', () => reject(mailboxError('CLOSED')));
+  response.once('error', () => reject(mailboxError('CLOSED')));
+  const length = response.headers['content-length'];
+  const contentType = response.headers['content-type'];
+  const contentEncoding = response.headers['content-encoding'];
+  if (response.socket !== socket || response.httpVersion !== '1.1'
+    || (response.statusCode !== 200 && response.statusCode !== 403)
+    || typeof length !== 'string' || !/^[1-9][0-9]{0,8}$/.test(length) || Number(length) > maxBytes
+    || typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)
+    || (contentEncoding && contentEncoding !== 'identity') || response.headers['transfer-encoding']) {
+    reject(mailboxError('PROTOCOL'));
+    return;
+  }
+  const chunks = [];
+  const declared = Number(length);
+  let total = 0;
+  response.on('data', chunk => {
+    total += chunk.length;
+    if (total > declared || total > maxBytes) reject(mailboxError('PROTOCOL'));
+    else chunks.push(chunk);
+  });
+  response.once('end', () => {
+    if (!response.complete || total !== declared) {
+      reject(mailboxError('CLOSED'));
+      return;
+    }
+    try {
+      const text = utf8.decode(Buffer.concat(chunks, total));
+      const reply = JSON.parse(text);
+      // The private Go endpoint sends compact JSON with ASCII-only values.
+      // This round trip rejects duplicate fields which JSON.parse would hide.
+      if (JSON.stringify(reply) !== text) throw mailboxError('PROTOCOL');
+      if (response.statusCode === 403) {
+        reject(isShape(reply, ['error']) && reply.error === 'denied' ? mailboxError('DENIED') : mailboxError('PROTOCOL'));
+        return;
+      }
+      resolve(reply);
+    } catch {
+      reject(mailboxError('PROTOCOL'));
+    }
+  });
+}
+
+// Trusted main-process callers choose the verified route, exact local device
+// and roster. The credential is private to this socket and lives in memory.
+async function openRelayMailbox({ origin, expected, signChallenge, signal, openTLS = openAutomaticRelayTLS }) {
+  const selected = Object.freeze({ ...expected });
+  let target;
+  try {
+    target = new URL(origin);
+    if (typeof origin !== 'string' || target.protocol !== 'https:' || target.username || target.password || target.pathname !== '/'
+      || target.search || target.hash || !hex(selected.fingerprint) || !claimFields.every(field => hex(selected[field]))
+      || !Number.isInteger(selected.scopes) || selected.scopes < 1 || selected.scopes > 15
+      || typeof signChallenge !== 'function' || typeof openTLS !== 'function') throw mailboxError('INVALID');
+  } catch {
+    throw mailboxError('INVALID');
+  }
+  if (signal?.aborted) throw mailboxError('CLOSED');
+  let socket;
+  try {
+    const opened = await openTLS(origin, selected.fingerprint, { signal });
+    socket = opened.socket;
+    assertRelayTLSPin(socket, selected.fingerprint);
+    if (signal?.aborted || opened.origin !== target.origin || socket.getProtocol() !== 'TLSv1.3'
+      || (socket.alpnProtocol && socket.alpnProtocol !== 'http/1.1')) throw mailboxError('CLOSED');
+  } catch {
+    socket?.destroy?.();
+    throw mailboxError('CLOSED');
+  }
+
+  const agent = new MailboxAgent(socket);
+  const lifetime = new AbortController();
+  const url = new URL(endpoint, target);
+  let credential;
+  let tail = Promise.resolve();
+  let pending = 0;
+
+  function close() {
+    if (lifetime.signal.aborted) return;
+    lifetime.abort();
+    credential = undefined;
+    signal?.removeEventListener('abort', close);
+    agent.destroy();
+    socket.destroy();
+  }
+
+  socket.on('error', close);
+  socket.once('end', close);
+  socket.once('close', close);
+  signal?.addEventListener('abort', close, { once: true });
+
+  async function exchange(payload, parse, maxBytes = maxControlBytes, authorize = true) {
+    if (lifetime.signal.aborted || !socket.writable || (authorize && !credential)) throw mailboxError('CLOSED');
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    if (body.length > maxWireBytes) throw mailboxError('INVALID');
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
+    if (authorize) headers.Authorization = 'Bearer ' + credential;
+    try {
+      const reply = await new Promise((resolve, reject) => {
+        const request = https.request(url, {
+          method: 'POST', agent, headers, maxHeaderSize: 8192,
+          signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(requestTimeoutMs)]),
+        }, response => readMailboxResponse(response, socket, maxBytes, resolve, reject));
+        request.once('socket', actual => {
+          if (actual !== socket) request.destroy(mailboxError('CLOSED'));
+        });
+        request.once('upgrade', () => reject(mailboxError('PROTOCOL')));
+        request.once('error', error => {
+          reject(mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED'));
+        });
+        request.end(body);
+      });
+      return parse(reply);
+    } catch (error) {
+      if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') close();
+      throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('PROTOCOL');
+    }
+  }
+
+  function serial(build, parse, maxBytes) {
+    if (lifetime.signal.aborted) throw mailboxError('CLOSED');
+    if (pending >= maxPendingCalls) throw mailboxError('BUSY');
+    const payload = build();
+    pending++;
+    const current = tail.then(() => exchange(payload, parse, maxBytes)).finally(() => { pending--; });
+    tail = current.catch(() => {});
+    return current;
+  }
+
+  try {
+    const challenge = await exchange({ op: 'begin', profileId: selected.profileId, deviceId: selected.deviceId,
+      rosterHead: selected.rosterHead, scopes: selected.scopes }, reply => challengeFrom(reply, selected), maxControlBytes, false);
+    const proof = await signChallenge({ socket, expected: selected, challenge });
+    if (!isShape(proof, ['nonce', 'signature']) || proof.nonce !== challenge.nonce || !base64url(proof.signature, 64)) {
+      throw mailboxError('PROTOCOL');
+    }
+    credential = await exchange({ op: 'finish', nonce: proof.nonce, signature: proof.signature }, credentialFrom, maxControlBytes, false);
+    if (lifetime.signal.aborted) throw mailboxError('CLOSED');
+  } catch (error) {
+    close();
+    throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('PROTOCOL');
+  }
+
+  return Object.freeze({
+    async submit(input) {
+      const { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext } = input ?? {};
+      if (![recipientId, recipientDeviceId, envelopeId].every(value => hex(value)) || !timestamp(expiresAtMs)
+        || !Buffer.isBuffer(ciphertext) || !ciphertext.length || ciphertext.length > maxCiphertextBytes) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'submit', recipientId, recipientDeviceId, envelopeId, expiresAtMs,
+        ciphertext: ciphertext.toString('base64') }), sequenceFrom);
+    },
+    async fetch(input) {
+      return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes);
+    },
+    async acknowledge(input, digestHex) {
+      if (!hex(digestHex)) throw mailboxError('INVALID');
+      await serial(() => ({ op: 'acknowledge', ...senderAddress(input), digest: digestHex }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+      });
+    },
+    close,
+  });
+}
+
+module.exports = { openRelayMailbox };

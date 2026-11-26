@@ -1,0 +1,26 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestRelayMailboxHTTPRejectsAmbiguousOperations(t *testing.T) {
+	for _, body := range []string{
+		`{"op":"begin","profileId":"p","deviceId":"d","rosterHead":"r","scopes":1,"scopes":2}`,
+		`{"op":"begin","profileId":"p","deviceId":"d","rosterHead":"r","scopes":1} {}`,
+		`{"op":"begin","profileID":"p","deviceId":"d","rosterHead":"r","scopes":1}`,
+		`{"op":"begin","profileId":"p","deviceId":"d","rosterHead":"r","scopes":256}`,
+		`{"op":"fetch","senderId":"p","senderDeviceId":"d","envelopeId":"e","digest":"h"}`,
+		`{"op":"acknowledge","senderId":"p","senderDeviceId":"d","envelopeId":"e"}`,
+		`{"op":"submit","recipientId":"p","recipientDeviceId":"d","envelopeId":"e","expiresAtMs":"10","ciphertext":"YQ=="}`,
+	} {
+		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); err == nil {
+			t.Fatalf("accepted malformed operation %s", body)
+		}
+	}
+	request, err := readRelayMailboxHTTPRequest(strings.NewReader(`{"senderId":"p","op":"fetch","senderDeviceId":"d","envelopeId":"e"}`))
+	if err != nil || request.senderID != "p" || request.senderDeviceID != "d" || request.envelopeID != "e" {
+		t.Fatalf("could not parse exact request schema: %v", err)
+	}
+}
