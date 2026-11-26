@@ -18,6 +18,27 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
+type relayDeviceMailboxTestBroker struct {
+	relayFriendRequestTestBroker
+	deletes int
+}
+
+func (broker *relayDeviceMailboxTestBroker) Delete(_ context.Context, key string, sequence uint64) error {
+	if broker.record == nil || broker.key != key || broker.record.Sequence != sequence {
+		return errors.New("unbound broker delete")
+	}
+	broker.deletes++
+	broker.record, broker.bytes = nil, nil
+	return nil
+}
+
+func (broker *relayDeviceMailboxTestBroker) ConfirmAbsent(_ context.Context, key string, _ time.Time) error {
+	if broker.key != key || broker.record != nil {
+		return errors.New("unconfirmed broker absence")
+	}
+	return nil
+}
+
 func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -93,7 +114,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 			}
 			return validRelayHostTestResponse(t, secret, request), nil
 		}}
-	broker := &relayFriendRequestTestBroker{}
+	broker := &relayDeviceMailboxTestBroker{}
 	allowed := true
 	routeExpiry := now.Add(time.Minute)
 	var routeDelay time.Duration
@@ -279,5 +300,19 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	var queued int
 	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox").Scan(&queued); err != nil || queued != 1 {
 		t.Fatalf("settlement released the queued reservation before broker deletion: %d, %v", queued, err)
+	}
+	hostAvailable = false
+	if _, err := mailbox.reconcile(ctx, 1); !errors.Is(err, errRelayHostObservationDenied) || broker.deletes != 0 {
+		t.Fatalf("cleanup ran without current host authority: %v", err)
+	}
+	hostAvailable = true
+	if count, err := mailbox.reconcile(ctx, 1); err != nil || count != 1 || broker.deletes != 1 || broker.record != nil {
+		t.Fatalf("expected one confirmed broker removal: count=%d deletes=%d error=%v", count, broker.deletes, err)
+	}
+	if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 || broker.record != nil {
+		t.Fatalf("released packet was republished or replay failed: sequence=%d error=%v", sequence, err)
+	}
+	if count, err := mailbox.reconcile(ctx, 1); err != nil || count != 0 || broker.deletes != 1 {
+		t.Fatalf("cleanup did not converge: count=%d deletes=%d error=%v", count, broker.deletes, err)
 	}
 }

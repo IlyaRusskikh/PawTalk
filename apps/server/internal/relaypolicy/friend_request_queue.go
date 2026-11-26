@@ -14,9 +14,11 @@ var (
 )
 
 type FriendRequestQueueLimits struct {
-	MaxEnvelopeBytes int64
-	MaxReservedBytes int64
-	MaxReservations  int64
+	// MaxRetainedReservations caps Device Mailbox metadata, including released receipts. Zero uses MaxReservations.
+	MaxRetainedReservations int64
+	MaxEnvelopeBytes        int64
+	MaxReservedBytes        int64
+	MaxReservations         int64
 }
 
 type FriendRequestEnvelope struct {

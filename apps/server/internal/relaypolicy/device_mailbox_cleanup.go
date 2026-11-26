@@ -1,0 +1,199 @@
+package relaypolicy
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"math"
+	"time"
+)
+
+// DeviceMailboxCleanupBroker addresses one immutable broker record. Delete
+// must refuse a sequence belonging to a different key. ConfirmAbsent verifies
+// that no payload remains and that a stale or unsettled publish for this
+// reservation cannot later recreate it. A point-in-time lookup is insufficient.
+type DeviceMailboxCleanupBroker interface {
+	Lookup(ctx context.Context, key string) (*BrokerFriendRequest, error)
+	Delete(ctx context.Context, key string, sequence uint64) error
+	ConfirmAbsent(ctx context.Context, key string, expiresAt time.Time) error
+}
+
+const maxDeviceMailboxCleanupBatch = 64
+
+// ReconcileDeviceMailbox releases charges only after confirmed broker absence.
+// The caller holds the current authority for the generation for the batch.
+// No SQLite transaction remains open during broker I/O.
+func ReconcileDeviceMailbox(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,
+	scope FriendCodeScope, now time.Time, batch int) (int, error) {
+	if db == nil || broker == nil || !scope.valid() || now.UnixMilli() <= 0 || batch < 1 || batch > maxDeviceMailboxCleanupBatch {
+		return 0, ErrDeviceEnvelopeUnavailable
+	}
+	keys, err := mailboxCleanupCandidates(ctx, db, scope, now, batch)
+	if err != nil {
+		return 0, err
+	}
+	var completed int
+	var failures []error
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			break
+		}
+		changed, err := reconcileMailboxRecord(ctx, db, broker, scope, now, key)
+		if err != nil {
+			failures = append(failures, err)
+		}
+		if changed {
+			completed++
+		}
+	}
+	return completed, errors.Join(failures...)
+}
+
+func mailboxCleanupCandidates(ctx context.Context, db *sql.DB, scope FriendCodeScope, now time.Time,
+	batch int) ([]DeviceEnvelopeKey, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT m.sender_id, m.sender_device_id, m.envelope_id
+		  FROM relay_device_mailbox AS m
+		  LEFT JOIN relay_device_mailbox_ack AS a
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		  LEFT JOIN relay_device_mailbox_released AS d
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		 WHERE m.relay_id = ? AND m.generation_id = ?
+		   AND (m.expires_at_ms <= ? OR (a.envelope_id IS NOT NULL AND d.envelope_id IS NULL))
+		 ORDER BY m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id
+		 LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(), batch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]DeviceEnvelopeKey, 0, batch)
+	for rows.Next() {
+		var key DeviceEnvelopeKey
+		if err := rows.Scan(&key.SenderID, &key.SenderDeviceID, &key.EnvelopeID); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+func reconcileMailboxRecord(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,
+	scope FriendCodeScope, now time.Time, key DeviceEnvelopeKey) (bool, error) {
+	row, eligible, err := loadMailboxCleanupRecord(ctx, db, scope, now, key)
+	if err != nil || !eligible {
+		return false, err
+	}
+	if err := ensureMailboxBrokerAbsence(ctx, broker, scope, row); err != nil {
+		return false, err
+	}
+	return finishMailboxCleanup(ctx, db, scope, now, row)
+}
+
+func loadMailboxCleanupRecord(ctx context.Context, db *sql.DB, scope FriendCodeScope, now time.Time,
+	key DeviceEnvelopeKey) (DeviceMailboxRecord, bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return DeviceMailboxRecord{}, false, err
+	}
+	defer tx.Rollback()
+	row, eligible, err := mailboxCleanupRecord(ctx, tx, scope, now, key)
+	if err != nil || !eligible {
+		return row, eligible, err
+	}
+	return row, eligible, tx.Commit()
+}
+
+func mailboxCleanupRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	key DeviceEnvelopeKey) (DeviceMailboxRecord, bool, error) {
+	row, err := lookupDeviceEnvelope(ctx, tx, scope, DeviceEnvelopeAddress{DeviceEnvelopeKey: key})
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeviceMailboxRecord{}, false, nil
+	}
+	if err != nil {
+		return DeviceMailboxRecord{}, false, err
+	}
+	if !row.ExpiresAt.After(now) {
+		return row, true, nil
+	}
+	var acknowledged, released bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM relay_device_mailbox_ack
+		 WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?),
+		       EXISTS (SELECT 1 FROM relay_device_mailbox_released
+		 WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?)`,
+		scope.RelayID, scope.GenerationID, key.SenderID, key.SenderDeviceID, key.EnvelopeID,
+		scope.RelayID, scope.GenerationID, key.SenderID, key.SenderDeviceID, key.EnvelopeID).Scan(&acknowledged, &released)
+	if err != nil {
+		return row, false, err
+	}
+	if acknowledged && row.Sequence == 0 || released && !acknowledged {
+		return row, false, ErrDeviceMailboxJournal
+	}
+	return row, acknowledged && !released, nil
+}
+
+func ensureMailboxBrokerAbsence(ctx context.Context, broker DeviceMailboxCleanupBroker, scope FriendCodeScope,
+	row DeviceMailboxRecord) error {
+	key := deviceEnvelopeBrokerKey(scope, row.DeviceEnvelopeKey)
+	stored, err := broker.Lookup(ctx, key)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if stored != nil {
+		if stored.Sequence == 0 || stored.Sequence > math.MaxInt64 ||
+			(row.Sequence != 0 && stored.Sequence != row.Sequence) || stored.CiphertextBytes != row.CiphertextBytes ||
+			stored.CiphertextDigest != row.CiphertextDigest || !stored.ExpiresAt.Equal(row.ExpiresAt) {
+			return ErrDeviceEnvelopeBrokerConflict
+		}
+		deleteErr := broker.Delete(ctx, key, stored.Sequence)
+		remaining, verifyErr := broker.Lookup(ctx, key)
+		if verifyErr != nil || remaining != nil || ctx.Err() != nil {
+			return errors.Join(ErrDeviceEnvelopeBrokerPending, deleteErr, verifyErr, ctx.Err())
+		}
+	}
+	if err := broker.ConfirmAbsent(ctx, key, row.ExpiresAt); err != nil {
+		return errors.Join(ErrDeviceEnvelopeBrokerPending, err)
+	}
+	return ctx.Err()
+}
+
+func finishMailboxCleanup(ctx context.Context, db *sql.DB, scope FriendCodeScope, now time.Time,
+	row DeviceMailboxRecord) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	current, eligible, err := mailboxCleanupRecord(ctx, tx, scope, now, row.DeviceEnvelopeKey)
+	if err != nil || !eligible {
+		return false, err
+	}
+	if current != row {
+		return false, ErrDeviceMailboxJournal
+	}
+	args := []any{scope.RelayID, scope.GenerationID, row.SenderID, row.SenderDeviceID, row.EnvelopeID}
+	if row.ExpiresAt.After(now) {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO relay_device_mailbox_released
+			 (relay_id, generation_id, sender_id, sender_device_id, envelope_id) VALUES (?, ?, ?, ?, ?)`, args...)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		for _, table := range []string{"relay_device_mailbox_released", "relay_device_mailbox_ack", "relay_device_mailbox"} {
+			_, err := tx.ExecContext(ctx, `DELETE FROM `+table+
+				` WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?`, args...)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}

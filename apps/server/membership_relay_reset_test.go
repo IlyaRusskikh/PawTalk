@@ -255,7 +255,7 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 			ctx := t.Context()
 			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
 			if schema == "pre-mailbox" {
-				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE relay_device_mailbox_ack; DROP TABLE relay_device_mailbox"); err != nil {
+				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE relay_device_mailbox_released; DROP TABLE relay_device_mailbox_ack; DROP TABLE relay_device_mailbox"); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -285,7 +285,15 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 						return err
 					}
 					record.Sequence = 41
-					return relaypolicy.AcknowledgeDeviceEnvelope(ctx, tx, fixture.previous.scope, record, record.CiphertextDigest)
+					if err := relaypolicy.AcknowledgeDeviceEnvelope(ctx, tx, fixture.previous.scope, record, record.CiphertextDigest); err != nil {
+						return err
+					}
+					_, err = tx.ExecContext(ctx, `
+						INSERT INTO relay_device_mailbox_released
+						 (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+						SELECT relay_id, generation_id, sender_id, sender_device_id, envelope_id
+						FROM relay_device_mailbox_ack`)
+					return err
 				}
 				head, err := fixture.previous.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
 				if err != nil {
@@ -310,7 +318,7 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 			}
 			expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, fixture.approved, nil)
 			var rows int
-			if err := fixture.store.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM relay_device_mailbox) + (SELECT count(*) FROM relay_device_mailbox_ack)").Scan(&rows); err != nil || rows != 0 {
+			if err := fixture.store.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM relay_device_mailbox) + (SELECT count(*) FROM relay_device_mailbox_ack) + (SELECT count(*) FROM relay_device_mailbox_released)").Scan(&rows); err != nil || rows != 0 {
 				t.Fatalf("reset retained old mailbox state: %d, %v", rows, err)
 			}
 		})

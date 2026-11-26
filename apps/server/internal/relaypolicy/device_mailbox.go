@@ -56,10 +56,14 @@ type DeviceMailboxRecord struct {
 func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	limits FriendRequestQueueLimits, envelope DeviceEnvelope) (DeviceMailboxRecord, error) {
 	size := int64(len(envelope.Ciphertext))
+	maxRetained := limits.MaxRetainedReservations
+	if maxRetained == 0 {
+		maxRetained = limits.MaxReservations
+	}
 	nowMS, expiryMS := now.UnixMilli(), envelope.ExpiresAt.UnixMilli()
 	if tx == nil || !scope.valid() || !envelope.DeviceEnvelopeAddress.valid() || nowMS <= 0 || expiryMS <= nowMS ||
 		!validGrantID(envelope.SenderGrantID) || !validGrantID(envelope.RecipientGrantID) ||
-		size <= 0 || limits.MaxEnvelopeBytes <= 0 || limits.MaxReservedBytes <= 0 || limits.MaxReservations <= 0 {
+		size <= 0 || limits.MaxEnvelopeBytes <= 0 || limits.MaxReservedBytes <= 0 || limits.MaxReservations <= 0 || maxRetained < 0 {
 		return DeviceMailboxRecord{}, ErrDeviceEnvelopeUnavailable
 	}
 	if size > limits.MaxEnvelopeBytes {
@@ -93,12 +97,17 @@ func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 			 recipient_device_id, sender_grant_id, recipient_grant_id, ciphertext_bytes, ciphertext_digest, expires_at_ms)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE (SELECT COUNT(*) FROM relay_device_mailbox WHERE relay_id = ? AND generation_id = ?) < ?
-		  AND (SELECT COALESCE(SUM(ciphertext_bytes), 0) FROM relay_device_mailbox
-		       WHERE relay_id = ? AND generation_id = ?) <= ?`,
+		  AND EXISTS (
+		      SELECT COUNT(*) FROM relay_device_mailbox AS m
+		      LEFT JOIN relay_device_mailbox_released AS d
+		        USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		      WHERE m.relay_id = ? AND m.generation_id = ? AND d.envelope_id IS NULL
+		      HAVING COUNT(*) < ? AND COALESCE(SUM(m.ciphertext_bytes), 0) <= ?
+		  )`,
 		scope.RelayID, scope.GenerationID, record.SenderID, record.SenderDeviceID, record.EnvelopeID, record.RecipientID,
 		record.RecipientDeviceID, record.SenderGrantID, record.RecipientGrantID, size, record.CiphertextDigest[:], expiryMS,
-		scope.RelayID, scope.GenerationID, limits.MaxReservations,
-		scope.RelayID, scope.GenerationID, limits.MaxReservedBytes-size)
+		scope.RelayID, scope.GenerationID, maxRetained,
+		scope.RelayID, scope.GenerationID, limits.MaxReservations, limits.MaxReservedBytes-size)
 	if err != nil {
 		return DeviceMailboxRecord{}, err
 	}

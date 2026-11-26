@@ -153,6 +153,30 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 	return relaypolicy.PublishDeviceEnvelope(publish, gate.authority.db, mailbox.broker, gate.authority.scope, gate.clock, envelope)
 }
 
+// reconcile is a host maintenance operation. The HTTP mailbox only records
+// the recipient ACK and never waits for the broker to delete it.
+func (mailbox relayDeviceMailbox) reconcile(ctx context.Context, batch int) (int, error) {
+	cleaner, ok := mailbox.broker.(relaypolicy.DeviceMailboxCleanupBroker)
+	if !ok || mailbox.gate == nil {
+		return 0, errRelayDirectRouteDenied
+	}
+	gate := mailbox.gate
+	held, observation, release, err := gate.holdCurrent(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if err := gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		return ensureRelayDeviceMailbox(ctx, tx)
+	}); err != nil {
+		return 0, err
+	}
+	return relaypolicy.ReconcileDeviceMailbox(held, gate.authority.db, cleaner, gate.authority.scope, gate.clock(), batch)
+}
+
 func earlierRelayDeadline(left, right time.Time) time.Time {
 	if right.Before(left) {
 		return right
@@ -161,7 +185,7 @@ func earlierRelayDeadline(left, right time.Time) time.Time {
 }
 
 func ensureRelayDeviceMailbox(ctx context.Context, tx *sql.Tx) error {
-	present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxAckTable)
+	present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxReleasedTable)
 	if err != nil || present {
 		return err
 	}

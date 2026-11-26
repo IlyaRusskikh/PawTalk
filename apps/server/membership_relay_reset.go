@@ -12,11 +12,13 @@ import (
 // Order follows foreign keys. Removing the old singleton last keeps the scope
 // available throughout the transaction. Broker data lives outside these tables.
 const (
-	relayDeviceMailboxTable    = "relay_device_mailbox"
-	relayDeviceMailboxAckTable = "relay_device_mailbox_ack"
+	relayDeviceMailboxTable         = "relay_device_mailbox"
+	relayDeviceMailboxAckTable      = "relay_device_mailbox_ack"
+	relayDeviceMailboxReleasedTable = "relay_device_mailbox_released"
 )
 
 var relayResetTables = []string{
+	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
 	"relay_friend_request_publications",
@@ -31,6 +33,7 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
 	"relay_friend_request_publications",
@@ -125,7 +128,7 @@ func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypoli
 		return err
 	}
 	for _, table := range relayResetTables {
-		if table == relayDeviceMailboxTable || table == relayDeviceMailboxAckTable {
+		if optionalRelayMailboxTable(table) {
 			present, err := relayResetTableExists(ctx, tx, table)
 			if err != nil {
 				return err
@@ -143,7 +146,7 @@ func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypoli
 
 func requireRelayResetScopeRows(ctx context.Context, tx *sql.Tx, previous relaypolicy.FriendCodeScope) error {
 	for _, table := range relayScopedResetTables {
-		if table == relayDeviceMailboxTable || table == relayDeviceMailboxAckTable {
+		if optionalRelayMailboxTable(table) {
 			present, err := relayResetTableExists(ctx, tx, table)
 			if err != nil {
 				return err
@@ -163,6 +166,10 @@ func requireRelayResetScopeRows(ctx context.Context, tx *sql.Tx, previous relayp
 		}
 	}
 	return nil
+}
+
+func optionalRelayMailboxTable(table string) bool {
+	return table == relayDeviceMailboxTable || table == relayDeviceMailboxAckTable || table == relayDeviceMailboxReleasedTable
 }
 
 func relayResetTableExists(ctx context.Context, tx *sql.Tx, table string) (bool, error) {
