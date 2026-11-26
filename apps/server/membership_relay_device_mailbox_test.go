@@ -82,8 +82,12 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		return window, nil
 	}))
 	_, _, secret, _ := relayHostObservationFixture()
+	hostAvailable := true
 	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef", secret: secret,
 		clock: clock, observe: func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+			if !hostAvailable {
+				return relayHostObservationResponse{}, errRelayHostObservationDenied
+			}
 			if request.Head != head {
 				t.Fatal("wrong sealed queue authority")
 			}
@@ -134,16 +138,32 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		challenge, err := runtime.begin(relaySessionClaim{ProfileID: roster.profileID, RosterHead: roster.head,
-			DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)), Scopes: access}, binding)
+		claim := relaySessionClaim{ProfileID: roster.profileID, RosterHead: roster.head,
+			DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)), Scopes: access}
+		wire, err := gate.beginDeviceSession(ctx, server, claim)
 		if err != nil {
 			t.Fatal(err)
 		}
-		token := finishRelaySessionTestChallenge(t, runtime, fixture, challenge,
-			signRelaySessionTestChallenge(t, challenge, key), binding, nil)
+		challenge := relaySessionChallenge{Scope: relaypolicy.FriendCodeScope{RelayID: wire.RelayID, GenerationID: wire.GenerationID},
+			RuntimeID: wire.RuntimeID, Claim: claim, Nonce: wire.Nonce, IssuedMS: wire.IssuedMS, ExpiresMS: wire.ExpiresMS, binding: binding}
+		proof := signRelaySessionTestChallenge(t, challenge, key)
+		token, err := gate.finishDeviceSession(ctx, server, wire.Nonce, proof)
+		if err != nil || token == "" {
+			t.Fatalf("Relay did not authorize the TLS device: %v", err)
+		}
+		if replay, err := gate.finishDeviceSession(ctx, server, wire.Nonce, proof); replay != "" || !errors.Is(err, errRelaySessionDenied) {
+			t.Fatalf("Relay reissued device credentials: %v", err)
+		}
 		return server, client, token
 	}
 	senderServer, _, senderToken := startSession(senderRoster, sender.device, relayDirectSend)
+	hostAvailable = false
+	denied, err := gate.beginDeviceSession(ctx, senderServer, relaySessionClaim{ProfileID: senderRoster.profileID,
+		RosterHead: senderRoster.head, DeviceID: senderID, Scopes: relayDirectSend})
+	if denied.Nonce != "" || !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("Relay issued a challenge without current host authority: %v", err)
+	}
+	hostAvailable = true
 	recipientServer, recipientClient, recipientToken := startSession(recipientRoster, recipient.device, relayDirectReceive)
 	siblingServer, _, siblingToken := startSession(recipientRoster, sibling, relayDirectReceive)
 	requestServer, _, requestToken := startSession(senderRoster, sender.device, relayRequestSubmit)

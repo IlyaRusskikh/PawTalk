@@ -63,13 +63,27 @@ function awaitRelayHandshake(socket, signal) {
   });
 }
 
+function requireFingerprint(expectedFingerprint) {
+  if (typeof expectedFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(expectedFingerprint)) {
+    throw Object.assign(new Error('Verified relay TLS identity required'), { code: 'DM_RELAY_PIN_REQUIRED' });
+  }
+}
+
+function assertRelayTLSPin(socket, expectedFingerprint) {
+  requireFingerprint(expectedFingerprint);
+  const rawCertificate = !socket.destroyed && socket.getPeerCertificate()?.raw;
+  const fingerprint = rawCertificate
+    && new X509Certificate(rawCertificate).fingerprint256.replaceAll(':', '').toLowerCase();
+  if (fingerprint !== expectedFingerprint) {
+    throw Object.assign(new Error('Relay TLS identity changed'), { code: 'DM_RELAY_PIN_MISMATCH' });
+  }
+}
+
 // The caller obtains the pin from a verified route, and sends no application
 // bytes until this function returns the live socket. The original origin is
 // the HTTP authority for all later use of that socket.
 async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {}) {
-  if (typeof expectedFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(expectedFingerprint)) {
-    throw Object.assign(new Error('Verified relay TLS identity required'), { code: 'DM_RELAY_PIN_REQUIRED' });
-  }
+  requireFingerprint(expectedFingerprint);
 
   const timeout = AbortSignal.timeout(5000);
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -95,12 +109,7 @@ async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {
   try {
     await awaitRelayHandshake(socket, deadline);
     deadline.throwIfAborted();
-    const rawCertificate = socket.getPeerCertificate().raw;
-    const fingerprint = rawCertificate
-      && new X509Certificate(rawCertificate).fingerprint256.replaceAll(':', '').toLowerCase();
-    if (fingerprint !== expectedFingerprint) {
-      throw Object.assign(new Error('Relay TLS identity changed'), { code: 'DM_RELAY_PIN_MISMATCH' });
-    }
+    assertRelayTLSPin(socket, expectedFingerprint);
     return { socket, origin: target.origin };
   } catch (error) {
     socket.destroy();
@@ -108,4 +117,4 @@ async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {
   }
 }
 
-module.exports = { openAutomaticRelayTLS };
+module.exports = { openAutomaticRelayTLS, assertRelayTLSPin };

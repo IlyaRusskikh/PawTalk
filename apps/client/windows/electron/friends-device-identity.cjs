@@ -1,0 +1,122 @@
+'use strict';
+
+const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } = require('node:crypto');
+const { signRelayDeviceChallenge } = require('./dm-relay-session.cjs');
+
+const runningByCredentials = new WeakMap();
+const slotPrefix = 'pawtalk:friends:device:v1:';
+
+function failure(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function profileMismatch() {
+  return failure('FRIENDS_DEVICE_PROFILE_MISMATCH', 'Friends device profile is not current');
+}
+
+function encode(profileId, privateKey) {
+  return JSON.stringify({ version: 1, profileId, privateKey });
+}
+
+function storedKey(profileId, raw) {
+  const invalid = () => failure('FRIENDS_DEVICE_INVALID', 'Invalid stored Friends device key');
+  if (typeof raw !== 'string' || raw.length > 256) throw invalid();
+  let der;
+  let canonical;
+  try {
+    const record = JSON.parse(raw);
+    const encoded = record.privateKey;
+    if (record.version !== 1 || record.profileId !== profileId || typeof encoded !== 'string'
+      || !/^[A-Za-z0-9_-]{1,128}$/.test(encoded) || encode(profileId, encoded) !== raw) throw invalid();
+    der = Buffer.from(encoded, 'base64url');
+    if (der.toString('base64url') !== encoded) throw invalid();
+    const key = createPrivateKey({ format: 'der', type: 'pkcs8', key: der });
+    if (key.asymmetricKeyType !== 'ed25519') throw invalid();
+    canonical = key.export({ format: 'der', type: 'pkcs8' });
+    if (!canonical.equals(der)) throw invalid();
+    return key;
+  } catch {
+    throw invalid();
+  } finally {
+    der?.fill(0);
+    canonical?.fill(0);
+  }
+}
+
+function publicIdentity(profileId, key) {
+  const deviceKey = createPublicKey(key).export({ format: 'jwk' }).x;
+  const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  return Object.freeze({ profileId, deviceId, deviceKey });
+}
+
+// Main-process only. Share the protected CredentialStore instance and its
+// single-process ownership. Device keys never replace the Friends root.
+class FriendsDeviceIdentity {
+  #credentials;
+  #friendsIdentity;
+  #running;
+
+  constructor({ credentials, friendsIdentity }) {
+    this.#credentials = credentials;
+    this.#friendsIdentity = friendsIdentity;
+    if (!runningByCredentials.has(credentials)) runningByCredentials.set(credentials, new Map());
+    this.#running = runningByCredentials.get(credentials);
+  }
+
+  async get(profileId) {
+    return this.#use(profileId, (_slot, key) => (key === null ? null : publicIdentity(profileId, key)));
+  }
+
+  async create(profileId) {
+    return this.#use(profileId, async (slot, saved) => {
+      if (saved !== null) return publicIdentity(profileId, saved);
+      const { privateKey } = generateKeyPairSync('ed25519');
+      const der = privateKey.export({ format: 'der', type: 'pkcs8' });
+      try {
+        await this.#credentials.save(slot, encode(profileId, der.toString('base64url')));
+        await this.#requireCurrentProfile(profileId);
+        return publicIdentity(profileId, privateKey);
+      } finally {
+        der.fill(0);
+      }
+    });
+  }
+
+  async signRelayChallenge({ socket, expected, challenge, maxChallengeMs, maxClockSkewMs, clock }) {
+    // Snapshot the caller's authorization and received wire facts across the
+    // protected storage read. The transcript signer checks both snapshots.
+    const selected = { ...expected };
+    const received = { ...challenge };
+    return this.#use(selected.profileId, (_slot, key) => {
+      if (key === null) throw failure('FRIENDS_DEVICE_REQUIRED', 'Friends device key is missing');
+      return signRelayDeviceChallenge({
+        socket, expected: selected, challenge: received, deviceKey: key, maxChallengeMs, maxClockSkewMs, clock,
+      });
+    });
+  }
+
+  async #requireCurrentProfile(profileId) {
+    const current = await this.#friendsIdentity.get();
+    if (current?.profileId !== profileId) throw profileMismatch();
+  }
+
+  async #use(profileId, action) {
+    if (typeof profileId !== 'string' || profileId.length !== 64 || /[^0-9a-f]/.test(profileId)) throw profileMismatch();
+    const slot = slotPrefix + profileId;
+    const previous = this.#running.get(slot) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      await this.#requireCurrentProfile(profileId);
+      const raw = await this.#credentials.load(slot, { required: true });
+      await this.#requireCurrentProfile(profileId);
+      return action(slot, raw === null ? null : storedKey(profileId, raw));
+    });
+    this.#running.set(slot, next);
+    try {
+      return await next;
+    } finally {
+      if (this.#running.get(slot) === next) this.#running.delete(slot);
+    }
+  }
+}
+
+module.exports = { FriendsDeviceIdentity };

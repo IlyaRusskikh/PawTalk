@@ -136,6 +136,8 @@ The private Server runtime creates a short-lived one-time challenge bound to the
 
 Each resolution uses a SQLite writer snapshot to ask the trusted authority adapter for the current device key, generation and requested permission. The result exposes only the permission checked for that operation. Public ingress still requires actual signed-roster and host authority adapters, request-specific authorization and transport throttling. The session itself allocates no Relay grant and no delivery approval.
 
+The private Electron signer checks the expected relay generation, device, roster head, requested scopes and bounded challenge timing. It pins the certificate on the TLS 1.3 socket and signs with the separately stored Friends device key. Go checks current host authority before issuing the challenge and before handing out a credential. Both peers derive the same TLS exporter independently. A local Node and Go integration test exercises the exchange. Enabling the installed Relay endpoint still requires the trusted route and roster adapters.
+
 ### Signed device roster for Relay sessions
 
 The private roster v2 signs ordered device ID/key pairs. Each 64-character device ID is derived from the exact Ed25519 public key. The roster writer remains separately root-authorized, with a transfer signed against the current checkpoint. Go and Electron use the same framed fields. Electron retains v1 inspection and refuses to downgrade a v2 checkpoint to a roster that carries only IDs.

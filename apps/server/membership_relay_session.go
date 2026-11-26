@@ -216,16 +216,32 @@ func (runtime *relaySessionRuntime) checkAuthority(ctx context.Context, tx membe
 	return authority, nil
 }
 
+func decodeRelaySessionProof(nonce, encodedSignature string) ([]byte, error) {
+	if !validHexID(nonce, 64) || len(encodedSignature) != 86 {
+		return nil, errRelaySessionDenied
+	}
+	signature, err := decodeFixed(encodedSignature, ed25519.SignatureSize)
+	if err != nil {
+		return nil, errRelaySessionDenied
+	}
+	return signature, nil
+}
+
 // Finish authenticates possession of the exact currently authorized device key.
 // An invalid proof never issues credentials, and a concurrent valid proof can
 // redeem the challenge only once.
 func (runtime *relaySessionRuntime) finish(ctx context.Context, tx *sql.Tx, nonce, encodedSignature string,
 	binding [32]byte) (string, error) {
-	if tx == nil || !validHexID(nonce, 64) || len(encodedSignature) != 86 || binding == [32]byte{} {
-		return "", errRelaySessionDenied
-	}
-	signature, err := decodeFixed(encodedSignature, ed25519.SignatureSize)
+	signature, err := decodeRelaySessionProof(nonce, encodedSignature)
 	if err != nil {
+		return "", err
+	}
+	return runtime.finishProof(ctx, tx, nonce, signature, binding)
+}
+
+func (runtime *relaySessionRuntime) finishProof(ctx context.Context, tx *sql.Tx, nonce string, signature []byte,
+	binding [32]byte) (string, error) {
+	if tx == nil || binding == [32]byte{} {
 		return "", errRelaySessionDenied
 	}
 	runtime.mu.Lock()
@@ -270,6 +286,21 @@ func (runtime *relaySessionRuntime) finish(ctx context.Context, tx *sql.Tx, nonc
 	runtime.active[digest] = relaySessionEntry{Claim: challenge.Claim, GrantID: authority.GrantID, Binding: binding, DeviceKey: authority.DeviceKey,
 		IssuedMS: nowMS, ExpiresMS: min(authority.ExpiresMS, now.Add(runtime.limits.SessionTTL).UnixMilli())}
 	return relaySessionTokenPrefix + token, nil
+}
+
+func (runtime *relaySessionRuntime) discardCredential(credential string) {
+	if !strings.HasPrefix(credential, relaySessionTokenPrefix) {
+		return
+	}
+	secret, err := decodeFixed(credential[len(relaySessionTokenPrefix):], 32)
+	if err != nil {
+		return
+	}
+	digest := sha256.Sum256(secret)
+	clear(secret)
+	runtime.mu.Lock()
+	delete(runtime.active, digest)
+	runtime.mu.Unlock()
 }
 
 func (runtime *relaySessionRuntime) resolve(ctx context.Context, tx *sql.Tx, credential string,
