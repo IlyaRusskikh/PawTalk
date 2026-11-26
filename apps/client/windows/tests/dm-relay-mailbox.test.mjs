@@ -7,7 +7,10 @@ import test from 'node:test';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const { openRelayMailbox } = createRequire(import.meta.url)('../electron/dm-relay-mailbox.cjs');
+const require = createRequire(import.meta.url);
+const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
+const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
+const { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt } = require('../electron/dm-relay-delivery.cjs');
 
 const hexId = digit => digit.repeat(64);
 const bytes = Buffer.from([0, 0x80, 0xff, 0x0a]);
@@ -45,10 +48,10 @@ function fixtureCertificate() {
     + '\n-----END CERTIFICATE-----\n', fingerprint: createHash('sha256').update(certificate).digest('hex') };
 }
 
-async function fixture(t, onOperation = () => false, mutateChallenge = value => value) {
+async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
-    deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12 };
+    deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
     profileId: expected.profileId, deviceId: expected.deviceId, rosterHead: expected.rosterHead, scopes: expected.scopes,
     runtimeId: '1'.repeat(32), nonce, issuedMs: 1_800_000_000_000, expiresMs: 1_800_000_005_000 };
@@ -289,4 +292,234 @@ test('passes the raw origin to the strict connector and rejects a wrong TLS pin 
     throw new Error('fixture connector denied dot segment');
   } }), closed);
   assert.equal(supplied, raw);
+});
+
+const transfer = {
+  envelopeId: address.envelopeId, senderProfileId: address.senderId, senderDeviceId: address.senderDeviceId,
+  recipientProfileId: destination.recipientId, recipientDeviceId: destination.recipientDeviceId,
+};
+const reverseReference = {
+  senderId: transfer.recipientProfileId, senderDeviceId: transfer.recipientDeviceId, envelopeId: transfer.envelopeId,
+};
+const receiptPacket = Buffer.from([0x80, 0x00, 0x01, 0xfe]);
+const receiptDigest = createHash('sha256').update(receiptPacket).digest('hex');
+const messageId = hexId('f');
+const messageText = 'Loopback device mailbox fixture';
+const recipientClaims = { profileId: transfer.recipientProfileId, deviceId: transfer.recipientDeviceId };
+const senderClaims = { profileId: transfer.senderProfileId, deviceId: transfer.senderDeviceId };
+
+function deliveryStore(side, events) {
+  let durable = { incoming: null, outgoing: { ciphertext: bytes, receiptDigest: null } };
+  return {
+    failCommit: false,
+    durable: () => durable,
+    async transaction(callback) {
+      const staged = { ...durable, outgoing: { ...durable.outgoing } };
+      const result = await callback({
+        getIncoming(target) {
+          assert.deepEqual(target, transfer);
+          return staged.incoming;
+        },
+        decryptMessage(target, ciphertext) {
+          assert.deepEqual(target, transfer);
+          assert.deepEqual(ciphertext, bytes);
+          events.push('decrypt message');
+          return encodeDMText(transfer, messageId, messageText);
+        },
+        encryptReceipt(target, plaintext) {
+          assert.deepEqual(target, transfer);
+          assert.deepEqual(plaintext, encodeDMReceipt(transfer, digest));
+          return receiptPacket;
+        },
+        saveIncoming(target, record) {
+          assert.deepEqual(target, transfer);
+          staged.incoming = record;
+        },
+        getOutgoing(target) {
+          assert.deepEqual(target, transfer);
+          return staged.outgoing;
+        },
+        decryptReceipt(target, ciphertext) {
+          assert.deepEqual(target, transfer);
+          assert.deepEqual(ciphertext, receiptPacket);
+          events.push('decrypt receipt');
+          return encodeDMReceipt(transfer, digest);
+        },
+        markDelivered(target, receivedDigest) {
+          assert.deepEqual(target, transfer);
+          staged.outgoing.receiptDigest = receivedDigest;
+        },
+      });
+      if (this.failCommit) throw new Error('synthetic commit failure');
+      durable = staged;
+      events.push(side + ' commit');
+      return result;
+    },
+  };
+}
+
+async function deliveryMailbox(t, claims, onOperation) {
+  const relay = await fixture(t, onOperation, value => value, claims);
+  const mailbox = await relay.open();
+  t.after(() => mailbox.close());
+  return { mailbox, requests: () => relay.seen.slice(2) };
+}
+
+function reverseSubmission(expiresAtMs) {
+  return {
+    op: 'submit', recipientId: transfer.senderProfileId, recipientDeviceId: transfer.senderDeviceId,
+    envelopeId: transfer.envelopeId, expiresAtMs, ciphertext: receiptPacket.toString('base64'),
+  };
+}
+
+test('protected direct delivery commits before reverse submission and settles both directions over loopback TLS', async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const events = [];
+  const recipient = deliveryStore('recipient', events);
+  const sender = deliveryStore('sender', events);
+  let submittedReceipt;
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    events.push('message ' + input.op);
+    if (input.op !== 'fetch') {
+      assert.ok(submittedReceipt);
+      return false;
+    }
+    reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    return true;
+  });
+  const receiptRoute = await deliveryMailbox(t, { ...recipientClaims, scopes: 4, relayId: hexId('9') }, input => {
+    assert.deepEqual(recipient.durable().incoming, { messageId, text: messageText, digest, receipt: receiptPacket });
+    submittedReceipt = input.ciphertext;
+    events.push('receipt ' + input.op);
+    return false;
+  });
+  const senderInbox = await deliveryMailbox(t, { ...senderClaims, scopes: 8, relayId: hexId('9') }, (input, response, reply) => {
+    events.push('receipt ' + input.op);
+    if (input.op !== 'fetch') {
+      assert.equal(sender.durable().outgoing.receiptDigest, receiptDigest);
+      return false;
+    }
+    reply(response, 200, { ciphertext: submittedReceipt, expiresAtMs });
+    return true;
+  });
+
+  assert.deepEqual(await receiveRelayDMText({
+    address: transfer, expiresAtMs, storage: recipient, inbox: inbox.mailbox, receiptRoute: receiptRoute.mailbox,
+  }), { duplicate: false });
+  assert.deepEqual(await receiveRelayDMReceipt({
+    address: transfer, expiresAtMs, storage: sender, inbox: senderInbox.mailbox,
+  }), { duplicate: false, relayAcknowledged: true });
+  assert.deepEqual(events, [
+    'message fetch', 'decrypt message', 'recipient commit', 'receipt submit', 'message acknowledge',
+    'receipt fetch', 'decrypt receipt', 'sender commit', 'receipt acknowledge',
+  ]);
+  assert.deepEqual(inbox.requests(), [{ op: 'fetch', ...address }, { op: 'acknowledge', ...address, digest }]);
+  assert.deepEqual(receiptRoute.requests(), [reverseSubmission(expiresAtMs)]);
+  assert.deepEqual(senderInbox.requests(), [
+    { op: 'fetch', ...reverseReference }, { op: 'acknowledge', ...reverseReference, digest: receiptDigest },
+  ]);
+});
+
+test('a denied reverse ACK leaves delivery committed and an exact retry settles without decrypting again', async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const events = [];
+  const storage = deliveryStore('sender', events);
+  let refuseAck = true;
+  const inbox = await deliveryMailbox(t, { ...senderClaims, scopes: 8 }, (input, response, reply) => {
+    if (input.op === 'fetch') {
+      reply(response, 200, { ciphertext: receiptPacket.toString('base64'), expiresAtMs });
+      return true;
+    }
+    assert.equal(input.op, 'acknowledge');
+    assert.equal(storage.durable().outgoing.receiptDigest, receiptDigest);
+    if (!refuseAck) return false;
+    reply(response, 403, { error: 'denied' });
+    return true;
+  });
+  const input = { address: transfer, expiresAtMs, storage, inbox: inbox.mailbox };
+  assert.deepEqual(await receiveRelayDMReceipt(input), { duplicate: false, relayAcknowledged: false });
+  assert.equal(storage.durable().outgoing.receiptDigest, receiptDigest);
+
+  refuseAck = false;
+  assert.deepEqual(await receiveRelayDMReceipt(input), { duplicate: true, relayAcknowledged: true });
+  assert.deepEqual(events, ['decrypt receipt', 'sender commit', 'sender commit']);
+  const exchange = [
+    { op: 'fetch', ...reverseReference }, { op: 'acknowledge', ...reverseReference, digest: receiptDigest },
+  ];
+  assert.deepEqual(inbox.requests(), [...exchange, ...exchange]);
+});
+
+test('commit failure sends no receipt or ACK and a rejected receipt upload can retry exact saved bytes', async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const events = [];
+  const storage = deliveryStore('recipient', events);
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    assert.equal(input.op, 'fetch');
+    reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    return true;
+  });
+  let refuseUpload = true;
+  const receiptRoute = await deliveryMailbox(t, { ...recipientClaims, scopes: 4 }, (input, response, reply) => {
+    if (!refuseUpload) return false;
+    assert.equal(input.op, 'submit');
+    reply(response, 403, { error: 'denied' });
+    return true;
+  });
+  const input = { address: transfer, expiresAtMs, storage, inbox: inbox.mailbox, receiptRoute: receiptRoute.mailbox };
+
+  storage.failCommit = true;
+  await assert.rejects(receiveRelayDMText(input), /synthetic commit failure/);
+  assert.equal(storage.durable().incoming, null);
+  assert.deepEqual(inbox.requests(), [{ op: 'fetch', ...address }]);
+  assert.deepEqual(receiptRoute.requests(), []);
+
+  storage.failCommit = false;
+  await assert.rejects(receiveRelayDMText(input), denied);
+  assert.deepEqual(storage.durable().incoming.receipt, receiptPacket);
+  assert.deepEqual(inbox.requests(), [{ op: 'fetch', ...address }, { op: 'fetch', ...address }]);
+  assert.deepEqual(receiptRoute.requests(), [reverseSubmission(expiresAtMs)]);
+
+  refuseUpload = false;
+  await retryRelayDMReceipt({ address: transfer, expiresAtMs, storage, receiptRoute: receiptRoute.mailbox });
+  assert.deepEqual(events, ['decrypt message', 'decrypt message', 'recipient commit', 'recipient commit']);
+  assert.equal(inbox.requests().length, 2);
+  assert.deepEqual(receiptRoute.requests(), [reverseSubmission(expiresAtMs), reverseSubmission(expiresAtMs)]);
+});
+
+test('missing reverse route leaves the inbox committed and the original mailbox unacknowledged', async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const events = [];
+  const storage = deliveryStore('recipient', events);
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    assert.equal(input.op, 'fetch');
+    reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    return true;
+  });
+  await assert.rejects(receiveRelayDMText({ address: transfer, expiresAtMs, storage, inbox: inbox.mailbox }), denied);
+  assert.deepEqual(storage.durable().incoming, { messageId, text: messageText, digest, receipt: receiptPacket });
+  assert.deepEqual(events, ['decrypt message', 'recipient commit']);
+  assert.deepEqual(inbox.requests(), [{ op: 'fetch', ...address }]);
+});
+
+test('delivery refuses an unauthorized mailbox or expired reference before traffic and a mismatched expiry before storage', async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    assert.equal(input.op, 'fetch');
+    reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    return true;
+  });
+  const receiptRoute = await deliveryMailbox(t, { ...recipientClaims, scopes: 4 });
+  const storage = { transaction() { assert.fail('invalid transfer must not touch storage'); } };
+  const input = { address: transfer, expiresAtMs, storage, inbox: inbox.mailbox, receiptRoute: receiptRoute.mailbox };
+
+  await assert.rejects(receiveRelayDMText({ ...input, address: { ...transfer, recipientDeviceId: hexId('7') } }));
+  await assert.rejects(receiveRelayDMText({ ...input, receiptRoute: inbox.mailbox }));
+  await assert.rejects(receiveRelayDMReceipt(input));
+  await assert.rejects(receiveRelayDMText({ ...input, expiresAtMs: Date.now() - 1 }), /expired/);
+  assert.deepEqual(inbox.requests(), []);
+  assert.deepEqual(receiptRoute.requests(), []);
+
+  await assert.rejects(receiveRelayDMText({ ...input, expiresAtMs: expiresAtMs + 1 }), /expiry differs/);
+  assert.deepEqual(inbox.requests(), [{ op: 'fetch', ...address }]);
+  assert.deepEqual(receiptRoute.requests(), []);
 });

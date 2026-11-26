@@ -11,6 +11,8 @@ const requestTimeoutMs = 5000;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
 const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issuedMs', 'expiresMs'];
+const authenticated = new WeakMap();
+const directScopes = Object.freeze({ send: 4, receive: 8 });
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function mailboxError(reason) {
@@ -73,6 +75,13 @@ function envelopeFrom(reply) {
     throw mailboxError('PROTOCOL');
   }
   return { ciphertext: decoded, expiresAtMs: reply.expiresAtMs };
+}
+
+function requireDirectMailbox(mailbox, profileId, deviceId, operation) {
+  const session = authenticated.get(mailbox);
+  const scope = directScopes[operation];
+  if (!session || session.signal.aborted || session.profileId !== profileId || session.deviceId !== deviceId ||
+      !scope || (session.scopes & scope) !== scope) throw mailboxError('DENIED');
 }
 
 function senderAddress(input) {
@@ -246,7 +255,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('PROTOCOL');
   }
 
-  return Object.freeze({
+  const mailbox = Object.freeze({
     async submit(input) {
       const { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext } = input ?? {};
       if (![recipientId, recipientDeviceId, envelopeId].every(value => hex(value)) || !timestamp(expiresAtMs)
@@ -265,6 +274,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     close,
   });
+  authenticated.set(mailbox, { profileId: selected.profileId, deviceId: selected.deviceId,
+    scopes: selected.scopes, signal: lifetime.signal });
+  return mailbox;
 }
 
-module.exports = { openRelayMailbox };
+module.exports = { openRelayMailbox, requireDirectMailbox };

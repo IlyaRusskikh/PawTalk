@@ -108,4 +108,4 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
   });
 }
 
-module.exports = { encodeDMText, encodeDMReceipt, receiveDMText, retryDMReceipt, acceptDMReceipt };
+module.exports = { copyDMAddress: copyAddress, encodeDMText, encodeDMReceipt, receiveDMText, retryDMReceipt, acceptDMReceipt };
