@@ -1,0 +1,226 @@
+'use strict';
+
+const { randomBytes } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+
+const pending = new Map();
+const keyBytes = 32;
+const maxContainerSize = 4096;
+const databaseName = 'messenger.db';
+const databaseFiles = [databaseName, databaseName + '-wal', databaseName + '-shm', databaseName + '-journal'];
+
+function failure(code, message, cause) {
+  return Object.assign(new Error(message, { cause }), { code });
+}
+
+const recovery = cause => failure('DM_STORAGE_RECOVERY_REQUIRED', 'Messenger storage requires recovery', cause);
+const unavailable = cause => failure('DM_STORAGE_UNAVAILABLE', 'Messenger secure storage is unavailable', cause);
+
+async function inspect(file, directory = false) {
+  let stat;
+  try {
+    stat = await fs.lstat(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (directory ? !stat.isDirectory() : !stat.isFile()) throw recovery();
+  return stat;
+}
+
+async function createDirectory(directory, recursive) {
+  try {
+    await fs.mkdir(directory, { recursive, mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  await inspect(directory, true);
+}
+
+function encode(profileId, key) {
+  return JSON.stringify({ version: 1, profileId, key: key.toString('base64url') });
+}
+
+function decode(profileId, plaintext) {
+  if (typeof plaintext !== 'string' || plaintext.length > 256) throw recovery();
+  let record;
+  try {
+    record = JSON.parse(plaintext);
+  } catch (error) {
+    throw recovery(error);
+  }
+  if (record?.version !== 1 || record.profileId !== profileId || typeof record.key !== 'string' ||
+    !/^[A-Za-z0-9_-]{43}$/.test(record.key)) throw recovery();
+  const key = Buffer.from(record.key, 'base64url');
+  if (key.length !== keyBytes || encode(profileId, key) !== plaintext) {
+    key.fill(0);
+    throw recovery();
+  }
+  return key;
+}
+
+function validateProtected(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > maxContainerSize) throw unavailable();
+  return bytes;
+}
+
+// The complete encrypted bytes are flushed before they can be observed at the
+// final path. Initial provisioning cannot overwrite an existing container.
+async function publishContainer(file, bytes, expected) {
+  const staged = file + '.' + randomBytes(16).toString('hex') + '.pending';
+  const handle = await fs.open(staged, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (expected) {
+      const info = await inspect(file);
+      if (!info || info.size !== expected.length || !(await fs.readFile(file)).equals(expected)) throw recovery();
+      await fs.rename(staged, file);
+    } else {
+      await fs.link(staged, file);
+    }
+  } finally {
+    // A protected staging file left by a sharing violation does not make
+    // successful publication fail. Only the final name is authoritative.
+    await fs.rm(staged, { force: true }).catch(() => {});
+  }
+}
+
+// The caller is the trusted Electron main process. The callbacks must open or
+// create SQLCipher with the borrowed raw key and verify the database before
+// returning. Only an explicit initialization may create a key or database.
+class DMStorageKeyProvider {
+  #root;
+  #safeStorage;
+
+  constructor({ root, safeStorage }) {
+    if (!path.isAbsolute(root)) throw new TypeError('Messenger storage root must be absolute');
+    this.#root = path.resolve(root);
+    this.#safeStorage = safeStorage;
+  }
+
+  initialize(profileId, initializeDatabase) {
+    if (typeof initializeDatabase !== 'function') throw new TypeError('Messenger database initializer is required');
+    return this.#run(profileId, async scope => {
+      await createDirectory(this.#root, true);
+      await createDirectory(scope.directory, false);
+      const state = await this.#state(scope);
+      if (state === 'ready') {
+        throw failure('DM_STORAGE_ALREADY_INITIALIZED', 'Messenger storage is already initialized');
+      }
+      await this.#requireSafeStorage();
+      const key = randomBytes(keyBytes);
+      try {
+        const plaintext = encode(profileId, key);
+        const bytes = await this.#protect(plaintext);
+        await this.#verifyProtected(bytes, plaintext);
+        await publishContainer(scope.container, bytes);
+        const result = await initializeDatabase({ databasePath: scope.database, key });
+        if (!await inspect(scope.database)) throw recovery();
+        return result;
+      } finally {
+        key.fill(0);
+      }
+    });
+  }
+
+  open(profileId, openDatabase, { verifyDatabase } = {}) {
+    if (typeof openDatabase !== 'function') throw new TypeError('Messenger database opener is required');
+    return this.#run(profileId, async scope => {
+      if (!await inspect(this.#root, true) || !await inspect(scope.directory, true) ||
+        await this.#state(scope) === 'empty') {
+        throw failure('DM_STORAGE_UNINITIALIZED', 'Messenger storage is not initialized');
+      }
+      await this.#requireSafeStorage();
+      const bytes = await fs.readFile(scope.container);
+      if (bytes.length === 0 || bytes.length > maxContainerSize) throw recovery();
+      const decrypted = await this.#decrypt(bytes);
+      const key = decode(profileId, decrypted.result);
+      try {
+        if (decrypted.shouldReEncrypt) {
+          // A rewrap cannot make the protected file pair authoritative.
+          // The native verifier checks the existing SQLCipher DB read-only
+          // and closes its handle before this function changes the container.
+          if (typeof verifyDatabase !== 'function') throw unavailable();
+          const verificationKey = Buffer.from(key);
+          try {
+            await verifyDatabase({ databasePath: scope.database, key: verificationKey });
+          } finally {
+            verificationKey.fill(0);
+          }
+          const confirmed = await this.#decrypt(bytes);
+          if (confirmed.result !== decrypted.result) throw recovery();
+          const replacement = await this.#protect(confirmed.result);
+          await this.#verifyProtected(replacement, confirmed.result);
+          await publishContainer(scope.container, replacement, bytes);
+        }
+        return await openDatabase({ databasePath: scope.database, key });
+      } finally {
+        key.fill(0);
+      }
+    });
+  }
+
+  #run(profileId, operation) {
+    if (typeof profileId !== 'string' || profileId.length !== 64 || /[^0-9a-f]/.test(profileId)) {
+      throw new TypeError('Invalid Friends profile ID');
+    }
+    const directory = path.join(this.#root, profileId);
+    const scope = { directory, database: path.join(directory, databaseName), container: path.join(directory, 'storage.key') };
+    const lock = process.platform === 'win32' ? directory.toLowerCase() : directory;
+    const current = (pending.get(lock) ?? Promise.resolve()).catch(() => {}).then(() => operation(scope));
+    pending.set(lock, current);
+    return current.finally(() => {
+      if (pending.get(lock) === current) pending.delete(lock);
+    });
+  }
+
+  async #state(scope) {
+    const key = await inspect(scope.container);
+    const database = await inspect(scope.database);
+    if (!!key !== !!database || (key && (key.size <= 0 || key.size > maxContainerSize))) throw recovery();
+    for (const file of databaseFiles.slice(1)) {
+      if (await inspect(path.join(scope.directory, file)) && !database) throw recovery();
+    }
+    return key ? 'ready' : 'empty';
+  }
+
+  async #requireSafeStorage() {
+    try {
+      if (await this.#safeStorage.isAsyncEncryptionAvailable()) return;
+    } catch (error) {
+      throw unavailable(error);
+    }
+    throw unavailable();
+  }
+
+  async #protect(plaintext) {
+    try {
+      return validateProtected(await this.#safeStorage.encryptStringAsync(plaintext));
+    } catch (error) {
+      throw unavailable(error);
+    }
+  }
+
+  async #verifyProtected(bytes, plaintext) {
+    const verified = await this.#decrypt(bytes);
+    if (verified.result !== plaintext || verified.shouldReEncrypt) throw unavailable();
+  }
+
+  async #decrypt(bytes) {
+    try {
+      const value = await this.#safeStorage.decryptStringAsync(bytes);
+      if (typeof value?.result === 'string' && typeof value.shouldReEncrypt === 'boolean') return value;
+    } catch (error) {
+      throw recovery(error);
+    }
+    throw recovery();
+  }
+}
+
+module.exports = { DMStorageKeyProvider };
