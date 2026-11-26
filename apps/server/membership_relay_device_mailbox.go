@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"errors"
@@ -101,6 +102,7 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, conn *tls.Conn, cr
 	defer release()
 	var envelope relaypolicy.DeviceEnvelope
 	var publishUntil time.Time
+	var acknowledgedSequence uint64
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -127,22 +129,30 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, conn *tls.Conn, cr
 			ExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
 		publishUntil = earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt)
 		publishUntil = earlierRelayDeadline(publishUntil, input.ExpiresAt)
-		present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxTable)
+		if err := ensureRelayDeviceMailbox(ctx, tx); err != nil {
+			return err
+		}
+		record, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope)
 		if err != nil {
 			return err
 		}
-		if !present {
-			if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if _, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope); err != nil {
+		acknowledged, err := relaypolicy.DeviceEnvelopeAcknowledged(ctx, tx, gate.authority.scope, address.DeviceEnvelopeKey)
+		if err != nil {
 			return err
+		}
+		if acknowledged {
+			if record.Sequence == 0 {
+				return relaypolicy.ErrDeviceMailboxJournal
+			}
+			acknowledgedSequence = record.Sequence
 		}
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	})
 	if err != nil {
 		return 0, err
+	}
+	if acknowledgedSequence != 0 {
+		return acknowledgedSequence, nil
 	}
 	publish, cancel := context.WithTimeout(held, publishUntil.Sub(gate.clock()))
 	defer cancel()
@@ -156,6 +166,14 @@ func earlierRelayDeadline(left, right time.Time) time.Time {
 	return left
 }
 
+func ensureRelayDeviceMailbox(ctx context.Context, tx *sql.Tx) error {
+	present, err := relayResetTableExists(ctx, tx, relayDeviceMailboxAckTable)
+	if err != nil || present {
+		return err
+	}
+	return relaypolicy.EnsureSchema(ctx, tx)
+}
+
 func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, binding [32]byte, credential string,
 	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, error) {
 	gate := mailbox.gate
@@ -166,6 +184,9 @@ func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, 
 	address := relaypolicy.DeviceEnvelopeAddress{DeviceEnvelopeKey: key, RecipientID: session.Claim.ProfileID,
 		RecipientDeviceID: session.Claim.DeviceID}
 	now := gate.clock()
+	if err := ensureRelayDeviceMailbox(ctx, tx); err != nil {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+	}
 	record, err := relaypolicy.ReadDeviceEnvelope(ctx, tx, gate.authority.scope, now, address)
 	if err != nil {
 		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
@@ -175,6 +196,52 @@ func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, 
 		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, errRelayDirectRouteDenied
 	}
 	return record, earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt), nil
+}
+
+// acknowledge settles only this relay's copy. The sender's delivery status
+// still requires its own end-to-end authenticated receipt from the device.
+func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, conn *tls.Conn, credential string,
+	key relaypolicy.DeviceEnvelopeKey, digest [sha256.Size]byte) error {
+	if mailbox.gate == nil || mailbox.authorize == nil {
+		return errRelayDirectRouteDenied
+	}
+	binding, err := relayConnectionBinding(conn)
+	if err != nil {
+		return err
+	}
+	return mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		record, expires, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
+		if err != nil {
+			return err
+		}
+		deadline := earlierRelayDeadline(expires, record.ExpiresAt)
+		if !deadline.After(mailbox.gate.clock()) {
+			return relaypolicy.ErrDeviceEnvelopeUnavailable
+		}
+		if err := relaypolicy.AcknowledgeDeviceEnvelope(ctx, tx, mailbox.gate.authority.scope, record, digest); err != nil {
+			return err
+		}
+		if !deadline.After(mailbox.gate.clock()) {
+			return relaypolicy.ErrDeviceEnvelopeUnavailable
+		}
+		return nil
+	})
+}
+
+func (mailbox relayDeviceMailbox) checkDispatch(ctx context.Context, tx *sql.Tx, binding [32]byte, credential string,
+	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, error) {
+	record, expires, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
+	if err != nil {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+	}
+	acknowledged, err := relaypolicy.DeviceEnvelopeAcknowledged(ctx, tx, mailbox.gate.authority.scope, key)
+	if err != nil {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+	}
+	if acknowledged {
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, relaypolicy.ErrDeviceEnvelopeUnavailable
+	}
+	return record, expires, nil
 }
 
 // dispatch derives the exact receiving device from TLS and checks current
@@ -198,7 +265,7 @@ func (mailbox relayDeviceMailbox) dispatch(ctx context.Context, conn *tls.Conn, 
 	var record relaypolicy.DeviceMailboxRecord
 	err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		record, _, err = mailbox.checkReceive(ctx, tx, binding, credential, key)
+		record, _, err = mailbox.checkDispatch(ctx, tx, binding, credential, key)
 		return err
 	})
 	if err != nil {
@@ -218,7 +285,7 @@ func (mailbox relayDeviceMailbox) dispatch(ctx context.Context, conn *tls.Conn, 
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		current, sessionExpiry, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
+		current, sessionExpiry, err := mailbox.checkDispatch(ctx, tx, binding, credential, key)
 		if err != nil {
 			return err
 		}

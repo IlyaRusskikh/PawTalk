@@ -11,9 +11,13 @@ import (
 
 // Order follows foreign keys. Removing the old singleton last keeps the scope
 // available throughout the transaction. Broker data lives outside these tables.
-const relayDeviceMailboxTable = "relay_device_mailbox"
+const (
+	relayDeviceMailboxTable    = "relay_device_mailbox"
+	relayDeviceMailboxAckTable = "relay_device_mailbox_ack"
+)
 
 var relayResetTables = []string{
+	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
 	"relay_friend_request_publications",
 	"relay_friend_request_reservations",
@@ -27,6 +31,7 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
 	"relay_friend_request_publications",
 	"relay_friend_request_reservations",
@@ -120,7 +125,7 @@ func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypoli
 		return err
 	}
 	for _, table := range relayResetTables {
-		if table == relayDeviceMailboxTable {
+		if table == relayDeviceMailboxTable || table == relayDeviceMailboxAckTable {
 			present, err := relayResetTableExists(ctx, tx, table)
 			if err != nil {
 				return err
@@ -138,7 +143,7 @@ func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypoli
 
 func requireRelayResetScopeRows(ctx context.Context, tx *sql.Tx, previous relaypolicy.FriendCodeScope) error {
 	for _, table := range relayScopedResetTables {
-		if table == relayDeviceMailboxTable {
+		if table == relayDeviceMailboxTable || table == relayDeviceMailboxAckTable {
 			present, err := relayResetTableExists(ctx, tx, table)
 			if err != nil {
 				return err

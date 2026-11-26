@@ -23,7 +23,8 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	defer cancel()
 	fixture := newRelayRosterTestFixture(t)
 	now := fixture.now
-	clock := func() time.Time { return now }
+	var elapsed time.Duration
+	clock := func() time.Time { return now.Add(elapsed) }
 	sender := newTestMemberSigner(51)
 	recipient := newTestMemberSigner(52)
 	sibling := newTestMemberSigner(53).device
@@ -91,6 +92,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	broker := &relayFriendRequestTestBroker{}
 	allowed := true
 	routeExpiry := now.Add(time.Minute)
+	var routeDelay time.Duration
 	senderID := senderProof.Approval.WriterDevice
 	recipientID := recipientProof.Approval.WriterDevice
 	mailbox := relayDeviceMailbox{gate: gate, broker: broker, maxTTL: time.Minute,
@@ -101,6 +103,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 				address.RecipientID != recipientRoster.profileID || address.RecipientDeviceID != recipientID {
 				return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 			}
+			elapsed += routeDelay
 			return relayDirectRouteWindow{RecipientGrantID: "recipient-grant", ExpiresAt: routeExpiry}, nil
 		}}
 
@@ -201,8 +204,45 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	if _, err := io.ReadFull(recipientClient, received); err != nil || !bytes.Equal(received, packet.Ciphertext) {
 		t.Fatalf("recipient TLS did not receive the exact opaque bytes: %v", err)
 	}
+	digest := sha256.Sum256(packet.Ciphertext)
+	if err := mailbox.acknowledge(ctx, siblingServer, siblingToken, key, digest); err == nil {
+		t.Fatal("another device acknowledged the packet")
+	}
+	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, sha256.Sum256([]byte("different packet"))); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("wrong digest was accepted: %v", err)
+	}
+	allowed = false
+	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("removed route allowed settlement: %v", err)
+	}
+	allowed = true
+	routeDelay = time.Second
+	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("route expired before settlement: %v", err)
+	}
+	routeDelay = 0
+	elapsed = 0
+	broker.before = func() {
+		if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mailbox.dispatch(ctx, recipientServer, recipientToken, key, time.Time{}, unexpected); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("settled packet reached the write after broker lookup: %v", err)
+	}
+	broker.before = nil
+	if err := mailbox.acknowledge(ctx, recipientServer, recipientToken, key, digest); err != nil {
+		t.Fatalf("duplicate acknowledgement did not converge: %v", err)
+	}
+	if sequence, err := mailbox.submit(ctx, senderServer, senderToken, packet); err != nil || sequence != 41 {
+		t.Fatalf("exact retry after settlement: %d, %v", sequence, err)
+	}
+	var settled int
+	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox_ack").Scan(&settled); err != nil || settled != 1 {
+		t.Fatalf("expected one durable acknowledgement: %d, %v", settled, err)
+	}
 	var queued int
 	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox").Scan(&queued); err != nil || queued != 1 {
-		t.Fatalf("transport modified the unsettled queue: %d, %v", queued, err)
+		t.Fatalf("settlement released the queued reservation before broker deletion: %d, %v", queued, err)
 	}
 }

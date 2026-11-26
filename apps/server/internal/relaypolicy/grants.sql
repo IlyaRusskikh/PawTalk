@@ -134,3 +134,14 @@ CREATE TABLE IF NOT EXISTS relay_device_mailbox (
     broker_sequence INTEGER CHECK (broker_sequence > 0),
     PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_ack (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id),
+    FOREIGN KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+        REFERENCES relay_device_mailbox(relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+) STRICT;

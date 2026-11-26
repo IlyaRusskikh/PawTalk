@@ -181,3 +181,31 @@ func checkDeviceMailboxGrants(ctx context.Context, tx *sql.Tx, nowMS int64, reco
 	}
 	return nil
 }
+
+// DeviceEnvelopeAcknowledged checks transport settlement. It requires an
+// already validated record in the caller's current generation and snapshot.
+func DeviceEnvelopeAcknowledged(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, key DeviceEnvelopeKey) (bool, error) {
+	var acknowledged bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM relay_device_mailbox_ack
+			WHERE relay_id = ? AND generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?)`,
+		scope.RelayID, scope.GenerationID, key.SenderID, key.SenderDeviceID, key.EnvelopeID).Scan(&acknowledged)
+	return acknowledged, err
+}
+
+// AcknowledgeDeviceEnvelope records a claim by the authenticated receiver
+// that it committed the exact packet. The caller validates current authority
+// and that receiver in the same immediate transaction. The row stops delivery
+// but keeps the broker bytes charged until a separate deletion is reconciled.
+func AcknowledgeDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	record DeviceMailboxRecord, digest [sha256.Size]byte) error {
+	if record.Sequence == 0 || record.CiphertextDigest != digest {
+		return ErrDeviceEnvelopeUnavailable
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO relay_device_mailbox_ack (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (relay_id, generation_id, sender_id, sender_device_id, envelope_id) DO NOTHING`,
+		scope.RelayID, scope.GenerationID, record.SenderID, record.SenderDeviceID, record.EnvelopeID)
+	return err
+}

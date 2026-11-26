@@ -255,7 +255,7 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 			ctx := t.Context()
 			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
 			if schema == "pre-mailbox" {
-				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE relay_device_mailbox"); err != nil {
+				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE relay_device_mailbox_ack; DROP TABLE relay_device_mailbox"); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -270,7 +270,7 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 							return err
 						}
 					}
-					_, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, fixture.previous.scope, fixture.now,
+					record, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, fixture.previous.scope, fixture.now,
 						relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64, MaxReservedBytes: 64, MaxReservations: 1},
 						relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: relaypolicy.DeviceEnvelopeAddress{
 							DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: sender,
@@ -278,7 +278,14 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 							RecipientID: recipient, RecipientDeviceID: strings.Repeat("5", 64)},
 							SenderGrantID: "mailbox-sender", RecipientGrantID: "mailbox-recipient",
 							ExpiresAt: fixture.now.Add(time.Minute), Ciphertext: []byte("fixture-only ciphertext")})
-					return err
+					if err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, "UPDATE relay_device_mailbox SET broker_sequence = 41"); err != nil {
+						return err
+					}
+					record.Sequence = 41
+					return relaypolicy.AcknowledgeDeviceEnvelope(ctx, tx, fixture.previous.scope, record, record.CiphertextDigest)
 				}
 				head, err := fixture.previous.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
 				if err != nil {
@@ -303,7 +310,7 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 			}
 			expectRelayAuthorityCurrent(t, fixture.relaySessionTestFixture, fixture.successor, fixture.approved, nil)
 			var rows int
-			if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox").Scan(&rows); err != nil || rows != 0 {
+			if err := fixture.store.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM relay_device_mailbox) + (SELECT count(*) FROM relay_device_mailbox_ack)").Scan(&rows); err != nil || rows != 0 {
 				t.Fatalf("reset retained old mailbox state: %d, %v", rows, err)
 			}
 		})
