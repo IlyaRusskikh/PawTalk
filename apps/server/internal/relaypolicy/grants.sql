@@ -118,6 +118,19 @@ CREATE TABLE IF NOT EXISTS relay_server_authority (
     digest TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_signal_identities (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL CHECK (length(profile_id) = 64),
+    device_id TEXT NOT NULL CHECK (length(device_id) = 64),
+    roster_head TEXT NOT NULL CHECK (length(roster_head) = 64),
+    signal_public_key TEXT NOT NULL CHECK (length(signal_public_key) = 44),
+    signature TEXT NOT NULL CHECK (length(signature) = 86),
+    PRIMARY KEY (relay_id, generation_id, profile_id, device_id),
+    FOREIGN KEY (relay_id, generation_id, profile_id)
+        REFERENCES relay_session_rosters(relay_id, generation_id, profile_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

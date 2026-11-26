@@ -119,10 +119,16 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         senderProfileId: reference.senderId, senderDeviceId: reference.senderDeviceId,
         envelopeId: reference.envelopeId, recipientProfileId: profileId, recipientDeviceId: deviceId,
       });
+      const referenceAddress = fetchAddress(target);
       const peer = await resolvePeer({
         senderProfileId: target.senderProfileId, senderDeviceId: target.senderDeviceId,
         recipientProfileId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
-      }, signal);
+      }, signal, async () => {
+        requireCurrent();
+        const proof = await inbox.fetchSignalIdentity(referenceAddress);
+        requireCurrent();
+        return proof;
+      });
       requireCurrent();
       if (!peer) {
         summary.skipped++;
@@ -130,7 +136,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       }
       const { storage, receiptRoute } = peer;
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
-      const ciphertext = await fetchExact(inbox, fetchAddress(target), reference.expiresAtMs);
+      const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs);
       requireCurrent();
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, signal, requireCurrent });
       committed = true;
@@ -141,7 +147,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         await publish(target, result.receipt);
       }
       requireCurrent();
-      await inbox.acknowledge(fetchAddress(target), createHash('sha256').update(ciphertext).digest('hex'));
+      await inbox.acknowledge(referenceAddress, createHash('sha256').update(ciphertext).digest('hex'));
       summary.processed++;
     } catch {
       requireCurrent();

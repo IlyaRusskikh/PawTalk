@@ -387,6 +387,117 @@ test('pending refuses a declared page larger than 8192 bytes before receiving it
   await assert.rejects(mailbox.pending(), closed);
 });
 
+function signalProof(profileId, deviceId, rosterHead) {
+  return {
+    version: 1, profileId, deviceId, rosterHead,
+    signalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 0x72)]).toString('base64url'),
+    signature: Buffer.alloc(64, 0x16).toString('base64url'),
+  };
+}
+
+test('publishes the exact authenticated local identity and returns only the requested sender proof', async t => {
+  const remote = signalProof(address.senderId, address.senderDeviceId, hexId('7'));
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'publishIdentity') reply(response, 200, { ok: true });
+    else {
+      assert.equal(input.op, 'getIdentity');
+      reply(response, 200, { proof: remote });
+    }
+    return true;
+  });
+  const mailbox = await relay.open();
+  const expected = relay.expected;
+  const local = signalProof(expected.profileId, expected.deviceId, expected.rosterHead);
+  const publishing = mailbox.publishSignalIdentity(local);
+  local.rosterHead = hexId('0');
+  const fetched = mailbox.fetchSignalIdentity(address);
+  assert.equal(await publishing, undefined);
+  const proof = await fetched;
+  assert.deepEqual(proof, remote);
+  assert.ok(Object.isFrozen(proof));
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'publishIdentity', rosterHead: expected.rosterHead, signalPublicKey: local.signalPublicKey, signature: local.signature },
+    { op: 'getIdentity', ...address },
+  ]);
+  assert.equal(JSON.stringify(relay.seen).includes(token), false);
+  assert.equal(relay.counts().connects, 1);
+  mailbox.close();
+});
+
+test('Signal identity transport rejects invalid local proofs or missing scopes without sending bytes', async t => {
+  const sender = await fixture(t, undefined, undefined, { scopes: 4 });
+  const outbound = await sender.open();
+  const receiver = await fixture(t, undefined, undefined, { scopes: 8 });
+  const inbound = await receiver.open();
+  const local = signalProof(sender.expected.profileId, sender.expected.deviceId, sender.expected.rosterHead);
+  for (const malformed of [
+    null, { ...local, version: '1' }, { ...local, profileId: hexId('7') }, { ...local, deviceId: hexId('7') },
+    { ...local, rosterHead: hexId('7') }, { ...local, credential: token }, { ...local, signature: 'A'.repeat(86) + '=' },
+    { ...local, signalPublicKey: Buffer.alloc(32).toString('base64url') },
+  ]) await assert.rejects(outbound.publishSignalIdentity(malformed), invalid);
+  await assert.rejects(outbound.fetchSignalIdentity(address), denied);
+  await assert.rejects(inbound.publishSignalIdentity(local), denied);
+  await assert.rejects(inbound.fetchSignalIdentity({ ...address, envelopeId: hexId('A') }), invalid);
+  assert.deepEqual(sender.seen.slice(2), []);
+  assert.deepEqual(receiver.seen.slice(2), []);
+  outbound.close();
+  inbound.close();
+});
+
+test('malformed Signal identity responses close the mailbox without exposing credentials', async t => {
+  const proof = signalProof(address.senderId, address.senderDeviceId, hexId('7'));
+  for (const [name, response] of [
+    ['wrong sender', { proof: { ...proof, profileId: hexId('7') } }],
+    ['wrong device', { proof: { ...proof, deviceId: hexId('7') } }],
+    ['wrong proof version', { proof: { ...proof, version: 2 } }],
+    ['invalid roster head', { proof: { ...proof, rosterHead: hexId('A') } }],
+    ['noncanonical signal key', { proof: { ...proof, signalPublicKey: proof.signalPublicKey.replace(/^./, '+') } }],
+    ['noncanonical signature', { proof: { ...proof, signature: proof.signature.slice(0, -1) + 'B' } }],
+    ['extra proof field', { proof: { ...proof, credential: token } }],
+    ['extra wrapper field', { proof, credential: token }],
+  ]) {
+    await t.test(name, async child => {
+      const relay = await fixture(child, (input, replyTo, reply) => {
+        assert.deepEqual(input, { op: 'getIdentity', ...address });
+        reply(replyTo, 200, response);
+        return true;
+      });
+      const mailbox = await relay.open();
+      await assert.rejects(mailbox.fetchSignalIdentity(address), error => {
+        assert.equal(error.code, protocol.code);
+        assert.equal(error.message.includes(token), false);
+        return true;
+      });
+      await assert.rejects(mailbox.fetchSignalIdentity(address), closed);
+      assert.equal(relay.seen.length, 3);
+    });
+  }
+});
+
+test('Signal identity publication requires an exact positive acknowledgement and fetch rejects oversized pages', async t => {
+  await t.test('publish acknowledgement', async child => {
+    const relay = await fixture(child, (input, response, reply) => {
+      assert.equal(input.op, 'publishIdentity');
+      reply(response, 200, { ok: true, credential: token });
+      return true;
+    });
+    const mailbox = await relay.open();
+    const { profileId, deviceId, rosterHead } = relay.expected;
+    await assert.rejects(mailbox.publishSignalIdentity(signalProof(profileId, deviceId, rosterHead)), protocol);
+    await assert.rejects(mailbox.fetchSignalIdentity(address), closed);
+  });
+  await t.test('oversized response', { timeout: 3000 }, async child => {
+    const relay = await fixture(child, (input, response) => {
+      assert.deepEqual(input, { op: 'getIdentity', ...address });
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 1025 });
+      response.flushHeaders();
+      return true;
+    });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.fetchSignalIdentity(address), protocol);
+  });
+});
+
 const transfer = {
   envelopeId: address.envelopeId, senderProfileId: address.senderId, senderDeviceId: address.senderDeviceId,
   recipientProfileId: destination.recipientId, recipientDeviceId: destination.recipientDeviceId,

@@ -179,9 +179,10 @@ func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 		!broker.record.ExpiresAt.Equal(expires) {
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
-	// Only the two successful explicit fetches may read ciphertext from the broker.
+	// Pending discovery, Signal identity lookup and denied fetches may not read
+	// ciphertext from the broker. Only the two successful explicit fetches do.
 	if broker.gets != 2 {
-		t.Fatalf("pending discovery or denied fetch accessed broker ciphertext: total reads=%d, want 2", broker.gets)
+		t.Fatalf("unexpected broker ciphertext reads: total=%d, want 2", broker.gets)
 	}
 	var (
 		queued, settled int

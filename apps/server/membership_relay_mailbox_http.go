@@ -49,6 +49,7 @@ type relayMailboxHTTPRequest struct {
 	ciphertext                           string
 	digest                               string
 	cursor                               *string
+	signalPublicKey                      string
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -59,6 +60,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
+		"signalPublicKey": &request.signalPublicKey,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -93,7 +95,9 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "pending":
 		expected = []string{"cursor"}
-	case "fetch":
+	case "publishIdentity":
+		expected = []string{"rosterHead", "signalPublicKey", "signature"}
+	case "fetch", "getIdentity":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
@@ -252,6 +256,12 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 				})
 			})
 	}
+	if request.op == "publishIdentity" {
+		if err := mailbox.publishSignalIdentity(ctx, binding, credential, request.rosterHead, request.signalPublicKey, request.signature); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
 	if !validHexID(request.envelopeID, 64) {
 		return errRelaySessionDenied
 	}
@@ -279,6 +289,14 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	key := relaypolicy.DeviceEnvelopeKey{
 		SenderID: request.senderID, SenderDeviceID: request.senderDeviceID, EnvelopeID: request.envelopeID,
+	}
+	if request.op == "getIdentity" {
+		return mailbox.dispatchSignalIdentity(ctx, binding, credential, key,
+			func(handoff context.Context, proof relaySignalIdentityProof) error {
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(map[string]relaySignalIdentityProof{"proof": proof})
+				})
+			})
 	}
 	if request.op == "acknowledge" {
 		if !validHexID(request.digest, 64) {

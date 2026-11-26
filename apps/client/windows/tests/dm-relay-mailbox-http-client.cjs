@@ -7,6 +7,7 @@ const { readFileSync } = require('node:fs');
 const { connect } = require('node:tls');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { signRelayDeviceChallenge } = require('../electron/dm-relay-session.cjs');
+const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 
 const deny = error => error.code === 'DM_RELAY_MAILBOX_DENIED';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -39,14 +40,16 @@ async function main() {
     }
   }
 
-  async function open(device) {
+  function decodeKey(device) {
     const encoded = Buffer.from(device.deviceKey, 'base64');
-    let deviceKey;
     try {
-      deviceKey = createPrivateKey({ key: encoded, type: 'pkcs8', format: 'der' });
+      return createPrivateKey({ key: encoded, type: 'pkcs8', format: 'der' });
     } finally {
       encoded.fill(0);
     }
+  }
+
+  async function open(device, deviceKey = decodeKey(device)) {
     const client = await openRelayMailbox({
       origin, expected: device.expected, signal, openTLS,
       signChallenge: input => signRelayDeviceChallenge({ ...input, deviceKey })
@@ -56,7 +59,8 @@ async function main() {
   }
 
   try {
-    const sender = await open(fixture.sender);
+    const senderKey = decodeKey(fixture.sender);
+    const sender = await open(fixture.sender, senderKey);
     const recipient = await open(fixture.recipient);
     const sibling = await open(fixture.sibling);
     const key = {
@@ -66,6 +70,26 @@ async function main() {
       recipientId: fixture.recipient.expected.profileId, recipientDeviceId: fixture.recipient.expected.deviceId,
       envelopeId, expiresAtMs, ciphertext
     };
+    const { profileId, deviceId, rosterHead } = fixture.sender.expected;
+    const signalPublicKey = Buffer.concat([Buffer.of(0x05), Buffer.alloc(32, 0x43)]).toString('base64url');
+    const proof = signFriendsSignalIdentityProof({
+      profileId, deviceId, rosterHead, signalPublicKey, devicePrivateKey: senderKey,
+    });
+    const modifiedSignature = Buffer.from(proof.signature, 'base64url');
+    modifiedSignature[0] ^= 1;
+    await assert.rejects(sender.publishSignalIdentity({ ...proof, signature: modifiedSignature.toString('base64url') }), deny);
+    await sender.publishSignalIdentity(proof);
+    await sender.publishSignalIdentity(proof);
+    for (const typeByte of [0x05, 0x09]) {
+      const replacement = signFriendsSignalIdentityProof({
+        profileId, deviceId, rosterHead,
+        signalPublicKey: Buffer.concat([Buffer.of(typeByte), Buffer.alloc(32, 0x51)]).toString('base64url'),
+        devicePrivateKey: senderKey,
+      });
+      await assert.rejects(sender.publishSignalIdentity(replacement), deny);
+    }
+    await assert.rejects(recipient.fetchSignalIdentity(key), deny);
+
     const sequence = await sender.submit(submission);
     assert.equal(sequence, '41');
     assert.equal(await sender.submit({ ...submission, ciphertext: Buffer.from(ciphertext) }), sequence);
@@ -74,6 +98,9 @@ async function main() {
     await assert.rejects(sender.pending(null), deny);
     assert.deepEqual(await sibling.pending(null), empty);
     assert.deepEqual(await recipient.pending(null), { items: [{ ...key, expiresAtMs }], nextCursor: null });
+    await assert.rejects(sibling.fetchSignalIdentity(key), deny);
+    await assert.rejects(recipient.fetchSignalIdentity({ ...key, envelopeId: 'f'.repeat(64) }), deny);
+    assert.deepEqual(await recipient.fetchSignalIdentity(key), proof);
 
     const ciphertextDigest = digest(ciphertext);
     await assert.rejects(sibling.fetch(key), deny);
@@ -84,6 +111,7 @@ async function main() {
     await recipient.acknowledge(key, ciphertextDigest);
     await recipient.acknowledge(key, ciphertextDigest);
     assert.deepEqual(await recipient.pending(null), empty);
+    await assert.rejects(recipient.fetchSignalIdentity(key), deny);
     await assert.rejects(recipient.fetch(key), deny);
     assert.equal(await sender.submit(submission), sequence);
   } finally {

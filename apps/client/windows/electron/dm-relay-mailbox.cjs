@@ -9,10 +9,12 @@ const maxWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 1024;
 const maxControlBytes = 4096;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
+const maxSignalIdentityBytes = 1024;
 const requestTimeoutMs = 5000;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
 const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issuedMs', 'expiresMs'];
+const signalIdentityFields = ['version', 'profileId', 'deviceId', 'rosterHead', 'signalPublicKey', 'signature'];
 const authenticated = new WeakMap();
 const directScopes = Object.freeze({ send: 4, receive: 8 });
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -95,6 +97,18 @@ function pendingFrom(reply, cursor) {
     previous = key;
   }
   return reply;
+}
+
+function signalIdentityProof(proof) {
+  if (!isShape(proof, signalIdentityFields)) return null;
+  const { version, profileId, deviceId, rosterHead, signalPublicKey, signature } = proof;
+  if (version !== 1 || !hex(profileId) || !hex(deviceId) || !hex(rosterHead)
+      || !base64url(signalPublicKey, 33) || !base64url(signature, 64)) return null;
+  return { version, profileId, deviceId, rosterHead, signalPublicKey, signature };
+}
+
+function acknowledgementFrom(reply) {
+  if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
 }
 
 function requireDirectMailbox(mailbox, profileId, deviceId, operation) {
@@ -291,11 +305,30 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
       return serial(() => ({ op: 'pending', cursor }), reply => pendingFrom(reply, cursor), maxPendingPageBytes);
     },
+    async publishSignalIdentity(input) {
+      if (!(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
+      const proof = signalIdentityProof(input);
+      if (!proof || proof.profileId !== selected.profileId || proof.deviceId !== selected.deviceId
+          || proof.rosterHead !== selected.rosterHead) throw mailboxError('INVALID');
+      const { rosterHead, signalPublicKey, signature } = proof;
+      await serial(() => ({ op: 'publishIdentity', rosterHead, signalPublicKey, signature }),
+        acknowledgementFrom, maxSignalIdentityBytes);
+    },
+    async fetchSignalIdentity(input) {
+      if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      const reference = senderAddress(input);
+      return serial(() => ({ op: 'getIdentity', ...reference }), reply => {
+        const proof = isShape(reply, ['proof']) ? signalIdentityProof(reply.proof) : null;
+        if (!proof || proof.profileId !== reference.senderId || proof.deviceId !== reference.senderDeviceId) {
+          throw mailboxError('PROTOCOL');
+        }
+        // The caller still verifies the signature against the trusted current roster.
+        return Object.freeze(proof);
+      }, maxSignalIdentityBytes);
+    },
     async acknowledge(input, digestHex) {
       if (!hex(digestHex)) throw mailboxError('INVALID');
-      await serial(() => ({ op: 'acknowledge', ...senderAddress(input), digest: digestHex }), reply => {
-        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
-      });
+      await serial(() => ({ op: 'acknowledge', ...senderAddress(input), digest: digestHex }), acknowledgementFrom);
     },
     close,
   });
