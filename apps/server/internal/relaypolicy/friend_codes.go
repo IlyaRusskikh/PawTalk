@@ -128,12 +128,12 @@ type FriendRequestAdmission struct {
 	Duplicate bool
 }
 
-// AdmitFriendRequest consumes only an exact request use. The surrounding
+// admitFriendRequest consumes only an exact request use. The surrounding
 // transaction must also reserve the corresponding request queue entry. This
 // admission provides no conversation, membership or general Relay grant.
 // Duplicate only identifies a previously reserved request and must not create
 // another reservation or enqueue another copy.
-func AdmitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string, use FriendCodeUse) (FriendRequestAdmission, error) {
+func admitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string, use FriendCodeUse) (FriendRequestAdmission, error) {
 	nowMS := now.UnixMilli()
 	queueExpiry := use.QueueExpiresAt.UnixMilli()
 	if !scope.valid() || nowMS <= 0 || queueExpiry <= nowMS ||

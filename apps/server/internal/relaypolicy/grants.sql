@@ -75,3 +75,15 @@ CREATE TABLE IF NOT EXISTS relay_friend_code_uses (
 
 CREATE INDEX IF NOT EXISTS relay_friend_code_uses_code
     ON relay_friend_code_uses (relay_id, generation_id, code_id);
+
+CREATE TABLE IF NOT EXISTS relay_friend_request_reservations (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    ciphertext_bytes INTEGER NOT NULL CHECK (ciphertext_bytes > 0),
+    PRIMARY KEY (relay_id, generation_id, requester_id, request_id),
+    FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
+        REFERENCES relay_friend_code_uses(relay_id, generation_id, requester_id, request_id)
+) STRICT;

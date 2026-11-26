@@ -60,7 +60,7 @@ func admitTestFriendCode(t *testing.T, db *sql.DB, scope FriendCodeScope, now ti
 	ctx := t.Context()
 	err := grantTxn(ctx, db, func(tx *sql.Tx) error {
 		var err error
-		admission, err = AdmitFriendRequest(ctx, tx, scope, now, bearer, use)
+		admission, err = admitFriendRequest(ctx, tx, scope, now, bearer, use)
 		return err
 	})
 	if !errors.Is(err, want) || (want != nil && admission != (FriendRequestAdmission{})) {
@@ -259,7 +259,7 @@ func TestRelayFriendCodeLastUseAndQueueRollback(t *testing.T) {
 	queueFailure := errors.New("synthetic queue reservation failure")
 	use := testFriendCodeUse(now)
 	err := grantTxn(ctx, db, func(tx *sql.Tx) error {
-		admission, err := AdmitFriendRequest(ctx, tx, scope, now, bearer, use)
+		admission, err := admitFriendRequest(ctx, tx, scope, now, bearer, use)
 		if err != nil || admission.Duplicate {
 			t.Fatalf("first reservation = %+v, %v", admission, err)
 		}
@@ -280,7 +280,7 @@ func TestRelayFriendCodeLastUseAndQueueRollback(t *testing.T) {
 		go func() {
 			<-start
 			outcomes <- grantTxn(ctx, db, func(tx *sql.Tx) error {
-				admission, err := AdmitFriendRequest(ctx, tx, scope, now, bearer, candidate)
+				admission, err := admitFriendRequest(ctx, tx, scope, now, bearer, candidate)
 				if admission.Duplicate {
 					return errors.New("rolled-back request was recorded as a replay")
 				}
