@@ -42,6 +42,27 @@ function decodeDMText(address, plaintext) {
   return { messageId, text };
 }
 
+async function saveDMText(tx, target, plaintext, digestOfMessage) {
+  const message = decodeDMText(target, plaintext);
+  const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
+  await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt) });
+  return receipt;
+}
+
+async function saveDMReceipt(tx, target, plaintext, receiptDigest, pending) {
+  const expected = encodeDMReceipt(target, digest(checkBytes(pending.ciphertext)));
+  if (!checkBytes(plaintext, maxPlaintextBytes).equals(expected)) throw new Error('DM receipt address or digest mismatch');
+  await tx.markDelivered(target, receiptDigest);
+}
+
+function reverseAddress(target) {
+  return {
+    envelopeId: target.envelopeId,
+    senderProfileId: target.recipientProfileId, senderDeviceId: target.recipientDeviceId,
+    recipientProfileId: target.senderProfileId, recipientDeviceId: target.senderDeviceId,
+  };
+}
+
 // The trusted main process supplies an address derived from its own receiving
 // device and the verified sender/session. All ratchet and prekey callbacks
 // participate in storage.transaction. Its promise resolves after durable commit.
@@ -61,10 +82,7 @@ async function receiveDMText({ address, ciphertext, storage, relay }) {
     }
 
     const plaintext = await tx.decryptMessage(target, packet);
-    const message = decodeDMText(target, plaintext);
-    const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
-    await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt) });
-    return { duplicate: false, receipt };
+    return { duplicate: false, receipt: await saveDMText(tx, target, plaintext, digestOfMessage) };
   });
 
   // A lost receipt submission leaves this copy available for an exact retry.
@@ -100,12 +118,51 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
       return { duplicate: true };
     }
 
-    const expected = encodeDMReceipt(target, digest(checkBytes(pending.ciphertext)));
     const plaintext = await tx.decryptReceipt(target, receipt);
-    if (!checkBytes(plaintext, maxPlaintextBytes).equals(expected)) throw new Error('DM receipt address or digest mismatch');
-    await tx.markDelivered(target, receiptDigest);
+    await saveDMReceipt(tx, target, plaintext, receiptDigest, pending);
     return { duplicate: false };
   });
 }
 
-module.exports = { copyDMAddress: copyAddress, encodeDMText, encodeDMReceipt, receiveDMText, retryDMReceipt, acceptDMReceipt };
+// Discovery supplies a physical address but no trusted message type. A
+// pair-bound decrypt authenticates that direction once, in the same transaction
+// that records the text or the receipt for the reverse outgoing address.
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal }) {
+  const target = copyAddress(address);
+  const original = reverseAddress(target);
+  const packet = Buffer.from(checkBytes(ciphertext));
+  const packetDigest = digest(packet);
+  return storage.transaction(async tx => {
+    signal?.throwIfAborted();
+    const previous = await tx.getIncoming(target);
+    const pending = await tx.getOutgoing(original);
+    if (previous !== null) {
+      if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
+        throw new Error('DM envelope ciphertext conflict');
+      }
+      return { kind: 'text', duplicate: true, receipt: Buffer.from(checkBytes(previous.receipt)) };
+    }
+    if (pending && pending.receiptDigest !== null) {
+      if (pending.receiptDigest !== packetDigest) throw new Error('DM receipt ciphertext conflict');
+      return { kind: 'receipt', duplicate: true };
+    }
+    signal?.throwIfAborted();
+    const plaintext = checkBytes(await tx.decryptMessage(target, packet), maxPlaintextBytes);
+    signal?.throwIfAborted();
+    const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
+    if (kind === 'text' && pending === null) {
+      const receipt = await saveDMText(tx, target, plaintext, packetDigest);
+      signal?.throwIfAborted();
+      return { kind, duplicate: false, receipt };
+    }
+    if (kind === 'saved' && pending) {
+      await saveDMReceipt(tx, original, plaintext, packetDigest, pending);
+      signal?.throwIfAborted();
+      return { kind: 'receipt', duplicate: false };
+    }
+    throw new Error('DM envelope has no matching message or outgoing receipt');
+  });
+}
+
+module.exports = { copyDMAddress: copyAddress, encodeDMText, encodeDMReceipt, receiveDMText,
+  retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope };

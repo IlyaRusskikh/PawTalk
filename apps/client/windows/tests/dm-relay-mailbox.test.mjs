@@ -10,7 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 const require = createRequire(import.meta.url);
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
-const { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt } = require('../electron/dm-relay-delivery.cjs');
+const { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
+  require('../electron/dm-relay-delivery.cjs');
 
 const hexId = digit => digit.repeat(64);
 const bytes = Buffer.from([0, 0x80, 0xff, 0x0a]);
@@ -614,4 +615,165 @@ test('delivery refuses an unauthorized mailbox or expired reference before traff
   await assert.rejects(receiveRelayDMText({ ...input, expiresAtMs: expiresAtMs + 1 }), /expiry differs/);
   assert.deepEqual(inbox.requests(), [{ op: 'fetch', ...address }]);
   assert.deepEqual(receiptRoute.requests(), []);
+});
+
+test('discovered inbox page skips untrusted references and settles authenticated text and receipts independently', async t => {
+  const expiresAtMs = Date.now() + 60_000;
+  const cursor = hexId('8');
+  const nextCursor = hexId('9');
+  const local = recipientClaims;
+  const items = ['1', '2', '3', '4', '5', '6', '7'].map(value => ({
+    senderId: hexId(value), senderDeviceId: address.senderDeviceId, envelopeId: hexId(value), expiresAtMs,
+  }));
+  const [unknown, expired, refused, malformed, deferred, text, receipt] = items;
+  expired.expiresAtMs = Date.now() - 1;
+  const events = [];
+  const keyOf = ({ senderId, senderDeviceId, envelopeId }) => ({ senderId, senderDeviceId, envelopeId });
+  const peerStores = new Map();
+
+  function makeStore(item, kind) {
+    const target = { senderProfileId: item.senderId, senderDeviceId: item.senderDeviceId, envelopeId: item.envelopeId,
+      recipientProfileId: local.profileId, recipientDeviceId: local.deviceId };
+    const reverse = { senderProfileId: local.profileId, senderDeviceId: local.deviceId, envelopeId: item.envelopeId,
+      recipientProfileId: item.senderId, recipientDeviceId: item.senderDeviceId };
+    let current = { incoming: null, outgoing: kind === 'receipt' ? { ciphertext: bytes, receiptDigest: null } : null };
+    const packet = kind === 'receipt' ? receiptPacket : bytes;
+    const id = item.senderId[0];
+    const storage = {
+      state: () => current,
+      async transaction(callback) {
+        const staged = { ...current };
+        const result = await callback({
+          getIncoming(address) { assert.deepEqual(address, target); return staged.incoming; },
+          getOutgoing(address) { assert.deepEqual(address, reverse); return staged.outgoing; },
+          decryptMessage(address, ciphertext) {
+            assert.deepEqual(address, target);
+            assert.deepEqual(ciphertext, packet);
+            events.push('decrypt ' + id);
+            if (kind === 'malformed') return Buffer.from('{');
+            if (kind === 'receipt') return encodeDMReceipt(reverse, digest);
+            return encodeDMText(target, messageId, messageText);
+          },
+          encryptReceipt(address, plaintext) {
+            assert.deepEqual(address, target);
+            assert.deepEqual(plaintext, encodeDMReceipt(target, digest));
+            return receiptPacket;
+          },
+          saveIncoming(address, value) { assert.deepEqual(address, target); staged.incoming = value; },
+          markDelivered(address, digest) {
+            assert.deepEqual(address, reverse);
+            assert.equal(digest, receiptDigest);
+            staged.outgoing = { ...staged.outgoing, receiptDigest: digest };
+          },
+        });
+        current = staged;
+        events.push('commit ' + id);
+        return result;
+      },
+    };
+    peerStores.set(item.senderId, storage);
+    return storage;
+  }
+
+  const malformedStorage = makeStore(malformed, 'malformed');
+  for (const item of [refused, deferred, text]) makeStore(item, 'text');
+  const receiptStorage = makeStore(receipt, 'receipt');
+  const inbox = await deliveryMailbox(t, { ...local, scopes: 8 }, (input, response, reply) => {
+    if (input.op === 'pending') {
+      assert.equal(input.cursor, cursor);
+      reply(response, 200, { items, nextCursor });
+      return true;
+    }
+    const id = input.senderId[0];
+    events.push(input.op + ' ' + id);
+    if ((input.op === 'fetch' && input.senderId === refused.senderId)
+        || (input.op === 'acknowledge' && input.senderId === deferred.senderId)) {
+      reply(response, 403, { error: 'denied' });
+      return true;
+    }
+    if (input.op === 'fetch') {
+      const packet = input.senderId === receipt.senderId ? receiptPacket : bytes;
+      reply(response, 200, { ciphertext: packet.toString('base64'), expiresAtMs });
+      return true;
+    }
+    return false;
+  });
+  const route = await deliveryMailbox(t, { ...local, scopes: 4, relayId: hexId('0') }, input => {
+    events.push('receipt submit ' + input.recipientId[0]);
+    assert.deepEqual(peerStores.get(input.recipientId).state().incoming,
+      { messageId, text: messageText, digest, receipt: receiptPacket });
+    return false;
+  });
+  const resolved = [];
+  const signal = new AbortController().signal;
+  const summary = await processRelayInboxPage({ inbox: inbox.mailbox, local, cursor, signal,
+    async resolvePeer(peer, suppliedSignal) {
+      assert.equal(suppliedSignal, signal);
+      assert.deepEqual(peer, { senderProfileId: peer.senderProfileId, senderDeviceId: address.senderDeviceId,
+        recipientProfileId: local.profileId, recipientDeviceId: local.deviceId });
+      resolved.push(peer.senderProfileId);
+      const storage = peerStores.get(peer.senderProfileId);
+      return storage ? { storage, receiptRoute: route.mailbox } : null;
+    },
+  });
+  assert.deepEqual(summary, { processed: 2, deferred: 1, skipped: 2, failed: 2, nextCursor });
+  assert.deepEqual(resolved, [unknown, refused, malformed, deferred, text, receipt].map(item => item.senderId));
+  assert.deepEqual(inbox.requests(), [
+    { op: 'pending', cursor },
+    ...[refused, malformed, deferred].map(item => ({ op: 'fetch', ...keyOf(item) })),
+    { op: 'acknowledge', ...keyOf(deferred), digest },
+    { op: 'fetch', ...keyOf(text) }, { op: 'acknowledge', ...keyOf(text), digest },
+    { op: 'fetch', ...keyOf(receipt) }, { op: 'acknowledge', ...keyOf(receipt), digest: receiptDigest },
+  ]);
+  assert.deepEqual(route.requests(), [deferred, text].map(item => ({
+    op: 'submit', recipientId: item.senderId, recipientDeviceId: item.senderDeviceId, envelopeId: item.envelopeId,
+    expiresAtMs, ciphertext: receiptPacket.toString('base64'),
+  })));
+  assert.deepEqual(events, [
+    'fetch 3', 'fetch 4', 'decrypt 4', 'fetch 5', 'decrypt 5', 'commit 5', 'receipt submit 5', 'acknowledge 5',
+    'fetch 6', 'decrypt 6', 'commit 6', 'receipt submit 6', 'acknowledge 6',
+    'fetch 7', 'decrypt 7', 'commit 7', 'acknowledge 7',
+  ]);
+  assert.equal(malformedStorage.state().incoming, null);
+  assert.equal(receiptStorage.state().outgoing.receiptDigest, receiptDigest);
+});
+
+test('one inbox page owns its mailbox until cancellation stops before the next fetch', { timeout: 3000 }, async t => {
+  const controller = new AbortController();
+  const entered = Promise.withResolvers();
+  const resolved = Promise.withResolvers();
+  const expiresAtMs = Date.now() + 60_000;
+  const nextCursor = hexId('8');
+  const items = [address, { ...address, envelopeId: hexId('d') }].map(value => ({ ...value, expiresAtMs }));
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    if (input.op !== 'pending') return false;
+    if (input.cursor === null) reply(response, 200, { items, nextCursor });
+    else {
+      assert.equal(input.cursor, nextCursor);
+      reply(response, 200, { items: [], nextCursor: null });
+    }
+    return true;
+  });
+  const outcome = processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims, signal: controller.signal,
+    resolvePeer(peer, signal) {
+      assert.equal(signal, controller.signal);
+      assert.deepEqual(peer, { senderProfileId: senderClaims.profileId, senderDeviceId: senderClaims.deviceId,
+        recipientProfileId: recipientClaims.profileId, recipientDeviceId: recipientClaims.deviceId });
+      entered.resolve();
+      return resolved.promise;
+    },
+  });
+  const stopped = assert.rejects(outcome, { name: 'AbortError' });
+  await entered.promise;
+  await assert.rejects(processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims,
+    resolvePeer() { assert.fail('overlapping page entered peer resolution'); },
+  }), { code: 'DM_RELAY_MAILBOX_BUSY' });
+  controller.abort();
+  resolved.resolve({ storage: { transaction() { assert.fail('aborted item reached storage'); } } });
+  await stopped;
+  assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }]);
+  assert.deepEqual(await processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims, cursor: nextCursor,
+    resolvePeer() { assert.fail('empty page entered peer resolution'); },
+  }), { processed: 0, deferred: 0, skipped: 0, failed: 0, nextCursor: null });
+  assert.deepEqual(inbox.requests().at(-1), { op: 'pending', cursor: nextCursor });
 });

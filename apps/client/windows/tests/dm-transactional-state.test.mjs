@@ -204,3 +204,28 @@ test('protected database bridge uses explicit modes and closes a partially opene
   await store.close();
   assert.deepEqual(modes, ['initialize', 'verify', 'open']);
 });
+
+test('a new outgoing envelope cannot reuse a reserved physical receipt slot', async () => {
+  const db = memoryConnection();
+  const store = new DMTransactionalState(db, address.recipientProfileId);
+  const reversed = { envelopeId: address.envelopeId,
+    senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
+    recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId };
+  await store.transaction(tx => tx.saveIncoming(address, {
+    messageId: hex('a'), text: 'existing', digest: digest(packet), receipt,
+  }));
+  await assert.rejects(store.transaction(tx => tx.saveOutgoing(reversed, packet)), /already used/);
+  assert.equal(await store.transaction(tx => tx.getOutgoing(reversed)), null);
+  assert.deepEqual((await store.transaction(tx => tx.getIncoming(address)))?.receipt, receipt);
+  await store.close();
+
+  const other = new DMTransactionalState(memoryConnection(), address.recipientProfileId);
+  await other.transaction(tx => tx.saveOutgoing(reversed, packet));
+  await assert.rejects(other.transaction(tx => tx.saveIncoming(address, {
+    messageId: hex('a'), text: 'conflict', digest: digest(packet), receipt,
+  })), /reserved for a receipt/);
+  assert.equal(await other.transaction(tx => tx.getIncoming(address)), null);
+  assert.deepEqual(await other.transaction(tx => tx.getOutgoing(reversed)),
+    { ciphertext: packet, receiptDigest: null });
+  await other.close();
+});

@@ -27,6 +27,14 @@ function addressKey(address) {
     address.recipientDeviceId, address.envelopeId].map(identifier).join('.');
 }
 
+function reverseAddressKey(address) {
+  return addressKey({
+    envelopeId: address.envelopeId,
+    senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
+    recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId,
+  });
+}
+
 function logicalMessageKey(address, messageId) {
   return 'message.' + [address.senderProfileId, address.recipientProfileId, messageId].map(identifier).join('.');
 }
@@ -131,6 +139,7 @@ function openTransaction(connection, profileId) {
     saveIncoming(address, { messageId, text, digest, receipt }) {
       const key = 'in.' + addressKey(address);
       const logical = logicalMessageKey(address, messageId);
+      const reverse = reverseAddressKey(address);
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const history = inboxKeys(address);
       if (typeof text !== 'string' || !text.length || Buffer.byteLength(text) > maxTextBytes) {
@@ -140,6 +149,7 @@ function openTransaction(connection, profileId) {
       const record = Buffer.concat([Buffer.from(identifier(messageId), 'hex'),
         Buffer.from(identifier(digest), 'hex'), blob(receipt, maxEnvelopeBytes)]);
       return run(async () => {
+        if (await connection.get('out.' + reverse) !== null) throw new Error('DM incoming envelope reserved for a receipt');
         const existing = await read(logical, maxTextBytes);
         if (existing !== null) {
           if (!existing.equals(content)) throw new Error('Conflicting DM logical message');
@@ -242,8 +252,12 @@ function openTransaction(connection, profileId) {
     },
     saveOutgoing(address, ciphertext) {
       const key = 'out.' + addressKey(address);
+      const reverse = reverseAddressKey(address);
       const packet = Buffer.from(blob(ciphertext, maxEnvelopeBytes));
-      return run(() => connection.put(key, packet, true));
+      return run(async () => {
+        if (await connection.get('in.' + reverse) !== null) throw new Error('DM outgoing envelope already used by peer');
+        await connection.put(key, packet, true);
+      });
     },
     markDelivered(address, digest) {
       const key = addressKey(address);

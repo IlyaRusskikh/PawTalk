@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import delivery from '../electron/dm-message-delivery.cjs';
 
-const { encodeDMText, encodeDMReceipt, receiveDMText, acceptDMReceipt, retryDMReceipt } = delivery;
+const { encodeDMText, encodeDMReceipt, receiveDMText, acceptDMReceipt, retryDMReceipt, acceptDiscoveredDMEnvelope } = delivery;
 
 const address = Object.freeze({
   envelopeId: 'a'.repeat(64),
@@ -12,6 +12,13 @@ const address = Object.freeze({
   recipientProfileId: 'd'.repeat(64),
   recipientDeviceId: 'e'.repeat(64)
 });
+const reverseAddress = {
+  envelopeId: address.envelopeId,
+  senderProfileId: address.recipientProfileId,
+  senderDeviceId: address.recipientDeviceId,
+  recipientProfileId: address.senderProfileId,
+  recipientDeviceId: address.senderDeviceId,
+};
 const messageId = 'f'.repeat(64);
 const messageText = 'Привет! 🐾';
 const messageCiphertext = Buffer.from('synthetic encrypted text packet');
@@ -20,19 +27,19 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const messageDigest = sha256(messageCiphertext);
 const receiptDigest = sha256(receiptCiphertext);
 
-function createFixture() {
+function createFixture({ discovered = false, hasOutgoing = true, incoming = null, outgoingReceiptDigest = null } = {}) {
   const events = [];
   const attemptedReceipts = [];
   const options = {};
   let durable = {
-    incoming: null,
-    outgoing: { ciphertext: messageCiphertext, receiptDigest: null },
+    incoming,
+    outgoing: hasOutgoing ? { ciphertext: messageCiphertext, receiptDigest: outgoingReceiptDigest } : null,
     messageRatchetSteps: 0,
     receiptRatchetSteps: 0
   };
 
-  function recordCall(name, expectedAddress) {
-    assert.deepEqual(expectedAddress, address);
+  function recordCall(name, target, expectedAddress = address) {
+    assert.deepEqual(target, expectedAddress);
     events.push(name);
   }
 
@@ -41,7 +48,7 @@ function createFixture() {
       events.push('begin');
       const staged = {
         ...durable,
-        outgoing: { ...durable.outgoing }
+        outgoing: durable.outgoing && { ...durable.outgoing }
       };
       const tx = {
         async getIncoming(target) {
@@ -51,9 +58,9 @@ function createFixture() {
         },
         async decryptMessage(target, ciphertext) {
           recordCall('decrypt message', target);
-          assert.deepEqual(ciphertext, messageCiphertext);
+          assert.deepEqual(ciphertext, options.discoveredCiphertext ?? messageCiphertext);
           staged.messageRatchetSteps++;
-          return encodeDMText(address, messageId, messageText);
+          return options.discoveredPlaintext ?? encodeDMText(address, messageId, messageText);
         },
         async encryptReceipt(target, plaintext) {
           recordCall('encrypt receipt', target);
@@ -65,9 +72,11 @@ function createFixture() {
           recordCall('save incoming', target);
           staged.incoming = { ...row, receipt: Buffer.from(row.receipt) };
           if (options.saveError) throw options.saveError;
+          options.afterWrite?.();
         },
         async getOutgoing(target) {
-          recordCall('read outgoing', target);
+          recordCall('read outgoing', target, discovered ? reverseAddress : address);
+          if (staged.outgoing === null) return null;
           return { ...staged.outgoing, ciphertext: Buffer.from(staged.outgoing.ciphertext) };
         },
         async decryptReceipt(target, ciphertext) {
@@ -77,9 +86,10 @@ function createFixture() {
           return options.receiptPlaintext ?? encodeDMReceipt(address, messageDigest);
         },
         async markDelivered(target, digest) {
-          recordCall('mark delivered', target);
+          recordCall('mark delivered', target, discovered ? reverseAddress : address);
           staged.outgoing.receiptDigest = digest;
           if (options.markError) throw options.markError;
+          options.afterWrite?.();
         }
       };
       try {
@@ -117,6 +127,7 @@ function createFixture() {
     durable: () => durable,
     receive: (ciphertext = messageCiphertext) => receiveDMText({ address, ciphertext, storage, relay }),
     accept: (ciphertext = receiptCiphertext) => acceptDMReceipt({ address, ciphertext, storage }),
+    discover: (ciphertext = messageCiphertext, signal) => acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal }),
     retryReceipt: () => retryDMReceipt({ address, storage, relay })
   };
 }
@@ -261,4 +272,108 @@ test('failed delivery write rolls back receipt ratchet state and permits an exac
   assert.deepEqual(await fixture.accept(), { duplicate: false });
   assert.equal(fixture.durable().outgoing.receiptDigest, receiptDigest);
   assert.equal(fixture.durable().receiptRatchetSteps, 1);
+});
+
+test('authenticated discovered text saves inbox and receipt atomically and bypasses crypto on exact replay', async () => {
+  const fixture = createFixture({ discovered: true, hasOutgoing: false });
+  const expected = { kind: 'text', duplicate: false, receipt: receiptCiphertext };
+  fixture.options.commitError = new Error('synthetic discovery commit failure');
+  await assert.rejects(fixture.discover(), error => error === fixture.options.commitError);
+  assert.equal(fixture.durable().incoming, null);
+  assert.equal(fixture.durable().messageRatchetSteps, 0);
+
+  delete fixture.options.commitError;
+  fixture.events.length = 0;
+  assert.deepEqual(await fixture.discover(), expected);
+  assert.deepEqual(fixture.durable().incoming, { digest: messageDigest, receipt: receiptCiphertext, messageId, text: messageText });
+  assert.deepEqual(fixture.events.filter(action => /decrypt|encrypt|save|commit/.test(action)), [
+    'decrypt message', 'encrypt receipt', 'save incoming', 'commit',
+  ]);
+  assert.equal(fixture.durable().messageRatchetSteps, 2);
+  assert.deepEqual(fixture.attemptedReceipts, []);
+
+  fixture.events.length = 0;
+  assert.deepEqual(await fixture.discover(), { ...expected, duplicate: true });
+  await assert.rejects(fixture.discover(Buffer.from('different ciphertext for discovered text')));
+  assert.ok(!fixture.events.some(action => /decrypt|encrypt|save/.test(action)));
+  assert.equal(fixture.durable().messageRatchetSteps, 2);
+});
+
+test('authenticated discovered receipts settle only the reverse outgoing address and bypass crypto on exact replay', async () => {
+  const fixture = createFixture({ discovered: true });
+  fixture.options.discoveredCiphertext = receiptCiphertext;
+  fixture.options.discoveredPlaintext = encodeDMReceipt(reverseAddress, messageDigest);
+  assert.deepEqual(await fixture.discover(receiptCiphertext), { kind: 'receipt', duplicate: false });
+  assert.equal(fixture.durable().outgoing.receiptDigest, receiptDigest);
+  assert.equal(fixture.durable().incoming, null);
+  assert.equal(fixture.durable().messageRatchetSteps, 1);
+  assert.equal(fixture.durable().receiptRatchetSteps, 0);
+  assert.deepEqual(fixture.events.filter(action => /decrypt|encrypt|save|delivered|commit/.test(action)), [
+    'decrypt message', 'mark delivered', 'commit',
+  ]);
+
+  fixture.events.length = 0;
+  assert.deepEqual(await fixture.discover(receiptCiphertext), { kind: 'receipt', duplicate: true });
+  await assert.rejects(fixture.discover(Buffer.from('different ciphertext for discovered receipt')));
+  assert.ok(!fixture.events.some(action => /decrypt|encrypt|delivered/.test(action)));
+  assert.equal(fixture.durable().outgoing.receiptDigest, receiptDigest);
+  assert.equal(fixture.durable().messageRatchetSteps, 1);
+});
+
+test('invalid discovered plaintext and receipts without the exact outbox roll back ratchet work', async t => {
+  for (const [name, plaintext, hasOutgoing] of [
+    ['malformed', Buffer.from('{'), false],
+    ['noncanonical text', Buffer.concat([encodeDMText(address, messageId, messageText), Buffer.from(' ')]), false],
+    ['wrong text direction', encodeDMText(reverseAddress, messageId, messageText), false],
+    ['text collides with reverse receipt reservation', encodeDMText(address, messageId, messageText), true],
+    ['wrong receipt direction', encodeDMReceipt(address, messageDigest), true],
+    ['wrong receipt digest', encodeDMReceipt(reverseAddress, receiptDigest), true],
+    ['missing outbox', encodeDMReceipt(reverseAddress, messageDigest), false],
+  ]) {
+    await t.test(name, async () => {
+      const fixture = createFixture({ discovered: true, hasOutgoing });
+      fixture.options.discoveredPlaintext = plaintext;
+      await assert.rejects(fixture.discover());
+      assert.deepEqual(fixture.events.filter(action => /decrypt|encrypt|save|delivered|commit|rollback/.test(action)), [
+        'decrypt message', 'rollback',
+      ]);
+      assert.equal(fixture.durable().messageRatchetSteps, 0);
+      assert.equal(fixture.durable().incoming, null);
+      if (hasOutgoing) assert.equal(fixture.durable().outgoing.receiptDigest, null);
+      else assert.equal(fixture.durable().outgoing, null);
+    });
+  }
+});
+
+test('discovery rejects replay when a saved inbox message and settled receipt share an address', async () => {
+  const incoming = { digest: messageDigest, receipt: receiptCiphertext, messageId, text: messageText };
+  const fixture = createFixture({ discovered: true, incoming, outgoingReceiptDigest: receiptDigest });
+  for (const ciphertext of [messageCiphertext, receiptCiphertext]) {
+    fixture.events.length = 0;
+    await assert.rejects(fixture.discover(ciphertext), /conflict/);
+    assert.ok(!fixture.events.some(action => /decrypt|encrypt|save|commit|delivered/.test(action)));
+    assert.deepEqual(fixture.durable().incoming, incoming);
+    assert.equal(fixture.durable().outgoing.receiptDigest, receiptDigest);
+    assert.equal(fixture.durable().messageRatchetSteps, 0);
+  }
+});
+
+test('cancellation after staging a discovered write rolls back the record and ratchet work', async t => {
+  for (const [kind, ciphertext] of [['text', messageCiphertext], ['receipt', receiptCiphertext]]) {
+    await t.test(kind, async () => {
+      const isReceipt = kind === 'receipt';
+      const fixture = createFixture({ discovered: true, hasOutgoing: isReceipt });
+      const cancellation = new AbortController();
+      fixture.options.afterWrite = () => cancellation.abort();
+      if (isReceipt) {
+        fixture.options.discoveredCiphertext = receiptCiphertext;
+        fixture.options.discoveredPlaintext = encodeDMReceipt(reverseAddress, messageDigest);
+      }
+      await assert.rejects(fixture.discover(ciphertext, cancellation.signal), { name: 'AbortError' });
+      assert.deepEqual(fixture.events.slice(-2), [isReceipt ? 'mark delivered' : 'save incoming', 'rollback']);
+      assert.equal(fixture.durable().messageRatchetSteps, 0);
+      assert.equal(fixture.durable().incoming, null);
+      if (isReceipt) assert.equal(fixture.durable().outgoing.receiptDigest, null);
+    });
+  }
 });
