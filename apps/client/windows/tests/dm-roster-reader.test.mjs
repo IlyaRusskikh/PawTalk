@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
+import { friendsRosterWriterFrame, friendsRosterRecordFrame } from '../../../../shared/friends-device-roster.mjs';
 
 const require = createRequire(import.meta.url);
 const { CredentialStore } = require('../electron/credentials.cjs');
@@ -23,6 +24,34 @@ function writer(id) {
 
 const checksum = (bytes, signature) =>
   createHash('sha256').update(bytes).update(Buffer.from(signature, 'base64url')).digest('hex');
+
+function deviceEntry(signer) {
+  return {
+    deviceId: createHash('sha256').update(Buffer.from(signer.publicKey, 'base64url')).digest('hex'),
+    deviceKey: signer.publicKey,
+  };
+}
+
+function authorizeV2(root, device, after = null) {
+  const approval = {
+    writerDevice: device.deviceId, writerKey: device.deviceKey, afterRevision: after?.record.revision ?? 0,
+    afterDigest: after?.digest ?? null, formerAuthority: after?.authorityId ?? null, validUntilMs: 2000,
+  };
+  const frame = friendsRosterWriterFrame(root.publicKey, approval);
+  approval.signature = sign(null, frame, root.privateKey).toString('base64url');
+  return { approval, authorityId: checksum(frame, approval.signature) };
+}
+
+function rosterV2(root, signer, authorization, previous = null, devices = [deviceEntry(signer)]) {
+  const { approval, authorityId } = authorization;
+  const record = {
+    revision: (previous?.record.revision ?? 0) + 1, predecessor: previous?.digest ?? null,
+    expiresAtMs: 1000, devices,
+  };
+  const frame = friendsRosterRecordFrame(root.publicKey, authorityId, record);
+  record.signature = sign(null, frame, signer.privateKey).toString('base64url');
+  return { version: 2, approval, authorityId, record, digest: checksum(frame, record.signature) };
+}
 
 function authorize(root, signer, after = null) {
   const approval = {
@@ -213,4 +242,97 @@ test('stale compare-and-set carries the quarantine bit and cannot accept a same-
   });
   assert.deepEqual(outcome, { decision: 'stale-base' });
   assert.equal((await f.store.load(f.scope)).quarantined, true);
+});
+
+test('v2 frames include the separate domains, canonical count and ordered device ID/key pairs', async t => {
+  const f = await fixture(t);
+  const devices = [deviceEntry(f.first), deviceEntry(f.next)].sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const auth = authorizeV2(f.root, deviceEntry(f.first));
+  const proof = rosterV2(f.root, f.first, auth, null, devices);
+  assert.deepEqual(friendsRosterWriterFrame(f.root.publicKey, auth.approval), signatureFrame(
+    'pawtalk-friends-roster-writer-prototype-v2', f.root.publicKey,
+    auth.approval.writerDevice, auth.approval.writerKey, '0', '', '', '2000',
+  ));
+  assert.deepEqual(friendsRosterRecordFrame(f.root.publicKey, auth.authorityId, proof.record), signatureFrame(
+    'pawtalk-friends-roster-prototype-v2', f.root.publicKey, auth.authorityId, '1', '', '1000', '2',
+    devices[0].deviceId, devices[0].deviceKey, devices[1].deviceId, devices[1].deviceKey,
+  ));
+
+  const result = await f.observe(proof);
+  assert.deepEqual(result, {
+    decision: 'accepted', version: 2,
+    head: { root: f.scope.pinnedRoot, revision: 1, digest: proof.digest },
+    deviceIds: devices.map(device => device.deviceId), devices,
+    signedWindow: 'open', freshness: 'unproven',
+  });
+  assert.equal(Object.isFrozen(result), true);
+  assert.equal(Object.isFrozen(result.deviceIds), true);
+  assert.equal(Object.isFrozen(result.devices), true);
+  assert.equal(result.devices.every(Object.isFrozen), true);
+  devices[0].deviceKey = keys().publicKey;
+  assert.notEqual(result.devices[0].deviceKey, devices[0].deviceKey, 'a later mutation cannot replace the verified key');
+});
+
+test('v2 rejects mismatched or unsigned device keys and malformed device order without advancing the floor', async t => {
+  const f = await fixture(t);
+  const first = deviceEntry(f.first);
+  const next = deviceEntry(f.next);
+  const replacement = deviceEntry(keys());
+  const auth = authorizeV2(f.root, first);
+  const order = devices => devices.sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const signed = rosterV2(f.root, f.first, auth, null, order([first, next]));
+  for (const proof of [
+    { ...signed, version: 3 },
+    { ...signed, version: 1 },
+    { ...signed, record: { ...signed.record, devices: order([first, replacement]) } },
+    rosterV2(f.root, f.first, authorizeV2(f.root, { ...first, deviceId: next.deviceId }), null, [next]),
+    rosterV2(f.root, f.first, auth, null, [next]),
+    rosterV2(f.root, f.first, auth, null, [first, first]),
+    rosterV2(f.root, f.first, auth, null, [...signed.record.devices].reverse()),
+    rosterV2(f.root, f.first, auth, null, order([first, { ...next, deviceKey: first.deviceKey }])),
+    rosterV2(f.root, f.first, auth, null, order([first, { ...next, deviceKey: next.deviceKey + '=' }])),
+    rosterV2(f.root, f.first, auth, null, order([first, deviceEntry({ publicKey: 'A'.repeat(43) })])),
+  ]) {
+    assert.deepEqual(await f.observe(proof), { decision: 'invalid-proof' });
+    assert.equal(await f.store.load(f.scope), null);
+  }
+});
+
+test('v2 requires explicit transfer from a v1 checkpoint and preserves writer authority transitions', async t => {
+  const f = await fixture(t);
+  const initial = await f.observe({ ...f.genesis, version: 1 });
+  assert.deepEqual(initial.deviceIds, [f.first.id]);
+  assert.equal('devices' in initial, false, 'v1 has inspection IDs but supplies no device keys');
+  const first = deviceEntry(f.first);
+  const next = deviceEntry(f.next);
+  const unanchored = authorizeV2(f.root, first);
+  assert.deepEqual(await f.observe(rosterV2(f.root, f.first, unanchored, f.genesis), f.genesis),
+    { decision: 'writer-transfer-unproven' });
+
+  const upgradedAuth = authorizeV2(f.root, first, f.genesis);
+  const upgraded = rosterV2(f.root, f.first, upgradedAuth, f.genesis);
+  const reopened = new DMRosterReader(f.makeStore());
+  const result = await reopened.observe({ ...f.scope, proof: upgraded, headProof: f.genesis, nowMs: 100 });
+  assert.equal(result.decision, 'accepted');
+  assert.deepEqual(result.devices, [first]);
+
+  const transferred = rosterV2(f.root, f.next, authorizeV2(f.root, next, upgraded), upgraded);
+  assert.deepEqual((await f.observe(transferred, upgraded)).devices, [next]);
+  assert.deepEqual(await f.observe(rosterV2(f.root, f.first, upgradedAuth, transferred), transferred),
+    { decision: 'writer-transfer-unproven' });
+});
+
+test('v2 normalizes native genesis markers and an explicit v1 successor cannot downgrade it', async t => {
+  const f = await fixture(t);
+  const authority = authorizeV2(f.root, deviceEntry(f.first));
+  const head = rosterV2(f.root, f.first, authority);
+  const nativeProof = { ...head, approval: { ...head.approval, afterDigest: '', formerAuthority: '' },
+    record: { ...head.record, predecessor: '' } };
+  assert.equal((await f.observe(nativeProof)).decision, 'accepted');
+  assert.equal((await f.observe(head, nativeProof)).decision, 'unchanged');
+
+  const oldAuthority = authorize(f.root, f.next, head);
+  const downgrade = { ...roster(f.root, f.next, oldAuthority, head), version: 1 };
+  assert.deepEqual(await f.observe(downgrade, nativeProof), { decision: 'roster-downgrade' });
+  assert.equal((await f.store.load(f.scope)).head.digest, head.digest);
 });

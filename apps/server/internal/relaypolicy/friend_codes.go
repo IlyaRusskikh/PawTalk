@@ -49,12 +49,29 @@ type FriendCodeIssue struct {
 const friendCodeIssuerQuery = grantLineageStart + `g.grant_id = :grant AND g.profile_id = :recipient` + grantLineageEnd + `
 	SELECT g.expires_at_ms FROM valid_bases b JOIN relay_admission_grants g ON g.grant_id = b.base_grant_id`
 
-func friendCodeIssuerExpiry(ctx context.Context, tx *sql.Tx, nowMS int64, recipientID, grantID string) (int64, error) {
+type grantIdentityQuery interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// ActiveGrantExpiry rechecks a profile's exact grant lineage in the supplied
+// writer snapshot. Other active grants cannot replace the requested basis.
+func ActiveGrantExpiry(ctx context.Context, tx grantIdentityQuery, nowMS int64, recipientID, grantID string) (int64, error) {
+	if tx == nil || nowMS <= 0 || !validGrantID(recipientID) || !validGrantID(grantID) {
+		return 0, ErrInvalidGrant
+	}
 	var expiry int64
 	err := tx.QueryRowContext(ctx, friendCodeIssuerQuery,
 		sql.Named("now_ms", nowMS), sql.Named("max_depth", MaxGrantDelegationDepth),
 		sql.Named("grant", grantID), sql.Named("recipient", recipientID)).Scan(&expiry)
 	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrGrantNotFound
+	}
+	return expiry, err
+}
+
+func friendCodeIssuerExpiry(ctx context.Context, tx *sql.Tx, nowMS int64, recipientID, grantID string) (int64, error) {
+	expiry, err := ActiveGrantExpiry(ctx, tx, nowMS, recipientID, grantID)
+	if errors.Is(err, ErrGrantNotFound) {
 		return 0, ErrFriendCodeUnavailable
 	}
 	return expiry, err

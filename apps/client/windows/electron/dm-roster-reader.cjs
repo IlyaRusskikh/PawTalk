@@ -1,11 +1,14 @@
 const { createHash, createPublicKey, verify } = require('node:crypto');
 const { evaluateDMRosterCheckpoint } = require('../../../../shared/dm-roster-checkpoint.mjs');
+const { friendsRosterWriterFrame, friendsRosterRecordFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 
 const positiveTime = value => Number.isSafeInteger(value) && value > 0;
 const isHex = (value, length) => typeof value === 'string' && value.length === length && !/[^0-9a-f]/.test(value);
 const isKey = value => typeof value === 'string' && value.length === 43
   && Buffer.from(value, 'base64url').toString('base64url') === value;
+const deviceIDForKey = key => createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex');
+const isDeviceKey = key => isKey(key) && key !== 'A'.repeat(43);
 
 function verifiedSignature(key, bytes, value) {
   if (typeof value !== 'string' || value.length !== 86) return null;
@@ -27,10 +30,20 @@ function proofDigest(bytes, signature) {
 // consumes it as a bounded proof, without defining a public representation.
 function readVerifiedProof(root, proof) {
   if (!isKey(root)) return null;
-  const { writerDevice, writerKey, afterRevision, afterDigest, formerAuthority, validUntilMs,
+  const version = proof?.version === undefined ? 1 : proof.version;
+  if (version !== 1 && version !== 2) return null;
+  const { writerDevice, writerKey, afterRevision, afterDigest: afterReference, formerAuthority: formerReference, validUntilMs,
     signature: approvalSignature } = proof?.approval ?? {};
-  const { revision, predecessor, expiresAtMs, devices, signature: rosterSignature } = proof?.record ?? {};
-  if (!isKey(writerKey) || !isHex(writerDevice, 32) || !Number.isSafeInteger(afterRevision) || afterRevision < 0
+  const { revision, predecessor: previousReference, expiresAtMs, devices, signature: rosterSignature } = proof?.record ?? {};
+  // Native persisted references use empty strings for the genesis markers.
+  // Both forms frame the same bytes. Keep the older inspection shape intact.
+  const afterDigest = version === 2 && afterReference === '' ? null : afterReference;
+  const formerAuthority = version === 2 && formerReference === '' ? null : formerReference;
+  const predecessor = version === 2 && previousReference === '' ? null : previousReference;
+  const idLength = version === 2 ? 64 : 32;
+  if (!isKey(writerKey) || !isHex(writerDevice, idLength)
+    || (version === 2 && (!isDeviceKey(root) || !isDeviceKey(writerKey) || writerDevice !== deviceIDForKey(writerKey)))
+    || !Number.isSafeInteger(afterRevision) || afterRevision < 0
     || !positiveTime(validUntilMs) || !positiveTime(expiresAtMs) || expiresAtMs > validUntilMs
     || !positiveTime(revision) || revision <= afterRevision
     || (revision === 1 ? predecessor !== null : !isHex(predecessor, 64))
@@ -43,12 +56,19 @@ function readVerifiedProof(root, proof) {
   }
   if (revision - afterRevision === 1 && predecessor !== afterDigest) return null;
 
-  const deviceIds = Array.from(devices);
+  const deviceEntries = version === 2 ? Array.from(devices, device => ({
+    deviceId: device?.deviceId, deviceKey: device?.deviceKey,
+  })) : null;
+  if (deviceEntries?.some(({ deviceId, deviceKey }) => !isDeviceKey(deviceKey) || deviceIDForKey(deviceKey) !== deviceId
+    || (deviceId === writerDevice && deviceKey !== writerKey))) return null;
+  const deviceIds = deviceEntries ? deviceEntries.map(({ deviceId }) => deviceId) : Array.from(devices);
   if (!deviceIds.includes(writerDevice)
-    || deviceIds.some((id, index) => !isHex(id, 32) || (index > 0 && id <= deviceIds[index - 1]))) {
+    || deviceIds.some((id, index) => !isHex(id, idLength) || (index > 0 && id <= deviceIds[index - 1]))) {
     return null;
   }
-  const approvalBytes = signatureFrame(
+  const approvalBytes = version === 2 ? friendsRosterWriterFrame(root, {
+    writerDevice, writerKey, afterRevision, afterDigest, formerAuthority, validUntilMs,
+  }) : signatureFrame(
     'pawtalk-friends-roster-writer-prototype-v1', root, writerDevice, writerKey,
     String(afterRevision), afterDigest ?? '', formerAuthority ?? '', String(validUntilMs),
   );
@@ -56,7 +76,9 @@ function readVerifiedProof(root, proof) {
   if (!verifiedApproval) return null;
 
   const authorityId = proofDigest(approvalBytes, verifiedApproval);
-  const rosterBytes = signatureFrame(
+  const rosterBytes = deviceEntries ? friendsRosterRecordFrame(root, authorityId, {
+    revision, predecessor, expiresAtMs, devices: deviceEntries,
+  }) : signatureFrame(
     'pawtalk-friends-roster-prototype-v1', root, authorityId,
     String(revision), predecessor ?? '', String(expiresAtMs), ...deviceIds,
   );
@@ -65,7 +87,7 @@ function readVerifiedProof(root, proof) {
 
   return {
     checkpoint: { root, revision, digest: proofDigest(rosterBytes, verifiedRoster), predecessor },
-    authorityId, formerAuthority, afterRevision, afterDigest, expiresAtMs, deviceIds,
+    authorityId, formerAuthority, afterRevision, afterDigest, expiresAtMs, deviceIds, deviceEntries,
   };
 }
 
@@ -120,6 +142,7 @@ class DMRosterReader {
       if (!namesHead(known, previous.head.revision, previous.head.digest)) {
         return { decision: 'missing-authority-proof' };
       }
+      if (known.deviceEntries !== null && candidate.deviceEntries === null) return { decision: 'roster-downgrade' };
       const denied = verifyAuthority(known, candidate, predecessor);
       if (denied) return { decision: denied };
     }
@@ -132,12 +155,16 @@ class DMRosterReader {
     const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint });
     if (result.decision !== 'accepted' && result.decision !== 'unchanged') return { decision: result.decision };
 
-    // These are signed roster IDs, usable for inspection. The clock input
-    // evaluates the signed deadline, not freshness against hidden revisions.
+    // v1 IDs remain available for inspection; only v2 binds device keys.
+    // The signed deadline gives no freshness against hidden revisions.
     return Object.freeze({
       decision: result.decision,
       head: result.nextState?.head ?? previous.head,
       deviceIds: Object.freeze(candidate.deviceIds),
+      ...(candidate.deviceEntries && {
+        version: 2,
+        devices: Object.freeze(candidate.deviceEntries.map(device => Object.freeze(device))),
+      }),
       signedWindow: 'open',
       freshness: 'unproven',
     });

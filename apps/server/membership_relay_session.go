@@ -66,6 +66,7 @@ func (challenge relaySessionChallenge) frame() ([]byte, error) {
 
 type relaySessionAuthority struct {
 	Scope     relaypolicy.FriendCodeScope
+	GrantID   string
 	DeviceKey [ed25519.PublicKeySize]byte
 	Allowed   relayRequestScope
 	ExpiresMS int64
@@ -104,6 +105,7 @@ type relaySessionLimits struct {
 
 type relaySessionEntry struct {
 	Claim     relaySessionClaim
+	GrantID   string
 	Binding   [32]byte
 	DeviceKey [ed25519.PublicKeySize]byte
 	IssuedMS  int64
@@ -252,7 +254,7 @@ func (runtime *relaySessionRuntime) finish(ctx context.Context, tx *sql.Tx, nonc
 		return "", errRelaySessionCapacity
 	}
 	delete(runtime.pending, nonce)
-	runtime.active[digest] = relaySessionEntry{Claim: challenge.Claim, Binding: binding, DeviceKey: authority.DeviceKey,
+	runtime.active[digest] = relaySessionEntry{Claim: challenge.Claim, GrantID: authority.GrantID, Binding: binding, DeviceKey: authority.DeviceKey,
 		IssuedMS: nowMS, ExpiresMS: min(authority.ExpiresMS, now.Add(runtime.limits.SessionTTL).UnixMilli())}
 	return relaySessionTokenPrefix + token, nil
 }
@@ -289,6 +291,7 @@ func (runtime *relaySessionRuntime) resolve(ctx context.Context, tx *sql.Tx, cre
 	defer runtime.mu.Unlock()
 	nowMS := runtime.nowLocked().UnixMilli()
 	if runtime.closed || runtime.active[digest] != entry || authority.DeviceKey != entry.DeviceKey ||
+		authority.GrantID != entry.GrantID ||
 		nowMS < entry.IssuedMS || nowMS >= entry.ExpiresMS || nowMS >= authority.ExpiresMS || ctx.Err() != nil {
 		return relaySessionClaim{}, errRelaySessionDenied
 	}

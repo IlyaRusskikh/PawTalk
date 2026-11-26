@@ -98,3 +98,13 @@ CREATE TABLE IF NOT EXISTS relay_friend_request_publications (
     FOREIGN KEY (relay_id, generation_id, requester_id, request_id)
         REFERENCES relay_friend_request_reservations(relay_id, generation_id, requester_id, request_id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_session_rosters (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    proof TEXT NOT NULL CHECK (length(proof) <= 8192),
+    before_authority TEXT NOT NULL,
+    quarantined INTEGER NOT NULL CHECK (quarantined IN (0, 1)),
+    PRIMARY KEY (relay_id, generation_id, profile_id)
+) STRICT;
