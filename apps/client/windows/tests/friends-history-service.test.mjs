@@ -367,6 +367,7 @@ function conversationFixture(t, onBadgeChanged) {
   let foreground = true;
   const aliasWrite = t.mock.fn(async () => {});
   const markWrite = t.mock.fn(async () => {});
+  const draftWrite = t.mock.fn(async () => {});
   const scanPairs = t.mock.fn(async () => {});
   const now = 100_000;
   const page = t.mock.fn(async ({ profileId, peerId, cursor, limit }) => {
@@ -400,6 +401,7 @@ function conversationFixture(t, onBadgeChanged) {
         async putState(namespace, key, value) {
           rows.set(namespace + ':' + key, Buffer.from(value));
           if (namespace === 'friends-contact-alias') await aliasWrite();
+          if (namespace === 'friends-conversation-draft') await draftWrite(value);
         },
         async removeState(namespace, key) { rows.delete(namespace + ':' + key); },
         async listFriendsPairPeers(local, before, limit) {
@@ -455,7 +457,7 @@ function conversationFixture(t, onBadgeChanged) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite, scanPairs, openStore, store,
+    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, scanPairs, openStore, store,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
     writeAliasRecord(peerId, record) { storageRows.set('friends-contact-alias:' + owner + '.' + peerId, record); },
@@ -602,7 +604,10 @@ test('the latest explicitly opened confirmed conversation is restored for its ow
 
   const second = setup.start();
   const resumed = await second.resumeConversation();
-  assert.deepEqual(resumed, { status: 'ready', peerId: bob.id, items: [item], nextCursor: resumed.nextCursor });
+  assert.deepEqual(resumed, {
+    status: 'ready', peerId: bob.id, items: [item], nextCursor: resumed.nextCursor, draftToken: resumed.draftToken,
+  });
+  assert.match(resumed.draftToken, /^[a-f0-9]{32}$/);
   assert.match(resumed.nextCursor, /^[a-f0-9]{32}$/);
   assert.deepEqual(await second.conversation({ peerId: bob.id, cursor: resumed.nextCursor }),
     { status: 'ready', peerId: bob.id, items: [item], nextCursor: null });
@@ -725,6 +730,171 @@ test('private favorites only project for confirmed contacts, survive restart, an
   assert.equal((await restarted.conversation({ peerId: alice.id })).favorite, true);
   assert.deepEqual(await restarted.setContactFavorite({ ...input, favorite: false }), { status: 'updated', favorite: false });
   assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'favorite'), false);
+});
+
+test('drafts preserve exact private text, survive a restart, and project only for the initial page', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 10);
+  await setup.setFriend(other, 20);
+  const first = setup.start();
+  const opened = await first.conversation({ peerId: contact.id });
+  const text = '  private draft canary\r\n  🐾\t ';
+  assert.match(opened.draftToken, /^[a-f0-9]{32}$/);
+  assert.equal(Object.hasOwn(opened, 'draft'), false);
+  assert.deepEqual(await first.saveConversationDraft({ peerId: other.id, token: opened.draftToken, text }),
+    { status: 'invalid-request' });
+  const save = { peerId: contact.id, token: opened.draftToken, text };
+  assert.deepEqual(await first.saveConversationDraft(save), { status: 'saved' });
+  const page = await first.conversation({ peerId: contact.id, cursor: opened.nextCursor });
+  for (const value of [page, await first.read({ peerId: contact.id }), await first.friends({}), await first.requests({})]) {
+    assert.doesNotMatch(JSON.stringify(value), /private draft canary|draftToken/);
+  }
+  await first.close();
+
+  const restarted = setup.start();
+  const restored = await restarted.resumeConversation();
+  assert.equal(restored.draft, text);
+  const reopened = await restarted.conversation({ peerId: contact.id });
+  assert.notEqual(reopened.draftToken, restored.draftToken);
+  const delayed = { ...save, token: restored.draftToken, text: 'stale editor' };
+  assert.deepEqual(await restarted.saveConversationDraft(delayed), { status: 'invalid-request' });
+  assert.equal(reopened.draft, text);
+  assert.deepEqual(await restarted.saveConversationDraft({ ...save, token: reopened.draftToken, text: '' }),
+    { status: 'saved' });
+  assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'draft'), false);
+});
+
+test('draft input is bounded by UTF-16 length and rejects malformed Unicode and extra fields', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const { draftToken: token } = await service.conversation({ peerId: contact.id });
+  const input = { peerId: contact.id, token };
+  for (const text of ['x'.repeat(4097), '🐾'.repeat(2049), '\ud800', '\udc00', 123]) {
+    assert.deepEqual(await service.saveConversationDraft({ ...input, text }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await service.saveConversationDraft({ ...input, text: 'valid', draft: true }), { status: 'invalid-request' });
+  assert.equal(setup.draftWrite.mock.callCount(), 0);
+  const text = '🐾'.repeat(2048);
+  assert.deepEqual(await service.saveConversationDraft({ ...input, text }), { status: 'saved' });
+  assert.equal((await service.resumeConversation()).draft, text);
+});
+
+test('rapid draft edits coalesce oldest pending text and navigation observes the newest committed edit', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 10);
+  await setup.setFriend(other, 20);
+  const service = setup.start();
+  const { draftToken: otherToken } = await service.conversation({ peerId: other.id });
+  const { draftToken: token } = await service.conversation({ peerId: contact.id });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  setup.draftWrite.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const save = text => service.saveConversationDraft({ peerId: contact.id, token, text });
+  const first = save('first');
+  await entered.promise;
+  const replaced = save('pending then replaced');
+  const last = save('latest pending input');
+  const navigation = service.conversation({ peerId: contact.id });
+  try {
+    assert.deepEqual(await replaced, { status: 'superseded' });
+    assert.deepEqual(await service.saveConversationDraft({ peerId: other.id, token: otherToken, text: 'different peer' }),
+      { status: 'busy' });
+    assert.equal(setup.draftWrite.mock.callCount(), 1);
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(await first, { status: 'saved' });
+  assert.deepEqual(await last, { status: 'saved' });
+  assert.equal((await navigation).draft, 'latest pending input');
+  assert.equal(setup.draftWrite.mock.callCount(), 2);
+});
+
+test('drafts arriving while another history operation is active are queued before subsequent navigation', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const { draftToken: token } = await service.conversation({ peerId: contact.id });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  setup.page.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await release.promise;
+    return { items: [item], nextCursor: null };
+  });
+  const existing = service.read({ peerId: contact.id });
+  await entered.promise;
+  const saved = service.saveConversationDraft({ peerId: contact.id, token, text: 'queued behind archive' });
+  const navigation = service.resumeConversation();
+  release.resolve();
+  assert.equal((await existing).status, 'ready');
+  assert.deepEqual(await saved, { status: 'saved' });
+  assert.equal((await navigation).draft, 'queued behind archive');
+});
+
+test('drafts and editor tokens do not transfer between profiles or renewed friendships', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const { draftToken: token } = await service.conversation({ peerId: contact.id });
+  const save = { peerId: contact.id, token, text: 'old friendship and owner' };
+  assert.deepEqual(await service.saveConversationDraft(save), { status: 'saved' });
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await service.saveConversationDraft(save), { status: 'none' });
+  await setup.setFriend(contact, 20);
+  assert.deepEqual(await service.saveConversationDraft(save), { status: 'none' });
+  const renewed = await service.conversation({ peerId: contact.id });
+  assert.equal(Object.hasOwn(renewed, 'draft'), false);
+  setup.switchProfile();
+  await setup.setFriend(contact, 20);
+  const other = await service.conversation({ peerId: contact.id });
+  assert.equal(Object.hasOwn(other, 'draft'), false);
+  assert.deepEqual(await service.saveConversationDraft({ ...save, token: renewed.draftToken }),
+    { status: 'invalid-request' });
+});
+
+test('invalidation drops pending draft text and rolls back a staged draft', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const { draftToken: token } = await service.conversation({ peerId: contact.id });
+  const save = text => service.saveConversationDraft({ peerId: contact.id, token, text });
+  assert.deepEqual(await save('committed before blur'), { status: 'saved' });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  setup.draftWrite.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const active = save('staged before blur');
+  await entered.promise;
+  const queued = save('pending before blur');
+  const waiting = service.resumeConversation();
+  setup.setForeground(false);
+  const invalidated = service.invalidate();
+  try {
+    assert.deepEqual(await queued, { status: 'locked' });
+    setup.setForeground(true);
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(await active, { status: 'locked' });
+  assert.deepEqual(await waiting, { status: 'locked' });
+  await invalidated;
+  assert.equal((await service.resumeConversation()).draft, 'committed before blur');
+  assert.equal(setup.draftWrite.mock.callCount(), 2);
+  assert.deepEqual(await save('late old editor'), { status: 'invalid-request' });
 });
 
 for (const revoke of [false, true]) {

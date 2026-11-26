@@ -32,6 +32,7 @@ const requests = [];
 const aliases = [];
 const marks = [];
 const favorites = [];
+const draftSaves = [];
 const initializations = [];
 const listeners = new Set();
 function deferred(queue, args) {
@@ -579,6 +580,139 @@ async function run() {
   await click(addFavorite);
   (await request(favorites, ineligibleFavorite, [peerId, true])).resolve({ status:'none' });
   await until(() => !shown('Synthetic favorite history') && !button(addFavorite), 'Ineligible friend left its private favorite action open');
+
+  window.desktop.saveFriendsDraft = (...args) => deferred(draftSaves, args);
+  const draftEditor = () => profile()?.querySelector('.friends-draft-editor textarea');
+  const savedDraft = () => shown('Черновик сохранён.');
+  const lineBreak = String.fromCharCode(10);
+  const multiline = ['  Черновик **жирный**', '', 'Точная строка 🐾  ', ''].join(lineBreak);
+  const originalDraftToken = 'fixture-confirmed-draft-token';
+  const draftPageCursor = 'fixture-draft-history-cursor';
+  const initialDraftPage = (draftToken, draft, nextCursor = null) => ({
+    ...favoriteConversation(true), draftToken, ...(draft === undefined ? {} : { draft }), nextCursor,
+  });
+  const exactDraft = value => draftEditor()?.value === value;
+  function editDraft(value) {
+    const field = draftEditor();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+  }
+  async function openDraft(draftToken, draft, nextCursor = null) {
+    const index = opens.length;
+    await click(originalAlias);
+    (await request(opens, index, [peerId, null])).resolve(initialDraftPage(draftToken, draft, nextCursor));
+    await until(() => exactDraft(draft ?? ''), 'Protected draft did not restore the exact saved value');
+  }
+  async function saveDraft(value, token) {
+    const index = draftSaves.length;
+    editDraft(value);
+    return request(draftSaves, index, [peerId, value, token]);
+  }
+  await enterFriends([pinned, rankedPeer]);
+  await openDraft(originalDraftToken, multiline, draftPageCursor);
+  check(draftEditor().labels[0]?.firstChild?.textContent.trim() === 'Черновик сообщения' &&
+    shown('Отправка пока недоступна. Черновик сохраняется на этом устройстве.') &&
+    ![...profile().querySelectorAll('button')].some(element =>
+      ((element.getAttribute('aria-label') ?? '') + element.textContent).includes('Отправить')),
+    'Draft editor lacks a label, local-only notice or exposes a send action');
+  check(draftSaves.length === 0 && button(removeFavorite) && button(editorLabel) && shown(originalAlias),
+    'Restoring a draft triggered a redundant save or reset private conversation metadata');
+
+  const formattedPage = opens.length;
+  await click(labels.more);
+  (await request(opens, formattedPage, [peerId, draftPageCursor])).resolve({
+    ...history('a', 'Synthetic older message while composing'), peerId, alias:originalAlias, favorite:true,
+  });
+  await until(() => shown('Synthetic older message while composing') && exactDraft(multiline),
+    'History pagination dropped the local draft or its token');
+
+  const wordStart = multiline.indexOf('Точная');
+  const fieldToFormat = draftEditor();
+  fieldToFormat.focus();
+  fieldToFormat.setSelectionRange(wordStart, wordStart + 'Точная'.length);
+  fieldToFormat.dispatchEvent(new Event('select'));
+  const boldAction = await until(() => document.querySelector('.chat-format-toolbar button[aria-label="Жирный"]'),
+    'Draft did not use the shared text formatting toolbar');
+  const formattingIndex = draftSaves.length;
+  boldAction.click();
+  const formattedDraft = multiline.replace('Точная', '**Точная**');
+  (await request(draftSaves, formattingIndex, [peerId, formattedDraft, originalDraftToken])).resolve({ status:'saved' });
+  await until(() => exactDraft(formattedDraft) && savedDraft(), 'Formatting the draft did not persist the actual textarea edit');
+
+  const firstEdit = multiline + 'first edit';
+  const finalEdit = multiline + 'last rapid edit';
+  const superseded = await saveDraft(firstEdit, originalDraftToken);
+  const newestEdit = await saveDraft(finalEdit, originalDraftToken);
+  newestEdit.resolve({ status:'saved' });
+  await until(() => savedDraft() && exactDraft(finalEdit), 'Newest rapid draft edit failed to save');
+  superseded.resolve({ status:'superseded' });
+  await delay(60);
+  check(exactDraft(finalEdit) && savedDraft(), 'Late superseded save changed the latest draft');
+
+  const retryText = multiline + 'needs durable retry';
+  (await saveDraft(retryText, originalDraftToken)).resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось сохранить черновик.') && button(labels.retry) && exactDraft(retryText),
+    'Genuine write failure did not keep the draft and offer retry');
+  const retryIndex = draftSaves.length;
+  await click(labels.retry);
+  (await request(draftSaves, retryIndex, [peerId, retryText, originalDraftToken])).resolve({ status:'saved' });
+  await until(() => savedDraft() && exactDraft(retryText), 'Retry did not persist the exact latest draft');
+
+  const unsavedText = retryText + ' unsaved failure';
+  (await saveDraft(unsavedText, originalDraftToken)).resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось сохранить черновик.'), 'Second genuine failure did not report status');
+  const returnIndex = contacts.length;
+  await click('Друзья');
+  (await request(contacts, returnIndex, [null])).resolve(favoritePage([pinned, rankedPeer]));
+  await until(() => favoriteBadge() && unreadBadge(), 'Draft navigation dropped favorite and unread indicators');
+  check(!draftEditor() && !shown(unsavedText), 'In-app navigation left unsaved text visible');
+  const reopenedToken = 'fixture-new-draft-token';
+  await openDraft(reopenedToken, retryText);
+  (await saveDraft('', reopenedToken)).resolve({ status:'saved' });
+  await until(() => savedDraft() && exactDraft(''), 'Empty edit did not clear the saved draft');
+
+  const savedCount = draftSaves.length;
+  const archiveDraftList = lists.length;
+  const archiveDraftRead = reads.length;
+  await click('Друзья');
+  await openPeers(archiveDraftList, [peerId]);
+  await click(peerId);
+  (await request(reads, archiveDraftRead, [peerId, null])).resolve(initialDraftPage('archive-injected-token', 'Private injected archive draft'));
+  await until(() => shown('Synthetic favorite history'), 'Archive with injected draft fields did not render');
+  check(!draftEditor() && !shown('Private injected archive draft') && draftSaves.length === savedCount, 'Archive exposed or saved a draft');
+
+  const draftRequests = requests.length;
+  showPage('requests');
+  (await request(requests, draftRequests, [null])).resolve(favoritePage([
+    { peerId, direction:'incoming', expiresAtMs:Date.now() + 60_000, draft:'Private request draft', draftToken:'unsafe-request-token' },
+  ]));
+  await until(() => shown('Входящий запрос'), 'Requests with injected draft fields did not render');
+  check(!draftEditor() && !shown('Private request draft'), 'Requests exposed a draft');
+
+  for (const trigger of [
+    () => window.dispatchEvent(new Event('blur')),
+    () => { for (const listener of listeners) listener(); },
+  ]) {
+    await enterFriends([pinned]);
+    await openDraft(reopenedToken);
+    const pendingDraft = await saveDraft('Private staged draft before revoke', reopenedToken);
+    trigger();
+    await until(() => !draftEditor() && !shown('Synthetic favorite history'), 'Privacy revoke left draft or history in the renderer');
+    window.dispatchEvent(new Event('focus'));
+    pendingDraft.resolve({ status:'saved' });
+    await delay(70);
+    check(!draftEditor() && !shown('Private staged draft before revoke') && !savedDraft(),
+      'Late draft save restored protected UI after revocation');
+  }
+
+  await enterFriends([pinned]);
+  const pendingDraftOpen = opens.length;
+  await click(originalAlias);
+  const delayedOpen = await request(opens, pendingDraftOpen, [peerId, null]);
+  for (const listener of listeners) listener();
+  delayedOpen.resolve(initialDraftPage(reopenedToken, 'Private late draft read'));
+  await delay(70);
+  check(!draftEditor() && !shown('Private late draft read'), 'Late conversation response restored a revoked draft');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   await runNavigationBadges();

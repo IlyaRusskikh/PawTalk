@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
+import { FriendsDraftEditor } from './FriendsDraftEditor';
 import { t } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
@@ -12,6 +13,7 @@ export type FriendsHistoryAccess = {
   markRead?: NonNullable<NonNullable<Window['desktop']>['markFriendsConversationRead']>;
   setAlias?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactAlias']>;
   setFavorite?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactFavorite']>;
+  saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -23,6 +25,8 @@ type HistoryView = Page & {
   peerId: string;
   alias?: string;
   favorite?: boolean;
+  draft?: string;
+  draftToken?: string;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   unreadFrom?: number;
   readToken?: string;
@@ -34,7 +38,7 @@ function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, initialize, onClear, contacts }: FriendsHistoryAccess & {
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, saveDraft, initialize, onClear, contacts }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
 }) {
   const [view, setView] = useState<View | null>(null);
@@ -86,6 +90,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           const page = await resume();
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite,
+              draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -216,7 +221,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return;
         }
         const seen = new Set(next.items.map(item => item.messageId));
+        const initialDraft = next.cursor === null && !next.draftToken && confirmed?.draftToken ? confirmed : undefined;
         setView({ kind: next.kind, peerId: next.peerId, alias: confirmed?.alias, favorite: confirmed?.favorite,
+          draftToken: next.draftToken ?? initialDraft?.draftToken, draft: next.draft ?? initialDraft?.draft,
           unreadFrom: next.unreadFrom ?? confirmed?.unreadFrom, readToken: confirmed?.readToken ?? next.readToken,
           items: [...next.items, ...page.items.filter(item => !seen.has(item.messageId))],
           cursor: page.nextCursor, status: 'ready' });
@@ -368,6 +375,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.status !== 'error' && view.cursor !== null &&
           <Button type="button" aria-disabled={view.status === 'loading' || writingConversation || undefined}
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
+        {view.kind === 'conversation' && view.draftToken && saveDraft &&
+          <FriendsDraftEditor key={view.peerId + ':' + view.draftToken} peerId={view.peerId} token={view.draftToken}
+            initialText={view.draft ?? ''} save={saveDraft} onClear={onClear} onUnavailable={close}/>}
         {view.kind === 'conversation' && aliasEditor &&
           <Modal title={t('Изменить псевдоним')}
             error={aliasEditor.status === 'error' ? t('Не удалось сохранить псевдоним. Попробуйте ещё раз.') : undefined}

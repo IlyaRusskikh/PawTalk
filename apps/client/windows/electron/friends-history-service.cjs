@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
-const { FriendsPairStore, normalizeContactAlias } = require('./friends-pair-store.cjs');
+const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
@@ -10,6 +10,7 @@ const pageSize = 25;
 const directoryScanSize = 12;
 const maxCursors = 128;
 const maxReadTokens = 128;
+const maxDraftTokens = 128;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
@@ -33,6 +34,16 @@ function readContactUpdate(request, field) {
   if (field === 'favorite') return typeof value === 'boolean' ? { peerId: request.peerId, favorite: value, cursor: null } : null;
   const alias = normalizeContactAlias(value);
   return alias === undefined ? null : { peerId: request.peerId, alias, cursor: null };
+}
+
+function readDraftRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request) ||
+      Reflect.ownKeys(request).length !== 3 || !Object.hasOwn(request, 'peerId') ||
+      !Object.hasOwn(request, 'text') || !Object.hasOwn(request, 'token') ||
+      typeof request.peerId !== 'string' || !profilePattern.test(request.peerId) ||
+      typeof request.token !== 'string' || !cursorPattern.test(request.token) ||
+      !validDraftText(request.text)) return null;
+  return { peerId: request.peerId, text: request.text, token: request.token, cursor: null };
 }
 
 function readLastConversation(record) {
@@ -105,9 +116,11 @@ function projectConversations(page) {
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged }) {
   const cursors = new Map();
   const readTokens = new Map();
+  const draftTokens = new Map();
   let revision = 0;
   let current;
   let active;
+  let pendingDraft;
   let closure = Promise.resolve();
   let ended = false;
   let failed = false;
@@ -119,10 +132,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return closure;
   }
 
+  function discardPendingDraft() {
+    const pending = pendingDraft;
+    pendingDraft = undefined;
+    pending?.resolve({ status: 'locked' });
+  }
+
   function revoke() {
     revision++;
     cursors.clear();
     readTokens.clear();
+    draftTokens.clear();
+    discardPendingDraft();
     const store = current?.store;
     current = undefined;
     return closeStore(store);
@@ -202,6 +223,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!allowed(epoch)) return { status: 'locked' };
       const { payload, cursor } = projectPage(await tx.readIncomingHistory({ ...options, peerId }));
       if (!allowed(epoch)) return { status: 'locked' };
+      const draft = seek ? null : await pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs);
+      if (!allowed(epoch)) return { status: 'locked' };
       if (!resume && !seek) {
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
@@ -212,6 +235,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const reply = { peerId, ...payload };
       if (alias !== null) reply.alias = alias;
       if (favorite) reply.favorite = true;
+      if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
       return { payload: reply, cursor, friendSinceMs, unread: snapshot, markThrough };
     });
@@ -220,9 +244,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   async function readPage(request, epoch, operation) {
     try {
       await closure;
-      if (!allowed(epoch)) return revokedStatus();
+      if (!allowed(epoch)) return revokedStatus(epoch);
       const profileId = (await readIdentity())?.profileId;
-      if (!allowed(epoch)) return revokedStatus();
+      if (!allowed(epoch)) return revokedStatus(epoch);
       if (profileId === undefined) {
         void revoke();
         return { status: 'identity-required' };
@@ -232,10 +256,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (current && current.profileId !== profileId) {
         cursors.clear();
         readTokens.clear();
+        draftTokens.clear();
+        discardPendingDraft();
         const store = current.store;
         current = undefined;
         await closeStore(store);
-        if (!allowed(epoch)) return revokedStatus();
+        if (!allowed(epoch)) return revokedStatus(epoch);
       }
       const seek = request.cursor === null ? null : cursors.get(request.cursor);
       if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation || seek.peerId !== request.peerId)) {
@@ -243,6 +269,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       const mark = operation === 'mark' ? readTokens.get(request.token) : null;
       if (operation === 'mark' && (!mark || mark.profileId !== profileId)) return { status: 'invalid-request' };
+      const draft = operation === 'draft' ? draftTokens.get(request.token) : null;
+      if (operation === 'draft' && (!draft || draft.profileId !== profileId || draft.peerId !== request.peerId)) {
+        return { status: 'invalid-request' };
+      }
       if (operation === 'badge-store' && !request.canRead()) return { status: 'locked' };
 
       if (!current) {
@@ -252,19 +282,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         } catch (error) {
           if (operation !== 'initialize' || error?.code !== 'DM_STORAGE_UNINITIALIZED' ||
               typeof initializeStore !== 'function') throw error;
-          if (!allowed(epoch)) return revokedStatus();
+          if (!allowed(epoch)) return revokedStatus(epoch);
           const confirmed = await readIdentity();
-          if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
+          if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
           store = await initializeStore(profileId);
         }
         if (!allowed(epoch)) {
           await closeStore(store);
-          return revokedStatus();
+          return revokedStatus(epoch);
         }
         if (!store) return { status: 'unavailable' };
         current = { profileId, store };
         const confirmed = await readIdentity();
-        if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
+        if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
       }
       if (operation === 'badge-store') {
         return request.canRead() ? { status: 'badge-store', lease: current } : { status: 'locked' };
@@ -286,6 +316,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           await pairs.writeAliasFromTransaction(tx, profileId, request.peerId, request.alias);
           return { status: 'updated', alias: request.alias };
         });
+      } else if (draft) {
+        page = await updateFriend(current.store, profileId, draft.peerId, epoch, async (tx, pairs, pair) => {
+          if (pair.friendSinceMs !== draft.friendSinceMs) return { status: 'none' };
+          await pairs.writeDraftFromTransaction(tx, profileId, draft.peerId, draft.friendSinceMs, request.text);
+          return { status: 'saved' };
+        });
       } else if (mark) {
         page = await updateFriend(current.store, profileId, mark.peerId, epoch, async (tx, pairs, pair) => {
           if (pair.friendSinceMs !== mark.friendSinceMs) return { status: 'none' };
@@ -304,9 +340,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (!allowed(epoch) || (directory && page === null)) return revokedStatus(epoch);
       const confirmed = await readIdentity();
-      if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
-      if ((contactUpdate || mark || conversation) && page.status) {
-        return page.status === 'locked' ? revokedStatus() : page;
+      if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
+      if ((contactUpdate || mark || draft || conversation) && page.status) {
+        return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
       if (directory && (!Number.isSafeInteger(replyAt) || replyAt < readAt)) return { status: 'unavailable' };
@@ -335,9 +371,21 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (readTokens.size > maxReadTokens) readTokens.delete(readTokens.keys().next().value);
         payload.readToken = token;
       }
+      if (conversation && !seek) {
+        for (const [token, binding] of draftTokens) {
+          if (binding.profileId === profileId && binding.peerId === payload.peerId) {
+            draftTokens.delete(token);
+            break;
+          }
+        }
+        const token = randomBytes(16).toString('hex');
+        draftTokens.set(token, { profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs });
+        if (draftTokens.size > maxDraftTokens) draftTokens.delete(draftTokens.keys().next().value);
+        payload.draftToken = token;
+      }
       return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
-      if (epoch !== revision || !foreground() || error?.code === 'FRIENDS_UPDATE_REVOKED') return revokedStatus();
+      if (epoch !== revision || !foreground() || error?.code === 'FRIENDS_UPDATE_REVOKED') return revokedStatus(epoch);
       if (operation === 'badge-store') return { status: 'unavailable' };
       if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE') return { status: 'unavailable' };
       void revoke();
@@ -350,18 +398,54 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (operation === 'initialize' || operation === 'resume') request = { peerId: null, cursor: null };
     else if (operation === 'badge-store') request = { cursor: null, canRead: input };
     else if (operation === 'alias' || operation === 'favorite') request = readContactUpdate(input, operation);
+    else if (operation === 'draft') request = readDraftRequest(input);
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
     } else if (operation !== 'mark') request = readRequest(input, operation);
     if (!request) return Promise.resolve({ status: 'invalid-request' });
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
     const epoch = revision;
-    if ((active?.operation === 'badge-store' && operation !== 'badge-store') ||
-        (active?.operation === 'friends' && operation === 'requests')) {
-      if (!allowed(epoch)) return Promise.resolve(revokedStatus(epoch));
-      return active.task.then(() => allowed(epoch) ? startRead(request, epoch, operation) : revokedStatus(epoch));
-    }
+    if (operation === 'draft') return queueDraft(request, epoch);
+    if (waitsForActive(operation)) return waitForRead(request, epoch, operation);
     return startRead(request, epoch, operation);
+  }
+
+  function queueDraft(request, epoch) {
+    if (!allowed(epoch)) return Promise.resolve(revokedStatus(epoch));
+    if (draftTokens.get(request.token)?.peerId !== request.peerId) {
+      return Promise.resolve({ status: 'invalid-request' });
+    }
+    if (!active) return startRead(request, epoch, 'draft');
+    if (pendingDraft && (pendingDraft.epoch !== epoch || pendingDraft.request.peerId !== request.peerId)) {
+      return Promise.resolve({ status: 'busy' });
+    }
+    return new Promise(resolve => {
+      pendingDraft?.resolve({ status: 'superseded' });
+      pendingDraft = { request, epoch, resolve };
+    });
+  }
+
+  function waitsForActive(operation) {
+    return (active?.operation === 'badge-store' && operation !== 'badge-store') ||
+      (active?.operation === 'friends' && operation === 'requests') ||
+      active?.operation === 'draft' || Boolean(pendingDraft);
+  }
+
+  async function waitForRead(request, epoch, operation) {
+    while (waitsForActive(operation)) {
+      if (!allowed(epoch)) return revokedStatus(epoch);
+      await active.task;
+    }
+    return allowed(epoch) ? startRead(request, epoch, operation) : revokedStatus(epoch);
+  }
+
+  function finishRead() {
+    active = undefined;
+    const pending = pendingDraft;
+    pendingDraft = undefined;
+    if (!pending) return;
+    const { request, epoch, resolve } = pending;
+    resolve(allowed(epoch) ? startRead(request, epoch, 'draft') : revokedStatus(epoch));
   }
 
   function startRead(request, epoch, operation) {
@@ -371,7 +455,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         void Promise.resolve().then(() => onBadgeChanged()).catch(() => {});
       }
       return result;
-    }).finally(() => { active = undefined; });
+    }).finally(finishRead);
     active = { task, operation };
     return task;
   }
@@ -409,6 +493,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     friends: input => read(input, 'friends'),
     setContactAlias: input => read(input, 'alias'),
     setContactFavorite: input => read(input, 'favorite'),
+    saveConversationDraft: input => read(input, 'draft'),
     requests: input => read(input, 'requests'),
     initialize: () => read(undefined, 'initialize'),
     readBadgeSnapshot,
@@ -431,6 +516,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],
     ['friends-conversation-mark-read', 'markConversationRead', 1],
+    ['friends-conversation-draft-save', 'saveConversationDraft', 1],
     ['friends-contacts-list', 'friends', 1],
     ['friends-contact-alias-set', 'setContactAlias', 1],
     ['friends-contact-favorite-set', 'setContactFavorite', 1],
@@ -443,7 +529,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'marked'].includes(result.status) && !mayReply()) {
+      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded'].includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }
       return result;

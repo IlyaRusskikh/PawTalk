@@ -9,6 +9,10 @@ const namespace = 'friends-pair';
 const aliasNamespace = 'friends-contact-alias';
 const favoriteNamespace = 'friends-contact-favorite';
 const favoriteRecord = Buffer.from([1]);
+const draftNamespace = 'friends-conversation-draft';
+const draftVersion = 1;
+const draftHeaderSize = 1 + 8;
+const maxDraftUnits = 4096;
 const maxRecordBytes = 1024 * 1024;
 const maxAliasCodePoints = 64;
 const maxAliasInputUnits = 512;
@@ -23,6 +27,10 @@ function normalizeContactAlias(value) {
   const alias = value.trim().normalize('NFC');
   if (!alias || alias.length > maxAliasCodePoints * 2 || [...alias].length > maxAliasCodePoints) return undefined;
   return alias;
+}
+
+function validDraftText(text) {
+  return typeof text === 'string' && text.length <= maxDraftUnits && !/\p{Cs}/u.test(text);
 }
 
 function invalidPair() {
@@ -144,6 +152,33 @@ class FriendsPairStore {
     if (typeof favorite !== 'boolean') throw new Error('Invalid Friends contact favorite');
     if (favorite) await tx.putState(favoriteNamespace, key, favoriteRecord);
     else await tx.removeState(favoriteNamespace, key);
+  }
+
+  async readDraftFromTransaction(tx, local, peer, friendSinceMs) {
+    const record = await tx.getState(draftNamespace, this.#key(local, peer));
+    if (!Buffer.isBuffer(record) || record.length <= draftHeaderSize ||
+        record.length > draftHeaderSize + maxDraftUnits * 3 || record[0] !== draftVersion ||
+        record.readBigUInt64BE(1) !== BigInt(friendSinceMs)) return null;
+    const body = record.subarray(draftHeaderSize);
+    const text = body.toString('utf8');
+    return validDraftText(text) && Buffer.from(text, 'utf8').equals(body) ? text : null;
+  }
+
+  async writeDraftFromTransaction(tx, local, peer, friendSinceMs, text) {
+    const key = this.#key(local, peer);
+    if (!Number.isSafeInteger(friendSinceMs) || friendSinceMs <= 0 || !validDraftText(text)) {
+      throw new Error('Invalid Friends conversation draft');
+    }
+    if (text === '') {
+      await tx.removeState(draftNamespace, key);
+      return;
+    }
+    const body = Buffer.from(text, 'utf8');
+    const record = Buffer.alloc(draftHeaderSize + body.length);
+    record[0] = draftVersion;
+    record.writeBigUInt64BE(BigInt(friendSinceMs), 1);
+    body.copy(record, draftHeaderSize);
+    await tx.putState(draftNamespace, key, record);
   }
 
   async #readConfirmedRank(tx, peerId, nowMs) {
@@ -292,4 +327,4 @@ class FriendsPairStore {
   }
 }
 
-module.exports = { FriendsPairStore, normalizeContactAlias };
+module.exports = { FriendsPairStore, normalizeContactAlias, validDraftText };
