@@ -127,13 +127,13 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal }) {
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal, requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
   const original = reverseAddress(target);
   const packet = Buffer.from(checkBytes(ciphertext));
   const packetDigest = digest(packet);
   return storage.transaction(async tx => {
-    signal?.throwIfAborted();
+    requireCurrent();
     const previous = await tx.getIncoming(target);
     const pending = await tx.getOutgoing(original);
     if (previous !== null) {
@@ -146,18 +146,18 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal
       if (pending.receiptDigest !== packetDigest) throw new Error('DM receipt ciphertext conflict');
       return { kind: 'receipt', duplicate: true };
     }
-    signal?.throwIfAborted();
+    requireCurrent();
     const plaintext = checkBytes(await tx.decryptMessage(target, packet), maxPlaintextBytes);
-    signal?.throwIfAborted();
+    requireCurrent();
     const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
     if (kind === 'text' && pending === null) {
       const receipt = await saveDMText(tx, target, plaintext, packetDigest);
-      signal?.throwIfAborted();
+      requireCurrent();
       return { kind, duplicate: false, receipt };
     }
     if (kind === 'saved' && pending) {
       await saveDMReceipt(tx, original, plaintext, packetDigest, pending);
-      signal?.throwIfAborted();
+      requireCurrent();
       return { kind: 'receipt', duplicate: false };
     }
     throw new Error('DM envelope has no matching message or outgoing receipt');

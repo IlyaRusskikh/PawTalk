@@ -82,31 +82,35 @@ async function receiveRelayDMReceipt({ address, expiresAtMs, storage, inbox }) {
 
 // Main supplies a freshly authorized pair owner. Null means the sender is
 // unknown or currently untrusted, so its ciphertext is never fetched.
-async function processRelayInboxPage({ inbox, local, cursor = null, resolvePeer, signal }) {
+async function processRelayInboxPage({ inbox, local, cursor = null, resolvePeer, signal, mayProceed }) {
   const { profileId, deviceId } = local;
   requireDirectMailbox(inbox, profileId, deviceId, 'receive');
   if (typeof resolvePeer !== 'function') throw new TypeError('Trusted DM peer resolver is required');
-  signal?.throwIfAborted();
+  const requireCurrent = () => {
+    signal?.throwIfAborted();
+    if (mayProceed && mayProceed() !== true) throw new Error('Relay inbox lease expired');
+  };
+  requireCurrent();
   if (activeInboxPages.has(inbox)) {
     throw Object.assign(new Error('Relay inbox page already active'), { code: 'DM_RELAY_MAILBOX_BUSY' });
   }
   activeInboxPages.add(inbox);
   try {
-    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal);
+    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal, requireCurrent);
   } finally {
     activeInboxPages.delete(inbox);
   }
 }
 
-async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal) {
+async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal, requireCurrent) {
   const page = await inbox.pending(cursor);
-  signal?.throwIfAborted();
+  requireCurrent();
 
   const summary = { processed: 0, deferred: 0, skipped: 0, failed: 0, nextCursor: page.nextCursor };
   for (const reference of page.items) {
     let committed = false;
     try {
-      signal?.throwIfAborted();
+      requireCurrent();
       if (reference.expiresAtMs <= Date.now()) {
         summary.skipped++;
         continue;
@@ -119,7 +123,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         senderProfileId: target.senderProfileId, senderDeviceId: target.senderDeviceId,
         recipientProfileId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
       }, signal);
-      signal?.throwIfAborted();
+      requireCurrent();
       if (!peer) {
         summary.skipped++;
         continue;
@@ -127,25 +131,25 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       const { storage, receiptRoute } = peer;
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
       const ciphertext = await fetchExact(inbox, fetchAddress(target), reference.expiresAtMs);
-      signal?.throwIfAborted();
-      const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, signal });
+      requireCurrent();
+      const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, signal, requireCurrent });
       committed = true;
-      signal?.throwIfAborted();
+      requireCurrent();
 
       if (result.kind === 'text') {
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs);
         await publish(target, result.receipt);
       }
-      signal?.throwIfAborted();
+      requireCurrent();
       await inbox.acknowledge(fetchAddress(target), createHash('sha256').update(ciphertext).digest('hex'));
       summary.processed++;
     } catch {
-      signal?.throwIfAborted();
+      requireCurrent();
       if (committed) summary.deferred++;
       else summary.failed++;
     }
   }
-  signal?.throwIfAborted();
+  requireCurrent();
   return summary;
 }
 

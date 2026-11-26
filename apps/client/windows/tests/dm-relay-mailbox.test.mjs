@@ -777,3 +777,24 @@ test('one inbox page owns its mailbox until cancellation stops before the next f
   }), { processed: 0, deferred: 0, skipped: 0, failed: 0, nextCursor: null });
   assert.deepEqual(inbox.requests().at(-1), { op: 'pending', cursor: nextCursor });
 });
+
+test('the page lease is rechecked before fetching even if its abort timer has not fired', async t => {
+  const controller = new AbortController();
+  const expiresAtMs = Date.now() + 60_000;
+  let current = true;
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    assert.equal(input.op, 'pending');
+    reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+    return true;
+  });
+  await assert.rejects(processRelayInboxPage({
+    inbox: inbox.mailbox, local: recipientClaims, signal: controller.signal,
+    mayProceed: () => current,
+    async resolvePeer() {
+      current = false;
+      return { storage: { transaction() { assert.fail('expired item reached storage'); } } };
+    },
+  }), /lease expired/);
+  assert.equal(controller.signal.aborted, false);
+  assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }]);
+});

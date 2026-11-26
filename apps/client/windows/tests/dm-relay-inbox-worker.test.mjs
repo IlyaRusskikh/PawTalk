@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import inboxWorker from '../electron/dm-relay-inbox-worker.cjs';
+
+const { createRelayInboxWorker } = inboxWorker;
+const local = { profileId: 'a'.repeat(64), deviceId: 'b'.repeat(64) };
+const cursor = 'c'.repeat(64);
+const resolvePeer = async () => null;
+const finished = { nextCursor: null };
+const snapshotLimit = 16;
+
+function fixture(t, processPage, overrides = {}) {
+  const started = performance.now();
+  const worker = createRelayInboxWorker({
+    local, resolvePeer, processPage, nowMs: () => Math.floor(performance.now() - started),
+    idleDelayMs: 5, pageDelayMs: 1, ...overrides,
+  });
+  t.after(() => worker.stop());
+  return worker;
+}
+
+function route(index, beforeOpen) {
+  const attempts = [];
+  return {
+    attempts,
+    config: {
+      id: index.toString(16).padStart(64, '0'),
+      expiresAtMs: 10_000,
+      async open(signal) {
+        const attempt = {
+          signal,
+          closes: 0,
+          inbox: { close() { attempt.closes++; } },
+        };
+        attempts.push(attempt);
+        await beforeOpen?.(attempt);
+        return attempt.inbox;
+      },
+    },
+  };
+}
+
+async function until(description, check) {
+  for (let attempt = 0; attempt < 250; attempt++) {
+    if (check()) return;
+    await delay(4);
+  }
+  assert.fail(description);
+}
+
+test('retains a serial cursor on the same authenticated connection across equivalent route snapshots', async t => {
+  const relay = route(1);
+  const pages = [];
+  const release = Promise.withResolvers();
+  const worker = fixture(t, async input => {
+    pages.push(input);
+    if (pages.length === 1) {
+      await release.promise;
+      return { nextCursor: cursor };
+    }
+    return finished;
+  });
+  await worker.replaceRoutes([relay.config]);
+  try {
+    await until('first page did not start', () => pages.length >= 1);
+    await worker.replaceRoutes([{ ...relay.config }]);
+  } finally {
+    release.resolve();
+  }
+  await until('route did not follow the cursor or restart at the head', () => pages.length >= 3);
+  const [first, second, third] = pages;
+  assert.deepEqual([first.cursor, second.cursor, third.cursor], [null, cursor, null]);
+  assert.deepEqual(first.local, local);
+  assert.equal(first.resolvePeer, resolvePeer);
+  assert.equal(second.inbox, first.inbox);
+  assert.equal(third.inbox, first.inbox);
+  assert.equal(relay.attempts.length, 1);
+  assert.equal(relay.attempts[0].closes, 0);
+});
+
+test('removal aborts a pending open, closes a late handle once, and never restarts the removed route', async t => {
+  const release = Promise.withResolvers();
+  const relay = route(1, () => release.promise);
+  let pages = 0;
+  const worker = fixture(t, async () => { pages++; return finished; });
+  await worker.replaceRoutes([relay.config]);
+  let removed;
+  try {
+    await until('route did not begin opening', () => relay.attempts.length === 1);
+    removed = worker.replaceRoutes([]);
+    await until('removal did not abort opening', () => relay.attempts[0].signal.aborted);
+  } finally {
+    release.resolve();
+  }
+  await removed;
+  await until('route did not close the handle returned after abort', () => relay.attempts[0].closes === 1);
+  await delay(15);
+  assert.equal(relay.attempts.length, 1);
+  assert.equal(relay.attempts[0].closes, 1);
+  assert.equal(pages, 0);
+});
+
+test('stop aborts an active page and tears down the handle without following its late cursor', async t => {
+  const release = Promise.withResolvers();
+  const relay = route(1);
+  const pages = [];
+  const worker = fixture(t, async input => {
+    pages.push(input);
+    await release.promise;
+    return { nextCursor: cursor };
+  });
+  await worker.replaceRoutes([relay.config]);
+  let stopping;
+  try {
+    await until('route did not start processing', () => pages.length === 1);
+    stopping = worker.stop();
+    await until('stop did not abort the active page', () => pages[0].signal.aborted);
+  } finally {
+    release.resolve();
+  }
+  await stopping;
+  await until('stopped worker did not close the handle', () => relay.attempts[0].closes === 1);
+  assert.equal(await worker.replaceRoutes([relay.config]), false);
+  await delay(15);
+  assert.equal(pages.length, 1);
+  assert.equal(relay.attempts.length, 1);
+  assert.equal(relay.attempts[0].closes, 1);
+});
+
+test('a failed cursor page reopens at the head while a second route continues independently', async t => {
+  const relay = route(1);
+  const healthy = route(2);
+  const failedCursors = [];
+  const restartedCursors = [];
+  let healthyPages = 0;
+  const worker = fixture(t, async ({ inbox, cursor: before }) => {
+    if (inbox === relay.attempts[0]?.inbox) {
+      failedCursors.push(before);
+      if (failedCursors.length === 1) return { nextCursor: cursor };
+      throw new Error('synthetic discovery page failure');
+    }
+    if (inbox === relay.attempts[1]?.inbox) restartedCursors.push(before);
+    else if (inbox === healthy.attempts[0]?.inbox) healthyPages++;
+    return finished;
+  });
+  await worker.replaceRoutes([relay.config, healthy.config]);
+  await until('second route did not progress during retry', () => healthyPages >= 2);
+  await until('failed route did not reopen', () => restartedCursors.length > 0);
+  assert.deepEqual(failedCursors, [null, cursor]);
+  assert.equal(restartedCursors[0], null);
+  assert.equal(relay.attempts.length, 2);
+  assert.equal(relay.attempts[0].closes, 1);
+  assert.equal(healthy.attempts.length, 1);
+  assert.equal(healthy.attempts[0].closes, 0);
+});
+
+test('at most two routes do work concurrently and another route can start after one is removed', async t => {
+  const routes = [route(1), route(2), route(3)];
+  const pages = [];
+  const release = Promise.withResolvers();
+  const worker = fixture(t, async input => {
+    pages.push(input);
+    await Promise.race([release.promise, new Promise(resolve => {
+      if (input.signal.aborted) resolve();
+      else input.signal.addEventListener('abort', resolve, { once: true });
+    })]);
+    return finished;
+  });
+  await worker.replaceRoutes(routes.map(entry => entry.config));
+  try {
+    await until('two routes did not enter independent page work', () => pages.length >= 2);
+    await delay(15);
+    assert.equal(pages.length, 2);
+    const running = routes.filter(entry => entry.attempts.some(attempt => pages.some(page => page.inbox === attempt.inbox)));
+    assert.equal(running.length, 2);
+    const queued = routes.find(entry => !running.includes(entry));
+    await worker.replaceRoutes(routes.filter(entry => entry !== running[0]).map(entry => entry.config));
+    await until('queued route did not progress when the first was removed',
+      () => queued.attempts.some(attempt => pages.some(page => page.inbox === attempt.inbox)));
+  } finally {
+    release.resolve();
+  }
+});
+
+test('an oversized route snapshot revokes existing connections rather than accepting part of the list', async t => {
+  const routes = Array.from({ length: snapshotLimit + 1 }, (_, index) => route(index + 1));
+  const first = routes[0];
+  const worker = fixture(t, async () => finished);
+  assert.equal(await worker.replaceRoutes(routes.slice(0, snapshotLimit).map(entry => entry.config)), true);
+  await until('a bounded snapshot did not activate the lead route', () => first.attempts.length === 1);
+  assert.equal(await worker.replaceRoutes(routes.map(entry => entry.config)), false);
+  await until('oversized snapshot did not close the existing connection', () => first.attempts[0].closes === 1);
+  await delay(15);
+  assert.equal(first.attempts.length, 1);
+  assert.equal(routes.at(-1).attempts.length, 0);
+});
