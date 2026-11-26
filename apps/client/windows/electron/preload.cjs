@@ -21,6 +21,9 @@ contextBridge.exposeInMainWorld('desktop', {
   setFriendsMessageBookmark: (peerId, messageId, bookmarked) =>
     ipcRenderer.invoke('friends-history-bookmark-set', { peerId, messageId, bookmarked }),
   listFriendsMessageBookmarks: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-bookmark-list', { peerId, cursor }),
+  getFriendsNotificationPreferences: (peerId) => ipcRenderer.invoke('friends-notification-preferences-get', { peerId }),
+  setFriendsNotificationPreferences: (peerId, mode, preview, mute) =>
+    ipcRenderer.invoke('friends-notification-preferences-set', { peerId, mode, preview, mute }),
   searchFriendsHistory: (peerId, query, cursor = null, filters) => ipcRenderer.invoke('friends-history-search',
     { peerId, query, cursor, ...(filters === undefined ? {} : { filters }) }),
   openFriendsConversation: (peerId, cursor = null) => ipcRenderer.invoke('friends-conversation-open', { peerId, cursor }),

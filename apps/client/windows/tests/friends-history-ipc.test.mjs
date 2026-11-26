@@ -9,6 +9,8 @@ const removeChannel = 'friends-history-remove';
 const clearChannel = 'friends-history-clear';
 const bookmarkSetChannel = 'friends-history-bookmark-set';
 const bookmarkListChannel = 'friends-history-bookmark-list';
+const notificationGetChannel = 'friends-notification-preferences-get';
+const notificationSetChannel = 'friends-notification-preferences-set';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
@@ -41,6 +43,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const aliasRequests = [];
   const favoriteRequests = [];
   const hiddenRequests = [];
+  const notificationRequests = [];
   const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
@@ -125,20 +128,31 @@ function fixture(read = async () => page, mayReply = () => true) {
         bookmarks.push(['list', ...args]);
         return { ...page, items: page.items.map(item => ({ ...item, bookmarked: true })) };
       },
+      async getNotificationPreferences(...args) {
+        notificationRequests.push(['get', ...args]);
+        return { status: 'ready', preferences: { mode: 'all', preview: 'generic', muteUntilMs: null } };
+      },
+      async setNotificationPreferences(...args) {
+        notificationRequests.push(['set', ...args]);
+        return { status: 'updated', preferences: { mode: args[0].mode, preview: args[0].preview, muteUntilMs: null } };
+      },
     },
   });
-  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel, listChannel, openChannel,
+  assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
+    notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
-    aliasRequests, favoriteRequests, hiddenRequests,
+    aliasRequests, favoriteRequests, hiddenRequests, notificationRequests,
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
     setBookmark: (...args) => Promise.resolve().then(() => handlers.get(bookmarkSetChannel)(event, ...args)),
     listBookmarks: (...args) => Promise.resolve().then(() => handlers.get(bookmarkListChannel)(event, ...args)),
+    getNotificationPreferences: (...args) => Promise.resolve().then(() => handlers.get(notificationGetChannel)(event, ...args)),
+    setNotificationPreferences: (...args) => Promise.resolve().then(() => handlers.get(notificationSetChannel)(event, ...args)),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
@@ -211,6 +225,21 @@ test('bookmark IPC separates exact set and list requests and fences replies afte
   allowed = false;
   assert.deepEqual(await listBookmarks(request), { status: 'locked' });
   assert.deepEqual(bookmarks, [['set', update], ['list', request], ['list', request]]);
+});
+
+test('notification preference IPC accepts one request and fences both get and set replies', async () => {
+  let allowed = true;
+  const { getNotificationPreferences, setNotificationPreferences, notificationRequests } = fixture(async () => page, () => allowed);
+  const read = { peerId: null };
+  const update = { peerId: request.peerId, mode: 'off', preview: 'inherit', mute: 'keep' };
+  assert.deepEqual(await getNotificationPreferences(), { status: 'invalid-request' });
+  assert.deepEqual(await setNotificationPreferences(update, undefined), { status: 'invalid-request' });
+  assert.equal((await getNotificationPreferences(read)).status, 'ready');
+  assert.equal((await setNotificationPreferences(update)).status, 'updated');
+  allowed = false;
+  assert.deepEqual(await getNotificationPreferences(read), { status: 'locked' });
+  assert.deepEqual(await setNotificationPreferences(update), { status: 'locked' });
+  assert.deepEqual(notificationRequests, [['get', read], ['set', update], ['get', read], ['set', update]]);
 });
 
 test('missing or extra history arguments never reach the private history service', async () => {

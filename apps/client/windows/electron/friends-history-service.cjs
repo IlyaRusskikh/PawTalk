@@ -2,6 +2,9 @@
 
 const { randomBytes } = require('node:crypto');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
+const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
+  require('./friends-notification-preferences.cjs');
+const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
 const { normalizeSearchQuery, normalizeSearchFilters, scanIncomingHistory, validReceivedAt } =
   require('./friends-history-search.cjs');
 
@@ -307,6 +310,33 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  function notificationPreferences(store, profileId, request, epoch, setting) {
+    const { peerId } = request;
+    if (peerId === profileId) return { status: 'invalid-request' };
+    async function preferencesInTransaction(tx) {
+      const nowMs = now();
+      const global = peerId === null ? null : await readNotificationPreferences(tx, { profileId, peerId: null, nowMs });
+      if (!allowed(epoch)) return { status: 'locked' };
+      const preferences = setting
+        ? await writeNotificationPreferences(tx, { profileId, ...request, nowMs })
+        : await readNotificationPreferences(tx, { profileId, peerId, nowMs });
+      const result = { status: setting ? 'updated' : 'ready', preferences };
+      if (global) result.effective = resolveFriendsNotificationPreferences(global, preferences, nowMs);
+      return result;
+    }
+    if (setting && peerId !== null) return updateFriend(store, profileId, peerId, epoch, preferencesInTransaction);
+    return store.transaction(async tx => {
+      if (!allowed(epoch)) return { status: 'locked' };
+      if (setting) {
+        const confirmed = await readIdentity();
+        if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
+      }
+      const result = await preferencesInTransaction(tx);
+      if (setting) await verifyBeforeCommit(profileId, epoch);
+      return result;
+    });
+  }
+
   function invalidateBookmarks(peerId) {
     for (const [token, binding] of bookmarkCursors) {
       if (binding.peerId === peerId) bookmarkCursors.delete(token);
@@ -438,6 +468,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const search = operation === 'search';
       const removal = operation === 'remove' || operation === 'clear';
       const bookmarkList = operation === 'bookmarks';
+      const notifications = operation === 'notification-get' || operation === 'notification-set';
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
       let page;
@@ -454,6 +485,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           await pairs.writeAliasFromTransaction(tx, profileId, request.peerId, request.alias);
           return { status: 'updated', alias: request.alias };
         });
+      } else if (notifications) {
+        page = await notificationPreferences(current.store, profileId, request, epoch, operation === 'notification-set');
       } else if (removal || operation === 'bookmark') {
         page = await changeHistory(current.store, profileId, request, epoch, operation);
         if (page.status === 'removed' || page.status === 'cleared') {
@@ -506,7 +539,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!allowed(epoch) || ((directory || search) && page === null)) return revokedStatus(epoch);
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
-      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || conversation) && page.status) {
+      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || conversation) && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
@@ -576,6 +609,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'remove') request = readRemoveRequest(input);
     else if (operation === 'clear') request = readClearRequest(input);
     else if (operation === 'bookmarks' || operation === 'bookmark') request = readBookmarkRequest(input, operation === 'bookmarks');
+    else if (operation === 'notification-get' || operation === 'notification-set') {
+      const preferences = readNotificationRequest(input, operation === 'notification-set');
+      if (preferences) request = { ...preferences, cursor: null };
+    }
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
     } else if (operation !== 'mark') request = readRequest(input, operation);
@@ -674,6 +711,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     clear: input => read(input, 'clear'),
     setBookmark: input => read(input, 'bookmark'),
     bookmarks: input => read(input, 'bookmarks'),
+    getNotificationPreferences: input => read(input, 'notification-get'),
+    setNotificationPreferences: input => read(input, 'notification-set'),
     list: input => read(input, 'list'),
     conversation: input => read(input, 'conversation'),
     resumeConversation: () => read(undefined, 'resume'),
@@ -706,6 +745,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-history-clear', 'clear', 1],
     ['friends-history-bookmark-set', 'setBookmark', 1],
     ['friends-history-bookmark-list', 'bookmarks', 1],
+    ['friends-notification-preferences-get', 'getNotificationPreferences', 1],
+    ['friends-notification-preferences-set', 'setNotificationPreferences', 1],
     ['friends-conversations-list', 'list', 1],
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],

@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardDialog } from './FriendsContactCardDialog';
+import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -35,7 +36,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
-    onFriendsDirectoryChanged,
+    onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
@@ -51,6 +52,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           saveDraft: saveFriendsDraft,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
+          notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences
+            ? { get: getFriendsNotificationPreferences, set: setFriendsNotificationPreferences } : undefined,
           onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
@@ -70,16 +73,20 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const [attempt, setAttempt] = useState(0);
   const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
   const [inspectingContactCard, setInspectingContactCard] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [conversationOperation, setConversationOperation] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
   const createPending = useRef(false);
   const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
   const restoreInspectFocus = useRef(false);
+  const notificationsTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreNotificationsFocus = useRef(false);
   const persistReadMark = history?.markRead;
   const persistFavorite = history?.setFavorite;
   const persistHidden = history?.setHidden;
   const searchHistory = history?.search;
+  const notifications = history?.notifications;
   const runConversationOperation = useCallback(async <Result,>(operation: () => Promise<Result>): Promise<Result> => {
     // A navigation click can commit before the scheduled frame's other state updates.
     flushSync(() => setConversationOperation('in-conversation'));
@@ -101,6 +108,21 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const search = useCallback<NonNullable<FriendsHistoryAccess['search']>>(async (...args) =>
     searchHistory ? runConversationOperation(() => searchHistory(...args)) : { status: 'unavailable' },
   [searchHistory, runConversationOperation]);
+  const dismissNotifications = useCallback(() => {
+    restoreNotificationsFocus.current = false;
+    notificationsTrigger.current = null;
+    setNotificationsOpen(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (page !== 'profile') dismissNotifications();
+  }, [dismissNotifications, page]);
+  useEffect(() => {
+    if (notificationsOpen) return;
+    if (restoreNotificationsFocus.current) notificationsTrigger.current?.focus();
+    restoreNotificationsFocus.current = false;
+    notificationsTrigger.current = null;
+  }, [notificationsOpen]);
 
   useLayoutEffect(() => {
     if (page !== 'friends' && conversationOperation === 'in-conversation') setConversationOperation('awaiting-navigation');
@@ -216,6 +238,21 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
             restoreInspectFocus.current = true;
             setInspectingContactCard(false);
           }}/>}
+        </>}
+        {notifications && history && <>
+          <Button type="button" className="friends-global-notifications" aria-haspopup="dialog"
+            aria-disabled={conversationOperation !== 'idle' || undefined} onClick={event => {
+              if (conversationOperation !== 'idle') return;
+              notificationsTrigger.current = event.currentTarget;
+              setNotificationsOpen(true);
+            }}>{t('Личные уведомления')}</Button>
+          {notificationsOpen && <FriendsNotificationDialog peerId={null}
+            get={peerId => runConversationOperation(() => notifications.get(peerId))}
+            set={(...args) => runConversationOperation(() => notifications.set(...args))}
+            onClear={history.onClear} onPrivacyDismiss={dismissNotifications} onClose={() => {
+              restoreNotificationsFocus.current = true;
+              setNotificationsOpen(false);
+            }}/>}
         </>}
       </>}
     </div>

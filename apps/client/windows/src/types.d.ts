@@ -19,6 +19,24 @@ type FriendsHistoryRemoveResult = { status: 'removed' | 'none' } | Exclude<Frien
 type FriendsHistoryClearResult = { status: 'cleared' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsMessageBookmarkResult = { status: 'updated'; bookmarked: boolean }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsNotificationMode = 'all' | 'silent' | 'off';
+type FriendsNotificationPreview = 'generic' | 'name' | 'full';
+type FriendsNotificationMute = 'keep' | 'clear' | 'hour' | 'day';
+type FriendsNotificationPreferences = {
+  mode: FriendsNotificationMode | 'inherit';
+  preview: FriendsNotificationPreview | 'inherit';
+  muteUntilMs: number | null;
+};
+type FriendsEffectiveNotificationPreferences = {
+  mode: FriendsNotificationMode;
+  preview: FriendsNotificationPreview;
+  muteUntilMs: number | null;
+};
+type FriendsNotificationPreferencesResult<Status extends 'ready' | 'updated'> = {
+  status: Status;
+  preferences: FriendsNotificationPreferences;
+  effective?: FriendsEffectiveNotificationPreferences;
+} | Exclude<FriendsHistoryPage, { status: 'ready' }> | (Status extends 'updated' ? { status: 'none' } : never);
 type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean };
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
@@ -65,6 +83,10 @@ interface Window {
     clearFriendsHistory?(peerId: string): Promise<FriendsHistoryClearResult>;
     setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean): Promise<FriendsMessageBookmarkResult>;
     listFriendsMessageBookmarks?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
+    getFriendsNotificationPreferences?(peerId: string | null): Promise<FriendsNotificationPreferencesResult<'ready'>>;
+    setFriendsNotificationPreferences?(peerId: string | null, mode: FriendsNotificationPreferences['mode'],
+      preview: FriendsNotificationPreferences['preview'], mute: FriendsNotificationMute):
+      Promise<FriendsNotificationPreferencesResult<'updated'>>;
     searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
       filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;

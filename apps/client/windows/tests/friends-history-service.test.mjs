@@ -648,11 +648,12 @@ function conversationFixture(t, onBadgeChanged) {
   const hiddenWrite = t.mock.fn(async () => {});
   const removalWrite = t.mock.fn(async () => {});
   const clearWrite = t.mock.fn(async () => {});
+  const preferencesWrite = t.mock.fn(async () => {});
   const scanPairs = t.mock.fn(async () => {});
   const activityRead = t.mock.fn(async ({ profileId }) => {
     return [...mailboxes].filter(([key]) => key.startsWith(profileId + '.')).reduce((total, [, value]) => total + value.head, 0);
   });
-  const now = 100_000;
+  let now = 100_000;
   const indexedMessageId = sequence => sequence.toString(16).padStart(64, '0');
   const deletionKey = (profileId, peerId, messageId) => 'archive-deleted:' + profileId + '.' + peerId + '.' + messageId;
   const bookmarkPrefix = (profileId, peerId) => 'bookmark:' + profileId + '.' + peerId + '.';
@@ -755,6 +756,7 @@ function conversationFixture(t, onBadgeChanged) {
           if (namespace === 'friends-contact-alias') await aliasWrite();
           if (namespace === 'friends-conversation-draft') await draftWrite(value);
           if (namespace === 'friends-contact-hidden') await hiddenWrite(value);
+          if (namespace === 'friends-notification-preferences') await preferencesWrite(key, value);
         },
         async removeState(namespace, key) { rows.delete(namespace + ':' + key); },
         async listFriendsPairPeers(local, before, limit) {
@@ -810,11 +812,15 @@ function conversationFixture(t, onBadgeChanged) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite,
+    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite, preferencesWrite,
     scanPairs, activityRead, openStore, store, indexedMessageId,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
+    setTime(value) { now = value; },
     writeAliasRecord(peerId, record) { storageRows.set('friends-contact-alias:' + owner + '.' + peerId, record); },
+    writePreferencesRecord(peerId, record) {
+      storageRows.set('friends-notification-preferences:' + owner + '.' + (peerId ?? 'global'), record);
+    },
     setMailbox(peerId, head, missing = []) {
       const sequences = Array.from({ length: head }, (_, offset) => head - offset);
       mailboxes.set(owner + '.' + peerId, { head, sequences: sequences.filter(sequence => !missing.includes(sequence)) });
@@ -940,6 +946,124 @@ test('opening, resuming, or updating a contact does not initialize missing prote
   assert.deepEqual(await setup.service.setContactAlias({ peerId, alias: 'Alias' }), { status: 'storage-uninitialized' });
   assert.deepEqual(await setup.service.setContactFavorite({ peerId, favorite: true }), { status: 'storage-uninitialized' });
   assert.equal(setup.initializeStore.mock.callCount(), 0);
+});
+
+test('notification defaults are protected and peer overrides respect the effective global policy', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const peer = { peerId: contact.id };
+  const global = { peerId: null };
+  const service = setup.start();
+  assert.deepEqual(await service.getNotificationPreferences(global), {
+    status: 'ready', preferences: { mode: 'all', preview: 'generic', muteUntilMs: null },
+  });
+  assert.deepEqual(await service.getNotificationPreferences(peer), {
+    status: 'ready',
+    preferences: { mode: 'inherit', preview: 'inherit', muteUntilMs: null },
+    effective: { mode: 'all', preview: 'generic', muteUntilMs: null },
+  });
+  const globalResult = await service.setNotificationPreferences({ ...global, mode: 'silent', preview: 'name', mute: 'day' });
+  assert.deepEqual(globalResult, {
+    status: 'updated', preferences: { mode: 'silent', preview: 'name', muteUntilMs: 86_500_000 },
+  });
+  const updated = await service.setNotificationPreferences({ ...peer, mode: 'all', preview: 'full', mute: 'hour' });
+  assert.deepEqual(updated, {
+    status: 'updated',
+    preferences: { mode: 'all', preview: 'full', muteUntilMs: 3_700_000 },
+    effective: { mode: 'silent', preview: 'full', muteUntilMs: 86_500_000 },
+  });
+  assert.deepEqual(setup.preferencesWrite.mock.calls.map(call => call.arguments[0]),
+    [profileId + '.global', profileId + '.' + contact.id]);
+  assert.ok(setup.preferencesWrite.mock.calls.every(call => call.arguments[1].length === 11));
+  await service.close();
+
+  const restarted = setup.start();
+  assert.deepEqual((await restarted.getNotificationPreferences(peer)).preferences, updated.preferences);
+  assert.deepEqual((await restarted.setNotificationPreferences({ ...global, mode: 'off', preview: 'generic', mute: 'keep' })).preferences,
+    { mode: 'off', preview: 'generic', muteUntilMs: 86_500_000 });
+  assert.equal((await restarted.getNotificationPreferences(peer)).effective.mode, 'off');
+  setup.setTime(3_700_000);
+  assert.equal((await restarted.getNotificationPreferences(peer)).preferences.muteUntilMs, null);
+  assert.equal((await restarted.getNotificationPreferences(peer)).effective.muteUntilMs, 86_500_000);
+  setup.setTime(86_500_000);
+  const expired = await restarted.getNotificationPreferences(peer);
+  assert.equal(expired.effective.muteUntilMs, null);
+  assert.deepEqual((await restarted.setNotificationPreferences({ ...peer, mode: 'inherit', preview: 'inherit', mute: 'clear' })).preferences,
+    { mode: 'inherit', preview: 'inherit', muteUntilMs: null });
+
+  setup.switchProfile();
+  assert.deepEqual((await restarted.getNotificationPreferences(global)).preferences, {
+    mode: 'all', preview: 'generic', muteUntilMs: null,
+  });
+  assert.deepEqual((await restarted.getNotificationPreferences(peer)).effective, {
+    mode: 'all', preview: 'generic', muteUntilMs: null,
+  });
+});
+
+test('notification requests require exact scopes and valid choices and cannot initialize a store', async t => {
+  const setup = fixture(t, {
+    async openStore() { throw storageError('DM_STORAGE_UNINITIALIZED'); },
+  });
+  t.after(() => setup.service.close());
+  const valid = { peerId: null, mode: 'all', preview: 'generic', mute: 'keep' };
+  for (const update of [{ mode: 'inherit' }, { mode: 'normal' }, { preview: 'inherit' }, { preview: null },
+    { mute: 1 }, { mute: 'tomorrow' }, { peerId: 'bad-peer' }, { profileId }]) {
+    assert.deepEqual(await setup.service.setNotificationPreferences({ ...valid, ...update }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await setup.service.getNotificationPreferences({ peerId, mute: 'keep' }), { status: 'invalid-request' });
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  assert.deepEqual(await setup.service.getNotificationPreferences({ peerId: null }), { status: 'storage-uninitialized' });
+  assert.deepEqual(await setup.service.setNotificationPreferences(valid), { status: 'storage-uninitialized' });
+  assert.equal(setup.initializeStore.mock.callCount(), 0);
+});
+
+test('unknown or invalid notification preference records fail closed and cannot be silently overwritten', async t => {
+  const setup = conversationFixture(t);
+  const service = setup.start();
+  const global = { peerId: null };
+  for (const record of [Buffer.from([9]), Buffer.from([1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    Buffer.from([1, 1, 1, 255, 255, 255, 255, 255, 255, 255, 255])]) {
+    setup.writePreferencesRecord(null, record);
+    assert.deepEqual(await service.getNotificationPreferences(global), { status: 'unavailable' });
+    assert.deepEqual(await service.setNotificationPreferences({ ...global, mode: 'all', preview: 'generic', mute: 'clear' }),
+      { status: 'unavailable' });
+  }
+  assert.equal(setup.preferencesWrite.mock.callCount(), 0);
+});
+
+test('a staged notification preference change rolls back when foreground authorization is revoked', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  setup.preferencesWrite.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  const pending = service.setNotificationPreferences({ peerId: contact.id, mode: 'off', preview: 'full', mute: 'hour' });
+  await entered.promise;
+  const revoked = service.invalidate();
+  released.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await revoked;
+  assert.deepEqual((await service.getNotificationPreferences({ peerId: contact.id })).preferences,
+    { mode: 'inherit', preview: 'inherit', muteUntilMs: null });
+});
+
+test('writing conversation notification preferences requires a currently confirmed unblocked friend', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const service = setup.start();
+  const update = { peerId: contact.id, mode: 'off', preview: 'generic', mute: 'hour' };
+  assert.deepEqual(await service.setNotificationPreferences(update), { status: 'none' });
+  await setup.setFriend(contact, 10);
+  assert.equal((await service.setNotificationPreferences(update)).status, 'updated');
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await service.setNotificationPreferences({ ...update, mute: 'clear' }), { status: 'none' });
+  assert.equal(setup.preferencesWrite.mock.callCount(), 1);
 });
 
 test('the latest explicitly opened confirmed conversation is restored for its own profile after restart', async t => {

@@ -1258,6 +1258,80 @@ async function run() {
   await delay(70);
   check(!bookmarkDialog() && !shown(olderBookmark.text), 'Late bookmark read exposed archived history after blur');
 
+  const notificationReads = [];
+  const notificationWrites = [];
+  window.desktop.getFriendsNotificationPreferences = (...args) => deferred(notificationReads, args);
+  window.desktop.setFriendsNotificationPreferences = (...args) => deferred(notificationWrites, args);
+  const notificationDialog = () => profile()?.querySelector('dialog.friends-notification-preferences[open]');
+  const notificationControls = () => [...(notificationDialog()?.querySelectorAll('select') ?? [])];
+  const notificationButton = label => [...(notificationDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === label);
+  function selectNotification(index, value) {
+    const control = notificationControls()[index];
+    control.value = value;
+    control.dispatchEvent(new Event('change', { bubbles:true }));
+  }
+  const globalNotification = { mode:'all', preview:'generic', muteUntilMs:null };
+  const inheritedNotification = { mode:'inherit', preview:'inherit', muteUntilMs:null };
+  const effectiveNotification = { mode:'silent', preview:'name', muteUntilMs:null };
+  const globalNotificationLabel = 'Личные уведомления';
+  const peerNotificationLabel = 'Уведомления диалога';
+
+  showPage('profile');
+  const globalNotificationOpener = await until(() => button(globalNotificationLabel), 'Missing global notification settings');
+  globalNotificationOpener.click();
+  (await request(notificationReads, 0, [null])).resolve({
+    status:'ready', preferences:{ ...globalNotification, muteUntilMs:Date.now() + 1200 },
+  });
+  await until(() => notificationControls().length === 3, 'Global notification fields did not load');
+  check(notificationControls()[0].value === 'all' && notificationControls()[1].value === 'generic' &&
+    !notificationControls()[0].querySelector('option[value=inherit]') && notificationButton('Сохранить').disabled &&
+    notificationWrites.length === 0, 'Global notification dialog wrote settings on entry or exposed a per-peer choice');
+  check(notificationDialog().textContent.includes('Уведомления отключены до'), 'Active mute deadline was missing');
+  await until(() => !notificationDialog()?.textContent.includes('Уведомления отключены до'),
+    'An elapsed mute deadline stayed visible in the open dialog');
+  selectNotification(0, 'silent');
+  selectNotification(2, 'hour');
+  (await until(() => !notificationButton('Сохранить')?.disabled && notificationButton('Сохранить'),
+    'Global notification settings did not allow explicit save')).click();
+  (await request(notificationWrites, 0, [null, 'silent', 'generic', 'hour'])).resolve({ status:'unavailable' });
+  await until(() => notificationDialog()?.textContent.includes('Не удалось сохранить настройки уведомлений.') &&
+    notificationControls()[2].value === 'hour', 'Failed save lost selected settings or omitted retry');
+  notificationButton('Сохранить').click();
+  (await request(notificationWrites, 1, [null, 'silent', 'generic', 'hour'])).resolve({
+    status:'updated', preferences: { ...globalNotification, mode:'silent', muteUntilMs:Date.now() + 3_600_000 },
+  });
+  await until(() => !notificationDialog() && document.activeElement === globalNotificationOpener,
+    'Global notification save did not restore the profile control');
+
+  await enterFriends([{ peerId }]);
+  const notificationOpen = opens.length;
+  await click(peerId);
+  (await request(opens, notificationOpen, [peerId, null])).resolve({
+    ...history('a', 'Synthetic notification settings history'), peerId, draft:'Notification fixture draft', draftToken:'notice-draft',
+  });
+  await click(peerNotificationLabel);
+  (await request(notificationReads, 1, [peerId])).resolve({
+    status:'ready', preferences:inheritedNotification, effective:effectiveNotification,
+  });
+  await until(() => notificationControls()[0]?.value === 'inherit' &&
+    notificationDialog()?.textContent.includes('Действующий режим: Без звука'), 'Peer notification settings omitted inheritance or effective mode');
+  selectNotification(1, 'full');
+  notificationButton('Сохранить').click();
+  (await request(notificationWrites, 2, [peerId, 'inherit', 'full', 'keep'])).resolve({
+    status:'updated', preferences: { ...inheritedNotification, preview:'full' }, effective: { ...effectiveNotification, preview:'full' },
+  });
+  await until(() => !notificationDialog() && exactDraft('Notification fixture draft') && shown('Synthetic notification settings history'),
+    'Setting notifications changed the current history or draft');
+  await click(peerNotificationLabel);
+  const lateNotification = await request(notificationReads, 2, [peerId]);
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !notificationDialog() && !draftEditor(), 'Blur left the notification settings or draft open');
+  lateNotification.resolve({ status:'ready', preferences:inheritedNotification, effective:effectiveNotification });
+  await delay(70);
+  check(!notificationDialog() && !draftEditor() && notificationWrites.length === 3,
+    'Late notification preferences reopened a protected view');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');
