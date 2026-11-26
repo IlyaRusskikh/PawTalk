@@ -1,0 +1,121 @@
+const { evaluateDMRosterCheckpoint } = require('../../../../shared/dm-roster-checkpoint.mjs');
+
+const version = 1;
+const scopesByCredentials = new WeakMap();
+
+function failure(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function rosterScope(input) {
+  const { localProfileId, pinnedRoot } = input ?? {};
+  if (typeof localProfileId !== 'string' || localProfileId.length !== 64 || /[^0-9a-f]/.test(localProfileId)
+    || typeof pinnedRoot !== 'string' || pinnedRoot.length !== 43
+    || Buffer.from(pinnedRoot, 'base64url').toString('base64url') !== pinnedRoot) {
+    throw failure('DM_ROSTER_SCOPE_INVALID', 'Invalid Friends roster scope');
+  }
+  const slot = 'pawtalk:friends:roster-checkpoint:v1:' + localProfileId + ':' + pinnedRoot;
+  return { localProfileId, pinnedRoot, slot };
+}
+
+function encode(scope, state) {
+  return JSON.stringify({ version, localProfileId: scope.localProfileId, pinnedRoot: scope.pinnedRoot, state });
+}
+
+function decode(scope, raw) {
+  const invalid = () => failure('DM_ROSTER_STATE_INVALID', 'Invalid stored Friends roster checkpoint');
+  if (typeof raw !== 'string' || raw.length > 1024) throw invalid();
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch {
+    throw invalid();
+  }
+  const { head, quarantined } = record?.state ?? {};
+  if (record?.version !== version || record.localProfileId !== scope.localProfileId
+    || record.pinnedRoot !== scope.pinnedRoot || head?.root !== scope.pinnedRoot
+    || !Number.isSafeInteger(head.revision) || head.revision < 0 || typeof head.digest !== 'string'
+    || !head.digest.length || head.digest.length > 256 || /[^\x21-\x7e]/.test(head.digest)
+    || typeof quarantined !== 'boolean') {
+    throw invalid();
+  }
+  const state = Object.freeze({
+    head: Object.freeze({ root: head.root, revision: head.revision, digest: head.digest }),
+    quarantined,
+  });
+  if (encode(scope, state) !== raw) throw invalid();
+  return state;
+}
+
+// Main-process registry for already verified observations. The caller supplies
+// its active local Friends identity and independently pinned remote root. Share
+// the main process CredentialStore and its single-instance ownership.
+class DMRosterCheckpointStore {
+  #credentials;
+  #scopes;
+
+  constructor(credentials) {
+    this.#credentials = credentials;
+    let scopes = scopesByCredentials.get(credentials);
+    if (!scopes) {
+      scopes = { running: new Map(), uncommitted: new Map() };
+      scopesByCredentials.set(credentials, scopes);
+    }
+    this.#scopes = scopes;
+  }
+
+  async load(input) {
+    const scope = rosterScope(input);
+    return this.#run(scope, async () => (await this.#read(scope)).state);
+  }
+
+  async observeVerified(input) {
+    const scope = rosterScope(input);
+    const { root, revision, digest, predecessor } = input.checkpoint ?? {};
+    const checkpoint = { root, revision, digest, predecessor };
+    return this.#run(scope, async () => {
+      const current = await this.#read(scope);
+      const result = evaluateDMRosterCheckpoint({ pinnedRoot: scope.pinnedRoot, previous: current.state, checkpoint });
+      if (result.nextState) {
+        const change = { previous: current.raw, next: encode(scope, result.nextState), state: result.nextState };
+        // A failed save must not make a previously observed advance or fork
+        // disappear for subsequent readers in this process.
+        this.#scopes.uncommitted.set(scope.slot, change);
+        await this.#commit(scope, change);
+      }
+      return result;
+    });
+  }
+
+  #run(scope, operation) {
+    const previous = this.#scopes.running.get(scope.slot) ?? Promise.resolve();
+    const running = previous.catch(() => {}).then(operation);
+    this.#scopes.running.set(scope.slot, running);
+    return running.finally(() => {
+      if (this.#scopes.running.get(scope.slot) === running) this.#scopes.running.delete(scope.slot);
+    });
+  }
+
+  async #read(scope) {
+    const raw = await this.#credentials.load(scope.slot, { required: true });
+    const state = raw === null ? null : decode(scope, raw);
+    const change = this.#scopes.uncommitted.get(scope.slot);
+    if (!change) return { raw, state };
+    if (raw === change.next) {
+      this.#scopes.uncommitted.delete(scope.slot);
+      return { raw, state };
+    }
+    if (raw !== change.previous) {
+      throw failure('DM_ROSTER_STATE_CHANGED', 'Stored Friends roster changed during a failed update');
+    }
+    await this.#commit(scope, change);
+    return { raw: change.next, state: change.state };
+  }
+
+  async #commit(scope, change) {
+    await this.#credentials.save(scope.slot, change.next);
+    this.#scopes.uncommitted.delete(scope.slot);
+  }
+}
+
+module.exports = { DMRosterCheckpointStore };
