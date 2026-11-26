@@ -36,7 +36,7 @@ func TestCommunityRelayEnrollmentCommitsOneAuthorizedGrant(t *testing.T) {
 	friends := newTestMemberSigner(7).device
 	friendsKey := friends.Public().(ed25519.PublicKey)
 	intent := relayEnrollmentIntent{CommunityAPI: 2, CommunityProfileID: member.Access.ProfileID,
-		CommunityDeviceID: member.Access.DeviceID, CommunitySessionID: member.Access.SessionID, RelayAudience: strings.Repeat("a", 64),
+		CommunityDeviceID: member.Access.DeviceID, CommunitySessionID: member.Access.SessionID, RelayAudience: strings.Repeat("a", 64), RelayGeneration: strings.Repeat("1", 64),
 		FriendsProfileID: strings.Repeat("b", 64), FriendsDeviceID: publicKeyID(friendsKey),
 		FriendsRosterHead: strings.Repeat("c", 64), Nonce: strings.Repeat("d", 64),
 		ExpiresAt: clock.Add(time.Minute).UnixMilli(), GrantExpiresAt: clock.Add(time.Hour).UnixMilli()}
@@ -57,11 +57,11 @@ func TestCommunityRelayEnrollmentCommitsOneAuthorizedGrant(t *testing.T) {
 		return nil
 	}
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
-	authorize := func(_ context.Context, _ membershipIdentityQuery, request relayEnrollmentIntent, _ time.Time) (relaypolicy.AdmissionPolicy, error) {
+	authorize := func(_ context.Context, _ membershipIdentityQuery, request relayEnrollmentIntent, _ time.Time) (relayEnrollmentAuthority, error) {
 		if request != intent {
-			return relaypolicy.AdmissionPolicy{}, errRelayEnrollmentDenied
+			return relayEnrollmentAuthority{}, errRelayEnrollmentDenied
 		}
-		return policy, nil
+		return relayEnrollmentAuthority{Generation: intent.RelayGeneration, Policy: policy}, nil
 	}
 	enroll := func(i relayEnrollmentIntent, proof string, verify verifyFriendsEnrollment) (string, error) {
 		return store.enrollCommunityRelay(ctx, i, member.Token, proof, authorize, verify)
@@ -121,7 +121,7 @@ func TestCommunityRelayEnrollmentCommitsOneAuthorizedGrant(t *testing.T) {
 	t.Run("expires while checking issuer policy", func(t *testing.T) {
 		initialClock := clock
 		defer func() { clock = initialClock }()
-		authorizeSlow := func(ctx context.Context, query membershipIdentityQuery, request relayEnrollmentIntent, now time.Time) (relaypolicy.AdmissionPolicy, error) {
+		authorizeSlow := func(ctx context.Context, query membershipIdentityQuery, request relayEnrollmentIntent, now time.Time) (relayEnrollmentAuthority, error) {
 			clock = time.UnixMilli(request.ExpiresAt)
 			return authorize(ctx, query, request, now)
 		}
@@ -243,7 +243,7 @@ func checkProtectedCommunityRelayEnrollment(t *testing.T, runtime *protectedRunt
 	friendsPublic := friendsKey.Public().(ed25519.PublicKey)
 	intent := relayEnrollmentIntent{CommunityAPI: 3, ServerID: runtime.serverID, CutoverDigest: runtime.cutoverDigest,
 		CommunityProfileID: member.ProfileID, CommunityDeviceID: member.DeviceID, CommunitySessionID: member.SessionID,
-		RelayAudience: strings.Repeat("a", 64), FriendsProfileID: strings.Repeat("b", 64),
+		RelayAudience: strings.Repeat("a", 64), RelayGeneration: strings.Repeat("1", 64), FriendsProfileID: strings.Repeat("b", 64),
 		FriendsDeviceID: publicKeyID(friendsPublic), FriendsRosterHead: strings.Repeat("c", 64),
 		Nonce: strings.Repeat("d", 64), ExpiresAt: now.Add(time.Minute).UnixMilli(), GrantExpiresAt: now.Add(time.Hour).UnixMilli()}
 	check := func(candidate relayEnrollmentIntent, wantSuccess bool) {
@@ -253,11 +253,11 @@ func checkProtectedCommunityRelayEnrollment(t *testing.T, runtime *protectedRunt
 			t.Fatal(err)
 		}
 		friendsProof := ed25519.Sign(friendsKey, frame)
-		authorize := func(_ context.Context, _ membershipIdentityQuery, request relayEnrollmentIntent, _ time.Time) (relaypolicy.AdmissionPolicy, error) {
+		authorize := func(_ context.Context, _ membershipIdentityQuery, request relayEnrollmentIntent, _ time.Time) (relayEnrollmentAuthority, error) {
 			if request.RelayAudience != intent.RelayAudience || request.Nonce != intent.Nonce {
-				return relaypolicy.AdmissionPolicy{}, errRelayEnrollmentDenied
+				return relayEnrollmentAuthority{}, errRelayEnrollmentDenied
 			}
-			return testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2}), nil
+			return relayEnrollmentAuthority{Generation: intent.RelayGeneration, Policy: testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})}, nil
 		}
 		verifyFriends := func(_ context.Context, _ membershipIdentityQuery, request relayEnrollmentIntent, payload []byte) error {
 			if request.FriendsDeviceID != publicKeyID(friendsPublic) || !ed25519.Verify(friendsPublic, payload, friendsProof) {
@@ -272,6 +272,9 @@ func checkProtectedCommunityRelayEnrollment(t *testing.T, runtime *protectedRunt
 			t.Fatalf("cutover enrollment success=%v got %q, %v", wantSuccess, id, err)
 		}
 	}
+	previousGeneration := intent
+	previousGeneration.RelayGeneration = strings.Repeat("2", 64)
+	check(previousGeneration, false)
 	stale := intent
 	stale.CutoverDigest = strings.Repeat("e", 64)
 	check(stale, false)

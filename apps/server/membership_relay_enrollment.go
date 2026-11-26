@@ -24,6 +24,7 @@ type relayEnrollmentIntent struct {
 	CommunityDeviceID  string
 	CommunitySessionID string
 	RelayAudience      string
+	RelayGeneration    string
 	FriendsProfileID   string
 	FriendsDeviceID    string
 	FriendsRosterHead  string
@@ -35,14 +36,14 @@ type relayEnrollmentIntent struct {
 func (intent relayEnrollmentIntent) frame() ([]byte, error) {
 	return signatureFrame("pawtalk-community-relay-enrollment-prototype-v1",
 		strconv.Itoa(intent.CommunityAPI), intent.ServerID, intent.CutoverDigest,
-		intent.CommunityProfileID, intent.CommunityDeviceID, intent.CommunitySessionID, intent.RelayAudience,
+		intent.CommunityProfileID, intent.CommunityDeviceID, intent.CommunitySessionID, intent.RelayAudience, intent.RelayGeneration,
 		intent.FriendsProfileID, intent.FriendsDeviceID, intent.FriendsRosterHead,
 		intent.Nonce, strconv.FormatInt(intent.ExpiresAt, 10), strconv.FormatInt(intent.GrantExpiresAt, 10))
 }
 
 func (intent relayEnrollmentIntent) valid() bool {
 	for _, id := range []string{intent.CommunityProfileID, intent.CommunityDeviceID,
-		intent.RelayAudience, intent.FriendsProfileID, intent.FriendsDeviceID,
+		intent.RelayAudience, intent.RelayGeneration, intent.FriendsProfileID, intent.FriendsDeviceID,
 		intent.FriendsRosterHead, intent.Nonce} {
 		if !validHexID(id, 64) {
 			return false
@@ -57,7 +58,11 @@ func (intent relayEnrollmentIntent) valid() bool {
 // Community issuer limits and restore freshness. verifyFriends must verify
 // consent to frame using the identified device under the current roster head.
 // Both checks are local and use the Community writer snapshot.
-type authorizeRelayEnrollment func(context.Context, membershipIdentityQuery, relayEnrollmentIntent, time.Time) (relaypolicy.AdmissionPolicy, error)
+type relayEnrollmentAuthority struct {
+	Generation string
+	Policy     relaypolicy.AdmissionPolicy
+}
+type authorizeRelayEnrollment func(context.Context, membershipIdentityQuery, relayEnrollmentIntent, time.Time) (relayEnrollmentAuthority, error)
 type verifyFriendsEnrollment func(context.Context, membershipIdentityQuery, relayEnrollmentIntent, []byte) error
 
 func (s *membershipStore) enrollCommunityRelay(ctx context.Context, intent relayEnrollmentIntent,
@@ -92,9 +97,12 @@ func (s *membershipStore) enrollCommunityRelay(ctx context.Context, intent relay
 		return "", err
 	}
 
-	policy, err := authorize(ctx, tx, intent, s.now())
+	authority, err := authorize(ctx, tx, intent, s.now())
 	if err != nil {
 		return "", err
+	}
+	if authority.Generation != intent.RelayGeneration {
+		return "", errRelayEnrollmentDenied
 	}
 	// Resolve live Community authority immediately before issuing the grant.
 	// Both proof checks and quota admission use the same serialized snapshot.
@@ -109,7 +117,7 @@ func (s *membershipStore) enrollCommunityRelay(ctx context.Context, intent relay
 	// The nonce defines both unique keys. Retention must preserve that
 	// uniqueness through the validity of the issued intent.
 	grantID := "member-enrollment-" + intent.Nonce
-	err = relaypolicy.IssueCommunityGrant(ctx, tx, now, policy, intent.CommunityAPI, intent.CommunityProfileID,
+	err = relaypolicy.IssueCommunityGrant(ctx, tx, now, authority.Policy, intent.CommunityAPI, intent.CommunityProfileID,
 		relaypolicy.GrantRequest{ID: grantID, ProfileID: intent.FriendsProfileID, Source: relaypolicy.MembershipGrant,
 			MembershipIncarnation: grantID, ExpiresAt: time.UnixMilli(intent.GrantExpiresAt)})
 	if err != nil {
