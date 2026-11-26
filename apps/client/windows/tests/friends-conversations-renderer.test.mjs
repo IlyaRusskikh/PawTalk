@@ -1344,6 +1344,8 @@ async function runNavigationBadges() {
   localStorage.setItem('pawtalk.nickname', 'Fixture');
   const badgeReads = [];
   const badgeListeners = new Set();
+  const systemAccessReads = [];
+  const systemAccessListeners = new Set();
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -1378,6 +1380,8 @@ async function runNavigationBadges() {
     })[action] }),
     getFriendsBadges: (...args) => deferred(badgeReads, args),
     onFriendsBadgesChanged: callback => subscribe(badgeListeners, callback),
+    getFriendsSystemAccess: (...args) => deferred(systemAccessReads, args),
+    onFriendsSystemAccessChanged: callback => subscribe(systemAccessListeners, callback),
   };
   const savedHasFocus = document.hasFocus;
   document.hasFocus = () => focused;
@@ -1387,6 +1391,7 @@ async function runNavigationBadges() {
     window.dispatchEvent(new Event(value ? 'focus' : 'blur'));
   };
   const publish = counts => { for (const callback of badgeListeners) callback(counts); };
+  const publishSystemAccess = state => { for (const callback of systemAccessListeners) callback(state); };
   const paw = () => document.querySelector('.member-home');
   const requestsTab = () => document.querySelector('.friends-nav-requests');
   const badge = anchor => anchor()?.querySelector('.friends-navigation-badge');
@@ -1395,8 +1400,14 @@ async function runNavigationBadges() {
   const rail = createRoot(document.getElementById('root'));
   try {
     rail.render(createElement(ServerApp));
+    const initialAccess = await request(systemAccessReads, 0, []);
+    check(!requestsTab() && noBadges(), 'Paw displayed private navigation before checking the Windows session');
+    publishSystemAccess('available');
     const initial = await request(badgeReads, 0, []);
     await until(() => paw() && requestsTab() && communityBadge() === '7', 'Paw/Requests or independent Community badge missing');
+    initialAccess.resolve('locked');
+    await delay(50);
+    check(requestsTab(), 'Stale Windows access check suppressed a newer authorized session');
     check(badgeListeners.size === 1 && noBadges(), 'Badge listeners duplicated or private counts appeared before first read');
     check(paw().getAttribute('aria-label') === 'Личное пространство' && requestsTab().textContent.trim() === 'Запросы',
       'Navigation labels changed with badge wiring');
@@ -1454,11 +1465,35 @@ async function runNavigationBadges() {
     await until(noBadges, 'History clear left a visible navigation badge');
     check(communityBadge() === '7' && JSON.stringify(Object.entries(localStorage)) === beforePrivateUpdates,
       'Badge privacy transitions changed Community unread state or wrote a renderer cache');
+
+    requestsTab().click();
+    await until(() => requestsTab()?.getAttribute('aria-current') === 'page', 'Could not select Requests before Windows locked');
+    publishSystemAccess('locked');
+    await until(() => !requestsTab() && noBadges() && document.body.textContent.includes('Личное пространство заблокировано'),
+      'Windows lock did not replace private navigation and content');
+    publish({ unreadMessages:87, incomingRequests:5 });
+    await delay(60);
+    check(noBadges() && communityBadge() === '7', 'A late Friends count leaked or changed the Community badge');
+    const communityButton = document.querySelector('.member-server-list button');
+    communityButton.click();
+    await until(() => communityButton.getAttribute('aria-current') === 'page' &&
+      document.getElementById('server-channels')?.textContent.includes('Fixture text'), 'Windows lock blocked Community navigation');
+    publishSystemAccess('available');
+    await delay(60);
+    check(communityButton.getAttribute('aria-current') === 'page', 'Restored Windows access interrupted Community');
+    paw().click();
+    await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && noBadges(),
+      'Returning to Paw did not restore Requests or displayed a stale private count');
+    publishSystemAccess('locked');
+    await until(() => !requestsTab(), 'Paw stayed open after a second Windows lock');
+    publishSystemAccess('available');
+    await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && document.activeElement?.id === 'home-friends-title',
+      'Restoring Windows access in Paw did not return keyboard focus to the selected page');
   } finally {
     rail.unmount();
     document.hasFocus = savedHasFocus;
   }
-  check(badgeListeners.size === 0 && windowActiveListeners.size === 0 && listeners.size === 0,
+  check(badgeListeners.size === 0 && systemAccessListeners.size === 0 && windowActiveListeners.size === 0 && listeners.size === 0,
     'Navigation badge, window, or privacy-clear listeners leaked after unmount');
 }
 

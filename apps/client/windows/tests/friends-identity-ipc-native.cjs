@@ -32,8 +32,7 @@ const watchdog = setTimeout(() => {
 
 const client = new Promise(resolve => {
   app.once('browser-window-created', (_event, window) => {
-    // Exercise the real main/preload without starting unrelated UI work.
-    window.loadFile = () => window.loadURL(renderer);
+    // Exercise the production primary document binding. The unrelated window below uses the data fixture.
     window.webContents.once('did-finish-load', () => resolve(window));
   });
 });
@@ -52,6 +51,7 @@ client.then(async window => {
   const run = code => window.webContents.executeJavaScript(code);
   const before = await credentialNames();
   assert.deepEqual(before, [], 'the fresh profile has no saved credentials');
+  assert.equal(await run('window.desktop.getFriendsSystemAccess()'), 'available');
   assert.equal(await run('window.desktop.getFriendsIdentity()'), null);
   assert.deepEqual(await credentialNames(), before, 'reading the missing root must not write');
 
@@ -61,7 +61,8 @@ client.then(async window => {
   });
   try {
     await other.loadURL(renderer);
-    for (const method of ['getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsContactCard', 'inspectFriendsContactCard']) {
+    for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId',
+      'copyFriendsContactCard', 'inspectFriendsContactCard']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
       assert.equal(rejected, true, `an unrelated webContents cannot call ${method}`);
@@ -88,6 +89,12 @@ client.then(async window => {
   const beforeCopy = await fs.readFile(credentialFile);
   const beforeCopyStat = await fs.stat(credentialFile);
   const otherId = created.profileId === 'a'.repeat(64) ? 'b'.repeat(64) : 'a'.repeat(64);
+  assert.equal(await run(`window.desktop.copyFriendsProfileId('${otherId}').then(
+    () => false, error => error.message.includes('FRIENDS_PROFILE_ID_UNAVAILABLE'))`), true);
+  assert.equal(copiedCard, undefined);
+  assert.equal(await run(`window.desktop.copyFriendsProfileId('${created.profileId}')`), undefined);
+  assert.equal(copiedCard, created.profileId);
+  copiedCard = undefined;
   assert.equal(await run(`window.desktop.copyFriendsContactCard('${otherId}').then(
     () => false, error => error.message.includes('FRIENDS_CONTACT_CARD_UNAVAILABLE'))`), true);
   assert.equal(copiedCard, undefined);

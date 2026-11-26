@@ -66,6 +66,7 @@ type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; next
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsBadgeCounts = { unreadMessages: number; incomingRequests: number };
+type FriendsSystemAccess = 'available' | 'locked' | 'unavailable';
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -75,6 +76,7 @@ interface Window {
   desktop?: {
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
+    copyFriendsProfileId?(profileId: string): Promise<void>;
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
@@ -87,6 +89,8 @@ interface Window {
     setFriendsNotificationPreferences?(peerId: string | null, mode: FriendsNotificationPreferences['mode'],
       preview: FriendsNotificationPreferences['preview'], mute: FriendsNotificationMute):
       Promise<FriendsNotificationPreferencesResult<'updated'>>;
+    getFriendsSystemAccess?(): Promise<FriendsSystemAccess>;
+    onFriendsSystemAccessChanged?(callback: (access: FriendsSystemAccess) => void): () => void;
     searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
       filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;
     openFriendsConversation?(peerId: string, cursor?: string | null): Promise<FriendsOpenConversationPage>;

@@ -6,10 +6,14 @@ function validCounts(counts: FriendsBadgeCounts | null) {
   ) ? counts : null;
 }
 
-export function useFriendsBadges() {
+export function useFriendsBadges(enabled = true) {
   const [counts, setCounts] = useState<FriendsBadgeCounts | null>(null);
 
   useLayoutEffect(() => {
+    if (!enabled) {
+      setCounts(null);
+      return;
+    }
     const { getFriendsBadges, onFriendsBadgesChanged, onFriendsHistoryCleared } = window.desktop ?? {};
     if (!getFriendsBadges || !onFriendsBadgesChanged || !onFriendsHistoryCleared) return;
 
@@ -68,7 +72,7 @@ export function useFriendsBadges() {
       window.removeEventListener('focus', restoreFocus);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, []);
+  }, [enabled]);
 
-  return counts;
+  return enabled ? counts : null;
 }

@@ -12,6 +12,7 @@ function listen(channel, callback) {
 contextBridge.exposeInMainWorld('desktop', {
   membership: (action,input) => ipcRenderer.invoke('membership',action,input),
   getFriendsIdentity: () => ipcRenderer.invoke('friends-identity-get'),
+  copyFriendsProfileId: profileId => ipcRenderer.invoke('friends-profile-id-copy', profileId),
   createFriendsIdentity: () => ipcRenderer.invoke('friends-identity-create'),
   copyFriendsContactCard: profileId => ipcRenderer.invoke('friends-contact-card-copy', profileId),
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
@@ -24,6 +25,8 @@ contextBridge.exposeInMainWorld('desktop', {
   getFriendsNotificationPreferences: (peerId) => ipcRenderer.invoke('friends-notification-preferences-get', { peerId }),
   setFriendsNotificationPreferences: (peerId, mode, preview, mute) =>
     ipcRenderer.invoke('friends-notification-preferences-set', { peerId, mode, preview, mute }),
+  getFriendsSystemAccess: () => ipcRenderer.invoke('friends-system-access-get'),
+  onFriendsSystemAccessChanged: callback => listen('friends-system-access-changed', callback),
   searchFriendsHistory: (peerId, query, cursor = null, filters) => ipcRenderer.invoke('friends-history-search',
     { peerId, query, cursor, ...(filters === undefined ? {} : { filters }) }),
   openFriendsConversation: (peerId, cursor = null) => ipcRenderer.invoke('friends-conversation-open', { peerId, cursor }),

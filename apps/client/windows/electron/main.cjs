@@ -21,9 +21,9 @@ const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
+const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
-const { contactCardLifetimeMs, inspectContactCard, serializeContactCard } = require('./friends-contact-exchange.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
 const { UpdateRooms } = require('./update-rooms.cjs');
@@ -101,18 +101,26 @@ function configureFriendsHistory(identity, documentUrl) {
     : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
   const contents = win.webContents;
   let documentReady = false;
-  let screenLocked = false;
-  let suspended = false;
+  function isBound() {
+    return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
+  }
+  const access = createFriendsSystemAccess({
+    platform: process.platform, powerMonitor, isBound, onBlocked: revokeHistory,
+    publish(state) {
+      try {
+        if (isBound()) contents.send('friends-system-access-changed', state);
+      } catch {
+        // Navigation and shutdown can replace the bound renderer.
+      }
+      if (state === 'available') queueMicrotask(badges.refresh);
+    },
+  });
   const openStore = (profileId, initialize) => {
     if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
     return openDMTransactionalState({ keyProvider, native: require(nativePath), profileId, initialize });
   };
   function mayRead() {
-    if (process.platform !== 'win32' || quitting || suspended || screenLocked || !documentReady ||
-        !win || win.isDestroyed() || contents.isDestroyed() || win.webContents !== contents ||
-        !win.isVisible() || win.isMinimized() || !win.isFocused()) return false;
-    const idleState = powerMonitor.getSystemIdleState(1);
-    return idleState === 'active' || idleState === 'idle';
+    return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';
   }
   const badges = createFriendsBadgeMonitor({
     mayRead,
@@ -148,68 +156,30 @@ function configureFriendsHistory(identity, documentUrl) {
   }
   function revokeDocument() {
     documentReady = false;
+    access.invalidate();
     revokeHistory();
   }
   for (const event of ['blur', 'hide', 'minimize', 'close']) win.on(event, revokeHistory);
-  win.on('focus', badges.refresh);
+  win.on('focus', access.refresh);
   contents.on('did-start-navigation', details => {
     if (details.isMainFrame && !details.isSameDocument) revokeDocument();
   });
   contents.on('did-finish-load', () => {
     documentReady = contents.getURL() === documentUrl;
-    badges.refresh();
+    access.refresh();
   });
   contents.on('render-process-gone', revokeDocument);
-  contents.on('destroyed', revokeDocument);
-  powerMonitor.on('lock-screen', () => { screenLocked = true; revokeHistory(); });
-  powerMonitor.on('unlock-screen', () => { screenLocked = false; badges.refresh(); });
-  powerMonitor.on('suspend', () => { suspended = true; revokeHistory(); });
-  powerMonitor.on('resume', () => { suspended = false; badges.refresh(); });
+  contents.on('destroyed', () => {
+    revokeDocument();
+    access.dispose();
+  });
+  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   registerFriendsHistoryIPC({ ipcMain, authorized, history });
   return history;
 }
 
-function registerIPC(friendsIdentity) {
-  for (const method of ['get', 'create']) {
-    ipcMain.handle(`friends-identity-${method}`, async (event, ...args) => {
-      authorized(event);
-      if (args.length) throw new Error('FRIENDS_IDENTITY_INVALID_INPUT');
-      try {
-        const identity = await friendsIdentity[method]();
-        return identity === null ? null : { profileId: identity.profileId };
-      } catch (error) {
-        const code = error?.code;
-        if (code === 'SECURE_STORAGE_UNAVAILABLE' || code === 'FRIENDS_ROOT_INVALID') throw new Error(code);
-        throw new Error('FRIENDS_IDENTITY_UNAVAILABLE');
-      }
-    });
-  }
-  ipcMain.handle('friends-contact-card-copy', async (event, profileId, ...extra) => {
-    authorized(event);
-    if (extra.length || typeof profileId !== 'string' || profileId.length !== 64 || /[^0-9a-f]/.test(profileId)) {
-      throw new Error('FRIENDS_CONTACT_CARD_INVALID_INPUT');
-    }
-    const nowMs = Date.now();
-    let text;
-    try {
-      const result = await friendsIdentity.issuePrivateContactCard({
-        expectedProfileId: profileId, selectedRoutes: [], purpose: 'identity-only',
-        expiresAtMs: nowMs + contactCardLifetimeMs, maxLifetimeMs: contactCardLifetimeMs, clock: Date.now,
-      });
-      if (result.status !== 'issued-card') throw new Error('Card issuance unavailable');
-      text = serializeContactCard(result.card);
-    } catch {
-      throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
-    }
-    authorized(event);
-    clipboard.writeText(text);
-  });
-  ipcMain.handle('friends-contact-card-inspect', (event, text, ...extra) => {
-    authorized(event);
-    if (extra.length) return { status: 'invalid-card' };
-    return inspectContactCard(text, Date.now());
-  });
+function registerIPC() {
   require('./screen-capture.cjs').registerScreenCapture({ ipcMain, session: session.defaultSession, authorized, getWindow: () => win, native });
   if (screenDiagnostics) {
     const directory = path.join(app.getPath('userData'), 'diagnostics');
@@ -487,7 +457,7 @@ else {
     const friendsIdentity = new FriendsIdentity(credentials);
     const appDocument = path.join(__dirname, '../dist/index.html');
     friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href);
-    registerIPC(friendsIdentity);
+    registerIPC();
     if (showOnLaunch) win.show();
     membershipIPC.start();
     if (native) {

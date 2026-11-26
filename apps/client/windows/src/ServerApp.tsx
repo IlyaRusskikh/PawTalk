@@ -3,6 +3,7 @@ import {loadPeerAudio,savePeerAudio,projectPeerAudio,type PeerAudio} from './pee
 import { HomeScreen } from './HomeScreen';
 import { FriendsProfile, getFriendsProfileAccess, type FriendsPage } from './FriendsProfile';
 import { useFriendsBadges } from './useFriendsBadges';
+import { useFriendsSystemAccess } from './useFriendsSystemAccess';
 import {ServerAvatarDialog, type AvatarServer} from './ServerAvatarDialog';
 import { AvatarStrip } from './ui/AvatarStrip';
 import { useReorderDrag, setTransparentDragImage } from './ui/useReorderDrag';
@@ -131,15 +132,27 @@ export function ServerApp() {
   const [voiceDropChannel, setVoiceDropChannel] = useState<string>();
   const [servers, setServers] = useState<ServerRecord[]>([]), [states, setStates] = useState<Record<string, ServerState>>({}), [selected, setSelected] = useState(''), [chatIDs, setChatIDs] = useState<Record<string, string>>(()=>storedJSON('pawtalk.v2.channels',{}));
   const [friendsPage, setFriendsPage] = useState<FriendsPage>('friends');
-  const friendsBadges = useFriendsBadges();
+  const friendsSystemAccess = useFriendsSystemAccess();
+  const friendsAvailable = friendsSystemAccess === 'available';
+  const friendsBadges = useFriendsBadges(friendsAvailable);
   const friendsBadgeId = useId();
   const friendsHeading = useRef<HTMLHeadingElement>(null);
   const focusFriendsHeading = useRef(false);
+  const restoreFriendsHeading = useRef(false);
   useLayoutEffect(() => {
-    if (!focusFriendsHeading.current) return;
+    if (selected) {
+      restoreFriendsHeading.current = false;
+      return;
+    }
+    if (friendsSystemAccess === 'locked' || friendsSystemAccess === 'unavailable') {
+      restoreFriendsHeading.current = true;
+      return;
+    }
+    if (!friendsAvailable || (!focusFriendsHeading.current && !restoreFriendsHeading.current)) return;
     focusFriendsHeading.current = false;
+    restoreFriendsHeading.current = false;
     friendsHeading.current?.focus();
-  }, [friendsPage]);
+  }, [friendsAvailable, friendsPage, friendsSystemAccess, selected]);
 
   function openFriendsPage(page: FriendsPage) {
     if (page === friendsPage) {
@@ -1323,7 +1336,8 @@ export function ServerApp() {
     snapshot.state === 'connected' && voiceProtection?.serverId === voice.serverId && voiceProtection.channelId === voice.channelId
     ? { channelId: voice.channelId, people } : undefined;
   const friendsAccess = getFriendsProfileAccess();
-  const showFriends = !selected && friendsAccess;
+  const showFriends = !selected && friendsAvailable && friendsAccess;
+  const pawRestricted = !selected && !friendsAvailable && friendsAccess;
   const incomingRequests = friendsBadges?.incomingRequests ?? 0;
   const friendsBadgeCount = friendsAccess ? (friendsBadges?.unreadMessages ?? 0) + incomingRequests : 0;
   const pawBadge = friendsBadgeCount > 99 ? '99+' : friendsBadgeCount;
@@ -1360,7 +1374,7 @@ export function ServerApp() {
       {protectedState ? <button className="protected-server-title" aria-haspopup="menu" aria-expanded={!!menu?.anchor}
         aria-disabled={!!activeRoleView} onClick={activeRoleView ? undefined : openProtectedServerMenu}>
         <span>{protectedState.community?.name ?? record?.name ?? t('Сервер')}</span><Icon name="chevron" size={16}/>
-      </button> : <strong>{state?.name || record?.name || (showFriends ? pawLabel : 'PawTalk')}</strong>}
+      </button> : <strong>{state?.name || record?.name || (showFriends || pawRestricted ? pawLabel : 'PawTalk')}</strong>}
       {displayedCanListInvites && <button className="icon-button" title={t('Пригласить участников')} disabled={!!activeRoleView}
         aria-label={t('Пригласить участников')} onClick={() => setModal('protected-invites')}><Icon name="invite" size={18}/></button>}
       {!protectedState && record && <button className="icon-button" aria-label={t('Меню сервера')} onClick={event => serverMenu(event, record)}><Icon name="more" size={18}/></button>}</div>
@@ -1556,7 +1570,9 @@ export function ServerApp() {
         </button>}
         <button type="button" className="member-channel friends-nav-profile" aria-current={friendsPage === 'profile' ? 'page' : undefined}
           onClick={() => openFriendsPage('profile')}><Icon name="invite"/><span>{t('Моя карточка профиля')}</span></button>
-      </nav> : <div className="member-home-navigation">
+      </nav> : pawRestricted ? friendsSystemAccess !== 'loading' && <p className="member-empty">
+        {t(friendsSystemAccess === 'locked' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
+      </p> : <div className="member-home-navigation">
         <button type="button" onClick={openJoinDialog}><Icon name="invite"/>{t('Присоединиться')}</button>
         <button type="button" onClick={openHostDialog}><Icon name="plus"/>{hostAction}</button>
       </div>}</div>
@@ -1662,6 +1678,12 @@ export function ServerApp() {
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
     </div> : showFriends ? <div className="friends-workspace">
       <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} onCreated={() => setFriendsPage('profile')}/>
+    </div> : pawRestricted ? <div className="member-welcome friends-access-gate" role="status">
+      <Icon name="lock" size={48}/>
+      <h1>{t(friendsSystemAccess === 'locked' ? 'Личное пространство заблокировано' :
+        friendsSystemAccess === 'loading' ? 'Проверяем доступ к личному пространству…' : 'Личное пространство недоступно')}</h1>
+      {friendsSystemAccess === 'locked' && <p>{t('Разблокируйте сеанс Windows, чтобы вернуться к личному пространству.')}</p>}
+      {friendsSystemAccess === 'unavailable' && <p>{t('Не удалось подтвердить доступ к личному пространству.')}</p>}
     </div> : <HomeScreen hosting={hostRunning} disabled={busy} onJoin={openJoinDialog} onHost={openHostDialog}/>}</main>
   </div>;
   return <>
