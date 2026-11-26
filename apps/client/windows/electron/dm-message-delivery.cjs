@@ -1,0 +1,111 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+
+const maxPlaintextBytes = 64 * 1024;
+const maxCiphertextBytes = 256 * 1024;
+const addressFields = ['envelopeId', 'senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId'];
+const idPattern = /^[a-f0-9]{64}$/;
+
+function requireId(value) {
+  if (typeof value !== 'string' || !idPattern.test(value)) throw new Error('Invalid DM identifier or digest');
+  return value;
+}
+
+function copyAddress(address) {
+  return Object.freeze(Object.fromEntries(addressFields.map(field => [field, requireId(address?.[field])])));
+}
+
+function checkBytes(value, max = maxCiphertextBytes) {
+  if (!Buffer.isBuffer(value) || value.length === 0 || value.length > max) throw new Error('Invalid DM packet size');
+  return value;
+}
+
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const encode = payload => checkBytes(Buffer.from(JSON.stringify(payload)), maxPlaintextBytes);
+
+function encodeDMText(address, messageId, text) {
+  if (typeof text !== 'string' || text.length === 0 || Buffer.byteLength(text) > maxPlaintextBytes) {
+    throw new Error('Invalid DM text');
+  }
+  return encode({ version: 1, kind: 'text', ...copyAddress(address), messageId: requireId(messageId), text });
+}
+
+function encodeDMReceipt(address, digestOfMessage) {
+  return encode({ version: 1, kind: 'saved', ...copyAddress(address), digest: requireId(digestOfMessage) });
+}
+
+function decodeDMText(address, plaintext) {
+  const bytes = checkBytes(plaintext, maxPlaintextBytes);
+  const { messageId, text } = JSON.parse(bytes.toString('utf8'));
+  if (!bytes.equals(encodeDMText(address, messageId, text))) throw new Error('DM text address or format mismatch');
+  return { messageId, text };
+}
+
+// The trusted main process supplies an address derived from its own receiving
+// device and the verified sender/session. All ratchet and prekey callbacks
+// participate in storage.transaction. Its promise resolves after durable commit.
+// saveIncoming commits the inbox, exact-envelope dedup and a pending receipt
+// together. For a repeated logical message from the same sender profile,
+// it must preserve both envelope receipts, keep one inbox row, and reject
+// conflicting text. encryptReceipt uses the reverse device direction.
+async function receiveDMText({ address, ciphertext, storage, relay }) {
+  const target = copyAddress(address);
+  const packet = Buffer.from(checkBytes(ciphertext));
+  const digestOfMessage = digest(packet);
+  const { duplicate, receipt } = await storage.transaction(async tx => {
+    const previous = await tx.getIncoming(target);
+    if (previous !== null) {
+      if (previous.digest !== digestOfMessage) throw new Error('DM envelope ciphertext conflict');
+      return { duplicate: true, receipt: Buffer.from(checkBytes(previous.receipt)) };
+    }
+
+    const plaintext = await tx.decryptMessage(target, packet);
+    const message = decodeDMText(target, plaintext);
+    const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
+    await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt) });
+    return { duplicate: false, receipt };
+  });
+
+  // A lost receipt submission leaves this copy available for an exact retry.
+  // A successful submission does not prove that the sender received the receipt.
+  await relay.publishReceipt(target, receipt);
+  await relay.acknowledge(target, digestOfMessage);
+  return { duplicate };
+}
+
+// A receipt outbox can retry independently of the original message's relay
+// copy. The caller selects a currently authorized route for the reverse pair.
+async function retryDMReceipt({ address, storage, relay }) {
+  const target = copyAddress(address);
+  const receipt = await storage.transaction(async tx => {
+    const saved = await tx.getIncoming(target);
+    if (saved === null) throw new Error('DM receipt has no matching inbox envelope');
+    return Buffer.from(checkBytes(saved.receipt));
+  });
+  await relay.publishReceipt(target, receipt);
+}
+
+// address is the original message direction. decryptReceipt must authenticate
+// the reverse device pair using the same trusted ratchet session and transaction.
+async function acceptDMReceipt({ address, ciphertext, storage }) {
+  const target = copyAddress(address);
+  const receipt = Buffer.from(checkBytes(ciphertext));
+  const receiptDigest = digest(receipt);
+  return storage.transaction(async tx => {
+    const pending = await tx.getOutgoing(target);
+    if (pending === null) throw new Error('DM receipt has no matching outbox envelope');
+    if (pending.receiptDigest !== null) {
+      if (pending.receiptDigest !== receiptDigest) throw new Error('DM receipt ciphertext conflict');
+      return { duplicate: true };
+    }
+
+    const expected = encodeDMReceipt(target, digest(checkBytes(pending.ciphertext)));
+    const plaintext = await tx.decryptReceipt(target, receipt);
+    if (!checkBytes(plaintext, maxPlaintextBytes).equals(expected)) throw new Error('DM receipt address or digest mismatch');
+    await tx.markDelivered(target, receiptDigest);
+    return { duplicate: false };
+  });
+}
+
+module.exports = { encodeDMText, encodeDMReceipt, receiveDMText, retryDMReceipt, acceptDMReceipt };

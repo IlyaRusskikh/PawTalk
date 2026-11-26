@@ -128,6 +128,8 @@ The private device mailbox now reserves an immutable address for each encrypted 
 
 The addressed device can now acknowledge the packet digest through its current Relay session. SQLite records that acknowledgment once and subsequent dispatch stops even if the broker still holds the packet. The reservation remains charged until broker removal is reconciled. Sender-visible delivery still requires the end-to-end authenticated receipt after the recipient's inbox commit.
 
+The private Electron delivery code now checks the authenticated device pair and envelope ID inside the decrypted text. In one transaction it persists the incoming message, ratchet changes, deduplication and a prepared encrypted receipt. It publishes the receipt after commit, then acknowledges the Relay copy. An exact duplicate reuses the saved receipt. The receipt outbox can also retry without retrieving the original packet. The sender updates delivery only after validating the receipt against its own prepared ciphertext. The native integration exercises this code with the isolated crypto, SQLCipher and Relay adapters. The installed Client still needs its qualified adapters and connection to the Server mailbox.
+
 ### Isolated Relay device sessions
 
 The private Server runtime creates a short-lived one-time challenge bound to the Relay identity, generation, runtime, Friends profile, device, roster head, requested scopes and exact TLS connection. The client must derive the TLS exporter independently. The Server verifies Ed25519 proof of the current device key and issues a connection-bound random session credential. Challenges and credential digests live only in bounded runtime memory. Stop, restart, expiry and an observed clock rollback cannot revive a session.
