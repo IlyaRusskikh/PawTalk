@@ -191,7 +191,7 @@ func (b protectedSelfhostBootstrap) activateWithReceipt(ctx context.Context, sto
 	if err := tx.Commit(); err != nil {
 		return nil, ready, err
 	}
-	runtimeStore := &membershipStore{db: store.db, now: store.now, maxBytes: store.maxBytes, protectedBinding: ready.Binding}
+	runtimeStore := store.protectedStoreView(ready.Binding)
 	return &protectedRuntime{store: runtimeStore, serverID: ready.ServerID, cutoverDigest: ready.CutoverDigest,
 		anchorDigest: ready.AnchorDigest, challenges: make(map[string]int64)}, ready, nil
 }

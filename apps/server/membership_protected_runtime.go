@@ -181,7 +181,7 @@ func openProtectedRuntime(ctx context.Context, store *membershipStore, dir, arch
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	runtimeStore := &membershipStore{db: store.db, now: store.now, maxBytes: store.maxBytes, protectedBinding: binding}
+	runtimeStore := store.protectedStoreView(binding)
 	return &protectedRuntime{store: runtimeStore, serverID: activation.ServerID, cutoverDigest: activation.CutoverDigest,
 		anchorDigest: activation.AnchorDigest, importedChannelNames: channelNames, importedRoleNames: roleNames, importedProfileNames: profileNames,
 		challenges: make(map[string]int64)}, nil

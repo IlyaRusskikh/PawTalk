@@ -124,7 +124,7 @@ func TestRelaySessionBindingAcrossLoopbackTLSConnections(t *testing.T) {
 		[]byte(devicePublic), claim.Scopes, now.Add(time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	runtime, err := newRelaySessionRuntime(scope, relaySessionLimits{
+	runtime, err := newRelaySessionRuntime(&membershipStore{db: db}, scope, relaySessionLimits{
 		MaxPending: 2, MaxActive: 2, ChallengeTTL: 5 * time.Second, SessionTTL: 30 * time.Second,
 	}, func() time.Time { return now }, func(ctx context.Context, query membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
 		claim relaySessionClaim, required relayRequestScope, at time.Time) (relaySessionAuthority, error) {

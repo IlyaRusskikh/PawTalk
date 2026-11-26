@@ -235,7 +235,8 @@ func TestRelayHostObservationMatchesRealManagerProof(t *testing.T) {
 		relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
 		return relaySessionAuthority{}, errRelaySessionDenied
 	}
-	runtime, err := newRelaySessionRuntime(scope, limits, clock, deny)
+	store := newRelaySessionTestFixture(t).store
+	runtime, err := newRelaySessionRuntime(store, scope, limits, clock, deny)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +270,7 @@ func TestRelayHostObservationMatchesRealManagerProof(t *testing.T) {
 			if err != nil || !runtime.matchesHostObservation(project, test.head, observation) {
 				t.Fatalf("expected exact committed proof from Python Manager, got %v", err)
 			}
-			restarted, err := newRelaySessionRuntime(scope, limits, clock, deny)
+			restarted, err := newRelaySessionRuntime(store, scope, limits, clock, deny)
 			if err != nil || restarted.matchesHostObservation(project, test.head, observation) {
 				t.Fatalf("proof for another runtime was accepted: %v", err)
 			}
@@ -289,7 +290,12 @@ func TestRelayAuthorityTransitionMatchesRealManager(t *testing.T) {
 		relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
 		return relaySessionAuthority{}, errRelaySessionDenied
 	}
-	runtime, err := newRelaySessionRuntime(scope, relaySessionLimits{
+	store, err := openMembershipStore(filepath.Join(directory, "server.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.db.Close() })
+	runtime, err := newRelaySessionRuntime(store, scope, relaySessionLimits{
 		MaxPending: 1, MaxActive: 1, ChallengeTTL: time.Minute, SessionTTL: time.Minute,
 	}, clock, deny)
 	if err != nil {
@@ -347,7 +353,7 @@ func TestRelayAuthorityTransitionMatchesRealManager(t *testing.T) {
 		})
 	}
 
-	authority := openAuthority(filepath.Join(directory, "server.sqlite"))
+	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: 128}
 	genesis := relayHostAuthorityHead{Revision: 1, Operation: strings.Repeat("4", 64)}
 	withWriter(authority, func(tx *sql.Tx) {
 		if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
@@ -452,7 +458,7 @@ func TestRelayAuthorityTransitionMatchesRealManager(t *testing.T) {
 	stale := openAuthority(backupPath)
 	inspect(stale, genesis, 0)
 	withWriter(stale, func(tx *sql.Tx) {
-		if err := stale.verifyHost(ctx, tx, runtime, project, observation); !errors.Is(err, errRelayHostObservationDenied) {
+		if err := stale.verifyHost(ctx, tx, runtime, project, observation); !errors.Is(err, errRelayServerAuthorityMismatch) {
 			t.Fatalf("fresh Manager proof authorized earlier SQLite backup: %v", err)
 		}
 	})

@@ -119,8 +119,8 @@ type relayResolvedSession struct {
 }
 
 type relaySessionRuntime struct {
-	authorityEffects   sync.Mutex // orders shutdown with database authority operations
-	authorityUncertain bool       // guarded by authorityEffects
+	store              *membershipStore
+	authorityUncertain bool // guarded by the store effect fence
 	mu                 sync.Mutex
 	scope              relaypolicy.FriendCodeScope
 	id                 string
@@ -133,9 +133,9 @@ type relaySessionRuntime struct {
 	active             map[[sha256.Size]byte]relaySessionEntry
 }
 
-func newRelaySessionRuntime(scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
+func newRelaySessionRuntime(store *membershipStore, scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
 	authorize authorizeRelaySession) (*relaySessionRuntime, error) {
-	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
+	if store == nil || store.db == nil || !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
 		limits.MaxPending <= 0 || limits.MaxActive <= 0 || limits.ChallengeTTL.Milliseconds() <= 0 ||
 		limits.SessionTTL.Milliseconds() <= 0 || clock == nil || authorize == nil {
 		return nil, errRelaySessionDenied
@@ -144,7 +144,7 @@ func newRelaySessionRuntime(scope relaypolicy.FriendCodeScope, limits relaySessi
 	if err != nil {
 		return nil, err
 	}
-	return &relaySessionRuntime{scope: scope, id: id, limits: limits, clock: clock, authorize: authorize,
+	return &relaySessionRuntime{store: store, scope: scope, id: id, limits: limits, clock: clock, authorize: authorize,
 		pending: make(map[string]relaySessionChallenge), active: make(map[[sha256.Size]byte]relaySessionEntry)}, nil
 }
 
@@ -162,8 +162,9 @@ func (runtime *relaySessionRuntime) nowLocked() time.Time {
 }
 
 func (runtime *relaySessionRuntime) stop() {
-	runtime.authorityEffects.Lock()
-	defer runtime.authorityEffects.Unlock()
+	fence := runtime.store.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	runtime.closed = true

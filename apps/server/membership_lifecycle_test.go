@@ -19,6 +19,11 @@ func TestMembershipLastAdministratorAndRoleMutations(t *testing.T) {
 	if err := s.leave(ctx, as.Token, strings.Repeat("2", 32)); err == nil {
 		t.Fatal("last administrator left")
 	}
+	fence := s.relayEffectFence()
+	if !fence.TryLock() {
+		t.Fatal("failed leave retained the Relay authority lock after rollback")
+	}
+	fence.Unlock()
 	if err := s.changeRole(ctx, as.Token, ai.ProfileID, "member", strings.Repeat("3", 32)); err == nil {
 		t.Fatal("last administrator demoted")
 	}

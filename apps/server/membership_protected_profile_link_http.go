@@ -132,8 +132,13 @@ func (p *protectedRuntime) commitProfileLinkHTTP(w http.ResponseWriter, r *http.
 	} else {
 		draft.ResourceChange.ProfileUnlink.ServerKey = b64.EncodeToString(key)
 	}
-	proof, err := access.NewStoreWithClock(p.store.db, p.store.now).CommitProfileLinking(r.Context(), p.resolveSession(memberBearer(r)),
-		draft, p.verifyProfileLinkIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft, syncProfileLinkSessions)
+	proof, err := func() (access.PolicyProof, error) {
+		fence := p.store.relayEffectFence()
+		fence.Lock()
+		defer fence.Unlock()
+		return access.NewStoreWithClock(p.store.db, p.store.now).CommitProfileLinking(r.Context(), p.resolveSession(memberBearer(r)),
+			draft, p.verifyProfileLinkIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft, syncProfileLinkSessions)
+	}()
 	if err != nil {
 		protectedPolicyFail(w, err)
 		return

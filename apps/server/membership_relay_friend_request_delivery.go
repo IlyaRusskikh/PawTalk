@@ -82,7 +82,7 @@ func (gate *relayAuthorityGate) dispatchFriendRequest(ctx context.Context, broke
 }
 
 // One per dispatch. The final writer reads this observation only while the
-// operation holds authorityEffects, including throughout the transport call.
+// operation holds the room authority fence, including throughout the transport call.
 type relayFriendRequestDelivery struct {
 	gate        *relayAuthorityGate
 	target      relaypolicy.FriendRequestDeliveryTarget
@@ -120,14 +120,15 @@ func (delivery *relayFriendRequestDelivery) HoldDelivery(ctx context.Context, sc
 	if scope != gate.authority.scope || target != delivery.target {
 		return nil, nil, relaypolicy.ErrFriendRequestDeliveryDenied
 	}
-	gate.runtime.authorityEffects.Lock()
+	fence := gate.runtime.store.relayEffectFence()
+	fence.Lock()
 	if err := ctx.Err(); err != nil {
-		gate.runtime.authorityEffects.Unlock()
+		fence.Unlock()
 		return nil, nil, err
 	}
 	_, observation, err := gate.observeCurrent(ctx)
 	if err != nil {
-		gate.runtime.authorityEffects.Unlock()
+		fence.Unlock()
 		return nil, nil, err
 	}
 	delivery.observation = &observation
@@ -135,6 +136,6 @@ func (delivery *relayFriendRequestDelivery) HoldDelivery(ctx context.Context, sc
 	return bounded, func() {
 		cancel()
 		delivery.observation = nil
-		gate.runtime.authorityEffects.Unlock()
+		fence.Unlock()
 	}, nil
 }

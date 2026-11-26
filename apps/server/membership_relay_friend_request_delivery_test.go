@@ -167,9 +167,17 @@ func TestRelayFriendRequestDispatchUsesHostRosterAndPinnedTLS(t *testing.T) {
 			signRelaySessionTestChallenge(t, challenge, fixture.key), binding, nil)
 	}
 	accepted := token(client)
+	view := fixture.store.protectedStoreView("fixture-binding")
 	doNotSend := func(context.Context, io.Writer, []byte, time.Time) error {
 		t.Fatal("denied request reached the transport")
 		return nil
+	}
+	unrelatedStore := newRelaySessionTestFixture(t).store
+	foreignGate := *gate
+	foreignGate.authority.db = unrelatedStore.db
+	if err := foreignGate.dispatchFriendRequest(ctx, broker, server, accepted, envelope.RequesterID,
+		envelope.RequestID, time.Time{}, doNotSend); !errors.Is(err, errRelayHostObservationDenied) || broker.gets != 0 {
+		t.Fatalf("a different SQLite writer was allowed to read the broker: %v (%d reads)", err, broker.gets)
 	}
 	if err := gate.dispatchFriendRequest(ctx, broker, otherServer, accepted, envelope.RequesterID,
 		envelope.RequestID, time.Time{}, doNotSend); !errors.Is(err, errRelaySessionDenied) || broker.gets != 0 {
@@ -194,9 +202,9 @@ func TestRelayFriendRequestDispatchUsesHostRosterAndPinnedTLS(t *testing.T) {
 	}
 	err = gate.dispatchFriendRequest(ctx, broker, server, accepted, envelope.RequesterID, envelope.RequestID, priorDeadline,
 		func(sendCtx context.Context, writer io.Writer, ciphertext []byte, expiresAt time.Time) error {
-			if runtime.authorityEffects.TryLock() {
-				runtime.authorityEffects.Unlock()
-				t.Fatal("handoff lost the authority fence")
+			if view.relayEffectFence().TryLock() {
+				view.relayEffectFence().Unlock()
+				t.Fatal("handoff lost the fence shared with the protected Community view")
 			}
 			if fixture.store.db.Stats().InUse != 0 || !expiresAt.Equal(broker.record.ExpiresAt) {
 				t.Fatal("handoff holds a SQLite writer or changed the durable expiry")

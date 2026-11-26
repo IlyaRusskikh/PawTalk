@@ -21,7 +21,13 @@ func TestMembershipModerationRequestsScopedMediaRemoval(t *testing.T) {
 	var mu sync.Mutex
 	calls := []string{}
 	rooms := []string{}
+	fence := s.relayEffectFence()
 	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fence.TryLock() {
+			fence.Unlock()
+		} else {
+			t.Error("Community media removal ran under the Relay authority lock")
+		}
 		var body map[string]string
 		json.NewDecoder(r.Body).Decode(&body)
 		parts := strings.Split(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), ".")

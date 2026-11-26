@@ -335,6 +335,7 @@ func (s *membershipStore) approveLink(ctx context.Context, proof membershipProof
 	return result, tx.Commit()
 }
 
+// Caller holds the Relay authority fence from before opening tx through its close.
 func (s *membershipStore) mergeLinkTx(ctx context.Context, tx *sql.Tx, v memberLink) error {
 	var targetState string
 	if err := tx.QueryRowContext(ctx, "SELECT state FROM memberships WHERE profile_id=?", v.TargetProfileID).Scan(&targetState); err != nil {
@@ -442,6 +443,9 @@ func (s *membershipStore) mergeLinkTx(ctx context.Context, tx *sql.Tx, v memberL
 
 func (s *membershipStore) acceptLink(ctx context.Context, proof membershipProof, method, uri string, raw []byte, linkID, signature string) (memberLink, error) {
 	var result memberLink
+	fence := s.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return result, err

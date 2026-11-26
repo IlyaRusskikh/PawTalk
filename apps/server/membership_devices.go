@@ -75,6 +75,9 @@ func (s *membershipStore) unlinkDevice(ctx context.Context, proof membershipProo
 	if !validHexID(targetDevice, 64) || !validHexID(requestID, 32) {
 		return memberError(400, "INVALID_DEVICE")
 	}
+	fence := s.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

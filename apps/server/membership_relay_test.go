@@ -64,9 +64,29 @@ func TestMembershipBanRevokesRelayGrantBasesForLinkedMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := store.ban(ctx, admin.Token, root.ProfileID, strings.Repeat("b", 32), nil, "Synthetic test"); err != nil {
+	fence := store.relayEffectFence()
+	clock := store.now
+	reads := 0
+	store.now = func() time.Time {
+		reads++
+		if fence.TryLock() {
+			fence.Unlock()
+			t.Error("Community ban read the transaction clock without the Relay authority lock")
+		}
+		return clock()
+	}
+	err = store.ban(ctx, admin.Token, root.ProfileID, strings.Repeat("b", 32), nil, "Synthetic test")
+	store.now = clock
+	if err != nil {
 		t.Fatal(err)
 	}
+	if reads == 0 {
+		t.Fatal("Community ban did not exercise the fenced transaction")
+	}
+	if !fence.TryLock() {
+		t.Fatal("Community ban retained the Relay authority lock after commit")
+	}
+	fence.Unlock()
 	afterBan, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)

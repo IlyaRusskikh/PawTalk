@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,19 @@ import (
 func TestProtectedProfileLinkHTTP(t *testing.T) {
 	ctx := context.Background()
 	store := testMembershipStore(t)
+	var watchAuthorityBarrier, observedAuthorityBarrier atomic.Bool
+	fence := store.relayEffectFence()
+	now := store.now
+	store.now = func() time.Time {
+		if watchAuthorityBarrier.Load() {
+			if fence.TryLock() {
+				fence.Unlock()
+			} else {
+				observedAuthorityBarrier.Store(true)
+			}
+		}
+		return now()
+	}
 	primaryChannel, secondaryChannel := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	policy, initial, owner, primary := protectedTestStateWith(t, store, func(state *access.State) {
 		state.Roles["reader"] = access.Role{Grants: []string{access.ChannelView}}
@@ -88,6 +102,21 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 			if err := json.Unmarshal(raw, output); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	callSerialized := func(path, token string, input, output any) {
+		t.Helper()
+		observedAuthorityBarrier.Store(false)
+		watchAuthorityBarrier.Store(true)
+		call(http.MethodPost, path, token, input, http.StatusOK, "", output)
+		watchAuthorityBarrier.Store(false)
+		if !observedAuthorityBarrier.Load() {
+			t.Errorf("%s did not hold the Relay authority barrier during the Community transaction", path)
+		}
+		if !fence.TryLock() {
+			t.Errorf("%s retained the Relay authority barrier after the response", path)
+		} else {
+			fence.Unlock()
 		}
 	}
 	signFrame := func(key ed25519.PrivateKey, fields ...string) string {
@@ -220,7 +249,7 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 		Digest      string `json:"digest"`
 	}
 	var originalLink, repeatedLink linkReceipt
-	call(http.MethodPost, "/profiles/link/apply", primarySession.Token, request, http.StatusOK, "", &originalLink)
+	callSerialized("/profiles/link/apply", primarySession.Token, request, &originalLink)
 	call(http.MethodPost, "/profiles/link/apply", primarySession.Token, request, http.StatusOK, "", &repeatedLink)
 	if originalLink.OperationID != request.OperationID || originalLink.Revision != preview.PolicyRevision+1 || originalLink != repeatedLink {
 		t.Fatal("exact profile-link retry did not return the original receipt")
@@ -253,7 +282,7 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	call(http.MethodPost, "/profiles/unlink/apply", primarySession.Token, unlink, http.StatusForbidden, "INVALID_PROFILE_LINK_PROOF", nil)
 	assertChannel(linked, primaryChannel)
 	unlink.Proof = signFrame(newTestMemberSigner(2).device, unlinkFrame...)
-	call(http.MethodPost, "/profiles/unlink/apply", primarySession.Token, unlink, http.StatusOK, "", nil)
+	callSerialized("/profiles/unlink/apply", primarySession.Token, unlink, nil)
 	call(http.MethodGet, "/devices/self", linked.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
 	assertDevices(primarySession, primarySession.DeviceID)
 	call(http.MethodGet, "/state", linked.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
@@ -287,7 +316,7 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 		ExpiresAt: store.now().Add(time.Hour).UnixMilli()}
 	ban.Signature = signFrame(newTestMemberSigner(1).device, "pawtalk-protected-member-moderation-v1", serverID, runtime.cutoverDigest,
 		ban.ProfileID, ban.DeviceID, ban.OperationID, ban.PolicyHead, access.BanPolicyMember, ban.Target, ban.Reason, strconv.FormatInt(ban.ExpiresAt, 10))
-	call(http.MethodPost, "/moderation/member/ban", ownerSession.Token, ban, http.StatusOK, "", nil)
+	callSerialized("/moderation/member/ban", ownerSession.Token, ban, nil)
 	for _, session := range []protectedSessionReceipt{primarySession, linked} {
 		call(http.MethodGet, "/state", session.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
 	}

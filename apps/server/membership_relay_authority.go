@@ -268,7 +268,7 @@ func (authority relayAuthorityDatabase) commitPrepared(ctx context.Context, pred
 
 func (authority relayAuthorityDatabase) verifyHost(ctx context.Context, tx *sql.Tx, runtime *relaySessionRuntime,
 	project string, observation verifiedRelayHostObservation) error {
-	if runtime == nil || runtime.scope != authority.scope {
+	if runtime == nil || runtime.store == nil || runtime.store.db != authority.db || runtime.scope != authority.scope {
 		return errRelayServerAuthorityMismatch
 	}
 	head, err := authority.current(ctx, tx)

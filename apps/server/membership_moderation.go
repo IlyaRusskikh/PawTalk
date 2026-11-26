@@ -91,6 +91,9 @@ func (s *membershipStore) kick(ctx context.Context, token, target, requestID str
 	if !validHexID(target, 64) {
 		return memberError(400, "INVALID_PROFILE")
 	}
+	fence := s.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	return s.mutate(ctx, token, requestID, "member.kick", "member.kick", []byte(target), func(tx *sql.Tx, access memberAccess) error {
 		root, err := resolvedProfileTx(ctx, tx, target)
 		if err != nil {
@@ -117,6 +120,9 @@ func (s *membershipStore) ban(ctx context.Context, token, target, requestID stri
 		Expires *int64
 		Reason  string
 	}{target, expires, reason})
+	fence := s.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	return s.mutate(ctx, token, requestID, "member.ban", "member.ban", payload, func(tx *sql.Tx, access memberAccess) error {
 		root, err := resolvedProfileTx(ctx, tx, target)
 		if err != nil {

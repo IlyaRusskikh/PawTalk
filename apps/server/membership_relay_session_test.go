@@ -80,7 +80,7 @@ func (fixture *relaySessionTestFixture) runtime(t *testing.T, authorize authoriz
 	if authorize == nil {
 		authorize = fixture.authorize
 	}
-	runtime, err := newRelaySessionRuntime(fixture.scope, fixture.limits, func() time.Time { return fixture.now }, authorize)
+	runtime, err := newRelaySessionRuntime(fixture.store, fixture.scope, fixture.limits, func() time.Time { return fixture.now }, authorize)
 	if err != nil {
 		t.Fatal(err)
 	}

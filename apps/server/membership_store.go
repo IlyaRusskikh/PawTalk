@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -35,6 +36,25 @@ type membershipStore struct {
 	now              func() time.Time
 	maxBytes         int64
 	protectedBinding string
+
+	relayAuthorityEffects sync.Mutex
+	sharedRelayEffects    *sync.Mutex
+}
+
+// The protected runtime can use a separate view of the same SQL writer.
+// Keep its authority-changing transactions ordered with the same handoff.
+func (s *membershipStore) relayEffectFence() *sync.Mutex {
+	if s.sharedRelayEffects != nil {
+		return s.sharedRelayEffects
+	}
+	return &s.relayAuthorityEffects
+}
+
+func (s *membershipStore) protectedStoreView(binding string) *membershipStore {
+	return &membershipStore{
+		db: s.db, now: s.now, maxBytes: s.maxBytes, protectedBinding: binding,
+		sharedRelayEffects: s.relayEffectFence(),
+	}
 }
 
 func randomHex(size int) (string, error) {

@@ -117,6 +117,7 @@ func (s *membershipStore) changeRole(ctx context.Context, token, target, role, r
 	})
 }
 
+// Caller holds the Relay authority fence from before opening tx through its close.
 func (s *membershipStore) endGroupTx(ctx context.Context, tx *sql.Tx, root, state string) error {
 	departure := s.now()
 	now := departure.UnixMilli()
@@ -140,6 +141,9 @@ func (s *membershipStore) endGroupTx(ctx context.Context, tx *sql.Tx, root, stat
 }
 
 func (s *membershipStore) leave(ctx context.Context, token, requestID string) error {
+	fence := s.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	return s.mutate(ctx, token, requestID, "member.leave", "", nil, func(tx *sql.Tx, access memberAccess) error {
 		if err := s.protectLastAdminTx(ctx, tx, access.EffectiveProfileID); err != nil {
 			return err

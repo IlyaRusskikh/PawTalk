@@ -101,7 +101,8 @@ type relayAuthorityGate struct {
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
 	var head relayHostAuthorityHead
 	var observation verifiedRelayHostObservation
-	if gate.runtime.authorityUncertain || gate.runtime.scope != gate.authority.scope || !gate.authority.valid() {
+	if gate.runtime.authorityUncertain || gate.runtime.store.db != gate.authority.db ||
+		gate.runtime.scope != gate.authority.scope || !gate.authority.valid() {
 		return head, observation, errRelayHostObservationDenied
 	}
 	err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -136,8 +137,9 @@ func (gate *relayAuthorityGate) withCurrent(ctx context.Context, work relayAutho
 	if work == nil || gate.runtime == nil {
 		return errRelayHostObservationDenied
 	}
-	gate.runtime.authorityEffects.Lock()
-	defer gate.runtime.authorityEffects.Unlock()
+	fence := gate.runtime.store.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	_, observation, err := gate.observeCurrent(ctx)
 	if err != nil {
 		return err
@@ -158,8 +160,9 @@ func (gate *relayAuthorityGate) change(ctx context.Context, operation string, mu
 	if gate.runtime == nil {
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
 	}
-	gate.runtime.authorityEffects.Lock()
-	defer gate.runtime.authorityEffects.Unlock()
+	fence := gate.runtime.store.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
 	predecessor, observation, err := gate.observeCurrent(ctx)
 	if err != nil {
 		return relayHostAuthorityHead{}, err
