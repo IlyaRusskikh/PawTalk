@@ -181,13 +181,8 @@ func (lease *relayPayloadLease) retireGeneration(previous, next relaypolicy.Frie
 	if lease.liveScope != "" {
 		return errRelayPayloadBusy
 	}
-	// A target with any previous filesystem state cannot be the new pristine
-	// generation. A failed attempt must not change the old generation.
-	if _, err := lease.root.Lstat(newName); !errors.Is(err, os.ErrNotExist) {
-		if err != nil {
-			return err
-		}
-		return errRelayPayloadUnavailable
+	if err := lease.verifyPristineTarget(newName); err != nil {
+		return err
 	}
 	generation, err := lease.openScopeRoot(oldName)
 	if err != nil {
@@ -208,6 +203,49 @@ func (lease *relayPayloadLease) retireGeneration(previous, next relaypolicy.Frie
 	}
 	// Also re-sync an observed retirement after a lost acknowledgement.
 	return syncRelayPayloadDir(generation, ".")
+}
+
+// A reset already committed in SQLite must still find the previous filesystem
+// retirement. An interrupted retry must not re-retire restored active data.
+func (lease *relayPayloadLease) verifyRetiredGeneration(previous, next relaypolicy.FriendCodeScope) error {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	oldName, oldErr := relayPayloadScopeName(previous)
+	newName, newErr := relayPayloadScopeName(next)
+	if oldErr != nil || newErr != nil || previous.GenerationID == next.GenerationID || lease.root == nil {
+		return errRelayPayloadUnavailable
+	}
+	if lease.liveScope != "" {
+		return errRelayPayloadBusy
+	}
+	if err := lease.verifyPristineTarget(newName); err != nil {
+		return err
+	}
+	generation, err := openRelayPayloadRoot(lease.root, oldName)
+	if err != nil {
+		return err
+	}
+	defer generation.Close()
+	active, retired, err := relayPayloadScopeState(generation)
+	if err != nil {
+		return err
+	}
+	if active || !retired {
+		return errRelayPayloadUnavailable
+	}
+	return syncRelayPayloadDir(generation, ".")
+}
+
+func (lease *relayPayloadLease) verifyPristineTarget(name string) error {
+	// Any existing entry, including an empty directory or a symlink, makes
+	// the proposed new namespace ineligible for this reset.
+	if _, err := lease.root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		return errRelayPayloadUnavailable
+	}
+	return nil
 }
 
 func (lease *relayPayloadLease) openScopeRoot(name string) (*os.Root, error) {

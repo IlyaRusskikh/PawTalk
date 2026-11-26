@@ -210,6 +210,9 @@ func rebindRoom(state *serverState, ip string) error {
 }
 
 func standalone(args []string) error {
+	if len(args) == 1 && args[0] == "relay-reset-worker" {
+		return runStandaloneRelayResetWorker()
+	}
 	if len(args) > 0 && args[0] == "relay-genesis-plan" {
 		if len(args) != 4 {
 			return errRelayServerAuthorityMismatch

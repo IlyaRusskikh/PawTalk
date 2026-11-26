@@ -63,6 +63,13 @@ def reset_mac(secret, kind, request, *, protocol='reset'):
     return fixture_mac(secret, fields)
 
 
+def reset_worker_receipt(secret, operation, binding, nonce, previous_relay_id, previous_generation, head):
+    fields = (f'pawtalk-relay-reset-{operation}-v1', binding['project'], binding['relayId'], binding['generation'],
+              binding['runtimeId'], nonce, previous_relay_id, previous_generation,
+              str(head['revision']), head['operation'], head['digest'])
+    return {'operation': operation, 'mac': fixture_mac(secret, fields)}
+
+
 def fixture_mac(secret, fields):
     encoded = [field.encode('utf-8') for field in fields]
     frame = b''.join(struct.pack('>I', len(field)) + field for field in encoded)
@@ -1357,6 +1364,99 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'Invalid Relay reset intent'):
                         self.authority.reset_runtime(binding, request, secret, 1000)
                 self.assertEqual(json.loads(self.authority.path.read_text()), original)
+
+    def reset_pipe_fixture(self, nonce='0' * 64):
+        now = time.time_ns() // 1_000_000
+        binding, authorize, secret = self.reset_request('authorize', issuedAtMs=now, expiresAtMs=now + 5000)
+        _, finalize, _ = self.reset_request('finalize', issuedAtMs=now, expiresAtMs=now + 5000)
+        _, observe, _ = self.observation_request(authorize['head'], issuedAtMs=now, expiresAtMs=now + 5000, **binding)
+        fixed = (binding, authorize['previousRelayId'], authorize['previousGeneration'], authorize['head'], secret, nonce)
+        isolated = reset_worker_receipt(secret, 'isolated', binding, nonce, *fixed[1:4])
+        complete = reset_worker_receipt(secret, 'complete', binding, nonce, *fixed[1:4])
+        requests = {'authorize': {'operation': 'reset', 'request': authorize},
+                    'finalize': {'operation': 'reset', 'request': finalize},
+                    'observe': {'operation': 'observe', 'request': observe}}
+        return fixed, isolated, complete, requests
+
+    def drive_reset_pipe_fixture(self, fixed, frames, responses):
+        def read():
+            with controller.lock(self.authority.lock_file, timeout=0):
+                return next(frames, None)
+
+        def write(frame):
+            with controller.lock(self.authority.lock_file, timeout=0):
+                responses.append(frame)
+
+        with self.authority.reset_runtime_lease():
+            self.authority.drive_reset_worker(*fixed, read, write)
+
+    def test_reset_worker_pipe_validates_isolation_and_resolves_the_exact_clean_head(self):
+        self.quarantined_reset_fixture()
+        fixed, isolated, complete, requests = self.reset_pipe_fixture()
+        responses = []
+        frames = [isolated, requests['observe'], requests['authorize'], requests['finalize'], requests['observe'], complete]
+        self.drive_reset_pipe_fixture(fixed, iter(frames), responses)
+        self.assertEqual(responses, [
+            {'ready': True}, {'denied': True},
+            {'mac': reset_mac(fixed[4], 'response', requests['authorize']['request'])},
+            {'mac': reset_mac(fixed[4], 'response', requests['finalize']['request'])},
+            {'mac': observation_mac(fixed[4], 'response', requests['observe']['request'])},
+        ])
+        self.assertEqual(self.authority.snapshot(fixed[0]['project'], fixed[0]['generation']),
+                         {'relayId': fixed[0]['relayId'], 'generation': fixed[0]['generation'],
+                          'committed': fixed[3], 'pending': None})
+
+        fixed, isolated, complete, requests = self.reset_pipe_fixture(nonce='1' * 64)
+        responses.clear()
+        with patch.object(self.authority, 'stage_reset', side_effect=AssertionError('clean restart must not restage')):
+            self.drive_reset_pipe_fixture(fixed, iter([isolated, requests['authorize'], requests['observe'], complete]), responses)
+        self.assertEqual(responses, [{'ready': True}, {'denied': True},
+                                      {'mac': observation_mac(fixed[4], 'response', requests['observe']['request'])}])
+
+    def test_reset_worker_pipe_rejects_unauthenticated_receipt_and_uncommitted_complete(self):
+        original = self.quarantined_reset_fixture()
+        fixed, isolated, complete, _requests = self.reset_pipe_fixture()
+        for forged in (None, dict(isolated, mac='a' * 64), dict(isolated, unexpected=True), complete):
+            responses = []
+            with self.subTest(forged=forged), self.assertRaisesRegex(ValueError, 'isolated receipt'):
+                self.drive_reset_pipe_fixture(fixed, iter([forged]), responses)
+            self.assertEqual(responses, [])
+            self.assertEqual(json.loads(self.authority.path.read_text()), original)
+
+        responses = []
+        # A signed worker claim cannot substitute for a missing durable finalization.
+        with self.assertRaises(ValueError):
+            self.drive_reset_pipe_fixture(fixed, iter([isolated, complete]), responses)
+        self.assertEqual(responses, [{'ready': True}])
+        self.assertEqual(json.loads(self.authority.path.read_text())['authority']['reset']['phase'], 'ready')
+        for forged in (dict(complete, mac=isolated['mac']), dict(complete, unexpected=True)):
+            with self.assertRaisesRegex(ValueError, 'complete receipt'):
+                self.drive_reset_pipe_fixture(fixed, iter([isolated, forged]), [])
+
+    def test_reset_worker_pipe_denies_other_target_and_limits_phases_and_trailing_data(self):
+        self.quarantined_reset_fixture()
+        fixed, isolated, complete, requests = self.reset_pipe_fixture()
+        with self.assertRaisesRegex(ValueError, 'exchange frame'):
+            self.drive_reset_pipe_fixture(fixed, iter([isolated, {'operation': 'genesis', 'request': {}}]), [])
+        with self.assertRaisesRegex(ValueError, 'exchange frame'):
+            self.drive_reset_pipe_fixture(fixed, iter([isolated]), [])
+        responses = []
+        with self.assertRaisesRegex(ValueError, 'exchange limit'):
+            self.drive_reset_pipe_fixture(fixed, iter([isolated] + [requests['observe']] * 5), responses)
+        self.assertEqual(responses, [{'ready': True}] + [{'denied': True}] * 4)
+
+        wrong = dict(requests['authorize']['request'], previousRelayId='7' * 64)
+        wrong['mac'] = reset_mac(fixed[4], 'request', wrong)
+        responses.clear()
+        with patch.object(self.authority, 'reset_runtime', side_effect=AssertionError('other prior scope reached reset')):
+            with self.assertRaisesRegex(ValueError, 'exchange frame'):
+                self.drive_reset_pipe_fixture(fixed, iter([isolated, {'operation': 'reset', 'request': wrong}]), responses)
+        self.assertEqual(responses, [{'ready': True}, {'denied': True}])
+        self.assertEqual(json.loads(self.authority.path.read_text())['authority']['reset']['phase'], 'ready')
+
+        self.drive_reset_pipe_fixture(fixed, iter([isolated, requests['authorize'], requests['finalize'], complete]), [])
+        with self.assertRaisesRegex(ValueError, 'Trailing Relay reset worker frame'):
+            self.drive_reset_pipe_fixture(fixed, iter([isolated, complete, requests['observe']]), [])
 
     def test_provision_denies_unknown_artifact_or_missing_anchor_after_activation(self):
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):

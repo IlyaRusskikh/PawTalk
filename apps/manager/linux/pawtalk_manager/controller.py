@@ -42,6 +42,9 @@ _GENESIS_REQUEST_DOMAIN = 'pawtalk-relay-host-genesis-request-v1'
 _GENESIS_RESPONSE_DOMAIN = 'pawtalk-relay-host-genesis-response-v1'
 _RESET_REQUEST_DOMAIN = 'pawtalk-relay-host-reset-request-v1'
 _RESET_RESPONSE_DOMAIN = 'pawtalk-relay-host-reset-response-v1'
+_RESET_WORKER_ISOLATED_DOMAIN = 'pawtalk-relay-reset-isolated-v1'
+_RESET_WORKER_COMPLETE_DOMAIN = 'pawtalk-relay-reset-complete-v1'
+_RESET_WORKER_MAX_EXCHANGES = 4
 _BINDING_FIELDS = ('project', 'relayId', 'generation', 'runtimeId')
 _HOST_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'issuedAtMs', 'expiresAtMs', 'mac'}
 _OBSERVATION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'head'}
@@ -102,21 +105,29 @@ def _relay_host_mac(secret, domain, fields):
     return hmac.digest(secret, frame, 'sha256').hex()
 
 
-def _relay_host_request_context(binding, request, secret, now_ms, request_fields, kind):
+def _relay_host_binding_scope(binding, kind):
     if (type(binding) is not dict or binding.keys() != set(_BINDING_FIELDS)
             or not _relay_observation_matches(binding['project'], r'pawtalk-[a-f0-9]{12}')
             or not _relay_observation_matches(binding['relayId'], r'[a-f0-9]{64}')
             or not _relay_observation_matches(binding['generation'], r'[a-f0-9]{64}')
             or not _relay_observation_matches(binding['runtimeId'], r'[a-f0-9]{32}')):
         raise ValueError(f'Invalid Relay {kind} host binding')
-    scope = tuple(binding[key] for key in _BINDING_FIELDS)
+    return tuple(binding[key] for key in _BINDING_FIELDS)
+
+
+def _require_relay_host_secret(secret, kind):
+    if type(secret) is not bytes or len(secret) != 32 or secret == bytes(32):
+        raise ValueError(f'Invalid Relay {kind} credential')
+
+
+def _relay_host_request_context(binding, request, secret, now_ms, request_fields, kind):
+    scope = _relay_host_binding_scope(binding, kind)
     if (type(request) is not dict or request.keys() != request_fields
             or tuple(request[key] for key in _BINDING_FIELDS) != scope
             or not _relay_observation_matches(request['nonce'], r'[a-f0-9]{64}')
             or not _relay_observation_matches(request['mac'], r'[a-f0-9]{64}')):
         raise ValueError(f'Invalid Relay {kind} request')
-    if type(secret) is not bytes or len(secret) != 32 or secret == bytes(32):
-        raise ValueError(f'Invalid Relay {kind} credential')
+    _require_relay_host_secret(secret, kind)
     issued, expires = request['issuedAtMs'], request['expiresAtMs']
     if (not all(_relay_observation_integer(value) for value in (now_ms, issued, expires))
             or not issued <= now_ms < expires or not 1 <= expires - issued <= 5000):
@@ -173,6 +184,13 @@ def _verify_relay_reset_request(binding, request, secret, now_ms):
               head['operation'], head['digest'], str(issued), str(expires))
     _require_relay_host_mac(secret, _RESET_REQUEST_DOMAIN, fields, request['mac'], 'reset')
     return scope, action, previous_relay_id, previous_generation, head, fields, expires - now_ms
+
+
+def _require_reset_worker_receipt(frame, operation, secret, domain, fields):
+    if (type(frame) is not dict or frame.keys() != {'operation', 'mac'} or frame['operation'] != operation
+            or not _relay_observation_matches(frame['mac'], r'[a-f0-9]{64}')
+            or not hmac.compare_digest(frame['mac'], _relay_host_mac(secret, domain, fields))):
+        raise ValueError(f'Invalid Relay reset worker {operation} receipt')
 
 
 def _remaining_relay_host_window(deadline, kind):
@@ -496,6 +514,61 @@ class RelayRecoveryAuthority:
                 _require_live()
             _remaining_relay_host_window(deadline, 'reset')
             return {'mac': mac}
+
+    def drive_reset_worker(self, binding, previous_relay_id, previous_generation, head, secret, nonce, read_frame, write_frame):
+        """Drive a bounded private pipe; caller holds reset lease and has stopped the old runtime.
+
+        The callbacks decode/encode a single bounded frame, with None for clean
+        EOF. The caller must also check the worker's exit status.
+        """
+        self._require_admin()
+        scope = _relay_host_binding_scope(binding, 'reset worker')
+        binding = dict(zip(_BINDING_FIELDS, scope))
+        project, relay_id, generation, _ = scope
+        _require_relay_host_secret(secret, 'reset worker')
+        if (any(not _relay_observation_matches(value, r'[a-f0-9]{64}')
+                for value in (previous_relay_id, previous_generation, nonce)) or previous_generation == generation):
+            raise ValueError('Invalid Relay reset worker scope or nonce')
+        head = _relay_reset_head(head)
+        fields = (*scope, nonce, previous_relay_id, previous_generation, str(head['revision']), head['operation'], head['digest'])
+        _require_reset_worker_receipt(read_frame(), 'isolated', secret, _RESET_WORKER_ISOLATED_DOMAIN, fields)
+
+        try:
+            self._confirm_reset_worker_head(project, relay_id, generation, head)
+        except ValueError:
+            self.stage_reset(project, previous_relay_id, previous_generation, relay_id, generation, head, lambda: None)
+        write_frame({'ready': True})
+
+        for exchanges in range(_RESET_WORKER_MAX_EXCHANGES + 1):
+            frame = read_frame()
+            if type(frame) is dict and frame.get('operation') == 'complete':
+                _require_reset_worker_receipt(frame, 'complete', secret, _RESET_WORKER_COMPLETE_DOMAIN, fields)
+                if read_frame() is not None:
+                    raise ValueError('Trailing Relay reset worker frame')
+                self._confirm_reset_worker_head(project, relay_id, generation, head)
+                return
+            if exchanges == _RESET_WORKER_MAX_EXCHANGES:
+                raise ValueError('Relay reset worker exchange limit exceeded')
+            if (type(frame) is not dict or frame.keys() != {'operation', 'request'}
+                    or frame['operation'] not in ('reset', 'observe') or type(frame['request']) is not dict):
+                raise ValueError('Invalid Relay reset worker exchange frame')
+            operation, request = frame['operation'], frame['request']
+            try:
+                if request.get('head') != head or (operation == 'reset' and
+                        (request.get('previousRelayId'), request.get('previousGeneration')) != (previous_relay_id, previous_generation)):
+                    raise ValueError('Relay reset worker request does not match the staged reset')
+                handler = self.reset_runtime if operation == 'reset' else self.observe_runtime
+                response = handler(binding, request, secret, time.time_ns() // 1_000_000)
+            except (OSError, ValueError):
+                response = {'denied': True}
+            write_frame(response)
+
+    def _confirm_reset_worker_head(self, project, relay_id, generation, head):
+        with lock(self.lock_file, timeout=5):
+            authority = self._read(project, generation, require_artifact=True, relay_id=relay_id)['authority']
+            if (authority.get('relayId') != relay_id or authority['committed'] != head
+                    or authority['pending'] is not None or authority.get('genesisAvailable') is True):
+                raise ValueError('Relay reset worker head is not committed and clean')
 
     def serve_runtime_connection(self, connection, binding, secret, expected_peer, *, _process=None):
         """Own and close one accepted Linux Unix stream; denial writes no frame."""
