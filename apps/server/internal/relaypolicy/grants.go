@@ -122,7 +122,9 @@ const activeGrants = `WITH RECURSIVE active_grants (
 	SELECT g.grant_id, g.profile_id, g.source, g.parent_grant_id, g.issued_at_ms, g.expires_at_ms, g.delegation_depth
 	FROM relay_admission_grants g
 	LEFT JOIN relay_membership_revocations r ON r.incarnation = g.membership_incarnation
+	LEFT JOIN relay_community_memberships m ON m.incarnation=g.membership_incarnation AND m.relay_profile_id=g.profile_id
 	WHERE g.parent_grant_id IS NULL AND r.incarnation IS NULL
+	  AND (g.membership_incarnation IS NULL OR (m.incarnation IS NOT NULL AND m.ended_at_ms IS NULL))
 	  AND g.revoked_at_ms IS NULL AND g.issued_at_ms <= :now_ms AND g.expires_at_ms > :now_ms
 	  AND g.delegation_depth <= :max_depth
 	UNION ALL
@@ -188,7 +190,9 @@ const grantLineageEnd = `
 	SELECT a.base_grant_id, a.base_source
 	FROM ancestors a
 	LEFT JOIN relay_membership_revocations r ON r.incarnation = a.membership_incarnation
+	LEFT JOIN relay_community_memberships m ON m.incarnation=a.membership_incarnation AND m.relay_profile_id=a.profile_id
 	WHERE a.parent_grant_id IS NULL AND r.incarnation IS NULL
+	  AND (a.membership_incarnation IS NULL OR (m.incarnation IS NOT NULL AND m.ended_at_ms IS NULL))
 )`
 
 const profileTierQuery = grantLineageStart + `g.profile_id = :profile` + grantLineageEnd + `
@@ -241,10 +245,16 @@ func checkDelegation(ctx context.Context, tx *sql.Tx, nowMS int64, request Grant
 	return nil
 }
 
-// IssueGrant validates and reserves admission in the caller's serialized
-// writer transaction. The caller authorizes operator issuance, membership and
-// runtime policy in that same transaction.
+// IssueGrant reserves operator or delegated admission in the caller's writer
+// transaction. The caller verifies the issuer and runtime policy.
 func IssueGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacity Capacity, request GrantRequest) error {
+	if request.Source == MembershipGrant {
+		return ErrInvalidGrant
+	}
+	return issueGrant(ctx, tx, now, capacity, request)
+}
+
+func issueGrant(ctx context.Context, tx *sql.Tx, now time.Time, capacity Capacity, request GrantRequest) error {
 	nowMS := now.UnixMilli()
 	if !request.valid(nowMS) {
 		return ErrInvalidGrant
@@ -318,6 +328,10 @@ func Revoke(ctx context.Context, tx *sql.Tx, now time.Time, request Revocation) 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO relay_membership_revocations (incarnation, revoked_at_ms) VALUES (?, ?)
 			ON CONFLICT(incarnation) DO NOTHING`, key, nowMS); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE relay_community_memberships SET ended_at_ms=?
+			WHERE incarnation=? AND ended_at_ms IS NULL`, nowMS, key); err != nil {
 			return err
 		}
 	} else {

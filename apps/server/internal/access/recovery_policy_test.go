@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func TestRecoveryEnrollmentTransactions(t *testing.T) {
@@ -264,6 +266,22 @@ func TestRecoveryEnrollmentTransactions(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE protected_runtime_sessions(device_id TEXT)"); err != nil {
 		t.Fatal(err)
 	}
+	relayTx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relayTx.Rollback()
+	if err := relaypolicy.EnsureSchema(ctx, relayTx); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, now, relaypolicy.Capacity{TotalProfiles: 2}, 3, profile,
+		relaypolicy.GrantRequest{ID: "relay-grant", ProfileID: "relay-profile", Source: relaypolicy.MembershipGrant,
+			MembershipIncarnation: "relay-incarnation", ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := relayTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	ban := PolicyDraft{Action: BanPolicyMember, OperationID: strings.Repeat("b", 32), PreviousDigest: next.Digest,
 		ResourceChange: &PolicyResourceChange{ID: profile, Departure: &MemberPolicyDeparture{
 			CutoverDigest: strings.Repeat("c", 64), Reason: "Fixture ban",
@@ -271,6 +289,11 @@ func TestRecoveryEnrollmentTransactions(t *testing.T) {
 	banned, err := store.CommitMemberDeparture(ctx, ownerActor, ban, resolveOwner, nil, verifyIntent, sign, verify)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var relayRevocations int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_membership_revocations
+		WHERE incarnation='relay-incarnation'`).Scan(&relayRevocations); err != nil || relayRevocations != 1 {
+		t.Fatalf("Community ban did not revoke the relay grant: %v, %d", err, relayRevocations)
 	}
 	state = applied()
 	if state.Members[profile].Active || state.RecoveryIdentities[profile].ID != "" ||

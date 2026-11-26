@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 type memberControlInput struct {
@@ -166,6 +168,11 @@ func (s *membershipStore) unlinkDevice(ctx context.Context, proof membershipProo
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO memberships(profile_id,state,joined_at) VALUES(?,?,?) ON CONFLICT(profile_id) DO UPDATE SET state=excluded.state,revision=revision+1", targetProfile, state, s.now().UnixMilli()); err != nil {
 		return err
+	}
+	if state != "active" {
+		if err = relaypolicy.RevokeCommunityMemberships(ctx, tx, s.now(), 2, []string{targetProfile}); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO profile_controls(profile_id,primary_device_id) VALUES(?,?) ON CONFLICT(profile_id) DO UPDATE SET primary_device_id=excluded.primary_device_id,revision=revision+1", targetProfile, targetDevice); err != nil {
 		return err

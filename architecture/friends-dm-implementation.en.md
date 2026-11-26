@@ -35,3 +35,13 @@ DEC-01 adopts a separate Friends root. The Client core creates it only on explic
 The EAR-01 and EAR-02 replies were checked against the local code and upstream sources. DEC-06 and DEC-08 authorize isolated experiments. DEC-07 leaves fallback policy open until evidence is available. Production library and encrypted DB approval, atomic ratchet persistence, freshness, and restore gates remain open.
 
 Container integration used actual TLS sockets with simulated DNS in an isolated network. It verified checked-address fallback and pin rejection. The isolated JetStream also verified stable subject lookup after its duplicate window, with reuse after cleanup requiring PawTalk journal tombstones. Neither test covers external-network operation. The existing native Community suite stopped at a presence hover assertion before its voice branch. Separate real API 3 lifecycle and deafen/rejoin tests passed.
+
+### Community lifecycle and qualification
+
+API 2 and API 3 departures, disconnections that remove the membership basis, and Community profile links that retire an authority revoke the corresponding relay enrollment in the same SQLite transaction. A verified API 2 to API 3 cutover retires old Community-backed grants. Independent bases remain valid under DEC-03. A foreign key and live enrollment check prevent counting a grant with missing or inconsistent membership metadata. The signed dual-proof enrollment and restore quarantine still need implementation before a relay trust surface can be exposed.
+
+The roster checkpoint rejects observed rollback and commits a sticky quarantine on authenticated conflicts. The device directory, persistent checkpoint and freshness policy are still open. The guarded native identity fixture rejects directories with existing data.
+
+The isolated libsignal 0.108.7 package ran in Windows Electron 45.2.1. An actual protocol exchange with a test SQLite adapter demonstrated rollback and reuse of the same ciphertext, committed ratchet and prekey changes, and retained duplicate handling. Vodozemac 0.11.2 passed the Olm single-use and state restore tests in a Linux container. DEC-09 permits continuing libsignal qualification with a PawTalk-maintained adapter. Production dependency approval, the required vectors and combined encrypted-store verification remain open.
+
+SQLCipher CE 4.20.0 with OpenSSL 3.5.9 passed its Linux engine run for key rejection, Unicode FTS, database and WAL encryption checks, and process-restart consistency. This is environment-specific evidence. Windows Electron packaging, the protected DB key lifecycle, encrypted-file reconciliation and real ratchet persistence still require verification.

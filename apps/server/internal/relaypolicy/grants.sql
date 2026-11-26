@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS relay_admission_grants (
     expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
     delegation_depth INTEGER NOT NULL CHECK (delegation_depth >= 0),
     revoked_at_ms INTEGER CHECK (revoked_at_ms > 0),
+    FOREIGN KEY (membership_incarnation,profile_id)
+        REFERENCES relay_community_memberships(incarnation,relay_profile_id),
     CHECK (
         (source = 1 AND membership_incarnation IS NULL AND parent_grant_id IS NULL AND issuer_profile_id IS NULL)
         OR
@@ -28,5 +30,16 @@ CREATE INDEX IF NOT EXISTS relay_admission_grants_membership ON relay_admission_
     WHERE membership_incarnation IS NOT NULL;
 CREATE INDEX IF NOT EXISTS relay_admission_grants_root_expiry ON relay_admission_grants (expires_at_ms)
     WHERE parent_grant_id IS NULL AND revoked_at_ms IS NULL;
+
+CREATE TABLE IF NOT EXISTS relay_community_memberships (
+    incarnation TEXT PRIMARY KEY NOT NULL,
+    community_api INTEGER NOT NULL CHECK (community_api IN (2, 3)),
+    community_profile_id TEXT NOT NULL,
+    relay_profile_id TEXT NOT NULL,
+    ended_at_ms INTEGER CHECK (ended_at_ms > 0),
+    UNIQUE (incarnation,relay_profile_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS relay_community_memberships_profile
+    ON relay_community_memberships (community_api, community_profile_id) WHERE ended_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS relay_admission_grants_live_profile ON relay_admission_grants (profile_id, expires_at_ms)
     WHERE revoked_at_ms IS NULL;

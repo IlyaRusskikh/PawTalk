@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func validHexID(value string, size int) bool {
@@ -116,7 +118,8 @@ func (s *membershipStore) changeRole(ctx context.Context, token, target, role, r
 }
 
 func (s *membershipStore) endGroupTx(ctx context.Context, tx *sql.Tx, root, state string) error {
-	now := s.now().UnixMilli()
+	departure := s.now()
+	now := departure.UnixMilli()
 	if _, err := tx.ExecContext(ctx, "UPDATE profile_controls SET revision=revision+1 WHERE profile_id=?", root); err != nil {
 		return err
 	}
@@ -126,8 +129,14 @@ func (s *membershipStore) endGroupTx(ctx context.Context, tx *sql.Tx, root, stat
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND device_id IN(SELECT device_id FROM devices WHERE original_profile_id=? OR original_profile_id IN(SELECT source_profile_id FROM profile_bindings WHERE target_profile_id=?))`, now, root, root); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "DELETE FROM voice_slots WHERE profile_id=?", root)
-	return err
+	if _, err := tx.ExecContext(ctx, "DELETE FROM voice_slots WHERE profile_id=?", root); err != nil {
+		return err
+	}
+	profiles, err := groupProfilesTx(ctx, tx, root)
+	if err != nil {
+		return err
+	}
+	return relaypolicy.RevokeCommunityMemberships(ctx, tx, departure, 2, profiles)
 }
 
 func (s *membershipStore) leave(ctx context.Context, token, requestID string) error {

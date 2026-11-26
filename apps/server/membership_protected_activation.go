@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"pawtalk/server/internal/access"
+	"pawtalk/server/internal/relaypolicy"
 )
 
 const protectedDataSchemaVersion = 4
@@ -93,6 +94,9 @@ func activateProtectedRuntime(ctx context.Context, db *sql.DB, dir, archive stri
 		return protectedActivation{}, err
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", protectedDataSchemaVersion)); err != nil {
+		return protectedActivation{}, err
+	}
+	if err := relaypolicy.RetireCommunityProtocol(ctx, tx, store.now(), 2); err != nil {
 		return protectedActivation{}, err
 	}
 	if err := tx.Commit(); err != nil {

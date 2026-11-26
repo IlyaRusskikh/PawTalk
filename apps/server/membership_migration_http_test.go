@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"pawtalk/server/internal/access"
+	"pawtalk/server/internal/relaypolicy"
 )
 
 const migrationFixtureLegacySecret = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
@@ -702,9 +703,44 @@ func TestProtectedMigrationHistoryTLSClient(t *testing.T) {
 		status.CutoverApproval == nil || *status.CutoverApproval != cutover {
 		t.Fatalf("full disk invalidated the approved checkpoint: %+v, %v", status.CutoverApproval, err)
 	}
+	relayTx, err := writer.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relayTx.Rollback()
+	if err := relaypolicy.EnsureSchema(ctx, relayTx); err != nil {
+		t.Fatal(err)
+	}
+	relayNow := time.Now()
+	relayCapacity := relaypolicy.Capacity{TotalProfiles: 2}
+	relayGrant := relaypolicy.GrantRequest{ID: "relay-legacy-basis", ProfileID: "relay-profile",
+		Source: relaypolicy.MembershipGrant, MembershipIncarnation: "relay-legacy-incarnation", ExpiresAt: relayNow.Add(time.Hour)}
+	if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, relayNow, relayCapacity, 2, report.OwnerProfileID, relayGrant); err != nil {
+		t.Fatal(err)
+	}
+	relayGrant = relaypolicy.GrantRequest{ID: "relay-independent-basis", ProfileID: "relay-profile",
+		Source: relaypolicy.OperatorGrant, ExpiresAt: relayNow.Add(time.Hour)}
+	if err := relaypolicy.IssueGrant(ctx, relayTx, relayNow, relayCapacity, relayGrant); err != nil {
+		t.Fatal(err)
+	}
+	if err := relayTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	activation, err := activateStandaloneProtectedRuntime(ctx, dir, report.BackupArchiveSHA256)
 	if err != nil || activation.CutoverDigest != cutover.CutoverDigest {
 		t.Fatalf("runtime activation: %+v, %v", activation, err)
+	}
+	verifyRelayTx, err := writer.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verifyRelayTx.Rollback()
+	tier, tierErr := relaypolicy.TierAt(ctx, verifyRelayTx, time.Now(), "relay-profile")
+	if err := verifyRelayTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if tierErr != nil || tier != relaypolicy.ExternalAccess {
+		t.Fatalf("cutover did not retire only the Community basis: tier = %v, %v", tier, tierErr)
 	}
 	if _, err := openMembershipStore(filepath.Join(dir, membershipDatabaseFile)); err == nil {
 		t.Fatal("API 2 accepted the activated data")

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 type memberLink struct {
@@ -398,7 +400,8 @@ func (s *membershipStore) mergeLinkTx(ctx context.Context, tx *sql.Tx, v memberL
 	if _, err = tx.ExecContext(ctx, "DELETE FROM profile_bindings WHERE target_profile_id IN (?,?)", v.SourceProfileID, v.TargetProfileID); err != nil {
 		return err
 	}
-	now := s.now().UnixMilli()
+	mergeTime := s.now()
+	now := mergeTime.UnixMilli()
 	for _, profile := range append(source, target...) {
 		state := "linked"
 		if profile == v.ChosenProfileID {
@@ -424,6 +427,13 @@ func (s *membershipStore) mergeLinkTx(ctx context.Context, tx *sql.Tx, v memberL
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM voice_slots WHERE profile_id IN (?,?) AND profile_id<>?", v.SourceProfileID, v.TargetProfileID, v.ChosenProfileID); err != nil {
+		return err
+	}
+	retiredRelayProfiles := source
+	if v.ChosenProfileID == v.SourceProfileID {
+		retiredRelayProfiles = target
+	}
+	if err = relaypolicy.RevokeCommunityMemberships(ctx, tx, mergeTime, 2, retiredRelayProfiles); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE server_state SET revision=revision+1 WHERE id=1")

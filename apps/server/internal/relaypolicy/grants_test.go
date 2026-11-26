@@ -59,7 +59,12 @@ func grantTime() time.Time {
 func issueTestGrant(t *testing.T, db *sql.DB, now time.Time, capacity Capacity, request GrantRequest, want error) {
 	t.Helper()
 	ctx := t.Context()
-	err := grantTxn(ctx, db, func(tx *sql.Tx) error { return IssueGrant(ctx, tx, now, capacity, request) })
+	err := grantTxn(ctx, db, func(tx *sql.Tx) error {
+		if request.Source == MembershipGrant {
+			return IssueCommunityGrant(ctx, tx, now, capacity, 2, request.ProfileID, request)
+		}
+		return IssueGrant(ctx, tx, now, capacity, request)
+	})
 	if !errors.Is(err, want) {
 		t.Fatalf("issue %s = %v, want %v", request.ID, err, want)
 	}
@@ -449,4 +454,43 @@ func TestRelayGrantProfileLookupUsesIndex(t *testing.T) {
 	if !strings.Contains(plan, "SEARCH g USING INDEX relay_admission_grants_live_profile") {
 		t.Fatalf("profile lookup did not start from the live profile index:\n%s", plan)
 	}
+}
+
+func TestRelayGrantMembershipRequiresExactEnrollment(t *testing.T) {
+	db := newGrantTestDB(t)
+	ctx, now := t.Context(), grantTime()
+	capacity := Capacity{TotalProfiles: 3}
+	request := GrantRequest{ID: "member-basis", ProfileID: "bound-relay-profile", Source: MembershipGrant,
+		MembershipIncarnation: "enrollment", ExpiresAt: now.Add(time.Hour)}
+	if err := grantTxn(ctx, db, func(tx *sql.Tx) error {
+		return IssueGrant(ctx, tx, now, capacity, request)
+	}); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("unbound membership issuance: %v", err)
+	}
+	if err := grantTxn(ctx, db, func(tx *sql.Tx) error {
+		return IssueCommunityGrant(ctx, tx, now, capacity, 2, "community-profile", request)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	imposter := request
+	imposter.ID, imposter.ProfileID = "wrong-grant", "wrong-relay-profile"
+	if err := grantTxn(ctx, db, func(tx *sql.Tx) error {
+		return IssueCommunityGrant(ctx, tx, now, capacity, 2, "community-profile", imposter)
+	}); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("rebound membership enrollment: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "DELETE FROM relay_community_memberships WHERE incarnation='enrollment'"); err == nil {
+		t.Fatal("foreign key allowed a grant to lose its enrollment")
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Emulate inconsistent data imported by a writer with foreign keys off.
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF; DELETE FROM relay_community_memberships WHERE incarnation='enrollment'"); err != nil {
+		t.Fatal(err)
+	}
+	expectGrantTier(t, db, now, request.ProfileID, NoAccess)
+	expectGrantOccupancy(t, db, now, Occupancy{})
 }

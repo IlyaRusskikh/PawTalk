@@ -8,6 +8,8 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 const (
@@ -229,6 +231,10 @@ func (s *Store) CommitProfileLinking(ctx context.Context, resolve ResolveSession
 	if err := verifyIntent(ctx, tx, actor, input); err != nil {
 		return PolicyProof{}, err
 	}
+	retiredRelayProfiles := []string{input.ResourceChange.ID}
+	if input.Action == LinkPolicyProfiles {
+		retiredRelayProfiles = state.ProfileGroup(input.ResourceChange.ProfileLink.SecondaryProfileID)
+	}
 	input.TextProjectionVersion = head.Draft.TextProjectionVersion
 	if head.Draft.TextProjectionSeed != "" {
 		var seed [32]byte
@@ -249,6 +255,9 @@ func (s *Store) CommitProfileLinking(ctx context.Context, resolve ResolveSession
 		return PolicyProof{}, err
 	}
 	if err := syncRuntime(ctx, tx, actor, draft); err != nil {
+		return PolicyProof{}, err
+	}
+	if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, s.now(), 3, retiredRelayProfiles); err != nil {
 		return PolicyProof{}, err
 	}
 	if _, err := profileLinkingClaim(input.Action, input.ResourceChange, s.now().UnixMilli()); err != nil {

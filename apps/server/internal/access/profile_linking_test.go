@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func profileLinkFixture(t *testing.T) (State, Principal, Principal, Principal) {
@@ -245,16 +247,48 @@ func TestCommitProfileLinkingBindsBothConsentsAndRotatesOnUnlink(t *testing.T) {
 	if current, revision, err := store.Snapshot(ctx); err != nil || revision != 1 || len(current.ProfileBindings) != 0 {
 		t.Fatalf("failed linking survived rollback: revision=%d, err=%v", revision, err)
 	}
+	seedRelayMembership := func(who Principal, id, profile string) {
+		t.Helper()
+		relayTx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer relayTx.Rollback()
+		if err := relaypolicy.EnsureSchema(ctx, relayTx); err != nil {
+			t.Fatal(err)
+		}
+		if err := relaypolicy.IssueCommunityGrant(ctx, relayTx, now, relaypolicy.Capacity{TotalProfiles: 4}, 3, who.ProfileID,
+			relaypolicy.GrantRequest{ID: id, ProfileID: profile, Source: relaypolicy.MembershipGrant,
+				MembershipIncarnation: id, ExpiresAt: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := relayTx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRelayMembership := func(id string, revoked bool) {
+		t.Helper()
+		var actual bool
+		if err := db.QueryRowContext(ctx, `SELECT revoked_at_ms IS NOT NULL FROM relay_admission_grants
+			WHERE grant_id=?`, id).Scan(&actual); err != nil || actual != revoked {
+			t.Fatalf("relay grant %s revocation = %t, %v; want %t", id, actual, err, revoked)
+		}
+	}
+	seedRelayMembership(primary, "primary-relay", "relay-primary")
+	seedRelayMembership(secondary, "former-secondary-relay", "relay-secondary")
 	linked, err := store.CommitProfileLinking(ctx, resolve(primary), intent, verifyIntent, sign, verify, sync)
 	if err != nil || linked.Draft.Revision != 2 || linked.Draft.ResourceChange.ProfileLink.At != now.UnixMilli() {
 		t.Fatalf("commit link: %+v, %v", linked, err)
 	}
+	checkRelayMembership("primary-relay", false)
+	checkRelayMembership("former-secondary-relay", true)
 	checkEpochs()
 	now = time.UnixMilli(21)
 	if retry, err := store.CommitProfileLinking(ctx, resolve(primary), intent, verifyIntent, sign, verify, sync); err != nil || retry.Digest != linked.Digest || syncCalls != 1 {
 		t.Fatalf("exact retry after expiration: %s, %v", retry.Digest, err)
 	}
 	putEpochs()
+	seedRelayMembership(secondary, "bound-secondary-relay", "relay-secondary")
 	unlink := PolicyDraft{Action: UnlinkPolicyProfile, OperationID: strings.Repeat("3", 32), PreviousDigest: anchor.Digest,
 		ResourceChange: &PolicyResourceChange{ID: secondary.ProfileID, ProfileUnlink: &ProfilePolicyUnlink{
 			CutoverDigest: claim.CutoverDigest, ServerKey: claim.ServerKey, ExpiresAt: 30, DeviceProof: claim.PrimaryProof}}}
@@ -266,6 +300,8 @@ func TestCommitProfileLinkingBindsBothConsentsAndRotatesOnUnlink(t *testing.T) {
 	if err != nil || unlinked.Draft.Revision != 3 || syncCalls != 2 {
 		t.Fatalf("commit unlink: %+v, %v", unlinked, err)
 	}
+	checkRelayMembership("primary-relay", false)
+	checkRelayMembership("bound-secondary-relay", true)
 	checkEpochs()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

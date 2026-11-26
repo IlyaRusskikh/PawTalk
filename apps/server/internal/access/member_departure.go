@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 var ErrOwnerDeparture = errors.New("owner cannot leave the protected server")
@@ -253,6 +255,10 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 	if intent.Action != LeavePolicyMember {
 		intent.ResourceChange.Departure.At = s.now().UnixMilli()
 	}
+	var relayProfiles []string
+	if intent.Action != LiftPolicyMemberBan {
+		relayProfiles = state.ProfileGroup(intent.ResourceChange.ID)
+	}
 	if target := intent.ResourceChange.ID; intent.Action == LiftPolicyMemberBan && inherited != nil && !state.InheritedBanLifts[target] {
 		active, err := inherited(ctx, tx, target, intent.ResourceChange.Departure.At)
 		if err != nil {
@@ -288,6 +294,11 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 			return PolicyProof{}, err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM protected_pending_invite_sessions WHERE device_id=?", deviceID); err != nil {
+			return PolicyProof{}, err
+		}
+	}
+	if len(relayProfiles) != 0 {
+		if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, s.now(), 3, relayProfiles); err != nil {
 			return PolicyProof{}, err
 		}
 	}
