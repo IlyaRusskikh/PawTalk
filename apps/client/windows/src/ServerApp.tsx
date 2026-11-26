@@ -2,6 +2,7 @@ import {notificationAvatar} from './notificationAvatar';
 import {loadPeerAudio,savePeerAudio,projectPeerAudio,type PeerAudio} from './peerAudio.mjs';
 import { HomeScreen } from './HomeScreen';
 import { FriendsProfile, getFriendsProfileAccess, type FriendsPage } from './FriendsProfile';
+import { useFriendsBadges } from './useFriendsBadges';
 import {ServerAvatarDialog, type AvatarServer} from './ServerAvatarDialog';
 import { AvatarStrip } from './ui/AvatarStrip';
 import { useReorderDrag, setTransparentDragImage } from './ui/useReorderDrag';
@@ -9,7 +10,7 @@ import { AudioStatusIcons } from './ui/AudioStatusIcons';
 import { Button } from './ui/Button';
 import { ProtectedNicknameDialog } from './ProtectedNicknameDialog';
 import { ProtectedServerProfile } from './ProtectedServerProfile';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ConnectionStatus } from './ConnectionStatus';
 import { Avatar } from './Avatar';
 import { AudioQuickMenu } from './AudioQuickMenu';
@@ -130,6 +131,8 @@ export function ServerApp() {
   const [voiceDropChannel, setVoiceDropChannel] = useState<string>();
   const [servers, setServers] = useState<ServerRecord[]>([]), [states, setStates] = useState<Record<string, ServerState>>({}), [selected, setSelected] = useState(''), [chatIDs, setChatIDs] = useState<Record<string, string>>(()=>storedJSON('pawtalk.v2.channels',{}));
   const [friendsPage, setFriendsPage] = useState<FriendsPage>('friends');
+  const friendsBadges = useFriendsBadges();
+  const friendsBadgeId = useId();
   const friendsHeading = useRef<HTMLHeadingElement>(null);
   const focusFriendsHeading = useRef(false);
   useLayoutEffect(() => {
@@ -1321,6 +1324,10 @@ export function ServerApp() {
     ? { channelId: voice.channelId, people } : undefined;
   const friendsAccess = getFriendsProfileAccess();
   const showFriends = !selected && friendsAccess;
+  const incomingRequests = friendsBadges?.incomingRequests ?? 0;
+  const friendsBadgeCount = friendsAccess ? (friendsBadges?.unreadMessages ?? 0) + incomingRequests : 0;
+  const pawBadge = friendsBadgeCount > 99 ? '99+' : friendsBadgeCount;
+  const requestsBadge = incomingRequests > 99 ? '99+' : incomingRequests;
   const pawLabel = t(friendsAccess ? 'Личное пространство' : 'Главная');
   const addServerLabel = t(friendsAccess ? 'Добавить сервер' : 'Присоединиться к серверу');
   const hostAction = hostRunning ? t('Мой сервер') : t('Создать сервер');
@@ -1334,7 +1341,15 @@ export function ServerApp() {
     setModal(hostRunning ? 'host-share' : 'create');
   }
   const serverLayout = <div className="server-app" onKeyDown={event=>{if(event.key==='Escape')setPreview(undefined);}}>
-    <nav className="member-rail" aria-label={t('Серверы')} inert={!!activeRoleView}><button className={`member-orb member-home ${!selected ? 'selected' : ''}`} aria-current={!selected ? 'page' : undefined} aria-label={pawLabel} title={pawLabel} onClick={() => setSelected('')}><Icon name="paw" size={28}/></button><div className="member-rail-line"/><div className="member-server-list" {...serverDrag.list}>{servers.map(server => {
+    <nav className="member-rail" aria-label={t('Серверы')} inert={!!activeRoleView}>
+      <button className={`member-orb member-home ${!selected ? 'selected' : ''}`} aria-current={!selected ? 'page' : undefined}
+        aria-label={pawLabel} title={pawLabel} aria-describedby={pawBadge ? friendsBadgeId + '-paw' : undefined}
+        onClick={() => setSelected('')}>
+        <Icon name="paw" size={28}/>
+        {pawBadge ? <span id={friendsBadgeId + '-paw'} className="friends-navigation-badge" role="img"
+          aria-label={t('Непрочитанные сообщения и входящие запросы: {0}', pawBadge)}>{pawBadge}</span> : null}
+      </button>
+      <div className="member-rail-line"/><div className="member-server-list" {...serverDrag.list}>{servers.map(server => {
       const count = Object.entries(unread).filter(([key]) => key.startsWith(server.serverId + ':')).reduce((total, [, value]) => total + value, 0);
       const avatar = protectedStates[server.serverId]?.communityAvatar?.avatar ?? states[server.serverId]?.avatar;
       return <button draggable {...serverDrag.item(server.serverId)} onDragStart={event=>{serverDrag.start(event,server.serverId);setPreview(undefined);}} onDragEnd={serverDrag.end} className={`member-orb ${selected === server.serverId ? 'selected' : ''}`} key={server.serverId} aria-current={selected === server.serverId ? 'page' : undefined} aria-label={`${server.name}${isServerMuted(server.serverId)?` · ${t('Уведомления отключены')}`:''}`} aria-describedby={preview?.serverId===server.serverId?'server-voice-preview':undefined} onMouseEnter={event=>{if(serverDrag.suppressClick())return;const box=event.currentTarget.getBoundingClientRect();setPreview({serverId:server.serverId,anchor:{right:box.right,top:box.top}});}} onMouseLeave={()=>setPreview(undefined)} onFocus={event=>{const box=event.currentTarget.getBoundingClientRect();setPreview({serverId:server.serverId,anchor:{right:box.right,top:box.top}});}} onBlur={()=>setPreview(undefined)} onClick={() => {if(serverDrag.suppressClick())return;setPreview(undefined); openServer(server.serverId); setError(''); }} onContextMenu={event => serverMenu(event, server)}>{avatar?<img className="member-server-avatar" src={avatar} alt=""/>:server.name.slice(0, 2).toUpperCase()}<i className={`member-status ${server.status}`}/>{count > 0 && <b className={`member-unread-badge ${isServerMuted(server.serverId)?'notifications-muted':''} ${Object.entries(mentionIDs).some(([key,ids])=>key.startsWith(server.serverId+':')&&ids.length)?'has-mention':''}`}>{count > 99 ? '99+' : count}</b>}</button>;
@@ -1533,7 +1548,12 @@ export function ServerApp() {
           onClick={() => openFriendsPage('friends')}><Icon name="paw"/><span>{t('Друзья')}</span></button>
         {showFriends.directory && <button type="button" className="member-channel friends-nav-requests"
           aria-current={friendsPage === 'requests' ? 'page' : undefined}
-          onClick={() => openFriendsPage('requests')}><Icon name="chat"/><span>{t('Запросы')}</span></button>}
+          aria-label={t('Запросы')} aria-describedby={requestsBadge ? friendsBadgeId + '-requests' : undefined}
+          onClick={() => openFriendsPage('requests')}>
+          <Icon name="chat"/><span>{t('Запросы')}</span>
+          {requestsBadge ? <span id={friendsBadgeId + '-requests'} className="friends-navigation-badge" role="img"
+            aria-label={t('Входящих запросов: {0}', requestsBadge)}>{requestsBadge}</span> : null}
+        </button>}
         <button type="button" className="member-channel friends-nav-profile" aria-current={friendsPage === 'profile' ? 'page' : undefined}
           onClick={() => openFriendsPage('profile')}><Icon name="invite"/><span>{t('Моя карточка профиля')}</span></button>
       </nav> : <div className="member-home-navigation">

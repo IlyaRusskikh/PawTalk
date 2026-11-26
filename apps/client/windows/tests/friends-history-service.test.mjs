@@ -34,6 +34,7 @@ function fixture(t, overrides = {}) {
     initializeStore,
     mayRead,
     readIdentity: overrides.readIdentity ?? (async () => identity),
+    onBadgeChanged: overrides.onBadgeChanged,
   });
   return {
     service,
@@ -91,7 +92,9 @@ test('identity and storage absence produce status only', async t => {
 
 test('explicit initialization opens first and reuses both the active and persisted store', async t => {
   let persisted = false;
+  const onBadgeChanged = t.mock.fn(async () => { throw new Error('synthetic badge sink unavailable'); });
   const { service, store, openStore, initializeStore } = fixture(t, {
+    onBadgeChanged,
     async openStore() {
       if (!persisted) throw storageError('DM_STORAGE_UNINITIALIZED');
       return store;
@@ -115,6 +118,7 @@ test('explicit initialization opens first and reuses both the active and persist
   assert.deepEqual(await service.initialize(), { status: 'initialized' });
   assert.deepEqual(openStore.mock.calls.map(call => call.arguments), [[profileId], [profileId]]);
   assert.equal(initializeStore.mock.callCount(), 1);
+  assert.equal(onBadgeChanged.mock.callCount(), 3);
 });
 
 test('initialization never writes on unavailable storage or recovery errors', async t => {
@@ -356,13 +360,14 @@ test('an older native module without directory enumeration leaves history cursor
   assert.equal(setup.store.close.mock.callCount(), 0);
 });
 
-function conversationFixture(t) {
+function conversationFixture(t, onBadgeChanged) {
   let storageRows = new Map();
   const mailboxes = new Map();
   let owner = profileId;
   let foreground = true;
   const aliasWrite = t.mock.fn(async () => {});
   const markWrite = t.mock.fn(async () => {});
+  const scanPairs = t.mock.fn(async () => {});
   const now = 100_000;
   const page = t.mock.fn(async ({ profileId, peerId, cursor, limit }) => {
     const mailbox = mailboxes.get(profileId + '.' + peerId);
@@ -397,6 +402,7 @@ function conversationFixture(t) {
         },
         async removeState(namespace, key) { rows.delete(namespace + ':' + key); },
         async listFriendsPairPeers(local, before, limit) {
+          await scanPairs();
           const prefix = 'friends-pair:' + local + '.';
           return [...rows.keys()].filter(key => key.startsWith(prefix))
             .map(key => key.slice(prefix.length)).filter(key => !before || key < before)
@@ -413,12 +419,14 @@ function conversationFixture(t) {
     },
     async close() {},
   };
+  const openStore = t.mock.fn(async () => store);
   function start() {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
-      async openStore() { return store; },
+      openStore,
       mayRead: () => foreground,
       now: () => now,
+      onBadgeChanged,
     });
     t.after(() => service.close());
     return service;
@@ -446,7 +454,7 @@ function conversationFixture(t) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite,
+    start, peer, setFriend, page, aliasWrite, markWrite, scanPairs, openStore, store,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
     writeAliasRecord(peerId, record) { storageRows.set('friends-contact-alias:' + owner + '.' + peerId, record); },
@@ -456,6 +464,112 @@ function conversationFixture(t) {
     },
   };
 }
+
+test('badge scanning reuses a live store and leaves the active slot available to history',
+  { timeout: 3000 }, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 10);
+    setup.setMailbox(contact.id, 3);
+    const service = setup.start();
+    const historyEntered = Promise.withResolvers();
+    const historyDone = Promise.withResolvers();
+    setup.page.mock.mockImplementationOnce(async () => {
+      historyEntered.resolve();
+      await historyDone.promise;
+      return { items: [item], nextCursor: null };
+    });
+    const history = service.conversation({ peerId: contact.id });
+    await historyEntered.promise;
+    const scanEntered = Promise.withResolvers();
+    const scanDone = Promise.withResolvers();
+    setup.scanPairs.mock.mockImplementationOnce(async () => {
+      scanEntered.resolve();
+      await scanDone.promise;
+    });
+    const scan = service.readBadgeSnapshot(() => true);
+    assert.equal(setup.scanPairs.mock.callCount(), 0);
+    assert.equal(setup.openStore.mock.callCount(), 1);
+    historyDone.resolve();
+    assert.equal((await history).status, 'ready');
+    await scanEntered.promise;
+    const archive = service.read({ peerId: contact.id });
+    scanDone.resolve();
+    assert.equal((await archive).status, 'ready');
+    assert.deepEqual(await scan, { unreadMessages: 3, incomingRequests: 0, expiresAtMs: null });
+    assert.equal(setup.openStore.mock.callCount(), 1);
+  });
+
+for (const revoke of [false, true]) {
+  test(`foreground history waits for badge startup and ${revoke ? 'stays locked after invalidation' : 'reuses its open store'}`,
+    { timeout: 3000 }, async t => {
+      const setup = conversationFixture(t);
+      const contact = setup.peer();
+      await setup.setFriend(contact, 10);
+      const service = setup.start();
+      const opening = Promise.withResolvers();
+      const opened = Promise.withResolvers();
+      setup.openStore.mock.mockImplementationOnce(async () => {
+        opening.resolve();
+        await opened.promise;
+        return setup.store;
+      });
+      const badge = service.readBadgeSnapshot(() => true);
+      await opening.promise;
+      let settled = false;
+      const history = service.conversation({ peerId: contact.id }).then(result => {
+        settled = true;
+        return result;
+      });
+      await Promise.resolve();
+      assert.equal(settled, false);
+      assert.equal(setup.page.mock.callCount(), 0);
+      const invalidated = revoke ? service.invalidate() : undefined;
+      opened.resolve();
+      assert.equal((await history).status, revoke ? 'locked' : 'ready');
+      assert.deepEqual(await badge, revoke ? null : { unreadMessages: 0, incomingRequests: 0, expiresAtMs: null });
+      await invalidated;
+      assert.equal(setup.openStore.mock.callCount(), 1);
+      if (revoke) assert.equal(setup.page.mock.callCount(), 0);
+    });
+}
+
+test('a badge reporting missing protected storage does not revoke a waiting explicit initializer', { timeout: 3000 }, async t => {
+  const opening = Promise.withResolvers();
+  const opened = Promise.withResolvers();
+  const setup = fixture(t, {
+    async openStore() {
+      opening.resolve();
+      await opened.promise;
+      throw storageError('DM_STORAGE_UNINITIALIZED');
+    },
+  });
+  t.after(() => setup.service.close());
+  const badge = setup.service.readBadgeSnapshot(() => true);
+  await opening.promise;
+  const explicit = setup.service.initialize();
+  opened.resolve();
+  assert.equal(await badge, null);
+  assert.deepEqual(await explicit, { status: 'initialized' });
+  assert.equal(setup.initializeStore.mock.callCount(), 1);
+});
+
+test('badge scan discards a shared-store result when its predicate or profile changes during the scan',
+  { timeout: 3000 }, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 10);
+    setup.setMailbox(contact.id, 3);
+    const service = setup.start();
+    let authorized = true;
+    assert.equal(await service.readBadgeSnapshot(() => false), null);
+    assert.equal(setup.openStore.mock.callCount(), 0);
+    setup.scanPairs.mock.mockImplementationOnce(async () => { authorized = false; });
+    assert.equal(await service.readBadgeSnapshot(() => authorized), null);
+    assert.equal(setup.openStore.mock.callCount(), 1);
+    setup.scanPairs.mock.mockImplementationOnce(async () => { setup.switchProfile(); });
+    assert.equal(await service.readBadgeSnapshot(() => true), null);
+  });
 
 test('opening, resuming, or updating a contact does not initialize missing protected storage', async t => {
   const setup = fixture(t, {
@@ -663,7 +777,8 @@ for (const reason of ['profile change', 'foreground revocation']) {
 }
 
 test('marking requires coverage across pages and leaves messages arriving after the snapshot unread', async t => {
-  const setup = conversationFixture(t);
+  const onBadgeChanged = t.mock.fn();
+  const setup = conversationFixture(t, onBadgeChanged);
   const contact = setup.peer();
   await setup.setFriend(contact, 10);
   setup.setMailbox(contact.id, 53);
@@ -676,6 +791,7 @@ test('marking requires coverage across pages and leaves messages arriving after 
   assert.equal(head.unreadFrom, 1);
   assert.equal(head.readToken, undefined);
   assert.deepEqual(await service.markConversationRead(head.nextCursor), { status: 'invalid-request' });
+  assert.equal(onBadgeChanged.mock.callCount(), 0);
   setup.setMailbox(contact.id, 54);
   const middle = await service.conversation({ ...request, cursor: head.nextCursor });
   assert.equal(middle.items.at(-1).sequence, 4);
@@ -695,6 +811,7 @@ test('marking requires coverage across pages and leaves messages arriving after 
   assert.equal(resumed.unreadFrom, 54);
   assert.match(resumed.readToken, /^[a-f0-9]{32}$/);
   assert.deepEqual(await service.markConversationRead(resumed.readToken), { status: 'marked' });
+  assert.equal(onBadgeChanged.mock.callCount(), 3);
   assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
 });
 
@@ -740,7 +857,8 @@ test('read tokens lose authority on blocked and reconfirmed friendships, profile
 
 test('foreground loss rolls back a staged mark and leaves the unread boundary intact',
   { timeout: 3000 }, async t => {
-    const setup = conversationFixture(t);
+    const onBadgeChanged = t.mock.fn();
+    const setup = conversationFixture(t, onBadgeChanged);
     const contact = setup.peer();
     await setup.setFriend(contact, 10);
     setup.setMailbox(contact.id, 1);
@@ -759,6 +877,7 @@ test('foreground loss rolls back a staged mark and leaves the unread boundary in
     finish.resolve();
     assert.deepEqual(await pending, { status: 'locked' });
     await revoked;
+    assert.equal(onBadgeChanged.mock.callCount(), 0);
     setup.setForeground(true);
     assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id, unread: 1 }]);
   });

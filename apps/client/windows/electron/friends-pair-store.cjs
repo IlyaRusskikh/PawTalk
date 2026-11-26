@@ -1,5 +1,6 @@
 'use strict';
 
+const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.mjs');
 
@@ -9,6 +10,8 @@ const aliasNamespace = 'friends-contact-alias';
 const maxRecordBytes = 1024 * 1024;
 const maxAliasCodePoints = 64;
 const maxAliasInputUnits = 512;
+const badgeBatchSize = 12;
+const badgeCountCap = 100;
 const isID = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
 function normalizeContactAlias(value) {
@@ -145,6 +148,50 @@ class FriendsPairStore {
       }
       return { rows, nextCursor: peers.length > limit ? peers[limit - 1] : null };
     });
+  }
+
+  async readBadgeSnapshot({ mayRead, now = Date.now }) {
+    const allowed = () => {
+      try { return mayRead() === true; } catch { return false; }
+    };
+    if (!allowed()) return null;
+    const nowMs = now();
+    if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw invalidPair();
+    const local = this.#localProfileId;
+    const totals = { unreadMessages: 0, incomingRequests: 0, expiresAtMs: null };
+    const saturated = () => totals.unreadMessages === badgeCountCap && totals.incomingRequests === badgeCountCap;
+    let before = '';
+    for (;;) {
+      const next = await this.#storage.transaction(async tx => {
+        if (!allowed()) return null;
+        const peers = await tx.listFriendsPairPeers(local, before, badgeBatchSize + 1);
+        for (const peerId of peers.slice(0, badgeBatchSize)) {
+          if (!allowed()) return null;
+          const snapshot = await this.readPairFromTransaction(tx, local, peerId);
+          if (!snapshot) throw invalidPair();
+          const { pair } = snapshot;
+          if (pair.blocked || pair.changedAtMs > nowMs) continue;
+          if (pair.friendSinceMs !== null && totals.unreadMessages < badgeCountCap) {
+            const { head, readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
+            totals.unreadMessages += Math.min(badgeCountCap - totals.unreadMessages, head - readThrough);
+          } else if (pair.friendSinceMs === null && totals.incomingRequests < badgeCountCap) {
+            const request = pair.requests.find(row => row.status === 'pending' && row.recipientProfileId === local &&
+              row.expiresAtMs > nowMs);
+            if (request) {
+              totals.incomingRequests++;
+              totals.expiresAtMs = Math.min(totals.expiresAtMs ?? request.expiresAtMs, request.expiresAtMs);
+            }
+          }
+          if (saturated()) break;
+        }
+        return peers.length > badgeBatchSize ? peers[badgeBatchSize - 1] : '';
+      });
+      if (next === null || !allowed()) return null;
+      if (next === '' || saturated()) return totals;
+      await yieldToEventLoop();
+      if (!allowed()) return null;
+      before = next;
+    }
   }
 
   async compareAndSetPairFromTransaction(tx, local, peer, previous, next) {

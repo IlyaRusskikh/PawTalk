@@ -474,6 +474,132 @@ async function run() {
   check(requests.length === pendingRequests + 1 && resumes.length === pendingResumes && marks.length === 2,
     'Requests navigation triggered repeated reads, resume, or marks after settlement');
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
+  root.unmount();
+  await runNavigationBadges();
+}
+
+async function runNavigationBadges() {
+  const { ServerApp } = await import('/src/ServerApp.tsx');
+  localStorage.setItem('pawtalk.onboarding', 'complete');
+  localStorage.setItem('pawtalk.nickname', 'Fixture');
+  const badgeReads = [];
+  const badgeListeners = new Set();
+  const windowActiveListeners = new Set();
+  const noSubscription = () => () => {};
+  const community = { serverId:'fixture-community', address:'https://fixture.invalid',
+    name:'Fixture Community', status:'online' };
+  const communityChannel = { id:'fixture-channel', name:'Fixture text', kind:'text', protected:false,
+    position:0, revision:1, messageRevision:1, lastMessageId:7 };
+  const communityState = { ...community, eventsLive:true, revision:1, controlRevision:1,
+    self:{ effectiveProfileId:profileId, profileId, deviceId:'fixture-device', role:'member', permissions:[] },
+    channels:[communityChannel], profiles:[], bindings:[], members:[], devices:[], voice:[] };
+  let focused = true;
+  const subscribe = (callbacks, callback) => {
+    callbacks.add(callback);
+    return () => { callbacks.delete(callback); };
+  };
+  window.desktop = {
+    ...window.desktop,
+    listFriendsContacts: async () => ({ status:'ready', rows:[], nextCursor:null }),
+    listFriendsRequests: async () => ({ status:'ready', rows:[], nextCursor:null }),
+    resumeFriendsConversation: async () => ({ status:'none' }),
+    capabilities: async () => ({ native:false }),
+    configureKeys: async () => ({ failed:[] }),
+    onInvitation: noSubscription,
+    pendingInvitation: async () => '',
+    onPtt: noSubscription,
+    onAction: noSubscription,
+    onSuspend: noSubscription,
+    windowActive: async () => focused,
+    onWindowActive: callback => subscribe(windowActiveListeners, callback),
+    membership: async action => ({ value: ({
+      activity:{ away:false }, 'link.pending':[], servers:[community], connect:communityState,
+      messages:{ messages:[], first:1, last:7, unread:7, hasOlder:false, hasNewer:false },
+    })[action] }),
+    getFriendsBadges: (...args) => deferred(badgeReads, args),
+    onFriendsBadgesChanged: callback => subscribe(badgeListeners, callback),
+  };
+  const savedHasFocus = document.hasFocus;
+  document.hasFocus = () => focused;
+  const activate = value => {
+    focused = value;
+    for (const callback of windowActiveListeners) callback(value);
+    window.dispatchEvent(new Event(value ? 'focus' : 'blur'));
+  };
+  const publish = counts => { for (const callback of badgeListeners) callback(counts); };
+  const paw = () => document.querySelector('.member-home');
+  const requestsTab = () => document.querySelector('.friends-nav-requests');
+  const badge = anchor => anchor()?.querySelector('.friends-navigation-badge');
+  const communityBadge = () => document.querySelector('.member-server-list .member-unread-badge')?.textContent;
+  const noBadges = () => !badge(paw) && !badge(requestsTab);
+  const rail = createRoot(document.getElementById('root'));
+  try {
+    rail.render(createElement(ServerApp));
+    const initial = await request(badgeReads, 0, []);
+    await until(() => paw() && requestsTab() && communityBadge() === '7', 'Paw/Requests or independent Community badge missing');
+    check(badgeListeners.size === 1 && noBadges(), 'Badge listeners duplicated or private counts appeared before first read');
+    check(paw().getAttribute('aria-label') === 'Личное пространство' && requestsTab().textContent.trim() === 'Запросы',
+      'Navigation labels changed with badge wiring');
+
+    publish({ unreadMessages:5, incomingRequests:2 });
+    await until(() => badge(paw)?.textContent === '7' && badge(requestsTab)?.textContent === '2',
+      'Paw did not sum unread messages and incoming requests, or Requests included unread messages');
+    initial.resolve({ unreadMessages:77, incomingRequests:3 });
+    await delay(60);
+    check(badge(paw)?.textContent === '7' && badge(requestsTab)?.textContent === '2', 'Older cached read replaced a newer pushed summary');
+    function description(anchor) {
+      const id = anchor()?.getAttribute('aria-describedby');
+      return id ? document.getElementById(id)?.getAttribute('aria-label') : undefined;
+    }
+    check(description(paw) === 'Непрочитанные сообщения и входящие запросы: 7' &&
+      description(requestsTab) === 'Входящих запросов: 2', 'Navigation badge description is missing or wrong');
+    publish({ unreadMessages:98, incomingRequests:2 });
+    await until(() => badge(paw)?.textContent === '99+' && badge(requestsTab)?.textContent === '2',
+      'Paw did not cap the combined count');
+    publish({ unreadMessages:0, incomingRequests:100 });
+    await until(() => badge(requestsTab)?.textContent === '99+', 'Requests did not cap incoming count');
+    publish({ unreadMessages:9, incomingRequests:0 });
+    await until(() => badge(paw)?.textContent === '9' && !badge(requestsTab), 'Requests showed a zero badge or message count');
+    publish({ unreadMessages:0, incomingRequests:0 });
+    await until(noBadges, 'Zero summary left a visible badge');
+    check(communityBadge() === '7', 'Friends summary changed the Community unread badge');
+    const beforePrivateUpdates = JSON.stringify(Object.entries(localStorage));
+
+    publish({ unreadMessages:4, incomingRequests:3 });
+    await until(() => badge(paw)?.textContent === '7', 'Fixture could not display a pre-blur badge');
+    activate(false);
+    await until(noBadges, 'Blur retained private navigation badges');
+    publish({ unreadMessages:47, incomingRequests:2 });
+    await delay(60);
+    check(noBadges(), 'A background badge event restored private counts');
+
+    const staleIndex = badgeReads.length;
+    activate(true);
+    const stale = await request(badgeReads, staleIndex, []);
+    activate(false);
+    const freshIndex = badgeReads.length;
+    activate(true);
+    const fresh = await request(badgeReads, freshIndex, []);
+    stale.resolve({ unreadMessages:71, incomingRequests:12 });
+    await delay(60);
+    check(noBadges(), 'Cached IPC from a prior focus interval restored private badges');
+    publish(null);
+    fresh.resolve({ unreadMessages:41, incomingRequests:6 });
+    await delay(60);
+    check(noBadges(), 'Cached IPC restored badge counts after the lock clear event');
+    publish({ unreadMessages:3, incomingRequests:1 });
+    await until(() => badge(paw)?.textContent === '4' && badge(requestsTab)?.textContent === '1',
+      'Fresh authorized summary did not restore navigation badges');
+    for (const clear of listeners) clear();
+    await until(noBadges, 'History clear left a visible navigation badge');
+    check(communityBadge() === '7' && JSON.stringify(Object.entries(localStorage)) === beforePrivateUpdates,
+      'Badge privacy transitions changed Community unread state or wrote a renderer cache');
+  } finally {
+    rail.unmount();
+    document.hasFocus = savedHasFocus;
+  }
+  check(badgeListeners.size === 0 && windowActiveListeners.size === 0 && listeners.size === 0,
+    'Navigation badge, window, or privacy-clear listeners leaked after unmount');
 }
 
 const result = document.getElementById('test-result');

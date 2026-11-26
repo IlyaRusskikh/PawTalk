@@ -31,15 +31,19 @@ function fixture(t, local = identity()) {
   const remove = sqlite.prepare('DELETE FROM records WHERE key = ?');
   const listPairs = sqlite.prepare('SELECT key FROM records WHERE key > ? AND key < ? ORDER BY key DESC LIMIT ?');
   const writes = [];
+  const reads = [];
+  const scans = [];
   const storage = new DMTransactionalState({
     begin() { sqlite.exec('BEGIN IMMEDIATE'); },
     commit() { sqlite.exec('COMMIT'); },
     rollback() { sqlite.exec('ROLLBACK'); },
     get(key) {
+      reads.push(key);
       const row = select.get(key);
       return row ? Buffer.from(row.value) : null;
     },
     listFriendsPairPeers(owner, before, limit) {
+      scans.push({ owner, before, limit });
       const prefix = 'state.friends-pair.' + owner + '.';
       return listPairs.all(prefix, prefix + (before || 'g'), limit).map(({ key }) => key.slice(prefix.length));
     },
@@ -65,11 +69,20 @@ function fixture(t, local = identity()) {
   }
 
   return {
-    local, peer, other, storage, store, writes, state,
+    local, peer, other, storage, store, writes, reads, scans, state,
     read: () => store.readPair(local.id, peer.id),
     compareAndSet: (previous, next) => store.compareAndSetPair(local.id, peer.id, previous, next),
     readBytes: () => storage.transaction(tx => tx.getState('friends-pair', key)),
     putBytes: value => storage.transaction(tx => tx.putState('friends-pair', key, value)),
+    setProgress(peer, head, readThrough = 0) {
+      const pair = local.id + '.' + peer.id;
+      for (const [key, value] of [['history-head.', head], ['history-read.', readThrough]]) {
+        if (!value) continue;
+        const bytes = Buffer.alloc(8);
+        bytes.writeBigUInt64BE(BigInt(value));
+        put.run(key + pair, bytes);
+      }
+    },
   };
 }
 
@@ -280,6 +293,79 @@ test('directory scans only canonical pairs and pages past closed or expired stat
   assert.deepEqual(await service.requests({ cursor: nextCursor }), { status: 'invalid-request' });
   allowed = false;
   assert.deepEqual(await service.requests({ cursor: null }), { status: 'locked' });
+});
+
+async function seedBadgePair(setup, peer, kind, { changedAtMs = now, expiresAtMs = now + 100 } = {}) {
+  const { local, store } = setup;
+  const blocked = kind === 'blocked';
+  const confirmed = kind === 'confirmed';
+  const outgoing = kind === 'outgoing';
+  assert.equal(await store.compareAndSetPair(local.id, peer.id, null, {
+    peerRoot: peer.root, peerTrust: 'tofu',
+    pair: {
+      localProfileId: local.id, peerProfileId: peer.id, blocked, revision: 1,
+      changedAtMs, closedThroughMs: blocked ? changedAtMs : 0,
+      friendSinceMs: confirmed ? changedAtMs : null,
+      requests: [{
+        requestId: '1'.repeat(64), requestDigest: '2'.repeat(64),
+        senderProfileId: outgoing ? local.id : peer.id, recipientProfileId: outgoing ? peer.id : local.id,
+        issuedAtMs: now - 10, expiresAtMs, status: blocked ? 'closed' : confirmed ? 'accepted' : 'pending',
+      }],
+    },
+  }), true);
+}
+
+test('badge scans use one time, count only eligible incoming requests and confirmed unread, and yield across keysets', async t => {
+  const setup = fixture(t);
+  const peers = Array.from({ length: 16 }, identity).sort((a, b) => b.id.localeCompare(a.id));
+  const [earlyFriend, incoming, expired, future, blocked] = peers;
+  const lateFriend = peers.at(-1);
+  await seedBadgePair(setup, earlyFriend, 'confirmed');
+  await seedBadgePair(setup, incoming, 'incoming', { expiresAtMs: now + 17 });
+  await seedBadgePair(setup, expired, 'incoming', { expiresAtMs: now });
+  await seedBadgePair(setup, future, 'incoming', { changedAtMs: now + 1 });
+  await seedBadgePair(setup, blocked, 'blocked');
+  for (const peer of peers.slice(5, -2)) await seedBadgePair(setup, peer, 'outgoing');
+  await seedBadgePair(setup, peers.at(-2), 'incoming', { expiresAtMs: now + 8 });
+  await seedBadgePair(setup, lateFriend, 'confirmed');
+  setup.setProgress(earlyFriend, 39, 15);
+  setup.setProgress(lateFriend, 20, 17);
+  setup.setProgress(incoming, 99);
+  setup.setProgress(blocked, 99);
+  let timeCalls = 0;
+  setup.reads.length = 0;
+  assert.deepEqual(await setup.store.readBadgeSnapshot({
+    mayRead: () => true, now: () => ++timeCalls === 1 ? now : now + 1_000,
+  }), { unreadMessages: 27, incomingRequests: 2, expiresAtMs: now + 8 });
+  assert.equal(timeCalls, 1);
+  assert.deepEqual(setup.scans, [
+    { owner: setup.local.id, before: '', limit: 13 },
+    { owner: setup.local.id, before: peers[11].id, limit: 13 },
+  ]);
+  assert.ok(setup.reads.every(key => /^(state\.friends-pair\.|history-head\.|history-read\.)/.test(key)));
+
+  setup.scans.length = 0;
+  let allowed = true;
+  const cancelled = setup.store.readBadgeSnapshot({ mayRead: () => allowed, now: () => now });
+  setImmediate(() => { allowed = false; });
+  assert.equal(await cancelled, null);
+  assert.equal(setup.scans.length, 1, 'the next transaction must yield to revocation');
+});
+
+test('each badge count saturates independently across the full keyset, with a private expiry', async t => {
+  const setup = fixture(t);
+  const peers = Array.from({ length: 105 }, identity).sort((a, b) => b.id.localeCompare(a.id));
+  const lateFriend = peers.at(-1);
+  for (const [index, peer] of peers.slice(0, -1).entries()) {
+    await seedBadgePair(setup, peer, 'incoming', { expiresAtMs: index === 50 ? now + 1 : now + 30 });
+  }
+  await seedBadgePair(setup, lateFriend, 'confirmed');
+  setup.setProgress(lateFriend, 197, 3);
+  assert.deepEqual(await setup.store.readBadgeSnapshot({ mayRead: () => true, now: () => now }),
+    { unreadMessages: 100, incomingRequests: 100, expiresAtMs: now + 1 });
+  assert.ok(setup.scans.length >= 9, 'must continue after only the incoming request count saturates');
+  assert.deepEqual(await setup.store.readBadgeSnapshot({ mayRead: () => true, now: () => now + 100 }),
+    { unreadMessages: 100, incomingRequests: 0, expiresAtMs: null });
 });
 
 async function signingIdentity() {

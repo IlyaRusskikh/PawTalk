@@ -19,6 +19,7 @@ const { HostCheck } = require('./host-check.cjs');
 const { HostError, hostResult } = require('./host-errors.cjs');
 const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
+const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
@@ -32,10 +33,13 @@ const fs = require('node:fs');
 const screenDiagnostics = !app.isPackaged || require('../../../../package.json').pawtalkScreenDiagnostics === true;
 const { setLanguage } = require('../../../../shared/i18n.cjs');
 let notificationCount = 0;
+let friendsNotificationCount = 0;
 function updateTaskbarBadge(count = notificationCount) {
   notificationCount = count;
   if (process.platform === 'win32' && win && !win.isDestroyed() && (win.isVisible() || win.isMinimized())) {
-    win.setOverlayIcon(taskbarBadge(nativeImage, count), count ? t('Новых сообщений: {0}', count) : '');
+    const combined = count + friendsNotificationCount;
+    const label = friendsNotificationCount === 100 ? '99+' : combined;
+    win.setOverlayIcon(taskbarBadge(nativeImage, combined), combined ? t('Новых сообщений: {0}', label) : '');
   }
 }
 let updater;
@@ -103,19 +107,33 @@ function configureFriendsHistory(identity, documentUrl) {
     if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
     return openDMTransactionalState({ keyProvider, native: require(nativePath), profileId, initialize });
   };
+  function mayRead() {
+    if (process.platform !== 'win32' || quitting || suspended || screenLocked || !documentReady ||
+        !win || win.isDestroyed() || contents.isDestroyed() || win.webContents !== contents ||
+        !win.isVisible() || win.isMinimized() || !win.isFocused()) return false;
+    const idleState = powerMonitor.getSystemIdleState(1);
+    return idleState === 'active' || idleState === 'idle';
+  }
+  const badges = createFriendsBadgeMonitor({
+    mayRead,
+    readSnapshot: canRead => history.readBadgeSnapshot(canRead),
+    publish(counts) {
+      friendsNotificationCount = counts?.unreadMessages ?? 0;
+      try { updateTaskbarBadge(); } catch { /* The native window can close during badge updates. */ }
+      try {
+        if (!contents.isDestroyed()) contents.send('friends-badges-changed', counts);
+      } catch { /* Navigation or shutdown can replace the renderer. */ }
+    },
+  });
   const history = createFriendsHistoryService({
     readIdentity: () => identity.get(),
     openStore: profileId => openStore(profileId, false),
     initializeStore: profileId => openStore(profileId, true),
-    mayRead: () => {
-      if (process.platform !== 'win32' || quitting || suspended || screenLocked || !documentReady ||
-          !win || win.isDestroyed() || contents.isDestroyed() || win.webContents !== contents ||
-          !win.isVisible() || win.isMinimized() || !win.isFocused()) return false;
-      const idleState = powerMonitor.getSystemIdleState(1);
-      return idleState === 'active' || idleState === 'idle';
-    },
+    mayRead,
+    onBadgeChanged: badges.refresh,
   });
   function revokeHistory() {
+    badges.clear();
     void history.invalidate();
     try {
       if (!contents.isDestroyed()) contents.send('friends-history-cleared');
@@ -128,16 +146,21 @@ function configureFriendsHistory(identity, documentUrl) {
     revokeHistory();
   }
   for (const event of ['blur', 'hide', 'minimize', 'close']) win.on(event, revokeHistory);
+  win.on('focus', badges.refresh);
   contents.on('did-start-navigation', details => {
     if (details.isMainFrame && !details.isSameDocument) revokeDocument();
   });
-  contents.on('did-finish-load', () => { documentReady = contents.getURL() === documentUrl; });
+  contents.on('did-finish-load', () => {
+    documentReady = contents.getURL() === documentUrl;
+    badges.refresh();
+  });
   contents.on('render-process-gone', revokeDocument);
   contents.on('destroyed', revokeDocument);
   powerMonitor.on('lock-screen', () => { screenLocked = true; revokeHistory(); });
-  powerMonitor.on('unlock-screen', () => { screenLocked = false; });
+  powerMonitor.on('unlock-screen', () => { screenLocked = false; badges.refresh(); });
   powerMonitor.on('suspend', () => { suspended = true; revokeHistory(); });
-  powerMonitor.on('resume', () => { suspended = false; });
+  powerMonitor.on('resume', () => { suspended = false; badges.refresh(); });
+  registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   registerFriendsHistoryIPC({ ipcMain, authorized, history });
   return history;
 }

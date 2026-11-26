@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld('desktop', {
   listFriendsRequests: (cursor = null) => ipcRenderer.invoke('friends-requests-list', { cursor }),
   initializeFriendsStorage: () => ipcRenderer.invoke('friends-storage-initialize'),
   onFriendsHistoryCleared: callback => listen('friends-history-cleared', callback),
+  getFriendsBadges: () => ipcRenderer.invoke('friends-badges-get'),
+  onFriendsBadgesChanged: callback => listen('friends-badges-changed', callback),
   recordClientPerformance: (stage, ms) => { void ipcRenderer.invoke('client-performance', stage, ms).catch(() => {}); },
   onMembershipServerEvent: callback=>listen('membership-server-event',callback),
   onMembershipLiveStatus: callback=>listen('membership-live-status',callback),

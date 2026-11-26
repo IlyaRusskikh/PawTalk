@@ -27,6 +27,7 @@ type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number }
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsBadgeCounts = { unreadMessages: number; incomingRequests: number };
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -49,6 +50,8 @@ interface Window {
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     initializeFriendsStorage?(): Promise<FriendsStorageInitialization>;
     onFriendsHistoryCleared?(callback: () => void): () => void;
+    getFriendsBadges?(): Promise<FriendsBadgeCounts | null>;
+    onFriendsBadgesChanged?(callback: (counts: FriendsBadgeCounts | null) => void): () => void;
     onMembershipServerEvent?(callback:(event:import('./membership').ServerEvent)=>void):()=>void;
     onMembershipLiveStatus?(callback:(event:{serverId:string;live:boolean})=>void):()=>void;
     onMembershipProtectedEvent?(callback:(event:import('./membership').ProtectedServerEvent)=>void):()=>void;

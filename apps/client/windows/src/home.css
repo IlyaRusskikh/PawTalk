@@ -49,6 +49,22 @@
 .home-details p { color: var(--muted); font-size: 12px; line-height: 1.7; margin-top: 6px; }
 .friends-workspace { flex: 1; min-height: 0; overflow: auto; padding: clamp(16px, 3vw, 36px); }
 .friends-navigation button[aria-current=page] { color: var(--accent); background: var(--raised); }
+.friends-navigation-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  padding-inline: 5px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.member-home .friends-navigation-badge { position: absolute; inset-block-start: -4px; inset-inline-end: -4px; }
+.friends-nav-requests .friends-navigation-badge { margin-inline-start: auto; }
 .home-friends-profile { max-width: 760px; padding: 20px; border: 1px solid var(--line); border-radius: var(--ui-radius); background: var(--surface); }
 .home-friends-profile h1 { margin: 0 0 16px; font-size: calc(var(--ui-font-size, 13px) + 7px); font-weight: 600; }
 .home-friends-profile h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }

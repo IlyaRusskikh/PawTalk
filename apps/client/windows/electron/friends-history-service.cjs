@@ -100,7 +100,7 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now }) {
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged }) {
   const cursors = new Map();
   const readTokens = new Map();
   let revision = 0;
@@ -127,7 +127,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function invalidate() {
-    const pending = active;
+    const pending = active?.task;
     await revoke();
     await pending;
     await closure;
@@ -141,8 +141,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return !ended && !failed && epoch === revision && foreground();
   }
 
-  function revokedStatus() {
-    void revoke();
+  function revokedStatus(epoch = revision) {
+    if (epoch === revision) void revoke();
     return { status: ended || failed ? 'unavailable' : 'locked' };
   }
 
@@ -238,6 +238,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       const mark = operation === 'mark' ? readTokens.get(request.token) : null;
       if (operation === 'mark' && (!mark || mark.profileId !== profileId)) return { status: 'invalid-request' };
+      if (operation === 'badge-store' && !request.canRead()) return { status: 'locked' };
 
       if (!current) {
         let store;
@@ -259,6 +260,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current = { profileId, store };
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus();
+      }
+      if (operation === 'badge-store') {
+        return request.canRead() ? { status: 'badge-store', lease: current } : { status: 'locked' };
       }
       if (operation === 'initialize') return { status: 'initialized' };
       const directory = operation === 'friends' || operation === 'requests';
@@ -324,6 +328,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
       if (epoch !== revision || !foreground() || error?.code === 'FRIENDS_UPDATE_REVOKED') return revokedStatus();
+      if (operation === 'badge-store') return { status: 'unavailable' };
       if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE') return { status: 'unavailable' };
       void revoke();
       return { status: error?.code === 'DM_STORAGE_UNINITIALIZED' ? 'storage-uninitialized' : 'unavailable' };
@@ -333,16 +338,55 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function read(input, operation) {
     let request;
     if (operation === 'initialize' || operation === 'resume') request = { peerId: null, cursor: null };
+    else if (operation === 'badge-store') request = { cursor: null, canRead: input };
     else if (operation === 'alias') request = readAliasRequest(input);
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
     } else if (operation !== 'mark') request = readRequest(input, operation);
     if (!request) return Promise.resolve({ status: 'invalid-request' });
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
+    const epoch = revision;
+    if (active?.operation === 'badge-store' && operation !== 'badge-store') {
+      if (!allowed(epoch)) return Promise.resolve(revokedStatus(epoch));
+      return active.task.then(() => allowed(epoch) ? startRead(request, epoch, operation) : revokedStatus(epoch));
+    }
+    return startRead(request, epoch, operation);
+  }
+
+  function startRead(request, epoch, operation) {
     if (active) return Promise.resolve({ status: 'busy' });
-    const task = readPage(request, revision, operation);
-    active = task;
-    return task.finally(() => { active = undefined; });
+    const task = readPage(request, epoch, operation).then(result => {
+      if (onBadgeChanged && (result.status === 'marked' || result.status === 'initialized')) {
+        void Promise.resolve().then(() => onBadgeChanged()).catch(() => {});
+      }
+      return result;
+    }).finally(() => { active = undefined; });
+    active = { task, operation };
+    return task;
+  }
+
+  async function readBadgeSnapshot(canRead) {
+    const epoch = revision;
+    const canAcquire = () => {
+      try { return allowed(epoch) && canRead() === true; } catch { return false; }
+    };
+    if (!canAcquire()) return null;
+    let lease = current;
+    if (lease && (await readIdentity())?.profileId !== lease.profileId) lease = undefined;
+    if (!lease || current !== lease) {
+      while (active && canAcquire()) await active.task;
+      if (!canAcquire()) return null;
+      const access = await read(canAcquire, 'badge-store');
+      if (access.status !== 'badge-store') return null;
+      lease = access.lease;
+    }
+    const mayScan = () => canAcquire() && current === lease;
+    if (!mayScan()) return null;
+    const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: lease.profileId });
+    const snapshot = await pairs.readBadgeSnapshot({ mayRead: mayScan, now });
+    if (!snapshot || !mayScan()) return null;
+    const confirmed = await readIdentity();
+    return mayScan() && confirmed?.profileId === lease.profileId ? snapshot : null;
   }
 
   return Object.freeze({
@@ -355,6 +399,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     setContactAlias: input => read(input, 'alias'),
     requests: input => read(input, 'requests'),
     initialize: () => read(undefined, 'initialize'),
+    readBadgeSnapshot,
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
