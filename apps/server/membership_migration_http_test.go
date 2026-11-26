@@ -845,6 +845,9 @@ func TestProtectedMigrationHistoryTLSClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("community relay enrollment binds active cutover", func(t *testing.T) {
+		checkProtectedCommunityRelayEnrollment(t, runtime, owner.device, session)
+	})
 	restarted, err := openProtectedRuntime(ctx, writer, dir, report.BackupArchiveSHA256)
 	if err != nil {
 		t.Fatal(err)

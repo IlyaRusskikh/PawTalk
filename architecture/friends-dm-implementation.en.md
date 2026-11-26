@@ -61,3 +61,9 @@ DEC-10 approves a single roster writer for the prototype. A transfer approved by
 The Linux Manager has a decoder for a bounded host snapshot. It checks the designated server, policy and runtime state, and aggregate limits, including external-profile and retained-grant usage. A versioned authenticated host channel, freshness checks, controls and UI still need integration.
 
 A Windows x64 experimental Node-API module loaded the exact SQLCipher and OpenSSL versions in Electron 45.2.1 and exited cleanly with explicit cleanup. The intended MSVC build and NSIS installer remain unverified. The upstream libsignal classical chain-key derivation test passed in an isolated Linux amd64 container. Coverage of the combined deterministic protocol transcript remains open.
+
+### Community-backed relay enrollment
+
+An internal enrollment coordinator verifies Community consent over the exact enrollment intent and requires separate Friends device consent. The active API, server, cutover and Community session remain bound to the same request. The existing SQLite writer serializes membership validation, capacity checks and grant issuance. Concurrent attempts using one nonce can commit one grant. The API 3 fixture exercises this boundary after actual Community migration, using synthetic Friends and relay policy inputs.
+
+Public enrollment, the production Friends verifier, authenticated intent issuance, per-Community issuer limits and restore freshness are still required before activation. Linked profiles with different original and effective authorities are outside the current enrollment boundary.
