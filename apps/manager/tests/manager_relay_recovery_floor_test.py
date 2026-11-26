@@ -203,7 +203,7 @@ class RecoveryFloorTests(unittest.TestCase):
         self.assertEqual(json.loads(options['input']), {'services': {'server': {
             'environment': {'PAWTALK_RELAY_HOST_BINDING': canonical},
             'volumes': [{'type': 'bind', 'source': str(run_directory), 'target': '/run/pawtalk/relay-authority',
-                         'read_only': True, 'bind': {'create_host_path': False}}],
+                         'read_only': True, 'bind': {'create_host_path': True}}],
         }}})
         self.assertEqual(options['env']['PAWTALK_IMAGE'], self.state['image'])
         self.assertEqual(options['env']['PAWTALK_DATA_VOLUME'], self.state['volume'])

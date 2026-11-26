@@ -355,10 +355,13 @@ class Runtime:
         environment = {'PAWTALK_RELAY_HOST_BINDING': binding_json}
         if genesis_operation is not None:
             environment['PAWTALK_RELAY_GENESIS_OPERATION'] = genesis_operation
+        # The trusted supervisor has already validated the fresh directory.
+        # On subsequent Docker restarts the bind source may be recreated empty
+        # after /run is cleared. Server can then start Community without Relay.
         override = {'services': {'server': {
             'environment': environment,
             'volumes': [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
-                         'read_only': True, 'bind': {'create_host_path': False}}],
+                         'read_only': True, 'bind': {'create_host_path': True}}],
         }}}
         self._check_managed_start(state, config)
         self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',

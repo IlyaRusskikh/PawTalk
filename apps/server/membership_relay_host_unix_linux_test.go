@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -144,6 +145,23 @@ func TestRelayHostComposeTransportAcrossPIDNamespaces(t *testing.T) {
 		if _, secret, err := newRelayComposeHostTransport(runtimeRoot); !errors.Is(err, errRelayHostObservationDenied) || secret != [32]byte{} {
 			t.Fatalf("writable runtime mount yielded access: %v", err)
 		}
+		return
+	}
+	if os.Getenv("PAWTALK_TEST_COMPOSE_RELAY_EMPTY") == "1" {
+		var directory syscall.Stat_t
+		var mount syscall.Statfs_t
+		if syscall.Stat(runtimeRoot, &directory) != nil || directory.Uid != 0 || directory.Gid != 65532 ||
+			directory.Mode != syscall.S_IFDIR|0750 || syscall.Statfs(runtimeRoot, &mount) != nil || mount.Flags&relayHostMountReadOnly == 0 {
+			t.Fatal("empty runtime fixture did not have the correct root ownership, mode and read-only mount")
+		}
+		if entries, err := os.ReadDir(runtimeRoot); err != nil || len(entries) != 0 {
+			t.Fatalf("empty runtime mount has %d entries: %v", len(entries), err)
+		}
+		transport, secret, err := newRelayComposeHostTransport(runtimeRoot)
+		if !errors.Is(err, errRelayHostObservationDenied) || secret != [32]byte{} || transport != (relayHostUnixTransport{}) {
+			t.Fatalf("empty runtime mount yielded a Relay credential or transport: %v", err)
+		}
+		t.Log("empty read-only runtime mount denied, with no Relay key or transport")
 		return
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
