@@ -65,6 +65,14 @@ def _relay_authority_head(value):
     return dict(value)
 
 
+def _relay_authority_quarantined(authority):
+    if 'quarantined' not in authority:
+        return False
+    if authority['quarantined'] is not True:
+        raise ValueError('Invalid Relay recovery quarantine')
+    return True
+
+
 def _relay_host_mac(secret, domain, fields):
     frame = bytearray()
     for field in (domain, *fields):
@@ -250,6 +258,16 @@ class RelayRecoveryAuthority:
 
     def snapshot(self, project, generation):
         return self._read(project, generation)['authority']
+
+    def _quarantine_restore_locked(self):
+        """Fence the current Relay generation before a managed snapshot import."""
+        record = read_relay_recovery_floor(self.directory)
+        if record is None or record['schema'] != 2:
+            return
+        authority = record['authority']
+        if not _relay_authority_quarantined(authority):
+            authority['quarantined'] = True
+            save(self.path, record)
 
     def prepare(self, project, generation, current_head, proposed_head):
         self._require_admin()
@@ -513,6 +531,8 @@ class RelayRecoveryAuthority:
         if installed is None or installed.get('project') != project:
             raise ValueError('Relay recovery authority does not match the installed project')
         authority = record['authority']
+        if _relay_authority_quarantined(authority):
+            raise ValueError('Relay recovery authority is quarantined')
         fields = {'generation', 'committed', 'pending'}
         if (not fields <= authority.keys() <= fields | {'genesisAvailable', 'relayId'}
                 or not isinstance(authority['generation'], str)
@@ -753,6 +773,9 @@ class Controller:
     def _restore_snapshot(self,meta,archive,*,resume):
         previous = meta['state']
         self.require_compatible_server(previous)
+        # This path runs under the caller's operation.lock. A qualified image
+        # can restore Community but does not prove this Relay data is current.
+        self.relay_recovery._quarantine_restore_locked()
         restored = {**previous,'volume':previous['project']+'-restore-'+uuid.uuid4().hex[:12]}
         if self.state_file.exists() and self.state().get('relayRecoveryActivated', False) is not False:
             restored['relayRecoveryActivated'] = True

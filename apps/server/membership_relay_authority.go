@@ -142,8 +142,25 @@ func (authority relayAuthorityDatabase) installGenesis(ctx context.Context, tx *
 	if digest != approved.Digest {
 		return errRelayServerAuthorityMismatch
 	}
+	if err := requirePristineRelayState(ctx, tx); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO relay_server_authority (id,relay_id,generation_id,revision,operation,digest)
+		VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+		authority.scope.RelayID, authority.scope.GenerationID, approved.Revision, approved.Operation, approved.Digest)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return errRelayServerAuthorityMismatch
+	}
+	return err
+}
+
+func requirePristineRelayState(ctx context.Context, tx *sql.Tx) error {
 	var existingAuthority bool
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM relay_admission_grants
 			UNION ALL SELECT 1 FROM relay_community_memberships
@@ -160,17 +177,7 @@ func (authority relayAuthorityDatabase) installGenesis(ctx context.Context, tx *
 	if existingAuthority {
 		return errRelayServerAuthorityMismatch
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO relay_server_authority (id,relay_id,generation_id,revision,operation,digest)
-		VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-		authority.scope.RelayID, authority.scope.GenerationID, approved.Revision, approved.Operation, approved.Digest)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err == nil && count != 1 {
-		return errRelayServerAuthorityMismatch
-	}
-	return err
+	return nil
 }
 
 // A mutation must be deterministic for its captured input, including times,

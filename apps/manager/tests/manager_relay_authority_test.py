@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
+import base64
 import json
 import hmac
 import os
@@ -939,6 +940,148 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 self.manager.registered_relay_id()
         with patch.object(controller, 'admin', return_value=False), self.assertRaises(PermissionError):
             self.manager.registered_relay_id()
+
+    def relay_restore_fixture(self):
+        self.manager.template.parent.mkdir(parents=True)
+        self.manager.template.write_bytes(b'original fixture template')
+        controller.write_config(self.manager.etc / 'config.env', {'PAWTALK_PUBLIC_IP': '203.0.113.10'})
+        meta = dict(state=dict(self.installed, volume=self.project, identity='fixture room'),
+                    config={'PAWTALK_PUBLIC_IP': '192.0.2.10'},
+                    template=base64.b64encode(b'restored fixture template').decode())
+        archive = self.root / 'candidate.tar'
+        archive.write_bytes(b'synthetic snapshot data')
+        source = self.root / 'original-room'
+        source.write_bytes(b'original Community data')
+        return meta, archive, source
+
+    @requires_linux_root
+    def test_restore_quarantines_before_import_and_keeps_relay_denied_after_community_is_healthy(self):
+        self.explicit_genesis_fixture()
+        meta, archive, source = self.relay_restore_fixture()
+        floor = json.loads(self.authority.path.read_text())
+        floor['authority']['quarantined'] = True
+        marker = (self.manager.directory / release.RELAY_PROVISIONED_FILE).read_bytes()
+        imported = {}
+
+        def import_backup(state, candidate):
+            self.assertEqual(json.loads(self.authority.path.read_text()), floor)
+            self.assertEqual(self.manager.state(), self.installed)
+            self.assertEqual(self.manager.template.read_bytes(), b'original fixture template')
+            self.assertEqual(self.manager.config()['PAWTALK_PUBLIC_IP'], '203.0.113.10')
+            self.assertNotEqual(state['volume'], self.project)
+            self.assertEqual(candidate, archive)
+            imported[state['volume']] = candidate.read_bytes()
+
+        def healthy(state, _config, identity):
+            self.assertEqual(imported[state['volume']], b'synthetic snapshot data')
+            self.assertEqual(identity, 'fixture room')
+            self.assertEqual(json.loads(self.authority.path.read_text()), floor)
+
+        with (patch.object(self.manager.runtime, 'import_backup', side_effect=import_backup) as load,
+              patch.object(self.manager.runtime, 'start') as start,
+              patch.object(self.manager.runtime, 'healthy', side_effect=healthy) as check,
+              controller.lock(self.authority.lock_file, timeout=5)):
+            restored = self.manager._restore_snapshot(meta, archive, resume=True)
+        load.assert_called_once_with(restored, archive)
+        start.assert_called_once_with(restored, meta['config'])
+        check.assert_called_once_with(restored, meta['config'], 'fixture room')
+        self.assertEqual(source.read_bytes(), b'original Community data')
+        self.assertEqual(self.manager.state(), restored)
+        self.assertEqual(self.manager.template.read_bytes(), b'restored fixture template')
+        self.assertEqual(self.manager.config()['PAWTALK_PUBLIC_IP'], '192.0.2.10')
+        self.assertEqual((self.manager.directory / release.RELAY_PROVISIONED_FILE).read_bytes(), marker)
+        self.assertEqual(json.loads(self.authority.path.read_text()), floor)
+
+        for handler, fixture in ((self.authority.observe_runtime, self.observation_request),
+                                 (self.authority.authorize_genesis_runtime, self.genesis_request),
+                                 (self.authority.transition_runtime, lambda: self.transition_request('prepare')),
+                                 (self.authority.transition_runtime, lambda: self.transition_request('finalize'))):
+            binding, request, secret = fixture()
+            with self.assertRaisesRegex(ValueError, 'quarantined'):
+                handler(binding, request, secret, 1000)
+        with self.assertRaisesRegex(ValueError, 'quarantined'):
+            self.manager.registered_relay_id()
+        with patch.object(self.manager.runtime, 'start_relay') as relay_start:
+            with self.assertRaisesRegex(ValueError, 'quarantined'):
+                self.manager.serve_relay_authority(self.root / 'missing-runtime-root', 'a' * 64)
+            relay_start.assert_not_called()
+
+    def test_failed_restore_leaves_pending_relay_fenced_and_does_not_rewrite_the_quarantine_on_retry(self):
+        self.provision()
+        self.authority.prepare(self.project, self.generation, self.first, self.next)
+        meta, archive, source = self.relay_restore_fixture()
+        expected = json.loads(self.authority.path.read_text())
+        expected['authority']['quarantined'] = True
+        original = self.manager.state_file.read_bytes()
+        original_config = (self.manager.etc / 'config.env').read_bytes()
+
+        def failed_import(state, candidate):
+            self.assertNotEqual(state['volume'], self.project)
+            self.assertEqual(candidate, archive)
+            self.assertEqual(json.loads(self.authority.path.read_text()), expected)
+            raise OSError('synthetic candidate import failure')
+
+        with (patch.object(self.manager.runtime, 'import_backup', side_effect=failed_import) as load,
+              patch.object(self.manager.runtime, 'start') as start,
+              controller.lock(self.authority.lock_file, timeout=5)):
+            with self.assertRaisesRegex(OSError, 'candidate import failure'):
+                self.manager._restore_snapshot(meta, archive, resume=True)
+            durable = self.authority.path.read_bytes()
+            with patch.object(controller, 'save', side_effect=AssertionError('restore rewrote existing quarantine')):
+                with self.assertRaisesRegex(OSError, 'candidate import failure'):
+                    self.manager._restore_snapshot(meta, archive, resume=True)
+        self.assertEqual(load.call_count, 2)
+        start.assert_not_called()
+        self.assertEqual(self.authority.path.read_bytes(), durable)
+        self.assertEqual(json.loads(durable), expected)
+        self.assertEqual(self.manager.state_file.read_bytes(), original)
+        self.assertEqual((self.manager.etc / 'config.env').read_bytes(), original_config)
+        self.assertEqual(self.manager.template.read_bytes(), b'original fixture template')
+        self.assertEqual(source.read_bytes(), b'original Community data')
+        with self.assertRaisesRegex(ValueError, 'quarantined'):
+            self.authority.finalize(self.project, self.generation, self.next)
+
+    def test_restore_without_schema2_floor_does_not_create_relay_quarantine(self):
+        meta, archive, _source = self.relay_restore_fixture()
+        marker = self.manager.directory / release.RELAY_PROVISIONED_FILE
+        for floor in (None, {'schema': 1, 'project': self.project, 'minimumProtocol': 2}):
+            if floor is not None:
+                save(self.authority.path, floor)
+            original = self.authority.path.read_bytes() if floor is not None else None
+            with (self.subTest(floor=floor), patch.object(self.manager.runtime, 'import_backup', side_effect=OSError('at import')) as load,
+                  controller.lock(self.authority.lock_file, timeout=5)):
+                with self.assertRaisesRegex(OSError, 'at import'):
+                    self.manager._restore_snapshot(meta, archive, resume=True)
+                load.assert_called_once()
+            self.assertFalse(marker.exists())
+            if original is None:
+                self.assertFalse(self.authority.path.exists())
+            else:
+                self.assertEqual(self.authority.path.read_bytes(), original)
+
+    def test_restore_validates_compatibility_and_rejects_invalid_quarantine_flags_before_import(self):
+        self.provision()
+        meta, archive, _source = self.relay_restore_fixture()
+        original = self.authority.path.read_bytes()
+        with (patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}),
+              patch.object(self.manager.runtime, 'import_backup') as load,
+              controller.lock(self.authority.lock_file, timeout=5)):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.manager._restore_snapshot(meta, archive, resume=True)
+            load.assert_not_called()
+        self.assertEqual(self.authority.path.read_bytes(), original)
+        record = json.loads(original)
+        for invalid in (False, 1, 'true', None):
+            record['authority']['quarantined'] = invalid
+            save(self.authority.path, record)
+            binding, request, secret = self.observation_request()
+            with self.assertRaisesRegex(ValueError, 'Invalid Relay recovery quarantine'):
+                self.authority.observe_runtime(binding, request, secret, 1000)
+            with (patch.object(self.manager.runtime, 'import_backup') as load,
+                  controller.lock(self.authority.lock_file, timeout=5)):
+                with self.assertRaisesRegex(ValueError, 'Invalid Relay recovery quarantine'):
+                    self.manager._restore_snapshot(meta, archive, resume=True)
+                load.assert_not_called()
 
     def test_provision_denies_unknown_artifact_or_missing_anchor_after_activation(self):
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
