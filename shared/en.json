@@ -954,6 +954,8 @@
   "Хранилище недоступно": "Storage is unavailable",
   "Личное пространство заблокировано": "Your personal space is locked",
   "Личное пространство недоступно": "Your personal space is unavailable",
+  "Проверить доступ ещё раз": "Check access again",
+  "Вернуться на сервер": "Return to server",
   "Разблокируйте сеанс Windows, чтобы вернуться к личному пространству.": "Unlock your Windows session to return to your personal space.",
   "Не удалось подтвердить доступ к личному пространству.": "Could not verify access to your personal space.",
   "Заблокированные": "Blocked contacts",

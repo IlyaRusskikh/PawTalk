@@ -1,22 +1,28 @@
-import { useLayoutEffect, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 type Access = FriendsSystemAccess | 'loading';
 
-export function useFriendsSystemAccess(): Access {
+export function useFriendsSystemAccess(): { access: Access; retry?: () => void } {
   const { getFriendsSystemAccess, onFriendsSystemAccessChanged } = window.desktop ?? {};
   const [access, setAccess] = useState<Access>(() => {
     if (!getFriendsSystemAccess && !onFriendsSystemAccessChanged) return 'available';
     return getFriendsSystemAccess && onFriendsSystemAccessChanged ? 'loading' : 'unavailable';
   });
+  const [canRetry, setCanRetry] = useState(false);
+  const requestRetry = useRef<(() => void) | null>(null);
+  const retry = useCallback(() => requestRetry.current?.(), []);
 
   useLayoutEffect(() => {
+    setCanRetry(false);
     if (!getFriendsSystemAccess || !onFriendsSystemAccessChanged) {
       setAccess(!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? 'available' : 'unavailable');
       return;
     }
     setAccess('loading');
+    const getSnapshot = getFriendsSystemAccess;
     let active = true;
     let version = 0;
+    let retryVersion: number | undefined;
     let waitingForFocus = false;
     const foreground = () => !document.hidden && document.hasFocus();
 
@@ -38,6 +44,7 @@ export function useFriendsSystemAccess(): Access {
     try {
       unsubscribe = onFriendsSystemAccessChanged(next => {
         version++;
+        retryVersion = undefined;
         apply(next);
       });
     } catch {
@@ -46,22 +53,33 @@ export function useFriendsSystemAccess(): Access {
     }
     window.addEventListener('focus', onForeground);
     document.addEventListener('visibilitychange', onForeground);
-    void (async () => {
+    async function readSnapshot(current: number) {
       try {
-        const snapshot = await getFriendsSystemAccess();
+        const snapshot = await getSnapshot();
         if (current === version) apply(snapshot);
       } catch {
         if (current === version) apply('unavailable');
+      } finally {
+        if (current === retryVersion) retryVersion = undefined;
       }
-    })();
+    }
+    requestRetry.current = () => {
+      if (retryVersion !== undefined || !foreground()) return;
+      retryVersion = ++version;
+      setAccess('loading');
+      void readSnapshot(retryVersion);
+    };
+    setCanRetry(true);
+    void readSnapshot(current);
 
     return () => {
       active = false;
+      requestRetry.current = null;
       unsubscribe();
       window.removeEventListener('focus', onForeground);
       document.removeEventListener('visibilitychange', onForeground);
     };
   }, [getFriendsSystemAccess, onFriendsSystemAccessChanged]);
 
-  return access;
+  return { access, retry: canRetry ? retry : undefined };
 }

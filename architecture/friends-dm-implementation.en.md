@@ -302,6 +302,8 @@ Friends saves notification preferences inside the encrypted profile. The profile
 
 The Windows session lock and suspend close the Friends workspace, clear its badges, invalidate pending private operations and close the protected history store. When the session is available and the window returns to the foreground, Paw can restore the selected personal page. Community navigation and calls stay separate from this gate. An optional app-level PIN or Windows Hello prompt requires separate qualification.
 
+The restricted Paw page can return to the last Community server still in the local server list. If Windows access is temporarily unavailable, the page can request a fresh protected access snapshot. A newer system lock takes priority over an older retry response.
+
 Removing or blocking a confirmed friend closes the local relationship and keeps the archived messages. The Blocked contacts page can unblock a contact. A new request is required to establish a friendship again. Each confirmation applies to the relationship revision that the client opened. It expires if that relationship changes or the client loses protected access.
 
 The first-contact response worker hands a prepared packet to HTTPS while the local protected transaction still holds the validated relationship and packet. A block or removal committed before that handoff stops the send. The transaction releases before the worker waits for the Relay response. A retry uses the same ciphertext.

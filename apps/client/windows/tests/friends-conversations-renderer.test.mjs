@@ -1976,6 +1976,11 @@ async function runNavigationBadges() {
   const paw = () => document.querySelector('.member-home');
   const requestsTab = () => document.querySelector('.friends-nav-requests');
   const addContactTab = () => document.querySelector('.friends-nav-add-contact');
+  const accessGate = () => document.querySelector('.friends-access-gate');
+  const accessButton = label => [...(accessGate()?.querySelectorAll('button') ?? [])]
+    .find(element => element.textContent.trim() === label);
+  const returnToServer = () => accessButton('Вернуться на сервер');
+  const retryAccess = () => accessButton('Проверить доступ ещё раз');
   const badge = anchor => anchor()?.querySelector('.friends-navigation-badge');
   const communityBadge = () => document.querySelector('.member-server-list .member-unread-badge')?.textContent;
   const noBadges = () => !badge(paw) && !badge(requestsTab);
@@ -2053,6 +2058,7 @@ async function runNavigationBadges() {
     publishSystemAccess('locked');
     await until(() => !requestsTab() && noBadges() && document.body.textContent.includes('Личное пространство заблокировано'),
       'Windows lock did not replace private navigation and content');
+    check(!returnToServer() && !retryAccess(), 'Paw offered a previous Community or an app unlock action without one');
     publish({ unreadMessages:87, incomingRequests:5 });
     await delay(60);
     check(noBadges() && communityBadge() === '7', 'A late Friends count leaked or changed the Community badge');
@@ -2068,9 +2074,34 @@ async function runNavigationBadges() {
       'Returning to Paw did not restore Requests or displayed a stale private count');
     publishSystemAccess('locked');
     await until(() => !requestsTab(), 'Paw stayed open after a second Windows lock');
+    (await until(returnToServer, 'Paw did not offer to return to the previously selected Community')).click();
+    await until(() => communityButton.getAttribute('aria-current') === 'page' &&
+      document.getElementById('server-channels')?.textContent.includes('Fixture text'), 'Return from locked Paw did not reopen Community');
+    await until(() => document.activeElement?.matches('.room-chat .member-composer textarea'),
+      'Return from locked Paw did not preserve the ordinary Community composer focus');
+    paw().click();
+    await until(returnToServer, 'Returning to Community changed the private access state');
     publishSystemAccess('available');
     await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && document.activeElement?.id === 'home-friends-title',
       'Restoring Windows access in Paw did not return keyboard focus to the selected page');
+
+    publishSystemAccess('unavailable');
+    const firstRetryIndex = systemAccessReads.length;
+    (await until(retryAccess, 'Unavailable Paw did not offer to check access again')).click();
+    const staleRetry = await request(systemAccessReads, firstRetryIndex, []);
+    await until(() => accessGate()?.textContent.includes('Проверяем доступ к личному пространству…'),
+      'The access retry did not display its actual checking state');
+    check(returnToServer() && !requestsTab(), 'Pending access check hid the Community escape or exposed private content');
+    publishSystemAccess('locked');
+    staleRetry.resolve('available');
+    await delay(70);
+    check(accessGate()?.textContent.includes('Личное пространство заблокировано') && !requestsTab(),
+      'A retry response older than the Windows lock restored private access');
+    publishSystemAccess('unavailable');
+    (await until(retryAccess, 'Paw did not allow retry after a new unavailable state')).click();
+    (await request(systemAccessReads, firstRetryIndex + 1, [])).resolve('available');
+    await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && document.activeElement?.id === 'home-friends-title',
+      'A current access retry did not restore the previous Paw page and its focus');
 
     addContactTab().click();
     const cardField = await until(() => profile()?.querySelector('.friends-contact-card-verification textarea'),
