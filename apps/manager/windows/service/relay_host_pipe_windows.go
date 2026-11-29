@@ -37,8 +37,8 @@ type windowsRelayHostPipe struct {
 // The Server installation must have a service-specific SID in its token, and
 // the launcher must isolate the process and initial thread DACLs at creation,
 // before any untrusted process could duplicate a handle or control execution.
-// The launch token must keep subsequent thread objects equivalently isolated.
-// This check covers only the process object; serverProcess needs READ_CONTROL.
+// Also validate the launch token's default DACL for subsequently created
+// threads. serverProcess must allow the host to query its token and security.
 func newWindowsRelayHostPipe(root string, serverProcess windows.Handle) (*windowsRelayHostPipe, error) {
 	if !filepath.IsAbs(root) {
 		return nil, errWindowsRelayPeer
@@ -57,8 +57,11 @@ func newWindowsRelayHostPipe(root string, serverProcess windows.Handle) (*window
 		return nil, errWindowsRelayPeer
 	}
 	service, _, _, err := windows.LookupSID("", `NT SERVICE\`+serviceName("server", root))
-	if err != nil || service.Equals(localService) || !windowsRelayServiceToken(serverProcess, localService, service) {
+	if err != nil || service.Equals(localService) {
 		return nil, errWindowsRelayPeer
+	}
+	if err := verifyWindowsRelayServiceToken(serverProcess, localService, service, system); err != nil {
+		return nil, err
 	}
 	processSecurity, err := windows.GetSecurityInfo(serverProcess, windows.SE_KERNEL_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
@@ -101,26 +104,27 @@ func windowsRelayProcessSecurityMatches(descriptor *windows.SECURITY_DESCRIPTOR,
 		(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(system)
 }
 
-func windowsRelayServiceToken(process windows.Handle, account, service *windows.SID) bool {
+func verifyWindowsRelayServiceToken(process windows.Handle, account, service, system *windows.SID) error {
 	var token windows.Token
 	if windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token) != nil {
-		return false
+		return errWindowsRelayPeer
 	}
 	defer token.Close()
 	user, err := token.GetTokenUser()
 	if err != nil || !user.User.Sid.Equals(account) {
-		return false
+		return errWindowsRelayPeer
 	}
 	groups, err := token.GetTokenGroups()
 	if err != nil {
-		return false
+		return errWindowsRelayPeer
 	}
 	for _, group := range groups.AllGroups() {
-		if group.Sid.Equals(service) {
-			return group.Attributes&(windows.SE_GROUP_ENABLED|windows.SE_GROUP_USE_FOR_DENY_ONLY) == windows.SE_GROUP_ENABLED
+		if group.Sid.Equals(service) &&
+			group.Attributes&(windows.SE_GROUP_ENABLED|windows.SE_GROUP_USE_FOR_DENY_ONLY) == windows.SE_GROUP_ENABLED {
+			return verifyWindowsRelayThreadDefaults(token, service, system)
 		}
 	}
-	return false
+	return errWindowsRelayPeer
 }
 
 func bindWindowsRelayHostPipe(serverProcess windows.Handle, descriptor *windows.SECURITY_DESCRIPTOR) (*windowsRelayHostPipe, error) {
