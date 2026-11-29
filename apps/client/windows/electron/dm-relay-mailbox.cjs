@@ -1,6 +1,7 @@
 'use strict';
 
 const https = require('node:https');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { addAbortSignal, Readable } = require('node:stream');
 const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
@@ -91,6 +92,11 @@ function attachmentReservationFrom(reply) {
   if (!isShape(reply, ['objectId', 'state']) || !attachmentId(reply.objectId)
       || (reply.state !== 'reserved' && reply.state !== 'published')) throw mailboxError('PROTOCOL');
   return { objectId: reply.objectId, state: reply.state };
+}
+
+function attachmentReservationV2From(reply) {
+  if (!isShape(reply, ['objectId', 'state', 'routeRevision']) || !timestamp(reply.routeRevision)) throw mailboxError('PROTOCOL');
+  return { ...attachmentReservationFrom({ objectId: reply.objectId, state: reply.state }), routeRevision: reply.routeRevision };
 }
 
 function attachmentUploadProgressFrom(reply, objectId, ciphertextBytes) {
@@ -457,6 +463,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendResolution = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
+  let supportsAttachmentReferences = false;
   let tail = Promise.resolve();
   let pending = 0;
 
@@ -497,6 +504,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
+            const references = response.headersDistinct['pawtalk-attachment-references'];
+            supportsAttachmentReferences = supportsAttachments && references?.length === 1 && references[0] === '1';
           }
           readMailboxResponse(response, socket, maxBytes, resolve, reject, attachmentControl);
         });
@@ -516,7 +525,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     }
   }
 
-  async function exchangeAttachment(upload, download, operationSignal) {
+  async function exchangeAttachment(upload, download, operationSignal, sendBody) {
     if (lifetime.signal.aborted || !socket.writable || !credential) throw mailboxError('CLOSED');
     if (upload?.source.destroyed || (upload && Readable.isDisturbed(upload.source))) throw mailboxError('INVALID');
     const deadline = new AbortController();
@@ -587,7 +596,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
               reject(mailboxError('PROTOCOL'));
               return;
             }
-            uploadTask = writeAttachmentBytes(request, upload, transferSignal);
+            // Headers and body have separate handoffs. A delayed 100 can
+            // arrive after membership, device or foreground authorization ends.
+            uploadTask = sendBody(() => writeAttachmentBytes(request, upload, transferSignal), () => {
+              if (responseStarted || transferSignal.aborted) throw mailboxError('CLOSED');
+            });
             uploadTask.catch(reject);
           });
           request.flushHeaders();
@@ -611,6 +624,34 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     }, ...guard);
   }
 
+  async function guardedSend(run, beforeSend, withSend, requireLive) {
+    requireLive();
+    if (!withSend) {
+      if (beforeSend) await beforeSend();
+      requireLive();
+      return run();
+    }
+    // Release local read fences after handoff and before awaiting remote I/O.
+    let response;
+    let handoffOpen = true;
+    try {
+      await withSend(() => {
+        if (!handoffOpen || response) throw mailboxError('INVALID');
+        requireLive();
+        response = run();
+        response.catch(() => {});
+      });
+    } catch (error) {
+      handoffOpen = false;
+      if (response) await response.catch(() => {});
+      throw error;
+    } finally {
+      handoffOpen = false;
+    }
+    if (!response) throw mailboxError('INVALID');
+    return response;
+  }
+
   function queueOperation(prepare, beforeSend, operationSignal, withSend) {
     if (operationSignal !== undefined && !(operationSignal instanceof AbortSignal)) throw mailboxError('INVALID');
     if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
@@ -619,37 +660,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     pending++;
     // The guard runs after earlier operations, immediately before the
     // authenticated write. A local revocation does not poison the connection.
-    const current = tail.then(async () => {
-      const requireLive = () => {
-        if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
-      };
-      requireLive();
-      if (!withSend) {
-        if (beforeSend) await beforeSend();
-        requireLive();
-        return run(operationSignal);
-      }
-      // The caller may hold its local read fences until the request is handed
-      // to the pinned transport. It releases them before waiting for a reply.
-      let response;
-      let handoffOpen = true;
-      try {
-        await withSend(() => {
-          if (!handoffOpen || response) throw mailboxError('INVALID');
-          requireLive();
-          response = run(operationSignal);
-          response.catch(() => {});
-        });
-      } catch (error) {
-        handoffOpen = false;
-        if (response) await response.catch(() => {});
-        throw error;
-      } finally {
-        handoffOpen = false;
-      }
-      if (!response) throw mailboxError('INVALID');
-      return response;
-    }).finally(() => { pending--; });
+    const current = tail.then(() => guardedSend(() => run(operationSignal), beforeSend, withSend, () => {
+      if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
+    })).finally(() => { pending--; });
     tail = current.catch(() => {});
     return current;
   }
@@ -682,6 +695,16 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (!supportsAttachmentResume || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
   }
 
+  function queueAttachmentUpload(upload, guard) {
+    const [beforeSend, signal, withSend] = sendGuard(guard);
+    // The HTTP callback inherits the async context of the header handoff.
+    // Enter the caller's context before reopening local authorization.
+    const runOutsideHandoff = AsyncLocalStorage.snapshot();
+    const sendBody = (run, requireLive) => runOutsideHandoff(guardedSend, run, beforeSend, withSend, requireLive);
+    return queueOperation(() => operationSignal => exchangeAttachment(upload, null, operationSignal, sendBody),
+      beforeSend, signal, withSend);
+  }
+
   function attachmentUploadControl(op, input, guard) {
     requireAttachmentResume();
     const { objectId, ciphertextBytes } = input ?? {};
@@ -695,26 +718,49 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     }, maxControlBytes, ...sendGuard(guard));
   }
 
+  function reserveAttachment(op, input, guard, parse) {
+    if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
+    if (!isShape(input, ['requestId', 'recipientId', 'recipientDeviceId', 'envelopeId', 'expiresAtMs', 'ciphertextBytes', 'digest'])) {
+      throw mailboxError('INVALID');
+    }
+    const { requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertextBytes, digest } = input;
+    if (!attachmentId(requestId) || ![recipientId, recipientDeviceId, envelopeId, digest].every(value => hex(value))
+        || !timestamp(expiresAtMs) || !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0) throw mailboxError('INVALID');
+    return serial(() => ({ op, requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs,
+      ciphertextBytes, digest }), parse, maxControlBytes, ...sendGuard(guard));
+  }
+
   const mailbox = Object.freeze({
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
+    get supportsAttachmentReferences() { return supportsAttachmentReferences; },
     async submit(input, guard) {
       if (input != null && Object.hasOwn(input, 'attachmentIds')) throw mailboxError('INVALID');
       const envelope = outgoingEnvelope(input);
       return serial(() => ({ op: 'submit', ...envelope }), sequenceFrom, undefined, ...sendGuard(guard));
     },
     async reserveAttachment(input, guard) {
-      if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
-      if (!isShape(input, ['requestId', 'recipientId', 'recipientDeviceId', 'envelopeId', 'expiresAtMs', 'ciphertextBytes', 'digest'])) {
+      return reserveAttachment('reserveAttachment', input, guard, attachmentReservationFrom);
+    },
+    async reserveAttachmentV2(input, guard) {
+      if (!supportsAttachmentReferences) throw mailboxError('DENIED');
+      return reserveAttachment('reserveAttachmentV2', input, guard, attachmentReservationV2From);
+    },
+    async fetchAttachmentReference(input, guard) {
+      if (!supportsAttachmentReferences || !(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'senderDeviceId', 'envelopeId', 'objectId']) || !attachmentId(input.objectId)) {
         throw mailboxError('INVALID');
       }
-      const { requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertextBytes, digest } = input;
-      if (!attachmentId(requestId) || ![recipientId, recipientDeviceId, envelopeId, digest].every(value => hex(value))
-          || !timestamp(expiresAtMs) || !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0) throw mailboxError('INVALID');
-      return serial(() => ({ op: 'reserveAttachment', requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs,
-        ciphertextBytes, digest }), attachmentReservationFrom, maxControlBytes, ...sendGuard(guard));
+      const address = senderAddress(input);
+      const { objectId } = input;
+      return serial(() => ({ op: 'fetchAttachmentReference', ...address, objectId }), reply => {
+        if (!isShape(reply, ['objectId', 'routeRevision', 'expiresAtMs']) || reply.objectId !== objectId ||
+            !timestamp(reply.routeRevision) || !timestamp(reply.expiresAtMs)) throw mailboxError('PROTOCOL');
+        return Object.freeze({ relayId: selected.relayId, generationId: selected.generationId,
+          objectId, routeRevision: reply.routeRevision, expiresAtMs: reply.expiresAtMs });
+      }, maxControlBytes, ...sendGuard(guard));
     },
     async submitWithAttachments(input, guard) {
       if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
@@ -734,8 +780,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           || !timestamp(ciphertextBytes) || !(source instanceof Readable) || source.destroyed || Readable.isDisturbed(source)) {
         throw mailboxError('INVALID');
       }
-      return queueOperation(() => signal => exchangeAttachment({ objectId, ciphertextBytes, source }, null, signal),
-        ...sendGuard(guard));
+      return queueAttachmentUpload({ objectId, ciphertextBytes, source }, guard);
     },
     async attachmentUploadOffset(input, guard) {
       return attachmentUploadControl('attachmentUploadOffset', input, guard);
@@ -750,7 +795,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         throw mailboxError('INVALID');
       }
       const upload = { objectId, offset, ciphertextBytes: length, totalBytes: ciphertextBytes, source };
-      return queueOperation(() => signal => exchangeAttachment(upload, null, signal), ...sendGuard(guard));
+      return queueAttachmentUpload(upload, guard);
     },
     async finishAttachmentUpload(input, guard) {
       return attachmentUploadControl('finishAttachmentUpload', input, guard);

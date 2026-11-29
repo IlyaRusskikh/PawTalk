@@ -26,6 +26,14 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
   };
   const fence = { withSend(start) { start(); } };
   const reserved = await sender.reserveAttachment(metadata, fence);
+  assert.equal(sender.supportsAttachmentReferences, true);
+  assert.equal(recipient.supportsAttachmentReferences, true);
+  const bound = await sender.reserveAttachmentV2(metadata, fence);
+  assert.equal(bound.objectId, reserved.objectId);
+  assert.equal(bound.state, reserved.state);
+  assert(Number.isSafeInteger(bound.routeRevision) && bound.routeRevision > 0);
+  const referenceQuery = { ...key, objectId: reserved.objectId };
+  await assert.rejects(recipient.fetchAttachmentReference(referenceQuery, fence), deny);
   assert.match(reserved.objectId, /^[a-f0-9]{64}$/);
   assert.equal(reserved.state, 'reserved');
   assert.deepEqual(await sender.reserveAttachment(metadata, fence), reserved);
@@ -56,7 +64,7 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
     assert.deepEqual(await uploadResumableRelayAttachment({ ...upload, openSource() {
       assert.fail('published attachment opened its local source');
     } }), progress);
-    assert.equal(guarded, 6, 'each attachment operation passes the local send fence');
+    assert.equal(guarded, 8, 'each attachment operation and both PATCH bodies pass the local send fence');
     sender = await reopenSender();
   } else {
     assert.deepEqual(await sender.uploadAttachment({
@@ -67,6 +75,10 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
   const sequence = await sender.submitWithAttachments(attached, fence);
   assert.equal(await sender.submitWithAttachments(attached, fence), sequence);
   assert.deepEqual(await recipient.fetch(key, fence), { ciphertext: submission.ciphertext, expiresAtMs: submission.expiresAtMs });
+  const reference = await recipient.fetchAttachmentReference(referenceQuery, fence);
+  assert.equal(reference.objectId, reserved.objectId);
+  assert.equal(reference.routeRevision, bound.routeRevision);
+  assert.equal(reference.expiresAtMs, submission.expiresAtMs);
 
   const address = { ...key, objectId: reserved.objectId, ciphertextBytes: bytes.length };
   await assert.rejects(sender.downloadAttachment({ ...address, offset: 0, consume() {
@@ -82,6 +94,7 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
 
   const recovered = await reopenRecipient();
   await recovered.acknowledge(key, digest(submission.ciphertext), fence);
+  assert.deepEqual(await recovered.fetchAttachmentReference(referenceQuery, fence), reference);
   const rest = [partial];
   const result = await recovered.downloadAttachment({
     ...address, offset: partial.length,

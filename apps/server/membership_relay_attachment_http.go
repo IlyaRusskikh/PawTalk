@@ -21,6 +21,17 @@ type relayAttachmentHTTPReply struct {
 	State    string `json:"state"`
 }
 
+type relayAttachmentV2HTTPReply struct {
+	relayAttachmentHTTPReply
+	RouteRevision int64 `json:"routeRevision"`
+}
+
+type relayAttachmentReferenceHTTPReply struct {
+	ObjectID      string `json:"objectId"`
+	RouteRevision int64  `json:"routeRevision"`
+	ExpiresAtMS   int64  `json:"expiresAtMs"`
+}
+
 type relayAttachmentUploadHTTPReply struct {
 	relayAttachmentHTTPReply
 	Offset int64 `json:"offset"`
@@ -115,7 +126,45 @@ func (handler *relayMailboxHTTPHandler) reserveAttachmentHTTP(ctx context.Contex
 	if err != nil {
 		return err
 	}
+	if request.op == "reserveAttachmentV2" {
+		revision := record.Request.RouteRevision
+		if revision <= 0 || revision > relayHostSafeInteger {
+			return relaypolicy.ErrAttachmentUnavailable
+		}
+		return reply(relayAttachmentV2HTTPReply{relayAttachmentHTTPReply: wire, RouteRevision: revision})
+	}
 	return reply(wire)
+}
+
+func (handler *relayMailboxHTTPHandler) fetchAttachmentReferenceHTTP(ctx context.Context, controller *http.ResponseController,
+	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error) error {
+	key, id, ok := relayAttachmentHTTPAddress(request)
+	if !ok || !handler.attachmentHTTPReady() {
+		return relaypolicy.ErrAttachmentUnavailable
+	}
+	return handler.mailbox.withAttachmentHandoff(ctx, binding, credential, key, id,
+		func(handoff context.Context, record relaypolicy.AttachmentReservation) error {
+			revision, expiry := record.Request.RouteRevision, record.Request.ExpiresAt.UnixMilli()
+			if revision <= 0 || revision > relayHostSafeInteger || expiry <= 0 || expiry > relayHostSafeInteger {
+				return relaypolicy.ErrAttachmentUnavailable
+			}
+			return relayMailboxHandoff(handoff, controller, func() error {
+				return reply(relayAttachmentReferenceHTTPReply{
+					ObjectID: hex.EncodeToString(record.ID[:]), RouteRevision: revision, ExpiresAtMS: expiry,
+				})
+			})
+		})
+}
+
+func relayAttachmentHTTPAddress(request relayMailboxHTTPRequest) (relaypolicy.DeviceEnvelopeKey, [32]byte, bool) {
+	id, validID := decodeRelayAttachmentHex(request.objectID)
+	if !validID || id == [32]byte{} || !validHexID(request.senderID, 64) ||
+		!validHexID(request.senderDeviceID, 64) || !validHexID(request.envelopeID, 64) {
+		return relaypolicy.DeviceEnvelopeKey{}, [32]byte{}, false
+	}
+	return relaypolicy.DeviceEnvelopeKey{
+		SenderID: request.senderID, SenderDeviceID: request.senderDeviceID, EnvelopeID: request.envelopeID,
+	}, id, true
 }
 
 func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.ResponseWriter, r *http.Request) {
@@ -279,11 +328,10 @@ func readRelayAttachmentBody(transfer context.Context, controller *http.Response
 
 func (handler *relayMailboxHTTPHandler) serveAttachmentDownloadHTTP(w http.ResponseWriter, r *http.Request,
 	controller *http.ResponseController, request relayMailboxHTTPRequest, binding [32]byte, written *bool) error {
-	id, validID := decodeRelayAttachmentHex(request.objectID)
+	key, id, validAddress := relayAttachmentHTTPAddress(request)
 	credential, err := relayMailboxBearer(r.Header.Values("Authorization"))
-	if err != nil || !handler.attachmentHTTPReady() || !validID || id == [32]byte{} || request.offset == nil ||
-		*request.offset < 0 || *request.offset > relayHostSafeInteger || !validHexID(request.senderID, 64) ||
-		!validHexID(request.senderDeviceID, 64) || !validHexID(request.envelopeID, 64) {
+	if err != nil || !handler.attachmentHTTPReady() || !validAddress || request.offset == nil ||
+		*request.offset < 0 || *request.offset > relayHostSafeInteger {
 		return relaypolicy.ErrAttachmentUnavailable
 	}
 	release, available := handler.acquireAttachmentTransfer()
@@ -292,9 +340,6 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentDownloadHTTP(w http.Respo
 		return writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
 	}
 	defer release()
-	key := relaypolicy.DeviceEnvelopeKey{
-		SenderID: request.senderID, SenderDeviceID: request.senderDeviceID, EnvelopeID: request.envelopeID,
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), relayAttachmentHTTPTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()

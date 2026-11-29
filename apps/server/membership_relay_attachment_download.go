@@ -87,25 +87,41 @@ func (mailbox relayDeviceMailbox) downloadAttachment(ctx context.Context, bindin
 func (mailbox relayDeviceMailbox) handoffAttachmentBlock(ctx context.Context, binding [32]byte, credential string,
 	key relaypolicy.DeviceEnvelopeKey, expected relaypolicy.AttachmentReservation, block []byte,
 	send func(context.Context, []byte, int64, time.Time) error) error {
+	return mailbox.withAttachmentHandoff(ctx, binding, credential, key, expected.ID,
+		func(handoff context.Context, record relaypolicy.AttachmentReservation) error {
+			if record != expected {
+				return relaypolicy.ErrAttachmentUnavailable
+			}
+			deadline, _ := handoff.Deadline()
+			return send(handoff, block, expected.Request.CiphertextBytes, deadline)
+		})
+}
+
+// withAttachmentHandoff checks the pinned recipient, live route and manifest
+// reference under the same room fence used for the bounded response write.
+func (mailbox relayDeviceMailbox) withAttachmentHandoff(ctx context.Context, binding [32]byte, credential string,
+	key relaypolicy.DeviceEnvelopeKey, id [32]byte,
+	send func(context.Context, relaypolicy.AttachmentReservation) error) error {
+	if mailbox.authorize == nil || binding == ([32]byte{}) || id == ([32]byte{}) || send == nil {
+		return relaypolicy.ErrAttachmentUnavailable
+	}
 	gate := mailbox.gate
 	held, observation, release, err := gate.holdCurrent(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
+	var record relaypolicy.AttachmentReservation
 	var expires time.Time
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		record, deadline, err := mailbox.checkAttachmentDownload(ctx, tx, binding, credential, key, expected.ID)
+		var err error
+		record, expires, err = mailbox.checkAttachmentDownload(ctx, tx, binding, credential, key, id)
 		if err != nil {
 			return err
 		}
-		if record != expected {
-			return relaypolicy.ErrAttachmentUnavailable
-		}
-		expires = deadline
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	})
 	if err != nil {
@@ -116,6 +132,5 @@ func (mailbox relayDeviceMailbox) handoffAttachmentBlock(ctx context.Context, bi
 	if err := handoff.Err(); err != nil {
 		return err
 	}
-	deadline, _ := handoff.Deadline()
-	return send(handoff, block, expected.Request.CiphertextBytes, deadline)
+	return send(handoff, record)
 }

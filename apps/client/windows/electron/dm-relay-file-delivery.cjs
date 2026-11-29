@@ -1,0 +1,151 @@
+'use strict';
+
+const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { readStagedOutgoingDMFileFromTransaction, stageOutgoingDMFile } = require('./dm-outgoing-file.cjs');
+const { uploadResumableRelayAttachment } = require('./dm-relay-attachment-upload.cjs');
+const { openRelayMailbox, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile,
+  withFriendsSealedUploadSource } = require('./friends-sealed-file-store.cjs');
+
+class FileSendUnavailable extends Error {}
+class FileAlreadyDelivered extends Error {}
+
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value) && /[1-9a-f]/.test(value);
+const positive = value => Number.isSafeInteger(value) && value > 0;
+
+// Trusted main holds the exact roster, recipient-capability and route lease.
+// The callback fences every state-changing network handoff and must release
+// its lock before awaiting the Relay response, like the text outbox.
+async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
+  expiresAtMs, relay, withCurrent, requireCurrent, supportsRecipient, signal, now = Date.now }) {
+  const address = copyDMAddress(input);
+  const expected = Object.freeze({ ...relay?.expected });
+  const { relayId, generationId } = expected;
+  if (![fileId, originAuthorization, recipientAuthorization, relayId, generationId, address.envelopeId].every(isId) || !positive(expiresAtMs) ||
+      expected.profileId !== address.senderProfileId || expected.deviceId !== address.senderDeviceId ||
+      address.senderProfileId === address.recipientProfileId ||
+      [withCurrent, requireCurrent, supportsRecipient, relay?.signChallenge, now].some(fn => typeof fn !== 'function')) {
+    throw new TypeError('Trusted DM file delivery scope is required');
+  }
+  const scope = Object.freeze({ address, fileId, originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs });
+  const signals = [signal, relay.signal].filter(Boolean);
+  const lifetime = signals.length ? AbortSignal.any(signals) : undefined;
+  let observedAt = 0;
+  function liveTime() {
+    lifetime?.throwIfAborted();
+    const at = now();
+    if (!positive(at) || at < observedAt || at >= expiresAtMs ||
+        requireCurrent(scope) !== true || supportsRecipient(scope) !== true) throw new FileSendUnavailable();
+    observedAt = at;
+    return at;
+  }
+  const mailboxOptions = { ...relay, expected, signal: lifetime, async signChallenge(challenge) {
+    liveTime();
+    const proof = await relay.signChallenge(challenge);
+    liveTime();
+    return proof;
+  } };
+  const pairs = new FriendsPairStore({ storage, localProfileId: address.senderProfileId });
+  async function requirePair(tx) {
+    const { pair } = await pairs.readPairFromTransaction(tx, address.senderProfileId, address.recipientProfileId) ?? {};
+    if (!pair || pair.blocked || pair.friendSinceMs === null || pair.changedAtMs > liveTime()) throw new FileSendUnavailable();
+  }
+  const readPacket = tx => readStagedOutgoingDMFileFromTransaction(tx, { storage, address, nowMs: liveTime() });
+  function checkPacket(packet, manifest, objectId) {
+    const { descriptor, receiptDigest } = packet ?? {};
+    const ref = descriptor?.reference;
+    if (!ref || descriptor.fileId !== fileId || descriptor.messageId !== manifest.file.messageId ||
+        descriptor.ciphertextDigest !== manifest.ciphertextDigest || descriptor.ciphertextBytes !== manifest.ciphertextBytes ||
+        descriptor.originAuthorization !== manifest.file.originAuthorization || descriptor.recipientAuthorization !== recipientAuthorization ||
+        ref.relayId !== relayId || ref.generationId !== generationId || ref.expiresAtMs !== expiresAtMs ||
+        (objectId !== undefined && ref.objectId !== objectId)) throw new FileSendUnavailable();
+    if (receiptDigest !== null) throw new FileAlreadyDelivered();
+    return packet;
+  }
+  function sendGuard(check) {
+    return { signal: lifetime, async withSend(start) {
+      const started = await withCurrent(() => storage.transaction(async tx => {
+        await check(tx);
+        liveTime();
+        start();
+        return true;
+      }));
+      if (started !== true) throw new FileSendUnavailable();
+    } };
+  }
+  let mailbox;
+  async function openFileMailbox() {
+    mailbox = await openRelayMailbox(mailboxOptions);
+    requireDirectMailbox(mailbox, address.senderProfileId, address.senderDeviceId, 'send');
+    if (!mailbox.supportsAttachmentReferences || !mailbox.supportsAttachmentResume) throw new FileSendUnavailable();
+  }
+  try {
+    const initial = await withCurrent(() => storage.transaction(async tx => {
+      liveTime();
+      await requirePair(tx);
+      const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: address.senderProfileId, fileId });
+      if (!manifest || manifest.file.originDeviceId !== address.senderDeviceId || manifest.file.originAuthorization !== originAuthorization ||
+          manifest.file.peerProfileId !== address.recipientProfileId) throw new FileSendUnavailable();
+      const packet = await readPacket(tx);
+      if (packet) checkPacket(packet, manifest);
+      else if (await tx.getOutgoing(address)) throw new FileSendUnavailable();
+      return { manifest, packet };
+    }));
+    if (!initial) throw new FileSendUnavailable();
+    const { manifest } = initial;
+    const target = { recipientId: address.recipientProfileId, recipientDeviceId: address.recipientDeviceId,
+      envelopeId: address.envelopeId, expiresAtMs };
+    return await withFriendsSealedUploadSource({ directory, storage, manifest, signal: lifetime,
+      requireCurrent: () => !!liveTime() }, async openSource => {
+      let packet = initial.packet;
+      if (!packet) {
+        await openFileMailbox();
+        const { objectId, routeRevision } = await mailbox.reserveAttachmentV2({ ...target, requestId: address.envelopeId,
+          ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest }, sendGuard(async tx => {
+          await requirePair(tx);
+          if (await tx.getOutgoing(address)) throw new FileSendUnavailable();
+        }));
+        mailbox.close();
+        mailbox = undefined;
+        const reference = { relayId, generationId, objectId, routeRevision, expiresAtMs };
+        const staged = await withCurrent(() => stageOutgoingDMFile({ storage, address, manifest,
+          binding: { recipientAuthorization, reference }, requireCurrent: () => !!liveTime(),
+          supportsRecipient: () => supportsRecipient(scope), now,
+          verifySealed: (_scope, tx) => verifyFriendsSealedFile({ directory, tx, manifest, signal: lifetime }) }));
+        if (staged?.status !== 'staged' && staged?.status !== 'already-staged') throw new FileSendUnavailable();
+        packet = checkPacket(await withCurrent(() => storage.transaction(readPacket)), manifest, objectId);
+        if (packet.descriptor.reference.routeRevision !== routeRevision) throw new FileSendUnavailable();
+      }
+      const { objectId, routeRevision } = packet.descriptor.reference;
+      const guard = sendGuard(async tx => {
+        const current = checkPacket(await readPacket(tx), manifest, objectId);
+        if (current.descriptor.reference.routeRevision !== routeRevision || !current.ciphertext.equals(packet.ciphertext)) {
+          throw new FileSendUnavailable();
+        }
+      });
+      await uploadResumableRelayAttachment({ relay: mailboxOptions, objectId, ciphertextBytes: manifest.ciphertextBytes,
+        openSource, guard });
+      await openFileMailbox();
+      const sequence = await mailbox.submitWithAttachments({ ...target, ciphertext: packet.ciphertext, attachmentIds: [objectId] }, guard);
+      return { status: 'relay-accepted', sequence };
+    });
+  } catch (error) {
+    if (error instanceof FileAlreadyDelivered) return { status: 'delivered' };
+    if (error instanceof FileSendUnavailable || error?.code === 'DM_RELAY_MAILBOX_DENIED') return { status: 'unavailable' };
+    if (!lifetime?.aborted) {
+      // The mailbox normalizes local challenge/body failures as transfer
+      // errors. Re-evaluate the held lease before scheduling any retry.
+      try { liveTime(); } catch (authorityError) {
+        if (authorityError instanceof FileSendUnavailable) return { status: 'unavailable' };
+        throw authorityError;
+      }
+      if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' || error?.code === 'DM_RELAY_MAILBOX_BUSY') return { status: 'retry' };
+    }
+    throw error;
+  } finally {
+    mailbox?.close();
+  }
+}
+
+module.exports = { deliverRelayDMFile };

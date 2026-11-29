@@ -120,10 +120,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitWithAttachments":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
-	case "reserveAttachment":
+	case "reserveAttachment", "reserveAttachmentV2":
 		expected = []string{"requestId", "recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertextBytes", "digest"}
 	case "fetchAttachment":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "objectId", "offset"}
+	case "fetchAttachmentReference":
+		expected = []string{"senderId", "senderDeviceId", "envelopeId", "objectId"}
 	case "attachmentUploadOffset", "finishAttachmentUpload":
 		expected = []string{"objectId"}
 	case "issueFriendCode", "revokeFriendCode":
@@ -263,6 +265,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.attachmentHTTPReady() {
 			w.Header().Set("PawTalk-Attachments", "1")
+			w.Header().Set("PawTalk-Attachment-References", "1")
 			if handler.attachmentResumeHTTPReady() {
 				w.Header().Set("PawTalk-Attachment-Resume", "1")
 			}
@@ -343,8 +346,11 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if err != nil {
 		return err
 	}
-	if request.op == "reserveAttachment" {
+	if request.op == "reserveAttachment" || request.op == "reserveAttachmentV2" {
 		return handler.reserveAttachmentHTTP(ctx, request, binding, credential, reply)
+	}
+	if request.op == "fetchAttachmentReference" {
+		return handler.fetchAttachmentReferenceHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	scope := relayInboxScope(binding, credential)
 	if request.op == "pending" {

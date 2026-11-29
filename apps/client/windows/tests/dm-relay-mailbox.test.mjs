@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
+import fs from 'node:fs/promises';
 import https from 'node:https';
 import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import tls from 'node:tls';
@@ -17,6 +20,9 @@ const { acceptDMReceipt, encodeDMReceipt, encodeDMText } = require('../electron/
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+const { deliverRelayDMFile } = require('../electron/dm-relay-file-delivery.cjs');
+const { persistFriendsSealedFile } = require('../electron/friends-sealed-file-store.cjs');
+const { decodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
 const { stageFirstContactResolution } = require('../electron/friends-first-contact-resolution-send.cjs');
@@ -52,19 +58,19 @@ function fixtureCertificate() {
   };
   const seq = (...parts) => der(0x30, ...parts);
   const cn = seq(der(0x31, seq(der(6, Buffer.from('550403', 'hex')), der(0x0c, Buffer.from('loopback fixture')))));
-  const algorithm = seq(der(6, Buffer.from('2b6570', 'hex')));
+  const algorithm = seq(der(6, Buffer.from('2a8648ce3d040302', 'hex')));
   const validity = seq(der(0x18, Buffer.from('20200101000000Z')), der(0x18, Buffer.from('20990101000000Z')));
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const tbs = seq(der(0xa0, der(2, Buffer.of(2))), der(2, Buffer.of(1)), algorithm, cn, validity, cn,
     publicKey.export({ type: 'spki', format: 'der' }));
-  const certificate = seq(tbs, algorithm, der(3, Buffer.of(0), sign(null, tbs, privateKey)));
+  const certificate = seq(tbs, algorithm, der(3, Buffer.of(0), sign('sha256', tbs, privateKey)));
   const lines = certificate.toString('base64').match(/.{1,64}/g).join('\n');
   return { key: privateKey.export({ type: 'pkcs8', format: 'pem' }), cert: '-----BEGIN CERTIFICATE-----\n' + lines
     + '\n-----END CERTIFICATE-----\n', fingerprint: createHash('sha256').update(certificate).digest('hex') };
 }
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
-  friendResolution = false, attachmentHeader, onUpload, resumeHeader) {
+  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -121,6 +127,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
+            ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
           });
           break;
         default:
@@ -157,26 +164,27 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     await new Promise(resolve => server.close(resolve));
     assert.equal(failure, undefined);
   });
+  function options(overrides = {}) {
+    return { origin, expected, async signChallenge(input) {
+      signingCalls++;
+      assert.equal(input.socket, injectedSocket);
+      assert.deepEqual(input.expected, expected);
+      assert.deepEqual(input.challenge, challenge);
+      return { nonce, signature };
+    }, async openTLS(selectedOrigin, _fingerprint, { signal }) {
+      assert.equal(selectedOrigin, overrides.origin ?? origin);
+      tlsOpened++;
+      const socket = tls.connect({ host: '127.0.0.1', port: server.address().port, rejectUnauthorized: false,
+        minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', signal });
+      injectedSocket = socket;
+      await once(socket, 'secureConnect');
+      return { socket, origin: selectedOrigin };
+    }, ...overrides };
+  }
   return {
-    seen, expected, origin,
+    seen, expected, origin, options,
     counts: () => ({ connects, tlsOpened, signingCalls, maxActive }),
-    async open(options = {}) {
-      return openRelayMailbox({ origin, expected, async signChallenge(input) {
-        signingCalls++;
-        assert.equal(input.socket, injectedSocket);
-        assert.deepEqual(input.expected, expected);
-        assert.deepEqual(input.challenge, challenge);
-        return { nonce, signature };
-      }, async openTLS(selectedOrigin, _fingerprint, { signal }) {
-        assert.equal(selectedOrigin, options.origin ?? origin);
-        tlsOpened++;
-        const socket = tls.connect({ host: '127.0.0.1', port: server.address().port, rejectUnauthorized: false,
-          minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', signal });
-        injectedSocket = socket;
-        await once(socket, 'secureConnect');
-        return { socket, origin: selectedOrigin };
-      }, ...options });
-    },
+    open: overrides => openRelayMailbox(options(overrides)),
   };
 }
 
@@ -304,6 +312,33 @@ test('attachment protocol rejects malformed reservations and preserves ordinary 
 
 const objectId = hexId('2');
 
+test('attachment reference operations are separately negotiated and use the authenticated Relay identity', async t => {
+  const reference = { objectId, routeRevision: 11, expiresAtMs: destination.expiresAtMs };
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'reserveAttachmentV2') {
+      assert.deepEqual(input, { op: input.op, ...attachmentReservation });
+      reply(response, 200, { objectId, state: 'reserved', routeRevision: 11 });
+    } else {
+      assert.deepEqual(input, { op: 'fetchAttachmentReference', ...address, objectId });
+      reply(response, 200, reference);
+    }
+    return true;
+  }, undefined, {}, true, false, '1', undefined, '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsAttachmentReferences, true);
+  assert.deepEqual(await mailbox.reserveAttachmentV2(attachmentReservation), { objectId, state: 'reserved', routeRevision: 11 });
+  assert.deepEqual(await mailbox.fetchAttachmentReference({ ...address, objectId }), { ...reference,
+    relayId: relay.expected.relayId, generationId: relay.expected.generationId });
+  for (const referenceHeader of [undefined, ['1', '1']]) {
+    const legacy = await fixture(t, undefined, undefined, {}, true, false, '1', undefined, '1', referenceHeader);
+    const old = await legacy.open();
+    assert.equal(old.supportsAttachmentReferences, false);
+    await assert.rejects(old.reserveAttachmentV2(attachmentReservation), denied);
+    await assert.rejects(old.fetchAttachmentReference({ ...address, objectId }), denied);
+    assert.deepEqual(legacy.seen.map(operation => operation.op), ['begin', 'finish']);
+  }
+});
+
 function attachmentReplyHeaders(size, offset = 0) {
   return { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size - offset),
     'PawTalk-Attachment-Size': String(size), 'PawTalk-Attachment-Offset': String(offset) };
@@ -334,13 +369,13 @@ test('raw upload and byte-offset download share the pinned socket and serialize 
   const upload = await mailbox.uploadAttachment({ objectId, ciphertextBytes: ciphertext.length,
     source: Readable.from([ciphertext.subarray(0, 17), ciphertext.subarray(17)]) }, {
     async withSend(handoff) {
-      assert.equal(relay.seen.length, 2);
+      assert.equal(relay.seen.length, 2 + handoffs);
       handoffs++;
       handoff();
     },
   });
   assert.deepEqual(upload, { objectId, state: 'published' });
-  assert.equal(handoffs, 1);
+  assert.equal(handoffs, 2);
   assert.deepEqual(uploaded, ciphertext);
   const chunks = [];
   let activeConsumers = 0;
@@ -408,6 +443,34 @@ test('attachment progress, PATCH chunks and publication use one pinned authentic
     'finishAttachmentUpload', 'attachmentUploadOffset',
   ]);
   assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('a local authority change while waiting for 100 Continue prevents PATCH body reads', async t => {
+  let allowed = true;
+  let checks = 0;
+  let reads = 0;
+  let received = 0;
+  const headers = Promise.withResolvers();
+  const relay = await fixture(t, undefined, undefined, {}, true, false, '1', async (request, response) => {
+    request.on('data', chunk => { received += chunk.length; });
+    request.on('close', headers.resolve);
+    allowed = false;
+    response.writeContinue();
+  }, '1');
+  const mailbox = await relay.open();
+  const source = new Readable({ read() { reads++; this.push(Buffer.of(7)); this.push(null); } });
+  await assert.rejects(mailbox.uploadAttachmentChunk({ objectId, offset: 0, length: 1, ciphertextBytes: 1, source }, {
+    withSend(start) {
+      checks++;
+      if (!allowed) throw Object.assign(new Error('Synthetic local revocation'), denied);
+      start();
+    },
+  }), denied);
+  await headers.promise;
+  source.destroy();
+  assert.equal(checks, 2);
+  assert.equal(reads, 0);
+  assert.equal(received, 0);
 });
 
 test('attachment resume needs both exact headers, send scope and locally valid inputs', async t => {
@@ -970,6 +1033,116 @@ function resolutionStorage(t, localProfileId, timeline = false) {
   t.after(() => storage.close());
   return storage;
 }
+
+test('sealed outbox reserves, resumes and submits exact bytes through authenticated TLS across lost replies', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const outgoing = { senderProfileId: local.profileId, senderDeviceId: local.deviceId, recipientProfileId: peer.profileId,
+    recipientDeviceId: peer.deviceId, envelopeId: hexId('a') };
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 60_000;
+  const fileId = hexId('b');
+  const originAuthorization = hexId('c');
+  const recipientAuthorization = hexId('d');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-relay-file-'));
+  const payload = Buffer.alloc(1024 * 1024 + 39, 7);
+  const input = path.join(directory, 'fixture');
+  await fs.writeFile(input, payload);
+  const source = await fs.open(input, 'r');
+  t.after(async () => {
+    await source.close();
+    for (const name of await fs.readdir(directory)) await fs.unlink(path.join(directory, name));
+    await fs.rmdir(directory);
+  });
+  const raw = resolutionStorage(t, local.profileId);
+  const pairs = new FriendsPairStore({ storage: raw, localProfileId: local.profileId });
+  const pair = { localProfileId: local.profileId, peerProfileId: peer.profileId, blocked: false,
+    closedThroughMs: 0, revision: 1, changedAtMs: nowMs - 2000, friendSinceMs: nowMs - 2000,
+    requests: [{ requestId: hexId('4'), requestDigest: hexId('5'), senderProfileId: local.profileId,
+      recipientProfileId: peer.profileId, issuedAtMs: nowMs - 3000, expiresAtMs, status: 'accepted' }] };
+  assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, null, { peerRoot: peer.root, peerTrust: 'tofu', pair }), true);
+  const manifest = await persistFriendsSealedFile({ directory, storage: raw, ownerProfileId: local.profileId, source,
+    requireCurrent: () => true, context: { fileId, messageId: hexId('e'), originProfileId: local.profileId,
+      originDeviceId: local.deviceId, originAuthorization, peerProfileId: peer.profileId, plaintextBytes: payload.length,
+      kind: 'file', mediaType: 'application/octet-stream', originalName: 'fixture.bin' } });
+  const sealedBytes = await fs.readFile(path.join(directory, `${fileId}.sealed`));
+  const reservations = [];
+  const submissions = [];
+  let offset = 0;
+  let state = 'reserved';
+  const routeRevision = 81;
+  const progress = () => ({ objectId, state, offset });
+  const relay = await fixture(t, (request, response, reply) => {
+    switch (request.op) {
+      case 'reserveAttachmentV2':
+        reservations.push(request);
+        if (reservations.length === 1) response.destroy();
+        else reply(response, 200, { objectId, state, routeRevision });
+        break;
+      case 'attachmentUploadOffset':
+        assert.equal(request.objectId, objectId);
+        reply(response, 200, progress());
+        break;
+      case 'finishAttachmentUpload':
+        assert.equal(request.objectId, objectId);
+        assert.equal(offset, sealedBytes.length);
+        state = 'published';
+        reply(response, 200, progress());
+        break;
+      case 'submitWithAttachments':
+        assert.equal(state, 'published');
+        submissions.push(request);
+        if (submissions.length === 1) response.destroy();
+        else reply(response, 200, { sequence: '53' });
+        break;
+      default: assert.fail(request.op);
+    }
+    return true;
+  }, undefined, { profileId: local.profileId, deviceId: local.deviceId }, true, false, '1', async (request, response, reply) => {
+    assert.equal(request.headers['pawtalk-attachment-id'], objectId);
+    assert.equal(request.headers['pawtalk-attachment-offset'], String(offset));
+    response.writeContinue();
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const chunk = Buffer.concat(chunks);
+    assert.deepEqual(chunk, sealedBytes.subarray(offset, offset + chunk.length));
+    const firstChunk = offset === 0;
+    offset += chunk.length;
+    if (firstChunk) response.destroy();
+    else reply(response, 200, progress());
+  }, '1', '1');
+  let encryptions = 0;
+  const storage = raw.delivery(tx => ({ async encryptMessage(address, plain) {
+    assert.deepEqual(decodeDMFileEnvelope(address, plain, { originAuthorization, recipientAuthorization,
+      reference: { relayId: relay.expected.relayId, generationId: relay.expected.generationId,
+        objectId, routeRevision, expiresAtMs } }).manifest, manifest);
+    await tx.putState('fixture-ratchet', 'advance', Buffer.of(++encryptions));
+    return bytes;
+  } }));
+  let authorized = true;
+  const options = { storage, directory, address: outgoing, fileId, originAuthorization, recipientAuthorization,
+    expiresAtMs, relay: relay.options(), now: () => nowMs, withCurrent: callback => callback(),
+    requireCurrent: scope => authorized && scope.recipientAuthorization === recipientAuthorization &&
+      scope.originAuthorization === originAuthorization, supportsRecipient: () => true };
+  assert.deepEqual(await deliverRelayDMFile(options), { status: 'retry' });
+  assert.equal(encryptions, 0);
+  assert.deepEqual(await deliverRelayDMFile(options), { status: 'retry' });
+  assert.equal(encryptions, 1);
+  assert.equal(offset, sealedBytes.length);
+  authorized = false;
+  const requests = relay.seen.length;
+  assert.deepEqual(await deliverRelayDMFile(options), { status: 'unavailable' });
+  assert.equal(relay.seen.length, requests);
+  authorized = true;
+  assert.deepEqual(await deliverRelayDMFile(options), { status: 'relay-accepted', sequence: '53' });
+  assert.deepEqual(reservations, Array(2).fill({ op: 'reserveAttachmentV2', requestId: outgoing.envelopeId,
+    recipientId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId: outgoing.envelopeId, expiresAtMs,
+    ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest }));
+  assert.deepEqual(submissions, Array(2).fill({ op: 'submitWithAttachments', recipientId: peer.profileId,
+    recipientDeviceId: peer.deviceId, envelopeId: outgoing.envelopeId, expiresAtMs,
+    ciphertext: bytes.toString('base64'), attachmentIds: [objectId] }));
+  assert.equal(encryptions, 1);
+});
 
 async function seedResolution(t, local, peer, route, direction, nowMs, requestId, timeline = false) {
   const expiresAtMs = nowMs + 60_000;

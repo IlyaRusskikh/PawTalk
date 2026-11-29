@@ -273,9 +273,12 @@ func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *
 	var begin struct {
 		Challenge relayDeviceChallenge `json:"challenge"`
 	}
-	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+	challengeHeaders := readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
 		"op": "begin", "profileId": claim.ProfileID, "deviceId": claim.DeviceID, "rosterHead": claim.RosterHead, "scopes": claim.Scopes,
 	}), http.StatusOK, &begin)
+	if challengeHeaders.Get("PawTalk-Attachment-References") != "" {
+		t.Fatal("mailbox announced attachment references before authenticating the session")
+	}
 	challenge := begin.Challenge
 	if challenge.RelayID != fixture.scope.RelayID || challenge.GenerationID != fixture.scope.GenerationID ||
 		challenge.ProfileID != claim.ProfileID || challenge.DeviceID != claim.DeviceID || challenge.RosterHead != claim.RosterHead ||
@@ -296,7 +299,8 @@ func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *
 	headers := readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
 		"op": "finish", "nonce": challenge.Nonce, "signature": proof,
 	}), http.StatusOK, &finished)
-	if finished.Credential == "" || headers.Get("PawTalk-Attachments") != wantAttachmentCapability {
+	if finished.Credential == "" || headers.Get("PawTalk-Attachments") != wantAttachmentCapability ||
+		headers.Get("PawTalk-Attachment-References") != wantAttachmentCapability {
 		t.Fatal("mailbox did not return the expected credential and attachment capability")
 	}
 	peer.credential = finished.Credential
@@ -459,12 +463,16 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	}
 	envelopeID := strings.Repeat("8", 64)
 	expiry := fixture.now.Add(30 * time.Second).UnixMilli()
+	attachmentExpiry := expiry + time.Second.Milliseconds()
 	reserve := map[string]any{
 		"op": "reserveAttachment", "requestId": strings.Repeat("1", 64),
 		"recipientId": permission.RecipientID, "recipientDeviceId": permission.RecipientDeviceID,
-		"envelopeId": envelopeID, "expiresAtMs": expiry, "ciphertextBytes": length, "digest": hex.EncodeToString(ciphertextDigest[:]),
+		"envelopeId": envelopeID, "expiresAtMs": attachmentExpiry, "ciphertextBytes": length, "digest": hex.EncodeToString(ciphertextDigest[:]),
 	}
 	readRelayAttachmentHTTPTestResponse(t, unavailable.post(t, ctx, reserve), http.StatusForbidden, nil)
+	reserve["op"] = "reserveAttachmentV2"
+	readRelayAttachmentHTTPTestResponse(t, unavailable.post(t, ctx, reserve), http.StatusForbidden, nil)
+	reserve["op"] = "reserveAttachment"
 	fixture.gate.runtime.discardCredential(unavailable.credential)
 	sender, receiver := dialSender(), dialReceiver()
 	type wireAttachment struct {
@@ -472,10 +480,20 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 		State    string `json:"state"`
 	}
 	var reservation wireAttachment
-	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusOK, &reservation)
-	if !validHexID(reservation.ObjectID, 64) || reservation.State != "reserved" {
+	var legacy map[string]json.RawMessage
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusOK, &legacy)
+	if len(legacy) != 2 || json.Unmarshal(legacy["objectId"], &reservation.ObjectID) != nil ||
+		json.Unmarshal(legacy["state"], &reservation.State) != nil ||
+		!validHexID(reservation.ObjectID, 64) || reservation.State != "reserved" {
 		t.Fatal("mailbox did not return the reserved attachment")
 	}
+	reserve["op"] = "reserveAttachmentV2"
+	var versioned relayAttachmentV2HTTPReply
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusOK, &versioned)
+	if versioned.ObjectID != reservation.ObjectID || versioned.State != reservation.State || versioned.RouteRevision != permission.Revision {
+		t.Fatalf("versioned reservation did not return the same object and exact route: %+v", versioned)
+	}
+	reserve["op"] = "reserveAttachment"
 	packet := []byte("synthetic attachment message packet")
 	submit := map[string]any{
 		"op": "submitWithAttachments", "recipientId": permission.RecipientID, "recipientDeviceId": permission.RecipientDeviceID,
@@ -511,6 +529,11 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 		"op": "fetchAttachment", "senderId": permission.SenderID, "senderDeviceId": permission.SenderDeviceID,
 		"envelopeId": envelopeID, "objectId": reservation.ObjectID, "offset": 0,
 	}
+	reference := map[string]any{
+		"op": "fetchAttachmentReference", "senderId": permission.SenderID, "senderDeviceId": permission.SenderDeviceID,
+		"envelopeId": envelopeID, "objectId": reservation.ObjectID,
+	}
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, reference), http.StatusForbidden, nil)
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, fetch), http.StatusForbidden, nil)
 	var submitted struct {
 		Sequence string `json:"sequence"`
@@ -519,6 +542,23 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	if submitted.Sequence == "" {
 		t.Fatal("mailbox did not accept the signed sender's attached envelope")
 	}
+	expectReference := func(peer *relayAttachmentHTTPTestPeer) {
+		t.Helper()
+		var result map[string]json.RawMessage
+		readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, reference), http.StatusOK, &result)
+		var value relayAttachmentReferenceHTTPReply
+		if len(result) != 3 || json.Unmarshal(result["objectId"], &value.ObjectID) != nil ||
+			json.Unmarshal(result["routeRevision"], &value.RouteRevision) != nil ||
+			json.Unmarshal(result["expiresAtMs"], &value.ExpiresAtMS) != nil ||
+			value.ObjectID != reservation.ObjectID || value.RouteRevision != permission.Revision || value.ExpiresAtMS != attachmentExpiry {
+			t.Fatalf("mailbox returned unexpected attachment reference: %+v", result)
+		}
+	}
+	expectReference(receiver)
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reference), http.StatusForbidden, nil)
+	reference["objectId"] = strings.Repeat("e", 64)
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, reference), http.StatusForbidden, nil)
+	reference["objectId"] = reservation.ObjectID
 
 	// Hold the bulk admission slots directly so network scheduling and OS
 	// socket buffers cannot affect the saturation check.
@@ -531,6 +571,7 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	}
 	readRelayAttachmentHTTPTestResponse(t, overflowReceiver.post(t, ctx, fetch), http.StatusServiceUnavailable, nil)
 	fixture.gate.runtime.discardCredential(overflowReceiver.credential)
+	expectReference(receiver)
 	var queuedReply relayMailboxCiphertextReply
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
 		"op": "fetch", "senderId": permission.SenderID, "senderDeviceId": permission.SenderDeviceID, "envelopeId": envelopeID,
@@ -550,6 +591,7 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	foreign := enabled(ctx)
 	foreign.credential = receiver.credential
 	readRelayAttachmentHTTPTestResponse(t, foreign.post(t, ctx, fetch), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, foreign.post(t, ctx, reference), http.StatusForbidden, nil)
 
 	firstDownload := receiver.post(t, ctx, fetch)
 	defer firstDownload.Body.Close()
@@ -580,6 +622,7 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	if count, err := mailbox.reconcile(ctx, &sweep, 4); count != 1 || err != nil {
 		t.Fatalf("mailbox could not release the acknowledged broker packet: count %d, %v", count, err)
 	}
+	expectReference(receiver)
 
 	// A pre-attachment client still uses the exact legacy JSON submit/fetch pair.
 	plainEnvelope := strings.Repeat("9", 64)
