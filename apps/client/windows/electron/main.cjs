@@ -135,6 +135,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
+    enablePendingText: nativeSignal.requireCompleteTextRoster === true,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
   });

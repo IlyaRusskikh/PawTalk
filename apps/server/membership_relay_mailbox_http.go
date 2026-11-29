@@ -191,7 +191,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
-	case "confirmDirectConsent", "lookupDirectConsent":
+	case "confirmDirectConsent", "lookupDirectConsent", "getConsentSignalIdentity":
 		expected = []string{"digest"}
 	case "issueDirectConsent":
 		expected = []string{"requesterId", "requestId"}
@@ -337,6 +337,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.directConsentIssueHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent-Issue", "1")
 		}
+		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
+			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
+		}
 		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Sibling-Consent", "1")
 		}
@@ -441,6 +444,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "lookupDirectConsent" {
 		return mailbox.lookupDirectConsentHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	if request.op == "getConsentSignalIdentity" {
+		return mailbox.consentSignalIdentityHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "issueDirectConsent" {
 		return mailbox.issueDirectConsentHTTP(ctx, controller, request, binding, credential, reply)

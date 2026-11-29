@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"net/http"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -127,6 +128,80 @@ func readRelaySignalIdentity(ctx context.Context, tx *sql.Tx, scope relaypolicy.
 		scope.RelayID, scope.GenerationID, profileID, deviceID).
 		Scan(&proof.RosterHead, &proof.SignalPublicKey, &proof.Signature)
 	return proof, err
+}
+
+func (mailbox relayDeviceMailbox) consentSignalIdentityHTTPEnabled() bool {
+	return mailbox.directConsentHTTPEnabled() && mailbox.authorize != nil && mailbox.directConsent.signalIdentity
+}
+
+// The current consent names the only possible peer. An authenticated session
+// does not by itself authorize discovering any device key on the Relay.
+func (mailbox relayDeviceMailbox) consentSignalIdentityHTTP(ctx context.Context, controller *http.ResponseController,
+	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error,
+) error {
+	if !mailbox.consentSignalIdentityHTTPEnabled() || !validHexID(request.digest, 64) {
+		return errRelayDirectRouteDenied
+	}
+	gate := mailbox.gate
+	publisher := relayDirectConsentPublisher{gate: gate, limits: mailbox.directConsent.limits}
+	held, observation, release, err := gate.holdCurrent(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	var proof relaySignalIdentityProof
+	var deadline time.Time
+	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		actor, sessionEnds, err := publisher.resolveDeviceConsentSession(ctx, tx, binding, credential)
+		if err != nil {
+			return err
+		}
+		terms, err := mailbox.resolveDirectConsentTerms(ctx, tx, request, actor)
+		if err != nil {
+			return err
+		}
+		now := gate.clock()
+		status, err := mailbox.readDirectConsentStatus(ctx, tx, now, terms, request.digest, actor)
+		if err != nil || !status.Active {
+			return errRelayDirectRouteDenied
+		}
+		peer := terms.route.Second
+		if actor == peer {
+			peer = terms.route.First
+		}
+		roster, err := loadRelayRoster(ctx, tx, gate.authority.scope, peer.Device.ProfileID)
+		if err != nil || roster.head != peer.RosterHead {
+			return errRelayDirectRouteDenied
+		}
+		if err := requireRelaySignalIdentitySchema(ctx, tx); err != nil {
+			return err
+		}
+		proof, err = readRelaySignalIdentity(ctx, tx, gate.authority.scope, peer.Device.ProfileID, peer.Device.DeviceID)
+		if err != nil || verifyRelaySignalIdentity(proof, roster, now) != nil {
+			return errRelayDirectRouteDenied
+		}
+		deadline = earlierRelayDeadline(time.UnixMilli(sessionEnds),
+			earlierRelayDeadline(time.UnixMilli(status.ExpiresAtMS), time.UnixMilli(roster.proof.Record.ExpiresMS)))
+		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+	})
+	if err != nil {
+		return err
+	}
+	remaining := deadline.Sub(gate.clock())
+	if remaining <= 0 {
+		return errRelayDirectRouteDenied
+	}
+	handoff, cancel := context.WithTimeout(held, remaining)
+	defer cancel()
+	return relayMailboxHandoff(handoff, controller, func() error {
+		return reply(struct {
+			Proof relaySignalIdentityProof `json:"proof"`
+		}{proof})
+	})
 }
 
 // Only the authenticated receiver of an exact pending envelope can read the

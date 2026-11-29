@@ -1243,7 +1243,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (attachmentAudience?.peerId === peerId) clearAttachmentAudience();
   }
 
-  function runRequestJob(lease, epoch, run) {
+  function runRequestJob(lease, epoch, run, allowDelivery = false) {
     const controller = new AbortController();
     const { signal } = controller;
     const { profileId, store } = lease;
@@ -1255,14 +1255,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!requireCurrent() || identity?.profileId !== profileId) throw new RequestActionRevoked('locked');
     }
 
-    const scopedStore = Object.freeze({
+    const scoped = source => Object.freeze({
       transaction(work, beforeCommit) {
         if (!requireCurrent()) throw new RequestActionRevoked('locked');
         const guard = () => {
           if (!requireCurrent()) throw new RequestActionRevoked('locked');
           beforeCommit?.();
         };
-        return store.transaction(async tx => {
+        return source.transaction(async tx => {
           await requireIdentity();
           const result = await work(tx);
           await requireIdentity();
@@ -1271,6 +1271,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }, guard);
       },
     });
+    const scopedStore = allowDelivery && typeof store.delivery === 'function'
+      ? Object.freeze({ ...scoped(store), delivery(bind) {
+        if (!requireCurrent()) throw new RequestActionRevoked('locked');
+        return scoped(store.delivery(bind));
+      } })
+      : scoped(store);
     const jobs = lease.requestJobs ??= new Set();
     const job = { controller };
     job.task = Promise.resolve().then(async () => {
@@ -1374,7 +1380,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     wake();
   }
 
-  function startRequestReceiver(lease, epoch, slot, openReceiver) {
+  function startRequestReceiver(lease, epoch, slot, openReceiver, allowDelivery = false) {
     if (lease[slot]) return;
     let wakeIdle;
     lease[slot] = { wake() { wakeIdle?.(); } };
@@ -1446,7 +1452,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         signal.removeEventListener('abort', closeReceiver);
         closeReceiver();
       }
-    })).catch(() => {});
+    }, allowDelivery)).catch(() => {});
   }
 
   function startRequestReceivers(lease, epoch) {
@@ -1454,6 +1460,21 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (typeof firstContact?.openReceiver === 'function') {
       startRequestReceiver(lease, epoch, 'firstContactReceiver', ({ store, ...scope }) =>
         firstContact.openReceiver({ ...scope, storage: store }));
+    }
+
+    if (typeof messaging?.processPendingText === 'function') {
+      startRequestReceiver(lease, epoch, 'pendingTextReceiver', ({ store, profileId, signal, requireCurrent }) => {
+        let after;
+        return {
+          close() {},
+          async poll() {
+            const result = await messaging.processPendingText({ storage: store, profileId, signal, requireCurrent, after });
+            after = result.after;
+            if (result.committed && requireCurrent()) lease.outbox?.worker?.wake();
+            return { committed: result.committed, more: false };
+          },
+        };
+      }, true);
     }
 
     if (typeof messaging?.openSiblingConsentReceiver === 'function') {
@@ -1857,6 +1878,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           markQueued(intent, true);
         }
         if (result?.status === 'staged' || result?.status === 'already-staged') markQueued(intent);
+        if (result?.status === 'waiting-for-devices') {
+          markQueued(intent);
+          current?.acceptedConsent?.wake();
+          current?.pendingTextReceiver?.wake();
+        }
         await checkIdentity();
         if (!intent.queued) {
           const committed = await observeIntent(intent);

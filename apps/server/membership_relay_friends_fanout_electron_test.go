@@ -113,6 +113,10 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	}
 	if !collectSibling {
 		consents = append(consents, seedRelayFanoutConsent(t, ctx, publisher, sending, siblingDevice, 1))
+	} else {
+		policy := *mailbox.directConsent
+		policy.signalIdentity = true
+		mailbox.directConsent = &policy
 	}
 	observed := &relayFirstContactLostReply{next: newRelayMailboxHTTPHandler(mailbox, 8), bilateralConsent: true, historyDirect: true}
 	certificate, _, err := roomCertificate(nil)

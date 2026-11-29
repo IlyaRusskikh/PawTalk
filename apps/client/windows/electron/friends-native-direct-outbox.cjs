@@ -5,10 +5,13 @@ const { createHash } = require('node:crypto');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readStagedOutgoingDMTextFromTransaction, stageOutgoingDMText } = require('./dm-outgoing-text.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction,
+  consumePendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
+const pendingDevices = Object.freeze({ status: 'waiting-for-devices' });
 const bindingNamespace = 'dm-native-text-consent';
 const recipientSetNamespace = 'dm-native-text-recipients';
 const maxRecipientDevices = 10;
@@ -63,11 +66,13 @@ async function stageBoundText(tx, { address, routeBinding, ...input }) {
 }
 
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL,
-  requireCompleteTextRoster = false, clock = Date.now }) {
+  requireCompleteTextRoster = false, withPendingTextRoster, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
       typeof requireCompleteTextRoster !== 'boolean' ||
       (withTextRecipients !== undefined && typeof withTextRecipients !== 'function') ||
+      (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
+        typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
       ((requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
     throw new TypeError('Invalid native Friends direct outbox provider');
   }
@@ -109,7 +114,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
-  async function stageRecipientSet({ store, profileId, peerId, messageId, text }, scope) {
+  async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending }, scope) {
     const { localDeviceId, rosterHead, requireCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof requireCurrent !== 'function' ||
@@ -166,7 +171,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     return delivery.transaction(async tx => {
       if (!await verifyTargets(tx) || !requireCurrent()) throw new DirectOutboxAuthorityLost();
       const now = readClock();
-      const upperExpiry = Math.min(now + textTTL, ...packets.map(packet => packet.expiresAtMs));
+      if (pending && now < pending.createdAtMs) throw new DirectOutboxAuthorityLost();
+      const upperExpiry = Math.min(now + textTTL, pending?.expiresAtMs ?? Infinity, ...packets.map(packet => packet.expiresAtMs));
       if (!isTime(upperExpiry) || upperExpiry <= now) throw new DirectOutboxAuthorityLost();
       const savedSet = await tx.getState(recipientSetNamespace, key);
       let expiresAtMs = upperExpiry;
@@ -187,7 +193,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         expiresAtMs = prior.expiresAtMs;
         expectedStatus = 'already-staged';
       }
-      if (!isTime(expiresAtMs) || expiresAtMs <= now || packets.some(packet => expiresAtMs > packet.expiresAtMs)) {
+      if (!isTime(expiresAtMs) || expiresAtMs <= now || (pending && expiresAtMs > pending.expiresAtMs) ||
+          packets.some(packet => expiresAtMs > packet.expiresAtMs)) {
         throw new DirectOutboxAuthorityLost();
       }
       commitBefore = expiresAtMs;
@@ -201,10 +208,79 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         record.writeBigUInt64BE(BigInt(expiresAtMs), 32);
         await tx.insertState(recipientSetNamespace, key, record);
       }
+      if (pending && !await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent: pending })) {
+        throw new DirectOutboxAuthorityLost();
+      }
       return { status: expectedStatus };
     }, () => {
       if (!requireCurrent() || readClock() >= commitBefore) throw new DirectOutboxAuthorityLost();
     });
+  }
+
+  function pendingScope(roster, peerProfileId) {
+    const { localDeviceId, selectionRevision, pairRevision, friendSinceMs, route, authority } = roster;
+    const { localRosterHead, peerRosterHead, grantId, grantRevision } = authority;
+    return { localDeviceId, peerProfileId, localRosterHead, peerRosterHead, selectionRevision, pairRevision,
+      friendSinceMs, route, grantId, grantRevision };
+  }
+
+  function matchesPendingRoster(intent, roster) {
+    const expected = pendingScope(roster, intent.peerProfileId);
+    return Object.entries(expected).every(([key, value]) => key === 'route'
+      ? ['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(field => value[field] === intent.route[field])
+      : value === intent[key]);
+  }
+
+  function strictStage(request, pending) {
+    const { store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent } = request;
+    return withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
+      ...(pending && { acceptRoster: roster => matchesPendingRoster(pending, roster) }) },
+    scope => stageRecipientSet({ ...request, pending }, scope));
+  }
+
+  async function savePending({ store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, messageId, text }) {
+    return withPendingTextRoster({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent },
+      roster => store.transaction(async tx => {
+        if (!roster.requireCurrent() || !await roster.verifyPair(tx)) return null;
+        const nowMs = clock();
+        if (!isTime(nowMs) || nowMs >= roster.expiresAtMs) return null;
+        return enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs,
+          intent: { ...pendingScope(roster, peerId), messageId, text, createdAtMs: nowMs, expiresAtMs: roster.expiresAtMs } });
+      }, () => {
+        if (!roster.requireCurrent()) throw new DirectOutboxAuthorityLost();
+      }));
+  }
+
+  async function processPendingText({ storage, profileId, signal, requireCurrent, after }) {
+    const local = await devices.get(profileId);
+    if (!requireCurrent() || local?.profileId !== profileId || !isId(local.deviceId)) return { committed: 0 };
+    const entries = await storage.transaction(tx => listPendingFriendsTextFromTransaction(tx, {
+      localProfileId: profileId, localDeviceId: local.deviceId,
+    }));
+    const start = entries.findIndex(({ messageId }) => messageId === after) + 1;
+    const page = entries.slice(start).concat(entries.slice(0, start)).slice(0, 4);
+    const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+    let committed = 0;
+    for (const pending of page) {
+      if (!requireCurrent()) break;
+      try {
+        const current = await storage.transaction(async tx => {
+          const pair = (await pairs.readPairFromTransaction(tx, profileId, pending.peerProfileId))?.pair;
+          if (clock() < pending.expiresAtMs && pair && !pair.blocked && pair.revision === pending.pairRevision &&
+              pair.friendSinceMs === pending.friendSinceMs) return true;
+          await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent: pending });
+          return false;
+        });
+        if (!current) continue;
+        const result = await strictStage({ store: storage, profileId, peerId: pending.peerProfileId,
+          expectedPairRevision: pending.pairRevision, friendSinceMs: pending.friendSinceMs,
+          messageId: pending.messageId, text: pending.text, signal, requireCurrent }, pending);
+        if (result?.status === 'staged' || result?.status === 'already-staged') committed++;
+      } catch {
+        // A missing or unconfirmed Signal session leaves the durable intent intact.
+      }
+    }
+    return { committed, after: page.at(-1)?.messageId };
   }
 
   async function stage({ store, profileId, peerId, friendSinceMs, expectedPairRevision, messageId, text, replyTo, signal,
@@ -213,9 +289,19 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         !isTime(friendSinceMs) || typeof text !== 'string' || !text.length || replyTo !== undefined || typeof requireCurrent !== 'function' ||
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
     if (requireCompleteTextRoster && withTextRecipients) {
+      const request = { store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, text, signal, requireCurrent };
+      if (withPendingTextRoster) {
+        const saved = await savePending(request);
+        if (!['queued', 'already-queued'].includes(saved?.status)) return unavailable;
+        try {
+          return await strictStage(request, saved.intent) ?? pendingDevices;
+        } catch {
+          // The queue writer committed before any ratchet was attempted.
+          return pendingDevices;
+        }
+      }
       try {
-        return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent },
-          scope => stageRecipientSet({ store, profileId, peerId, messageId, text }, scope)) ?? unavailable;
+        return await strictStage(request) ?? unavailable;
       } catch (error) {
         if (error instanceof DirectOutboxAuthorityLost) return unavailable;
         throw error;
@@ -299,7 +385,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       });
     },
   });
-  return Object.freeze({ stage, outbox });
+  return Object.freeze({ stage, outbox, ...(withPendingTextRoster && { processPendingText }) });
 }
 
 module.exports = { createNativeFriendsDirectOutbox };

@@ -9,6 +9,7 @@ const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs')
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
+const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('../electron/friends-sibling-consent-request.cjs');
 const { createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { acceptedConsentBinding, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
@@ -157,7 +158,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const consent = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: true });
     const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
-      requireCompleteTextRoster: true, clock });
+      requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true, clock });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ identity: party.identity, devices: party.devices, rosters: party.rosters,
         consent, clock, openTLS }) } : direct;
@@ -183,8 +184,10 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const history = await startHistory(sender);
     const initial = await history.conversation(expect);
     assert.equal(initial.status, 'ready');
-    assert.deepEqual(await history.sendConversation({ ...expect, token: initial.sendToken, text }), { status: 'unavailable' });
-    assert.deepEqual((await history.conversation(expect)).items, [], 'preparation cannot queue a partial message');
+    const waiting = await history.sendConversation({ ...expect, token: initial.sendToken, text });
+    assert.equal(waiting.status, 'queued');
+    messageId = waiting.messageId;
+    assert.deepEqual((await history.conversation(expect)).items, [], 'the local intent is not a partially staged message');
     await stopHistory(sender);
     sender.storage = sender.open('open');
 
@@ -278,6 +281,12 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal(offered.peerDeviceId, sibling.local.deviceId);
 
       assert.deepEqual(await lookupFixtureConsent(siblingMailbox, offered.digest, leaseSignal), { active: false });
+      const peerIdentity = (mailbox, peer) => mailbox.fetchConsentSignalIdentity({
+        digest: offered.digest, peerProfileId: peer.local.profileId, peerDeviceId: peer.local.deviceId,
+        peerRosterHead: peer.expected.rosterHead,
+      }, guard);
+      assert.ok(senderMailbox.supportsConsentSignalIdentity && siblingMailbox.supportsConsentSignalIdentity);
+      await assert.rejects(() => peerIdentity(senderMailbox, sibling), { code: 'DM_RELAY_MAILBOX_DENIED' });
       await startHistory(sibling, true);
       let active;
       do {
@@ -286,6 +295,10 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       } while (!active.active);
       assert.equal(active.sendRevision, 1);
       assert.equal(active.receiveRevision, 1);
+      for (const [owner, peer, mailbox] of [[sender, sibling, senderMailbox], [sibling, sender, siblingMailbox]]) {
+        const proof = await peerIdentity(mailbox, peer);
+        assert.equal(await fixturePin(api, owner, peer, proof, clock), proofByParty.get(peer).signalPublicKey);
+      }
       assert.equal((await listFriendsDirectRoutes({ storage: sibling.storage,
         localProfileId: sibling.local.profileId, nowMs: clock() })).length, 0);
       const rollback = new Error('Discard test revocation probe');
@@ -298,9 +311,11 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
           throw rollback;
         }), error => error === rollback);
       }
-      const stillUnprepared = await resumed.conversation(expect);
-      assert.deepEqual(await resumed.sendConversation({ ...expect, token: stillUnprepared.sendToken, text }), { status: 'unavailable' });
       assert.deepEqual((await resumed.conversation(expect)).items, []);
+      const pendingText = await sender.storage.transaction(tx => listPendingFriendsTextFromTransaction(tx, {
+        localProfileId: sender.local.profileId, localDeviceId: sender.local.deviceId,
+      }));
+      assert.deepEqual(pendingText.map(row => [row.messageId, row.text]), [[messageId, text]]);
       return { deviceId: sibling.local.deviceId, requestId: operationId, digest: offered.digest };
     } finally {
       operation.abort();
@@ -376,15 +391,26 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const peerId = recipients[0].local.profileId;
     const before = await history.conversation({ peerId });
     assert.equal(before.status, 'ready');
-    assert.deepEqual(before.items, []);
-    const queued = await history.sendConversation({ peerId, token: before.sendToken, text });
-    assert.equal(queued.status, 'queued');
-    messageId = queued.messageId;
-    const { items, nextCursor } = await listStagedOutgoingDMText({ storage: sender.storage,
-      senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId, nowMs: clock() });
+    if (!fixture.fanoutCollectSibling) {
+      assert.deepEqual(before.items, []);
+      const queued = await history.sendConversation({ peerId, token: before.sendToken, text });
+      assert.equal(queued.status, 'queued');
+      messageId = queued.messageId;
+    }
+    let items;
+    let nextCursor;
+    do {
+      ({ items, nextCursor } = await listStagedOutgoingDMText({ storage: sender.storage,
+        senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId, nowMs: clock() }));
+      if (!fixture.fanoutCollectSibling || items.length === 2) break;
+      await delay(50, undefined, { signal });
+    } while (true);
     assert.equal(nextCursor, null);
     assert.equal(items.length, 2);
     assert.ok(items.every(item => item.messageId === messageId));
+    assert.deepEqual(await sender.storage.transaction(tx => listPendingFriendsTextFromTransaction(tx, {
+      localProfileId: sender.local.profileId, localDeviceId: sender.local.deviceId,
+    })), []);
     const addresses = recipients.map(recipient => {
       const addressed = items.find(item => item.address.recipientDeviceId === recipient.local.deviceId);
       assert.ok(addressed);

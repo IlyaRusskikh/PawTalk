@@ -29,7 +29,7 @@ class SiblingIntentAuthorityLost extends Error {}
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive,
-  requireCompleteTextRoster = false, clock = Date.now }) {
+  requireCompleteTextRoster = false, enablePendingText = false, clock = Date.now }) {
   const entries = new Map();
   const preferred = new Map();
   const subscribers = new Set();
@@ -252,6 +252,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   // and the relationship must be checked again in that same transaction.
   async function withTextRecipients(input, work) {
     return consent.withTextRoster(input, async roster => {
+      if (input.acceptRoster && !input.acceptRoster(roster)) return null;
       const candidates = matchingTextEntries(roster, input.profileId, input.peerId);
       if (!candidates.length || candidates.length !== roster.deviceIds.length) {
         if (roster.deviceIds.length > 1) {
@@ -410,6 +411,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
+      ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
       ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),
       ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) }),
     ...(files && { fileOutbox: files.fileOutbox }),

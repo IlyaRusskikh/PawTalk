@@ -579,6 +579,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsent = false;
   let supportsDirectConsentIssue = false;
   let supportsSiblingConsent = false;
+  let supportsConsentSignalIdentity = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -627,6 +628,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
             const siblingConsent = response.headersDistinct['pawtalk-sibling-consent'];
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
+            const consentIdentity = response.headersDistinct['pawtalk-consent-signal-identity'];
+            supportsConsentSignalIdentity = supportsDirectConsent && consentIdentity?.length === 1 && consentIdentity[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -894,6 +897,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
+    get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },
@@ -1127,6 +1131,19 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         if (!isShape(reply, ['active', 'sendRevision', 'receiveRevision', 'expiresAtMs']) || reply.active !== true ||
             ![reply.sendRevision, reply.receiveRevision, reply.expiresAtMs].every(timestamp)) throw mailboxError('PROTOCOL');
         return { active: true, sendRevision: reply.sendRevision, receiveRevision: reply.receiveRevision, expiresAtMs: reply.expiresAtMs };
+      });
+    },
+    async fetchConsentSignalIdentity(input, guard) {
+      if (!supportsConsentSignalIdentity) throw mailboxError('DENIED');
+      if (!isShape(input, ['digest', 'peerProfileId', 'peerDeviceId', 'peerRosterHead']) ||
+          ![input.peerProfileId, input.peerDeviceId, input.peerRosterHead].every(value => hex(value)) ||
+          input.peerProfileId === selected.profileId) throw mailboxError('INVALID');
+      return directConsentControl('getConsentSignalIdentity', { digest: input.digest }, ['digest'], guard, reply => {
+        const proof = isShape(reply, ['proof']) ? signalIdentityProof(reply.proof) : null;
+        if (!proof || proof.profileId !== input.peerProfileId || proof.deviceId !== input.peerDeviceId ||
+            proof.rosterHead !== input.peerRosterHead) throw mailboxError('PROTOCOL');
+        // The caller verifies this device signature against its trusted roster.
+        return Object.freeze(proof);
       });
     },
     async invalidateDirectConsent(input, guard) {

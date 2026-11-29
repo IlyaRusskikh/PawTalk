@@ -92,7 +92,7 @@ function fixtureCertificate() {
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
-  verifyFinish, siblingConsentHeader) {
+  verifyFinish, siblingConsentHeader, consentIdentityHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
@@ -156,6 +156,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
+            ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
           });
           break;
         default:
@@ -4211,4 +4212,33 @@ test('sibling mailbox refuses missing or duplicate capability and mismatched rea
   const mailbox = await relay.open();
   await assert.rejects(mailbox.requestSiblingConsent(input, guard), protocol);
   await assert.rejects(mailbox.requestSiblingConsent(input, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+});
+
+test('consent Signal identity requests transmit only the digest and require the exact roster device', async t => {
+  const input = { digest: hexId('a'), peerProfileId: hexId('b'), peerDeviceId: hexId('c'), peerRosterHead: hexId('d') };
+  const proof = { version: 1, profileId: input.peerProfileId, deviceId: input.peerDeviceId, rosterHead: input.peerRosterHead,
+    signalPublicKey: Buffer.alloc(33, 7).toString('base64url'), signature: Buffer.alloc(64, 8).toString('base64url') };
+  const guard = { withSend: start => start() };
+  let match = true;
+  const relay = await fixture(t, (request, response, reply) => {
+    assert.deepEqual(request, { op: 'getConsentSignalIdentity', digest: input.digest });
+    reply(response, 200, { proof: { ...proof, rosterHead: match ? proof.rosterHead : hexId('e') } });
+    return true;
+  }, undefined, {}, true, false, undefined, undefined, undefined, undefined, '1', undefined, undefined, undefined, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsConsentSignalIdentity, true);
+  await assert.rejects(mailbox.fetchConsentSignalIdentity(input), invalid);
+  await assert.rejects(mailbox.fetchConsentSignalIdentity({ digest: input.digest }, guard), invalid);
+  assert.deepEqual(await mailbox.fetchConsentSignalIdentity(input, guard), proof);
+  match = false;
+  await assert.rejects(mailbox.fetchConsentSignalIdentity(input, guard), protocol);
+  mailbox.close();
+  for (const header of [undefined, ['1', '1']]) {
+    const older = await fixture(t, () => assert.fail('unsupported Relay received an identity lookup'), undefined, {}, true, false,
+      undefined, undefined, undefined, undefined, '1', undefined, undefined, undefined, header);
+    const connection = await older.open();
+    assert.equal(connection.supportsConsentSignalIdentity, false);
+    await assert.rejects(connection.fetchConsentSignalIdentity(input, guard), denied);
+    connection.close();
+  }
 });
