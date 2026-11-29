@@ -5,9 +5,11 @@ const { setImmediate: nextTurn } = require('node:timers/promises');
 const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
+const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
+const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash, randomBytes, randomInt } = require('node:crypto');
 const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
 const { readStoredDMOutgoingFile, retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
@@ -19,6 +21,7 @@ const { resolveFriendsNotificationPreferences } = require('./friends-notificatio
 const { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt } =
   require('./friends-history-search.cjs');
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
+const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
@@ -447,6 +450,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const jobs = [...lease.requestJobs];
       for (const job of jobs) job.controller.abort();
       closure = closure.then(() => Promise.allSettled(jobs.map(job => job.task)));
+    }
+    if (lease?.acceptedConsent) {
+      const stopped = lease.acceptedConsent.stop();
+      closure = closure.then(() => stopped);
     }
     if (lease?.mediaCleanup) {
       const { controller, running } = lease.mediaCleanup;
@@ -1120,6 +1127,101 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  function acceptedConsentProvider() {
+    const provider = messaging?.acceptedConsent;
+    return typeof provider?.authorize === 'function' ? provider : null;
+  }
+
+  function startAcceptedConsent(lease, epoch) {
+    const provider = acceptedConsentProvider();
+    if (!provider || lease.acceptedConsent) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { profileId } = lease;
+    const live = () => !signal.aborted && current === lease && allowed(epoch);
+    let running;
+    let timer;
+    let pending = false;
+    let failures = 0;
+
+    async function profileIsCurrent(requireCurrent) {
+      if (!requireCurrent()) return false;
+      const identity = await readIdentity();
+      return requireCurrent() && identity?.profileId === profileId;
+    }
+
+    async function run({ store, signal, requireCurrent }) {
+      const acquire = input => provider.authorize({ ...input, storage: store, requireCurrent });
+      const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal,
+        requireCurrent, now,
+        async authorize(input) {
+          if (!await profileIsCurrent(requireCurrent)) return null;
+          const authority = await acquire(input);
+          if (!authority || authority.digest !== undefined || authority.binding !== input.binding ||
+              !authority.mailbox?.supportsDirectConsentIssue || !requireCurrent()) return authority;
+          if (input.operation === 'lookup') return { ...authority, digest: input.expectedDigest };
+          const offer = await issueAcceptedConsentOffer({ storage: store, localProfileId: profileId,
+            peerProfileId: input.context.peerProfileId, authorize: acquire, requireCurrent, signal, now });
+          if (!offer || offer.binding !== input.binding || !requireCurrent()) return null;
+          return { ...authority, digest: offer.digest, expiresAtMs: Math.min(authority.expiresAtMs, offer.expiresAtMs) };
+        },
+      });
+      if (typeof provider.onActiveSnapshot === 'function') {
+        for (const snapshot of result.activeSnapshots) {
+          if (!await profileIsCurrent(requireCurrent)) break;
+          if (now() >= snapshot.expiresAtMs) continue;
+          // Private observation only. The consumer reauthorizes any use.
+          try { await provider.onActiveSnapshot({ snapshot, signal, requireCurrent }); } catch { /* A consumer may cancel. */ }
+        }
+      }
+      return result.pending > 0 || result.awaitingActiveLookup.length > 0;
+    }
+
+    function schedule(delay) {
+      if (!live()) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!live()) return;
+        pending = false;
+        running = runOutsideWriter(() => runRequestJob(lease, epoch, run))
+          .catch(error => !(error instanceof RequestActionRevoked))
+          .then(retry => {
+            running = undefined;
+            if (!live()) return;
+            if (pending || !retry) {
+              failures = 0;
+              if (pending) schedule(0);
+              return;
+            }
+            const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5, baseDelayMs: 5000,
+              maxDelayMs: 30000, nowMs: 0, expiresAtMs: 30001, random: randomInt(1_000_000) / 1_000_000, retryable: true });
+            failures = Math.min(4, failures + 1);
+            schedule(plan.state === 'scheduled' ? plan.delayMs : 30000);
+          });
+      }, delay);
+      timer.unref();
+    }
+
+    function wake() {
+      if (!live()) return;
+      pending = true;
+      if (running) return;
+      clearTimeout(timer);
+      schedule(0);
+    }
+
+    const subscription = typeof provider.subscribeChanges === 'function' && runOutsideWriter(async () => {
+      if (await profileIsCurrent(live)) return provider.subscribeChanges({ profileId, signal, requireCurrent: live, wake });
+    });
+    const unsubscribe = Promise.resolve(subscription).catch(() => null);
+    lease.acceptedConsent = { wake, async stop() {
+      controller.abort();
+      clearTimeout(timer);
+      await Promise.allSettled([running, unsubscribe.then(stop => typeof stop === 'function' ? stop() : undefined)]);
+    } };
+    wake();
+  }
+
   async function resolveRequest(lease, request, epoch) {
     if (!messaging?.requestActions) return { status: 'unavailable' };
     const binding = requestTokens.get(request.token);
@@ -1154,6 +1256,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (result?.status === 'queued') {
         invalidateRelationship(peerId);
         wakeRequestOutbox(lease, epoch);
+        if (request.kind === 'accept') lease.acceptedConsent?.wake();
         return { status: 'queued' };
       }
       if (result?.status === 'none') {
@@ -1701,9 +1804,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       startOutbox(current, epoch, true);
       startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
+      startAcceptedConsent(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
         current.fileOutbox?.worker?.wake();
+        current.acceptedConsent?.wake();
         return { status: 'ready' };
       }
       if (operation === 'attachment-store') return { status: 'attachment-store', lease: current };
@@ -1956,7 +2061,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   async function resumeOutbox() {
     if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox && !attachmentWorkerEnabled() &&
-        (!current || !mediaCleanupEnabled(current))) return;
+        !acceptedConsentProvider() && (!current || !mediaCleanupEnabled(current))) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');

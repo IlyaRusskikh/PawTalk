@@ -468,6 +468,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendRosterChain = false;
   let supportsFriendResolution = false;
   let supportsDirectConsent = false;
+  let supportsDirectConsentIssue = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -510,6 +511,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsFriendResolution = response.headers['pawtalk-friend-resolution'] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
+            const consentIssue = response.headersDistinct['pawtalk-direct-consent-issue'];
+            supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -753,6 +756,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsDirectConsent() { return supportsDirectConsent; },
+    get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },
@@ -925,6 +929,16 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const { requestId, digest } = input;
       await serial(() => ({ op: 'acknowledgeFriendResolution', requestId, digest }),
         acknowledgementFrom, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async issueDirectConsent(input, guard) {
+      if (!supportsDirectConsentIssue) throw mailboxError('DENIED');
+      return directConsentControl('issueDirectConsent', input, ['requesterId', 'requestId'], guard, reply => {
+        if (!isShape(reply, ['digest', 'peerProfileId', 'peerDeviceId', 'challengeExpiresAtMs']) ||
+            ![reply.digest, reply.peerProfileId, reply.peerDeviceId].every(value => hex(value)) ||
+            reply.peerProfileId === selected.profileId || !timestamp(reply.challengeExpiresAtMs)) throw mailboxError('PROTOCOL');
+        return { digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
+          challengeExpiresAtMs: reply.challengeExpiresAtMs };
+      });
     },
     async confirmDirectConsent(input, guard) {
       return directConsentControl('confirmDirectConsent', input, ['digest'], guard, reply => {

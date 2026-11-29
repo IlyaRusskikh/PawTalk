@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -39,12 +40,11 @@ func (publisher relayDirectConsentPublisher) prepareSettledConsentOffer(ctx cont
 	pair := relayDirectConsentPair{scope, first.Device, second.Device}
 	actorMatches := actor.Device == first.Device && actor.GrantID == first.GrantID ||
 		actor.Device == second.Device && actor.GrantID == second.GrantID
-	if !pair.valid() || !actorMatches || window.challengeEnds.After(contact.ExpiresAt) {
+	if !pair.valid() || !actorMatches {
 		return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 	}
 	response, err := relaypolicy.ReadFriendResolutionRecord(ctx, tx, scope, key)
-	if err != nil || response.Sequence == 0 || !response.Acknowledged || !now.Before(response.ExpiresAt) ||
-		window.challengeEnds.After(response.ExpiresAt) {
+	if err != nil || response.Sequence == 0 || !response.Acknowledged || !now.Before(response.ExpiresAt) {
 		return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 	}
 	for _, participant := range []*relayDirectRoutePairParticipant{&first, &second} {
@@ -53,7 +53,14 @@ func (publisher relayDirectConsentPublisher) prepareSettledConsentOffer(ctx cont
 			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}
 		participant.RosterHead = roster.head
+		grantExpiry, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), participant.Device.ProfileID, participant.GrantID)
+		if err != nil {
+			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
+		}
+		window.leaseEnds = earlierRelayDeadline(window.leaseEnds, time.UnixMilli(grantExpiry))
 	}
+	window.challengeEnds = earlierRelayDeadline(window.challengeEnds, earlierRelayDeadline(contact.ExpiresAt, response.ExpiresAt))
+	window.challengeEnds = earlierRelayDeadline(window.challengeEnds, window.leaseEnds.Add(-time.Millisecond))
 	if actor != first && actor != second {
 		return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 	}
@@ -61,16 +68,12 @@ func (publisher relayDirectConsentPublisher) prepareSettledConsentOffer(ctx cont
 	if err != nil {
 		return relayDirectConsentTerms{}, err
 	}
-	present, err := relayStrictRouteTablePresent(ctx, tx, relayDirectConsentTable)
+	record, err := readOptionalRelayDirectConsent(ctx, tx, pair)
 	if err != nil {
 		return relayDirectConsentTerms{}, err
 	}
-	var record relayDirectConsentRecord
-	if present {
-		record, err = loadRelayDirectConsent(ctx, tx, pair)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return relayDirectConsentTerms{}, err
-		}
+	if err := requireRelayDirectConsentContact(ctx, tx, pair, key, record.fence); err != nil {
+		return relayDirectConsentTerms{}, err
 	}
 	terms := relayDirectConsentTerms{
 		route: relayVerifiedDirectRoutePairConsent{
@@ -89,4 +92,144 @@ func (publisher relayDirectConsentPublisher) prepareSettledConsentOffer(ctx cont
 		return relayDirectConsentTerms{}, err
 	}
 	return terms, nil
+}
+
+func readOptionalRelayDirectConsent(ctx context.Context, tx *sql.Tx, pair relayDirectConsentPair) (relayDirectConsentRecord, error) {
+	present, err := relayStrictRouteTablePresent(ctx, tx, relayDirectConsentTable)
+	if err != nil || !present {
+		return relayDirectConsentRecord{}, err
+	}
+	record, err := loadRelayDirectConsent(ctx, tx, pair)
+	if errors.Is(err, sql.ErrNoRows) {
+		return relayDirectConsentRecord{}, nil
+	}
+	return record, err
+}
+
+type relayDirectConsentIssueReply struct {
+	Digest               string `json:"digest"`
+	PeerProfileID        string `json:"peerProfileId"`
+	PeerDeviceID         string `json:"peerDeviceId"`
+	ChallengeExpiresAtMS int64  `json:"challengeExpiresAtMs"`
+}
+
+func (mailbox relayDeviceMailbox) issueDirectConsentHTTP(ctx context.Context, controller *http.ResponseController,
+	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error,
+) error {
+	if !mailbox.directConsentIssueHTTPEnabled() || !validHexID(request.requesterID, 64) || !validHexID(request.requestID, 64) {
+		return errRelayDirectRouteDenied
+	}
+	gate, policy := mailbox.gate, mailbox.directConsent
+	publisher := relayDirectConsentPublisher{gate: gate, limits: policy.limits}
+	held, observation, release, err := gate.holdCurrent(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	operation, err := randomHex(32)
+	if err != nil {
+		return err
+	}
+	challenge, err := randomHex(32)
+	if err != nil {
+		return err
+	}
+	issuedAt := gate.clock()
+	window := relayDirectConsentIssueWindow{challenge: challenge,
+		challengeEnds: issuedAt.Add(policy.limits.challengeTTL), leaseEnds: issuedAt.Add(policy.limits.maxLease),
+		policyEnds: issuedAt.Add(policy.limits.maxLease)}
+	key := relaypolicy.FriendRequestInboxKey{RequesterID: request.requesterID, RequestID: request.requestID}
+	var result relayDirectConsentIssueReply
+	var deadline time.Time
+	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+		now := gate.clock()
+		actor, sessionExpiry, err := publisher.resolveDeviceConsentSession(ctx, tx, binding, credential)
+		if err != nil || sessionExpiry <= now.UnixMilli() {
+			return errRelayDirectRouteDenied
+		}
+		deadline = time.UnixMilli(sessionExpiry)
+		previous, err := loadRelayDirectConsentOffer(ctx, tx, gate.authority.scope, key)
+		if err == nil {
+			priorDeadline, err := mailbox.reusableConsentOffer(ctx, tx, now, actor, previous)
+			if err != nil {
+				return err
+			}
+			if !priorDeadline.IsZero() {
+				result = directConsentOfferReply(previous.Terms, previous.Digest, actor)
+				deadline = earlierRelayDeadline(deadline, priorDeadline)
+				return errRelayDirectConsentUnchanged
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		terms, err := publisher.prepareSettledConsentOffer(ctx, tx, now, actor, key, window)
+		if err != nil {
+			return err
+		}
+		digest, err := terms.digest(policy.limits.policy)
+		if err != nil {
+			return err
+		}
+		if _, err := storeRelayDirectConsentOffer(ctx, tx, key, terms, digest, policy.maxOffers, now); err != nil {
+			return err
+		}
+		result = directConsentOfferReply(terms, digest, actor)
+		deadline = earlierRelayDeadline(deadline, time.UnixMilli(terms.challengeExpires))
+		return nil
+	})
+	if err != nil && !errors.Is(err, errRelayDirectConsentUnchanged) {
+		return err
+	}
+	remaining := deadline.Sub(gate.clock())
+	if remaining <= 0 || !validHexID(result.Digest, 64) {
+		return errRelayDirectRouteDenied
+	}
+	handoff, cancel := context.WithTimeout(held, remaining)
+	defer cancel()
+	return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
+}
+
+// A historical offer may outlive the challenge if both halves still own the
+// installed permissions. An old request never crosses a revocation fence.
+// A zero deadline allows a new challenge for an expired pending offer only.
+func (mailbox relayDeviceMailbox) reusableConsentOffer(ctx context.Context, tx *sql.Tx, now time.Time,
+	actor relayDirectRoutePairParticipant, previous relayDirectConsentOffer,
+) (time.Time, error) {
+	terms := previous.Terms
+	if actor != terms.route.First && actor != terms.route.Second {
+		return time.Time{}, errRelayDirectRouteDenied
+	}
+	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
+	digest, err := terms.digest(publisher.limits.policy)
+	if err != nil || digest != previous.Digest {
+		return time.Time{}, errRelayDirectRouteDenied
+	}
+	pair := terms.pair()
+	record, err := readOptionalRelayDirectConsent(ctx, tx, pair)
+	if err != nil || record.fence != terms.fence || record.digest != "" && record.digest != digest {
+		return time.Time{}, errRelayDirectRouteDenied
+	}
+	if record.confirmations == 3 {
+		status, err := mailbox.readDirectConsentStatus(ctx, tx, now, terms, digest, actor)
+		if err != nil || !status.Active {
+			return time.Time{}, errRelayDirectRouteDenied
+		}
+		return time.UnixMilli(status.ExpiresAtMS), nil
+	}
+	if terms.challengeExpires <= now.UnixMilli() {
+		return time.Time{}, nil
+	}
+	if err := publisher.verifyTerms(ctx, tx, now, pair, terms); err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(terms.challengeExpires), nil
+}
+
+func directConsentOfferReply(terms relayDirectConsentTerms, digest string, actor relayDirectRoutePairParticipant) relayDirectConsentIssueReply {
+	peer := terms.route.First.Device
+	if peer == actor.Device {
+		peer = terms.route.Second.Device
+	}
+	return relayDirectConsentIssueReply{Digest: digest, PeerProfileID: peer.ProfileID, PeerDeviceID: peer.DeviceID,
+		ChallengeExpiresAtMS: terms.challengeExpires}
 }

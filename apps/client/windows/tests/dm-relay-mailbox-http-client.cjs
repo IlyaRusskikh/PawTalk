@@ -155,7 +155,7 @@ async function main() {
   const endpoint = new URL(origin);
   assert.equal(endpoint.protocol, 'https:');
   assert.equal(endpoint.hostname, '127.0.0.1');
-  const ciphertext = Buffer.from(fixture.ciphertext, 'base64');
+  const ciphertext = Buffer.from(fixture.ciphertext ?? '', 'base64');
   const signal = AbortSignal.timeout(20_000);
   const sessions = [];
 
@@ -205,6 +205,20 @@ async function main() {
     const senderKey = decodeKey(fixture.sender);
     const sender = await open(fixture.sender, senderKey);
     const recipient = await open(fixture.recipient);
+    if (fixture.directConsentOffer) {
+      const { request, digest: expectedDigest } = fixture.directConsentOffer;
+      const guard = { withSend: handoff => handoff() };
+      for (const [client, peer] of [[sender, fixture.recipient.expected], [recipient, fixture.sender.expected]]) {
+        assert.equal(client.supportsDirectConsentIssue, true);
+        const offer = await client.issueDirectConsent(request, guard);
+        assert.equal(offer.digest, expectedDigest);
+        assert.equal(offer.peerProfileId, peer.profileId);
+        assert.equal(offer.peerDeviceId, peer.deviceId);
+        assert.equal((await client.lookupDirectConsent({ digest: offer.digest }, guard)).active, true);
+      }
+      console.log('PASS stored Relay consent offer recovered through both signed Node sessions');
+      return;
+    }
     const key = {
       senderId: fixture.sender.expected.profileId, senderDeviceId: fixture.sender.expected.deviceId, envelopeId
     };

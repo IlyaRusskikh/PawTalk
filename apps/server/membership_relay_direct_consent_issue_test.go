@@ -1,7 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -64,8 +75,8 @@ func testIssueConsentFromSettledContact(t *testing.T, fixture *relaySessionTestF
 	}
 	longer := window
 	longer.challengeEnds = now.Add(6 * time.Second)
-	if _, err := prepare(requester, longer); !errors.Is(err, errRelayDirectRouteDenied) {
-		t.Fatalf("offer exceeded acknowledged response lifetime: %v", err)
+	if bounded, err := prepare(requester, longer); err != nil || bounded.challengeExpires != now.Add(5*time.Second).UnixMilli() {
+		t.Fatalf("offer was not bounded by the acknowledged response lifetime: %d, %v", bounded.challengeExpires, err)
 	}
 	if _, err := authorizeStoredRelayDirectRoute(ctx, tx, fixture.scope,
 		directRoutePairAddresses(left.route.First.Device, left.route.Second.Device)[0], now); !errors.Is(err, errRelayDirectRouteDenied) {
@@ -79,5 +90,156 @@ func testIssueConsentFromSettledContact(t *testing.T, fixture *relaySessionTestF
 	}
 	if _, err := prepare(requester, window); !errors.Is(err, errRelayServerAuthorityMismatch) {
 		t.Fatalf("invalid consent journal shape did not deny issuance: %v", err)
+	}
+}
+
+func testIssueConsentHTTPFromSettledContact(t *testing.T, ctx context.Context, fixture *relaySessionTestFixture, mailbox relayDeviceMailbox,
+	key relaypolicy.FriendRequestInboxKey, requester, responder relayDirectRoutePairDevice,
+) {
+	t.Helper()
+	gate := mailbox.gate
+	_, err := gate.change(ctx, strings.Repeat("d", 64), func(ctx context.Context, tx *sql.Tx) error {
+		now := gate.clock()
+		record, _, err := relaypolicy.ReserveFriendResolution(ctx, tx, fixture.scope, now, key, mailbox.friendRequests.limits,
+			fixture.now.Add(25*time.Second), []byte("opaque acknowledged response"))
+		if err != nil {
+			return err
+		}
+		if err := relaypolicy.RecordFriendResolutionPublication(ctx, tx, fixture.scope, key, record, 42); err != nil {
+			return err
+		}
+		_, err = relaypolicy.AcknowledgeFriendResolution(ctx, tx, fixture.scope, now, key, record.Digest)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox.directConsent = &relayDirectConsentHTTPPolicy{maxOffers: 2, limits: relayDirectConsentLimits{
+		maxPairs: 2, challengeTTL: 10 * time.Second, maxLease: time.Minute, policy: strings.Repeat("a", 64),
+	}}
+	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+	open := func(device relayDirectRoutePairDevice, seed byte) *relayAttachmentHTTPTestPeer {
+		t.Helper()
+		peer := dial(ctx)
+		base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture}
+		headers := signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, device.ProfileID, device.DeviceID,
+			relayDirectConsentSessionScopes, newTestMemberSigner(seed).device, "")
+		if headers.Get("PawTalk-Direct-Consent-Issue") != "1" {
+			t.Fatal("missing durable issuer capability")
+		}
+		return peer
+	}
+	left, right := open(requester, 61), open(responder, 62)
+	issue := map[string]any{"op": "issueDirectConsent", "requesterId": key.RequesterID, "requestId": key.RequestID}
+	issueFor := func(session *relayAttachmentHTTPTestPeer, expectedPeer relayDirectRoutePairDevice) relayDirectConsentIssueReply {
+		t.Helper()
+		var offer relayDirectConsentIssueReply
+		readRelayAttachmentHTTPTestResponse(t, session.post(t, ctx, issue), http.StatusOK, &offer)
+		if !validHexID(offer.Digest, 64) || offer.PeerProfileID != expectedPeer.ProfileID || offer.PeerDeviceID != expectedPeer.DeviceID {
+			t.Fatalf("wrong exact device on issue: %+v", offer)
+		}
+		return offer
+	}
+	first := issueFor(left, responder)
+	second := issueFor(right, requester)
+	if second.Digest != first.Digest || second.ChallengeExpiresAtMS != first.ChallengeExpiresAtMS {
+		t.Fatal("participants received different terms")
+	}
+	confirmed := map[string]any{"op": "confirmDirectConsent", "digest": first.Digest}
+	var result map[string]bool
+	readRelayAttachmentHTTPTestResponse(t, left.post(t, ctx, confirmed), http.StatusOK, &result)
+	if result["committed"] {
+		t.Fatal("one device opened the route")
+	}
+	readRelayAttachmentHTTPTestResponse(t, right.post(t, ctx, confirmed), http.StatusOK, &result)
+	if !result["committed"] {
+		t.Fatal("matching second device did not open the route")
+	}
+	gate.runtime.discardCredential(left.credential)
+	left = open(requester, 61)
+	if recovered := issueFor(left, responder); recovered != first {
+		t.Fatal("new session did not recover the same stored offer")
+	}
+	testNodeReopensConsentOffer(t, ctx, fixture, mailbox, key, first.Digest, requester, responder)
+	readRelayAttachmentHTTPTestResponse(t, left.post(t, ctx, map[string]any{
+		"op": "invalidateDirectConsent", "digest": first.Digest, "requestId": strings.Repeat("e", 64),
+	}), http.StatusOK, nil)
+	readRelayAttachmentHTTPTestResponse(t, right.post(t, ctx, issue), http.StatusForbidden, nil)
+}
+
+func TestRelayDirectConsentContactRequiresOriginalFence(t *testing.T) {
+	ctx := t.Context()
+	publisher, terms, _, _ := newDirectConsentPublisherFixture(t)
+	pair := terms.pair()
+	old := relaypolicy.FriendRequestInboxKey{RequesterID: pair.first.ProfileID, RequestID: strings.Repeat("a", 64)}
+	newRequest := relaypolicy.FriendRequestEnvelope{RequesterID: pair.first.ProfileID, RequesterDeviceID: pair.first.DeviceID,
+		RecipientID: pair.second.ProfileID, RecipientDeviceID: pair.second.DeviceID, RequestID: strings.Repeat("b", 64)}
+	if err := publisher.invalidate(ctx, pair, 0, strings.Repeat("c", 64), directConsentTestActor(terms.route.First)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publisher.gate.change(ctx, strings.Repeat("d", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return recordRelayDirectConsentContact(ctx, tx, pair.scope, newRequest)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := requireRelayDirectConsentContact(ctx, tx, pair, old, 1); !errors.Is(err, errRelayDirectRouteDenied) {
+			t.Fatalf("old request crossed revocation fence: %v", err)
+		}
+		return requireRelayDirectConsentContact(ctx, tx, pair, relaypolicy.FriendRequestInboxKey{
+			RequesterID: newRequest.RequesterID, RequestID: newRequest.RequestID,
+		}, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testNodeReopensConsentOffer(t *testing.T, ctx context.Context, fixture *relaySessionTestFixture, mailbox relayDeviceMailbox,
+	key relaypolicy.FriendRequestInboxKey, digest string, requester, responder relayDirectRoutePairDevice,
+) {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, certificate := newRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+	certDER := certificate.Certificate[0]
+	pin := sha256.Sum256(certDER)
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	device := func(participant relayDirectRoutePairDevice, seed byte) relayMailboxHTTPClientDevice {
+		t.Helper()
+		roster, err := loadRelayRoster(ctx, tx, fixture.scope, participant.ProfileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		privateKey, err := x509.MarshalPKCS8PrivateKey(newTestMemberSigner(seed).device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return relayMailboxHTTPClientDevice{Expected: relaySessionClientExpectation{
+			RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
+			ProfileID: participant.ProfileID, DeviceID: participant.DeviceID, RosterHead: roster.head,
+			Scopes: relayDirectConsentSessionScopes, Fingerprint: hex.EncodeToString(pin[:]),
+		}, DeviceKey: privateKey}
+	}
+	input, err := json.Marshal(map[string]any{
+		"origin": server.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})),
+		"sender": device(requester, 61), "recipient": device(responder, 62),
+		"directConsentOffer": map[string]any{"digest": digest,
+			"request": map[string]string{"requesterId": key.RequesterID, "requestId": key.RequestID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(ctx, node, filepath.Join("..", "client", "windows", "tests", "dm-relay-mailbox-http-client.cjs"))
+	hideWindow(command)
+	command.Stdin = bytes.NewReader(input)
+	output, err := command.CombinedOutput()
+	if err != nil || !bytes.Contains(output, []byte("PASS stored Relay consent offer recovered through both signed Node sessions")) {
+		t.Fatalf("Node consent issue HTTPS: %v\n%s", err, output)
 	}
 }

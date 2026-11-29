@@ -217,6 +217,39 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentOfferTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"direct-consent-offers", `
+			SELECT json_array(requester_id,request_id,terms_digest,
+				first_profile,first_device,first_grant,first_roster,second_profile,second_device,second_grant,second_roster,
+				first_revision,second_revision,expires_at_ms,policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
+			FROM main.relay_direct_consent_offers WHERE relay_id=? AND generation_id=?
+			ORDER BY requester_id,request_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+		needed, err := countRelayConsentOfferHeadroom(ctx, tx, authority.scope)
+		if err != nil || needed > int64(remaining) {
+			return "", errors.Join(errRelayServerAuthorityMismatch, err)
+		}
+		remaining -= int(needed)
+	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentContactTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"direct-consent-contact-fences", `
+			SELECT json_array(requester_id,request_id,first_profile,first_device,second_profile,second_device,fence)
+			FROM main.relay_direct_consent_contacts WHERE relay_id=? AND generation_id=?
+			ORDER BY requester_id,request_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

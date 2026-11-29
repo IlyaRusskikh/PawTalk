@@ -145,6 +145,9 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			// plan rolls back and does not request another host transition.
 			return errRelayFriendRequestAlreadyReserved
 		}
+		if addressed && mailbox.directConsentIssueHTTPEnabled() {
+			return recordRelayDirectConsentContact(ctx, tx, gate.authority.scope, envelope)
+		}
 		return nil
 	})
 	if err != nil && (!errors.Is(err, errRelayFriendRequestAlreadyReserved) || gate.runtime.authorityUncertain) {

@@ -32,6 +32,7 @@ const { stageFirstContactResolution } = require('../electron/friends-first-conta
 const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
 const { stageAcceptedConsentFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { acceptedConsentBinding, processPendingAcceptedConsents } = require('../electron/friends-accepted-consent-worker.cjs');
+const { issueAcceptedConsentOffer } = require('../electron/friends-accepted-consent-offer.cjs');
 const { preparePrivateFriendResolution } = require('../electron/friends-request-proof.cjs');
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
@@ -75,7 +76,7 @@ function fixtureCertificate() {
 }
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
-  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader) {
+  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -134,6 +135,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
             ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
+            ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
           });
           break;
         default:
@@ -1076,6 +1078,47 @@ test('direct consent denies old and ambiguous Relay capabilities and sessions la
   }
 });
 
+test('direct consent issuance accepts only the guarded request and exact peer-bound offer', async t => {
+  const request = { requesterId: hexId('d'), requestId: hexId('a') };
+  const offer = { digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'), challengeExpiresAtMs: 1_800_000_001_000 };
+  for (const body of [offer, { ...offer, grantId: hexId('6') }, { ...offer, peerDeviceId: 'wrong' },
+    { ...offer, peerProfileId: hexId('3') }, { ...offer, challengeExpiresAtMs: Number.MAX_SAFE_INTEGER + 1 }]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      assert.deepEqual(input, { op: 'issueDirectConsent', ...request });
+      reply(response, 200, body);
+      return true;
+    }, undefined, { scopes: 12 }, true, false, undefined, undefined, undefined, undefined, '1', '1');
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsDirectConsentIssue, true);
+    const guard = { withSend: handoff => handoff() };
+    await assert.rejects(mailbox.issueDirectConsent(request), invalid);
+    await assert.rejects(mailbox.issueDirectConsent({ ...request, peerDeviceId: hexId('f') }, guard), invalid);
+    await assert.rejects(mailbox.issueDirectConsent(request, { withSend() { throw Object.assign(new Error('local fence'), denied); } }), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    if (body === offer) assert.deepEqual(await mailbox.issueDirectConsent(request, guard), offer);
+    else await assert.rejects(mailbox.issueDirectConsent(request, guard), protocol);
+    mailbox.close();
+  }
+});
+
+test('direct consent issuance is opt-in without changing existing consent capability', async t => {
+  for (const [header, issue, scopes, supported] of [['1', undefined, 12, false], ['1', ['1', '1'], 12, false],
+    [undefined, '1', 12, false], ['1', '1', 4, true], ['1', '1', 8, true]]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      assert.equal(input.op, 'confirmDirectConsent');
+      reply(response, 200, { committed: false });
+      return true;
+    }, undefined, { scopes }, true, false, undefined, undefined, undefined, undefined, header, issue);
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsDirectConsentIssue, supported);
+    const guard = { withSend: handoff => handoff() };
+    await assert.rejects(mailbox.issueDirectConsent({ requesterId: hexId('d'), requestId: hexId('a') }, guard), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    if (header === '1' && scopes === 12) assert.deepEqual(await mailbox.confirmDirectConsent({ digest: hexId('b') }, guard), { committed: false });
+    mailbox.close();
+  }
+});
+
 function resolutionProfile(deviceId) {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const root = publicKey.export({ format: 'jwk' }).x;
@@ -1110,7 +1153,7 @@ function resolutionStorage(t, localProfileId, timeline = false, persisted = new 
   return storage;
 }
 
-async function acceptedConsentWorkerFixture(t, onOperation) {
+async function acceptedConsentWorkerFixture(t, onOperation, direction = 'outgoing') {
   const local = resolutionProfile(hexId('4'));
   const peer = resolutionProfile(hexId('7'));
   const localProfileId = local.profileId;
@@ -1118,19 +1161,20 @@ async function acceptedConsentWorkerFixture(t, onOperation) {
   const expiresAtMs = nowMs + 60_000;
   const consentDigest = hexId('a');
   const relay = await fixture(t, onOperation, undefined, { profileId: localProfileId, deviceId: local.deviceId },
-    true, false, undefined, undefined, undefined, undefined, '1');
+    true, false, undefined, undefined, undefined, undefined, '1', '1');
   const route = { relayId: relay.expected.relayId, generationId: relay.expected.generationId,
     origin: 'https://relay.pawtalk.net', tlsFingerprint: relay.expected.fingerprint };
   const open = origin => relay.open({ origin: origin ?? route.origin });
   const mailbox = await open();
   const storage = resolutionStorage(t, localProfileId);
   const pairStore = new FriendsPairStore({ storage, localProfileId });
-  const request = { recipientProfileId: peer.profileId, senderProfileId: localProfileId, requestId: hexId('b'),
+  const [requester, accepter] = direction === 'incoming' ? [peer, local] : [local, peer];
+  const request = { recipientProfileId: accepter.profileId, senderProfileId: requester.profileId, requestId: hexId('b'),
     requestDigest: hexId('c'), issuedAtMs: nowMs - 1000, expiresAtMs, status: 'pending' };
-  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: peer.profileId,
-    actorRoot: peer.root, issuedAtMs: nowMs });
-  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, peer.privateKey).toString('base64url') };
-  const locator = { direction: 'outgoing', localProfileId, peerProfileId: peer.profileId, localDeviceId: local.deviceId,
+  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: accepter.profileId,
+    actorRoot: accepter.root, issuedAtMs: nowMs });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, accepter.privateKey).toString('base64url') };
+  const locator = { direction, localProfileId, peerProfileId: peer.profileId, localDeviceId: local.deviceId,
     peerDeviceId: peer.deviceId, requestId: request.requestId, requestDigest: request.requestDigest, expiresAtMs,
     peerRoot: peer.root, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'), route };
   const pair = { localProfileId, peerProfileId: peer.profileId, blocked: false, closedThroughMs: 0, revision: 2,
@@ -1159,14 +1203,114 @@ async function acceptedConsentWorkerFixture(t, onOperation) {
   };
   const process = overrides => processPendingAcceptedConsents({ storage, localProfileId, signal: controller.signal,
     requireCurrent, authorize: authorized, now: () => nowMs, ...overrides });
+  const issue = overrides => issueAcceptedConsentOffer({ storage, localProfileId, peerProfileId: peer.profileId, signal: controller.signal,
+    requireCurrent, authorize: authorized, now: () => nowMs, ...overrides });
   const removeFriend = () => storage.transaction(async tx => {
     const previous = await pairStore.readPairFromTransaction(tx, localProfileId, peer.profileId);
     const { nextState } = applyFriendshipEvent({ ...pair, previous: previous.pair,
       event: { kind: 'remove', actorProfileId: localProfileId, expectedRevision: 2 }, nowMs, maximumRequests: 8 });
     assert.ok(await pairStore.compareAndSetPairFromTransaction(tx, localProfileId, peer.profileId, previous, { ...previous, pair: nextState }));
   });
-  return { relay, mailbox, open, storage, consentDigest, controller, process, authorized, removeFriend, nowMs };
+  return { relay, mailbox, open, storage, consentDigest, controller, process, authorized, removeFriend, nowMs, issue, peer,
+    requesterId: requester.profileId, requestId: request.requestId };
 }
+
+test('accepted consent offer follows the original requester in both directions without holding the writer', async t => {
+  for (const direction of ['incoming', 'outgoing']) {
+    await t.test(direction, async subtest => {
+      const f = await acceptedConsentWorkerFixture(subtest, async (input, response, reply) => {
+        assert.deepEqual(input, { op: 'issueDirectConsent', requesterId: f.requesterId, requestId: f.requestId });
+        await f.storage.transaction(tx => tx.putState('consent-test', 'writer-available', Buffer.of(1)));
+        reply(response, 200, { digest: f.consentDigest, peerProfileId: f.peer.profileId, peerDeviceId: f.peer.deviceId,
+          challengeExpiresAtMs: f.nowMs - 1 });
+        return true;
+      }, direction);
+      assert.equal(await f.issue({ authorize: undefined }), null);
+      assert.deepEqual(f.relay.seen.map(({ op }) => op), ['begin', 'finish']);
+      let expectedBinding;
+      const result = await f.issue({ authorize(scope) {
+        assert.equal(scope.operation, 'issue');
+        assert.equal(scope.context.direction, direction);
+        expectedBinding = scope.binding;
+        return { ...f.authorized(scope), expiresAtMs: f.nowMs + 500 };
+      } });
+      assert.deepEqual(result, { digest: f.consentDigest, binding: expectedBinding, expiresAtMs: f.nowMs + 500 });
+    });
+  }
+});
+
+test('foreground consent obtains the durable offer before confirmation and active route lookup', { timeout: 8000 }, async t => {
+  const observed = Promise.withResolvers();
+  const commands = [];
+  const f = await acceptedConsentWorkerFixture(t, (input, response, reply) => {
+    if (input.op === 'issueDirectConsent') {
+      assert.deepEqual(input, { op: 'issueDirectConsent', requesterId: f.requesterId, requestId: f.requestId });
+      reply(response, 200, { digest: f.consentDigest, peerProfileId: f.peer.profileId, peerDeviceId: f.peer.deviceId,
+        challengeExpiresAtMs: f.nowMs + 1000 });
+    } else if (input.op === 'confirmDirectConsent') {
+      assert.equal(input.digest, f.consentDigest);
+      reply(response, 200, { committed: true });
+    } else {
+      assert.deepEqual(input, { op: 'lookupDirectConsent', digest: f.consentDigest });
+      reply(response, 200, { active: true, sendRevision: 1, receiveRevision: 1, expiresAtMs: f.nowMs + 4000 });
+    }
+    return true;
+  });
+  const service = createFriendsHistoryService({ readIdentity: async () => ({ profileId: f.relay.expected.profileId }),
+    openStore: async () => f.storage, mayRead: () => true, now: () => f.nowMs,
+    messaging: { acceptedConsent: {
+      authorize(input) {
+        commands.push(input.operation);
+        if (input.operation === 'lookup') assert.equal(input.expectedDigest, f.consentDigest);
+        const { digest: _issuedByRelay, ...scope } = f.authorized(input);
+        return scope;
+      },
+      onActiveSnapshot({ snapshot }) { observed.resolve(snapshot); },
+    } },
+  });
+  try {
+    await service.resumeOutbox();
+    const snapshot = await observed.promise;
+    assert.equal(snapshot.status, 'active-snapshot');
+    assert.equal(snapshot.sendRevision, 1);
+    assert.equal(snapshot.receiveRevision, 1);
+    assert.deepEqual(commands, ['confirm', 'issue', 'lookup']);
+    assert.deepEqual(f.relay.seen.map(message => message.op).slice(2),
+      ['issueDirectConsent', 'confirmDirectConsent', 'lookupDirectConsent']);
+  } finally {
+    await service.close();
+  }
+});
+
+test('accepted consent offers reject a replaced peer or selected route and a revoked local binding', async t => {
+  for (const reason of ['peer-profile', 'peer-device', 'route', 'binding', 'before-handoff', 'before-result']) {
+    await t.test(reason, async subtest => {
+      const f = await acceptedConsentWorkerFixture(subtest, async (input, response, reply) => {
+        assert.equal(input.op, 'issueDirectConsent');
+        assert.ok(['peer-profile', 'peer-device', 'before-result'].includes(reason));
+        if (reason === 'before-result') await f.removeFriend();
+        reply(response, 200, { digest: f.consentDigest,
+          peerProfileId: reason === 'peer-profile' ? hexId('6') : f.peer.profileId,
+          peerDeviceId: reason === 'peer-device' ? hexId('8') : f.peer.deviceId,
+          challengeExpiresAtMs: f.nowMs + 100 });
+        return true;
+      });
+      const alternate = reason === 'route' ? await f.open('https://different.pawtalk.net') : null;
+      const result = await f.issue({ authorize(scope) {
+        const authority = f.authorized(scope);
+        return { ...authority, mailbox: alternate ?? authority.mailbox,
+          binding: reason === 'binding' ? hexId('5') : authority.binding,
+          async withCurrent(handoff) {
+            if (reason === 'before-handoff') await f.removeFriend();
+            return handoff();
+          },
+        };
+      } });
+      assert.equal(result, null);
+      assert.equal(f.relay.seen.some(({ op }) => op === 'issueDirectConsent'), ['peer-profile', 'peer-device', 'before-result'].includes(reason));
+    });
+  }
+});
 
 test('accepted consent independently refreshes active lookup authority and releases the writer before each reply', async t => {
   let confirmations = 0;

@@ -56,7 +56,7 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
   }
   async function perform(operation, { job, context, binding, stillStored }, expectedDigest) {
     if (!live()) return null;
-    const authority = await authorize({ operation, context, binding, signal });
+    const authority = await authorize({ operation, context, binding, signal, ...(expectedDigest && { expectedDigest }) });
     if (!authority || authority.binding !== binding || !isId(authority.digest) || !isTime(authority.expiresAtMs) ||
         (expectedDigest !== undefined && expectedDigest !== authority.digest) ||
         typeof authority.requireCurrent !== 'function' || typeof authority.withCurrent !== 'function') return null;

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
+import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
@@ -9,6 +11,8 @@ import outgoing from '../electron/dm-outgoing-text.cjs';
 
 const { createFriendsHistoryService } = history;
 const { FriendsPairStore } = pairs;
+const { stageAcceptedConsentFromTransaction } = acceptedConsent;
+const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } = firstContactReturn;
 const { friendsProfileIdForRoot } = publicIdentity;
 const id = character => character.repeat(64);
 const profileId = id('a');
@@ -1953,6 +1957,153 @@ async function setPendingFixtureRequest(setup, peer, { incoming = true, changedA
   }));
   return request;
 }
+
+function observeConsentReads(store, onRead) {
+  const transaction = store.transaction.bind(store);
+  store.transaction = work => transaction(tx => {
+    const getState = tx.getState.bind(tx);
+    tx.getState = async (namespace, key) => {
+      const value = await getState(namespace, key);
+      if (namespace === 'friends-accepted-consent') onRead?.(key);
+      return Buffer.isBuffer(value) ? Buffer.from(value) : value;
+    };
+    return work(tx);
+  });
+}
+
+async function acceptFixtureConsent(store, contact, request) {
+  const peers = new FriendsPairStore({ storage: store, localProfileId: profileId });
+  const nowMs = 100_000;
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'), tlsFingerprint: id('3') };
+  const incoming = request.recipientProfileId === profileId;
+  const context = { direction: incoming ? 'incoming' : 'outgoing', localProfileId: profileId, peerProfileId: contact.id,
+    localDeviceId: id('4'), peerDeviceId: id('5'), requestId: request.requestId, requestDigest: request.requestDigest,
+    expiresAtMs: request.expiresAtMs, peerRoot: contact.root,
+    peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'), route };
+  await store.transaction(async tx => {
+    const previous = await peers.readPairFromTransaction(tx, profileId, contact.id);
+    const pair = { ...previous.pair, revision: previous.pair.revision + 1, changedAtMs: nowMs, friendSinceMs: nowMs,
+      requests: [{ ...request, status: 'accepted' }] };
+    assert.ok(await peers.compareAndSetPairFromTransaction(tx, profileId, contact.id, previous, { ...previous, pair }));
+    assert.ok(await saveFirstContactReturnFromTransaction(tx, context));
+    const locator = await readFirstContactReturnFromTransaction(tx, context, nowMs);
+    await stageAcceptedConsentFromTransaction(tx, { selectedRoute: route, locator, pair, nowMs, expiresAtMs: request.expiresAtMs,
+      proof: { kind: 'accept', actorProfileId: request.recipientProfileId, requestId: request.requestId, requestDigest: request.requestDigest } });
+  });
+}
+
+test('accepted consent runs only with a trusted provider and wakes after local acceptance commits', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const subscribeChanges = t.mock.fn(() => assert.fail('subscription without authority'));
+  const absent = setup.start({ acceptedConsent: { subscribeChanges } });
+  await absent.resumeOutbox();
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  await absent.close();
+
+  const request = await setPendingFixtureRequest(setup, contact);
+  let scans = 0;
+  observeConsentReads(setup.store, () => { scans++; });
+  const authorize = t.mock.fn(async input => {
+    assert.equal(input.operation, 'confirm');
+    assert.equal(input.context.peerProfileId, contact.id);
+    assert.equal(input.context.requestId, request.requestId);
+    assert.equal(input.requireCurrent(), true);
+    const pair = await input.storage.transaction(tx => new FriendsPairStore({ storage: input.storage, localProfileId: profileId })
+      .readPairFromTransaction(tx, profileId, contact.id));
+    assert.equal(pair.pair.requests[0].status, 'accepted');
+    return null;
+  });
+  const service = setup.start({ acceptedConsent: { authorize }, requestActions: {
+    listPendingResolutions: async () => ({ items: [], nextCursor: null }),
+    submitResolution: () => assert.fail('fixture provides no queued network proof'),
+    async resolveRequest({ store, kind }) {
+      assert.equal(kind, 'accept');
+      await acceptFixtureConsent(store, contact, request);
+      return { status: 'queued' };
+    },
+  } });
+  const requests = await service.requests({ cursor: null });
+  t.mock.timers.tick(0);
+  await nextTurn();
+  assert.equal(scans, 1);
+  assert.equal(authorize.mock.callCount(), 0);
+  assert.deepEqual(await service.resolveRequest({ peerId: contact.id, token: requests.rows[0].actionToken, kind: 'accept' }),
+    { status: 'queued' });
+  t.mock.timers.tick(0);
+  await nextTurn();
+  assert.equal(authorize.mock.callCount(), 1);
+  t.mock.timers.tick(2499);
+  await nextTurn();
+  assert.equal(authorize.mock.callCount(), 1, 'unresolved work does not hot-loop');
+  t.mock.timers.tick(2501);
+  await nextTurn();
+  assert.equal(authorize.mock.callCount(), 2, 'the existing Relay retry budget wakes unresolved work');
+  await service.close();
+});
+
+test('accepted consent coalesces route wakes and joins both a running pass and its subscription before profile close',
+  { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    const request = await setPendingFixtureRequest(setup, contact, { incoming: false });
+    observeConsentReads(setup.store);
+    await acceptFixtureConsent(setup.store, contact, request);
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const events = [];
+    const subscriptions = [];
+    let attempts = 0;
+    t.after(() => release.resolve());
+    const authorize = t.mock.fn(async input => {
+      if (++attempts === 1) {
+        first.resolve(input);
+        await release.promise;
+      } else {
+        second.resolve(input);
+        await new Promise(resolve => input.signal.addEventListener('abort', resolve, { once: true }));
+        events.push('pass stopped');
+      }
+      return null;
+    });
+    setup.store.close = async () => { events.push('store closed'); };
+    const service = setup.start({ acceptedConsent: { authorize, async subscribeChanges(input) {
+      subscriptions.push(input);
+      return () => { events.push('unsubscribed'); };
+    } } });
+    await service.resumeOutbox();
+    t.mock.timers.tick(0);
+    await first.promise;
+    const [original] = subscriptions;
+    assert.equal(original.profileId, profileId);
+    assert.equal(original.requireCurrent(), true);
+    original.wake();
+    original.wake();
+    await service.resumeOutbox();
+    t.mock.timers.tick(0);
+    assert.equal(authorize.mock.callCount(), 1);
+    release.resolve();
+    await nextTurn();
+    t.mock.timers.tick(0);
+    const inFlight = await second.promise;
+    assert.equal(authorize.mock.callCount(), 2);
+
+    setup.switchProfile(otherProfileId);
+    await service.resumeOutbox();
+    assert.equal(inFlight.signal.aborted, true);
+    assert.equal(original.signal.aborted, true);
+    assert.ok(events.indexOf('unsubscribed') >= 0 && events.indexOf('unsubscribed') < events.indexOf('store closed'));
+    assert.ok(events.indexOf('pass stopped') >= 0 && events.indexOf('pass stopped') < events.indexOf('store closed'));
+    assert.equal(subscriptions[1].profileId, otherProfileId);
+    original.wake();
+    t.mock.timers.tick(30_000);
+    await nextTurn();
+    assert.equal(authorize.mock.callCount(), 2, 'a retired provider or a different profile cannot restart the old pass');
+    await service.close();
+  });
 
 test('incoming request token binds exact pair revision and queues before a separate profile submission', { timeout: 5000 }, async t => {
   const setup = conversationFixture(t);

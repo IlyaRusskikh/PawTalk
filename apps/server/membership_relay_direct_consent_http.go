@@ -12,7 +12,8 @@ import (
 // never construct an offer, select Relay policy, or name the acting device.
 // Standalone Relay does not configure this experimental adapter.
 type relayDirectConsentHTTPPolicy struct {
-	limits relayDirectConsentLimits
+	limits    relayDirectConsentLimits
+	maxOffers int
 	// Resolve only previously issued terms for this actor using the supplied
 	// writer snapshot. The lookup must be bounded and side-effect-free.
 	issued func(context.Context, *sql.Tx, relayDirectRoutePairParticipant, string) (relayDirectConsentTerms, bool)
@@ -20,14 +21,30 @@ type relayDirectConsentHTTPPolicy struct {
 
 func (mailbox relayDeviceMailbox) directConsentHTTPEnabled() bool {
 	policy, gate := mailbox.directConsent, mailbox.gate
-	return policy != nil && policy.issued != nil && gate != nil && gate.runtime != nil &&
-		gate.observe != nil && gate.transition != nil && policy.limits.valid(gate.authority.maxRows)
+	return policy != nil && gate != nil && gate.runtime != nil && gate.observe != nil && gate.transition != nil &&
+		policy.limits.valid(gate.authority.maxRows) && (policy.issued != nil || mailbox.directConsentIssueHTTPEnabled())
+}
+
+func (mailbox relayDeviceMailbox) directConsentIssueHTTPEnabled() bool {
+	policy, gate := mailbox.directConsent, mailbox.gate
+	return policy != nil && gate != nil && gate.runtime != nil && gate.observe != nil && gate.transition != nil &&
+		policy.limits.valid(gate.authority.maxRows) && policy.maxOffers > 0 && policy.maxOffers <= gate.authority.maxRows && mailbox.authorize != nil
 }
 
 func (mailbox relayDeviceMailbox) resolveDirectConsentTerms(ctx context.Context, tx *sql.Tx, request relayMailboxHTTPRequest,
 	actor relayDirectRoutePairParticipant) (relayDirectConsentTerms, error) {
 	policy := mailbox.directConsent
-	resolved, issued := policy.issued(ctx, tx, actor, request.digest)
+	var resolved relayDirectConsentTerms
+	var issued bool
+	if mailbox.directConsentIssueHTTPEnabled() {
+		offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, mailbox.gate.authority.scope, request.digest)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return relayDirectConsentTerms{}, err
+		}
+		resolved, issued = offer.Terms, err == nil
+	} else if policy.issued != nil {
+		resolved, issued = policy.issued(ctx, tx, actor, request.digest)
+	}
 	if !issued {
 		return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 	}

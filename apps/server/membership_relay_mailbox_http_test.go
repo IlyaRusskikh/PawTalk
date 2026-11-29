@@ -131,6 +131,10 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 		return window, nil
 	})
 	fixture.limits.ChallengeTTL = 10 * time.Second
+	if friendRequest && failFinal == "" {
+		// This fixture also opens direct sessions after the request clients exit.
+		fixture.limits.MaxActive = 16
+	}
 	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, time.Now, rosterAuthority)
 	if err != nil {
 		t.Fatal(err)
@@ -373,6 +377,13 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 			if rollbackErr := tx.Rollback(); rollbackErr != nil || !errors.Is(err, errRelayServerAuthorityMismatch) {
 				t.Fatalf("changing finalized request metadata did not change verified authority: %v, %v", err, rollbackErr)
 			}
+		}
+		if failureStep == 0 {
+			senderScopes, recipientScopes = relayDirectConsentSessionScopes, relayDirectConsentSessionScopes
+			testIssueConsentHTTPFromSettledContact(t, ctx, fixture, mailbox,
+				relaypolicy.FriendRequestInboxKey{RequesterID: route.SenderID, RequestID: envelopeID},
+				relayDirectRoutePairDevice{route.SenderID, route.SenderDeviceID},
+				relayDirectRoutePairDevice{route.RecipientID, route.RecipientDeviceID})
 		}
 		return
 	}
