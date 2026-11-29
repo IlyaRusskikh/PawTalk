@@ -1,13 +1,15 @@
 """Explicit Relay supervisor command boundaries with fake host operations."""
 
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
+import json
+import os
 from pathlib import Path
 import stat
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import cli
@@ -35,7 +37,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         self.assertEqual((provision.command, provision.action), ('relay-authority', 'provision'))
         self.assertEqual((provision.relay_id, provision.generation), (self.relay_id, self.generation))
         self.assertTrue(provision.no_systemd)
-        for action in ('register', 'start', 'stop', 'supervise'):
+        for action in ('register', 'start', 'stop', 'restart', 'status', 'supervise'):
             with self.subTest(action=action):
                 self.assertEqual(self.arguments(action).action, action)
         for invalid in (
@@ -60,8 +62,8 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         return stack, atomic, run
 
     @staticmethod
-    def unit_stat(mode=stat.S_IFREG | 0o644, uid=0):
-        return SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=0, st_nlink=1, st_size=len(cli.RELAY_SUPERVISOR_UNIT))
+    def unit_stat(mode=stat.S_IFREG | 0o644, uid=0, content=cli.RELAY_SUPERVISOR_UNIT):
+        return SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=0, st_nlink=1, st_size=len(content))
 
     def test_provision_does_not_register_or_touch_systemd(self):
         stack, atomic, run = self.host_operations()
@@ -91,6 +93,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         self.assertIn(b'RuntimeDirectory=pawtalk-relay-authority\nRuntimeDirectoryMode=0700\n', cli.RELAY_SUPERVISOR_UNIT)
         self.assertIn(b'RuntimeDirectoryPreserve=yes\n', cli.RELAY_SUPERVISOR_UNIT)
         self.assertIn(b'Restart=no\n', cli.RELAY_SUPERVISOR_UNIT)
+        self.assertIn(b'Type=notify\nNotifyAccess=main\nTimeoutStartSec=90s\n', cli.RELAY_SUPERVISOR_UNIT)
         self.assertNotIn(b'[Install]', cli.RELAY_SUPERVISOR_UNIT)
 
     def test_register_preserves_exact_existing_unit(self):
@@ -102,8 +105,8 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         atomic.assert_not_called()
         run.assert_called_once_with(['systemctl', 'daemon-reload'])
 
-    def test_start_and_stop_target_only_the_registered_static_unit(self):
-        for action in ('start', 'stop'):
+    def test_start_stop_and_restart_target_only_the_registered_static_unit(self):
+        for action in ('start', 'stop', 'restart'):
             with self.subTest(action=action):
                 self.controller.registered_relay_id.reset_mock()
                 stack, atomic, run = self.host_operations()
@@ -111,16 +114,59 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                     stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat()))
                     stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
                     cli.relay_authority_command(self.controller, self.arguments(action))
-                if action == 'start':
+                if action in ('start', 'restart'):
                     self.controller.registered_relay_id.assert_called_once_with()
+                    self.assertEqual(run.call_args_list, [call(['systemctl', 'daemon-reload']),
+                                                        call(['systemctl', action, self.unit])])
                 else:
                     self.controller.registered_relay_id.assert_not_called()
-                run.assert_called_once_with(['systemctl', action, self.unit])
+                    run.assert_called_once_with(['systemctl', 'stop', self.unit])
+                atomic.assert_not_called()
+
+    def test_start_upgrades_only_the_exact_inactive_previous_unit(self):
+        previous = cli._RELAY_SUPERVISOR_LEGACY_UNIT
+        for state in (b'inactive\n', b'active\n'):
+            with self.subTest(state=state):
+                stack, atomic, run = self.host_operations()
+                with stack:
+                    stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat(content=previous)))
+                    stack.enter_context(patch.object(Path, 'read_bytes', return_value=previous))
+                    run.return_value = state
+                    if state == b'active\n':
+                        with self.assertRaisesRegex(ValueError, 'Stop the running Relay supervisor'):
+                            cli.relay_authority_command(self.controller, self.arguments('start'))
+                        atomic.assert_not_called()
+                        run.assert_called_once()
+                    else:
+                        self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('start')), 0)
+                        atomic.assert_called_once_with(self.unit_path, cli.RELAY_SUPERVISOR_UNIT, 0o644)
+                        self.assertEqual(run.call_args_list[1:], [call(['systemctl', 'daemon-reload']),
+                                                                 call(['systemctl', 'start', self.unit])])
+
+    def test_status_reports_supervisor_and_host_evidence_without_claiming_mailbox_readiness(self):
+        for registered in (True, False):
+            with self.subTest(registered=registered):
+                stack, atomic, run = self.host_operations()
+                with stack, redirect_stdout(io.StringIO()) as output:
+                    stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat())
+                                        if registered else patch.object(Path, 'lstat', side_effect=FileNotFoundError))
+                    stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
+                    stack.enter_context(patch.object(cli, 'read_relay_overview', return_value={'hostState': 'unavailable'}))
+                    run.return_value = b'active\n'
+                    self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('status')), 0)
+                self.assertEqual(json.loads(output.getvalue()), {'hostState': 'unavailable',
+                                                                'supervisorState': 'active' if registered else 'unregistered',
+                                                                'startAllowed': registered,
+                                                                'mailboxReadiness': 'unverified'})
+                if registered:
+                    run.assert_called_once_with(['systemctl', 'show', '--property=ActiveState', '--value', self.unit], timeout=5)
+                else:
+                    run.assert_not_called()
                 atomic.assert_not_called()
 
     def test_start_and_supervise_require_qualified_registration(self):
         self.controller.registered_relay_id.side_effect = ValueError('fixture has no registered Relay identity')
-        for action in ('start', 'supervise'):
+        for action in ('start', 'restart', 'supervise'):
             with self.subTest(action=action):
                 stack, atomic, run = self.host_operations()
                 with stack:
@@ -139,10 +185,13 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
             previous = cli.signal.SIG_IGN
             signal = stack.enter_context(patch.object(cli.signal, 'signal', return_value=previous))
+            stack.enter_context(patch.dict(os.environ, {'NOTIFY_SOCKET': '@/relay-testing'}))
+            notify = stack.enter_context(patch.object(cli, '_notify_relay_supervisor_ready'))
 
-            def terminate_fixture(runtime_root, relay_id, *, preserve_mount):
+            def terminate_fixture(runtime_root, relay_id, *, preserve_mount, on_ready):
                 self.assertEqual((runtime_root, relay_id), (Path('/run/pawtalk-relay-authority'), self.relay_id))
                 self.assertIs(preserve_mount, True)
+                on_ready()
                 sig, handler = signal.call_args.args
                 self.assertEqual(sig, cli.signal.SIGTERM)
                 handler(sig, None)
@@ -151,10 +200,22 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ex:
                 cli.relay_authority_command(self.controller, self.arguments('supervise'))
         self.assertEqual(ex.exception.code, 0)
-        self.controller.serve_relay_authority.assert_called_once_with(Path('/run/pawtalk-relay-authority'), self.relay_id,
-                                                                    preserve_mount=True)
+        self.controller.serve_relay_authority.assert_called_once()
+        notify.assert_called_once_with('\0/relay-testing')
         self.assertEqual(signal.call_count, 2)
         self.assertEqual(signal.call_args.args, (cli.signal.SIGTERM, previous))
+        atomic.assert_not_called()
+        run.assert_not_called()
+
+    def test_supervise_requires_a_notification_address_before_starting(self):
+        stack, atomic, run = self.host_operations()
+        with stack:
+            stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat()))
+            stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
+            stack.enter_context(patch.dict(os.environ, {'NOTIFY_SOCKET': ''}))
+            with self.assertRaisesRegex(ValueError, 'systemd notification socket'):
+                cli.relay_authority_command(self.controller, self.arguments('supervise'))
+        self.controller.serve_relay_authority.assert_not_called()
         atomic.assert_not_called()
         run.assert_not_called()
 
@@ -165,7 +226,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             ('symlink', self.unit_stat(mode=stat.S_IFLNK | 0o777), None),
             ('group writable', self.unit_stat(mode=stat.S_IFREG | 0o664), None),
         ):
-            for action in ('register', 'start', 'stop'):
+            for action in ('register', 'start', 'stop', 'restart', 'status'):
                 with self.subTest(name=name, action=action):
                     stack, atomic, run = self.host_operations()
                     with stack:
@@ -184,7 +245,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             ('linux', False, '/', 'provision', False),
             ('linux', True, '/alternate-root', 'provision', False),
             ('linux', True, '/alternate-root', 'register', False),
-            *(('linux', True, '/', action, True) for action in ('register', 'start', 'stop', 'supervise')),
+            *(('linux', True, '/', action, True) for action in ('register', 'start', 'stop', 'restart', 'status', 'supervise')),
         ):
             with self.subTest(platform=platform, admin=admin, root=controller_root, action=action):
                 self.controller.root = Path(controller_root)

@@ -1244,7 +1244,7 @@ class Controller:
                 raise ValueError('No registered Relay identity')
             return authority['relayId']
 
-    def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False):
+    def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None):
         """Run one supervised Relay launch. A successor requires a fresh invocation."""
         self.relay_recovery._require_admin()
         if sys.platform != 'linux' or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}'):
@@ -1261,6 +1261,9 @@ class Controller:
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
                 self.runtime.start_relay(state, config, run_directory, binding, **bootstrap)
             with self.runtime.relay_process(state, config, run_directory) as process:
+                if on_ready is not None:
+                    process.require_live()
+                    on_ready()
                 self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
 
     def transaction(self,state,config,kind,*,resume=None):

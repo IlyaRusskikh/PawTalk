@@ -20,7 +20,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import controller, release
+from pawtalk_manager import cli, controller, release, runtime
 from pawtalk_manager.config import save
 
 
@@ -510,6 +510,102 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         self.assertNotEqual(launches[0][0], launches[1][0])
         self.assertNotEqual(launches[0][2], launches[1][2])
         self.assertEqual(list(runtime_root.iterdir()), [])
+
+    @requires_linux_root
+    @requires_linux_pidfd
+    def test_supervisor_publishes_ready_after_pin_and_revokes_authority_on_exit_and_restart(self):
+        self.explicit_genesis_fixture()
+        relay_id = self.manager.registered_relay_id()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        lifetimes = []
+        children = []
+        child_program = """
+import socket, sys
+directory = '/proc/self/fd/' + sys.argv[1]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(3)
+    client.connect(directory + '/authority.sock')
+    client.sendall(sys.stdin.buffer.read())
+    client.shutdown(socket.SHUT_WR)
+    with client.makefile('rb') as response:
+        sys.stdout.buffer.write(response.read(int.from_bytes(response.read(4), 'big')))
+"""
+
+        def start(_state, _config, directory, binding, **_options):
+            lifetimes.append((directory, binding, (directory / 'runtime.key').read_bytes()))
+
+        @contextmanager
+        def pin(_state, _config, directory):
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                child = subprocess.Popen([sys.executable, '-B', '-c', child_program, str(directory_fd)],
+                                         user=65532, group=65532, pass_fds=(directory_fd,),
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                children.append(child)
+                self.addCleanup(child.stdin.close)
+                self.addCleanup(child.stdout.close)
+                process = runtime.RelayRuntimeProcess(child.pid)
+                try:
+                    yield process
+                finally:
+                    process.close()
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=3)
+            finally:
+                os.close(directory_fd)
+
+        # Substitute only container creation and identity lookup. The callback,
+        # notification, framed transport, peer identity and pidfd are real.
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=start),
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify,
+              ThreadPoolExecutor(max_workers=1) as executor):
+            notify_path = str(self.root / 'notify.sock')
+            notify.bind(notify_path)
+            notify.settimeout(5)
+            for operation, protocol in (('genesis', 'genesis'), ('observe', 'observation')):
+                future = executor.submit(self.manager.serve_relay_authority, runtime_root, relay_id,
+                                         preserve_mount=True, on_ready=lambda: cli._notify_relay_supervisor_ready(notify_path))
+                try:
+                    self.assertEqual(notify.recv(32), b'READY=1')
+                    self.assertEqual(len(children), len(lifetimes))
+                    directory, binding, secret = lifetimes[-1]
+                    # The manager owns its protected run directory. The child
+                    # accesses that isolated directory through the inherited fd.
+                    now = time.time_ns() // 1_000_000
+                    request = dict(binding, head=self.first, nonce='9' * 64, issuedAtMs=now, expiresAtMs=now + 5000)
+                    request['mac'] = observation_mac(secret, 'request', request, protocol=protocol)
+                    child = children[-1]
+                    child.stdin.write(socket_frame(json.dumps({'operation': operation, 'request': request}).encode()))
+                    child.stdin.close()
+                    received = child.stdout.read()
+                    self.assertEqual(child.wait(timeout=3), 0)
+                    self.assertEqual(json.loads(received), {'mac': observation_mac(secret, 'response', request, protocol=protocol)})
+                finally:
+                    if children:
+                        children[-1].stdin.close()
+                    future.result(timeout=5)
+                self.assertEqual(list(directory.iterdir()), [])
+                snapshot = self.snapshot()
+                self.assertEqual(snapshot['committed'], self.first)
+                self.assertNotIn('genesisAvailable', snapshot)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+                    with self.assertRaises(FileNotFoundError):
+                        stale.connect(str(directory / 'authority.sock'))
+            self.assertNotEqual(lifetimes[0][1]['runtimeId'], lifetimes[1][1]['runtimeId'])
+            self.assertNotEqual(lifetimes[0][2], lifetimes[1][2])
+            missing_notify_path = str(self.root / 'missing-notify.sock')
+            with self.assertRaises(FileNotFoundError):
+                self.manager.serve_relay_authority(runtime_root, relay_id, preserve_mount=True,
+                                                  on_ready=lambda: cli._notify_relay_supervisor_ready(missing_notify_path))
+            self.assertIsNotNone(children[-1].poll())
+            self.assertEqual(list(lifetimes[-1][0].iterdir()), [])
+            notify.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                notify.recv(32)
 
     @requires_linux_root
     def test_registered_supervisor_preserves_only_empty_mount_sources_on_exit(self):

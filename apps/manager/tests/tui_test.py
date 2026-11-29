@@ -88,6 +88,8 @@ def execute(*command):
             'current':{'id':bytes(range(32)).hex(),'generation':bytes(range(32,64)).hex()},
             'lastConfirmed':{'id':bytes(range(64,96)).hex(),'generation':bytes(range(96,128)).hex(),
                              'recordedAtMs':1700000000000}})
+    if command == ('relay-authority','status'):
+        return 0, '{"hostState":"quarantined","supervisorState":"active","startAllowed":false,"mailboxReadiness":"unverified"}'
     return 0, {'status':'{"installed":false}', 'doctor':'KEYBOARD_ACTION_RESULT',
                'logs':'MOUSE_ACTION_RESULT', 'tui-relay-overview':'{"hostState":"quarantined"}'}[command[0]]
 raise SystemExit(fullscreen_tui('en',execute))
@@ -153,6 +155,7 @@ raise SystemExit(fullscreen_tui('en',execute))
             relay = wait_for(b'What to do')
             self.assertIn(b'Community: Server is not installed.',relay)
             self.assertIn(b'Host record: Quarantine is in effect',relay)
+            self.assertIn(b'Host service: active',relay)
             self.assertIn(b'Relay mode, intake and delivery are unconfirmed.',relay)
             os.write(master,b'\x1bOB\r')
             wait_for(b'Technical diagnostics')
@@ -216,6 +219,8 @@ raise SystemExit(fullscreen_tui('en',execute))
 
                 def execute(*command):
                     commands.append(command)
+                    if command == ('relay-authority','status'):
+                        return 1,'internal systemd details'
                     if command == ('tui-relay-overview',):
                         return 0,json.dumps(next(states))
                     self.assertEqual(command,('status',))
@@ -236,6 +241,7 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertIn(f'Community: {room}',rendered)
                 self.assertIn(cli.text('tui_relay_live',lang),rendered)
                 self.assertIn(cli.text('tui_relay_diagnostic_code',lang).format(state='quarantined'),rendered)
+                self.assertNotIn('internal systemd details',rendered)
                 self.assertEqual(commands.count(('tui-relay-overview',)),2)
 
     def test_relay_overview_malformed_data_does_not_replace_status_with_output(self):
@@ -244,11 +250,53 @@ raise SystemExit(fullscreen_tui('en',execute))
             with self.subTest(code=code,output=output):
                 self.assertEqual(cli.tui_relay_host_state(lambda *_: (code,output)),'unavailable')
 
-    def test_windows_tui_does_not_list_relay(self):
+    def test_windows_tui_shows_read_only_relay_without_calling_local_backend(self):
         output = io.StringIO()
-        with patch.object(cli,'WINDOWS',True), patch('builtins.input',return_value='0'), contextlib.redirect_stdout(output):
-            self.assertEqual(cli.tui('en',lambda *_: (0,'{"installed":false}')),0)
-        self.assertNotIn('DM Relay',output.getvalue())
+
+        def execute(*command):
+            self.assertEqual(command,('status',))
+            return 0,'{"installed":false}'
+
+        with patch.object(cli,'WINDOWS',True), patch('builtins.input',side_effect=['7','2','','0','0']), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.tui('en',execute),0)
+        self.assertIn('DM Relay',output.getvalue())
+        self.assertIn(cli.text('tui_relay_service_unsupported','en'),output.getvalue())
+        self.assertNotIn(cli.text('tui_relay_start','en'),output.getvalue())
+        self.assertNotIn(cli.text('tui_relay_progress','en'),output.getvalue())
+
+    def test_relay_overview_confirms_refreshes_and_rechecks_scoped_service_actions(self):
+        def snapshot(host,service,allowed):
+            return dict(hostState=host,supervisorState=service,startAllowed=allowed,mailboxReadiness='unverified')
+
+        for lang in ('ru','en'):
+            with self.subTest(lang=lang):
+                genesis = snapshot('transition','inactive',True)
+                active = snapshot('checkpoint','active',True)
+                quarantined = snapshot('quarantined','active',False)
+                stopped = snapshot('quarantined','inactive',False)
+                snapshots = iter((genesis,genesis,active,active,active,quarantined,quarantined,quarantined,stopped))
+                commands, shown = [], []
+                selections = iter((('start',),('stop','restart'),('stop','restart'),('stop',),()))
+                choices = iter((3,4,4,3,None))
+
+                def execute(*command):
+                    if command == ('relay-authority','status'):
+                        return 0,json.dumps(next(snapshots))
+                    self.assertEqual(command,('status',))
+                    return 0,'{"installed":false}'
+
+                def choose(_heading,items,*,status,selected):
+                    self.assertEqual(items[3:],[cli.text('tui_relay_'+action,lang) for action in next(selections)])
+                    self.assertIn(cli.text('tui_relay_live',lang),status)
+                    return next(choices)
+
+                ui = SimpleNamespace(lang=lang,choose=choose,approve=lambda *_: True,
+                                     run=lambda heading,command: commands.append(command),
+                                     show=lambda heading,message: shown.append(message))
+                with patch.object(cli.sys,'platform','linux'), patch.object(cli,'WINDOWS',False):
+                    cli.tui_relay_overview(execute,ui)
+                self.assertEqual(commands,[('relay-authority','start'),('relay-authority','restart'),('relay-authority','stop')])
+                self.assertEqual(shown,[cli.text('tui_relay_action_changed',lang)])
 
     def test_relay_reset_progress_matches_current_and_historical_result_in_both_languages(self):
         current = {'id':'a'*64,'generation':'b'*64}

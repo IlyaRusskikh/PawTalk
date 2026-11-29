@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -62,6 +63,27 @@ MESSAGES = {
  'tui_relay':('DM Relay','DM Relay'),
  'tui_relay_community':('Community: {status}','Community: {status}'),
  'tui_relay_host':('Запись хоста: {status}','Host record: {status}'),
+ 'tui_relay_supervisor':('Служба хоста: {status}','Host service: {status}'),
+ 'tui_relay_service_active':('активна','active'),
+ 'tui_relay_service_inactive':('остановлена','stopped'),
+ 'tui_relay_service_failed':('сбой','failed'),
+ 'tui_relay_service_changing':('меняет состояние','changing state'),
+ 'tui_relay_service_unregistered':('не зарегистрирована','not registered'),
+ 'tui_relay_service_unavailable':('нет подтверждённых сведений','no confirmed status'),
+ 'tui_relay_service_unsupported':('управление с этого хоста недоступно','host control unavailable on this platform'),
+ 'tui_relay_start':('Запустить службу Relay','Start Relay service'),
+ 'tui_relay_stop':('Остановить службу Relay','Stop Relay service'),
+ 'tui_relay_restart':('Перезапустить службу Relay','Restart Relay service'),
+ 'tui_relay_start_confirm':('Manager перезапустит Server для подключения Relay. Текущие звонки могут прерваться.',
+                            'Manager will restart Server to attach Relay. Active calls may disconnect.'),
+ 'tui_relay_stop_confirm':('Manager остановит локальную службу Relay. Проверка состояния Community выполняется отдельно.',
+                           'Manager will stop the local Relay service. Community status is checked separately.'),
+ 'tui_relay_action_changed':('Условия изменились. Проверьте обновлённое состояние перед действием.',
+                             'Conditions changed. Review the updated status before acting.'),
+ 'tui_relay_control_finished':('Команда службы выполнена. Состояние доставки проверяется отдельно.',
+                               'The service command completed. Delivery status is checked separately.'),
+ 'tui_relay_guide_unsupported':('Windows Manager показывает состояние Community. Локальное управление службой Relay доступно в Linux Manager.',
+                                'Windows Manager shows Community status. Local Relay service control is available in Linux Manager.'),
  'tui_relay_live':('Режим, приём и доставка Relay не подтверждены.','Relay mode, intake and delivery are unconfirmed.'),
  'tui_relay_guide':('Что делать','What to do'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
@@ -293,6 +315,8 @@ TUI_SECTIONS = (
 TUI_CONFIRMATIONS = {'tui_stop':'stop','tui_backup':'tui_backup_confirm'}
 TUI_RELAY_STATES = frozenset(('not-installed', 'not-configured', 'unavailable',
                               'quarantined', 'transition', 'checkpoint'))
+RELAY_SUPERVISOR_STATES = frozenset(('active', 'inactive', 'failed', 'activating', 'deactivating',
+                                    'reloading', 'maintenance', 'refreshing'))
 
 
 def terminal_output(value):
@@ -349,6 +373,8 @@ def tui_result(lang,code,output,command=()):
     if not code and command in (('update','check','--details'),('manager','check','--details')):
         checked = json.loads(output)
         return text('tui_available',lang).format(version=checked['version']) if checked['available'] else text('tui_current',lang)
+    if not code and command and command[0] == 'relay-authority':
+        return text('tui_relay_control_finished',lang)
     return terminal_output(output) or text('error' if code else 'tui_empty',lang)
 
 
@@ -572,6 +598,37 @@ def tui_relay_host_state(execute):
     return 'unavailable'
 
 
+def tui_relay_supervisor_snapshot(execute):
+    if WINDOWS or sys.platform != 'linux':
+        return 'unavailable', 'unsupported', False
+    code, output = execute('relay-authority', 'status')
+    if code == 0:
+        try:
+            result = json.loads(output)
+            if (isinstance(result, dict) and result.keys() == {
+                    'hostState', 'supervisorState', 'startAllowed', 'mailboxReadiness'}
+                    and isinstance(result['hostState'], str) and result['hostState'] in TUI_RELAY_STATES
+                    and isinstance(result['supervisorState'], str)
+                    and (result['supervisorState'] in RELAY_SUPERVISOR_STATES or result['supervisorState'] == 'unregistered')
+                    and type(result['startAllowed']) is bool and result['mailboxReadiness'] == 'unverified'):
+                return result['hostState'], result['supervisorState'], result['startAllowed']
+        except (ValueError, RecursionError):
+            pass
+    return tui_relay_host_state(execute), 'unavailable', False
+
+
+def tui_relay_supervisor_actions(snapshot):
+    host, service, start_allowed = snapshot
+    can_start = start_allowed and host in ('checkpoint', 'transition')
+    if service in ('inactive', 'failed') and can_start:
+        return ('start',)
+    if service == 'active' and can_start:
+        return ('stop', 'restart')
+    if service in ('active', 'activating', 'reloading', 'refreshing'):
+        return ('stop',)
+    return ()
+
+
 def tui_relay_reset_progress(lang,execute):
     code, output = execute('tui-relay-reset-progress')
     live = text('tui_relay_live',lang)
@@ -627,27 +684,51 @@ def tui_relay_overview(execute, ui):
     refresh = True
     while True:
         if refresh:
-            state = tui_relay_host_state(execute)
+            snapshot = tui_relay_supervisor_snapshot(execute)
+            state, service, _ = snapshot
             suffix = state.replace('-', '_')
             host = text('tui_relay_host',lang).format(status=text(f'tui_relay_{suffix}',lang))
+            status_key = service if service in ('active', 'inactive', 'failed', 'unregistered', 'unavailable', 'unsupported') else 'changing'
+            supervisor = text('tui_relay_supervisor',lang).format(status=text(f'tui_relay_service_{status_key}',lang))
             community = text('tui_relay_community',lang).format(status=tui_status(lang,execute))
-        choice = ui.choose(text('tui_relay',lang),[text('tui_refresh',lang),guide_label,progress],
-                           status=(community,host,live),selected=selected)
+            actions = tui_relay_supervisor_actions(snapshot)
+        items = [text('tui_refresh',lang), guide_label]
+        if service != 'unsupported':
+            items.append(progress)
+        base_items = len(items)
+        items.extend(text(f'tui_relay_{action}',lang) for action in actions)
+        choice = ui.choose(text('tui_relay',lang),items,status=(community,host,supervisor,live),selected=selected)
         if choice is None:
             return
         selected = choice
         refresh = choice == 0
+        if refresh:
+            continue
         if choice == 1:
+            if service == 'unsupported':
+                ui.show(guide_label,text('tui_relay_guide_unsupported',lang))
+                continue
             guide = text(f'tui_relay_guide_{suffix}',lang)
             while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
-                ui.show(diagnostics,f'{body}\n{host}\n\n{live}')
-        elif choice == 2:
+                ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{live}')
+        elif choice < base_items:
             ui.show(progress,tui_relay_reset_progress(lang,execute))
+        else:
+            action = actions[choice-base_items]
+            label = items[choice]
+            message = 'tui_relay_stop_confirm' if action == 'stop' else 'tui_relay_start_confirm'
+            if ui.approve(label,text(message,lang)):
+                if action in tui_relay_supervisor_actions(tui_relay_supervisor_snapshot(execute)):
+                    ui.run(label,('relay-authority',action))
+                else:
+                    ui.show(label,text('tui_relay_action_changed',lang))
+                selected = 0
+                refresh = True
 
 
 def tui_navigation(execute,ui):
-    sections = TUI_SECTIONS + (('tui_relay', ()),) if sys.platform == 'linux' and not WINDOWS else TUI_SECTIONS
+    sections = TUI_SECTIONS + (('tui_relay', ()),) if WINDOWS or sys.platform == 'linux' else TUI_SECTIONS
     section = None
     root_selection = action_selection = 0
     while True:
@@ -938,6 +1019,13 @@ def tui_main(args,lang,controller):
         options.append('--no-systemd')
 
     def execute(*command):
+        if command == ('relay-authority', 'status'):
+            try:
+                _require_relay_host_manager(controller)
+                _require_relay_systemd(args)
+                return 0,json.dumps(_relay_authority_status(controller))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return 1,''
         if command == ('tui-relay-overview',) and sys.platform == 'linux' and not WINDOWS:
             return 0,json.dumps(read_relay_overview(controller.directory))
         if command == ('tui-relay-reset-progress',) and sys.platform == 'linux' and not WINDOWS:
@@ -1023,7 +1111,7 @@ def windows_tui_operation(controller,lang,command):
 
 _RELAY_SUPERVISOR_SERVICE = 'pawtalk-relay-authority.service'
 _RELAY_SUPERVISOR_RUNTIME = Path('/run/pawtalk-relay-authority')
-RELAY_SUPERVISOR_UNIT = b"""[Unit]
+_RELAY_SUPERVISOR_LEGACY_UNIT = b"""[Unit]
 Description=PawTalk Relay authority supervisor
 After=docker.service
 Requires=docker.service
@@ -1038,6 +1126,9 @@ UMask=0077
 Restart=no
 TimeoutStopSec=15s
 """
+RELAY_SUPERVISOR_UNIT = _RELAY_SUPERVISOR_LEGACY_UNIT.replace(
+    b'Type=exec\n', b'Type=notify\nNotifyAccess=main\nTimeoutStartSec=90s\n',
+)
 
 
 def _relay_supervisor_unit_path(controller):
@@ -1052,17 +1143,80 @@ def _registered_relay_unit(controller, *, required=True):
         if required:
             raise ValueError('Relay supervisor is not registered') from None
         return None
+    accepted = (RELAY_SUPERVISOR_UNIT, _RELAY_SUPERVISOR_LEGACY_UNIT)
     if (not stat.S_ISREG(status.st_mode) or status.st_uid != 0
-            or stat.S_IMODE(status.st_mode) != 0o644 or status.st_size != len(RELAY_SUPERVISOR_UNIT)
-            or unit.read_bytes() != RELAY_SUPERVISOR_UNIT):
+            or stat.S_IMODE(status.st_mode) != 0o644 or status.st_size not in map(len, accepted)):
         raise ValueError('Unexpected Relay supervisor unit')
-    return unit
+    content = unit.read_bytes()
+    if content not in accepted:
+        raise ValueError('Unexpected Relay supervisor unit')
+    return unit, content
+
+
+def _relay_supervisor_state():
+    state = run(['systemctl', 'show', '--property=ActiveState', '--value', _RELAY_SUPERVISOR_SERVICE],
+                timeout=5).decode('ascii').strip()
+    if state not in RELAY_SUPERVISOR_STATES:
+        raise ValueError('Unexpected Relay supervisor state')
+    return state
+
+
+def _ensure_relay_notify_unit(controller, registered):
+    if registered is None:
+        atomic(_relay_supervisor_unit_path(controller), RELAY_SUPERVISOR_UNIT, 0o644)
+    elif registered[1] == _RELAY_SUPERVISOR_LEGACY_UNIT:
+        if _relay_supervisor_state() not in ('inactive', 'failed'):
+            raise ValueError('Stop the running Relay supervisor before upgrading its service')
+        atomic(registered[0], RELAY_SUPERVISOR_UNIT, 0o644)
+    run(['systemctl', 'daemon-reload'])
+
+
+def _relay_supervisor_notify_address():
+    address = os.environ.get('NOTIFY_SOCKET', '')
+    if address.startswith('@'):
+        address = '\0' + address[1:]
+    elif not address.startswith('/'):
+        raise ValueError('Relay supervisor requires the systemd notification socket')
+    return address
+
+
+def _notify_relay_supervisor_ready(address):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notification:
+        notification.settimeout(5)
+        notification.sendto(b'READY=1', address)
+
+
+def _require_relay_host_manager(controller):
+    if sys.platform != 'linux' or WINDOWS or not admin() or controller.root != Path('/'):
+        raise ValueError('Relay authority requires the local Linux host Manager')
+
+
+def _require_relay_systemd(args):
+    if args.no_systemd or not Path('/run/systemd/system').is_dir():
+        raise ValueError('Relay supervision requires systemd')
+
+
+def _relay_authority_status(controller):
+    registered = _registered_relay_unit(controller, required=False)
+    supervisor = _relay_supervisor_state() if registered else 'unregistered'
+    start_allowed = False
+    if registered and (registered[1] == RELAY_SUPERVISOR_UNIT or supervisor in ('inactive', 'failed')):
+        try:
+            controller.registered_relay_id()
+            start_allowed = True
+        except (OSError, ValueError):
+            pass
+    return {
+        **read_relay_overview(controller.directory),
+        'supervisorState': supervisor,
+        'startAllowed': start_allowed,
+        'mailboxReadiness': 'unverified',
+    }
 
 
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
-    if sys.platform != 'linux' or WINDOWS or not admin() or controller.root != Path('/'):
-        raise ValueError('Relay authority requires the local Linux host Manager')
+    _require_relay_host_manager(controller)
     if args.action == 'provision':
         controller.provision_relay_authority(args.relay_id, args.generation)
         return 0
@@ -1070,32 +1224,42 @@ def relay_authority_command(controller, args):
         controller.reset_relay_authority(args.previous_relay_id, args.previous_generation,
                                          args.relay_id, args.generation)
         return 0
-    if args.no_systemd or not Path('/run/systemd/system').is_dir():
-        raise ValueError('Relay supervision requires systemd')
+    _require_relay_systemd(args)
+    if args.action == 'status':
+        print(json.dumps(_relay_authority_status(controller)))
+        return 0
     if args.action == 'register':
         controller.registered_relay_id()
         with lock(controller.directory/'relay-registration.lock', timeout=5):
-            if _registered_relay_unit(controller, required=False) is None:
-                atomic(_relay_supervisor_unit_path(controller), RELAY_SUPERVISOR_UNIT, 0o644)
-            run(['systemctl', 'daemon-reload'])
+            _ensure_relay_notify_unit(controller, _registered_relay_unit(controller, required=False))
         return 0
     _registered_relay_unit(controller)
     if args.action == 'stop':
         run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
     relay_id = controller.registered_relay_id()
-    if args.action == 'start':
-        run(['systemctl', 'start', _RELAY_SUPERVISOR_SERVICE])
+    if args.action in ('start', 'restart'):
+        with lock(controller.directory/'relay-registration.lock', timeout=5):
+            registered = _registered_relay_unit(controller)
+            if registered[1] == _RELAY_SUPERVISOR_LEGACY_UNIT:
+                _ensure_relay_notify_unit(controller, registered)
+            else:
+                # Repair a preceding interrupted registration before attempting launch.
+                run(['systemctl', 'daemon-reload'])
+            run(['systemctl', args.action, _RELAY_SUPERVISOR_SERVICE])
         return 0
     if args.action != 'supervise':
         raise ValueError('Unknown Relay authority operation')
+
+    notify_address = _relay_supervisor_notify_address()
 
     def terminate(_signum, _frame):
         raise SystemExit(0)
 
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True)
+        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True,
+                                         on_ready=lambda: _notify_relay_supervisor_ready(notify_address))
     finally:
         signal.signal(signal.SIGTERM, previous)
     return 0
@@ -1153,7 +1317,7 @@ def arguments(argv):
         relay_reset.add_argument('--'+name, required=True)
     relay_reset.add_argument('--generation', help='resume only the reset with this recorded generation')
     relay_reset.add_argument('--yes', action='store_true', required=True)
-    for name in ('register', 'start', 'stop', 'supervise'):
+    for name in ('register', 'start', 'stop', 'restart', 'status', 'supervise'):
         relay_action.add_parser(name)
     uninstall = sub.add_parser('uninstall')
     uninstall.add_argument('--keep-data',action='store_true',required=True)

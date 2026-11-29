@@ -90,6 +90,8 @@ The Manager checks an independent local compatibility floor before managed start
 
 The test catalog uses synthetic qualified artifacts. Production artifact qualification, host provisioning, old Manager pointer recovery, Docker daemon restart and real SCM recovery remain separate gates. The current guard does not authorize any Relay traffic.
 
+The Linux Manager DM Relay screen shows Community health, the recovery record and the local supervisor separately. It can start, stop or restart the registered supervisor when the current host state allows the action. Start and restart can interrupt active Community calls. The supervisor reports startup readiness to systemd after validating the managed Server process and attaching the local authority channel. This confirms the supervisor can serve that process. Mailbox intake and delivery remain unverified by this status. The Windows overview currently displays Community status and the absence of local Relay controls.
+
 The Windows Client has main-process storage for the last verified roster checkpoint, scoped to the local Friends profile and pinned remote root. It serializes updates and preserves quarantine following an observed fork. A native two-process fixture using protected credentials verified quarantine on reopen and rejection of corrupt data. Verification of the roster, freshness and whole-device rollback remains outside this storage layer.
 
 ### Relay authority checkpoints and Friends navigation
