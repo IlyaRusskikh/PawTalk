@@ -44,9 +44,12 @@ function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sen
   return bytes;
 }
 
-function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock = Date.now }) {
+function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, textTTL,
+  requireCompleteTextRoster = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
-      typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function') {
+      typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
+      typeof requireCompleteTextRoster !== 'boolean' ||
+      ((requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
     throw new TypeError('Invalid native Friends direct outbox provider');
   }
 
@@ -92,10 +95,18 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, 
     if (![profileId, peerId, messageId].every(isId) || profileId === peerId || !isTime(expectedPairRevision) ||
         !isTime(friendSinceMs) || typeof text !== 'string' || !text.length || replyTo !== undefined || typeof requireCurrent !== 'function' ||
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
-    const route = await acquire({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
+    const resolution = requireCompleteTextRoster
+      ? await resolveTextRecipients({ storage: store, profileId, peerId, signal, requireCurrent }) : null;
+    // The single-packet writer cannot represent a successful send to an
+    // incomplete roster or an atomic write to several independent ratchets.
+    if (requireCompleteTextRoster && (resolution?.status !== 'ready' || resolution.targets.length !== 1)) return unavailable;
+    const target = resolution?.targets[0];
+    const route = await acquire({ storage: store, profileId, peerId, peerDeviceId: target?.peerDeviceId,
+      expectedPairRevision, friendSinceMs, signal, requireCurrent,
       localOnly: true });
     if (!route) return unavailable;
     try {
+      if (target && route.routeBinding.digest !== target.digest) return unavailable;
       const publicKey = readPin(api, route.pin);
       if (!publicKey) return unavailable;
       return await route.withCurrent(async () => {
@@ -147,6 +158,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, 
   }
 
   const outbox = Object.freeze({
+    ...(resolveTextRecipients && { resolveRecipients: resolveTextRecipients }),
     async getDeviceId({ profileId, signal }) {
       if (!isId(profileId) || signal?.aborted) return null;
       const device = await devices.get(profileId);

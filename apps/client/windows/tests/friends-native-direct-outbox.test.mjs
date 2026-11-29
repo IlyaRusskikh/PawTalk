@@ -128,6 +128,29 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     encryptions: () => api.signalEncrypt.mock.callCount() };
 }
 
+test('native stage binds the selected roster device and exact consent before changing a ratchet', async t => {
+  const f = await fixture(t);
+  const target = { peerDeviceId, digest: id('a') };
+  const resolution = { status: 'partial', targets: [target] };
+  const resolveTextRecipients = t.mock.fn(async () => resolution);
+  assert.throws(() => createNativeFriendsDirectOutbox({ ...f.deps, requireCompleteTextRoster: true }), /Invalid native Friends direct outbox/);
+  const { stage } = createNativeFriendsDirectOutbox({ ...f.deps, resolveTextRecipients, requireCompleteTextRoster: true });
+  assert.deepEqual(await stage(f.input), { status: 'unavailable' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+  resolution.status = 'ready';
+  resolution.targets.push({ peerDeviceId: id('f'), digest: id('b') });
+  assert.deepEqual(await stage(f.input), { status: 'unavailable' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+  resolution.targets.pop();
+  assert.deepEqual(await stage(f.input), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+  assert.equal(f.acquireRoute.mock.calls[0].arguments[0].peerDeviceId, peerDeviceId);
+  assert.equal(await f.read(), null);
+  target.digest = f.state.routeBinding.digest;
+  assert.deepEqual(await stage(f.input), { status: 'staged' });
+  assert.equal(f.encryptions(), 1);
+});
+
 test('native outbox stages an existing Whisper session and retries with the original bytes and deadline', async t => {
   const f = await fixture(t);
   assert.throws(() => createNativeFriendsDirectOutbox({ ...f.deps, textTTL: undefined }), /Invalid native Friends direct outbox/);

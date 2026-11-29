@@ -13,6 +13,7 @@ const { readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocat
 
 const directScopes = 4 | 8;
 const isRevision = value => Number.isSafeInteger(value) && value > 0;
+const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 function sameRoute(left, right) {
   return left.relayId === right.relayId && left.generationId === right.generationId &&
@@ -42,6 +43,47 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity });
   const sessionPools = new WeakMap();
+
+  // This is only a local address set. Every address still needs its own
+  // durable direct-consent observation and guarded transport authorization.
+  async function resolveTextRoster({ storage, profileId, peerId, signal, requireCurrent }) {
+    const live = () => !signal?.aborted && requireCurrent() === true;
+    if (!isId(profileId) || !isId(peerId) || profileId === peerId || !live()) return null;
+    const identity = await friendsIdentity.get();
+    const local = identity?.profileId === profileId ? await devices.get(profileId) : null;
+    if (local?.profileId !== profileId || !isId(local.deviceId) || !live()) return null;
+    const picks = new FriendsRelaySelections({ storage, localProfileId: profileId });
+    const selected = await picks.read({ localDeviceId: local.deviceId, peerProfileId: peerId });
+    if (!selected.route || !live()) return null;
+    const { origin, relayId, generationId, tlsFingerprint: fingerprint } = selected.route;
+    const admissions = new FriendsRelayAdmissions({ storage, profileId, clock: now });
+    const { result: saved } = await admissions.read({ relayId, deviceId: local.deviceId });
+    if (!saved || !live()) return null;
+    const grant = { origin, relayId, generationId, fingerprint, grantId: saved.grantId, profileId, deviceId: local.deviceId };
+    const admission = await admissions.acquire({ scope: grant, requireCurrent: live, signal });
+    if (!admission) return null;
+    const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+    return picks.withCurrent(selected, () => admission.withCurrentGrant(grant, async requireGrant => {
+      const pair = await pairs.readPair(profileId, peerId);
+      const at = now();
+      if (!pair || pair.pair.blocked || !isRevision(pair.pair.friendSinceMs) || !isRevision(at) ||
+          pair.pair.changedAtMs > at || !live()) return null;
+      const localScope = { localProfileId: profileId, pinnedRoot: identity.profileKey, deviceId: local.deviceId, nowMs: at };
+      const proof = await rosters.readStoredProof(localScope);
+      const [ownRoster, roster] = await Promise.all([
+        proof && rosters.readCurrentDevice({ ...localScope, proof }),
+        rosters.readCurrentDeviceSet({ localProfileId: profileId, pinnedRoot: pair.peerRoot, nowMs: at }),
+      ]);
+      if (!roster || !ownRoster || ownRoster.deviceKey !== local.deviceKey || !requireGrant()) return null;
+      const expiresAtMs = Math.min(ownRoster.expiresAtMs, roster.expiresAtMs, admission.admission.result.expiresAtMs);
+      const current = now();
+      if (!isRevision(current) || current < at || current >= expiresAtMs || !live()) return null;
+      const authority = Object.freeze({ grantId: grant.grantId, grantRevision: admission.admission.revision,
+        localRosterHead: ownRoster.rosterHead, peerRosterHead: roster.rosterHead });
+      return Object.freeze({ ...roster, expiresAtMs, authority, route: selected.route, localDeviceId: local.deviceId,
+        selectionRevision: selected.revision, pairRevision: pair.pair.revision, friendSinceMs: pair.pair.friendSinceMs });
+    }), live);
+  }
 
   async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }) {
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
@@ -199,7 +241,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     }
   }
 
-  return Object.freeze({ authorize, ...(trackRevocations && { revoke, trackRevocations: true }) });
+  return Object.freeze({ authorize, resolveTextRoster, ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 
 module.exports = { createFriendsNativeConsentProvider };

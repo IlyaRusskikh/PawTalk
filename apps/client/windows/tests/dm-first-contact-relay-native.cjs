@@ -515,6 +515,23 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         await activate();
         let restoreOnline;
         if (historyRecovery) {
+          const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
+          const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+          const strict = createNativeFriendsDirectMessaging({ api, devices: sender.devices, consent: createConsent(sender),
+            textTTL: 30_000, clock, requireCompleteTextRoster: true });
+          const snapshot = observations.get(sender);
+          await strict.acceptedConsent.onActiveSnapshot({ snapshot, storage: sender.storage, leaseSignal: signal, requireCurrent });
+          const targetScope = { storage: sender.storage, profileId: sender.local.profileId, peerId: recipient.local.profileId,
+            signal, requireCurrent };
+          const planned = await strict.outbox.resolveRecipients(targetScope);
+          assert.equal(planned.status, 'partial', 'the signed roster has a sibling with no direct consent');
+          assert.deepEqual(planned.targets, [{ peerDeviceId: recipient.local.deviceId, digest: snapshot.digest }]);
+          assert.deepEqual(await strict.stage({ ...targetScope, store: sender.storage, friendSinceMs: snapshot.context.friendSinceMs,
+            expectedPairRevision: snapshot.context.pairRevision, messageId: randomBytes(32).toString('hex'), text: 'Strict roster fixture' }),
+          { status: 'unavailable' });
+          const queued = await listStagedOutgoingDMText({ storage: sender.storage, senderProfileId: sender.local.profileId,
+            senderDeviceId: sender.local.deviceId, nowMs: clock() });
+          assert.deepEqual(queued.items, [], 'the strict target set may not queue a single partial copy');
           settledResolution = await resolutionState();
           assert.equal(settledResolution?.acknowledged, true);
           const initial = new Map(observations);

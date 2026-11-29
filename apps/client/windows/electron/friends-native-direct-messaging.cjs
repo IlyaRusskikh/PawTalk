@@ -11,13 +11,17 @@ const { createNativeFriendsInteractiveOutbox } = require('./friends-native-inter
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
 const peerKey = (profileId, peerId) => profileId + '.' + peerId;
+const entryKey = ({ localProfileId, peerProfileId, peerDeviceId }) => peerKey(localProfileId, peerProfileId) + '.' + peerDeviceId;
+const noTextRecipients = Object.freeze({ status: 'unavailable', targets: Object.freeze([]) });
 const routeKey = ({ origin, relayId, generationId, tlsFingerprint }) =>
   createHash('sha256').update(JSON.stringify([origin, relayId, generationId, tlsFingerprint])).digest('hex');
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, clock = Date.now }) {
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive,
+  requireCompleteTextRoster = false, clock = Date.now }) {
   const entries = new Map();
+  const preferred = new Map();
   const subscribers = new Set();
   const boundSignals = new WeakSet();
   const recovery = new WeakMap();
@@ -26,7 +30,14 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const now = clock();
     return !entry.leaseSignal.aborted && entry.requireCurrent() === true &&
       now >= entry.snapshot.observedAtMs && now < entry.snapshot.expiresAtMs && tick() < entry.expiresAtTick &&
-      entries.get(peerKey(entry.snapshot.context.localProfileId, entry.snapshot.context.peerProfileId)) === entry;
+      entries.get(entryKey(entry.snapshot.context)) === entry;
+  }
+
+  function forget(key, entry) {
+    entries.delete(key);
+    const { localProfileId, peerProfileId } = entry.snapshot.context;
+    const scope = peerKey(localProfileId, peerProfileId);
+    if (preferred.get(scope) === key) preferred.delete(scope);
   }
 
   function readExact(tx, record) {
@@ -65,8 +76,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       return saved ? readExact(tx, record) : null;
     }));
     if (retired) {
-      const key = peerKey(localProfileId, record.peerProfileId);
-      if (entries.get(key)?.record.digest === digest) entries.delete(key);
+      const key = entryKey(record.direct.context);
+      const entry = entries.get(key);
+      if (entry?.record.digest === digest) forget(key, entry);
       for (const subscriber of subscribers) refresh(subscriber);
     }
     return result;
@@ -75,7 +87,11 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   async function acquireRoute({ profileId, peerId, peerDeviceId, route, signal, requireCurrent = () => true,
     isolatedInbox = false, localOnly = false }) {
     signal.throwIfAborted();
-    const entry = entries.get(peerKey(profileId, peerId));
+    // Addressless compatibility callers keep a single preferred offer.
+    // Removing it cannot implicitly move a pending action to a sibling.
+    const key = peerDeviceId === undefined ? preferred.get(peerKey(profileId, peerId))
+      : entryKey({ localProfileId: profileId, peerProfileId: peerId, peerDeviceId });
+    const entry = entries.get(key);
     if (!entry) return null;
     const { snapshot, storage, leaseSignal, record } = entry;
     const { context, binding } = snapshot;
@@ -167,21 +183,53 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         now < record.active.observedAtMs || now >= record.active.expiresAtMs) return;
     const snapshot = { status: 'active-snapshot', context: record.direct.context, binding: record.direct.binding,
       digest: record.digest, ...record.active };
-    const key = peerKey(snapshot.context.localProfileId, snapshot.context.peerProfileId);
+    const key = entryKey(snapshot.context);
+    preferred.set(peerKey(snapshot.context.localProfileId, snapshot.context.peerProfileId), key);
     const previous = entries.get(key);
-    if (previous?.leaseSignal === leaseSignal && previous.snapshot.binding === snapshot.binding &&
+    if (previous?.leaseSignal === leaseSignal && previous.snapshot.digest === snapshot.digest && previous.snapshot.binding === snapshot.binding &&
         previous.snapshot.sendRevision === snapshot.sendRevision && previous.snapshot.receiveRevision === snapshot.receiveRevision &&
         previous.snapshot.expiresAtMs === snapshot.expiresAtMs) return previous.snapshot;
     if (!boundSignals.has(leaseSignal)) {
       boundSignals.add(leaseSignal);
       leaseSignal.addEventListener('abort', () => {
-        for (const [key, entry] of entries) if (entry.leaseSignal === leaseSignal) entries.delete(key);
+        for (const [key, entry] of entries) if (entry.leaseSignal === leaseSignal) forget(key, entry);
         for (const subscriber of subscribers) refresh(subscriber);
       }, { once: true });
     }
+    entries.delete(key);
     entries.set(key, { snapshot, record, storage, leaseSignal, requireCurrent, expiresAtTick: tick() + snapshot.expiresAtMs - now });
     for (const subscriber of subscribers) refresh(subscriber);
     return snapshot;
+  }
+
+  async function resolveTextRecipients({ storage, profileId, peerId, signal, requireCurrent }) {
+    const live = () => !signal?.aborted && requireCurrent() === true;
+    const roster = await consent.resolveTextRoster({ storage, profileId, peerId, signal, requireCurrent: live });
+    if (!roster?.authority || !live()) return noTextRecipients;
+    const eligibleDevices = new Set(roster.deviceIds);
+    const candidates = [...entries.values()].filter(entry => {
+      const { context } = entry.snapshot;
+      const { grantId, grantRevision, localRosterHead, peerRosterHead } = entry.record.direct.authority;
+      return context.localProfileId === profileId && context.peerProfileId === peerId &&
+        context.localDeviceId === roster.localDeviceId && context.pairRevision === roster.pairRevision &&
+        context.friendSinceMs === roster.friendSinceMs && context.selectionRevision === roster.selectionRevision &&
+        routeKey(context.route) === routeKey(roster.route) && eligibleDevices.has(context.peerDeviceId) &&
+        peerRosterHead === roster.rosterHead && grantId === roster.authority.grantId &&
+        grantRevision === roster.authority.grantRevision && localRosterHead === roster.authority.localRosterHead && isCurrent(entry);
+    });
+    const targets = await storage.transaction(async tx => {
+      const current = [];
+      for (const entry of candidates) {
+        const record = await readExact(tx, entry.record);
+        if (record?.active && isCurrent(entry)) current.push(Object.freeze({
+          peerDeviceId: record.peerDeviceId, digest: record.digest,
+        }));
+      }
+      return current;
+    });
+    if (!targets.length || !live() || clock() >= roster.expiresAtMs) return noTextRecipients;
+    return Object.freeze({ status: targets.length === eligibleDevices.size ? 'ready' : 'partial',
+      targets: Object.freeze(targets), rosterHead: roster.rosterHead });
   }
 
   function recoveryState(leaseSignal) {
@@ -235,7 +283,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const interactiveOutbox = interactive === undefined ? null
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock });
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes }),
-    ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock }),
+    ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
+      ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }) }),
     ...(files && { fileOutbox: files.fileOutbox }),
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
