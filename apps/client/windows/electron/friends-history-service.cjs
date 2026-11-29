@@ -116,17 +116,21 @@ function readSearchRequest(request) {
 
 function readRemoveRequest(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
-      Reflect.ownKeys(request).length !== 2 || !Object.hasOwn(request, 'peerId') || !Object.hasOwn(request, 'messageId') ||
+      !Object.hasOwn(request, 'peerId') || !Object.hasOwn(request, 'messageId') ||
       typeof request.peerId !== 'string' || !profilePattern.test(request.peerId) ||
       typeof request.messageId !== 'string' || !profilePattern.test(request.messageId)) return null;
-  return { peerId: request.peerId, messageId: request.messageId, cursor: null };
+  const outgoing = Object.hasOwn(request, 'direction');
+  if (Reflect.ownKeys(request).length !== (outgoing ? 3 : 2) || (outgoing && request.direction !== 'outgoing')) return null;
+  return { peerId: request.peerId, messageId: request.messageId, outgoing, cursor: null };
 }
 
 function readClearRequest(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
-      Reflect.ownKeys(request).length !== 1 || !Object.hasOwn(request, 'peerId') ||
+      !Object.hasOwn(request, 'peerId') ||
       typeof request.peerId !== 'string' || !profilePattern.test(request.peerId)) return null;
-  return { peerId: request.peerId, cursor: null };
+  const conversation = Object.hasOwn(request, 'scope');
+  if (Reflect.ownKeys(request).length !== (conversation ? 2 : 1) || (conversation && request.scope !== 'conversation')) return null;
+  return { peerId: request.peerId, conversation, cursor: null };
 }
 
 function readBookmarkRequest(request, list) {
@@ -560,8 +564,16 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const updated = await tx.setIncomingBookmark({ profileId, peerId, messageId, bookmarked });
         result = updated ? { status: 'updated', bookmarked } : { status: 'none' };
       } else if (operation === 'clear') {
-        await tx.clearIncomingHistory({ profileId, peerId, mayContinue: () => allowed(epoch) });
+        const options = { profileId, peerId, mayContinue: () => allowed(epoch) };
+        if (request.conversation) {
+          if (typeof tx.clearConversationHistory !== 'function') return { status: 'unavailable' };
+          await tx.clearConversationHistory(options);
+        } else await tx.clearIncomingHistory(options);
         result = { status: 'cleared' };
+      } else if (request.outgoing) {
+        if (typeof tx.removeOutgoingHistory !== 'function') return { status: 'unavailable' };
+        const removed = await tx.removeOutgoingHistory({ profileId, peerId, messageId });
+        result = { status: removed ? 'removed' : 'none' };
       } else {
         const removed = await tx.removeIncomingHistory({ profileId, peerId, messageId });
         result = { status: removed ? 'removed' : 'none' };

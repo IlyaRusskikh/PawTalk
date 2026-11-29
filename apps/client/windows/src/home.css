@@ -91,6 +91,7 @@
 .friends-conversations-peers button { max-width: 100%; white-space: normal; }
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .friends-conversations-messages .friends-outgoing-message { display: grid; gap: 4px; }
+.friends-outgoing-actions { display: flex; align-items: center; justify-self: end; }
 .friends-delivery-indicator { justify-self: end; color: var(--muted); }
 .friends-delivery-meta { overflow-wrap: anywhere; color: var(--muted); }
 .friends-delivery-steps { display: grid; gap: 4px; list-style: none; padding: 0; }

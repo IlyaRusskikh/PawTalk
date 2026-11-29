@@ -1490,6 +1490,36 @@ async function run() {
   check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3 && deliveryReads.length === 3,
     'A stale queue result after revocation exposed data or mutated a later draft');
 
+  await enterFriends([{ peerId }]);
+  const mixedOpen = opens.length;
+  await click(peerId);
+  const mixedIncoming = { ...firstMessage.items[0], text:'Incoming same-ID record to preserve' };
+  const otherOutgoing = { ...confirmedOutgoing, messageId:'9'.repeat(64), text:'Another local outgoing record' };
+  (await request(opens, mixedOpen, [peerId, null])).resolve({ ...firstMessage, peerId,
+    outgoingHistory:true, items:[otherOutgoing, confirmedOutgoing, mixedIncoming] });
+  const outgoingDelete = await until(() => removeButton(confirmedOutgoing.text), 'Outgoing local removal is missing');
+  outgoingDelete.click();
+  await until(() => removalDialog()?.textContent.includes('Сообщения в очереди по-прежнему могут быть отправлены.'),
+    'Outgoing deletion omitted the pending delivery explanation');
+  const nextRemoval = removals.length;
+  (await until(() => modalButton('Удалить'), 'Missing outgoing confirmation')).click();
+  (await request(removals, nextRemoval, [peerId, confirmedOutgoing.messageId, 'outgoing'])).resolve({ status:'removed' });
+  const afterRemove = await request(opens, mixedOpen + 1, [peerId, null]);
+  check(!shown(confirmedOutgoing.text) && shown(mixedIncoming.text) && shown(otherOutgoing.text),
+    'Local removal targeted another direction or kept the removed outgoing text visible');
+  afterRemove.resolve({ ...firstMessage, peerId, outgoingHistory:true, items:[otherOutgoing, mixedIncoming] });
+  await until(() => !removalDialog(), 'Outgoing deletion did not refresh the conversation');
+  await click(clearHistoryLabel);
+  await until(() => clearingDialog()?.textContent.includes('Сообщения в очереди по-прежнему могут быть отправлены.'),
+    'Mixed clear omitted the pending delivery explanation');
+  const nextClear = clearCalls.length;
+  (await until(() => clearDialogButton(clearHistoryLabel), 'Missing mixed clear confirmation')).click();
+  (await request(clearCalls, nextClear, [peerId, 'conversation'])).resolve({ status:'cleared' });
+  const afterClear = await request(opens, mixedOpen + 2, [peerId, null]);
+  check(!shown(mixedIncoming.text) && !shown(otherOutgoing.text), 'Mixed clear retained a private message after confirmation');
+  afterClear.resolve({ ...clearedPage(peerId), outgoingHistory:true });
+  await until(() => !clearingDialog() && shown('Сохранённых сообщений пока нет.'), 'Mixed clear did not render its empty history');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

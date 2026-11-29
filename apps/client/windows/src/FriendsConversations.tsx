@@ -57,7 +57,7 @@ const deliveryPollLimit = 20;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
 type Removal = {
-  target: { messageId: string; text: string } | null;
+  target: { messageId: string; text: string; direction?: 'outgoing' } | null;
   status: 'confirm' | 'removing' | 'refreshing' | 'error';
 };
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
@@ -149,7 +149,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const pendingDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' &&
         (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
-  const clearHistoryLabel = view?.kind === 'conversation' && (view.outgoingHistory || view.items.some(item => item.direction === 'outgoing'))
+  const clearMixed = view?.kind === 'conversation' && view.outgoingHistory === true;
+  const clearHistoryLabel = view?.kind === 'conversation' && !clearMixed && view.items.some(item => item.direction === 'outgoing')
     ? 'Очистить входящие сообщения' : 'Очистить историю';
 
   const readContacts = useCallback(async (cursor: string | null): Promise<FriendsDirectoryPage> => {
@@ -585,7 +586,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRemoval({ ...removal, status: 'removing' });
     try {
       await runConversationOperation(async () => {
-        const result = target ? await removeMessage?.(view.peerId, target.messageId) : await clearHistory?.(view.peerId);
+        let result;
+        if (target) result = target.direction === 'outgoing'
+          ? await removeMessage?.(view.peerId, target.messageId, 'outgoing') : await removeMessage?.(view.peerId, target.messageId);
+        else result = clearMixed ? await clearHistory?.(view.peerId, 'conversation') : await clearHistory?.(view.peerId);
         if (!mayDisplay()) return;
         if (result?.status === 'locked' || result?.status === 'identity-required') {
           close();
@@ -595,8 +599,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           setRemoval({ ...removal, status: 'error' });
           return;
         }
-        const items = view.items.filter(item => item.direction === 'outgoing' ||
-          (target !== null && item.messageId !== target.messageId));
+        const items = target ? view.items.filter(item => item.direction !== target.direction || item.messageId !== target.messageId)
+          : clearMixed ? [] : view.items.filter(item => item.direction === 'outgoing');
         refreshed = { ...view, cursor: null, readToken: undefined, items };
         setView({ ...refreshed, status: 'loading' });
         setRemoval({ target: target && { ...target, text: '' }, status: 'refreshing' });
@@ -802,10 +806,18 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
               if (item.direction === 'outgoing') return <li key={historyKey(item)} className="friends-outgoing-message">
                 <bdi dir="auto">{item.text}</bdi>
-                <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
-                  deliveryTrigger.current = button;
-                  setDeliveryId(item.messageId);
-                }}/>
+                <div className="friends-outgoing-actions">
+                  <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
+                    deliveryTrigger.current = button;
+                    setDeliveryId(item.messageId);
+                  }}/>
+                  {view.outgoingHistory && removeMessage && view.status === 'ready' && <button type="button"
+                    className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
+                    aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+                    onClick={event => confirmRemoval(event.currentTarget, { messageId: item.messageId, text: item.text, direction: 'outgoing' })}>
+                    <Icon name="trash" size={16}/>
+                  </button>}
+                </div>
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={historyKey(item)} dir="auto">
@@ -831,7 +843,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.status === 'loading' && <p role="status">{t('Загружаем историю…')}</p>}
         {view.status === 'ready' && view.cursor === null &&
           (view.kind === 'list' ? view.peers.length === 0 : view.items.length === 0) &&
-          <p role="status">{t('Сохранённых входящих сообщений пока нет.')}</p>}
+          <p role="status">{t(clearMixed ? 'Сохранённых сообщений пока нет.' : 'Сохранённых входящих сообщений пока нет.')}</p>}
         {view.status === 'uninitialized' && <>
           <p role="status">{t('Защищённое хранилище для этого профиля ещё не создано.')}</p>
           <Button type="button" onClick={() => void load(listView('loading'), initialize)}>
@@ -911,6 +923,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <p>{t(removal.target ? 'Сообщение будет удалено только из истории на этом устройстве.' :
             clearHistoryLabel === 'Очистить входящие сообщения' ? 'Входящие сообщения будут удалены из истории на этом устройстве.' :
               'История диалога будет удалена только на этом устройстве.')}</p>
+          {(removal.target ? removal.target.direction === 'outgoing' : clearMixed) &&
+            <p>{t('Сообщения в очереди по-прежнему могут быть отправлены.')}</p>}
           {removal.target && <blockquote className="friends-message-removal-preview" dir="auto">{removal.target.text}</blockquote>}
         </>}
         <div className="modal-actions">

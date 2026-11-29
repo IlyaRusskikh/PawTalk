@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import outgoing from '../electron/dm-outgoing-text.cjs';
 import storage from '../electron/dm-transactional-state.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
+import dmDelivery from '../electron/dm-message-delivery.cjs';
 
 const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText } = outgoing;
 const { DMTransactionalState } = storage;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
+const { acceptDMReceipt, encodeDMReceipt } = dmDelivery;
 const id = digit => digit.repeat(64);
 const peerRoot = Buffer.alloc(32, 7).toString('base64url');
 const address = { senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: friendsProfileIdForRoot(peerRoot),
@@ -19,15 +22,19 @@ const ciphertext = Buffer.from([2, 9, 10]);
 const now = 100;
 const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
+const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
 
 function list(storage, changes) {
   return listStagedOutgoingDMText({ storage, senderProfileId: address.senderProfileId,
     senderDeviceId: address.senderDeviceId, nowMs: now, ...changes });
 }
 
-async function fixture(t, { mayEncrypt } = {}) {
+async function fixture(t, { mayEncrypt, history = false, onRemove } = {}) {
   let pending;
   let saved = new Map();
+  const order = (prefix, before, limit) => [...pending].filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
+    .sort(([left], [right]) => (right > left) - (right < left)).slice(0, limit)
+    .map(([key, value]) => [key.slice(prefix.length), Buffer.from(value)]);
   const open = () => new DMTransactionalState({
     begin() { pending = new Map(saved); },
     commit() { saved = pending; pending = undefined; },
@@ -37,8 +44,17 @@ async function fixture(t, { mayEncrypt } = {}) {
       if (insertOnly && pending.has(key)) throw new Error('Duplicate fixture record');
       pending.set(key, Buffer.from(value));
     },
-    remove(key) { pending.delete(key); },
+    remove(key) { pending.delete(key); onRemove?.(key); },
     close() {},
+    ...(history && { listInbox: order,
+      listConversationTimeline: (owner, peer, before, limit) => order(`timeline.${owner}.${peer}.`, before, limit),
+      countIncomingUnread(owner, peer, after) {
+        const prefix = `history.${owner}.${peer}.`;
+        const visible = [...pending].filter(([key, value]) => key.startsWith(prefix) && Number(key.slice(prefix.length)) > after &&
+          !pending.has(`history-deleted.${owner}.${peer}.${value.toString('hex')}`));
+        return { count: visible.length, firstSequence: visible.length ? Math.min(...visible.map(([key]) => Number(key.slice(prefix.length)))) : null };
+      },
+    }),
   }, address.senderProfileId);
   const raw = open();
   t.after(() => raw.close());
@@ -141,6 +157,73 @@ test('pre-existing packets without the ordinary-text marker cannot be sent or re
   assert.deepEqual(await f.stage(), { status: 'unavailable' });
   assert.equal(await f.read(), null);
   assert.equal(f.attempts(), 0);
+});
+
+function incoming(envelopeId) {
+  return { senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
+    recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId, envelopeId };
+}
+
+test('local outgoing removal preserves the matching incoming ID, queued packet and late authenticated receipt', async t => {
+  const f = await fixture(t, { history: true });
+  await f.stage();
+  const digest = createHash('sha256').update(ciphertext).digest('hex');
+  const opts = { ...historyScope, messageId, nowMs: now };
+  await f.raw.transaction(tx => tx.saveIncoming(incoming(id('3')), { messageId, text: 'Same incoming ID', digest, receipt: Buffer.of(1) }));
+  assert.equal(await f.raw.transaction(tx => tx.removeOutgoingHistory(opts)), true);
+  assert.equal(await f.raw.transaction(tx => tx.removeOutgoingHistory(opts)), true);
+  assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistory(opts)), null);
+  assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistoryDelivery(opts)), null);
+  assert.deepEqual((await f.raw.transaction(tx => tx.readConversationTimeline(opts))).items,
+    [{ messageId, text: 'Same incoming ID', sequence: 1 }]);
+  assert.deepEqual(await list(f.raw), { items: [{ address, messageId, expiresAtMs }], nextCursor: null });
+  assert.deepEqual(await f.stage(), { status: 'already-staged' });
+  const second = { ...address, envelopeId: id('4') };
+  assert.deepEqual(await f.stage({ address: second }), { status: 'staged' });
+  assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistory(opts)), null);
+  const withReceipt = f.raw.delivery(() => ({ decryptReceipt: () => encodeDMReceipt(address, digest) }));
+  assert.deepEqual(await acceptDMReceipt({ address, ciphertext: Buffer.of(1), storage: withReceipt }), { duplicate: false });
+  assert.ok((await f.raw.transaction(tx => tx.getOutgoing(address))).receiptDigest);
+  assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistory(opts)), null);
+  assert.deepEqual(await list(f.raw), { items: [{ address: second, messageId, expiresAtMs }], nextCursor: null });
+  await assert.rejects(f.raw.transaction(async tx => {
+    const third = { ...address, envelopeId: id('5') };
+    await tx.saveOutgoing(third, ciphertext);
+    await tx.saveOutgoingHistory(third, { messageId, text: 'conflicting logical body', sentAtMs: now, expiresAtMs });
+  }), /Conflicting outgoing DM history/);
+});
+
+test('mixed clear rolls both directions back on revocation and keeps newer records and transport evidence', async t => {
+  let revokeOnRemoval = true;
+  let allowed = true;
+  const f = await fixture(t, { history: true, onRemove(key) {
+    if (revokeOnRemoval && key.startsWith('outgoing-history.')) allowed = false;
+  } });
+  const incomingId = id('8');
+  const incomingAddress = incoming(id('3'));
+  const opts = { ...historyScope, nowMs: now };
+  const packet = { messageId: incomingId, text: 'Old incoming body', digest: id('4'), receipt: Buffer.of(1) };
+  await f.stage();
+  await f.raw.transaction(tx => tx.saveIncoming(incomingAddress, packet));
+  const clear = () => f.raw.transaction(tx => tx.clearConversationHistory({ ...historyScope, mayContinue: () => allowed }));
+  await assert.rejects(clear(), { code: 'DM_HISTORY_CLEAR_REVOKED' });
+  assert.equal((await f.raw.transaction(tx => tx.readConversationTimeline(opts))).items.length, 2);
+  assert.deepEqual(await f.raw.transaction(tx => tx.readIncomingUnread(historyScope)), { head: 1, readThrough: 0 });
+  revokeOnRemoval = false;
+  allowed = true;
+  await clear();
+  await clear();
+  assert.deepEqual(await f.raw.transaction(tx => tx.readConversationTimeline(opts)), { items: [], coverage: [], nextCursor: null });
+  assert.deepEqual(await f.read(), { ciphertext, receiptDigest: null, expiresAtMs });
+  assert.deepEqual(await f.stage(), { status: 'already-staged' });
+  await f.raw.transaction(tx => tx.saveIncoming(incoming(id('6')), packet));
+  assert.deepEqual(await f.raw.transaction(tx => tx.readConversationTimeline(opts)), { items: [], coverage: [], nextCursor: null });
+  await f.raw.transaction(tx => tx.saveIncoming(incoming(id('7')), { ...packet, messageId: id('9'), text: 'New after local clear' }));
+  const reopened = await f.reopen();
+  assert.deepEqual(await reopened.transaction(tx => tx.readConversationTimeline(opts)), {
+    items: [{ messageId: id('9'), text: 'New after local clear', sequence: 2 }], coverage: [2], nextCursor: null,
+  });
+  assert.deepEqual(await reopened.transaction(tx => tx.readIncomingUnread(historyScope)), { head: 2, readThrough: 1, unread: 1, firstUnread: 2 });
 });
 
 test('reopening protected storage discovers exact pending transfers and keeps the prepared packet and deadline', async t => {

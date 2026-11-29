@@ -104,8 +104,8 @@ interface Window {
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
-    removeFriendsHistoryMessage?(peerId: string, messageId: string): Promise<FriendsHistoryRemoveResult>;
-    clearFriendsHistory?(peerId: string): Promise<FriendsHistoryClearResult>;
+    removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;
+    clearFriendsHistory?(peerId: string, scope?: 'conversation'): Promise<FriendsHistoryClearResult>;
     setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean): Promise<FriendsMessageBookmarkResult>;
     listFriendsMessageBookmarks?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     getFriendsNotificationPreferences?(peerId: string | null): Promise<FriendsNotificationPreferencesResult<'ready'>>;

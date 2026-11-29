@@ -637,7 +637,7 @@ test('an older native module without directory enumeration leaves history cursor
   assert.equal(setup.store.close.mock.callCount(), 0);
 });
 
-function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery) {
+function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mixedRemoval) {
   let storageRows = new Map();
   const mailboxes = new Map();
   let owner = profileId;
@@ -683,6 +683,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery) {
       const tx = {
         readIncomingHistory: page,
         ...(readOutgoingHistoryDelivery && { readConversationTimeline: async () => null, readOutgoingHistoryDelivery }),
+        ...mixedRemoval,
         async readConversationActivity() { return 0; },
         readInboxActivityHead: activityRead,
         async listIncomingConversations({ profileId, cursor, limit }) {
@@ -831,6 +832,33 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery) {
     },
   };
 }
+
+test('explicit outgoing removal and mixed clear preserve the legacy incoming request scope', async t => {
+  const outgoingRemove = t.mock.fn(async () => true);
+  const mixedClear = t.mock.fn(async ({ mayContinue }) => { assert.equal(mayContinue(), true); });
+  const setup = conversationFixture(t, undefined, undefined, { removeOutgoingHistory: outgoingRemove, clearConversationHistory: mixedClear });
+  const peer = setup.peer();
+  const service = setup.start();
+  const incoming = { peerId: peer.id, messageId: id('7') };
+  assert.deepEqual(await service.remove(incoming), { status: 'none' });
+  assert.equal(outgoingRemove.mock.callCount(), 0);
+  for (const direction of [undefined, 'incoming', 'mixed']) {
+    assert.deepEqual(await service.remove({ ...incoming, direction }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await service.remove({ ...incoming, direction: 'outgoing' }), { status: 'removed' });
+  assert.deepEqual(outgoingRemove.mock.calls[0].arguments, [{ profileId, ...incoming }]);
+  for (const scope of [undefined, 'outgoing', 'incoming']) {
+    assert.deepEqual(await service.clear({ peerId: peer.id, scope }), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await service.clear({ peerId: peer.id }), { status: 'cleared' });
+  assert.equal(mixedClear.mock.callCount(), 0);
+  assert.deepEqual(await service.clear({ peerId: peer.id, scope: 'conversation' }), { status: 'cleared' });
+  assert.equal(mixedClear.mock.calls[0].arguments[0].profileId, profileId);
+  assert.equal(mixedClear.mock.calls[0].arguments[0].peerId, peer.id);
+  setup.setForeground(false);
+  assert.deepEqual(await service.remove({ ...incoming, direction: 'outgoing' }), { status: 'locked' });
+  assert.equal(outgoingRemove.mock.callCount(), 1);
+});
 
 test('delivery status reads are bounded and scoped without rotating the conversation credentials', async t => {
   const existing = id('9');
