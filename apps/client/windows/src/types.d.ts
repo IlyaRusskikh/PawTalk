@@ -9,6 +9,9 @@ type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing
 type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview: string; attachment?: true } | { status: 'unavailable' });
 type FriendsAttachment = { name: string; bytes: number; mediaType: string; kind: 'file' | 'image' | 'video' | 'voice' };
 type FriendsAttachmentSaveResult = { status: 'saved' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
+type FriendsAttachmentPreviewResult = {
+  status: 'ready'; mediaType: 'image/png' | 'image/jpeg' | 'image/webp'; bytes: ArrayBuffer;
+} | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };
 type FriendsOutgoingMessage = {
@@ -126,6 +129,7 @@ interface Window {
     copyFriendsProfileId?(profileId: string): Promise<void>;
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
+    previewFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentPreviewResult>;
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     retryFriendsAttachment?(input: { peerId: string; messageId: string; token: string }): Promise<FriendsAttachmentRetryResult>;
     getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;

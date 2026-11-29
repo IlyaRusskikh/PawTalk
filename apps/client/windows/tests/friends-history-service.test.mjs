@@ -981,7 +981,7 @@ test('attachment history only projects bounded display metadata and the literal 
   await setup.service.close();
 });
 
-function attachmentExportFixture(t, { pick, prepare, exportFile } = {}) {
+function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } = {}) {
   let shown = true;
   let documentCurrent = true;
   let currentProfile = profileId;
@@ -1006,6 +1006,10 @@ function attachmentExportFixture(t, { pick, prepare, exportFile } = {}) {
     assert.equal(name, record.manifest.file.originalName);
     assert.equal(writers, 0, 'the native chooser must not hold a writer');
     return pick ? pick(actions) : 'explicit user destination';
+  });
+  const preview = previewFile && t.mock.fn(async options => {
+    assert.equal(writers, 0, 'preview verification must remain outside the protected writer');
+    return previewFile(options, actions);
   });
   const service = createFriendsHistoryService({
     readIdentity: async () => ({ profileId: currentProfile }),
@@ -1034,7 +1038,7 @@ function attachmentExportFixture(t, { pick, prepare, exportFile } = {}) {
         reads.push(scope);
         return scope.profileId === profileId && scope.peerId === peerId && scope.messageId === messageId ? record : null;
       },
-      pick: picker, save,
+      pick: picker, save, preview,
     },
   });
   actions = {
@@ -1046,8 +1050,9 @@ function attachmentExportFixture(t, { pick, prepare, exportFile } = {}) {
     deleteFile: () => { record = null; },
   };
   t.after(() => service.close());
-  return { save, picker, stores, reads,
-    saveAttachment: (input = { peerId, messageId }) => service.saveAttachment(input, () => documentCurrent) };
+  return { save, picker, preview, stores, reads,
+    saveAttachment: (input = { peerId, messageId }) => service.saveAttachment(input, () => documentCurrent),
+    previewAttachment: (input = { peerId, messageId }) => service.previewAttachment(input, () => documentCurrent) };
 }
 
 test('native Save As tolerates only modal foreground turnover and opens a fresh profile lease', async t => {
@@ -1107,6 +1112,55 @@ test('attachment output rechecks exact stored manifest and foreground inside the
     assert.equal(setup.save.mock.callCount(), 1, 'only the final writer handoff blocks this race');
   }
   assert.equal(writes, 0);
+});
+
+test('preview verifies the incoming record again and exposes only media type and bytes from one authorized transfer',
+  { timeout: 5000 }, async t => {
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    t.after(() => finish.resolve());
+    const bytes = Uint8Array.of(7, 8, 9).buffer;
+    const setup = attachmentExportFixture(t, { async previewFile(options) {
+      assert.equal(options.address.senderProfileId, peerId);
+      assert.equal(options.address.recipientProfileId, profileId);
+      assert.equal(options.directory, 'profile media directory: ' + profileId);
+      assert.equal(options.requireCurrent(), true);
+      assert.equal(options.signal.aborted, false);
+      started.resolve();
+      await finish.promise;
+      return { bytes, mediaType: 'image/png', path: 'internal file path' };
+    } });
+    assert.deepEqual(await setup.previewAttachment({ peerId: otherPeerId, messageId }), { status: 'none' });
+    assert.deepEqual(await setup.previewAttachment({ peerId, messageId, path: 'injected source' }), { status: 'unavailable' });
+    assert.equal(setup.preview.mock.callCount(), 0);
+    const pending = setup.previewAttachment();
+    await started.promise;
+    assert.deepEqual(await setup.previewAttachment(), { status: 'unavailable' });
+    finish.resolve();
+    assert.deepEqual(await pending, { status: 'ready', bytes, mediaType: 'image/png' });
+    assert.deepEqual(setup.reads.slice(-2), [{ profileId, peerId, messageId }, { profileId, peerId, messageId }]);
+    assert.equal(setup.picker.mock.callCount(), 0);
+    assert.equal(setup.save.mock.callCount(), 0);
+  });
+
+test('preview clears discarded bytes on lock, profile, document, attachment or media changes', async t => {
+  for (const [status, mediaType, transition] of [
+    ['locked', 'image/png', actions => actions.blur()],
+    ['locked', 'image/png', actions => actions.rotateProfile()],
+    ['locked', 'image/png', actions => actions.rotateDocument()],
+    ['none', 'image/png', actions => actions.deleteFile()],
+    ['none', 'image/png', actions => actions.changeFile()],
+    ['unavailable', 'image/gif', () => {}],
+  ]) {
+    const bytes = Uint8Array.of(7, 8, 9).buffer;
+    const setup = attachmentExportFixture(t, { async previewFile(_options, actions) {
+      await transition(actions);
+      return { bytes, mediaType };
+    } });
+    assert.deepEqual(await setup.previewAttachment(), { status });
+    assert.deepEqual([...new Uint8Array(bytes)], [0, 0, 0]);
+    assert.equal(setup.picker.mock.callCount(), 0);
+  }
 });
 
 test('an attachment token queues the native file after modal refocus without touching draft or text authority', async t => {

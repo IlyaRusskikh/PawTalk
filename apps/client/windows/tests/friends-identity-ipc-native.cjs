@@ -73,7 +73,7 @@ client.then(async window => {
     await other.loadURL(renderer);
     for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
       'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard',
-      'saveFriendsAttachment', 'queueFriendsAttachment']) {
+      'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
       assert.equal(rejected, true, `an unrelated webContents cannot call ${method}`);
@@ -130,6 +130,7 @@ client.then(async window => {
   const attachment = { peerId: '7'.repeat(64), messageId: '8'.repeat(64) };
   const saveAttachment = input => 'window.desktop.saveFriendsAttachment(' + JSON.stringify(input) + ')';
   const queueAttachment = input => 'window.desktop.queueFriendsAttachment(' + JSON.stringify(input) + ')';
+  const previewAttachment = input => 'window.desktop.previewFriendsAttachment(' + JSON.stringify(input) + ')';
   const queueTarget = { peerId: attachment.peerId, token: 'a'.repeat(32) };
   const copy = value => `window.desktop.copyFriendsMessageText(${JSON.stringify(value)})`;
   const rejected = (expression, code) => expression + `.then(() => false, error => error.message.includes('${code}'))`;
@@ -146,6 +147,7 @@ client.then(async window => {
   assert.equal(copiedCard, shown.text, 'the clipboard receives the exact shown identity-only card');
   assert.equal(await run(copy(message)), undefined);
   assert.deepEqual(await run(saveAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
+  assert.deepEqual(await run(previewAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(queueAttachment({ ...queueTarget, sourcePath: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'unavailable' });
   assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
@@ -157,10 +159,12 @@ client.then(async window => {
   assert.equal(await run(rejected(showOwn, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   assert.equal(await run(rejected(copyShown, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   assert.deepEqual(await run(saveAttachment(attachment)), { status: 'locked' });
+  assert.deepEqual(await run(previewAttachment(attachment)), { status: 'locked' });
   focused = true;
   powerMonitor.emit('lock-screen');
   assert.equal(await run(rejected(copy('synthetic locked clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
   assert.deepEqual(await run(saveAttachment(attachment)), { status: 'locked' });
+  assert.deepEqual(await run(previewAttachment(attachment)), { status: 'locked' });
   assert.equal(copiedCard, message, 'denied calls must leave the clipboard untouched');
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'locked' });
   assert.equal(attachmentDialogOpened, false, 'denied attachment requests do not open Save As');

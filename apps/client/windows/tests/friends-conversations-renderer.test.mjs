@@ -2223,6 +2223,97 @@ async function run() {
   await delay(30);
   check(opens.length === staleRetryOpen + 1 && !shown('Файл добавлен в очередь.'), 'A retry result after blur reopened protected history');
 
+  const previewRequests = [];
+  window.desktop.previewFriendsAttachment = (...args) => deferred(previewRequests, args);
+  let blobUrls = 0;
+  const originalCreateObjectURL = URL.createObjectURL;
+  URL.createObjectURL = function(blob) {
+    blobUrls++;
+    return originalCreateObjectURL.call(URL, blob);
+  };
+  const previewBytes = () => Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='), char => char.charCodeAt(0));
+  const jpegName = 'image.JPEG';
+  const genericImage = { ...fileItem, messageId:'3'.repeat(64), sequence:2, text:jpegName,
+    attachment:{ ...fileItem.attachment, name:jpegName, kind:'file', mediaType:'application/octet-stream' } };
+  const unsupportedImage = { ...fileItem, messageId:'4'.repeat(64), sequence:3, text:'image.gif',
+    attachment:{ ...fileItem.attachment, name:'image.gif', mediaType:'image/gif' } };
+  const largeImage = { ...fileItem, messageId:'2'.repeat(64), sequence:4,
+    attachment:{ ...fileItem.attachment, bytes:16 * 1024 * 1024 + 1 } };
+  const previewPage = { ...queuePage, items:[largeImage, unsupportedImage, genericImage, fileItem] };
+  const attachmentRow = item => [...(messages()?.querySelectorAll('li') ?? [])]
+    .find(row => row.id.endsWith('-incoming:' + item.messageId));
+  const previewToggleFor = item => attachmentRow(item)?.querySelector('.friends-attachment-actions button[aria-expanded]');
+  const previewImage = () => profile()?.querySelector('.friends-attachment-preview');
+  await enterFriends([{ peerId }]);
+  const mediaOpen = opens.length;
+  await click(peerId);
+  (await request(opens, mediaOpen, [peerId, null])).resolve(previewPage);
+  await until(() => previewToggleFor(fileItem) && previewToggleFor(genericImage), 'Eligible bounded incoming images did not offer preview');
+  check(!previewToggleFor(largeImage) && !previewToggleFor(unsupportedImage) && !previewImage() && previewRequests.length === 0,
+    'The renderer offered unsupported preview or fetched it before an explicit action');
+  previewToggleFor(fileItem).click();
+  const wrongType = previewBytes();
+  (await request(previewRequests, 0, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'ready', mediaType:'image/svg+xml', bytes:wrongType.buffer });
+  await until(() => shown('Не удалось загрузить изображение.') && wrongType.every(byte => byte === 0), 'Unexpected image MIME was not rejected and cleared');
+  check(!previewImage(), 'Unsupported media became a preview');
+  previewToggleFor(fileItem).click();
+  const png = previewBytes();
+  (await request(previewRequests, 1, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:png.buffer });
+  await until(() => previewImage()?.naturalWidth === 1 && png.every(byte => byte === 0), 'Verified image did not render or release the incoming byte buffer');
+  const firstImage = previewImage();
+  check(firstImage.src.startsWith('data:image/png;base64,') && firstImage.alt === fileName &&
+    previewToggleFor(fileItem).getAttribute('aria-expanded') === 'true', 'Preview lost its bounded local source or plain filename');
+
+  previewToggleFor(genericImage).click();
+  const secondPreview = await request(previewRequests, 2, [{ peerId, messageId:genericImage.messageId }]);
+  check(!firstImage.hasAttribute('src') && !previewImage(), 'Selecting a different image left the old preview source active');
+  secondPreview.resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  await until(() => previewImage()?.alt === jpegName, 'Selected generic raster filename did not preview');
+  const secondImage = previewImage();
+  previewToggleFor(genericImage).click();
+  await until(() => !previewImage() && !secondImage.hasAttribute('src'), 'Closing the preview did not discard its image source');
+
+  previewToggleFor(fileItem).click();
+  const blurredPreview = await request(previewRequests, 3, [{ peerId, messageId:fileItem.messageId }]);
+  const staleBytes = previewBytes();
+  window.dispatchEvent(new Event('blur'));
+  blurredPreview.resolve({ status:'ready', mediaType:'image/png', bytes:staleBytes.buffer });
+  await until(() => !previewToggleFor(fileItem) && staleBytes.every(byte => byte === 0), 'Late sensitive preview bytes survived blur');
+  check(!previewImage(), 'A late successful preview restored an image after blur');
+
+  await enterFriends([{ peerId }]);
+  const removePreviewOpen = opens.length;
+  await click(peerId);
+  (await request(opens, removePreviewOpen, [peerId, null])).resolve(previewPage);
+  (await until(() => previewToggleFor(fileItem), 'Missing preview before deletion')).click();
+  (await request(previewRequests, 4, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  const removedImage = await until(previewImage, 'Missing image before deletion');
+  const imageRemovalIndex = removals.length;
+  attachmentRow(fileItem).querySelector('[aria-label="Удалить сообщение"]').dispatchEvent(new MouseEvent('click', {
+    bubbles:true, cancelable:true, shiftKey:true,
+  }));
+  (await request(removals, imageRemovalIndex, [peerId, fileItem.messageId])).resolve({ status:'removed' });
+  await until(() => !previewImage() && !removedImage.hasAttribute('src'), 'Deleting the row retained rendered image data');
+  (await request(opens, removePreviewOpen + 1, [peerId, null])).resolve({ ...previewPage, items:previewPage.items.filter(item => item !== fileItem) });
+
+  (await until(() => previewToggleFor(genericImage), 'Remaining preview action did not recover after deletion')).click();
+  (await request(previewRequests, 5, [{ peerId, messageId:genericImage.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  const lockedImage = await until(previewImage, 'Missing image before lock');
+  for (const clear of listeners) clear();
+  await until(() => !previewImage() && !lockedImage.hasAttribute('src'), 'Privacy lock retained rendered image data');
+
+  await enterFriends([{ peerId }]);
+  const unmountOpen = opens.length;
+  await click(peerId);
+  (await request(opens, unmountOpen, [peerId, null])).resolve(previewPage);
+  (await until(() => previewToggleFor(fileItem), 'Preview action did not return after reopening')).click();
+  (await request(previewRequests, 6, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  const lastImage = await until(previewImage, 'Missing preview before leaving Friends');
+  showPage('profile');
+  await until(() => !previewImage() && !lastImage.hasAttribute('src'), 'Leaving Friends did not release the active preview');
+  check(blobUrls === 0, 'A protected preview used Chromium Blob storage');
+  URL.createObjectURL = originalCreateObjectURL;
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

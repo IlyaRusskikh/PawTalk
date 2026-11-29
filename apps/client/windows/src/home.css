@@ -137,6 +137,8 @@
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .friends-conversations-messages .friends-outgoing-message { display: grid; gap: 4px; }
 .friends-outgoing-actions { display: flex; align-items: center; justify-self: end; }
+.friends-attachment-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.friends-attachment-preview { display: block; max-inline-size: 100%; max-block-size: min(45vh, 360px); object-fit: contain; }
 .friends-delivery-indicator { justify-self: end; color: var(--muted); }
 .friends-delivery-meta { overflow-wrap: anywhere; color: var(--muted); }
 .friends-delivery-steps { display: grid; gap: 4px; list-style: none; padding: 0; }

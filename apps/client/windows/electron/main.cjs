@@ -21,7 +21,7 @@ const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
-const { saveReceivedFriendsFile } = require('./friends-received-file-store.cjs');
+const { saveReceivedFriendsFile, previewReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
@@ -181,6 +181,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         return result.filePaths[0];
       },
       save: input => saveReceivedFriendsFile({ ...input, protectedRoot: messengerRoot }),
+      preview: previewReceivedFriendsFile,
       queue: queueFriendsFileIntent,
     },
   });

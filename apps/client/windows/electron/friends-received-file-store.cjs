@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { inspectImage } = require('../../../../shared/image.mjs');
 const { readVerifiedFriendsFile } = require('./friends-file-crypto.cjs');
 const { friendsFileReadOptions, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
 const { receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
@@ -12,6 +13,7 @@ const { beginFriendsMediaPublication, reconcileFriendsMediaPublication, requireA
   syncFriendsMediaDirectory } = require('./friends-media-publication.cjs');
 
 const exportBlockBytes = 1024 * 1024;
+const maxPreviewBytes = 16 * 1024 * 1024;
 
 function integrityError() {
   return Object.assign(new Error('Received Friends file failed verification'), { code: 'DM_FILE_RECEIVED_INTEGRITY' });
@@ -246,4 +248,31 @@ async function saveReceivedFriendsFile({ directory, address, manifest: rawManife
   }
 }
 
-module.exports = { persistReceivedFriendsFile, saveReceivedFriendsFile };
+async function previewReceivedFriendsFile({ directory, address, manifest: rawManifest, requireCurrent, signal }) {
+  if (!path.isAbsolute(directory) || typeof requireCurrent !== 'function') {
+    throw new TypeError('Invalid received Friends file preview inputs');
+  }
+  const manifest = readFriendsFileManifest(rawManifest);
+  const file = path.join(directory, receivedFriendsMediaDescriptor(address, manifest).name);
+  const check = () => checkCurrent(requireCurrent, signal);
+  check();
+  if (manifest.file.plaintextBytes > maxPreviewBytes) return null;
+  if (!(await fs.lstat(directory)).isDirectory()) throw integrityError();
+  const bytes = new ArrayBuffer(manifest.file.plaintextBytes);
+  const content = Buffer.from(bytes);
+  let ready = false;
+  try {
+    const found = await useExistingFile(file, handle => verifyFile(handle, manifest, requireCurrent, signal,
+      (block, { offset }) => block.copy(content, offset)));
+    if (!found) throw integrityError();
+    check();
+    const image = inspectImage(content);
+    if (!image) return null;
+    ready = true;
+    return { mediaType: image.mime, bytes };
+  } finally {
+    if (!ready) content.fill(0);
+  }
+}
+
+module.exports = { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile };

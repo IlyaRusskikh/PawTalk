@@ -35,6 +35,8 @@ const maxUpdateCursors = 128;
 const maxRelationshipTokens = 128;
 const maxRequestTokens = 128;
 const maxClipboardTextBytes = 64 * 1024; // Same bound as stored protected message text.
+const maxAttachmentPreviewBytes = 16 * 1024 * 1024;
+const attachmentPreviewMedia = ['image/png', 'image/jpeg', 'image/webp'];
 const maxDirectoryPreviewPoints = 160;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
@@ -222,6 +224,19 @@ function readAttachmentSelection(input, fields) {
     selection[field] = input[field];
   }
   return selection;
+}
+
+function validAttachmentPreview(preview) {
+  return attachmentPreviewMedia.includes(preview?.mediaType) && preview.bytes instanceof ArrayBuffer &&
+    preview.bytes.byteLength > 0 && preview.bytes.byteLength <= maxAttachmentPreviewBytes;
+}
+
+function clearAttachmentPreview(preview) {
+  if (preview?.bytes instanceof ArrayBuffer && preview.bytes.byteLength) new Uint8Array(preview.bytes).fill(0);
+}
+
+function attachmentStamp(record) {
+  return createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
 
 function readLastConversation(record) {
@@ -763,30 +778,31 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return runAttachmentAction(input, confirmDocument, ['messageId'], Boolean(attachmentFiles), saveAttachmentFromHistory);
   }
 
+  function withStoredAttachment(lease, selection, requireCurrent, use = record => record) {
+    const { profileId, store } = lease;
+    const readStored = attachmentFiles.read ?? readStoredDMIncomingFile;
+    return store.transaction(async tx => {
+      if (!requireCurrent()) throw new AttachmentActionStopped('locked');
+      const record = await readStored(tx, { profileId, ...selection });
+      const confirmed = await readIdentity();
+      if (!requireCurrent() || confirmed?.profileId !== profileId) throw new AttachmentActionStopped('locked');
+      if (!record) throw new AttachmentActionStopped('none');
+      return use(record);
+    });
+  }
+
   async function saveAttachmentFromHistory(selection, documentIsCurrent) {
     let controller;
-    const readStored = attachmentFiles.read ?? readStoredDMIncomingFile;
-    function stamp(record) {
-      return createHash('sha256').update(JSON.stringify(record)).digest('hex');
-    }
     async function withAttachment(lease, epoch, signal, use) {
-      const { profileId, store } = lease;
       const currentBeforeHandoff = () => !signal?.aborted && current === lease && allowed(epoch) && documentIsCurrent();
-      return store.transaction(async tx => {
-        if (!currentBeforeHandoff()) throw new AttachmentActionStopped('locked');
-        const record = await readStored(tx, { profileId, ...selection });
-        const confirmed = await readIdentity();
-        if (!currentBeforeHandoff() || confirmed?.profileId !== profileId) throw new AttachmentActionStopped('locked');
-        if (!record) throw new AttachmentActionStopped('none');
-        return use(record);
-      });
+      return withStoredAttachment(lease, selection, currentBeforeHandoff, use);
     }
     async function precheck() {
       const epoch = revision;
       if (!documentIsCurrent()) throw new AttachmentActionStopped('locked');
       const lease = await acquireAttachmentStore(epoch);
       return withAttachment(lease, epoch, undefined, record => ({
-        profileId: lease.profileId, name: record.manifest.file.originalName, stamp: stamp(record),
+        profileId: lease.profileId, name: record.manifest.file.originalName, stamp: attachmentStamp(record),
       }));
     }
     try {
@@ -804,7 +820,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const { signal } = controller;
       const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch) && documentIsCurrent();
       const verify = record => {
-        if (stamp(record) !== selected.stamp) throw new AttachmentActionStopped('none');
+        if (attachmentStamp(record) !== selected.stamp) throw new AttachmentActionStopped('none');
         return record;
       };
       const { address, manifest } = await withAttachment(lease, epoch, signal, verify);
@@ -821,6 +837,47 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (controller?.signal.aborted || !documentIsCurrent()) return { status: 'locked' };
       return { status: 'unavailable' };
     } finally {
+      if (attachmentTransfer === controller) attachmentTransfer = undefined;
+    }
+  }
+
+  function previewAttachment(input, confirmDocument) {
+    const enabled = typeof attachmentFiles?.preview === 'function' && typeof attachmentFiles.directory === 'function';
+    return runAttachmentAction(input, confirmDocument, ['messageId'], enabled, previewAttachmentFromHistory);
+  }
+
+  async function previewAttachmentFromHistory(selection, documentIsCurrent) {
+    const epoch = revision;
+    let controller;
+    let preview;
+    let handedOff = false;
+    try {
+      if (!documentIsCurrent()) return { status: 'locked' };
+      const lease = await acquireAttachmentStore(epoch);
+      controller = new AbortController();
+      attachmentTransfer = controller;
+      const { signal } = controller;
+      const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch) && documentIsCurrent();
+      const stored = await withStoredAttachment(lease, selection, requireCurrent);
+      const { address, manifest } = stored;
+      const originalStamp = attachmentStamp(stored);
+      // Decryption and image validation do not hold the protected writer.
+      preview = await attachmentFiles.preview({ directory: attachmentFiles.directory(lease.profileId),
+        address, manifest, requireCurrent, signal });
+      if (!requireCurrent()) return { status: 'locked' };
+      if (!validAttachmentPreview(preview)) return { status: 'unavailable' };
+      await withStoredAttachment(lease, selection, requireCurrent, record => {
+        if (attachmentStamp(record) !== originalStamp) throw new AttachmentActionStopped('none');
+      });
+      if (!requireCurrent()) return { status: 'locked' };
+      handedOff = true;
+      return { status: 'ready', mediaType: preview.mediaType, bytes: preview.bytes };
+    } catch (error) {
+      if (error instanceof AttachmentActionStopped) return { status: error.status };
+      if (!allowed(epoch) || controller?.signal.aborted || !documentIsCurrent()) return { status: 'locked' };
+      return { status: 'unavailable' };
+    } finally {
+      if (!handedOff) clearAttachmentPreview(preview);
       if (attachmentTransfer === controller) attachmentTransfer = undefined;
     }
   }
@@ -2007,6 +2064,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     initialize: () => read(undefined, 'initialize'),
     readBadgeSnapshot,
     saveAttachment,
+    previewAttachment,
     queueAttachment,
     retryAttachment,
     resumeOutbox,
@@ -2097,6 +2155,28 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return { status };
     });
   }
+  ipcMain.handle('friends-attachment-preview', async (event, ...args) => {
+    authorized(event);
+    const selection = args.length === 1 ? readAttachmentSelection(args[0], ['messageId']) : null;
+    if (!selection || !captureAttachmentDocument) return { status: 'unavailable' };
+    let confirm;
+    try { ({ confirm } = captureAttachmentDocument(event)); } catch { return { status: 'locked' }; }
+    const mayReply = history.guardReply();
+    let result;
+    let handedOff = false;
+    try {
+      result = await history.previewAttachment(selection, confirm);
+      authorized(event);
+      if (!confirm() || !mayReply()) return { status: 'locked' };
+      if (result?.status === 'ready' && validAttachmentPreview(result)) {
+        handedOff = true;
+        return { status: 'ready', mediaType: result.mediaType, bytes: result.bytes };
+      }
+      return { status: ['none', 'locked'].includes(result?.status) ? result.status : 'unavailable' };
+    } finally {
+      if (!handedOff) clearAttachmentPreview(result);
+    }
+  });
 }
 
 module.exports = { createFriendsHistoryService, registerFriendsHistoryIPC };

@@ -11,7 +11,7 @@ import store from '../electron/friends-received-file-store.cjs';
 
 const { sealFriendsFile } = crypto;
 const { buildFriendsFileManifest, friendsFileAAD } = manifests;
-const { persistReceivedFriendsFile, saveReceivedFriendsFile } = store;
+const { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile } = store;
 const id = char => char.repeat(64);
 const address = Object.freeze({ senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
   recipientDeviceId: id('d'), envelopeId: id('e') });
@@ -87,6 +87,33 @@ test('publish authenticated ciphertext exclusively and reuse it across physical 
   { code: 'DM_FILE_RECEIVED_INTEGRITY' });
   await f.persist({ address: { ...address, recipientDeviceId: id('3') } });
   assert.equal((await fs.readdir(f.directory)).length, 2, 'the receiving device is part of the storage scope');
+});
+
+test('image preview returns only authenticated supported image content in memory', async t => {
+  const f = await fixture(t);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+  const sealed = await f.seal(png);
+  await f.persist({ manifest: sealed.manifest, download: ({ consume }) => consume(sealed.blob) });
+  const preview = (changes = {}) => previewReceivedFriendsFile({
+    directory: f.directory, address, manifest: sealed.manifest, requireCurrent: () => true, ...changes,
+  });
+  const image = await preview();
+  assert.equal(image.mediaType, 'image/png', 'classification uses bytes, even for a generic attachment');
+  assert.ok(image.bytes instanceof ArrayBuffer);
+  assert.deepEqual(Buffer.from(image.bytes), png);
+  const [name] = await fs.readdir(f.directory);
+  const file = path.join(f.directory, name);
+  assert.deepEqual(await fs.readFile(file), sealed.blob);
+  await assert.rejects(preview({ requireCurrent: () => false }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+  const corrupted = Buffer.from(sealed.blob);
+  corrupted[corrupted.length - 1] ^= 1;
+  await fs.writeFile(file, corrupted);
+  await assert.rejects(preview());
+  await fs.unlink(file);
+  await f.persist();
+  assert.equal(await preview({ manifest: f.manifest }), null);
+  const oversized = await f.seal(Buffer.alloc(16 * 1024 * 1024 + 1));
+  assert.equal(await preview({ manifest: oversized.manifest }), null);
 });
 
 test('interruption, revocation, incorrect length and bad GCM never publish a file', async t => {

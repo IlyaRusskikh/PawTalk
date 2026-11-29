@@ -34,6 +34,7 @@ export type FriendsHistoryAccess = {
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
   copyText?: NonNullable<Window['desktop']>['copyFriendsMessageText'];
   saveAttachment?: NonNullable<Window['desktop']>['saveFriendsAttachment'];
+  previewAttachment?: NonNullable<Window['desktop']>['previewFriendsAttachment'];
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   retryAttachment?: NonNullable<Window['desktop']>['retryFriendsAttachment'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
@@ -82,6 +83,10 @@ type Removal = {
 };
 type ReplyDraft = { peerId: string; draftToken: string; target: FriendsReplyTarget };
 type AttachmentFeedback = { peerId: string; messageId: string; status: 'saving' | 'saved' | 'failed' };
+type AttachmentPreview = { peerId: string; messageId: string } &
+  ({ status: 'loading' | 'failed' } | { status: 'ready'; src: string; epoch: number });
+const previewImageLimit = 16 * 1024 * 1024;
+const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
 type AttachmentRetryFeedback = { peerId: string; messageId: string; status: 'queued' | 'failed' };
 type MessageMenu = { key: string; epoch: number; x: number; y: number; anchor: HTMLElement };
 type HistoryItem = HistoryView['items'][number];
@@ -89,6 +94,12 @@ type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'read
 
 function historyKey({ messageId, direction = 'incoming' }: { messageId: string; direction?: 'incoming' | 'outgoing' }) {
   return `${direction}:${messageId}`;
+}
+
+function canPreviewIncomingAttachment(item: HistoryItem | undefined) {
+  const file = item?.direction !== 'outgoing' && item?.attachment;
+  return !!file && file.bytes > 0 && file.bytes <= previewImageLimit &&
+    (previewImageTypes.has(file.mediaType) || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 }
 
 function focusHistoryRow(row: HTMLElement | null) {
@@ -136,7 +147,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
   readUpdates, onActivity, search,
-  removeMessage, clearHistory, copyText, saveAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
+  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
   notifications, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -159,6 +170,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [messageMenu, setMessageMenu] = useState<MessageMenu | null>(null);
   const [copyError, setCopyError] = useState(false);
   const [attachmentFeedback, setAttachmentFeedback] = useState<AttachmentFeedback | null>(null);
+  const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -183,6 +195,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const restoreNotificationsFocus = useRef(false);
   const deliveryTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRetryFocus = useRef<{ peerId: string; rowId: string; trigger: HTMLButtonElement } | null>(null);
+  const previewImage = useRef<HTMLImageElement | null>(null);
+  const previewEpoch = useRef(0);
   const relationshipTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRelationshipFocus = useRef(false);
   const request = useRef(0);
@@ -203,6 +217,26 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const resultKey = view && view.kind !== 'list' && view.searchTarget ? historyKey(view.searchTarget) : undefined;
   const removalOpen = removal !== null;
   const listContacts = contacts?.list;
+  const bindPreviewImage = useCallback((image: HTMLImageElement | null) => {
+    if (previewImage.current !== image) previewImage.current?.removeAttribute('src');
+    previewImage.current = image;
+  }, []);
+  const retireAttachmentPreview = useCallback(() => {
+    previewEpoch.current++;
+    previewImage.current?.removeAttribute('src');
+  }, []);
+  const clearAttachmentPreview = useCallback(() => {
+    retireAttachmentPreview();
+    setAttachmentPreview(null);
+  }, [retireAttachmentPreview]);
+
+  useLayoutEffect(() => {
+    if (attachmentPreview && (!previewAttachment || !view || view.kind === 'list' || view.peerId !== attachmentPreview.peerId ||
+        !view.items.some(item => item.messageId === attachmentPreview.messageId && canPreviewIncomingAttachment(item)))) {
+      clearAttachmentPreview();
+    }
+  }, [attachmentPreview, clearAttachmentPreview, previewAttachment, view]);
+
   const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && view.canReply && send &&
     view.sendToken && view.draftToken && saveDraft);
   const replyScope = canReply && view?.kind === 'conversation' && replyDraft?.peerId === view.peerId &&
@@ -268,6 +302,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setMessageMenu(null);
       setCopyError(false);
       setAttachmentFeedback(null);
+      clearAttachmentPreview();
       setAttachmentRetryFeedback(null);
       restoreRetryFocus.current = null;
       setBookmarksOpen(false);
@@ -318,7 +353,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [onClear, open, resume]);
+  }, [clearAttachmentPreview, onClear, open, resume]);
 
   useLayoutEffect(() => {
     if (screen) heading.current?.focus();
@@ -477,6 +512,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setMessageMenu(null);
     setCopyError(false);
     setAttachmentFeedback(null);
+    clearAttachmentPreview();
     setAttachmentRetryFeedback(null);
     restoreRetryFocus.current = null;
     setBookmarksOpen(false);
@@ -486,7 +522,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
-  }, []);
+  }, [clearAttachmentPreview]);
 
   useLayoutEffect(() => {
     liveView.current = view;
@@ -647,7 +683,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setImmediateRemovalError(false);
     setMessageMenu(null);
     setCopyError(false);
-    if (next.kind !== 'conversation' || next.cursor === null) setReplyDraft(null);
+    if (next.kind !== 'conversation' || next.cursor === null) {
+      setReplyDraft(null);
+      clearAttachmentPreview();
+    }
     setView({ ...next, status: 'loading' });
 
     function mayDisplay() {
@@ -971,6 +1010,44 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
+  function toggleAttachmentPreview(messageId: string) {
+    if (attachmentPreview?.messageId === messageId && attachmentPreview.status !== 'failed') {
+      clearAttachmentPreview();
+      return;
+    }
+    if (!previewAttachment || !view || view.kind === 'list' || view.status !== 'ready' ||
+        !canPreviewIncomingAttachment(timelineItems?.get(historyKey({ messageId }))) || pending.current ||
+        writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const scope = { peerId: view.peerId, messageId };
+    clearAttachmentPreview();
+    const epoch = previewEpoch.current;
+    setAttachmentPreview({ ...scope, status: 'loading' });
+    let bytes: (Uint8Array<ArrayBuffer> & { toBase64?(): string }) | undefined;
+    void runHistoryOperation(async () => {
+      const result = await previewAttachment(scope);
+      if (result.status === 'ready' && result.bytes instanceof ArrayBuffer && result.bytes.byteLength <= previewImageLimit) {
+        bytes = new Uint8Array(result.bytes);
+      }
+      return result;
+    }, result => {
+      if (result.status !== 'ready') {
+        if (previewEpoch.current === epoch) setAttachmentPreview({ ...scope, status: 'failed' });
+        return;
+      }
+      try {
+        if (previewEpoch.current !== epoch) return;
+        if (!previewImageTypes.has(result.mediaType) || !bytes?.byteLength || typeof bytes.toBase64 !== 'function') {
+          setAttachmentPreview({ ...scope, status: 'failed' });
+          return;
+        }
+        const src = `data:${result.mediaType};base64,${bytes.toBase64()}`;
+        setAttachmentPreview({ ...scope, status: 'ready', src, epoch });
+      } catch {
+        setAttachmentPreview({ ...scope, status: 'failed' });
+      }
+    }).finally(() => bytes?.fill(0));
+  }
+
   async function queueCurrentAttachment({ peerId, token }: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult> {
     if (!queueAttachment || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
         view.peerId !== peerId || view.attachmentToken !== token) return { status: 'unavailable' };
@@ -1283,9 +1360,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const key = historyKey(item);
               const rowId = `${id}-${key}`;
               const canSaveAttachment = !!(item.direction !== 'outgoing' && item.attachment && saveAttachment && view.status === 'ready');
+              const canPreview = previewAttachment && view.status === 'ready' && canPreviewIncomingAttachment(item);
               const rowHasActions = item.direction === 'outgoing' ?
                 view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item)) :
-                canSaveAttachment || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
+                canSaveAttachment || canPreview || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
               const contextHandlers = {
                 tabIndex: copyText && item.text && view.status === 'ready' && !rowHasActions ? 0 : -1,
                 onContextMenu(event: MouseEvent<HTMLLIElement>) {
@@ -1313,11 +1391,28 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               </button>;
               const fileStatus = item.direction !== 'outgoing' && attachmentFeedback?.peerId === view.peerId &&
                 attachmentFeedback.messageId === item.messageId ? attachmentFeedback.status : undefined;
+              const preview = item.direction !== 'outgoing' && attachmentPreview?.peerId === view.peerId &&
+                attachmentPreview.messageId === item.messageId ? attachmentPreview : null;
+              const previewExpanded = preview !== null && preview.status !== 'failed';
+              const previewId = `${rowId}-attachment-preview`;
               const body = item.attachment ? <div className="chat-file friends-attachment">
                 <div className="member-message-text"><bdi>{item.attachment.name}</bdi>{' · '}
                   <small>{Math.ceil(item.attachment.bytes / 1024)} {t('КБ')}</small></div>
-                {canSaveAttachment && <div><Button type="button" aria-disabled={writingConversation || searching || undefined}
-                  onClick={() => saveCurrentAttachment(item.messageId)}>{t('Сохранить файл')}</Button></div>}
+                {(canSaveAttachment || canPreview) && <div className="friends-attachment-actions">
+                  {canSaveAttachment && <Button type="button" aria-disabled={writingConversation || searching || undefined}
+                    onClick={() => saveCurrentAttachment(item.messageId)}>{t('Сохранить файл')}</Button>}
+                  {canPreview && <Button type="button" aria-expanded={previewExpanded} aria-controls={previewExpanded ? previewId : undefined}
+                    aria-disabled={!previewExpanded && (writingConversation || searching) || undefined}
+                    onClick={() => toggleAttachmentPreview(item.messageId)}>{t(previewExpanded ? 'Закрыть' : 'Предпросмотр')}</Button>}
+                </div>}
+                {preview?.status === 'loading' && <p id={previewId} role="status">{t('Загрузка изображения…')}</p>}
+                {preview?.status === 'ready' && <img id={previewId} ref={bindPreviewImage} className="friends-attachment-preview" src={preview.src}
+                  alt={item.attachment.name} draggable={false} onError={() => {
+                    if (previewEpoch.current !== preview.epoch) return;
+                    retireAttachmentPreview();
+                    setAttachmentPreview({ peerId: preview.peerId, messageId: preview.messageId, status: 'failed' });
+                  }}/>}
+                {preview?.status === 'failed' && <p role="alert" className="text-error">{t('Не удалось загрузить изображение.')}</p>}
                 {fileStatus === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
                 {fileStatus === 'saved' && <p role="status">{t('Файл сохранён.')}</p>}
                 {fileStatus === 'failed' && <p role="alert" className="text-error">{t('Не удалось сохранить файл.')}</p>}

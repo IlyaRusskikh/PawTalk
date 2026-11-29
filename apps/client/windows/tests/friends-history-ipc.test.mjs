@@ -33,6 +33,7 @@ const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
 const retryAttachmentChannel = 'friends-attachment-retry';
+const previewAttachmentChannel = 'friends-attachment-preview';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
 const page = Object.freeze({
@@ -80,6 +81,7 @@ function fixture(read = async () => page, mayReply = () => true,
       saveAttachment: attachment.save,
       queueAttachment: attachment.queue,
       retryAttachment: attachment.retry,
+      previewAttachment: attachment.preview,
       async initialize(...args) {
         starts.push(args);
         return { status: 'initialized' };
@@ -190,7 +192,7 @@ function fixture(read = async () => page, mayReply = () => true,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, deliveryChannel, updatesChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, copyTextChannel, saveAttachmentChannel, queueAttachmentChannel, retryAttachmentChannel]);
+    initializeChannel, copyTextChannel, saveAttachmentChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -199,6 +201,7 @@ function fixture(read = async () => page, mayReply = () => true,
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
+    previewAttachment: (...args) => handlers.get(previewAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
@@ -330,6 +333,44 @@ test('attachment retry IPC accepts the exact peer, message and token and keeps f
   setup.event.allowed = false;
   await assert.rejects(setup.retryAttachment(target), setup.denied);
   assert.deepEqual(calls, [target, target]);
+});
+
+test('attachment preview IPC accepts only exact address fields and suppresses stale or unsupported bytes', async () => {
+  const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64) };
+  const calls = [];
+  const produced = [];
+  let foreground = true;
+  let currentDocument = true;
+  const setup = fixture(undefined, () => foreground, undefined, {
+    capture: () => ({ confirm: () => currentDocument, notify: () => assert.fail('preview is inline') }),
+    async preview(input, confirm) {
+      assert.deepEqual(input, target);
+      assert.equal(confirm(), true);
+      calls.push(input);
+      const call = calls.length;
+      const bytes = (call === 5 ? new Uint8Array(16 * 1024 * 1024 + 1).fill(9) : Uint8Array.of(7, 8, 9)).buffer;
+      produced.push(bytes);
+      if (call === 2) foreground = false;
+      if (call === 3) currentDocument = false;
+      return { status: 'ready', mediaType: call === 4 ? 'image/gif' : 'image/jpeg', bytes, path: 'private locator' };
+    },
+  });
+  for (const args of [[], [target, null], [{ ...target, token: 'extra' }], [{ ...target, messageId: 'not-addressed' }]]) {
+    assert.deepEqual(await setup.previewAttachment(...args), { status: 'unavailable' });
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await setup.previewAttachment(target),
+    { status: 'ready', mediaType: 'image/jpeg', bytes: produced[0] });
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'locked' });
+  foreground = true;
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'locked' });
+  currentDocument = true;
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'unavailable' });
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'unavailable' });
+  assert.ok(produced.slice(1).every(bytes => new Uint8Array(bytes).every(byte => byte === 0)));
+  setup.event.allowed = false;
+  await assert.rejects(setup.previewAttachment(target), setup.denied);
+  assert.equal(calls.length, 5);
 });
 
 test('blocked directory and relationship IPC authorize one argument and fence replies after revocation', async () => {
