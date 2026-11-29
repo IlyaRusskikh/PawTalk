@@ -395,7 +395,8 @@ module.exports = Object.freeze({
     }
     const { outbox, requestActions } = messaging;
     if (requestActions !== undefined &&
-        (typeof requestActions?.resolveRequest !== 'function' || typeof requestActions.submitResolution !== 'function')) {
+        (typeof requestActions?.resolveRequest !== 'function' || typeof requestActions.submitResolution !== 'function' ||
+          typeof requestActions.listPendingResolutions !== 'function')) {
       throw new Error('Development Friends request actions cannot be configured');
     }
     if (outbox !== undefined &&
@@ -407,6 +408,7 @@ module.exports = Object.freeze({
       ...(requestActions && { requestActions: Object.freeze({
         resolveRequest: requestActions.resolveRequest.bind(requestActions),
         submitResolution: requestActions.submitResolution.bind(requestActions),
+        listPendingResolutions: requestActions.listPendingResolutions.bind(requestActions),
       }) }),
       ...(outbox && { outbox: Object.freeze({
         getDeviceId: outbox.getDeviceId.bind(outbox), resolveRoute: outbox.resolveRoute.bind(outbox),

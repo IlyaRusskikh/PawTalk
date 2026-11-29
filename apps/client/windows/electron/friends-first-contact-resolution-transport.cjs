@@ -2,7 +2,8 @@
 
 const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
 const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
-const { readStagedFirstContactResolution, readStagedFirstContactResolutionFromTransaction } =
+const { markStagedFirstContactResolutionRelayAccepted, readStagedFirstContactResolution,
+  readStagedFirstContactResolutionFromTransaction } =
   require('./friends-first-contact-resolution-send.cjs');
 const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener, loadFirstContactResolutionReceipt } =
   require('./friends-first-contact-resolution-inbox.cjs');
@@ -94,6 +95,9 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
         // Serialize local relationship changes with handoff, then release before waiting for the relay.
         start();
       })) });
+      // The authenticated reply is a historical fact. The protected store
+      // still guards this profile, even if the sending route just expired.
+      if (!await markStagedFirstContactResolutionRelayAccepted({ storage, locator })) return { status: 'retry' };
       return { status: 'relay-accepted', ...accepted };
     });
   }

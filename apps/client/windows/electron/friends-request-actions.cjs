@@ -2,6 +2,7 @@
 
 const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
 const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
+const { listPendingFriendResolutions } = require('./friends-proof-outbox.cjs');
 const { stageFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
 const { createFirstContactResolutionTransport } = require('./friends-first-contact-resolution-transport.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
@@ -92,7 +93,17 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       createFirstContactResolutionTransport(context).submit({ peerProfileId, requestId, signal }));
   }
 
-  return Object.freeze({ resolveRequest, submitResolution });
+  async function listPendingResolutions({ store, profileId, signal, requireCurrent, cursor }) {
+    const identity = await getLocalIdentity(profileId, signal);
+    if (signal.aborted || !requireCurrent() || identity?.local?.profileId !== profileId ||
+        !isId(identity.local.deviceId) || friendsProfileIdForRoot(identity.localRoot) !== profileId) {
+      return { items: [], nextCursor: null };
+    }
+    return listPendingFriendResolutions({ storage: store, localProfileId: profileId, localDeviceId: identity.local.deviceId,
+      nowMs: now(), cursor });
+  }
+
+  return Object.freeze({ resolveRequest, submitResolution, listPendingResolutions });
 }
 
 module.exports = { createFriendsRequestActions };

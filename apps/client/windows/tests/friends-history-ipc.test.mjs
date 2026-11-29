@@ -23,6 +23,7 @@ const aliasChannel = 'friends-contact-alias-set';
 const favoriteChannel = 'friends-contact-favorite-set';
 const hiddenChannel = 'friends-contact-hidden-set';
 const requestsChannel = 'friends-requests-list';
+const resolveRequestChannel = 'friends-request-resolve';
 const blockedChannel = 'friends-blocked-list';
 const relationshipGetChannel = 'friends-relationship-get';
 const relationshipChangeChannel = 'friends-relationship-change';
@@ -118,6 +119,10 @@ function fixture(read = async () => page, mayReply = () => true) {
         directories.push(['requests', ...args]);
         return { status: 'ready', rows: [], nextCursor: null };
       },
+      async resolveRequest(...args) {
+        directories.push(['resolve-request', ...args]);
+        return { status: 'queued' };
+      },
       async blocked(...args) {
         directories.push(['blocked', ...args]);
         return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
@@ -167,7 +172,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, deliveryChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
-    requestsChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel, initializeChannel]);
+    requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -190,6 +195,7 @@ function fixture(read = async () => page, mayReply = () => true) {
     delivery: (...args) => Promise.resolve().then(() => handlers.get(deliveryChannel)(event, ...args)),
     contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
     requests: (...args) => Promise.resolve().then(() => handlers.get(requestsChannel)(event, ...args)),
+    resolveRequest: (...args) => Promise.resolve().then(() => handlers.get(resolveRequestChannel)(event, ...args)),
     blocked: (...args) => Promise.resolve().then(() => handlers.get(blockedChannel)(event, ...args)),
     getRelationship: (...args) => Promise.resolve().then(() => handlers.get(relationshipGetChannel)(event, ...args)),
     changeRelationship: (...args) => Promise.resolve().then(() => handlers.get(relationshipChangeChannel)(event, ...args)),
@@ -356,13 +362,16 @@ test('storage setup accepts no renderer parameters and fences a revoked reply', 
 });
 
 test('directory IPC separates contacts from requests and shares the protected reply gate', async () => {
-  const { contacts, requests, directories, checks } = fixture(async () => page, () => false);
+  const { contacts, requests, resolveRequest, directories, checks } = fixture(async () => page, () => false);
   const input = { cursor: null };
   assert.deepEqual(await contacts(input, request), { status: 'invalid-request' });
   assert.deepEqual(await contacts(input), { status: 'locked' });
   assert.deepEqual(await requests(input), { status: 'locked' });
-  assert.deepEqual(directories, [['friends', input], ['requests', input]]);
-  assert.deepEqual(checks, [true, true, true, true, true]);
+  const decision = { peerId: request.peerId, token: 'a'.repeat(32), kind: 'accept' };
+  assert.deepEqual(await resolveRequest(decision, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await resolveRequest(decision), { status: 'locked' });
+  assert.deepEqual(directories, [['friends', input], ['requests', input], ['resolve-request', decision]]);
+  assert.deepEqual(checks, Array(8).fill(true));
 });
 
 test('confirmed conversation IPC fences open and resume replies and rejects extra parameters', async () => {

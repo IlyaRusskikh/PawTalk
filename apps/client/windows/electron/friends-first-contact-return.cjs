@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
@@ -97,4 +98,9 @@ async function loadFirstContactReturn({ storage, nowMs, ...scope }) {
   return storage.transaction(tx => readFirstContactReturnFromTransaction(tx, scope, nowMs));
 }
 
-module.exports = { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction, loadFirstContactReturn };
+function firstContactReturnBinding(locator) {
+  return createHash('sha256').update(JSON.stringify(locator)).digest('hex');
+}
+
+module.exports = { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction,
+  loadFirstContactReturn, firstContactReturnBinding };

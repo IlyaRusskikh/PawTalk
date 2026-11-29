@@ -1,10 +1,14 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 
 const namespace = 'friends-proof-outbox';
+const relayAcceptedNamespace = 'friends-resolution-accepted';
+const maxResolutionPeersPerPage = 8;
+const maxResolutionReadsPerPage = 12;
 const maxCiphertextBytes = 256 * 1024;
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -170,4 +174,73 @@ async function readOutgoingFriendPacket(args) {
   return args.storage.transaction(tx => readOutgoingFriendPacketFromTransaction(tx, args));
 }
 
-module.exports = { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction };
+function resolutionAcceptanceMarker(record) {
+  return Buffer.from(record.proofDigest + record.routeBinding, 'hex');
+}
+
+async function listPendingFriendResolutions({ storage, localProfileId, localDeviceId, nowMs, cursor = null }) {
+  const resume = cursor && typeof cursor === 'object' ? cursor : null;
+  if (!isId(localProfileId) || !isId(localDeviceId) || !isTime(nowMs) ||
+      (resume ? !isId(resume.peerProfileId) || (resume.afterRequestId !== '' && !isId(resume.afterRequestId))
+        : cursor !== null && !isId(cursor))) {
+    throw new Error('Invalid pending Friends responses scope');
+  }
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  return storage.transaction(async tx => {
+    const before = resume?.peerProfileId ?? cursor ?? '';
+    const preceding = await tx.listFriendsPairPeers(localProfileId, before, maxResolutionPeersPerPage + 1);
+    const peers = resume ? [resume.peerProfileId, ...preceding] : preceding;
+    const items = [];
+    let reads = 0;
+    for (const peerProfileId of peers.slice(0, maxResolutionPeersPerPage)) {
+      const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId);
+      if (!snapshot || snapshot.pair.blocked) continue;
+      let afterRequestId = resume?.peerProfileId === peerProfileId ? resume.afterRequestId : '';
+      for (const { requestId, requestDigest, recipientProfileId, status, expiresAtMs } of snapshot.pair.requests) {
+        if (requestId <= afterRequestId || recipientProfileId !== localProfileId || nowMs >= expiresAtMs ||
+            (status !== 'accepted' && status !== 'declined')) continue;
+        if (reads >= maxResolutionReadsPerPage) {
+          return { items, nextCursor: { peerProfileId, afterRequestId } };
+        }
+        afterRequestId = requestId;
+        reads++;
+        const scope = { localProfileId, peerProfileId, requestId, type: 'resolution' };
+        const key = outboxKey(scope);
+        const record = readRecord(await tx.getState(namespace, key));
+        if (!record?.routeBinding || record.envelopeId !== requestId || record.requestDigest !== requestDigest ||
+            packetDeadline(record, snapshot, scope, nowMs) === null) continue;
+        const accepted = await tx.getState(relayAcceptedNamespace, key);
+        if (accepted !== null) {
+          if (!accepted.equals(resolutionAcceptanceMarker(record))) throw new Error('Invalid Friends response settlement');
+          continue;
+        }
+        const locator = await readFirstContactReturnFromTransaction(tx, {
+          direction: 'incoming', localProfileId, localDeviceId, peerProfileId, requestId,
+        }, nowMs);
+        if (!locator || firstContactReturnBinding(locator) !== record.routeBinding) continue;
+        items.push({ peerProfileId, requestId, expiresAtMs: record.expiresAtMs });
+        break;
+      }
+    }
+    return { items, nextCursor: peers.length > maxResolutionPeersPerPage ? peers[maxResolutionPeersPerPage - 1] : null };
+  });
+}
+
+// Called only after authenticated Relay acceptance of the exact prepared reply.
+async function markFriendResolutionRelayAccepted({ storage, localProfileId, peerProfileId, requestId, routeBinding }) {
+  if (!isId(routeBinding)) throw new Error('Invalid Friends response settlement');
+  const scope = { localProfileId, peerProfileId, requestId, type: 'resolution' };
+  const key = outboxKey(scope);
+  return storage.transaction(async tx => {
+    const record = readRecord(await tx.getState(namespace, key));
+    if (record?.routeBinding !== routeBinding || record.envelopeId !== requestId) return false;
+    const marker = resolutionAcceptanceMarker(record);
+    const existing = await tx.getState(relayAcceptedNamespace, key);
+    if (existing === null) await tx.insertState(relayAcceptedNamespace, key, marker);
+    else if (!existing.equals(marker)) throw new Error('Invalid Friends response settlement');
+    return true;
+  });
+}
+
+module.exports = { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction,
+  listPendingFriendResolutions, markFriendResolutionRelayAccepted };

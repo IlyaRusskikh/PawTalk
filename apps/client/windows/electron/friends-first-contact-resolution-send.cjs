@@ -1,11 +1,12 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
-const { loadFirstContactReturn, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { firstContactReturnBinding, loadFirstContactReturn, readFirstContactReturnFromTransaction } =
+  require('./friends-first-contact-return.cjs');
 const { encodeFirstContactResolutionPacket } = require('./friends-first-contact-resolution-inbox.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { readOutgoingFriendPacketFromTransaction, stageOutgoingFriendProof } = require('./friends-proof-outbox.cjs');
+const { markFriendResolutionRelayAccepted, readOutgoingFriendPacketFromTransaction, stageOutgoingFriendProof } =
+  require('./friends-proof-outbox.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -18,7 +19,7 @@ function locatorScope(local, peerProfileId, requestId) {
 function outboxScope(locator) {
   const { localProfileId, peerProfileId, requestId } = locator;
   return { scope: { localProfileId, peerProfileId, type: 'resolution', requestId }, envelopeId: requestId,
-    routeBinding: createHash('sha256').update(JSON.stringify(locator)).digest('hex') };
+    routeBinding: firstContactReturnBinding(locator) };
 }
 
 // Main calls with a fresh route and peer-device authorization held for the
@@ -112,4 +113,10 @@ async function readStagedFirstContactResolutionFromTransaction(tx, { storage, lo
   return packet ? Object.freeze({ ...packet, locator }) : null;
 }
 
-module.exports = { stageFirstContactResolution, readStagedFirstContactResolution, readStagedFirstContactResolutionFromTransaction };
+function markStagedFirstContactResolutionRelayAccepted({ storage, locator }) {
+  const { scope, routeBinding } = outboxScope(locator);
+  return markFriendResolutionRelayAccepted({ storage, ...scope, routeBinding });
+}
+
+module.exports = { stageFirstContactResolution, readStagedFirstContactResolution,
+  readStagedFirstContactResolutionFromTransaction, markStagedFirstContactResolutionRelayAccepted };

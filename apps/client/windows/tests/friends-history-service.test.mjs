@@ -1108,6 +1108,10 @@ test('incoming request token binds exact pair revision and queues before a separ
   const closeEvents = [];
   setup.store.close = async () => { closeEvents.push('close'); };
   const service = setup.start({ requestActions: {
+    async listPendingResolutions({ store }) {
+      const packet = await store.transaction(tx => tx.getState('fixture-request-resolution', request.requestId));
+      return { items: packet ? [{ peerProfileId: sender.id, requestId: request.requestId }] : [], nextCursor: null };
+    },
     async resolveRequest(input) {
       stageInput = input;
       const { store, peerId, expectedPairRevision, kind } = input;
@@ -1177,6 +1181,7 @@ test('request staging rolls back when foreground is withdrawn before commit', { 
   t.after(() => release.resolve());
   setup.store.close = async () => { closeEvents.push('close'); };
   const service = setup.start({ requestActions: {
+    async listPendingResolutions() { return { items: [], nextCursor: null }; },
     async resolveRequest({ store, signal }) {
       try {
         return await store.transaction(async tx => {

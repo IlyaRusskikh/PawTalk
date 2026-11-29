@@ -7,6 +7,8 @@ import friendsStore from '../electron/friends-pair-store.cjs';
 import friendsIdentity from '../electron/friends-identity.cjs';
 import friendProof from '../electron/friends-proof-service.cjs';
 import friendOutbox from '../electron/friends-proof-outbox.cjs';
+import resolutionWorker from '../electron/friends-resolution-outbox-worker.cjs';
+import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import historyService from '../electron/friends-history-service.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -478,7 +480,8 @@ test('outbound proof commits an exact packet with friendship and crypto state an
   const peer = await signingIdentity();
   const { storage, store } = fixture(t, local);
   const destination = fixture(t, peer);
-  const { stageOutgoingFriendProof, readOutgoingFriendPacket } = friendOutbox;
+  const { stageOutgoingFriendProof, readOutgoingFriendPacket, listPendingFriendResolutions,
+    markFriendResolutionRelayAccepted } = friendOutbox;
   const { processPrivateFriendProof } = friendProof;
   const id = character => character.repeat(64);
   const { proof, status } = await local.signer.issuePrivateFriendRequest({
@@ -538,12 +541,29 @@ test('outbound proof commits an exact packet with friendship and crypto state an
   { status: 'pending' });
   const snapshot = await destination.store.readPair(peer.id, local.id);
   const request = snapshot.pair.requests[0];
+  const declinedHistory = Array.from({ length: 14 }, (_, index) => ({ ...request,
+    requestId: (index + 1).toString(16).padStart(64, '0'), status: 'declined', issuedAtMs: now - 1,
+  }));
+  assert(await destination.store.compareAndSetPair(peer.id, local.id, snapshot, { ...snapshot, pair: {
+    ...snapshot.pair, revision: snapshot.pair.revision + 1, requests: [...declinedHistory, request],
+  } }));
   const { proof: resolution, status: signed } = await peer.signer.issuePrivateFriendResolution({
     expectedProfileId: peer.id, request, kind: 'accept', issuedAtMs: now + 3,
   });
   assert.equal(signed, 'issued-resolution');
+  const localDeviceId = id('4');
+  const returnScope = { localProfileId: peer.id, peerProfileId: local.id, localDeviceId,
+    direction: 'incoming', requestId: request.requestId };
+  const { saveFirstContactReturnFromTransaction, loadFirstContactReturn, firstContactReturnBinding } = firstContactReturn;
+  await destination.storage.transaction(tx => saveFirstContactReturnFromTransaction(tx, {
+    ...returnScope, peerDeviceId: id('5'), requestDigest: request.requestDigest, expiresAtMs: request.expiresAtMs,
+    peerRoot: local.root, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'),
+    route: { relayId: id('6'), generationId: id('7'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('8') },
+  }));
+  const locator = await loadFirstContactReturn({ storage: destination.storage, ...returnScope, nowMs: now + 4 });
+  const routeBinding = firstContactReturnBinding(locator);
   const resolutionArgs = {
-    ...args, storage: destination.storage, envelopeId: id('d'), expectedPairRevision: 1,
+    ...args, storage: destination.storage, envelopeId: request.requestId, routeBinding, expectedPairRevision: snapshot.pair.revision + 1,
     now: () => now + 4, sealPacket: async () => Buffer.alloc(80, 0x99),
     input: { ...destinationContext, type: 'resolution', proof: resolution, authorizePending: offered =>
       offered.requestId === request.requestId && offered.requestDigest === request.requestDigest },
@@ -551,7 +571,50 @@ test('outbound proof commits an exact packet with friendship and crypto state an
   assert.deepEqual(await stageOutgoingFriendProof({ ...resolutionArgs,
     input: { ...resolutionArgs.input, authorizePending: () => false } }), { status: 'pending-admission-required' });
   assert.equal((await destination.store.readPair(peer.id, local.id)).pair.friendSinceMs, null);
-  assert.deepEqual(await stageOutgoingFriendProof(resolutionArgs), { status: 'staged', envelopeId: id('d') });
+  assert.deepEqual(await stageOutgoingFriendProof(resolutionArgs), { status: 'staged', envelopeId: request.requestId });
+  const resume = { storage: destination.storage, localProfileId: peer.id, localDeviceId, nowMs: now + 5 };
+  const pending = { peerProfileId: local.id, requestId: request.requestId, expiresAtMs: request.expiresAtMs };
+  const firstPage = await listPendingFriendResolutions(resume);
+  assert.deepEqual(firstPage, { items: [], nextCursor: { peerProfileId: local.id, afterRequestId: declinedHistory[11].requestId } });
+  const lastPage = () => listPendingFriendResolutions({ ...resume, cursor: firstPage.nextCursor });
+  assert.deepEqual(await lastPage(), { items: [pending], nextCursor: null });
+  assert.deepEqual(await listPendingFriendResolutions({ ...resume, nowMs: request.expiresAtMs }), { items: [], nextCursor: null });
+  assert.deepEqual(await listPendingFriendResolutions({ ...resume, cursor: local.id }), { items: [], nextCursor: null });
+  assert.deepEqual((await listPendingFriendResolutions({ ...resume, cursor: firstPage.nextCursor, localDeviceId: id('9') })).items, []);
+  const settlement = { ...resume, peerProfileId: local.id, requestId: request.requestId, routeBinding };
+  assert.equal(await markFriendResolutionRelayAccepted({ ...settlement, routeBinding: id('5') }), false);
+  assert.deepEqual((await lastPage()).items, [pending]);
+  const controller = new AbortController();
+  const submissions = [];
+  const { drainFriendResolutions } = resolutionWorker;
+  const worker = {
+    store: destination.storage, profileId: peer.id, signal: controller.signal,
+    requireCurrent: () => !controller.signal.aborted, consumeWake: () => false,
+    listPendingResolutions: ({ cursor }) => listPendingFriendResolutions({ ...resume, cursor }),
+    async submitResolution({ peerId, requestId, store: workerStore }) {
+      const exact = await readOutgoingFriendPacket({ storage: workerStore,
+        scope: { peerProfileId: peerId, requestId, localProfileId: peer.id, type: 'resolution' },
+        envelopeId: requestId, routeBinding, now: () => now + 5 });
+      submissions.push(exact);
+      assert.equal(await markFriendResolutionRelayAccepted(settlement), true);
+      return { status: 'relay-accepted' };
+    },
+  };
+  const timer = setTimeout(() => controller.abort(), 1000);
+  try {
+    await drainFriendResolutions({ ...worker, pageDelayMs: 1 });
+    await drainFriendResolutions({ ...worker, pageDelayMs: 1 });
+  } finally {
+    clearTimeout(timer);
+  }
+  assert.deepEqual(submissions, [{ envelopeId: request.requestId, ciphertext: Buffer.alloc(80, 0x99),
+    expiresAtMs: request.expiresAtMs }]);
+  assert.equal(await markFriendResolutionRelayAccepted(settlement), true);
+  assert.deepEqual(await lastPage(), { items: [], nextCursor: null });
+  assert.deepEqual(await readOutgoingFriendPacket({ storage: destination.storage,
+    scope: { ...pending, localProfileId: peer.id, type: 'resolution' }, envelopeId: request.requestId,
+    routeBinding, now: () => now + 5 }), { envelopeId: request.requestId,
+    ciphertext: Buffer.alloc(80, 0x99), expiresAtMs: request.expiresAtMs });
   assert.deepEqual(await processPrivateFriendProof({ ...context, store, actorProfileId: peer.id, type: 'resolution',
     proof: resolution, authorizePending: () => true, nowMs: now + 5 }), { status: 'friends' });
   assert.equal((await store.readPair(local.id, peer.id)).pair.friendSinceMs, now + 5);

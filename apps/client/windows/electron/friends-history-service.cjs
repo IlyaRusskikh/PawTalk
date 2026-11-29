@@ -2,6 +2,7 @@
 
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
+const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 
 const { createHash, randomBytes } = require('node:crypto');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
@@ -542,13 +543,28 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return job.task;
   }
 
-  function submitRequestResolution(lease, epoch, peerId, requestId) {
-    // The staged response leaves the renderer's action scope. Its transport
-    // uses the current profile and compares the sealed packet in the writer.
-    void runRequestJob(lease, epoch, async scope => {
+  function wakeRequestOutbox(lease, epoch) {
+    const provider = messaging?.requestActions;
+    if (!provider || !allowed(epoch) || current !== lease) return;
+    const lifecycle = lease.requestOutbox ??= { pending: false };
+    lifecycle.pending = true;
+    if (lifecycle.running) return;
+    lifecycle.running = runRequestJob(lease, epoch, async scope => {
+      // Publish only after the sealed response has committed and IPC may return.
       await new Promise(resolve => setImmediate(resolve));
-      if (scope.requireCurrent()) await messaging.requestActions.submitResolution({ ...scope, peerId, requestId });
-    }).catch(() => {});
+      await drainFriendResolutions({ ...scope,
+        listPendingResolutions: input => provider.listPendingResolutions(input),
+        submitResolution: input => provider.submitResolution(input),
+        consumeWake() {
+          const pending = lifecycle.pending;
+          lifecycle.pending = false;
+          return pending;
+        },
+      });
+    }).catch(() => {}).finally(() => {
+      lifecycle.running = undefined;
+      if (lifecycle.pending) wakeRequestOutbox(lease, epoch);
+    });
   }
 
   async function resolveRequest(lease, request, epoch) {
@@ -584,7 +600,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
       if (result?.status === 'queued') {
         invalidateRelationship(peerId);
-        if (allowed(epoch) && current === lease) submitRequestResolution(lease, epoch, peerId, requestId);
+        wakeRequestOutbox(lease, epoch);
         return { status: 'queued' };
       }
       if (result?.status === 'none') {
@@ -983,6 +999,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
       }
       startOutbox(current, epoch);
+      if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
       if (operation === 'outbox-resume') return { status: 'ready' };
       if (operation === 'badge-store') {
         return request.canRead() ? { status: 'badge-store', lease: current } : { status: 'locked' };
@@ -1211,7 +1228,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function resumeOutbox() {
-    if (!messaging?.outbox) return;
+    if (!messaging?.outbox && !messaging?.requestActions) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');
