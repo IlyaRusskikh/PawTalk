@@ -1,0 +1,98 @@
+'use strict';
+
+const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
+const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
+const { stageFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
+const { createFirstContactResolutionTransport } = require('./friends-first-contact-resolution-transport.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+
+const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const isTime = value => Number.isSafeInteger(value) && value > 0;
+
+function scopedRequest(input) {
+  return input && [input.profileId, input.peerId, input.requestId].every(isId) && input.profileId !== input.peerId &&
+    typeof input.store?.transaction === 'function' && typeof input.requireCurrent === 'function' &&
+    typeof input.signal?.aborted === 'boolean';
+}
+
+// Main supplies a verified local device and a current reverse route lease. The
+// protected return record only selects that route. It cannot authorize use.
+function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, acquireRoute, policy, maximumRequests,
+  now = Date.now }) {
+  if (!api || ![getLocalIdentity, issueResolution, acquireRoute, now].every(callback => typeof callback === 'function')) {
+    throw new TypeError('Invalid Friends request action provider');
+  }
+
+  async function run(input, action) {
+    if (!scopedRequest(input)) return { status: 'invalid-request' };
+    const { store, profileId, peerId, requestId, signal, requireCurrent } = input;
+    const live = () => !signal.aborted && requireCurrent() === true;
+    if (!live()) return { status: 'locked' };
+    const identity = await getLocalIdentity(profileId, signal);
+    if (!live()) return { status: 'locked' };
+    if (identity?.local?.profileId !== profileId || !isId(identity.local.deviceId) ||
+        friendsProfileIdForRoot(identity.localRoot) !== profileId) return { status: 'unavailable' };
+    const { local, localRoot } = identity;
+    const at = now();
+    if (!isTime(at)) return { status: 'unavailable' };
+    const locator = await loadFirstContactReturn({ storage: store, localProfileId: profileId,
+      localDeviceId: local.deviceId, direction: 'incoming', peerProfileId: peerId, requestId, nowMs: at });
+    if (!live()) return { status: 'locked' };
+    if (!locator) return { status: 'unavailable' };
+
+    const route = await acquireRoute(locator, signal);
+    if (!live()) return { status: 'locked' };
+    if (!route || !isTime(route.expiresAtMs) || typeof route.requireCurrent !== 'function' ||
+        typeof route.withCurrent !== 'function') return { status: 'unavailable' };
+
+    const expectedLocator = JSON.stringify(locator);
+    const current = candidate => {
+      if (!live() || JSON.stringify(candidate) !== expectedLocator || now() >= route.expiresAtMs ||
+          route.requireCurrent(locator) !== true) return false;
+      try {
+        const authenticated = readAuthenticatedFriendResolutionRoute(route.mailbox, local, 'send');
+        const { origin, relayId, generationId, tlsFingerprint } = locator.route;
+        return authenticated.origin === origin && authenticated.relayId === relayId &&
+          authenticated.generationId === generationId && authenticated.tlsFingerprint === tlsFingerprint;
+      } catch (error) {
+        if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
+        return false;
+      }
+    };
+    const withCurrent = (candidate, work) => {
+      if (!current(candidate)) return null;
+      return route.withCurrent(locator, () => current(candidate) ? work() : null);
+    };
+    if (!current(locator)) return { status: 'unavailable' };
+
+    const authorizePending = request => request.requestId === requestId &&
+      request.requestDigest === locator.requestDigest && request.senderProfileId === peerId &&
+      request.recipientProfileId === profileId && request.expiresAtMs > now();
+    return action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
+      now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
+      peerProfileId: peerId, requestId, signal });
+  }
+
+  async function resolveRequest(input) {
+    const { expectedPairRevision, kind } = input ?? {};
+    if ((!isTime(expectedPairRevision)) || (kind !== 'accept' && kind !== 'decline')) return { status: 'invalid-request' };
+    return run(input, async ({ locator, withCurrent, ...context }) => {
+      const staged = await withCurrent(locator, () =>
+        stageFirstContactResolution({ ...context, expectedPairRevision, kind, issueResolution }));
+      if (staged?.status === 'staged' || staged?.status === 'already-staged') return { status: 'queued' };
+      if (staged?.status === 'storage-conflict' || staged?.status === 'request-unavailable') return { status: 'none' };
+      return { status: 'unavailable' };
+    });
+  }
+
+  // Sending after staging requires a separate current lease. No old renderer
+  // confirmation or pending-pair revision authorizes the transport.
+  function submitResolution(input) {
+    return run(input, ({ peerProfileId, requestId, signal, ...context }) =>
+      createFirstContactResolutionTransport(context).submit({ peerProfileId, requestId, signal }));
+  }
+
+  return Object.freeze({ resolveRequest, submitResolution });
+}
+
+module.exports = { createFriendsRequestActions };
