@@ -1,0 +1,104 @@
+'use strict';
+
+const { randomInt } = require('node:crypto');
+const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
+const { processRelayOutboxPage } = require('./dm-relay-delivery.cjs');
+
+const idPattern = /^[a-f0-9]{64}$/;
+const maxAccepted = 128;
+
+// One worker belongs to a local trusted device and its currently available
+// route scope. Recreate it on profile, device or route authority replacement.
+function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now = Date.now,
+  processPage = processRelayOutboxPage, pageDelayMs = 100, retryDelayMs = 5000, maxDelayMs = 30000 }) {
+  if (typeof storage?.transaction !== 'function' || typeof resolveRoute !== 'function' || typeof mayProceed !== 'function' ||
+      typeof processPage !== 'function' || typeof now !== 'function' ||
+      ![local?.profileId, local?.deviceId].every(id => typeof id === 'string' && idPattern.test(id)) ||
+      ![pageDelayMs, retryDelayMs, maxDelayMs].every(delay => Number.isSafeInteger(delay) && delay > 0 && delay <= 30000) ||
+      maxDelayMs < retryDelayMs) throw new TypeError('Invalid Relay outbox worker scope');
+
+  const device = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId });
+  const accepted = new Map();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const live = () => !signal.aborted && mayProceed() === true;
+  const key = ({ recipientProfileId, recipientDeviceId, envelopeId }) => recipientProfileId + recipientDeviceId + envelopeId;
+  let running;
+  let timer;
+  let wakePending = false;
+  let cursor = null;
+  let retry = false;
+  let failures = 0;
+
+  function schedule(delay) {
+    if (!live() || timer !== undefined) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!live()) return;
+      running = Promise.resolve().then(runPage);
+    }, delay);
+  }
+
+  function onAccepted(address, expiresAtMs) {
+    accepted.set(key(address), expiresAtMs);
+    if (accepted.size > maxAccepted) accepted.delete(accepted.keys().next().value);
+  }
+
+  async function runPage() {
+    let delay = null;
+    if (cursor === null) wakePending = false;
+    try {
+      const time = now();
+      for (const [address, expiresAtMs] of accepted) if (expiresAtMs <= time) accepted.delete(address);
+      const page = await processPage({ storage, local: device, cursor, resolveRoute, now, signal, mayProceed: live,
+        shouldAttempt: address => !accepted.has(key(address)), onAccepted });
+      retry ||= page.deferred > 0 || page.failed > 0;
+      cursor = page.nextCursor;
+      if (cursor !== null) delay = pageDelayMs;
+    } catch {
+      cursor = null;
+      retry = true;
+    } finally {
+      running = undefined;
+      if (signal.aborted) accepted.clear();
+    }
+    if (!live()) return;
+    if (cursor === null) {
+      if (retry) {
+        const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5,
+          baseDelayMs: retryDelayMs, maxDelayMs, nowMs: 0, expiresAtMs: maxDelayMs + 1,
+          random: randomInt(1_000_000) / 1_000_000, retryable: true });
+        delay = plan.state === 'scheduled' ? plan.delayMs : maxDelayMs;
+        failures = Math.min(4, failures + 1);
+      } else {
+        failures = 0;
+        if (wakePending) delay = pageDelayMs;
+      }
+      retry = false;
+    }
+    if (delay !== null) schedule(delay);
+  }
+
+  function wake() {
+    if (!live()) return;
+    if (running || timer !== undefined) {
+      // A new staged row may sort before the cursor of the current pass.
+      wakePending = true;
+      return;
+    }
+    schedule(0);
+  }
+
+  async function stop() {
+    controller.abort();
+    clearTimeout(timer);
+    timer = undefined;
+    await running;
+    accepted.clear();
+  }
+
+  wake();
+  return Object.freeze({ wake, stop });
+}
+
+module.exports = { createRelayOutboxWorker };

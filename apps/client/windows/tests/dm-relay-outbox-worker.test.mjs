@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import outboxWorker from '../electron/dm-relay-outbox-worker.cjs';
+
+const { createRelayOutboxWorker } = outboxWorker;
+const local = { profileId: 'a'.repeat(64), deviceId: 'b'.repeat(64) };
+const target = { recipientProfileId: 'c'.repeat(64), recipientDeviceId: 'd'.repeat(64), envelopeId: 'e'.repeat(64) };
+const finished = { deferred: 0, failed: 0, nextCursor: null };
+
+function fixture(t, processPage, overrides = {}) {
+  const worker = createRelayOutboxWorker({ storage: { transaction() {} }, local, resolveRoute: async () => null,
+    mayProceed: () => true, now: () => 1000, processPage, pageDelayMs: 1, retryDelayMs: 10, maxDelayMs: 20, ...overrides });
+  t.after(() => worker.stop());
+  return worker;
+}
+
+async function until(ready) {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    if (ready()) return;
+    await delay(4);
+  }
+  assert.fail('The Relay outbox worker did not reach the expected state');
+}
+
+test('drains bounded pages and checks for newly staged rows before a previously visited cursor', async t => {
+  const cursors = [];
+  const first = Promise.withResolvers();
+  const worker = fixture(t, async ({ cursor }) => {
+    cursors.push(cursor);
+    if (cursors.length === 1) {
+      await first.promise;
+      return { ...finished, nextCursor: 'second' };
+    }
+    return finished;
+  });
+  try {
+    await until(() => cursors.length === 1);
+    worker.wake();
+  } finally {
+    first.resolve();
+  }
+  await until(() => cursors.length === 3);
+  await delay(20);
+  assert.deepEqual(cursors, [null, 'second', null]);
+});
+
+test('backs off blocked work and leaves an accepted packet to the receipt path within the same route scope', async t => {
+  let calls = 0;
+  let submissions = 0;
+  const worker = fixture(t, async ({ shouldAttempt, onAccepted }) => {
+    calls++;
+    if (!shouldAttempt(target)) return finished;
+    submissions++;
+    if (submissions === 1) return { ...finished, deferred: 1 };
+    onAccepted(target, 4000);
+    return finished;
+  });
+  await until(() => submissions === 2);
+  worker.wake();
+  await until(() => calls === 3);
+  await delay(24);
+  assert.equal(calls, 3);
+  assert.equal(submissions, 2);
+});
+
+test('revocation aborts the active run and ignores its late cursor', async t => {
+  const released = Promise.withResolvers();
+  const passes = [];
+  const worker = fixture(t, async input => {
+    passes.push(input);
+    await released.promise;
+    return { ...finished, nextCursor: 'old' };
+  });
+  let stopping;
+  try {
+    await until(() => passes.length === 1);
+    stopping = worker.stop();
+    assert.equal(passes[0].signal.aborted, true);
+    assert.equal(passes[0].mayProceed(), false);
+  } finally {
+    released.resolve();
+  }
+  await stopping;
+  worker.wake();
+  await delay(20);
+  assert.equal(passes.length, 1);
+});

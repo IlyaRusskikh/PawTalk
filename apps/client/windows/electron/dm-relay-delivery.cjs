@@ -62,7 +62,8 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
   }
 }
 
-async function processRelayOutboxPage({ storage, local, cursor = null, resolveRoute, signal, mayProceed, now = Date.now }) {
+async function processRelayOutboxPage({ storage, local, cursor = null, resolveRoute, signal, mayProceed,
+  shouldAttempt = () => true, onAccepted, now = Date.now }) {
   if (typeof resolveRoute !== 'function' || typeof mayProceed !== 'function') {
     throw new TypeError('Trusted DM outbox route authority is required');
   }
@@ -75,8 +76,9 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
     senderProfileId: local.profileId, senderDeviceId: local.deviceId });
   checkCurrent();
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor };
-  for (const { address } of items) {
+  for (const { address, expiresAtMs } of items) {
     try {
+      if (!shouldAttempt(address)) continue;
       const route = await resolveRoute({ ...address }, signal);
       checkCurrent();
       if (!route) {
@@ -87,8 +89,10 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
         withCurrent: callback => route.withCurrent(callback),
         requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, now });
       checkCurrent();
-      if (result.status === 'relay-accepted') summary.accepted++;
-      else if (result.status === 'delivered') summary.delivered++;
+      if (result.status === 'relay-accepted') {
+        summary.accepted++;
+        onAccepted?.(address, expiresAtMs);
+      } else if (result.status === 'delivered') summary.delivered++;
       else summary.deferred++;
     } catch {
       checkCurrent();
