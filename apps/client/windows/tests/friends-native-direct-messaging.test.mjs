@@ -23,7 +23,7 @@ test('a dedicated inbox mailbox closes without lookup handoff if the saved offer
   let raw = null;
   const storage = { transaction: work => work({
     readInboxActivityHead() {},
-    getState() { return raw && Buffer.from(raw); },
+    getState(namespace) { return namespace === 'friends-consent-revocations' && raw ? Buffer.from(raw) : null; },
     putState(_namespace, _key, data) { raw = Buffer.from(data); },
   }) };
   assert.equal(await storage.transaction(tx => trackFriendsConsentFromTransaction(tx, { localProfileId, job,

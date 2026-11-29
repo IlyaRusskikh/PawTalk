@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
+const { consumeSiblingIntentFromTransaction } = require('./friends-sibling-consent-intent-store.cjs');
 
 const namespace = 'friends-consent-revocations';
 const maxEntries = 128;
@@ -230,10 +231,13 @@ async function readFriendsDirectRouteFromTransaction(tx, { localProfileId, diges
   return canReadDirect(entry, nowMs) ? directItem(entry, nowMs) : null;
 }
 
-async function listFriendsDirectRoutes({ storage, localProfileId, nowMs }) {
+async function listFriendsDirectRoutesFromTransaction(tx, { localProfileId, nowMs }) {
   checkScope(localProfileId, nowMs);
-  return storage.transaction(async tx => (await readEntries(tx, localProfileId))
-    .filter(entry => canReadDirect(entry, nowMs)).map(entry => directItem(entry, nowMs)));
+  return (await readEntries(tx, localProfileId)).filter(entry => canReadDirect(entry, nowMs)).map(entry => directItem(entry, nowMs));
+}
+
+async function listFriendsDirectRoutes({ storage, ...scope }) {
+  return storage.transaction(tx => listFriendsDirectRoutesFromTransaction(tx, scope));
 }
 
 async function noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding, sendRevision,
@@ -249,10 +253,12 @@ async function noteFriendsDirectRouteFromTransaction(tx, { localProfileId, diges
   if (previous) {
     if (previous.sendRevision !== sendRevision || previous.receiveRevision !== receiveRevision ||
         expiresAtMs > previous.expiresAtMs) return false;
-    if (observedAtMs === previous.observedAtMs && expiresAtMs === previous.expiresAtMs) return true;
   }
-  entry.active = active;
-  await writeEntries(tx, localProfileId, entries);
+  if (!previous || observedAtMs !== previous.observedAtMs || expiresAtMs !== previous.expiresAtMs) {
+    entry.active = active;
+    await writeEntries(tx, localProfileId, entries);
+  }
+  await consumeSiblingIntentFromTransaction(tx, entry, active);
   return true;
 }
 
@@ -271,5 +277,5 @@ async function retireFriendsDirectRouteFromTransaction(tx, { localProfileId, dig
 
 module.exports = { acceptedConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
   listFriendsConsentRevocations, readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction,
-  noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
+  noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes, listFriendsDirectRoutesFromTransaction,
   retireFriendsDirectRouteFromTransaction };

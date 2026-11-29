@@ -7,6 +7,7 @@ const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbo
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
 const { createNativeFriendsInteractiveOutbox } = require('./friends-native-interactive-outbox.cjs');
+const { reconcileSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -20,6 +21,8 @@ function matchesTextAuthority({ grantId, grantRevision, localRosterHead, peerRos
   return peerRosterHead === roster.rosterHead && grantId === roster.authority.grantId &&
     grantRevision === roster.authority.grantRevision && localRosterHead === roster.authority.localRosterHead;
 }
+
+class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
@@ -246,7 +249,22 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   async function withTextRecipients(input, work) {
     return consent.withTextRoster(input, async roster => {
       const candidates = matchingTextEntries(roster, input.profileId, input.peerId);
-      if (!candidates.length || candidates.length !== roster.deviceIds.length) return null;
+      if (!candidates.length || candidates.length !== roster.deviceIds.length) {
+        if (roster.deviceIds.length > 1) {
+          // A strict send can discover missing exact device consent. Record
+          // only the pending work, with no encryption or delivery handoff.
+          try {
+            await input.storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, {
+              localProfileId: input.profileId, peerProfileId: input.peerId, roster, nowMs: clock(),
+            }), () => {
+              if (!roster.requireCurrent()) throw new SiblingIntentAuthorityLost();
+            });
+          } catch (error) {
+            if (!(error instanceof SiblingIntentAuthorityLost)) throw error;
+          }
+        }
+        return null;
+      }
       const targets = Object.freeze(candidates.map(({ snapshot, record }) => Object.freeze({
         peerDeviceId: snapshot.context.peerDeviceId, pin: record.direct.pin,
         routeBinding: Object.freeze({ digest: record.digest,

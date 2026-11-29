@@ -517,6 +517,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         if (historyRecovery) {
           const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
           const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+          const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
           const strictConsent = createConsent(sender);
           const strict = createNativeFriendsDirectMessaging({ api, devices: sender.devices, consent: strictConsent,
             textTTL: 30_000, clock, requireCompleteTextRoster: true });
@@ -547,6 +548,16 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
           const queued = await listStagedOutgoingDMText({ storage: sender.storage, senderProfileId: sender.local.profileId,
             senderDeviceId: sender.local.deviceId, nowMs: clock() });
           assert.deepEqual(queued.items, [], 'the strict target set may not queue a single partial copy');
+          const readPending = () => strictConsent.withTextRoster({ ...pairScope, storage: sender.storage }, roster =>
+            sender.storage.transaction(tx => readPendingSiblingConsentIntentsFromTransaction(tx, {
+              localProfileId: targetScope.profileId, peerProfileId: targetScope.peerId, roster, nowMs: clock(),
+            })));
+          const pendingSibling = await readPending();
+          assert.equal(pendingSibling.length, 1);
+          assert.equal(pendingSibling[0].kind, 'existing-friend-device');
+          assert.notEqual(pendingSibling[0].peerDeviceId, recipient.local.deviceId);
+          assert.ok(pendingSibling[0].scope.deviceIds.includes(pendingSibling[0].peerDeviceId));
+          assert.match(pendingSibling[0].operationId, /^[0-9a-f]{64}$/);
           settledResolution = await resolutionState();
           assert.equal(settledResolution?.acknowledged, true);
           const initial = new Map(observations);
@@ -562,6 +573,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
           observations.clear();
           sender.storage = sender.open('open');
           recipient.storage = recipient.open('open');
+          assert.deepEqual(await readPending(), pendingSibling, 'the pending sibling intent must survive an exact protected reopen');
           assert.equal(await loadFirstContactReturn({ ...locator, storage: sender.storage, nowMs: clock() }), null);
           senderHistory = createHistory(sender, observeSenderActions);
           recipientHistory = createHistory(recipient, createActions(recipient));

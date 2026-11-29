@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
 
 const relayDirectConsentOfferTable = "relay_direct_consent_offers"
+const relayDirectSiblingOfferPrefix = "sibling:"
 
 const relayDirectConsentOfferSchema = `CREATE TABLE IF NOT EXISTS main.relay_direct_consent_offers (
 	relay_id TEXT NOT NULL, generation_id TEXT NOT NULL,
@@ -32,7 +34,7 @@ type relayDirectConsentOffer struct {
 func (offer relayDirectConsentOffer) valid() bool {
 	terms, key := offer.Terms, offer.Key
 	route := terms.route
-	return terms.pair().valid() && validHexID(key.RequestID, 64) &&
+	return terms.pair().valid() && validRelayStoredConsentOfferID(key.RequestID) &&
 		(key.RequesterID == route.First.Device.ProfileID || key.RequesterID == route.Second.Device.ProfileID) &&
 		len(route.First.GrantID) > 0 && len(route.First.GrantID) <= 128 && validHexID(route.First.RosterHead, 64) &&
 		len(route.Second.GrantID) > 0 && len(route.Second.GrantID) <= 128 && validHexID(route.Second.RosterHead, 64) &&
@@ -47,11 +49,21 @@ func (offer relayDirectConsentOffer) valid() bool {
 const relayDirectConsentOfferCurrentScope = `EXISTS (SELECT 1 FROM main.relay_server_authority
 	WHERE id=1 AND relay_id=? AND generation_id=?)`
 
+func validRelayStoredConsentOfferID(id string) bool {
+	return validHexID(id, 64) || strings.HasPrefix(id, relayDirectSiblingOfferPrefix) &&
+		validHexID(strings.TrimPrefix(id, relayDirectSiblingOfferPrefix), 64)
+}
+
 func loadRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
 	key relaypolicy.FriendRequestInboxKey) (relayDirectConsentOffer, error) {
 	if !validHexID(key.RequesterID, 64) || !validHexID(key.RequestID, 64) {
 		return relayDirectConsentOffer{}, errRelayDirectRouteDenied
 	}
+	return loadRelayStoredConsentOffer(ctx, tx, scope, key)
+}
+
+func loadRelayStoredConsentOffer(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
+	key relaypolicy.FriendRequestInboxKey) (relayDirectConsentOffer, error) {
 	return readRelayDirectConsentOffer(ctx, tx, scope, `requester_id=? AND request_id=?`, key.RequesterID, key.RequestID)
 }
 
@@ -117,7 +129,7 @@ func storeRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, key relaypoli
 	if !current {
 		return false, errRelayDirectRouteDenied
 	}
-	previous, err := loadRelayDirectConsentOffer(ctx, tx, scope, key)
+	previous, err := loadRelayStoredConsentOffer(ctx, tx, scope, key)
 	replacing := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
@@ -130,7 +142,8 @@ func storeRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, key relaypoli
 	}
 	if replacing {
 		old, oldRoute := previous.Terms, previous.Terms.route
-		if old.challengeExpires > nowMS || old.challenge == terms.challenge || previous.Digest == digest ||
+		if strings.HasPrefix(key.RequestID, relayDirectSiblingOfferPrefix) ||
+			old.challengeExpires > nowMS || old.challenge == terms.challenge || previous.Digest == digest ||
 			old.fence != terms.fence || oldRoute.First != route.First || oldRoute.Second != route.Second ||
 			oldRoute.ExpectedRevisions != route.ExpectedRevisions {
 			return false, errRelayDirectRouteDenied

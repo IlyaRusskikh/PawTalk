@@ -6,12 +6,14 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import revocations from '../electron/friends-consent-revocations.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 
 const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
   readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
   retireFriendsDirectRouteFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
+const { readPendingSiblingConsentIntentsFromTransaction, reconcileSiblingConsentIntentsFromTransaction } = acceptedConsent;
 const id = number => number.toString(16).padStart(64, '0');
 const localProfileId = id(1);
 const localDeviceId = id(2);
@@ -20,6 +22,97 @@ const peerDeviceId = id(4);
 const route = { origin: 'https://relay.pawtalk.net', relayId: id(5), generationId: id(6), tlsFingerprint: id(7) };
 const nowMs = 1_800_000_000_000;
 const namespace = 'friends-consent-revocations';
+
+function siblingFixture() {
+  const sibling = id(10);
+  const route = { relayId: id(5), generationId: id(6), origin: 'https://relay.pawtalk.net', tlsFingerprint: id(7) };
+  const scope = { localProfileId, peerProfileId, nowMs, roster: {
+    localDeviceId, route, deviceIds: [peerDeviceId, sibling], rosterHead: id(11), expiresAtMs: nowMs + 30_000,
+    authority: { grantId: 'test-grant', grantRevision: 2, localRosterHead: id(12), peerRosterHead: id(11) },
+    pairRevision: 3, friendSinceMs: nowMs - 1000, selectionRevision: 4,
+    requireCurrent: () => true, async verifyPair() { return true; },
+  } };
+  return { scope, sibling };
+}
+
+async function activeSiblingFixtureConsent(storage, scope, deviceId, { guard, digest = id(24) } = {}) {
+  const { roster } = scope;
+  const job = { peerProfileId, localDeviceId, peerDeviceId: deviceId, requestId: id(20), requestDigest: id(21), acceptanceDigest: id(22),
+    returnBinding: id(23), pairRevision: roster.pairRevision, friendSinceMs: roster.friendSinceMs,
+    expiresAtMs: scope.nowMs + 20_000, direction: 'outgoing', route: roster.route, selectionRevision: roster.selectionRevision };
+  const binding = acceptedConsentBinding(localProfileId, job);
+  await storage.transaction(async tx => {
+    assert.equal(await trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest, routeExpiresAtMs: job.expiresAtMs,
+      nowMs: scope.nowMs, direct: { context: { localProfileId, ...job }, binding, authority: roster.authority,
+        pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32)]).toString('base64url') } }), true);
+    assert.equal(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding,
+      observedAtMs: scope.nowMs, expiresAtMs: job.expiresAtMs, sendRevision: 5, receiveRevision: 6 }), true);
+  }, guard);
+}
+
+test('sibling consent intent retains one stable operation across reopen under the exact current scope', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-sibling-consent-'));
+  const path = join(directory, 'consent.sqlite');
+  let storage = openSQLite(path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const { sibling, scope } = siblingFixture();
+  const reconcile = input => storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, input));
+  const pending = input => storage.transaction(tx => readPendingSiblingConsentIntentsFromTransaction(tx, input));
+  await activeSiblingFixtureConsent(storage, scope, peerDeviceId);
+  const first = await reconcile(scope);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].kind, 'existing-friend-device');
+  assert.equal(first[0].peerDeviceId, sibling);
+  assert.match(first[0].operationId, /^[a-f0-9]{64}$/);
+  await storage.close();
+  storage = openSQLite(path);
+  assert.deepEqual(await pending(scope), first);
+  assert.deepEqual(await reconcile({ ...scope, nowMs: nowMs + 20 }), first);
+  assert.deepEqual(await pending({ ...scope, nowMs: nowMs - 1 }), []);
+  assert.deepEqual(await reconcile({ ...scope, nowMs: nowMs - 1 }), []);
+  assert.deepEqual(await pending({ ...scope, nowMs: scope.roster.expiresAtMs }), []);
+  assert.deepEqual(await pending({ ...scope, roster: { ...scope.roster, verifyPair: async () => false } }), []);
+  assert.deepEqual(await pending({ ...scope, roster: { ...scope.roster, requireCurrent: () => false } }), []);
+  assert.deepEqual(await pending({ ...scope, roster: { ...scope.roster, selectionRevision: 5 } }), []);
+  assert.deepEqual(await pending({ ...scope, roster: { ...scope.roster, deviceIds: [peerDeviceId] } }), []);
+
+  const updatedRoster = { ...scope.roster, rosterHead: id(31), authority: { ...scope.roster.authority, peerRosterHead: id(31) } };
+  const updated = { ...scope, roster: updatedRoster };
+  assert.deepEqual(await pending(updated), []);
+  const renewed = await reconcile(updated);
+  assert.deepEqual(renewed.map(item => item.peerDeviceId), [peerDeviceId, sibling], 'old roster consent cannot authorize a renewed roster');
+  assert.notEqual(renewed[1].operationId, first[0].operationId);
+  assert.deepEqual(await pending(scope), []);
+});
+
+test('sibling intent writer rolls back and current exact consent suppresses queued work', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const { scope } = siblingFixture();
+  const legacyPayload = Buffer.from('legacy job scope');
+  await storage.transaction(tx => tx.putState('friends-accepted-consent', localProfileId, legacyPayload));
+  const pending = () => storage.transaction(tx => readPendingSiblingConsentIntentsFromTransaction(tx, scope));
+  const retire = new Error('foreground revoked before commit');
+  await assert.rejects(storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, scope), () => { throw retire; }), retire);
+  assert.deepEqual(await pending(), []);
+  const initial = await storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, scope));
+  assert.equal(initial.length, 2);
+  const stale = { ...scope, roster: { ...scope.roster, authority: { ...scope.roster.authority, localRosterHead: id(35) } } };
+  await activeSiblingFixtureConsent(storage, stale, peerDeviceId, { digest: id(36) });
+  assert.deepEqual(await pending(), initial, 'observation under another roster does not consume a pending attempt');
+  await assert.rejects(activeSiblingFixtureConsent(storage, scope, peerDeviceId, { guard() { throw retire; } }), retire);
+  assert.deepEqual(await pending(), initial, 'consumption rolls back with the positive observation');
+  await activeSiblingFixtureConsent(storage, scope, peerDeviceId);
+  assert.deepEqual((await pending()).map(job => job.peerDeviceId), [scope.roster.deviceIds[1]]);
+  const afterExpiry = { ...scope, nowMs: scope.nowMs + 21_000 };
+  assert.deepEqual(await storage.transaction(tx => readPendingSiblingConsentIntentsFromTransaction(tx, afterExpiry)), [initial[1]],
+    'expiry does not make the old operation appear pending again');
+  const replacement = await storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, afterExpiry));
+  assert.equal(replacement.length, 2);
+  assert.notEqual(replacement[0].operationId, initial[0].operationId);
+  assert.deepEqual(replacement[1], initial[1]);
+  assert.deepEqual(await storage.transaction(tx => tx.getState('friends-accepted-consent', localProfileId)), legacyPayload);
+});
 
 function openSQLite(path = ':memory:', owner = localProfileId) {
   const db = new DatabaseSync(path);

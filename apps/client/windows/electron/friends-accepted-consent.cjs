@@ -1,21 +1,16 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
-const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
+const { createHash, randomBytes } = require('node:crypto');
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
+const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
+const { namespace, maxRecordBytes, siblingKind, readDirectConsentRoute, readSiblingScope, readSiblingJobs,
+  saveSiblingJobs, matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
 
-const namespace = 'friends-accepted-consent';
 const maxPending = 64;
-const maxRecordBytes = 64 * 1024;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
-
-function readDirectConsentRoute(input) {
-  const route = readPrivateContactCardRoutes([input])?.[0];
-  return route && isId(route.generationId) ? route : null;
-}
 
 function readJob(input, localProfileId) {
   const { peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest, returnBinding,
@@ -123,4 +118,62 @@ async function listPendingAcceptedConsentsFromTransaction(tx, { storage, localPr
   return jobs;
 }
 
-module.exports = { readDirectConsentRoute, stageAcceptedConsentFromTransaction, listPendingAcceptedConsentsFromTransaction };
+async function missingSiblingDevices(tx, scope, nowMs) {
+  const active = await listFriendsDirectRoutesFromTransaction(tx, { localProfileId: scope.localProfileId, nowMs });
+  const devices = new Set(active.filter(entry => entry.active && matchesSiblingConsent(scope, entry))
+    .map(entry => entry.peerDeviceId));
+  return scope.deviceIds.filter(deviceId => !devices.has(deviceId));
+}
+
+// The caller holds current selection, grant and both signed roster checkpoints
+// and supplies the same-writer pair verification from that authority. These
+// jobs describe missing device consent. They grant no Signal or Relay authority.
+async function heldSiblingScope(tx, { localProfileId, peerProfileId, roster, nowMs }) {
+  if (!isTime(nowMs) || !isTime(roster?.expiresAtMs) || nowMs < roster.friendSinceMs || nowMs >= roster.expiresAtMs ||
+      roster.rosterHead !== roster.authority?.peerRosterHead || roster.deviceIds?.length < 2 ||
+      !roster.requireCurrent() || !await roster.verifyPair(tx)) return null;
+  return readSiblingScope({ ...roster, localProfileId, peerProfileId });
+}
+
+function pendingSiblingJobs(scope, jobs, expiresAtMs) {
+  return jobs.map(job => Object.freeze({ kind: siblingKind, scope, ...job, expiresAtMs }));
+}
+
+async function readPendingSiblingConsentIntentsFromTransaction(tx, input) {
+  const scope = await heldSiblingScope(tx, input);
+  if (!scope) return [];
+  const { roster, nowMs } = input;
+  const stored = await readSiblingJobs(tx, scope);
+  if (!stored || nowMs < stored.createdAtMs || nowMs >= stored.expiresAtMs ||
+      JSON.stringify(stored.scope) !== JSON.stringify(scope)) return [];
+  const missing = await missingSiblingDevices(tx, scope, nowMs);
+  return roster.requireCurrent() ? pendingSiblingJobs(scope, stored.jobs.filter(job => missing.includes(job.peerDeviceId)),
+    Math.min(stored.expiresAtMs, roster.expiresAtMs)) : [];
+}
+
+async function reconcileSiblingConsentIntentsFromTransaction(tx, input) {
+  const scope = await heldSiblingScope(tx, input);
+  if (!scope) return [];
+  const { roster, nowMs } = input;
+  const stored = await readSiblingJobs(tx, scope);
+  if (stored && nowMs < stored.createdAtMs) return [];
+  const missing = await missingSiblingDevices(tx, scope, nowMs);
+  if (!roster.requireCurrent()) return [];
+  const same = stored && nowMs < stored.expiresAtMs && JSON.stringify(stored.scope) === JSON.stringify(scope);
+  const previous = same ? new Map(stored.jobs.map(job => [job.peerDeviceId, job])) : new Map();
+  const jobs = missing.map(peerDeviceId => previous.get(peerDeviceId) ??
+    { peerDeviceId, operationId: randomBytes(32).toString('hex') });
+  if (!jobs.length) {
+    if (stored) await saveSiblingJobs(tx, stored, []);
+    return [];
+  }
+  const record = { version: 1, kind: siblingKind, scope, createdAtMs: same ? stored.createdAtMs : nowMs,
+    expiresAtMs: same ? Math.min(stored.expiresAtMs, roster.expiresAtMs) : roster.expiresAtMs, jobs };
+  if (!same || JSON.stringify(stored) !== JSON.stringify(record)) {
+    await saveSiblingJobs(tx, record, jobs);
+  }
+  return pendingSiblingJobs(scope, jobs, record.expiresAtMs);
+}
+
+module.exports = { readDirectConsentRoute, stageAcceptedConsentFromTransaction, listPendingAcceptedConsentsFromTransaction,
+  reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction };
