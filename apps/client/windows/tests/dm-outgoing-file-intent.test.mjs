@@ -7,7 +7,7 @@ import test from 'node:test';
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
-import { queueFriendsFileIntent, listFriendsFileIntents } from '../electron/dm-outgoing-file-intent.cjs';
+import { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents } from '../electron/dm-outgoing-file-intent.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
 
 const id = digit => digit.repeat(64);
@@ -64,6 +64,8 @@ async function fixture(t, native) {
   const getPage = overrides => listFriendsFileIntents({ storage, ...local, ...overrides });
   return { directory, sourcePath, getPage, tx: use => storage.transaction(use),
     queue: opts => queueFriendsFileIntent({ storage, directory, sourcePath, ...local, peerId, now,
+      originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
+    retry: opts => retryFriendsFileIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     dispatch: opts => processFriendsFileOutboxPage({ storage, local, directory, now, mayProceed: () => true, ...opts }),
     async reopen() { await storage.close(); storage = open(); },
@@ -162,3 +164,77 @@ test('conclusively expired recipients release their queue slot even before a pac
   assert.equal((await f.tx(tx => tx.readOutgoingHistory(history))).deliveryStatus, 'expired');
   assert.equal((await f.tx(tx => tx.readOutgoingHistoryDelivery(history))).deliveryStatus, 'expired');
 });
+
+async function retryExpired(t, native, lateReceipt) {
+  const f = await fixture(t, native);
+  const { messageId } = await f.queue();
+  const { items: [initial] } = await f.getPage();
+  const sealedPath = path.join(f.directory, `${initial.fileId}.sealed`);
+  const original = await fs.readFile(sealedPath);
+  await fs.unlink(f.sourcePath);
+  let at = 100;
+  let target = { deviceId: peerDevices[0], recipientAuthorization: id('6'), expiresAtMs: 300,
+    relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
+    withCurrent: work => work(), requireCurrent: () => true, supportsRecipient: () => true };
+  const sends = [];
+  const options = { now: () => at, resolveTargets: () => [target],
+    async deliver({ storage, address, fileId, expiresAtMs }) {
+      assert.equal(fileId, initial.fileId);
+      assert.deepEqual(await fs.readFile(sealedPath), original);
+      await storage.transaction(async tx => {
+        await tx.saveOutgoing(address, Buffer.from(`opaque packet ${sends.length}`));
+        await tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs });
+      });
+      sends.push(address);
+      return { status: 'relay-accepted' };
+    } };
+  assert.equal((await f.dispatch(options)).accepted, 1);
+  at = 300;
+  assert.equal((await f.dispatch(options)).deferred, 0);
+  assert.equal((await f.getPage()).items.length, 0);
+  if (native && lateReceipt) {
+    // Reproduce the previous version's retirement, which removed the intent
+    // and had not yet stored a logical locator. The sealed manifest survives.
+    await f.tx(async tx => {
+      await tx.removeState('dm-outgoing-file-intent', `${profileId}.${initial.fileId}`);
+      await tx.removeState('dm-outgoing-file-locator', `${profileId}.${peerId}.${messageId}`);
+    });
+    await fs.writeFile(path.join(f.directory, `${id('e')}.sealed`), original);
+  }
+  await f.reopen();
+  const retry = { messageId, now: () => at };
+  assert.deepEqual(await f.retry({ ...retry, originAuthorization: id('9') }), { status: 'unavailable' });
+  const corrupt = Buffer.from(original);
+  corrupt[0] ^= 1;
+  await fs.writeFile(sealedPath, corrupt);
+  assert.deepEqual(await f.retry(retry), { status: 'unavailable' });
+  assert.equal((await f.getPage()).items.length, 0);
+  await fs.writeFile(sealedPath, original);
+  assert.deepEqual(await f.retry(retry), { status: 'queued' });
+  assert.deepEqual(await f.retry(retry), { status: 'none' });
+  const { items: [current] } = await f.getPage();
+  assert.equal(current.messageId, messageId);
+  assert.equal(current.fileId, initial.fileId);
+  assert.notEqual(current.cycleId, initial.cycleId);
+  assert.deepEqual(current.attempts, []);
+  const history = () => f.tx(tx => tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId, nowMs: at }));
+  assert.equal((await history()).deliveryStatus, 'queued');
+  target = { ...target, ...(lateReceipt ? {} : { deviceId: peerDevices[1], recipientAuthorization: id('a') }), expiresAtMs: 600 };
+  if (lateReceipt) {
+    await f.tx(tx => tx.markDelivered(sends[0], id('9')));
+    assert.equal((await f.dispatch(options)).delivered, 1);
+    assert.equal(sends.length, 1);
+    assert.equal((await f.getPage()).items.length, 0);
+    assert.equal((await history()).deliveryStatus, 'device-delivered');
+  } else {
+    assert.equal((await f.dispatch(options)).accepted, 1);
+    assert.equal(sends.length, 2);
+    assert.notEqual(sends[0].envelopeId, sends[1].envelopeId);
+    assert.equal(sends[1].recipientDeviceId, peerDevices[1]);
+    assert.equal((await history()).deliveryStatus, 'relay-accepted');
+  }
+}
+
+test('manual retry retains the authenticated file and uses only newly verified devices', t => retryExpired(t));
+test('native retry recovers a retired legacy locator and suppresses a send after a late receipt', { skip: !nativePath }, t =>
+  retryExpired(t, createRequire(import.meta.url)(path.resolve(nativePath)), true));

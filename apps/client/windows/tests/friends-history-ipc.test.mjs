@@ -32,6 +32,7 @@ const initializeChannel = 'friends-storage-initialize';
 const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
+const retryAttachmentChannel = 'friends-attachment-retry';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
 const page = Object.freeze({
@@ -78,6 +79,7 @@ function fixture(read = async () => page, mayReply = () => true,
       guardReply: () => mayReply,
       saveAttachment: attachment.save,
       queueAttachment: attachment.queue,
+      retryAttachment: attachment.retry,
       async initialize(...args) {
         starts.push(args);
         return { status: 'initialized' };
@@ -188,7 +190,7 @@ function fixture(read = async () => page, mayReply = () => true,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, deliveryChannel, updatesChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, copyTextChannel, saveAttachmentChannel, queueAttachmentChannel]);
+    initializeChannel, copyTextChannel, saveAttachmentChannel, queueAttachmentChannel, retryAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -196,6 +198,7 @@ function fixture(read = async () => page, mayReply = () => true,
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
+    retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
@@ -299,6 +302,33 @@ test('outgoing attachment IPC uses only current peer and token and exposes only 
   assert.deepEqual(await setup.queueAttachment(target), { status: 'locked' });
   setup.event.allowed = false;
   await assert.rejects(setup.queueAttachment(target), setup.denied);
+  assert.deepEqual(calls, [target, target]);
+});
+
+test('attachment retry IPC accepts the exact peer, message and token and keeps feedback in the live renderer', async () => {
+  const target = { peerId: 'e'.repeat(64), messageId: 'b'.repeat(64), token: 'c'.repeat(32) };
+  const calls = [];
+  let documentCurrent = true;
+  const setup = fixture(undefined, undefined, undefined, {
+    capture: () => ({ confirm: () => documentCurrent, notify: () => assert.fail('retry must not open native feedback') }),
+    async retry(input, confirm) {
+      assert.deepEqual(input, target);
+      assert.equal(confirm(), true);
+      calls.push(input);
+      if (calls.length === 2) documentCurrent = false;
+      return { status: 'queued', path: 'private media path', authorization: 'protected metadata' };
+    },
+  });
+  for (const args of [[], [target, null], [{ ...target, sourcePath: 'renderer path' }],
+    [{ ...target, token: 'c'.repeat(64) }], [{ ...target, messageId: 'not an id' }],
+    [{ peerId: target.peerId, token: target.token }]]) {
+    assert.deepEqual(await setup.retryAttachment(...args), { status: 'unavailable' });
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await setup.retryAttachment(target), { status: 'queued' });
+  assert.deepEqual(await setup.retryAttachment(target), { status: 'locked' });
+  setup.event.allowed = false;
+  await assert.rejects(setup.retryAttachment(target), setup.denied);
   assert.deepEqual(calls, [target, target]);
 });
 

@@ -2,7 +2,7 @@
 
 const { deliverRelayDMFile } = require('./dm-relay-file-delivery.cjs');
 const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
-const { listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
+const { listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent, hasActiveFriendsFileCycle,
   readFileIntentPairState } = require('./dm-outgoing-file-intent.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -24,18 +24,19 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
   const page = await listFriendsFileIntents({ storage, profileId, deviceId, cursor });
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor: page.nextCursor };
   for (const intent of page.items) {
-    const { peerId, messageId, fileId, pairRevision, originAuthorization } = intent;
+    const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization } = intent;
     const logical = { profileId, peerId, messageId };
     const deleted = tx => tx.isOutgoingFileHistoryDeleted(logical);
     const pairState = tx => readFileIntentPairState(tx, storage, profileId, peerId, pairRevision, now());
     async function checkPair(tx) {
       check();
-      if (await deleted(tx) || await pairState(tx) !== 'current') throw stale();
+      if (!await hasActiveFriendsFileCycle(tx, profileId, fileId, cycleId) || await deleted(tx) ||
+          await pairState(tx) !== 'current') throw stale();
       check();
     }
     try {
       if (await storage.transaction(deleted)) {
-        await retireFriendsFileIntent(storage, profileId, fileId, async tx => {
+        await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async tx => {
           check();
           if (!await deleted(tx)) throw stale();
         });
@@ -47,7 +48,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         continue;
       }
       if (current === 'changed') {
-        await retireFriendsFileIntent(storage, profileId, fileId, async tx => {
+        await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async tx => {
           check();
           if (await pairState(tx) !== 'changed') throw stale();
           if (!await deleted(tx)) await tx.markOutgoingFileHistoryExpired(logical);
@@ -75,7 +76,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         const supportsRecipient = () => target.supportsRecipient() === true;
         const binding = { deviceId: target.deviceId, recipientAuthorization: target.recipientAuthorization,
           relayId: relay.expected.relayId, generationId: relay.expected.generationId, expiresAtMs: target.expiresAtMs };
-        const selection = await reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, target: binding, now,
+        const selection = await reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target: binding, now,
           requireCurrent: () => isCurrent() && supportsRecipient() });
         check();
         if (!selection) continue;
@@ -100,6 +101,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         const raw = storage.delivery(tx => target.bindCrypto(tx, address));
         const protectedStorage = { transaction: work => raw.transaction(async tx => {
           await checkPair(tx);
+          if (await tx.findOutgoingFileDeliveredAddress({ ...logical, recipientDeviceId: target.deviceId })) throw stale();
           const result = await work(tx);
           await checkPair(tx);
           return result;
@@ -122,7 +124,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         }
       }
       if (deliveredAddresses.length + expired === targets.length) {
-        await retireFriendsFileIntent(storage, profileId, fileId, async tx => {
+        await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async tx => {
           await checkPair(tx);
           for (const address of deliveredAddresses) if (!(await tx.getOutgoing(address))?.receiptDigest) throw stale();
           if (expired) await tx.markOutgoingFileHistoryExpired(logical);

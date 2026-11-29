@@ -15,6 +15,7 @@ const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, copyDMAddress, encodeDMReceipt, encodeDMText } = dmDelivery;
 const { addOutgoingHistoryTransfer, readOutgoingHistoryRecord, outgoingAcceptanceKey } = historyCodec;
+const { createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity } = historyCodec;
 const id = digit => digit.repeat(64);
 const peerRoot = Buffer.alloc(32, 7).toString('base64url');
 const address = { senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: friendsProfileIdForRoot(peerRoot),
@@ -101,6 +102,89 @@ test('outgoing file metadata and delete tombstones cannot be replaced by text or
     await tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs });
   }), /Outgoing DM file history has been deleted/);
   assert.equal(await f.raw.transaction(tx => tx.getOutgoing(address)), null, 'a late addressed write is rolled back');
+});
+
+test('manual file retry starts a new round but keeps exact old packets and delayed receipts', async t => {
+  const f = await fixture(t, { history: true });
+  const attachment = { name: 'retry.bin', bytes: 5, mediaType: 'application/octet-stream', kind: 'file' };
+  const input = { ...historyScope, messageId, sentAtMs: now, metadata: attachment };
+  const requeue = nowMs => f.raw.transaction(tx => tx.requeueOutgoingFileHistory({ ...input, nowMs }));
+  const status = async nowMs => (await f.raw.transaction(tx =>
+    tx.readOutgoingHistoryDelivery({ ...input, nowMs }))).deliveryStatus;
+  const old = Array.from({ length: 10 }, (_, index) => ({
+    ...address, recipientDeviceId: (index + 1).toString(16).padStart(64, '0'),
+    envelopeId: (index + 21).toString(16).padStart(64, '0'),
+  }));
+  const link = (target, expiry) => f.raw.transaction(async tx => {
+    await tx.saveOutgoing(target, ciphertext);
+    await tx.linkOutgoingFileHistoryTransfer(target, { messageId, expiresAtMs: expiry });
+  });
+  assert.equal(await requeue(now), false);
+  await f.raw.transaction(tx => tx.saveOutgoingFileHistory(input));
+  assert.equal(await requeue(now), false, 'a file pending initial delivery stays queued');
+  for (const target of old) await link(target, expiresAtMs);
+  await f.raw.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(old[0]), Buffer.of(1)));
+  assert.equal(await status(now), 'relay-accepted');
+  assert.equal(await requeue(expiresAtMs - 1), false);
+  assert.equal(await status(expiresAtMs), 'expired');
+  assert.equal(await requeue(expiresAtMs), true);
+  assert.equal(await requeue(expiresAtMs), false, 'another click cannot repeat a queued retry');
+  assert.equal(await status(expiresAtMs), 'queued');
+  assert.equal(await status(now), 'queued', 'old Relay acceptance does not revive on clock rewind');
+  assert.deepEqual(await f.raw.transaction(tx => tx.getOutgoing(old[0])), { ciphertext, receiptDigest: null });
+
+  const fresh = { ...old[0], envelopeId: id('8') };
+  await link(fresh, expiresAtMs + 100);
+  assert.equal(await status(expiresAtMs), 'queued');
+  assert.equal(await requeue(expiresAtMs + 1), false);
+  const recipient = { ...input, recipientDeviceId: old[0].recipientDeviceId };
+  assert.equal(await f.raw.transaction(tx => tx.findOutgoingFileDeliveredAddress(recipient)), null);
+  await f.raw.transaction(tx => tx.markDelivered(old[0], id('9')));
+  assert.deepEqual(await f.raw.transaction(tx => tx.findOutgoingFileDeliveredAddress(recipient)), old[0]);
+  assert.equal(await f.raw.transaction(tx => tx.findOutgoingFileDeliveredAddress({
+    ...recipient, recipientDeviceId: old[1].recipientDeviceId,
+  })), null);
+  assert.equal(await status(expiresAtMs + 100), 'device-delivered');
+  assert.equal(await requeue(expiresAtMs + 100), false);
+  await f.raw.transaction(tx => tx.removeOutgoingHistory(input));
+  assert.equal(await f.raw.transaction(tx => tx.findOutgoingFileDeliveredAddress(recipient)), null);
+  assert.equal(await requeue(expiresAtMs + 100), false);
+  assert.equal((await f.raw.transaction(tx => tx.getOutgoing(old[0]))).receiptDigest, id('9'));
+});
+
+test('an explicit expiry with no physical link can be retried without touching text history', async t => {
+  const f = await fixture(t, { history: true });
+  const fileId = id('6');
+  const file = { ...historyScope, messageId: fileId, sentAtMs: now,
+    metadata: { name: 'offline.txt', bytes: 10, mediaType: 'text/plain', kind: 'file' } };
+  const status = () => f.raw.transaction(tx => tx.readOutgoingHistoryDelivery({ ...file, nowMs: now }));
+  const requeue = logicalId => f.raw.transaction(tx => tx.requeueOutgoingFileHistory({
+    ...historyScope, messageId: logicalId, nowMs: now,
+  }));
+  await f.raw.transaction(async tx => {
+    await tx.saveOutgoingFileHistory(file);
+    await tx.markOutgoingFileHistoryExpired(file);
+  });
+  assert.equal((await status()).deliveryStatus, 'expired');
+  assert.equal(await requeue(fileId), true);
+  assert.equal((await status()).deliveryStatus, 'queued');
+  assert.equal(await requeue(fileId), false);
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  assert.equal(await requeue(messageId), false);
+});
+
+test('the file-only history bound retains complete retry rounds and keeps room for the next device set', () => {
+  const metadata = { name: 'many-routes.txt', bytes: 4, mediaType: 'text/plain', kind: 'file' };
+  let record = createOutgoingFileHistoryRecord({ metadata, sentAtMs: now });
+  const decode = value => readOutgoingHistoryRecord(value, address.senderProfileId, address.recipientProfileId);
+  for (let index = 0; index < 250; index++) {
+    const floor = expiresAtMs + Math.floor(index / 10);
+    const target = { ...address, envelopeId: index.toString(16).padStart(64, '0') };
+    record = addOutgoingFileHistoryTransfer(decode(record), target, floor + 1, floor);
+  }
+  assert.equal(record[1], 250);
+  assert.equal(decode(record).transfers.length, 250);
+  assert.equal(outgoingFileHistoryHasRetryCapacity(decode(record).transfers), false);
 });
 
 function list(storage, changes) {

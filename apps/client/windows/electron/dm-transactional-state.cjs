@@ -4,7 +4,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery,
-  createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingHistoryBody,
+  createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity, outgoingHistoryBody,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
@@ -157,6 +157,8 @@ function openTransaction(connection, profileId) {
     return { incoming, head: 'timeline-head.' + pair, base: 'timeline-base.' + pair,
       inboxHead: 'timeline-inbox-head.' + pair, cleared: 'timeline-cleared.' + pair,
       outgoingDeleted: 'outgoing-history-deleted.' + pair + '.',
+      outgoingFileExpired: 'outgoing-file-expired.' + pair + '.',
+      outgoingFileRetried: 'outgoing-file-retried.' + pair + '.',
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
   }
 
@@ -312,7 +314,10 @@ function openTransaction(connection, profileId) {
     if (deleted !== null) throw new Error('Conflicting outgoing DM history');
     const outgoing = readOutgoingHistoryRecord(raw, owner, peerId);
     await connection.put(deletedKey, contentDigest(outgoingHistoryBody(outgoing)), true);
-    if (outgoing.attachment) await connection.remove('outgoing-file-expired.' + owner + '.' + peerId + '.' + messageId);
+    if (outgoing.attachment) {
+      await connection.remove(timeline.outgoingFileExpired + messageId);
+      await connection.remove(timeline.outgoingFileRetried + messageId);
+    }
     await connection.remove(key);
     return true;
   }
@@ -349,6 +354,34 @@ function openTransaction(connection, profileId) {
     ensurePermission();
   }
 
+  async function readOutgoingFileControl(timeline, messageId) {
+    const expired = await read(timeline.outgoingFileExpired + messageId, 1, 1);
+    if (expired !== null && !expired.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM file expiry');
+    return { expired: expired !== null, retryFloor: await readSequence(timeline.outgoingFileRetried + messageId) };
+  }
+
+  async function readOutgoingTransferFacts(outgoing, nowMs, retryFloor, includeText) {
+    const transfers = [];
+    let delivered = false;
+    for (const { address, expiresAtMs } of outgoing.transfers) {
+      const key = addressKey(address);
+      // Old file attempts keep their receipt proof without loading their
+      // durable packets into every timeline or status reader.
+      const current = expiresAtMs > retryFloor;
+      if (includeText && current && await read('out.' + key, maxEnvelopeBytes) === null) {
+        throw new Error('Missing outgoing DM history packet');
+      }
+      const receipt = await read('delivered.' + key, 32, 32);
+      if (receipt !== null) delivered = true;
+      if (!current) continue;
+      const accepted = await read(stateKey('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address)), 1, 1);
+      if (accepted !== null && !accepted.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM acceptance');
+      transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null });
+    }
+    return { delivered, projected: delivered ? 'device-delivered' : projectOutgoingDelivery(transfers, nowMs),
+      live: transfers.some(item => nowMs < item.expiresAtMs) };
+  }
+
   async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true, localOnly = false) {
     const record = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
     if (record === null) return null;
@@ -356,21 +389,9 @@ function openTransaction(connection, profileId) {
     const textItem = { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
       ...(outgoing.attachment && { attachment: outgoing.attachment }) };
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
-    const transfers = [];
-    for (const { address, expiresAtMs } of outgoing.transfers) {
-      const key = addressKey(address);
-      if (includeText && await read('out.' + key, maxEnvelopeBytes) === null) throw new Error('Missing outgoing DM history packet');
-      const receipt = await read('delivered.' + key, 32, 32);
-      const accepted = await read(stateKey('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address)), 1, 1);
-      if (accepted !== null && !accepted.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM acceptance');
-      transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null });
-    }
-    let deliveryStatus = projectOutgoingDelivery(transfers, nowMs);
-    if (deliveryStatus !== 'device-delivered' && (outgoing.attachment || outgoing.isAttachment)) {
-      const expired = await read('outgoing-file-expired.' + owner + '.' + peerId + '.' + messageId, 1, 1);
-      if (expired !== null && !expired.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM file expiry');
-      if (expired !== null) deliveryStatus = 'expired';
-    }
+    const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
+    const { delivered, projected } = await readOutgoingTransferFacts(outgoing, nowMs, file?.retryFloor ?? 0, includeText);
+    const deliveryStatus = !delivered && file?.expired ? 'expired' : projected;
     return includeText ? projectReply(timeline, owner, peerId, { ...textItem, deliveryStatus }) : { messageId, deliveryStatus };
   }
 
@@ -838,8 +859,12 @@ function openTransaction(connection, profileId) {
         if (raw === null || await read('out.' + packet, maxEnvelopeBytes) === null) {
           throw new Error('Missing outgoing DM file history or packet');
         }
-        const record = addOutgoingFileHistoryTransfer(readOutgoingHistoryRecord(raw, owner, peerId), address, expiresAtMs);
-        if (record !== null) await connection.put(key, record, false);
+        const { expired, retryFloor } = await readOutgoingFileControl(timeline, messageId);
+        const record = addOutgoingFileHistoryTransfer(readOutgoingHistoryRecord(raw, owner, peerId), address, expiresAtMs, retryFloor);
+        if (record !== null) {
+          if (expired) throw new Error('Outgoing DM file history has expired');
+          await connection.put(key, record, false);
+        }
       });
     },
     isOutgoingFileHistoryDeleted({ profileId: owner, peerId, messageId }) {
@@ -855,7 +880,45 @@ function openTransaction(connection, profileId) {
         if (raw === null || !readOutgoingHistoryRecord(raw, owner, peerId, false).isAttachment) {
           throw new Error('Missing outgoing DM file history');
         }
-        await connection.put('outgoing-file-expired.' + owner + '.' + peerId + '.' + messageId, bookmarkMarker, false);
+        await connection.put(timeline.outgoingFileExpired + messageId, bookmarkMarker, false);
+      });
+    },
+    requeueOutgoingFileHistory({ profileId: owner, peerId, messageId, nowMs }) {
+      const timeline = timelineKeys(owner, peerId);
+      identifier(messageId);
+      if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid DM timeline clock');
+      return run(async () => {
+        if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return false;
+        const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
+        if (raw === null) return false;
+        const outgoing = readOutgoingHistoryRecord(raw, owner, peerId, false);
+        if (!outgoing.isAttachment || nowMs < outgoing.sentAtMs || !outgoingFileHistoryHasRetryCapacity(outgoing.transfers)) return false;
+        const { expired, retryFloor } = await readOutgoingFileControl(timeline, messageId);
+        if (nowMs < retryFloor) return false;
+        const { delivered, projected, live } = await readOutgoingTransferFacts(outgoing, nowMs, retryFloor, false);
+        if (delivered || live || (!expired && projected !== 'expired')) return false;
+        const nextFloor = Buffer.alloc(8);
+        nextFloor.writeBigUInt64BE(BigInt(nowMs));
+        await connection.put(timeline.outgoingFileRetried + messageId, nextFloor, false);
+        if (expired) await connection.remove(timeline.outgoingFileExpired + messageId);
+        return true;
+      });
+    },
+    findOutgoingFileDeliveredAddress({ profileId: owner, peerId, messageId, recipientDeviceId }) {
+      const timeline = timelineKeys(owner, peerId);
+      identifier(messageId);
+      identifier(recipientDeviceId);
+      return run(async () => {
+        if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return null;
+        const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
+        if (raw === null) return null;
+        const outgoing = readOutgoingHistoryRecord(raw, owner, peerId, false);
+        if (!outgoing.isAttachment) return null;
+        for (const { address } of outgoing.transfers) {
+          if (address.recipientDeviceId === recipientDeviceId &&
+              await read('delivered.' + addressKey(address), 32, 32) !== null) return address;
+        }
+        return null;
       });
     },
     readIncomingHistory({
@@ -1137,6 +1200,8 @@ function openTransaction(connection, profileId) {
     delete operations.linkOutgoingFileHistoryTransfer;
     delete operations.isOutgoingFileHistoryDeleted;
     delete operations.markOutgoingFileHistoryExpired;
+    delete operations.requeueOutgoingFileHistory;
+    delete operations.findOutgoingFileDeliveredAddress;
     delete operations.removeOutgoingHistory;
     delete operations.clearConversationHistory;
     delete operations.hasOutgoingReplyTarget;

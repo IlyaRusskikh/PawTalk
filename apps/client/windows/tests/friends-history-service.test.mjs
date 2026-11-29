@@ -1217,6 +1217,74 @@ test('the attachment writer checks the latest pair and device lease before stagi
   }
 });
 
+test('manual attachment retry keeps the original message address and draft without opening a picker', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 40);
+  await setup.setFriend(other, 50);
+  const retry = t.mock.fn(async options => {
+    assert.equal(options.profileId, profileId);
+    assert.equal(options.peerId, contact.id);
+    assert.equal(options.expectedPairRevision, 1);
+    assert.equal(options.deviceId, id('8'));
+    assert.equal(options.originAuthorization, id('f'));
+    assert.equal(options.directory, 'media for ' + profileId);
+    assert.equal(Object.hasOwn(options, 'sourcePath'), false);
+    assert.equal(options.requireCurrent(), true);
+    return options.storage.transaction(async () => options.messageId === messageId
+      ? { status: 'queued', messageId, secret: 'storage only' } : { status: 'none' });
+  });
+  const authorizeLocal = t.mock.fn(async options => {
+    assert.equal(options.profileId, profileId);
+    assert.equal(options.peerId, contact.id);
+    assert.equal(options.requireCurrent(), true);
+    return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => true };
+  });
+  const service = setup.start({ async stage() { assert.fail('file retry must not stage text'); },
+    fileOutbox: { authorizeLocal } }, {
+    directory: scope => 'media for ' + scope, retry,
+    async pickSource() { assert.fail('file retry must not open the chooser'); },
+    async queue() { assert.fail('file retry must not allocate a new file'); },
+  });
+  const open = await service.conversation({ peerId: contact.id });
+  const target = { peerId: contact.id, messageId, token: open.attachmentToken };
+  await service.saveConversationDraft({ peerId: contact.id, text: 'keep this draft', token: open.draftToken });
+  assert.deepEqual(await service.retryAttachment({ ...target, token: open.sendToken }, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.retryAttachment({ ...target, sourcePath: 'renderer source' }, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.retryAttachment({ ...target, messageId: id('0') }, () => true), { status: 'none' });
+  assert.deepEqual(await service.retryAttachment(target, () => true), { status: 'queued' });
+  assert.deepEqual(await service.saveConversationDraft({ peerId: contact.id, text: 'still authorizes', token: open.draftToken }),
+    { status: 'saved' });
+  await service.conversation({ peerId: other.id });
+  assert.deepEqual(await service.retryAttachment(target, () => true), { status: 'unavailable' });
+  assert.equal(retry.mock.callCount(), 2);
+  assert.equal(authorizeLocal.mock.callCount(), 2);
+});
+
+test('manual attachment retry rejects pair or same-conversation token turnover before its protected writer', async t => {
+  for (const [scenario, status] of [['pair', 'none'], ['token', 'locked'], ['lease', 'locked']]) {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 40);
+    let author = true;
+    const retry = t.mock.fn(async options => {
+      if (scenario === 'pair') await setup.setFriend(contact, null, true);
+      if (scenario === 'token') await service.conversation({ peerId: contact.id });
+      if (scenario === 'lease') author = false;
+      return options.storage.transaction(async () => assert.fail('stale writer must not retry the file'));
+    });
+    const service = setup.start({ fileOutbox: {
+      async authorizeLocal() { return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => author }; },
+    } }, { retry, directory: () => 'media', queue: async () => assert.fail('unexpected queue'),
+      pickSource: async () => assert.fail('unexpected chooser') });
+    const open = await service.conversation({ peerId: contact.id });
+    assert.deepEqual(await service.retryAttachment({ peerId: contact.id, messageId, token: open.attachmentToken },
+      () => true), { status }, scenario);
+    assert.equal(retry.mock.callCount(), 1);
+  }
+});
+
 test('the optional file worker starts only with both provider methods and rereads on resume', { timeout: 5000 }, async t => {
   const setup = conversationFixture(t);
   const contact = setup.peer();

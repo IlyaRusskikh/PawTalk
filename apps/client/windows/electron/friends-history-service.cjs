@@ -8,6 +8,7 @@ const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.c
 
 const { createHash, randomBytes } = require('node:crypto');
 const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
+const { retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
@@ -209,12 +210,16 @@ function readBookmarkRequest(request, list) {
   return { peerId: request.peerId, messageId: request.messageId, bookmarked: request.bookmarked, cursor: null };
 }
 
-function readAttachmentSelection(input, field = 'messageId') {
-  const pattern = field === 'token' ? cursorPattern : profilePattern;
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Reflect.ownKeys(input).length !== 2 ||
-      !Object.hasOwn(input, 'peerId') || typeof input.peerId !== 'string' || !profilePattern.test(input.peerId) ||
-      !Object.hasOwn(input, field) || typeof input[field] !== 'string' || !pattern.test(input[field])) return null;
-  return { peerId: input.peerId, [field]: input[field] };
+function readAttachmentSelection(input, fields) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Reflect.ownKeys(input).length !== fields.length + 1 ||
+      !Object.hasOwn(input, 'peerId') || typeof input.peerId !== 'string' || !profilePattern.test(input.peerId)) return null;
+  const selection = { peerId: input.peerId };
+  for (const field of fields) {
+    const pattern = field === 'token' ? cursorPattern : profilePattern;
+    if (!Object.hasOwn(input, field) || typeof input[field] !== 'string' || !pattern.test(input[field])) return null;
+    selection[field] = input[field];
+  }
+  return selection;
 }
 
 function readLastConversation(record) {
@@ -688,8 +693,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     try { return confirm() === true; } catch { return false; }
   }
 
-  function runAttachmentAction(input, confirmDocument, field, enabled, work) {
-    const selection = readAttachmentSelection(input, field);
+  function runAttachmentAction(input, confirmDocument, fields, enabled, work) {
+    const selection = readAttachmentSelection(input, fields);
     if (!selection || !enabled || typeof confirmDocument !== 'function' || attachmentAction || ended || failed) {
       return Promise.resolve({ status: 'unavailable' });
     }
@@ -700,7 +705,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function saveAttachment(input, confirmDocument) {
-    return runAttachmentAction(input, confirmDocument, 'messageId', Boolean(attachmentFiles), saveAttachmentFromHistory);
+    return runAttachmentAction(input, confirmDocument, ['messageId'], Boolean(attachmentFiles), saveAttachmentFromHistory);
   }
 
   async function saveAttachmentFromHistory(selection, documentIsCurrent) {
@@ -792,15 +797,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function queueAttachment(input, confirmDocument) {
-    return runAttachmentAction(input, confirmDocument, 'token', attachmentQueueEnabled(), queueAttachmentFromPicker);
+    return runAttachmentAction(input, confirmDocument, ['token'], attachmentQueueEnabled(), queueOutgoingAttachment);
   }
 
-  async function queueAttachmentFromPicker(selection, documentIsCurrent) {
+  function retryAttachment(input, confirmDocument) {
+    return runAttachmentAction(input, confirmDocument, ['messageId', 'token'], attachmentQueueEnabled(), queueOutgoingAttachment);
+  }
+
+  async function queueOutgoingAttachment(selection, documentIsCurrent) {
     const slot = attachmentSlot;
     const attachment = slot?.audience;
     if (!attachment || attachment.peerId !== selection.peerId || slot.token !== selection.token) return { status: 'unavailable' };
     const { profileId, peerId, friendSinceMs, pairRevision } = attachment;
-    const audienceIsCurrent = () => documentIsCurrent() && attachmentAudience === attachment;
+    const retry = selection.messageId !== undefined;
+    const audienceIsCurrent = () => documentIsCurrent() && attachmentAudience === attachment && (!retry || attachmentSlot === slot);
     let controller;
     async function withinPair(lease, mayProceed, use) {
       const { store } = lease;
@@ -829,13 +839,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     try {
       if (!audienceIsCurrent()) return { status: 'locked' };
-      await precheck();
-      if (!audienceIsCurrent() || !foreground()) return { status: 'locked' };
-      // Opening the file chooser may blur the window and revoke the first
-      // lease and token. The selected audience and document must still match.
-      const sourcePath = await attachmentFiles.pickSource();
-      if (!audienceIsCurrent()) return { status: 'locked' };
-      if (sourcePath === null) return { status: 'cancelled' };
+      let source;
+      if (retry) {
+        source = { messageId: selection.messageId };
+      } else {
+        await precheck();
+        if (!audienceIsCurrent() || !foreground()) return { status: 'locked' };
+        // The chooser may revoke the first foreground lease and token.
+        // The selected audience and document must still match afterward.
+        const sourcePath = await attachmentFiles.pickSource();
+        if (!audienceIsCurrent()) return { status: 'locked' };
+        if (sourcePath === null) return { status: 'cancelled' };
+        source = { sourcePath };
+      }
       const epoch = revision;
       const lease = await acquireAttachmentStore(epoch, profileId);
       controller = new AbortController();
@@ -848,12 +864,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!local || ![local.deviceId, local.originAuthorization].every(id => typeof id === 'string' && profilePattern.test(id)) ||
           typeof local.requireCurrent !== 'function' || local.requireCurrent() !== true) return { status: 'unavailable' };
       const requireCurrent = () => mayProceed() && local.requireCurrent() === true;
-      const result = await attachmentFiles.queue({
+      const work = retry ? attachmentFiles.retry ?? retryFriendsFileIntent : attachmentFiles.queue;
+      const result = await work({
         storage: { transaction: work => withinPair(lease, requireCurrent, work) },
-        directory: attachmentFiles.directory(profileId), sourcePath, profileId, peerId, deviceId: local.deviceId,
+        directory: attachmentFiles.directory(profileId), ...source, profileId, peerId, deviceId: local.deviceId,
         originAuthorization: local.originAuthorization, expectedPairRevision: pairRevision, requireCurrent, signal, now,
       });
-      if (result?.status !== 'queued') return { status: 'unavailable' };
+      if (result?.status !== 'queued') return { status: retry && result?.status === 'none' ? 'none' : 'unavailable' };
       lease.fileOutbox?.worker?.wake();
       return { status: 'queued' };
     } catch (error) {
@@ -1932,6 +1949,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     readBadgeSnapshot,
     saveAttachment,
     queueAttachment,
+    retryAttachment,
     resumeOutbox,
     guardReply() {
       const epoch = revision;
@@ -1997,13 +2015,14 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     if (!mayCopy()) throw new Error('FRIENDS_MESSAGE_COPY_UNAVAILABLE');
     clipboard.writeText(text);
   });
-  for (const [channel, field, method, success] of [
-    ['friends-attachment-save', 'messageId', 'saveAttachment', 'saved'],
-    ['friends-attachment-queue', 'token', 'queueAttachment', 'queued'],
+  for (const [channel, fields, method, success, modal] of [
+    ['friends-attachment-save', ['messageId'], 'saveAttachment', 'saved', true],
+    ['friends-attachment-queue', ['token'], 'queueAttachment', 'queued', true],
+    ['friends-attachment-retry', ['messageId', 'token'], 'retryAttachment', 'queued', false],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);
-      const selection = args.length === 1 ? readAttachmentSelection(args[0], field) : null;
+      const selection = args.length === 1 ? readAttachmentSelection(args[0], fields) : null;
       if (!selection || !captureAttachmentDocument) return { status: 'unavailable' };
       let scope;
       try { scope = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
@@ -2011,8 +2030,9 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       const result = await history[method](selection, confirm);
       authorized(event);
       if (!confirm()) return { status: 'locked' };
-      const status = [success, 'cancelled', 'none', 'locked'].includes(result?.status) ? result.status : 'unavailable';
-      if (status === success || status === 'unavailable') {
+      const accepted = [success, 'none', 'locked', ...(modal ? ['cancelled'] : [])];
+      const status = accepted.includes(result?.status) ? result.status : 'unavailable';
+      if (modal && (status === success || status === 'unavailable')) {
         try { notify?.(status, method); } catch { /* The native window can close before feedback. */ }
       }
       return { status };

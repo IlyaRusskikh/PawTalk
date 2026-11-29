@@ -5,11 +5,12 @@ const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
-const { persistFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
+const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const namespace = 'dm-outgoing-file-intent';
+const locatorNamespace = 'dm-outgoing-file-locator';
 const maxIntents = 128;
 const maxIntentBytes = 8192;
 const maxAttempts = 10;
@@ -17,6 +18,14 @@ const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const newId = () => randomBytes(32).toString('hex');
 const unavailable = () => Object.assign(new Error('Friends file queue unavailable'), { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
+const intentKey = (profileId, fileId) => `${profileId}.${fileId}`;
+const locatorKey = (profileId, { peerId, messageId }) => `${profileId}.${peerId}.${messageId}`;
+
+function manifestMatches(manifest, { profileId, peerId, messageId, deviceId, originAuthorization }) {
+  const file = manifest?.file;
+  return !!file && file.originProfileId === profileId && file.peerProfileId === peerId && file.messageId === messageId &&
+    file.originDeviceId === deviceId && file.originAuthorization === originAuthorization;
+}
 
 function normalizeAttempt({ deviceId, recipientAuthorization, relayId, generationId, expiresAtMs, envelopeId } = {}) {
   if (![deviceId, recipientAuthorization, relayId, generationId, envelopeId].every(isId) || !positive(expiresAtMs)) throw unavailable();
@@ -24,14 +33,16 @@ function normalizeAttempt({ deviceId, recipientAuthorization, relayId, generatio
 }
 
 async function readIntent(tx, profileId, fileId) {
-  const raw = await tx.getState(namespace, `${profileId}.${fileId}`);
+  const raw = await tx.getState(namespace, intentKey(profileId, fileId));
   if (raw === null) return null;
   if (raw.length > maxIntentBytes) throw unavailable();
   const input = JSON.parse(raw.toString('utf8'));
-  const { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts } = input ?? {};
+  const { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts, cycleId, retired } = input ?? {};
   if (![deviceId, originAuthorization, peerId, messageId].every(isId) || peerId === profileId ||
-      !positive(pairRevision) || !positive(sentAtMs) || !Array.isArray(attempts) || attempts.length > maxAttempts) throw unavailable();
-  const intent = { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts: attempts.map(normalizeAttempt) };
+      !positive(pairRevision) || !positive(sentAtMs) || !Array.isArray(attempts) || attempts.length > maxAttempts ||
+      (cycleId !== undefined && !isId(cycleId)) || (retired !== undefined && retired !== true)) throw unavailable();
+  const intent = { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts: attempts.map(normalizeAttempt),
+    ...(cycleId && { cycleId }), ...(retired && { retired }) };
   if (new Set(intent.attempts.map(item => item.envelopeId)).size !== attempts.length ||
       !raw.equals(Buffer.from(JSON.stringify(intent)))) throw unavailable();
   return intent;
@@ -47,6 +58,23 @@ async function readIndex(tx, profileId) {
   return entries;
 }
 
+async function fittingIndex(tx, profileId, fileId = null) {
+  const index = await readIndex(tx, profileId);
+  if (index.length < maxIntents || index.includes(fileId)) return index;
+  const live = [];
+  for (const current of index) {
+    const queued = await readIntent(tx, profileId, current);
+    if (!queued || queued.retired) throw unavailable();
+    if (await tx.isOutgoingFileHistoryDeleted({ profileId, peerId: queued.peerId, messageId: queued.messageId })) {
+      await tx.removeState(namespace, intentKey(profileId, current));
+      await tx.removeState(locatorNamespace, locatorKey(profileId, queued));
+    } else live.push(current);
+  }
+  if (live.length === maxIntents) throw unavailable();
+  await tx.putState(namespace, profileId, Buffer.from(JSON.stringify(live)));
+  return live;
+}
+
 async function readFileIntentPairState(tx, storage, profileId, peerId, revision, at) {
   const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
   const { pair } = await pairs.readPairFromTransaction(tx, profileId, peerId) ?? {};
@@ -56,6 +84,42 @@ async function readFileIntentPairState(tx, storage, profileId, peerId, revision,
 
 async function isCurrentPair(tx, storage, profileId, peerId, revision, at) {
   return await readFileIntentPairState(tx, storage, profileId, peerId, revision, at) === 'current';
+}
+
+// Earlier retired intents lacked a logical locator. Recognize their protected
+// manifest by the authenticated logical tuple, never by a display name. Bound
+// each database read and release the writer between batches.
+async function findLegacyFileId(storage, directory, scope, check) {
+  check();
+  try {
+    if (!(await fs.lstat(directory)).isDirectory()) return null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  let match = null;
+  let batch = [];
+  async function inspect() {
+    await storage.transaction(async tx => {
+      for (const candidate of batch) {
+        check();
+        const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: scope.profileId, fileId: candidate });
+        if (manifestMatches(manifest, scope)) {
+          if (match !== null && candidate !== match) throw unavailable();
+          match = candidate;
+        }
+      }
+    });
+    batch = [];
+  }
+  const directoryEntries = await fs.opendir(directory);
+  for await (const entry of directoryEntries) {
+    check();
+    if (entry.isFile() && /^[0-9a-f]{64}\.sealed$/.test(entry.name)) batch.push(entry.name.slice(0, 64));
+    if (batch.length === 32) await inspect();
+  }
+  if (batch.length) await inspect();
+  return match;
 }
 
 // A path originates only in the native app file picker. Open that exact
@@ -78,19 +142,7 @@ async function queueFriendsFileIntent({ storage, directory, sourcePath, profileI
   const intentIsCurrent = tx => isCurrentPair(tx, storage, profileId, peerId, expectedPairRevision, check());
   async function getFittingIndex(tx) {
     if (!await intentIsCurrent(tx)) throw unavailable();
-    const index = await readIndex(tx, profileId);
-    if (index.length < maxIntents) return index;
-    const live = [];
-    for (const fileId of index) {
-      const queued = await readIntent(tx, profileId, fileId);
-      if (!queued) throw unavailable();
-      if (await tx.isOutgoingFileHistoryDeleted({ profileId, peerId: queued.peerId, messageId: queued.messageId })) {
-        await tx.removeState(namespace, `${profileId}.${fileId}`);
-      } else live.push(fileId);
-    }
-    if (live.length === maxIntents) throw unavailable();
-    await tx.putState(namespace, profileId, Buffer.from(JSON.stringify(live)));
-    return live;
+    return fittingIndex(tx, profileId);
   }
   await storage.transaction(getFittingIndex);
   check();
@@ -115,7 +167,8 @@ async function queueFriendsFileIntent({ storage, directory, sourcePath, profileI
         const current = await source.stat({ bigint: true });
         if (current.size !== selected.size || current.mtimeNs !== selected.mtimeNs || current.ctimeNs !== selected.ctimeNs) throw unavailable();
         const intent = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId, sentAtMs, attempts: [] };
-        await tx.insertState(namespace, `${profileId}.${fileId}`, Buffer.from(JSON.stringify(intent)));
+        await tx.insertState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
+        await tx.insertState(locatorNamespace, locatorKey(profileId, intent), Buffer.from(fileId, 'hex'));
         await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, fileId].sort())));
         await tx.saveOutgoingFileHistory({ profileId, peerId, messageId, sentAtMs, metadata: projectFileManifest(manifest) });
       },
@@ -126,6 +179,67 @@ async function queueFriendsFileIntent({ storage, directory, sourcePath, profileI
   }
 }
 
+// A manual retry uses the original author-bound manifest and verified sealed
+// bytes. The caller obtains fresh author authority and the worker obtains
+// fresh recipient authority. Old receipts and ratchet packets are untouched.
+async function retryFriendsFileIntent({ storage, directory, profileId, peerId, messageId, deviceId, originAuthorization,
+  expectedPairRevision, requireCurrent, signal, now = Date.now }) {
+  if (![profileId, peerId, messageId, deviceId, originAuthorization].every(isId) || profileId === peerId ||
+      !positive(expectedPairRevision) || !path.isAbsolute(directory) || typeof requireCurrent !== 'function' ||
+      typeof now !== 'function') throw unavailable();
+  let observedAt = 0;
+  function check() {
+    signal?.throwIfAborted();
+    const at = now();
+    if (!positive(at) || at < observedAt || requireCurrent() !== true) throw unavailable();
+    observedAt = at;
+    return at;
+  }
+  const logical = { profileId, peerId, messageId };
+  const scope = { ...logical, deviceId, originAuthorization };
+  const locator = locatorKey(profileId, logical);
+  const eligible = async tx => {
+    const at = check();
+    if (!await isCurrentPair(tx, storage, profileId, peerId, expectedPairRevision, at)) return null;
+    const history = await tx.readOutgoingHistory({ ...logical, nowMs: at });
+    return history?.attachment && history.deliveryStatus === 'expired' ? history : null;
+  };
+  const linked = await storage.transaction(async tx => {
+    if (!await eligible(tx)) return null;
+    return { missing: await tx.getState(locatorNamespace, locator) === null };
+  });
+  if (!linked) return { status: 'none' };
+  const recoveredId = linked.missing ? await findLegacyFileId(storage, directory, scope, check) : null;
+  return storage.transaction(async tx => {
+    const history = await eligible(tx);
+    if (!history) return { status: 'none' };
+    const saved = await tx.getState(locatorNamespace, locator);
+    if (saved !== null && saved.length !== 32) throw unavailable();
+    const fileId = saved?.toString('hex') ?? recoveredId;
+    if (!fileId) return { status: 'unavailable' };
+    const intent = await readIntent(tx, profileId, fileId);
+    if ((saved && !intent) || (intent && (intent.peerId !== peerId || intent.messageId !== messageId ||
+        intent.deviceId !== deviceId || intent.originAuthorization !== originAuthorization))) return { status: 'unavailable' };
+    const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: profileId, fileId });
+    if (!manifestMatches(manifest, scope) || JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(history.attachment) ||
+        !await verifyFriendsSealedFile({ directory, tx, manifest, signal })) return { status: 'unavailable' };
+    const index = await fittingIndex(tx, profileId, fileId);
+    if (!await tx.requeueOutgoingFileHistory({ ...logical, nowMs: check() })) return { status: 'none' };
+    const next = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId,
+      sentAtMs: history.sentAtMs, attempts: [], cycleId: newId() };
+    await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(next)));
+    if (!saved) await tx.insertState(locatorNamespace, locator, Buffer.from(fileId, 'hex'));
+    if (!index.includes(fileId)) await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, fileId].sort())));
+    check();
+    return { status: 'queued' };
+  });
+}
+
+async function hasActiveFriendsFileCycle(tx, profileId, fileId, cycleId) {
+  const intent = await readIntent(tx, profileId, fileId);
+  return !!intent && !intent.retired && (intent.cycleId ?? fileId) === cycleId;
+}
+
 async function listFriendsFileIntents({ storage, profileId, deviceId, cursor = null, limit = 10 }) {
   if (![profileId, deviceId].every(isId) || (cursor !== null && !isId(cursor)) || !positive(limit) || limit > maxIntents) throw unavailable();
   return storage.transaction(async tx => {
@@ -134,30 +248,28 @@ async function listFriendsFileIntents({ storage, profileId, deviceId, cursor = n
     const items = [];
     for (const fileId of page) {
       const intent = await readIntent(tx, profileId, fileId);
-      if (!intent) throw unavailable();
-      if (intent.deviceId === deviceId) items.push({ fileId, ...intent });
+      if (!intent || intent.retired) throw unavailable();
+      if (intent.deviceId === deviceId) items.push({ fileId, ...intent, cycleId: intent.cycleId ?? fileId });
     }
     return { items, nextCursor: entries.length > limit ? page.at(-1) : null };
   });
 }
 
-async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, target, now, requireCurrent }) {
-  if (![profileId, deviceId, fileId].every(isId)) throw unavailable();
+async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target, now, requireCurrent }) {
+  if (![profileId, deviceId, fileId, cycleId].every(isId)) throw unavailable();
   if (requireCurrent() !== true) return null;
   const selected = normalizeAttempt({ ...target, envelopeId: newId() });
   return storage.transaction(async tx => {
     const intent = await readIntent(tx, profileId, fileId);
     const at = now();
-    if (!positive(at) || !intent || intent.deviceId !== deviceId ||
+    if (!positive(at) || !intent || intent.retired || (intent.cycleId ?? fileId) !== cycleId || intent.deviceId !== deviceId ||
         !await isCurrentPair(tx, storage, profileId, intent.peerId, intent.pairRevision, at) ||
         await tx.isOutgoingFileHistoryDeleted({ profileId, peerId: intent.peerId, messageId: intent.messageId }) ||
         requireCurrent() !== true) return null;
+    const delivered = await tx.findOutgoingFileDeliveredAddress({ profileId, peerId: intent.peerId, messageId: intent.messageId,
+      recipientDeviceId: selected.deviceId });
+    if (delivered) return { address: delivered, delivered: true };
     const sameDevice = intent.attempts.filter(item => item.deviceId === selected.deviceId);
-    for (const attempt of sameDevice) {
-      const address = { senderProfileId: profileId, senderDeviceId: deviceId, recipientProfileId: intent.peerId,
-        recipientDeviceId: attempt.deviceId, envelopeId: attempt.envelopeId };
-      if ((await tx.getOutgoing(address))?.receiptDigest) return { address, attempt, delivered: true };
-    }
     if (sameDevice.length && sameDevice.every(item => at >= item.expiresAtMs)) return { expired: true };
     const previous = sameDevice.find(item => item.relayId === selected.relayId && item.generationId === selected.generationId &&
       item.recipientAuthorization === selected.recipientAuthorization);
@@ -165,7 +277,7 @@ async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId,
     if (attempt.expiresAtMs <= at || (!previous && intent.attempts.length === maxAttempts)) return null;
     if (!previous) {
       intent.attempts.push(attempt);
-      await tx.putState(namespace, `${profileId}.${fileId}`, Buffer.from(JSON.stringify(intent)));
+      await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
     }
     if (requireCurrent() !== true) throw unavailable();
     return { address: { senderProfileId: profileId, senderDeviceId: deviceId, recipientProfileId: intent.peerId,
@@ -175,15 +287,27 @@ async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId,
 
 // Retiring a pending intent leaves both the immutable history entry and the
 // addressed transport records intact. Encrypted media reclamation is separate.
-async function retireFriendsFileIntent(storage, profileId, fileId, check) {
+async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, check) {
   return storage.transaction(async tx => {
+    const record = await readIntent(tx, profileId, fileId);
+    if (!record || record.retired || (record.cycleId ?? fileId) !== cycleId) return;
     await check(tx);
     const index = await readIndex(tx, profileId);
     if (!index.includes(fileId)) return;
     await tx.putState(namespace, profileId, Buffer.from(JSON.stringify(index.filter(id => id !== fileId))));
-    await tx.removeState(namespace, `${profileId}.${fileId}`);
+    const logical = { profileId, peerId: record.peerId, messageId: record.messageId };
+    const locator = locatorKey(profileId, record);
+    if (await tx.isOutgoingFileHistoryDeleted(logical)) {
+      await tx.removeState(namespace, intentKey(profileId, fileId));
+      await tx.removeState(locatorNamespace, locator);
+    } else {
+      await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify({ ...record, retired: true })));
+      const linked = await tx.getState(locatorNamespace, locator);
+      if (linked === null) await tx.insertState(locatorNamespace, locator, Buffer.from(fileId, 'hex'));
+      else if (!linked.equals(Buffer.from(fileId, 'hex'))) throw unavailable();
+    }
   });
 }
 
-module.exports = { queueFriendsFileIntent, listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
-  isCurrentPair, readFileIntentPairState };
+module.exports = { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
+  hasActiveFriendsFileCycle, readFileIntentPairState };

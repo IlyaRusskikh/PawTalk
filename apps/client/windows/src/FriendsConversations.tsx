@@ -35,6 +35,7 @@ export type FriendsHistoryAccess = {
   copyText?: NonNullable<Window['desktop']>['copyFriendsMessageText'];
   saveAttachment?: NonNullable<Window['desktop']>['saveFriendsAttachment'];
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
+  retryAttachment?: NonNullable<Window['desktop']>['retryFriendsAttachment'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -81,6 +82,7 @@ type Removal = {
 };
 type ReplyDraft = { peerId: string; draftToken: string; target: FriendsReplyTarget };
 type AttachmentFeedback = { peerId: string; messageId: string; status: 'saving' | 'saved' | 'failed' };
+type AttachmentRetryFeedback = { peerId: string; messageId: string; status: 'queued' | 'failed' };
 type MessageMenu = { key: string; epoch: number; x: number; y: number; anchor: HTMLElement };
 type HistoryItem = HistoryView['items'][number];
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
@@ -134,7 +136,8 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
   readUpdates, onActivity, search,
-  removeMessage, clearHistory, copyText, saveAttachment, queueAttachment, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
+  removeMessage, clearHistory, copyText, saveAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
+  notifications, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
@@ -156,6 +159,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [messageMenu, setMessageMenu] = useState<MessageMenu | null>(null);
   const [copyError, setCopyError] = useState(false);
   const [attachmentFeedback, setAttachmentFeedback] = useState<AttachmentFeedback | null>(null);
+  const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [deliveryId, setDeliveryId] = useState<string | null>(null);
@@ -178,6 +182,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const notificationsTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreNotificationsFocus = useRef(false);
   const deliveryTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreRetryFocus = useRef<{ peerId: string; rowId: string; trigger: HTMLButtonElement } | null>(null);
   const relationshipTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRelationshipFocus = useRef(false);
   const request = useRef(0);
@@ -263,6 +268,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setMessageMenu(null);
       setCopyError(false);
       setAttachmentFeedback(null);
+      setAttachmentRetryFeedback(null);
+      restoreRetryFocus.current = null;
       setBookmarksOpen(false);
       setNotificationsOpen(false);
       setDeliveryId(null);
@@ -383,6 +390,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     deliveryTrigger.current = null;
   }, [deliveryId]);
 
+  useLayoutEffect(() => {
+    const restore = restoreRetryFocus.current;
+    if (!restore) return;
+    restoreRetryFocus.current = null;
+    if (view?.kind !== 'conversation' || view.peerId !== restore.peerId || restore.trigger.isConnected ||
+        document.activeElement !== document.body || document.hidden || !document.hasFocus()) return;
+    const target = document.getElementById(restore.rowId)?.querySelector<HTMLButtonElement>('.friends-delivery-indicator') ??
+      archive.current?.querySelector<HTMLTextAreaElement>('.friends-draft-editor textarea');
+    target?.focus({ preventScroll: true });
+  }, [view]);
+
   useEffect(() => {
     if (!readDelivery || !deliveryPeer || !deliveryToken || !pendingDeliveryIds) return;
     const query = (batch: string[]) => readDelivery(deliveryPeer, deliveryToken, batch);
@@ -459,6 +477,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setMessageMenu(null);
     setCopyError(false);
     setAttachmentFeedback(null);
+    setAttachmentRetryFeedback(null);
+    restoreRetryFocus.current = null;
     setBookmarksOpen(false);
     setNotificationsOpen(false);
     deliveryTrigger.current = null;
@@ -954,23 +974,33 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   async function queueCurrentAttachment({ peerId, token }: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult> {
     if (!queueAttachment || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
         view.peerId !== peerId || view.attachmentToken !== token) return { status: 'unavailable' };
-    const selected = view;
+    const result = await queueAttachmentAndRefresh(view, token, () => queueAttachment({ peerId, token }));
+    return { status: result.status === 'busy' ? 'unavailable' : result.status };
+  }
+
+  function queueAttachmentAndRefresh(selected: HistoryView, token: string, queue: () => Promise<FriendsAttachmentQueueResult>,
+    onSettled?: (result: 'queued' | 'failed') => void) {
+    const { peerId } = selected;
     const epoch = liveEpoch.current;
-    const result = await runHistoryOperation(async (): Promise<FriendsAttachmentQueueResult & { page?: FriendsOpenConversationPage }> => {
-      const queued = await queueAttachment({ peerId, token });
-      if (queued.status !== 'queued' || epoch !== liveEpoch.current || document.hidden || !document.hasFocus()) return queued;
+    return runHistoryOperation(async (): Promise<FriendsAttachmentQueueResult & { page?: FriendsOpenConversationPage }> => {
+      const queued = await queue();
+      if (queued.status !== 'queued' || !open || epoch !== liveEpoch.current || document.hidden || !document.hasFocus()) return queued;
       try {
         return { ...queued, page: await open(peerId, null) };
       } catch {
         return queued;
       }
     }, outcome => {
-      if (outcome.status !== 'queued') return;
+      if (outcome.status !== 'queued') {
+        onSettled?.('failed');
+        return;
+      }
       const page = outcome.page;
       if (page && (page.status !== 'ready' || page.peerId !== peerId)) {
         close();
         return;
       }
+      onSettled?.('queued');
       const draftToken = page?.draftToken;
       if (draftToken) {
         setReplyDraft(previous => previous?.peerId === peerId && previous.draftToken === selected.draftToken ?
@@ -990,7 +1020,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           .filter(item => !freshKeys.has(historyKey(item)))] };
       });
     });
-    return { status: result.status === 'busy' ? 'unavailable' : result.status };
+  }
+
+  function retryCurrentAttachment(messageId: string, rowId: string, trigger: HTMLButtonElement) {
+    if (!retryAttachment || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        !view.attachmentToken || pending.current || writeInFlight.current || searchInFlight.current ||
+        document.hidden || !document.hasFocus()) return;
+    const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
+    if (item?.direction !== 'outgoing' || !item.attachment || item.deliveryStatus !== 'expired') return;
+    const { peerId, attachmentToken: token } = view;
+    setAttachmentRetryFeedback(null);
+    void queueAttachmentAndRefresh(view, token, () => retryAttachment({ peerId, messageId, token }), status => {
+      if (status === 'queued' && document.activeElement === trigger) restoreRetryFocus.current = { peerId, rowId, trigger };
+      setAttachmentRetryFeedback({ peerId, messageId, status });
+    });
   }
 
   function sendMessage(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult> {
@@ -1289,6 +1332,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
                   }}/>}
+                  {item.attachment && item.deliveryStatus === 'expired' && view.status === 'ready' && view.attachmentToken &&
+                    retryAttachment && open && <Button type="button" aria-disabled={writingConversation || searching || undefined}
+                      onClick={event => retryCurrentAttachment(item.messageId, rowId, event.currentTarget)}>
+                      {t('Повторить отправку')}
+                    </Button>}
                   {canRemoveMessage(view, item) && <button type="button"
                     className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
                     aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
@@ -1297,6 +1345,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     <Icon name="trash" size={16}/>
                   </button>}
                 </div>}
+                {view.kind === 'conversation' && attachmentRetryFeedback?.peerId === view.peerId &&
+                  attachmentRetryFeedback.messageId === item.messageId && (attachmentRetryFeedback.status === 'queued'
+                    ? <p role="status">{t('Файл добавлен в очередь.')}</p>
+                    : <p role="alert" className="text-error">{t('Не удалось повторить отправку файла.')}</p>)}
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={key} id={rowId} {...contextHandlers} dir="auto">

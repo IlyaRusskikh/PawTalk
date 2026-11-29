@@ -2167,6 +2167,62 @@ async function run() {
   await delay(30);
   check(opens.length === grantedOpen + 2 && !shown('Файл добавлен в очередь.'), 'A stale queue result reopened protected history');
 
+  const attachmentRetries = [];
+  window.desktop.retryFriendsAttachment = (...args) => deferred(attachmentRetries, args);
+  const expiredFile = { ...queuedFile, deliveryStatus:'expired' };
+  const expiredText = { ...expiredFile, messageId:'5'.repeat(64), text:'Expired regular text', attachment:undefined };
+  const retryPage = { ...queuePage, items:[expiredFile, expiredText, fileItem] };
+  const retryButton = () => [...(profile()?.querySelectorAll('.friends-outgoing-actions button') ?? [])]
+    .find(action => action.textContent.trim() === 'Повторить отправку');
+  await enterFriends([{ peerId }]);
+  const ungrantedRetryOpen = opens.length;
+  await click(peerId);
+  (await request(opens, ungrantedRetryOpen, [peerId, null])).resolve(retryPage);
+  await until(sentFileRow, 'Expired file fixture did not render');
+  check(!retryButton(), 'Retry was offered without a scoped grant');
+
+  await enterFriends([{ peerId }]);
+  const retryOpen = opens.length;
+  await click(peerId);
+  (await request(opens, retryOpen, [peerId, null])).resolve({ ...retryPage, attachmentToken:'retry-this-file' });
+  await until(retryButton, 'Expired file did not expose a manual retry');
+  check(retryButton().closest('li') === sentFileRow() && ![...messages().querySelectorAll('li')].find(row =>
+    row.textContent.includes(expiredText.text))?.textContent.includes('Повторить отправку'), 'An ordinary expired text had a file retry action');
+  profile().querySelector('li[id*="-incoming:"] [aria-label="Ответить"]').click();
+  await until(() => replyContext()?.textContent.includes(fileName), 'Retry fixture did not preserve the active reply');
+  const draftsBeforeRetry = draftSaves.length;
+  const retryInput = { peerId, messageId:expiredFile.messageId, token:'retry-this-file' };
+  retryButton().focus();
+  retryButton().click();
+  const failedRetry = await request(attachmentRetries, 0, [retryInput]);
+  retryButton().click();
+  check(attachmentRetries.length === 1, 'Two clicks issued concurrent retries');
+  failedRetry.resolve({ status:'unavailable' });
+  await until(() => button('Повторить отправку') && shown('Не удалось повторить отправку файла.'), 'Retry failure omitted its safe feedback');
+  check(opens.length === retryOpen + 1 && document.activeElement === retryButton(), 'A failure changed the history or lost focus');
+  retryButton().click();
+  (await request(attachmentRetries, 1, [retryInput])).resolve({ status:'queued' });
+  (await request(opens, retryOpen + 1, [peerId, null])).resolve({ ...retryPage, draftToken:'rebased-after-retry',
+    sendToken:'send-after-retry', attachmentToken:'new-retry-grant', items:[queuedFile, expiredText, fileItem] });
+  const queuedDelivery = () => sentFileRow()?.querySelector('[aria-label="В очереди"]');
+  await until(() => queuedDelivery() && document.activeElement === queuedDelivery(), 'A successful retry did not restore focus to delivery status');
+  check(!retryButton() && shown('Файл добавлен в очередь.') && exactDraft(composerDraft) &&
+    replyContext()?.textContent.includes(fileName) && draftSaves.length === draftsBeforeRetry && fileQueues.length === 3,
+    'Retry changed the draft, used the picker, or left a retry for an active attempt');
+
+  await enterFriends([{ peerId }]);
+  const staleRetryOpen = opens.length;
+  await click(peerId);
+  (await request(opens, staleRetryOpen, [peerId, null])).resolve({ ...retryPage, attachmentToken:'retry-this-file' });
+  await until(retryButton, 'Missing retry before privacy clear');
+  retryButton().click();
+  const staleRetry = await request(attachmentRetries, 2, [retryInput]);
+  window.dispatchEvent(new Event('blur'));
+  staleRetry.resolve({ status:'queued' });
+  await until(() => !retryButton() && !sentFileRow(), 'Blur did not clear protected retry state');
+  await delay(30);
+  check(opens.length === staleRetryOpen + 1 && !shown('Файл добавлен в очередь.'), 'A retry result after blur reopened protected history');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

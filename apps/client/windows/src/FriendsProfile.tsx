@@ -44,7 +44,7 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     showFriendsContactCard, copyShownFriendsContactCard,
-    copyFriendsMessageText, saveFriendsAttachment, queueFriendsAttachment,
+    copyFriendsMessageText, saveFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses,
@@ -76,6 +76,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           readUpdates: readFriendsConversationUpdates, onActivity: onFriendsDirectoryChanged,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           copyText: copyFriendsMessageText, saveAttachment: saveFriendsAttachment, queueAttachment: queueFriendsAttachment,
+          retryAttachment: retryFriendsAttachment,
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences
             ? { get: getFriendsNotificationPreferences, set: setFriendsNotificationPreferences } : undefined,

@@ -7,9 +7,10 @@ const textVersion = 1;
 const attachmentVersion = 2;
 const maxTextBytes = 64 * 1024;
 const maxTransfers = 10;
+const maxFileTransfers = 255;
 const headerBytes = 10;
 const transferBytes = 3 * 32 + 8;
-const maxRecordBytes = maxTextBytes + headerBytes + maxTransfers * transferBytes;
+const maxRecordBytes = maxTextBytes + headerBytes + maxFileTransfers * transferBytes;
 const validTime = value => Number.isSafeInteger(value) && value > 0;
 
 function invalidHistory() {
@@ -34,7 +35,8 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
   const sentAtMs = Number(record.readBigUInt64BE(2));
   const bodyOffset = headerBytes + count * transferBytes;
   const isAttachment = record[0] === attachmentVersion;
-  if ((!count && !isAttachment) || count > maxTransfers || !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
+  if ((!count && !isAttachment) || count > (isAttachment ? maxFileTransfers : maxTransfers) ||
+      !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
   const transfers = [];
   let previous = '';
   for (let offset = headerBytes; offset < bodyOffset; offset += transferBytes) {
@@ -68,14 +70,19 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
   return { sentAtMs, text, transfers };
 }
 
-function withTransfer(previous, address, expiresAtMs) {
+function withTransfer(previous, address, expiresAtMs, retryFloor) {
   const key = transferKey(address);
   const existing = previous.find(item => transferKey(item.address) === key);
   if (existing) {
     if (existing.expiresAtMs !== expiresAtMs) throw invalidHistory();
     return null;
   }
-  if (previous.length >= maxTransfers) throw invalidHistory();
+  if (retryFloor === undefined) {
+    if (previous.length >= maxTransfers) throw invalidHistory();
+  } else if (previous.length >= maxFileTransfers || expiresAtMs <= retryFloor ||
+      previous.filter(item => item.expiresAtMs > retryFloor).length >= maxTransfers) {
+    throw invalidHistory();
+  }
   return [...previous, { address, expiresAtMs }].sort((left, right) => {
     const leftKey = transferKey(left.address);
     const rightKey = transferKey(right.address);
@@ -117,10 +124,14 @@ function createOutgoingFileHistoryRecord({ metadata, sentAtMs }) {
   return writeRecord(attachmentVersion, sentAtMs, [], attachmentBody(metadata));
 }
 
-function addOutgoingFileHistoryTransfer(current, address, expiresAtMs) {
+function addOutgoingFileHistoryTransfer(current, address, expiresAtMs, retryFloor = 0) {
   if (!current?.attachment || !validTime(expiresAtMs) || expiresAtMs <= current.sentAtMs) throw invalidHistory();
-  const transfers = withTransfer(current.transfers, address, expiresAtMs);
+  const transfers = withTransfer(current.transfers, address, expiresAtMs, retryFloor);
   return transfers && writeRecord(attachmentVersion, current.sentAtMs, transfers, attachmentBody(current.attachment));
+}
+
+function outgoingFileHistoryHasRetryCapacity(transfers) {
+  return transfers.length <= maxFileTransfers - maxTransfers;
 }
 
 function outgoingHistoryBody({ text, attachment }) {
@@ -136,5 +147,6 @@ function projectOutgoingDelivery(transfers, nowMs) {
 }
 
 module.exports = { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey: markKey,
-  createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingHistoryBody, projectOutgoingDelivery,
+  createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity,
+  outgoingHistoryBody, projectOutgoingDelivery,
   maxOutgoingHistoryRecordBytes: maxRecordBytes };

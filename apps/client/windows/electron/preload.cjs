@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('desktop', {
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   saveFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-save', input),
   queueFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-queue', input),
+  retryFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-retry', input),
   copyFriendsMessageText: text => ipcRenderer.invoke('friends-message-text-copy', text),
   removeFriendsHistoryMessage: (peerId, messageId, direction) => ipcRenderer.invoke('friends-history-remove',
     direction === undefined ? { peerId, messageId } : { peerId, messageId, direction }),
