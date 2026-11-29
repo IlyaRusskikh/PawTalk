@@ -13,12 +13,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -82,13 +85,12 @@ func readRelayAttachmentHTTPTestResponse(t *testing.T, response *http.Response, 
 	return response.Header
 }
 
-func startRelayAttachmentHTTPTestServer(t *testing.T, handler http.Handler) func(context.Context) *relayAttachmentHTTPTestPeer {
+func newRelayAttachmentHTTPTestServer(t *testing.T, handler http.Handler) (*httptest.Server, tls.Certificate) {
 	t.Helper()
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin := sha256.Sum256(certificate.Certificate[0])
 	server := httptest.NewUnstartedServer(handler)
 	server.TLS = &tls.Config{
 		Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13,
@@ -96,6 +98,13 @@ func startRelayAttachmentHTTPTestServer(t *testing.T, handler http.Handler) func
 	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
+	return server, certificate
+}
+
+func startRelayAttachmentHTTPTestServer(t *testing.T, handler http.Handler) func(context.Context) *relayAttachmentHTTPTestPeer {
+	t.Helper()
+	server, certificate := newRelayAttachmentHTTPTestServer(t, handler)
+	pin := sha256.Sum256(certificate.Certificate[0])
 	roots := x509.NewCertPool()
 	roots.AddCert(certificate.Leaf)
 	return func(ctx context.Context) *relayAttachmentHTTPTestPeer {
@@ -122,6 +131,72 @@ func startRelayAttachmentHTTPTestServer(t *testing.T, handler http.Handler) func
 		}
 		return &relayAttachmentHTTPTestPeer{connection: secure, reader: bufio.NewReader(secure), endpoint: server.URL + relayMailboxHTTPPath}
 	}
+}
+
+func TestRelayAttachmentHTTPNodeBinaryTransport(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("The Windows Client mailbox fixture requires Node.js")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	fixture := newManagedAttachmentTestFixture(t, ctx)
+	fixture.gate.runtime.discardCredential(fixture.senderToken)
+	fixture.gate.runtime.discardCredential(fixture.readerToken)
+	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: 2 << 20, MaxReservedBytes: 2 << 20,
+		MaxReservations: 2, MaxRetainedReservations: 4, MaxSenderReservedBytes: 2 << 20,
+		MaxSenderReservations: 2, MaxSenderRetained: 4, MaxTTL: time.Minute}
+	attachments, err := newRelayAttachmentMailbox(fixture.gate, lease, authorizeStoredRelayDirectRoute, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox := relayDeviceMailbox{gate: fixture.gate, authorize: authorizeStoredRelayDirectRoute,
+		broker: &relayDeviceMailboxTestBroker{}, maxTTL: time.Minute, attachments: attachments,
+		limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 4}}
+	server, cert := newRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+	certificate := cert.Certificate[0]
+	pin := sha256.Sum256(certificate)
+	device := func(profileID, deviceID string, scopes relayRequestScope, key ed25519.PrivateKey) relayMailboxHTTPClientDevice {
+		t.Helper()
+		roster, err := loadRelayRoster(ctx, fixture.store.db, fixture.scope, profileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		privateKey, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return relayMailboxHTTPClientDevice{
+			Expected: relaySessionClientExpectation{
+				RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
+				ProfileID: profileID, DeviceID: deviceID, RosterHead: roster.head,
+				Scopes: scopes, Fingerprint: hex.EncodeToString(pin[:]),
+			},
+			DeviceKey: privateKey,
+		}
+	}
+	permission := fixture.permission
+	clientInput, err := json.Marshal(map[string]any{
+		"attachments": true, "origin": server.URL, "fixtureClockMs": fixture.now.UnixMilli(),
+		"certPem":    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
+		"sender":     device(permission.SenderID, permission.SenderDeviceID, relayDirectSend, newTestMemberSigner(71).device),
+		"recipient":  device(permission.RecipientID, permission.RecipientDeviceID, relayDirectReceive, newTestMemberSigner(72).device),
+		"envelopeId": strings.Repeat("7", 64), "expiresAtMs": fixture.now.Add(30 * time.Second).UnixMilli(),
+		"ciphertext": base64.StdEncoding.EncodeToString([]byte("opaque attached message")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "client", "windows", "tests", "dm-relay-mailbox-http-client.cjs")
+	command := exec.CommandContext(ctx, node, script)
+	hideWindow(command)
+	command.Stdin = bytes.NewReader(clientInput)
+	output, err := command.CombinedOutput()
+	if err != nil || !bytes.Contains(output, []byte("PASS Relay attachment binary transport and offset recovery")) {
+		t.Fatalf("Node attachment transport: %v\n%s", err, output)
+	}
+	t.Log(strings.TrimSpace(string(output)))
 }
 
 func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *relayAttachmentHTTPTestPeer,

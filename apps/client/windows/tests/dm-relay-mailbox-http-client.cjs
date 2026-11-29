@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createHash, createPrivateKey } = require('node:crypto');
 const { once } = require('node:events');
 const { readFileSync } = require('node:fs');
+const { Readable } = require('node:stream');
 const { connect } = require('node:tls');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { signRelayDeviceChallenge } = require('../electron/dm-relay-session.cjs');
@@ -12,6 +13,68 @@ const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-pre
 
 const deny = error => error.code === 'DM_RELAY_MAILBOX_DENIED';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function exerciseAttachmentTransport({ sender, recipient, reopenSender, reopenRecipient, submission, key }) {
+  assert.equal(sender.supportsAttachments, true);
+  assert.equal(recipient.supportsAttachments, true);
+  const bytes = Buffer.alloc(1024 * 1024 + 13);
+  for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+  const metadata = {
+    requestId: '9'.repeat(64), recipientId: submission.recipientId, recipientDeviceId: submission.recipientDeviceId,
+    envelopeId: key.envelopeId, expiresAtMs: submission.expiresAtMs, ciphertextBytes: bytes.length, digest: digest(bytes),
+  };
+  const fence = { withSend(start) { start(); } };
+  const reserved = await sender.reserveAttachment(metadata, fence);
+  assert.match(reserved.objectId, /^[a-f0-9]{64}$/);
+  assert.equal(reserved.state, 'reserved');
+  assert.deepEqual(await sender.reserveAttachment(metadata, fence), reserved);
+  const attached = { ...submission, attachmentIds: [reserved.objectId] };
+  await assert.rejects(sender.submitWithAttachments(attached, fence), deny);
+  function* blocks() {
+    for (let offset = 0; offset < bytes.length; offset += 48 * 1024) {
+      yield bytes.subarray(offset, offset + 48 * 1024);
+    }
+  }
+  const uploaded = await sender.uploadAttachment({
+    objectId: reserved.objectId, ciphertextBytes: bytes.length, source: Readable.from(blocks()),
+  }, fence);
+  assert.deepEqual(uploaded, { objectId: reserved.objectId, state: 'published' });
+  const sequence = await sender.submitWithAttachments(attached, fence);
+  assert.equal(await sender.submitWithAttachments(attached, fence), sequence);
+  assert.deepEqual(await recipient.fetch(key, fence), { ciphertext: submission.ciphertext, expiresAtMs: submission.expiresAtMs });
+
+  const address = { ...key, objectId: reserved.objectId, ciphertextBytes: bytes.length };
+  await assert.rejects(sender.downloadAttachment({ ...address, offset: 0, consume() {
+    assert.fail('sender-only session received attachment data');
+  } }, fence), deny);
+  let partial;
+  await assert.rejects(recipient.downloadAttachment({ ...address, offset: 0, async consume(chunk) {
+    partial = Buffer.from(chunk);
+    throw Object.assign(new Error('synthetic local sink interruption'), { code: 'DM_RELAY_MAILBOX_BUSY' });
+  } }, fence), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+  assert(partial?.length > 0 && partial.length < bytes.length);
+  recipient.close();
+
+  const recovered = await reopenRecipient();
+  await recovered.acknowledge(key, digest(submission.ciphertext), fence);
+  const rest = [partial];
+  const result = await recovered.downloadAttachment({
+    ...address, offset: partial.length,
+    async consume(chunk) { rest.push(Buffer.from(chunk)); },
+  }, fence);
+  assert.deepEqual(result, { ciphertextBytes: bytes.length, offset: partial.length, receivedBytes: bytes.length - partial.length });
+  assert.deepEqual(Buffer.concat(rest), bytes);
+  const retry = await reopenSender();
+  const unread = new Readable({ read() { assert.fail('already published retry consumed a new body'); } });
+  try {
+    assert.deepEqual(await retry.uploadAttachment({
+      objectId: reserved.objectId, ciphertextBytes: bytes.length, source: unread,
+    }, fence), uploaded);
+  } finally {
+    unread.destroy();
+  }
+  console.log('PASS Relay attachment binary transport and offset recovery');
+}
 
 async function main() {
   const fixture = JSON.parse(readFileSync(0, 'utf8'));
@@ -53,7 +116,9 @@ async function main() {
   async function open(device, deviceKey = decodeKey(device)) {
     const client = await openRelayMailbox({
       origin, expected: device.expected, signal, openTLS,
-      signChallenge: input => signRelayDeviceChallenge({ ...input, deviceKey })
+      signChallenge: input => signRelayDeviceChallenge({
+        ...input, deviceKey, clock: fixture.attachments ? () => fixture.fixtureClockMs : Date.now,
+      })
     });
     sessions.push(client);
     return client;
@@ -63,7 +128,6 @@ async function main() {
     const senderKey = decodeKey(fixture.sender);
     const sender = await open(fixture.sender, senderKey);
     const recipient = await open(fixture.recipient);
-    const sibling = await open(fixture.sibling);
     const key = {
       senderId: fixture.sender.expected.profileId, senderDeviceId: fixture.sender.expected.deviceId, envelopeId
     };
@@ -71,6 +135,14 @@ async function main() {
       recipientId: fixture.recipient.expected.profileId, recipientDeviceId: fixture.recipient.expected.deviceId,
       envelopeId, expiresAtMs, ciphertext
     };
+    if (fixture.attachments) {
+      await exerciseAttachmentTransport({
+        sender, recipient, reopenSender: () => open(fixture.sender, senderKey),
+        reopenRecipient: () => open(fixture.recipient), submission, key,
+      });
+      return;
+    }
+    const sibling = await open(fixture.sibling);
     if (fixture.foreign) {
       const foreign = await open(fixture.foreign);
       const codeId = 'f'.repeat(64);

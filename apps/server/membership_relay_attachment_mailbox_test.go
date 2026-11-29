@@ -44,6 +44,7 @@ type managedAttachmentTestFixture struct {
 func newManagedAttachmentTestFixture(t *testing.T, ctx context.Context) *managedAttachmentTestFixture {
 	t.Helper()
 	fixture := newRelayRosterTestFixture(t)
+	fixture.limits.ChallengeTTL = 10 * time.Second
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 32}
 	genesis := testRelayAuthorityGenesis(t, fixture, authority)
 	sender, recipient := newTestMemberSigner(71), newTestMemberSigner(72)

@@ -1,6 +1,7 @@
 'use strict';
 
 const https = require('node:https');
+const { addAbortSignal, Readable } = require('node:stream');
 const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
@@ -18,6 +19,8 @@ const maxRosterProofBytes = 8192;
 const maxFriendSenderBytes = 2 * maxRosterProofBytes + maxSignalIdentityBytes + 128;
 const maxFriendRosterChainBytes = maximumRosterChainProofs * maxRosterProofBytes + 128;
 const requestTimeoutMs = 5000;
+const transferTimeoutMs = 120_000;
+const attachmentChunkBytes = 64 * 1024;
 const maxPendingCalls = 8;
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
 const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issuedMs', 'expiresMs'];
@@ -300,14 +303,14 @@ class MailboxAgent extends https.Agent {
   }
 }
 
-function readMailboxResponse(response, socket, maxBytes, resolve, reject) {
+function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy = false) {
   response.once('aborted', () => reject(mailboxError('CLOSED')));
   response.once('error', () => reject(mailboxError('CLOSED')));
   const length = response.headers['content-length'];
   const contentType = response.headers['content-type'];
   const contentEncoding = response.headers['content-encoding'];
   if (response.socket !== socket || response.httpVersion !== '1.1'
-    || (response.statusCode !== 200 && response.statusCode !== 403)
+    || (response.statusCode !== 200 && response.statusCode !== 403 && !(allowBusy && response.statusCode === 503))
     || typeof length !== 'string' || !/^[1-9][0-9]{0,8}$/.test(length) || Number(length) > maxBytes
     || typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)
     || (contentEncoding && contentEncoding !== 'identity') || response.headers['transfer-encoding']) {
@@ -337,11 +340,77 @@ function readMailboxResponse(response, socket, maxBytes, resolve, reject) {
         reject(isShape(reply, ['error']) && reply.error === 'denied' ? mailboxError('DENIED') : mailboxError('PROTOCOL'));
         return;
       }
+      if (response.statusCode === 503) {
+        reject(isShape(reply, ['error']) && reply.error === 'unavailable' ? mailboxError('BUSY') : mailboxError('PROTOCOL'));
+        return;
+      }
       resolve(reply);
     } catch {
       reject(mailboxError('PROTOCOL'));
     }
   });
+}
+
+function readAttachmentFraming(response, socket, contentType) {
+  const headers = response.headersDistinct;
+  const length = headers['content-length'];
+  const type = headers['content-type'];
+  if (response.socket !== socket || response.httpVersion !== '1.1'
+      || (response.statusCode !== 200 && response.statusCode !== 403 && response.statusCode !== 503)
+      || length?.length !== 1 || !/^[1-9][0-9]{0,15}$/.test(length[0]) || !Number.isSafeInteger(Number(length[0]))
+      || type?.length !== 1 || type[0] !== (response.statusCode === 200 ? contentType : 'application/json')
+      || headers['content-encoding'] || headers['transfer-encoding'] || headers.trailer) {
+    throw mailboxError('PROTOCOL');
+  }
+  return Number(length[0]);
+}
+
+async function receiveAttachmentBytes(response, declared, { ciphertextBytes, offset, consume }, transferSignal) {
+  const sizes = response.headersDistinct['pawtalk-attachment-size'];
+  const offsets = response.headersDistinct['pawtalk-attachment-offset'];
+  if (sizes?.length !== 1 || sizes[0] !== String(ciphertextBytes) || offsets?.length !== 1 || offsets[0] !== String(offset)
+      || declared !== ciphertextBytes - offset) throw mailboxError('PROTOCOL');
+  let receivedBytes = 0;
+  for await (const chunk of response) {
+    if (chunk.length > declared - receivedBytes) throw mailboxError('PROTOCOL');
+    for (let start = 0; start < chunk.length; start += attachmentChunkBytes) {
+      if (transferSignal.aborted) throw mailboxError('CLOSED');
+      try {
+        await consume(chunk.subarray(start, start + attachmentChunkBytes), transferSignal);
+      } catch {
+        // Only an authenticated HTTP response can report a Relay denial or busy state.
+        throw mailboxError('CLOSED');
+      }
+    }
+    receivedBytes += chunk.length;
+  }
+  if (transferSignal.aborted || !response.complete || receivedBytes !== declared) throw mailboxError('CLOSED');
+  return { ciphertextBytes, offset, receivedBytes };
+}
+
+async function writeAttachmentBytes(request, { source, ciphertextBytes }, transferSignal) {
+  let received = 0;
+  let lastByte;
+  for await (const chunk of addAbortSignal(transferSignal, source)) {
+    if (!Buffer.isBuffer(chunk) || chunk.length > ciphertextBytes - received) throw mailboxError('INVALID');
+    if (!chunk.length) continue;
+    received += chunk.length;
+    let part = chunk;
+    // Confirm the source ends at its declared length before the relay can
+    // receive a complete upload and publish it.
+    if (received === ciphertextBytes) {
+      lastByte = chunk.at(-1);
+      part = chunk.subarray(0, -1);
+    }
+    for (let start = 0; start < part.length; start += attachmentChunkBytes) {
+      if (transferSignal.aborted) throw mailboxError('CLOSED');
+      await new Promise((resolve, reject) =>
+        request.write(part.subarray(start, start + attachmentChunkBytes), error => error ? reject(error) : resolve()));
+    }
+  }
+  if (received !== ciphertextBytes || lastByte === undefined) throw mailboxError('INVALID');
+  if (transferSignal.aborted) throw mailboxError('CLOSED');
+  request.end(Buffer.of(lastByte));
 }
 
 // Trusted main-process callers choose the verified route, exact local device
@@ -433,11 +502,100 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     }
   }
 
-  function serial(build, parse, maxBytes, beforeSend, operationSignal, withSend) {
+  async function exchangeAttachment(upload, download, operationSignal) {
+    if (lifetime.signal.aborted || !socket.writable || !credential) throw mailboxError('CLOSED');
+    if (upload?.source.destroyed || (upload && Readable.isDisturbed(upload.source))) throw mailboxError('INVALID');
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), transferTimeoutMs).unref();
+    const signals = [lifetime.signal, deadline.signal];
+    if (operationSignal) signals.push(operationSignal);
+    const transferSignal = AbortSignal.any(signals);
+    const headers = { Authorization: 'Bearer ' + credential };
+    let body;
+    if (upload) {
+      headers['Content-Type'] = 'application/octet-stream';
+      headers['Content-Length'] = String(upload.ciphertextBytes);
+      headers['PawTalk-Attachment-Id'] = upload.objectId;
+      headers.Expect = '100-continue';
+    } else {
+      const { objectId, senderId, senderDeviceId, envelopeId, offset } = download;
+      body = Buffer.from(JSON.stringify({ op: 'fetchAttachment', objectId, senderId, senderDeviceId, envelopeId, offset }), 'utf8');
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = String(body.length);
+    }
+    let onAbort;
+    try {
+      return await new Promise((resolve, reject) => {
+        let uploadTask;
+        let responseStarted = false;
+        onAbort = () => reject(mailboxError('CLOSED'));
+        transferSignal.addEventListener('abort', onAbort, { once: true });
+        const request = https.request(url, {
+          method: upload ? 'PUT' : 'POST', agent, headers, maxHeaderSize: 8192, signal: transferSignal,
+        }, response => {
+          responseStarted = true;
+          async function receive() {
+            const declared = readAttachmentFraming(response, socket, upload ? 'application/json' : 'application/octet-stream');
+            if (!upload && response.statusCode === 200) return receiveAttachmentBytes(response, declared, download, transferSignal);
+            const connection = response.headersDistinct.connection;
+            if (upload && (!uploadTask || response.statusCode !== 200) &&
+                (connection?.length !== 1 || connection[0].toLowerCase() !== 'close')) {
+              throw mailboxError('PROTOCOL');
+            }
+            const reply = await new Promise((accept, deny) =>
+              readMailboxResponse(response, socket, maxControlBytes, accept, deny, true));
+            const reservation = attachmentReservationFrom(reply);
+            if (reservation.objectId !== upload.objectId || reservation.state !== 'published') throw mailboxError('PROTOCOL');
+            if (uploadTask) await uploadTask;
+            return reservation;
+          }
+          // Malformed or interrupted streams must not get a second request
+          // on the credential's socket.
+          response.once('error', () => reject(mailboxError('CLOSED')));
+          receive().then(resolve, reject);
+        });
+        request.once('socket', actual => {
+          if (actual !== socket) request.destroy(mailboxError('CLOSED'));
+        });
+        request.once('upgrade', () => reject(mailboxError('PROTOCOL')));
+        request.once('error', error => {
+          reject(mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED'));
+        });
+        if (upload) {
+          request.on('continue', () => {
+            if (uploadTask || responseStarted) {
+              reject(mailboxError('PROTOCOL'));
+              return;
+            }
+            uploadTask = writeAttachmentBytes(request, upload, transferSignal);
+            uploadTask.catch(reject);
+          });
+          request.flushHeaders();
+        } else {
+          request.end(body);
+        }
+      });
+    } catch (error) {
+      if (upload || (error?.code !== 'DM_RELAY_MAILBOX_DENIED' && error?.code !== 'DM_RELAY_MAILBOX_BUSY')) close();
+      throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('CLOSED');
+    } finally {
+      clearTimeout(timer);
+      transferSignal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  function serial(build, parse, maxBytes, ...guard) {
+    return queueOperation(() => {
+      const payload = build();
+      return operationSignal => exchange(payload, parse, maxBytes, true, operationSignal);
+    }, ...guard);
+  }
+
+  function queueOperation(prepare, beforeSend, operationSignal, withSend) {
     if (operationSignal !== undefined && !(operationSignal instanceof AbortSignal)) throw mailboxError('INVALID');
     if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
     if (pending >= maxPendingCalls) throw mailboxError('BUSY');
-    const payload = build();
+    const run = prepare();
     pending++;
     // The guard runs after earlier operations, immediately before the
     // authenticated write. A local revocation does not poison the connection.
@@ -449,7 +607,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!withSend) {
         if (beforeSend) await beforeSend();
         requireLive();
-        return exchange(payload, parse, maxBytes, true, operationSignal);
+        return run(operationSignal);
       }
       // The caller may hold its local read fences until the request is handed
       // to the pinned transport. It releases them before waiting for a reply.
@@ -459,7 +617,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         await withSend(() => {
           if (!handoffOpen || response) throw mailboxError('INVALID');
           requireLive();
-          response = exchange(payload, parse, maxBytes, true, operationSignal);
+          response = run(operationSignal);
           response.catch(() => {});
         });
       } catch (error) {
@@ -530,6 +688,25 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!attachmentIds.every(attachmentId) || new Set(attachmentIds).size !== attachmentIds.length) throw mailboxError('INVALID');
       return serial(() => ({ op: 'submitWithAttachments', ...outgoingEnvelope(input), attachmentIds }),
         sequenceFrom, maxControlBytes, ...sendGuard(guard));
+    },
+    async uploadAttachment(input, guard) {
+      if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
+      const { objectId, ciphertextBytes, source } = input ?? {};
+      if (!isShape(input, ['objectId', 'ciphertextBytes', 'source']) || !attachmentId(objectId)
+          || !timestamp(ciphertextBytes) || !(source instanceof Readable) || source.destroyed || Readable.isDisturbed(source)) {
+        throw mailboxError('INVALID');
+      }
+      return queueOperation(() => signal => exchangeAttachment({ objectId, ciphertextBytes, source }, null, signal),
+        ...sendGuard(guard));
+    },
+    async downloadAttachment(input, guard) {
+      if (!supportsAttachments || !(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      const { objectId, offset, ciphertextBytes, consume } = input ?? {};
+      if (!isShape(input, ['senderId', 'senderDeviceId', 'envelopeId', 'objectId', 'offset', 'ciphertextBytes', 'consume'])
+          || !attachmentId(objectId) || !timestamp(ciphertextBytes) || !Number.isSafeInteger(offset)
+          || offset < 0 || offset >= ciphertextBytes || typeof consume !== 'function') throw mailboxError('INVALID');
+      const download = { ...senderAddress(input), objectId, offset, ciphertextBytes, consume };
+      return queueOperation(() => signal => exchangeAttachment(null, download, signal), ...sendGuard(guard));
     },
     async fetch(input, guard) {
       return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, ...sendGuard(guard));
