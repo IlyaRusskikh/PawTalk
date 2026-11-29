@@ -128,7 +128,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const protectedMessaging = nativeSignal ? {
     ...messaging,
-    acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity }),
+    acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true }),
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope }),

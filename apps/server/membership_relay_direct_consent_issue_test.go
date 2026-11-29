@@ -130,19 +130,22 @@ func testIssueConsentHTTPFromSettledContact(t *testing.T, ctx context.Context, f
 		return peer
 	}
 	left, right := open(requester, 61), open(responder, 62)
-	issue := map[string]any{"op": "issueDirectConsent", "requesterId": key.RequesterID, "requestId": key.RequestID}
+	issue := map[string]any{"op": "issueDirectConsent", "requesterId": key.RequesterID, "requestId": key.RequestID,
+		"includeRouteExpiry": true}
 	issueFor := func(session *relayAttachmentHTTPTestPeer, expectedPeer relayDirectRoutePairDevice) relayDirectConsentIssueReply {
 		t.Helper()
 		var offer relayDirectConsentIssueReply
 		readRelayAttachmentHTTPTestResponse(t, session.post(t, ctx, issue), http.StatusOK, &offer)
-		if !validHexID(offer.Digest, 64) || offer.PeerProfileID != expectedPeer.ProfileID || offer.PeerDeviceID != expectedPeer.DeviceID {
+		if !validHexID(offer.Digest, 64) || offer.PeerProfileID != expectedPeer.ProfileID || offer.PeerDeviceID != expectedPeer.DeviceID ||
+			offer.ChallengeExpiresAtMS <= 0 || offer.RouteExpiresAtMS <= offer.ChallengeExpiresAtMS {
 			t.Fatalf("wrong exact device on issue: %+v", offer)
 		}
 		return offer
 	}
 	first := issueFor(left, responder)
 	second := issueFor(right, requester)
-	if second.Digest != first.Digest || second.ChallengeExpiresAtMS != first.ChallengeExpiresAtMS {
+	if second.Digest != first.Digest || second.ChallengeExpiresAtMS != first.ChallengeExpiresAtMS ||
+		second.RouteExpiresAtMS != first.RouteExpiresAtMS {
 		t.Fatal("participants received different terms")
 	}
 	confirmed := map[string]any{"op": "confirmDirectConsent", "digest": first.Digest}
@@ -160,11 +163,59 @@ func testIssueConsentHTTPFromSettledContact(t *testing.T, ctx context.Context, f
 	if recovered := issueFor(left, responder); recovered != first {
 		t.Fatal("new session did not recover the same stored offer")
 	}
+	legacy := map[string]any{"op": "issueDirectConsent", "requesterId": key.RequesterID, "requestId": key.RequestID}
+	var legacyReply map[string]any
+	readRelayAttachmentHTTPTestResponse(t, left.post(t, ctx, legacy), http.StatusOK, &legacyReply)
+	if len(legacyReply) != 4 || legacyReply["digest"] != first.Digest || legacyReply["routeExpiresAtMs"] != nil {
+		t.Fatal("legacy request did not receive the same offer in the exact legacy response shape")
+	}
 	testNodeReopensConsentOffer(t, ctx, fixture, mailbox, key, first.Digest, requester, responder)
 	readRelayAttachmentHTTPTestResponse(t, left.post(t, ctx, map[string]any{
 		"op": "invalidateDirectConsent", "digest": first.Digest, "requestId": strings.Repeat("e", 64),
 	}), http.StatusOK, nil)
 	readRelayAttachmentHTTPTestResponse(t, right.post(t, ctx, issue), http.StatusForbidden, nil)
+}
+
+func TestRelayDirectConsentRejectsNonOptInRouteExpiryFlag(t *testing.T) {
+	for _, flag := range []string{"false", "null", `"true"`, "1"} {
+		_, err := readRelayMailboxHTTPRequest(strings.NewReader(`{"op":"issueDirectConsent","requesterId":"x","requestId":"y","includeRouteExpiry":` + flag + `}`))
+		if !errors.Is(err, errRelaySessionDenied) {
+			t.Fatalf("route expiry flag %s unexpectedly parsed: %v", flag, err)
+		}
+	}
+}
+
+func TestRelayDirectConsentRevokesExpiredTermsWithExactReplay(t *testing.T) {
+	publisher, terms, host, fixture := newDirectConsentPublisherFixture(t)
+	ctx := t.Context()
+	pair := terms.pair()
+	first, second := directConsentTestActor(terms.route.First), directConsentTestActor(terms.route.Second)
+	if committed, err := publisher.confirm(ctx, terms, pair.first, first); err != nil || committed {
+		t.Fatalf("first confirmation committed=%t, err=%v", committed, err)
+	}
+	if committed, err := publisher.confirm(ctx, terms, pair.second, second); err != nil || !committed {
+		t.Fatalf("second confirmation committed=%t, err=%v", committed, err)
+	}
+	fixture.now = time.UnixMilli(terms.route.ExpiresAtMS).Add(time.Millisecond)
+	operation := strings.Repeat("e", 64)
+	if err := publisher.invalidate(ctx, pair, terms.fence, operation, first); err != nil {
+		t.Fatalf("expired permission could not be explicitly revoked: %v", err)
+	}
+	if err := publisher.invalidate(ctx, pair, terms.fence, operation, first); err != nil {
+		t.Fatalf("exact invalidation replay failed: %v", err)
+	}
+	if err := publisher.invalidate(ctx, pair, terms.fence, operation, second); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("second actor replay on the old fence = %v", err)
+	}
+	if host.transitions != 6 {
+		t.Fatalf("expected one revocation mutation and no replay mutations, transitions=%d", host.transitions)
+	}
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	routes, err := loadDirectRoutePair(ctx, tx, pair.scope, directRoutePairAddresses(pair.first, pair.second))
+	if err != nil || !routes[0].Revoked || !routes[1].Revoked || routes[0].Revision != 2 || routes[1].Revision != 2 {
+		t.Fatalf("expired permissions were not durably revoked in both directions: %+v, %v", routes, err)
+	}
 }
 
 func TestRelayDirectConsentContactRequiresOriginalFence(t *testing.T) {

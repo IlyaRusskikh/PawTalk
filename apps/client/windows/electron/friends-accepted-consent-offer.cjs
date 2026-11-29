@@ -22,7 +22,8 @@ function requireSelectedMailbox(mailbox, localProfileId, { localDeviceId, route 
 
 // Main only. The provider must hold explicit current selection, active device
 // authority and local profile/foreground authorization through withCurrent.
-async function issueAcceptedConsentOffer({ storage, localProfileId, peerProfileId, authorize, requireCurrent, signal, now = Date.now }) {
+async function issueAcceptedConsentOffer({ storage, localProfileId, peerProfileId, authorize, requireCurrent, signal,
+  includeRouteExpiry = false, now = Date.now }) {
   if (!isId(localProfileId) || !isId(peerProfileId) || localProfileId === peerProfileId ||
       typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function') {
     throw new Error('Invalid Friends consent offer scope');
@@ -58,7 +59,8 @@ async function issueAcceptedConsentOffer({ storage, localProfileId, peerProfileI
     if (!mayProceed()) return null;
     requireSelectedMailbox(mailbox, localProfileId, job);
     const requesterId = job.direction === 'outgoing' ? localProfileId : peerProfileId;
-    const offer = await mailbox.issueDirectConsent({ requesterId, requestId: job.requestId }, { signal,
+    const offer = await mailbox.issueDirectConsent({ requesterId, requestId: job.requestId,
+      ...(includeRouteExpiry && { includeRouteExpiry: true }) }, { signal,
       async withSend(handoff) {
         let started = false;
         await authority.withCurrent(() => storage.transaction(async tx => {
@@ -78,7 +80,8 @@ async function issueAcceptedConsentOffer({ storage, localProfileId, peerProfileI
         requireSelectedMailbox(mailbox, localProfileId, job);
         // A persisted offer can identify an already active pair after its
         // original challenge expired. Only the local authority bounds this use.
-        return Object.freeze({ digest: offer.digest, binding, expiresAtMs: deadline });
+        return Object.freeze({ digest: offer.digest, binding, expiresAtMs: deadline,
+          ...(offer.routeExpiresAtMs !== undefined && { routeExpiresAtMs: offer.routeExpiresAtMs }) });
       });
     });
     return live() ? bound ?? null : null;

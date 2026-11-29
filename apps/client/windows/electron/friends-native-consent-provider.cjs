@@ -7,6 +7,9 @@ const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
+const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
+const { readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction } =
+  require('./friends-consent-revocations.cjs');
 
 const directScopes = 4 | 8;
 const isRevision = value => Number.isSafeInteger(value) && value > 0;
@@ -29,7 +32,7 @@ function mailboxMatches(mailbox, local, route) {
 
 // This provider handles the Relay consent control plane. E2EE session keys
 // and authority to use an observed active route are separate concerns.
-function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now = Date.now, openTLS }) {
+function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trackRevocations = false, now = Date.now, openTLS }) {
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity });
   const sessionPools = new WeakMap();
@@ -150,7 +153,38 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
     return current() ? Object.freeze({ mailbox, binding, expiresAtMs, requireCurrent: current, withCurrent }) : null;
   }
 
-  return Object.freeze({ authorize });
+  async function revoke({ context, storage, signal, requireCurrent }) {
+    const { localProfileId, localDeviceId, digest, requestId, route } = context;
+    const lease = await acquireNativeFriendsRequestRoute({ identity: friendsIdentity, devices, rosters, storage,
+      route, profileId: localProfileId, localDeviceId, receive: true, requireCurrent, signal, clock: now });
+    if (!lease) return false;
+    let mailbox;
+    try {
+      const exact = { localProfileId, digest, requestId };
+      const withSend = start => lease.withCurrent(current => storage.transaction(async tx => {
+        const nowMs = lease.readTime();
+        if (nowMs === null || !current()) return;
+        const queued = await readFriendsConsentRevocationFromTransaction(tx, { ...exact, nowMs });
+        const at = lease.readTime();
+        if (queued?.requestId === requestId && queued.localDeviceId === localDeviceId &&
+            sameRoute(queued.route, route) && at !== null && at < queued.routeExpiresAtMs && current()) start();
+      }));
+      mailbox = await openRelayMailbox({ origin: route.origin, signal, ...(openTLS && { openTLS }),
+        expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId, generationId: route.generationId,
+          profileId: localProfileId, deviceId: localDeviceId, rosterHead: lease.rosterHead, scopes: directScopes },
+        signChallenge: lease.signChallenge, withHandshakeSend: withSend,
+      });
+      if (!lease.requireCurrent() || !mailboxMatches(mailbox, { profileId: localProfileId, deviceId: localDeviceId }, route)) return false;
+      await mailbox.invalidateDirectConsent({ digest, requestId }, { signal, withSend });
+      // Successful invalidation is historical, even if the admission expired
+      // while the reply was in flight. Only the same queued operation settles.
+      return storage.transaction(tx => settleFriendsConsentRevocationFromTransaction(tx, { ...exact, nowMs: now() }));
+    } finally {
+      try { mailbox?.close(); } finally { lease.release(); }
+    }
+  }
+
+  return Object.freeze({ authorize, ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 
 module.exports = { createFriendsNativeConsentProvider };

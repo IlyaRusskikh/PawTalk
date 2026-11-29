@@ -447,11 +447,14 @@ async function main() {
       const guard = { withSend: handoff => handoff() };
       for (const [client, peer] of [[sender, fixture.recipient.expected], [recipient, fixture.sender.expected]]) {
         assert.equal(client.supportsDirectConsentIssue, true);
-        const offer = await client.issueDirectConsent(request, guard);
+        const offer = await client.issueDirectConsent({ ...request, includeRouteExpiry: true }, guard);
         assert.equal(offer.digest, expectedDigest);
         assert.equal(offer.peerProfileId, peer.profileId);
         assert.equal(offer.peerDeviceId, peer.deviceId);
-        assert.equal((await client.lookupDirectConsent({ digest: offer.digest }, guard)).active, true);
+        const active = await client.lookupDirectConsent({ digest: offer.digest }, guard);
+        assert.equal(active.active, true);
+        assert.ok(offer.routeExpiresAtMs > offer.challengeExpiresAtMs);
+        assert.equal(active.expiresAtMs, offer.routeExpiresAtMs);
       }
       console.log('PASS stored Relay consent offer recovered through both signed Node sessions');
       return;

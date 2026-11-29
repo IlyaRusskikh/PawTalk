@@ -27,6 +27,7 @@ type relayNativeFirstContactAttempt struct {
 type relayFirstContactLostReply struct {
 	next             http.Handler
 	bilateralConsent bool
+	revokeConsent    bool
 	mu               sync.Mutex
 	attempts         []relayNativeFirstContactAttempt
 	acknowledgements []relayNativeFirstContactAttempt
@@ -37,6 +38,8 @@ type relayFirstContactLostReply struct {
 	halfConfirmed    string
 	consentReplies   []bool
 	directSubmits    []int
+	invalidations    []relayNativeFirstContactAttempt
+	invalidateStatus []int
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +57,11 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		return
 	}
 	switch request.op {
+	case "invalidateDirectConsent":
+		if fixture.revokeConsent {
+			fixture.observeInvalidation(w, r, request)
+			return
+		}
 	case "confirmDirectConsent", "submit":
 		if fixture.bilateralConsent {
 			fixture.observeConsentTraffic(w, r, request.op)
@@ -104,6 +112,21 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	fixture.mu.Unlock()
 	reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
 	fixture.next.ServeHTTP(reply, r)
+	if reply.discard {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (fixture *relayFirstContactLostReply) observeInvalidation(w http.ResponseWriter, r *http.Request, request relayMailboxHTTPRequest) {
+	fixture.mu.Lock()
+	drop := len(fixture.invalidations) == 0
+	fixture.invalidations = append(fixture.invalidations, relayNativeFirstContactAttempt{request.requestID, request.digest})
+	fixture.mu.Unlock()
+	reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
+	fixture.next.ServeHTTP(reply, r)
+	fixture.mu.Lock()
+	fixture.invalidateStatus = append(fixture.invalidateStatus, reply.status)
+	fixture.mu.Unlock()
 	if reply.discard {
 		panic(http.ErrAbortHandler)
 	}
@@ -191,7 +214,10 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	command.Stderr = &diagnostics
 	output, err := command.Output()
 	if err != nil {
-		t.Fatalf("native first-contact Relay sender failed: %v\n%s", err, diagnostics.String())
+		lost.mu.Lock()
+		defer lost.mu.Unlock()
+		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, invalidations=%v)\n%s",
+			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, diagnostics.String())
 	}
 	var result struct {
 		RequestID        string `json:"requestId"`
@@ -212,6 +238,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	fetches, identityReads := lost.fetches, lost.identityReads
 	consentReplies := append([]bool(nil), lost.consentReplies...)
 	directSubmits := append([]int(nil), lost.directSubmits...)
+	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
+	invalidateStatus := append([]int(nil), lost.invalidateStatus...)
 	lost.mu.Unlock()
 	for _, attempt := range attempts {
 		if attempt.requestID != result.RequestID || attempt.digest != result.ReceiptDigest {
@@ -243,14 +271,27 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	wantPackets := 2
 	if lost.bilateralConsent {
 		wantPackets++
+		wantSubmits := 2
+		if lost.revokeConsent {
+			wantSubmits = 3
+		}
 		if len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] ||
-			len(directSubmits) != 2 || directSubmits[0] != http.StatusForbidden || directSubmits[1] != http.StatusOK {
+			len(directSubmits) != wantSubmits || directSubmits[0] != http.StatusForbidden || directSubmits[1] != http.StatusOK ||
+			(lost.revokeConsent && directSubmits[2] != http.StatusForbidden) {
 			t.Fatalf("bilateral consent or ordinary traffic not enforced: confirmation replies=%v, submit statuses=%v", consentReplies, directSubmits)
 		}
 		if !validHexID(result.DirectDigest, 64) || countRelayPacketDigest(packets, result.DirectDigest) != 1 {
 			t.Fatal("post-consent DM did not reach the broker exactly once")
 		}
 		t.Log("ordinary native DM was denied after one confirmation and reached the exact recipient with the established Signal session after both")
+	}
+	if lost.revokeConsent {
+		if len(invalidations) != 2 || !validHexID(invalidations[0].requestID, 64) || !validHexID(invalidations[0].digest, 64) ||
+			invalidations[0] != invalidations[1] || len(invalidateStatus) != 2 ||
+			invalidateStatus[0] != http.StatusOK || invalidateStatus[1] != http.StatusOK {
+			t.Fatalf("expected an exact successful revocation retry, attempts=%d statuses=%v", len(invalidations), invalidateStatus)
+		}
+		t.Log("native block revoked both Relay directions; after a lost reply and storage reopen the exact invalidation settled and prior direct traffic was denied")
 	}
 	if err != nil || len(packets) != wantPackets || countRelayPacketDigest(packets, result.ReceiptDigest) != 1 ||
 		countRelayPacketDigest(packets, result.ResolutionDigest) != 1 {

@@ -36,7 +36,11 @@ func TestRelayFirstContactElectronNativeHTTPS(t *testing.T) {
 }
 
 func TestRelayBilateralConsentElectronNativeHTTPS(t *testing.T) {
-	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true)
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, false)
+}
+
+func TestRelayConsentRevocationElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, true)
 }
 
 func nativeRelayElectron(t *testing.T) string {

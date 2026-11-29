@@ -8,6 +8,8 @@ const { createRelayInteractiveOutboxWorker } = require('./dm-relay-interactive-o
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
 const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.cjs');
+const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransaction } =
+  require('./friends-consent-revocations.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
 
@@ -1185,6 +1187,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!transition.nextState) return { status: 'unavailable' };
       const written = await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot,
         { ...snapshot, pair: transition.nextState });
+      if (written && action !== 'unblock' && acceptedConsentProvider()?.trackRevocations === true) {
+        await queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId, nowMs: readAt });
+      }
       await verifyBeforeCommit(profileId, epoch);
       return { status: written ? 'updated' : 'none' };
     });
@@ -1457,6 +1462,32 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return typeof provider?.authorize === 'function' ? provider : null;
   }
 
+  function startConsentRevocations(lease, epoch) {
+    const provider = acceptedConsentProvider();
+    if (provider?.trackRevocations !== true || typeof provider.revoke !== 'function') return;
+    startRequestReceiver(lease, epoch, 'consentRevocations', ({ store, profileId, signal, requireCurrent }) => {
+      let previousRequestId;
+      return {
+        close() {},
+        async poll() {
+          const pending = await listFriendsConsentRevocations({ storage: store, localProfileId: profileId, nowMs: now() });
+          const start = pending.findIndex(item => item.requestId === previousRequestId);
+          const ordered = start === -1 ? pending : pending.slice(start + 1).concat(pending.slice(0, start + 1));
+          for (const context of ordered.slice(0, 4)) {
+            if (!requireCurrent()) break;
+            previousRequestId = context.requestId;
+            try {
+              await provider.revoke({ context, storage: store, signal, requireCurrent });
+            } catch {
+              // An inaccessible Relay must not delay retries for other routes.
+            }
+          }
+          return { committed: 0 };
+        },
+      };
+    });
+  }
+
   function startAcceptedConsent(lease, epoch) {
     const provider = acceptedConsentProvider();
     if (!provider || lease.acceptedConsent) return;
@@ -1481,7 +1512,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const acquire = input => provider.authorize({ ...input, storage: store, requireCurrent });
       try {
         const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal: passSignal,
-          requireCurrent, now,
+          requireCurrent, now, trackRevocations: provider.trackRevocations === true,
           async authorize(input) {
             if (!await profileIsCurrent(requireCurrent)) return null;
             const authority = await acquire(input);
@@ -1489,9 +1520,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                 !authority.mailbox?.supportsDirectConsentIssue || !requireCurrent()) return authority;
             if (input.operation === 'lookup') return { ...authority, digest: input.expectedDigest };
             const offer = await issueAcceptedConsentOffer({ storage: store, localProfileId: profileId,
-              peerProfileId: input.context.peerProfileId, authorize: acquire, requireCurrent, signal: passSignal, now });
+              peerProfileId: input.context.peerProfileId, authorize: acquire, requireCurrent, signal: passSignal,
+              includeRouteExpiry: provider.trackRevocations === true, now });
             if (!offer || offer.binding !== input.binding || !requireCurrent()) return null;
-            return { ...authority, digest: offer.digest, expiresAtMs: Math.min(authority.expiresAtMs, offer.expiresAtMs) };
+            return { ...authority, digest: offer.digest, expiresAtMs: Math.min(authority.expiresAtMs, offer.expiresAtMs),
+              routeExpiresAtMs: offer.routeExpiresAtMs };
           },
         });
         if (typeof provider.onActiveSnapshot === 'function') {
@@ -2190,6 +2223,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       startFirstContactOutbox(current, epoch);
       startRequestReceivers(current, epoch);
       startAcceptedConsent(current, epoch);
+      startConsentRevocations(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
         current.fileOutbox?.worker?.wake();
@@ -2198,6 +2232,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current.firstContactReceiver?.wake();
         current.requestResponseReceiver?.wake();
         current.acceptedConsent?.wake();
+        current.consentRevocations?.wake();
         return { status: 'ready' };
       }
       if (operation === 'attachment-store') return { status: 'attachment-store', lease: current };
@@ -2236,7 +2271,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         page = operation === 'relationship-get'
           ? await readRelationship(current.store, profileId, request.peerId, epoch)
           : await changeRelationship(current.store, profileId, request, epoch);
-        if (page.status === 'updated') invalidateRelationship(request.peerId);
+        if (page.status === 'updated') {
+          invalidateRelationship(request.peerId);
+          if (request.action !== 'unblock') current.consentRevocations?.wake();
+        }
       } else if (operation === 'request-resolve') {
         page = await resolveRequest(current, request, epoch);
       } else if (operation === 'send') {

@@ -1213,10 +1213,18 @@ test('direct consent denies old and ambiguous Relay capabilities and sessions la
 test('direct consent issuance accepts only the guarded request and exact peer-bound offer', async t => {
   const request = { requesterId: hexId('d'), requestId: hexId('a') };
   const offer = { digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'), challengeExpiresAtMs: 1_800_000_001_000 };
-  for (const body of [offer, { ...offer, grantId: hexId('6') }, { ...offer, peerDeviceId: 'wrong' },
-    { ...offer, peerProfileId: hexId('3') }, { ...offer, challengeExpiresAtMs: Number.MAX_SAFE_INTEGER + 1 }]) {
-    const relay = await fixture(t, (input, response, reply) => {
-      assert.deepEqual(input, { op: 'issueDirectConsent', ...request });
+  const extended = { ...offer, routeExpiresAtMs: 1_800_000_002_000 };
+  const requestingExpiry = { ...request, includeRouteExpiry: true };
+  for (const [input, body, valid] of [[request, offer, true], [requestingExpiry, extended, true],
+    [request, extended], [requestingExpiry, offer], [requestingExpiry, { ...extended, grantId: hexId('6') }],
+    [requestingExpiry, { ...offer, routeExpiresAtMs: offer.challengeExpiresAtMs - 1 }],
+    [requestingExpiry, { ...offer, routeExpiresAtMs: offer.challengeExpiresAtMs }],
+    [requestingExpiry, { ...offer, routeExpiresAtMs: null }],
+    [requestingExpiry, { ...offer, routeExpiresAtMs: Number.MAX_SAFE_INTEGER + 1 }],
+    [request, { ...offer, peerDeviceId: 'wrong' }], [request, { ...offer, peerProfileId: hexId('3') }],
+    [request, { ...offer, challengeExpiresAtMs: Number.MAX_SAFE_INTEGER + 1 }]]) {
+    const relay = await fixture(t, (received, response, reply) => {
+      assert.deepEqual(received, { op: 'issueDirectConsent', ...input });
       reply(response, 200, body);
       return true;
     }, undefined, { scopes: 12 }, true, false, undefined, undefined, undefined, undefined, '1', '1');
@@ -1225,10 +1233,11 @@ test('direct consent issuance accepts only the guarded request and exact peer-bo
     const guard = { withSend: handoff => handoff() };
     await assert.rejects(mailbox.issueDirectConsent(request), invalid);
     await assert.rejects(mailbox.issueDirectConsent({ ...request, peerDeviceId: hexId('f') }, guard), invalid);
+    await assert.rejects(mailbox.issueDirectConsent({ ...request, includeRouteExpiry: false }, guard), invalid);
     await assert.rejects(mailbox.issueDirectConsent(request, { withSend() { throw Object.assign(new Error('local fence'), denied); } }), denied);
     assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
-    if (body === offer) assert.deepEqual(await mailbox.issueDirectConsent(request, guard), offer);
-    else await assert.rejects(mailbox.issueDirectConsent(request, guard), protocol);
+    if (valid) assert.deepEqual(await mailbox.issueDirectConsent(input, guard), body);
+    else await assert.rejects(mailbox.issueDirectConsent(input, guard), protocol);
     mailbox.close();
   }
 });

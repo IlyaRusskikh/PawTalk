@@ -72,6 +72,7 @@ type relayMailboxHTTPRequest struct {
 	preKeyProof                          json.RawMessage
 	requestID, friendCode, codeID        string
 	requesterID                          string
+	includeRouteExpiry                   bool
 	grantID                              string
 	rosterPublicationProof               json.RawMessage
 }
@@ -86,8 +87,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
-		"requesterId": &request.requesterID,
-		"grantId":     &request.grantID, "roster": &request.rosterPublicationProof,
+		"requesterId": &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
+		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
 		"objectId": &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
@@ -188,6 +189,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"digest"}
 	case "issueDirectConsent":
 		expected = []string{"requesterId", "requestId"}
+		if seen["includeRouteExpiry"] {
+			if !request.includeRouteExpiry {
+				return request, errRelaySessionDenied
+			}
+			expected = append(expected, "includeRouteExpiry")
+		}
 	case "invalidateDirectConsent":
 		expected = []string{"digest", "requestId"}
 	default:

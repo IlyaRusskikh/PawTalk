@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { listPendingAcceptedConsentsFromTransaction } = require('./friends-accepted-consent.cjs');
+const { trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -37,7 +38,8 @@ function requireExactMailbox(mailbox, localProfileId, { localDeviceId, route }) 
 // One profile-scoped pass. The trusted provider independently verifies issuer
 // terms against this exact context and holds current consent and device authority
 // through withCurrent. The local binding is not the issuer's challenge digest.
-async function processPendingAcceptedConsents({ storage, localProfileId, signal, requireCurrent, authorize, now = Date.now }) {
+async function processPendingAcceptedConsents({ storage, localProfileId, signal, requireCurrent, authorize,
+  trackRevocations = false, now = Date.now }) {
   if (!isId(localProfileId) || typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
       typeof authorize !== 'function' || typeof now !== 'function') throw new Error('Invalid Friends consent worker options');
   const live = () => !signal?.aborted && requireCurrent() === true;
@@ -64,17 +66,31 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
     const deadline = Math.min(expiresAtMs, job.expiresAtMs);
     const maySend = () => live() && readTime() < deadline && authority.requireCurrent() === true;
     if (!maySend()) return null;
+    const mustTrack = operation === 'confirm' && trackRevocations;
+    if (mustTrack && !isTime(authority.routeExpiresAtMs)) return null;
     requireExactMailbox(mailbox, localProfileId, job);
     const method = operation === 'confirm' ? 'confirmDirectConsent' : 'lookupDirectConsent';
     const reply = await mailbox[method]({ digest }, { signal,
       async withSend(handoff) {
         let started = false;
-        await authority.withCurrent(() => storage.transaction(async tx => {
-          if (!maySend() || !await stillStored(tx) || !maySend()) throw new ConsentHandoffLost();
-          requireExactMailbox(mailbox, localProfileId, job);
-          handoff();
-          started = true;
-        }));
+        await authority.withCurrent(async () => {
+          if (mustTrack) {
+            const recorded = await storage.transaction(async tx => {
+              if (!maySend() || !await stillStored(tx) || !maySend()) return false;
+              return trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest,
+                routeExpiresAtMs: authority.routeExpiresAtMs, nowMs: readTime() });
+            });
+            if (!recorded) return;
+          }
+          // The revocation record has committed before the TLS handoff. A local
+          // relationship change between the two writers prevents confirmation.
+          await storage.transaction(async tx => {
+            if (!maySend() || !await stillStored(tx) || !maySend()) throw new ConsentHandoffLost();
+            requireExactMailbox(mailbox, localProfileId, job);
+            handoff();
+            started = true;
+          });
+        });
         if (!started) throw new ConsentHandoffLost();
       },
     });

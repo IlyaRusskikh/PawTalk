@@ -59,10 +59,10 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 
 func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, electron string) {
 	t.Helper()
-	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false)
+	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, false)
 }
 
-func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string, bilateralConsent bool) {
+func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string, bilateralConsent, revokeConsent bool) {
 	t.Helper()
 	var node string
 	if electron == "" {
@@ -172,6 +172,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		// also opens direct sessions after request traffic has finished.
 		fixture.limits.MaxActive = 16
 	}
+	if revokeConsent {
+		// The lost-response path deliberately retires and reopens additional
+		// authenticated sessions before their original server TTL elapses.
+		fixture.limits.MaxActive = 32
+	}
 	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, time.Now, rosterAuthority)
 	if err != nil {
 		t.Fatal(err)
@@ -268,7 +273,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	handler := newRelayMailboxHTTPHandler(mailbox, 2)
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
-		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent}
+		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -315,16 +320,21 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			},
 			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
 			"bilateralConsent": bilateralConsent,
+			"revokeConsent":    revokeConsent,
 		})
 		wantTransitions, wantRoutes := 10, 0
 		if bilateralConsent {
 			wantTransitions, wantRoutes = 16, 2
 		}
+		wantRevoked := 0
+		if revokeConsent {
+			wantTransitions, wantRevoked = 18, 2
+		}
 		if len(transitions) != wantTransitions || runtime.authorityUncertain {
 			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
 				len(transitions), runtime.authorityUncertain)
 		}
-		var uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes int
+		var uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, revokedRoutes int
 		err = fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_code_uses),
 			(SELECT count(*) FROM relay_friend_request_reservations),
@@ -333,13 +343,14 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			(SELECT count(*) FROM relay_signal_prekey_claims),
 			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1),
 			(SELECT count(*) FROM relay_friend_resolutions WHERE acknowledged=1 AND broker_sequence>0),
-			(SELECT count(*) FROM relay_direct_route_permissions)`,
+			(SELECT count(*) FROM relay_direct_route_permissions),
+			(SELECT count(*) FROM relay_direct_route_permissions WHERE revoked=1 AND revision=2)`,
 			recipientRoster.profileID, recipientProof.Approval.WriterDevice, recipientGrantID).
-			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled, &acceptedResponses, &directRoutes)
+			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled, &acceptedResponses, &directRoutes, &revokedRoutes)
 		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != 1 || claims != 1 || settled != 1 ||
-			acceptedResponses != 1 || directRoutes != wantRoutes {
-			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d, %v",
-				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, err)
+			acceptedResponses != 1 || directRoutes != wantRoutes || revokedRoutes != wantRevoked {
+			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d revoked=%d, %v",
+				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, revokedRoutes, err)
 		}
 		return
 	}

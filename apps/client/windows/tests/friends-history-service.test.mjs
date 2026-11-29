@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import consentRevocations from '../electron/friends-consent-revocations.cjs';
 import firstContactIntents from '../electron/friends-first-contact-intent.cjs';
 import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
@@ -760,7 +761,10 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
             await markWrite(through);
           }
         },
-        async getState(namespace, key) { return rows.get(namespace + ':' + key) ?? null; },
+        async getState(namespace, key) {
+          const value = rows.get(namespace + ':' + key);
+          return value === undefined ? null : Buffer.from(value);
+        },
         async putState(namespace, key, value) {
           rows.set(namespace + ':' + key, Buffer.from(value));
           if (namespace === 'friends-contact-alias') await aliasWrite();
@@ -2902,6 +2906,38 @@ test('relationship confirmations follow the exact pair revision and foreground g
   assert.deepEqual(await service.changeRelationship({ ...address, action: 'remove', token: valid.token }), { status: 'updated' });
   assert.deepEqual(await service.conversation(address), { status: 'none' });
   assert.deepEqual((await service.blocked({ cursor: null })).rows, []);
+});
+
+test('closing a friendship wakes the durable exact Relay revocation and keeps history', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('3'), generationId: id('4'), tlsFingerprint: id('5') };
+  const { trackFriendsConsentFromTransaction, listFriendsConsentRevocations } = consentRevocations;
+  const offer = (peerProfileId, digest) => ({ localProfileId: profileId, digest, routeExpiresAtMs: 160_000, nowMs: 100_000,
+    job: { localDeviceId: id('1'), peerProfileId, peerDeviceId: id('2'), requestId: id('9'), route } });
+  await setup.setFriend(contact, 10);
+  await setup.setFriend(other, 10);
+  setup.setMailbox(contact.id, 1);
+  await setup.store.transaction(async tx => {
+    assert.equal(await trackFriendsConsentFromTransaction(tx, offer(contact.id, id('6'))), true);
+    assert.equal(await trackFriendsConsentFromTransaction(tx, offer(other.id, id('7'))), true);
+  });
+  const observed = Promise.withResolvers();
+  const revoke = t.mock.fn(async input => { observed.resolve(input.context); return false; });
+  const service = setup.start({ acceptedConsent: { trackRevocations: true, authorize: async () => null, revoke } });
+  const peer = { peerId: contact.id };
+  const { token } = await service.getRelationship(peer);
+  await nextTurn();
+  assert.equal(revoke.mock.callCount(), 0);
+  assert.deepEqual(await service.changeRelationship({ ...peer, action: 'remove', token }), { status: 'updated' });
+  const context = await observed.promise;
+  assert.equal(context.digest, id('6'));
+  assert.equal(context.peerProfileId, contact.id);
+  assert.deepEqual(await listFriendsConsentRevocations({ storage: setup.store, localProfileId: profileId, nowMs: 100_000 }), [context]);
+  assert.equal((await service.read(peer)).items.length, 1);
+  assert.equal((await service.getRelationship({ peerId: other.id })).relationship, 'friends');
+  await service.close();
 });
 
 test('a locally staged relationship change rolls back when its foreground lease is revoked', { timeout: 3000 }, async t => {

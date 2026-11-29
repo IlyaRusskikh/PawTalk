@@ -111,6 +111,7 @@ type relayDirectConsentIssueReply struct {
 	PeerProfileID        string `json:"peerProfileId"`
 	PeerDeviceID         string `json:"peerDeviceId"`
 	ChallengeExpiresAtMS int64  `json:"challengeExpiresAtMs"`
+	RouteExpiresAtMS     int64  `json:"routeExpiresAtMs,omitempty"`
 }
 
 func (mailbox relayDeviceMailbox) issueDirectConsentHTTP(ctx context.Context, controller *http.ResponseController,
@@ -186,6 +187,9 @@ func (mailbox relayDeviceMailbox) issueDirectConsentHTTP(ctx context.Context, co
 	}
 	handoff, cancel := context.WithTimeout(held, remaining)
 	defer cancel()
+	if !request.includeRouteExpiry {
+		result.RouteExpiresAtMS = 0
+	}
 	return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
 }
 
@@ -231,5 +235,5 @@ func directConsentOfferReply(terms relayDirectConsentTerms, digest string, actor
 		peer = terms.route.Second.Device
 	}
 	return relayDirectConsentIssueReply{Digest: digest, PeerProfileID: peer.ProfileID, PeerDeviceID: peer.DeviceID,
-		ChallengeExpiresAtMS: terms.challengeExpires}
+		ChallengeExpiresAtMS: terms.challengeExpires, RouteExpiresAtMS: terms.route.ExpiresAtMS}
 }

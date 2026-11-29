@@ -13,6 +13,7 @@ const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-st
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
+const { listFriendsConsentRevocations } = require('../electron/friends-consent-revocations.cjs');
 const { contactCardLifetimeMs, serializeContactCard } = require('../electron/friends-contact-exchange.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { createFriendsFirstContactDispatch } = require('../electron/friends-first-contact-dispatch.cjs');
@@ -101,7 +102,7 @@ async function assertProtectedSignalIdentity(api, party) {
   assert.deepEqual(current, party.signal);
 }
 
-async function directNativeExchange({ api, sender, recipient, route, signal, openTLS, activate }) {
+async function directNativeExchange({ api, sender, recipient, route, signal, openTLS, activate, block }) {
   const sessions = [];
   try {
     for (const party of [sender, recipient]) {
@@ -121,27 +122,49 @@ async function directNativeExchange({ api, sender, recipient, route, signal, ope
     await assert.rejects(() => outgoing.submit(envelope), { code: 'DM_RELAY_MAILBOX_DENIED' });
     await activate();
     await outgoing.submit(envelope);
-    const fetched = await incoming.fetch({ senderId: address.senderProfileId, senderDeviceId: address.senderDeviceId,
-      envelopeId: address.envelopeId });
+    const reference = { senderId: address.senderProfileId, senderDeviceId: address.senderDeviceId, envelopeId: address.envelopeId };
+    const fetched = await incoming.fetch(reference);
     assert.deepEqual(fetched.ciphertext, ciphertext);
     const decrypted = await recipient.storage.transaction(tx => binding(recipient, sender)(tx).decryptMessage(address, fetched.ciphertext));
     assert.deepEqual(decrypted, plain);
+    if (block) {
+      await block();
+      await assert.rejects(() => incoming.fetch(reference), { code: 'DM_RELAY_MAILBOX_DENIED' });
+      await assert.rejects(() => outgoing.submit(envelope), { code: 'DM_RELAY_MAILBOX_DENIED' });
+    }
     return createHash('sha256').update(ciphertext).digest('hex');
   } finally {
     for (const mailbox of sessions) mailbox.close();
   }
 }
 
-async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent }) {
+async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
   let allowRecipientConsent = false;
+  let revocations = 0;
+  let revocationSettled = false;
+  let revocationError = '';
   const observations = new Map();
   const createConsent = party => {
-    const provider = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity, now: clock, openTLS });
+    const provider = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
+      now: clock, openTLS, trackRevocations: revokeConsent });
     return {
+      ...provider,
       authorize: input => party === sender || allowRecipientConsent ? provider.authorize(input) : null,
       onActiveSnapshot: ({ snapshot }) => observations.set(party, snapshot),
+      ...(revokeConsent && { async revoke(input) {
+        try {
+          const settled = await provider.revoke(input);
+          if (settled) revocationSettled = true;
+          return settled;
+        } catch (error) {
+          revocationError = error.code ?? error.name;
+          throw error;
+        } finally {
+          revocations++;
+        }
+      } }),
     };
   };
   const createHistory = (party, requestActions) => createFriendsHistoryService({
@@ -162,7 +185,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       return result;
     },
   });
-  const recipientHistory = createHistory(recipient, createActions(recipient));
+  let recipientHistory = createHistory(recipient, createActions(recipient));
   let directDigest;
   try {
     const page = await recipientHistory.requests({ cursor: null });
@@ -179,7 +202,28 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       const halfConfirmed = path.join(temporary, 'half-confirmed');
       while (!existsSync(halfConfirmed)) await delay(50, undefined, { signal });
       assert.equal(observations.size, 0);
-      directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, async activate() {
+      const block = revokeConsent ? async () => {
+        const peerId = sender.local.profileId;
+        const inspected = await recipientHistory.getRelationship({ peerId });
+        assert.equal(inspected.relationship, 'friends');
+        assert.deepEqual(await recipientHistory.changeRelationship({ peerId, token: inspected.token, action: 'block' }),
+          { status: 'updated' });
+        while (revocations === 0) await delay(50, undefined, { signal });
+        assert.equal(revocationSettled, false, 'lost authenticated reply must leave the revocation pending');
+        await recipientHistory.close();
+        recipient.storage = recipient.open('open');
+        assert.equal((await listFriendsConsentRevocations({ storage: recipient.storage, localProfileId: recipient.local.profileId,
+          nowMs: clock() })).length, 1, 'the pending invalidation must survive reopen');
+        recipientHistory = createHistory(recipient, createActions(recipient));
+        assert.equal((await recipientHistory.getRelationship({ peerId })).relationship, 'blocked');
+        try {
+          while (!revocationSettled) await delay(50, undefined, { signal });
+        } catch (error) {
+          throw new Error(`Revocation did not settle after reopening (attempts=${revocations}, last error=${revocationError})`, { cause: error });
+        }
+        assert.equal(revocations, 2);
+      } : undefined;
+      directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, block, async activate() {
         allowRecipientConsent = true;
         await recipientHistory.resumeOutbox();
         while (!observations.has(recipient)) await delay(50, undefined, { signal });
@@ -203,9 +247,14 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: party.local.profileId });
     const snapshot = await pairs.readPair(party.local.profileId, peer.local.profileId);
     assert.equal(snapshot.peerRoot, peer.root.profileKey);
-    assert.ok(snapshot.pair.friendSinceMs > 0, 'accepted friendship must survive closing and reopening storage');
-    assert.equal(snapshot.pair.blocked, false);
-    assert.deepEqual(snapshot.pair.requests.map(row => [row.requestId, row.status]), [[requestId, 'accepted']]);
+    if (revokeConsent && party === recipient) {
+      assert.equal(snapshot.pair.friendSinceMs, null);
+      assert.equal(snapshot.pair.blocked, true);
+    } else {
+      assert.ok(snapshot.pair.friendSinceMs > 0, 'accepted friendship must survive closing and reopening storage');
+      assert.equal(snapshot.pair.blocked, false);
+      assert.deepEqual(snapshot.pair.requests.map(row => [row.requestId, row.status]), [[requestId, 'accepted']]);
+    }
   }
   const receipt = await loadFirstContactResolutionState({ storage: sender.storage, localProfileId: sender.local.profileId,
     localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId, peerDeviceId: recipient.local.deviceId,
@@ -323,7 +372,7 @@ async function exercise(fixture, api, native) {
     mailbox.close();
     mailbox = undefined;
     const exchange = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS,
-      bilateralConsent: fixture.bilateralConsent });
+      bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
