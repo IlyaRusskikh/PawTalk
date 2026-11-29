@@ -26,6 +26,8 @@ const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
+const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
+const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
@@ -199,9 +201,11 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   let clearFirstContactPreview;
+  let clearOwnInvitePreview;
   function revokeHistory() {
     foregroundRevision++;
     clearFirstContactPreview?.();
+    clearOwnInvitePreview?.();
     badges.clear();
     void history.invalidate();
     try {
@@ -231,8 +235,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     access.dispose();
   });
   const firstContact = messaging?.firstContactRequests;
+  const ownInviteCodes = messaging?.enableOwnInvites === true;
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
-    canQueueFirstContact: Boolean(firstContact) });
+    canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   const relayDevice = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
   const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
@@ -267,6 +272,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
+  clearOwnInvitePreview = registerFriendsOwnInviteIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
+    withSelectionAccess: withRelaySelection,
+    service: ownInviteCodes ? createFriendsOwnInvites({ identity, devices: relayDevice, rosters: rosterReader }) : null });
   let firstContactForeground;
   clearFirstContactPreview = registerFriendsFirstContactIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
@@ -578,7 +586,7 @@ module.exports = Object.freeze({
   // provider before Paw starts. The packaged entry and renderer cannot enable it.
   configureDevelopmentFriendsMessaging(messaging) {
     if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging ||
-        (!messaging?.requestActions && !messaging?.firstContactRequests && !messaging?.inbox && !messaging?.fileOutbox && !messaging?.interactiveHistoryLimits &&
+        (messaging?.enableOwnInvites !== true && !messaging?.requestActions && !messaging?.firstContactRequests && !messaging?.inbox && !messaging?.fileOutbox && !messaging?.interactiveHistoryLimits &&
           typeof messaging?.readFirstDeviceRosterPolicy !== 'function' && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
@@ -619,6 +627,7 @@ module.exports = Object.freeze({
       throw new Error('Development Friends file outbox cannot be configured');
     }
     developmentFriendsMessaging = Object.freeze({
+      enableOwnInvites: messaging.enableOwnInvites === true,
       ...(typeof messaging.stage === 'function' && { stage: messaging.stage.bind(messaging) }),
       ...(readFirstDeviceRosterPolicy && { readFirstDeviceRosterPolicy: readFirstDeviceRosterPolicy.bind(messaging) }),
       ...(authorizeReply && { authorizeReply: authorizeReply.bind(messaging) }),

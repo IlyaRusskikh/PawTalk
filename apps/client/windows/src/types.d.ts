@@ -9,6 +9,12 @@ type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | '
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string; canQueueFirstContact?: true }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsRelayChoice = { token: string; route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string } };
+type FriendsOwnInviteRoutes = { status: 'ready'; routes: FriendsRelayChoice[]; nextCursor: string | null } |
+  { status: 'unavailable' };
+type FriendsOwnInviteList = { status: 'ready'; invites: { token: string; createdAtMs: number; expiresAtMs: number | null }[];
+  nextCursor: string | null } | { status: 'unavailable' };
+type FriendsOwnInviteIssue = { status: 'issued'; friendCode: string; cardText: string; expiresAtMs: number } |
+  { status: 'indeterminate' | 'unavailable' };
 type FriendsRelayChoicePreview = { status: 'ready'; peerProfileId: string; choices: FriendsRelayChoice[] }
   | { status: 'none' | 'unavailable' | 'invalid-card' | 'card-expired' };
 type FriendsRelayChoiceResult = { status: 'selected' | 'revoked' | 'unchanged' | 'cancelled' | 'unavailable' };
@@ -158,7 +164,11 @@ interface Window {
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     friendsFirstDeviceSetupApply?(token: string): Promise<FriendsFirstDeviceSetupResult>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
-    showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number }>;
+    showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number; inviteCodesAvailable?: true }>;
+    listFriendsOwnInviteRoutes?(profileId: string, cursor: string | null): Promise<FriendsOwnInviteRoutes>;
+    listFriendsOwnInvites?(routeToken: string, cursor: string | null): Promise<FriendsOwnInviteList>;
+    issueFriendsOwnInvite?(routeToken: string): Promise<FriendsOwnInviteIssue>;
+    revokeFriendsOwnInvite?(token: string): Promise<{ status: 'revoked' | 'indeterminate' | 'unavailable' }>;
     copyShownFriendsContactCard?(profileId: string, text: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     previewFriendsFirstContact?(text: string, friendCode: string): Promise<

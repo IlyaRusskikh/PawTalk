@@ -103,7 +103,7 @@ function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked,
   });
 }
 
-function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground, canQueueFirstContact }) {
+function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground, canQueueFirstContact, ownInviteCodes }) {
   ipcMain.handle('friends-system-access-get', (event, ...args) => {
     authorized(event);
     if (args.length) throw new Error('FRIENDS_SYSTEM_ACCESS_INVALID_INPUT');
@@ -166,7 +166,8 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
         expiresAtMs: nowMs + contactCardLifetimeMs, maxLifetimeMs: contactCardLifetimeMs, clock: Date.now,
       });
       if (result.status !== 'issued-card') throw new Error('Card issuance unavailable');
-      shown = { text: serializeContactCard(result.card), expiresAtMs: result.card.expiresAtMs };
+      shown = { text: serializeContactCard(result.card), expiresAtMs: result.card.expiresAtMs,
+        ...(ownInviteCodes && { inviteCodesAvailable: true }) };
     } catch {
       authorized(event);
       confirm();

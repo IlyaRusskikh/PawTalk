@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { t } from './i18n';
+import { t, useLanguage } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
 
@@ -401,14 +401,204 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, firstContact
   return onClose ? <Modal title={t('Проверить карточку контакта')} error={error} onClose={onClose}>{form}</Modal> : form;
 }
 
-type OwnCard = { text: string; expiresAtMs: number };
+export type FriendsOwnInvitationAccess = {
+  listRoutes: NonNullable<Desktop['listFriendsOwnInviteRoutes']>;
+  listInvites: NonNullable<Desktop['listFriendsOwnInvites']>;
+  issue: NonNullable<Desktop['issueFriendsOwnInvite']>;
+  revoke: NonNullable<Desktop['revokeFriendsOwnInvite']>;
+};
+
+type OwnRoutePage = Extract<Awaited<ReturnType<FriendsOwnInvitationAccess['listRoutes']>>, { status: 'ready' }>;
+type OwnInvitationPage = Extract<Awaited<ReturnType<FriendsOwnInvitationAccess['listInvites']>>, { status: 'ready' }>;
+type IssuedOwnInvitation = Extract<Awaited<ReturnType<FriendsOwnInvitationAccess['issue']>>, { status: 'issued' }>;
+type InviteOutcome = 'issued' | 'issue-unknown' | 'issue-unavailable' | 'revoked' | 'revoke-unknown' | 'revoke-unavailable' | 'expired';
+const ownInviteMessages: Record<InviteOutcome, string> = {
+  issued: 'Приглашение выпущено.',
+  'issue-unknown': 'Не удалось подтвердить выпуск. Проверьте историю приглашений.',
+  'issue-unavailable': 'Не удалось выпустить приглашение.',
+  revoked: 'Приглашение отозвано.',
+  'revoke-unknown': 'Не удалось подтвердить отзыв. Проверьте историю приглашений.',
+  'revoke-unavailable': 'Не удалось отозвать приглашение.',
+  expired: 'Срок действия приглашения истёк.',
+};
+
+function FriendsOwnInvitations({ profileId, access }: { profileId: string; access: FriendsOwnInvitationAccess }) {
+  const language = useLanguage();
+  const [routes, setRoutes] = useState<OwnRoutePage>();
+  const [routePage, setRoutePage] = useState<string | null>(null);
+  const [routesError, setRoutesError] = useState(false);
+  const [selected, setSelected] = useState<OwnRoutePage['routes'][number]>();
+  const [invites, setInvites] = useState<OwnInvitationPage>();
+  const [invitePage, setInvitePage] = useState<string | null>(null);
+  const [invitesError, setInvitesError] = useState(false);
+  const [revealed, setRevealed] = useState<IssuedOwnInvitation>();
+  const [confirmRevoke, setConfirmRevoke] = useState<string>();
+  const [outcome, setOutcome] = useState<InviteOutcome>();
+  const [busy, setBusy] = useState(false);
+  const generation = useRef(0);
+  const pending = useRef(false);
+
+  useLayoutEffect(() => () => { generation.current++; pending.current = false; }, []);
+
+  function foreground() { return !document.hidden && document.hasFocus(); }
+
+  async function perform(work: (current: () => boolean) => Promise<void>) {
+    if (pending.current || !foreground()) return;
+    pending.current = true;
+    setBusy(true);
+    const turn = generation.current;
+    try { await work(() => generation.current === turn && foreground()); }
+    finally {
+      if (generation.current === turn) {
+        pending.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
+  function readRoutes(cursor: string | null) {
+    return perform(async current => {
+      setRoutes(undefined);
+      setRoutesError(false);
+      setRoutePage(cursor);
+      setSelected(undefined);
+      setInvites(undefined);
+      setInvitesError(false);
+      setConfirmRevoke(undefined);
+      setRevealed(undefined);
+      setOutcome(undefined);
+      const result = await access.listRoutes(profileId, cursor).catch(() => ({ status: 'unavailable' as const }));
+      if (!current()) return;
+      if (result.status === 'ready') setRoutes(result);
+      else setRoutesError(true);
+    });
+  }
+
+  useEffect(() => { void readRoutes(null); }, [profileId, access.listRoutes]);
+
+  useEffect(() => {
+    if (!revealed) return;
+    const timer = setTimeout(() => { setRevealed(undefined); setOutcome('expired'); }, Math.max(0, revealed.expiresAtMs - Date.now()));
+    return () => clearTimeout(timer);
+  }, [revealed]);
+
+  async function readInvites(routeToken: string, cursor: string | null, current: () => boolean) {
+    setInvites(undefined);
+    setInvitesError(false);
+    setInvitePage(cursor);
+    setConfirmRevoke(undefined);
+    const result = await access.listInvites(routeToken, cursor).catch(() => ({ status: 'unavailable' as const }));
+    if (!current()) return;
+    if (result.status === 'ready') setInvites(result);
+    else setInvitesError(true);
+  }
+
+  function selectRoute(choice: OwnRoutePage['routes'][number]) {
+    if (selected?.token === choice.token) return;
+    return perform(async current => {
+      setSelected(choice);
+      setRevealed(undefined);
+      setOutcome(undefined);
+      await readInvites(choice.token, null, current);
+    });
+  }
+
+  function changeInvite(action: 'issue' | 'revoke', inviteToken?: string) {
+    if (!selected || !invites || (action === 'revoke' && (!inviteToken || inviteToken !== confirmRevoke))) return;
+    return perform(async current => {
+      setRevealed(undefined);
+      setConfirmRevoke(undefined);
+      setOutcome(undefined);
+      if (action === 'issue') {
+        const result = await access.issue(selected.token).catch(() => ({ status: 'unavailable' as const }));
+        if (!current()) return;
+        switch (result.status) {
+          case 'issued':
+            if (result.expiresAtMs > Date.now()) { setRevealed(result); setOutcome('issued'); }
+            else setOutcome('expired');
+            break;
+          case 'indeterminate': setOutcome('issue-unknown'); break;
+          default: setOutcome('issue-unavailable'); break;
+        }
+      } else if (inviteToken) {
+        const result = await access.revoke(inviteToken).catch(() => ({ status: 'unavailable' as const }));
+        if (!current()) return;
+        setOutcome(result.status === 'revoked' ? 'revoked' : result.status === 'indeterminate' ? 'revoke-unknown' : 'revoke-unavailable');
+      }
+      await readInvites(selected.token, null, current);
+    });
+  }
+
+  const showDate = (at: number) => new Date(at).toLocaleString(language);
+  const requestInvites = (cursor: string | null) => selected && perform(current => readInvites(selected.token, cursor, current));
+  return <fieldset aria-busy={busy}>
+    <legend>{t('Приглашения в друзья')}</legend>
+    <div className="form-fields">
+      {routesError && <p role="alert" className="text-error">{t('Не удалось загрузить Relay для приглашений.')}</p>}
+      {routesError && <Button type="button" disabled={busy} onClick={() => void readRoutes(routePage)}>{t('Повторить')}</Button>}
+      {routes && !routes.routes.length && <p role="status">{t('На этой странице нет Relay с действующим допуском.')}</p>}
+      {!!routes?.routes.length && !selected && <p>{t('Выберите Relay для приглашения.')}</p>}
+      {routes?.routes.map(choice => <div key={choice.token}>
+        <Button type="button" aria-pressed={selected?.token === choice.token} aria-disabled={busy || undefined}
+          onClick={() => void selectRoute(choice)}><bdi>{choice.route.origin}</bdi></Button>
+        <details><summary>{t('Сведения о Relay')}</summary>
+          <div>{t('ID Relay')} <bdi>{choice.route.relayId}</bdi></div>
+          <div>{t('Поколение Relay')} <bdi>{choice.route.generationId}</bdi></div>
+          <div>{t('Отпечаток TLS')} <bdi>{choice.route.tlsFingerprint}</bdi></div>
+        </details>
+      </div>)}
+      {(routes?.nextCursor || routePage !== null) && <div className="modal-actions">
+        {routePage !== null && <Button type="button" disabled={busy} onClick={() => void readRoutes(null)}>{t('К началу списка Relay')}</Button>}
+        {routes?.nextCursor && <Button type="button" disabled={busy} onClick={() => void readRoutes(routes.nextCursor)}>{t('Следующая страница Relay')}</Button>}
+      </div>}
+      {selected && <>
+        <Button type="button" aria-disabled={busy || !invites || undefined} onClick={() => void changeInvite('issue')}>{t('Выпустить приглашение')}</Button>
+        {outcome && <p role={outcome === 'issued' || outcome === 'revoked' ? 'status' : 'alert'}>{t(ownInviteMessages[outcome])}</p>}
+        {revealed && <>
+          <p>{t('Чтобы скопировать код или карточку, выберите поле и нажмите Ctrl+C.')}</p>
+          <label>{t('Код приглашения в друзья')}
+            <input readOnly autoComplete="off" spellCheck={false} value={revealed.friendCode} onFocus={event => event.currentTarget.select()}/>
+          </label>
+          <label>{t('Карточка для приглашения')}
+            <textarea readOnly rows={3} spellCheck={false} value={revealed.cardText} onFocus={event => event.currentTarget.select()}/>
+          </label>
+          <p>{t('Действует до')} <time dateTime={new Date(revealed.expiresAtMs).toISOString()}>{showDate(revealed.expiresAtMs)}</time></p>
+        </>}
+        <fieldset>
+          <legend>{t('История приглашений')}</legend>
+          {invitesError && <p role="alert" className="text-error">{t('Не удалось загрузить историю приглашений.')}</p>}
+          {invitesError && <Button type="button" disabled={busy} onClick={() => void requestInvites(invitePage)}>{t('Повторить')}</Button>}
+          {invitesError && <Button type="button" disabled={busy} onClick={() => void readRoutes(null)}>{t('Обновить список Relay')}</Button>}
+          {invites && !invites.invites.length && <p role="status">{t('Нет приглашений.')}</p>}
+          {invites?.invites.length ? <ul>{invites.invites.map(invite => <li key={invite.token}>
+            <p>{t(invite.expiresAtMs === null ? 'Попытка выпуска {0}' : 'Приглашение выпущено {0}', showDate(invite.createdAtMs))}. {invite.expiresAtMs === null
+              ? t('Срок действия неизвестен.') : <>{t('Действует до')} {showDate(invite.expiresAtMs)}</>}</p>
+            {confirmRevoke === invite.token ? <>
+              <p role="status">{t('Отозвать это приглашение?')}</p>
+              <Button type="button" disabled={busy} onClick={() => setConfirmRevoke(undefined)}>{t('Отмена')}</Button>
+              <Button type="button" variant="danger" aria-disabled={busy || undefined}
+                onClick={() => void changeInvite('revoke', invite.token)}>{t('Подтвердить отзыв')}</Button>
+            </> : <Button type="button" disabled={busy} onClick={() => setConfirmRevoke(invite.token)}>{t('Отозвать')}</Button>}
+          </li>)}</ul> : null}
+          {(invites?.nextCursor || invitePage !== null) && <div className="modal-actions">
+            {invitePage !== null && <Button type="button" disabled={busy} onClick={() => void requestInvites(null)}>{t('К началу истории')}</Button>}
+            {invites?.nextCursor && <Button type="button" disabled={busy} onClick={() => void requestInvites(invites.nextCursor)}>{t('Следующая страница приглашений')}</Button>}
+          </div>}
+        </fieldset>
+      </>}
+    </div>
+  </fieldset>;
+}
+
+type OwnCard = { text: string; expiresAtMs: number; inviteCodesAvailable?: true };
 type OwnCardView = { status: 'loading' | 'unavailable' | 'expired' } |
   { status: 'ready'; card: OwnCard; copy: 'idle' | 'pending' | 'copied' | 'error' };
 
-export function FriendsOwnContactCard({ profileId, load, copy, onClear, onClose, onPrivacyDismiss }: {
+export function FriendsOwnContactCard({ profileId, load, copy, ownInvites, onClear, onClose, onPrivacyDismiss }: {
   profileId: string;
   load(profileId: string): Promise<OwnCard>;
   copy(profileId: string, text: string): Promise<void>;
+  ownInvites?: FriendsOwnInvitationAccess;
   onClear?(callback: () => void): () => void;
   onClose(): void;
   onPrivacyDismiss(): void;
@@ -421,6 +611,7 @@ export function FriendsOwnContactCard({ profileId, load, copy, onClear, onClose,
   useLayoutEffect(() => {
     function dismiss() {
       generation.current++;
+      setView({ status: 'loading' });
       onPrivacyDismiss();
     }
     function visibilityChanged() { if (document.hidden) dismiss(); }
@@ -489,6 +680,7 @@ export function FriendsOwnContactCard({ profileId, load, copy, onClear, onClose,
         <textarea rows={5} readOnly value={view.card.text} onFocus={event => event.currentTarget.select()}/>
       </label>
       {view.copy === 'copied' && <p role="status">{t('Скопировано в буфер обмена.')}</p>}
+      {view.card.inviteCodesAvailable === true && ownInvites && <FriendsOwnInvitations profileId={profileId} access={ownInvites}/>}
     </div>}
   </Modal>;
 }

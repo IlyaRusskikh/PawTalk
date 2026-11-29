@@ -3093,8 +3093,122 @@ async function runFirstContactActions() {
   }
 }
 
+async function runOwnInvitationActions() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const previousDesktop = window.desktop;
+  const previousHasFocus = document.hasFocus;
+  document.hasFocus = () => true;
+  const cards = [], copies = [], routes = [], invites = [], issues = [], revokes = [];
+  const clears = new Set();
+  const ownCard = 'signed identity-only own card';
+  const routedCard = 'signed routed card';
+  const code = 'A'.repeat(43);
+  const expiry = Date.now() + 60_000;
+  const routeA = { origin:'https://relay-a.example', relayId:'1'.repeat(64), generationId:'2'.repeat(64), tlsFingerprint:'3'.repeat(64) };
+  const routeB = { ...routeA, origin:'https://relay-b.example', relayId:'4'.repeat(64) };
+  window.desktop = {
+    getFriendsIdentity:async () => ({ profileId }), createFriendsIdentity:async () => ({ profileId }),
+    onFriendsHistoryCleared(callback) { clears.add(callback); return () => clears.delete(callback); },
+    showFriendsContactCard:(...args) => deferred(cards, args), copyShownFriendsContactCard:(...args) => deferred(copies, args),
+    listFriendsOwnInviteRoutes:(...args) => deferred(routes, args), listFriendsOwnInvites:(...args) => deferred(invites, args),
+    issueFriendsOwnInvite:(...args) => deferred(issues, args), revokeFriendsOwnInvite:(...args) => deferred(revokes, args),
+  };
+  const dialog = () => host.querySelector('dialog[open]');
+  const button = (text, scope = host) => [...scope.querySelectorAll('button')].find(item => item.textContent.trim() === text);
+  const enabled = (text, scope = host) => {
+    const control = button(text, scope);
+    return control && !control.disabled && control.getAttribute('aria-disabled') !== 'true' ? control : undefined;
+  };
+  const press = async (text, scope = host) => { const control = await until(() => enabled(text, scope), 'Missing action ' + text); control.click(); };
+  const shown = value => [...(dialog()?.querySelectorAll('input, textarea') ?? [])].some(input => input.value === value);
+  const routePage = (entries, nextCursor = null) => ({ status:'ready', routes:entries, nextCursor });
+  const invitationPage = (entries, nextCursor = null) => ({ status:'ready', invites:entries, nextCursor });
+  const invitation = (token, expiresAtMs = expiry) => ({ token, createdAtMs:expiry - 30_000, expiresAtMs });
+  const issued = { status:'issued', cardText:routedCard, friendCode:code, expiresAtMs:expiry };
+  const call = async (queue, index, args) => {
+    const kind = new Map([[cards,'card'], [copies,'copy'], [routes,'routes'], [invites,'invites'], [issues,'issue'], [revokes,'revoke']]).get(queue);
+    try { return await request(queue, index, args); } catch (error) { throw new Error(kind + ': ' + error.message); }
+  };
+  try {
+    flushSync(() => renderer.render(createElement(FriendsProfile, { ...getFriendsProfileAccess(), page:'profile', onCreated() {} })));
+    await press('Моя карточка профиля');
+    (await call(cards, 0, [profileId])).resolve({ text:ownCard, expiresAtMs:expiry });
+    await until(() => shown(ownCard), 'Missing identity-only card');
+    check(routes.length === 0 && !host.textContent.includes('Приглашения в друзья'), 'An unqualified own card must not disclose invitation controls');
+    await press('Скопировать карточку');
+    (await call(copies, 0, [profileId, ownCard])).resolve();
+    await press('Закрыть');
+    await until(() => !dialog(), 'The own card should close normally');
+
+    await press('Моя карточка профиля');
+    (await call(cards, 1, [profileId])).resolve({ text:ownCard, expiresAtMs:expiry, inviteCodesAvailable:true });
+    (await call(routes, 0, [profileId, null])).resolve(routePage([{ token:'a', route:routeA }], 'route-next'));
+    await until(() => button(routeA.origin), 'Missing admitted route');
+    check(invites.length === 0 && issues.length === 0 && !button('Выпустить приглашение'), 'Own invite requires an explicit route selection');
+    await press('Следующая страница Relay');
+    (await call(routes, 1, [profileId, 'route-next'])).resolve(routePage([{ token:'b', route:routeB }]));
+    await until(() => button(routeB.origin), 'Missing next Relay page');
+    check(!button(routeA.origin), 'Previous Relay tokens should no longer be actionable');
+    await press(routeB.origin);
+    (await call(invites, 0, ['b', null])).resolve({ status:'unavailable' });
+    await until(() => host.textContent.includes('Не удалось загрузить историю приглашений.'), 'Missing current-route history failure');
+    check(button('Выпустить приглашение')?.getAttribute('aria-disabled') === 'true', 'Unavailable invitation history must block issuance');
+    flushSync(() => button('Выпустить приглашение').click());
+    check(issues.length === 0, 'The issuance guard must reject a click until current-route history is ready');
+    await press('Повторить');
+    (await call(invites, 1, ['b', null])).resolve(invitationPage([invitation('old', null)], 'invite-next'));
+    await until(() => host.textContent.includes('Срок действия неизвестен.') && host.textContent.includes('Попытка выпуска'),
+      'Unknown prior issuance should remain revocable without claiming confirmed issuance');
+    check(!shown(code) && !shown(routedCard) && issues.length === 0, 'Listing prior issues must not reveal a bearer');
+
+    await press('Следующая страница приглашений');
+    (await call(invites, 2, ['b', 'invite-next'])).resolve(invitationPage([invitation('second')]));
+    await press('Отозвать');
+    check(revokes.length === 0, 'Revocation must wait for confirmation');
+    await press('Подтвердить отзыв');
+    (await call(revokes, 0, ['second'])).resolve({ status:'revoked' });
+    (await call(invites, 3, ['b', null])).resolve(invitationPage([]));
+    await until(() => host.textContent.includes('Приглашение отозвано.'), 'Missing confirmed revocation result');
+
+    const start = await until(() => enabled('Выпустить приглашение'), 'Missing explicit issue button');
+    flushSync(() => { start.click(); start.click(); });
+    const unknown = await call(issues, 0, ['b']);
+    check(issues.length === 1 && !shown(code), 'A pending issue must not reveal a code or duplicate');
+    unknown.resolve({ status:'indeterminate' });
+    (await call(invites, 4, ['b', null])).resolve(invitationPage([invitation('unknown', null)]));
+    await until(() => host.textContent.includes('Не удалось подтвердить выпуск.'), 'Unknown issuance must remain explicit');
+    check(!shown(code) && !shown(routedCard), 'An unknown issuance cannot reveal earlier material');
+
+    await press('Выпустить приглашение');
+    (await call(issues, 1, ['b'])).resolve(issued);
+    (await call(invites, 5, ['b', null])).resolve(invitationPage([invitation('new')]));
+    await until(() => shown(code) && shown(routedCard) && shown(ownCard), 'Only the newly issued code and routed card should be shown beside the identity card');
+    const codeField = [...dialog().querySelectorAll('input')].find(input => input.value === code);
+    codeField.focus();
+    check(codeField.readOnly && codeField.selectionStart === 0 && codeField.selectionEnd === code.length,
+      'Focusing the code must select it for explicit copying');
+    await press('Скопировать карточку');
+    (await call(copies, 1, [profileId, ownCard])).resolve();
+
+    await press('Выпустить приглашение');
+    const late = await call(issues, 2, ['b']);
+    flushSync(() => window.dispatchEvent(new Event('blur')));
+    late.resolve(issued);
+    await until(() => !dialog(), 'Privacy blur must dismiss the entire own-card dialog');
+    await delay(20);
+    check(!dialog() && invites.length === 6, 'A late issue after blur must not expose or reread invitation data');
+  } finally {
+    renderer.unmount();
+    host.remove();
+    window.desktop = previousDesktop;
+    document.hasFocus = previousHasFocus;
+  }
+  check(clears.size === 0, 'Own invitation UI leaked its privacy subscription');
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

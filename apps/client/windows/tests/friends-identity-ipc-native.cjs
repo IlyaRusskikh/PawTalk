@@ -54,8 +54,10 @@ const client = new Promise(resolve => {
 });
 const main = require('../electron/main.cjs');
 const withSetupPolicy = process.argv.includes('--with-first-device-policy');
-if (withSetupPolicy) main.configureDevelopmentFriendsMessaging({
-  readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }),
+const withOwnInvites = process.argv.includes('--with-own-invites');
+if (withSetupPolicy || withOwnInvites) main.configureDevelopmentFriendsMessaging({
+  ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
+  ...(withOwnInvites && { enableOwnInvites: true }),
 });
 
 async function credentialNames() {
@@ -87,6 +89,7 @@ client.then(async window => {
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
       'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
       'previewFriendsFirstContact', 'queueFriendsFirstContact',
+      'listFriendsOwnInviteRoutes', 'listFriendsOwnInvites', 'issueFriendsOwnInvite', 'revokeFriendsOwnInvite',
       'actOnFriendsInteractiveMessage', 'createFriendsInteractiveMessage',
       'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
@@ -152,7 +155,13 @@ client.then(async window => {
   const showOwn = `window.desktop.showFriendsContactCard('${created.profileId}')`;
   copiedCard = undefined;
   const shown = await run(showOwn);
-  assert.deepEqual(Object.keys(shown), ['text', 'expiresAtMs']);
+  assert.deepEqual(Object.keys(shown), withOwnInvites ? ['text', 'expiresAtMs', 'inviteCodesAvailable'] : ['text', 'expiresAtMs']);
+  if (withOwnInvites) assert.equal(shown.inviteCodesAvailable, true);
+  assert.deepEqual(await run(`window.desktop.listFriendsOwnInviteRoutes('${created.profileId}', null)`),
+    { status: 'unavailable' });
+  for (const method of ['listFriendsOwnInvites', 'issueFriendsOwnInvite', 'revokeFriendsOwnInvite']) {
+    assert.deepEqual(await run(`window.desktop.${method}('${'a'.repeat(32)}', null)`), { status: 'unavailable' });
+  }
   assert.ok(shown.expiresAtMs > Date.now());
   assert.equal(copiedCard, undefined, 'previewing does not modify the clipboard');
   assert.deepEqual(await run(`window.desktop.inspectFriendsContactCard(${JSON.stringify(shown.text)})`),

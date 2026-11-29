@@ -32,6 +32,8 @@ type relayFriendCodeClientAuthority struct {
 	GrantID          string           `json:"grantId"`
 	GrantExpiresAtMS int64            `json:"grantExpiresAtMs"`
 	Roster           relayRosterProof `json:"roster"`
+	RootKey          []byte           `json:"rootKey,omitempty"`
+	Directory        string           `json:"directory,omitempty"`
 }
 
 func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
@@ -290,6 +292,14 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 		codeAuthority = &relayFriendCodeClientAuthority{
 			GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof,
 		}
+		if failFinal == "" {
+			// This isolated profile signs a real routed contact card in Node.
+			codeAuthority.Directory = t.TempDir()
+			codeAuthority.RootKey, err = x509.MarshalPKCS8PrivateKey(recipient.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	input, err := json.Marshal(struct {
 		Foreign             *relayMailboxHTTPClientDevice   `json:"foreign,omitempty"`
@@ -327,9 +337,9 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
 	if friendRequest {
-		// The clean path also issues a code whose local reply is withdrawn
-		// and revokes it by its original code ID.
-		wantPairs := 6
+		// Clean flow exercises the withdrawn reply and the own-invites
+		// journal, including revocation of each issue by its exact ID.
+		wantPairs := 8
 		if failureStep != 0 {
 			wantPairs = failureStep / 2
 		}
@@ -359,7 +369,11 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 			recipientGrantID, recipientProof.Approval.WriterDevice, senderGrantID, envelopeID,
 			senderGrantID, recipientProof.Approval.WriterDevice).
 			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims, &addresses, &acknowledged)
-		if err != nil || codes != 2 || revoked != 1 || acknowledged != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
+		wantCodes, wantRevoked := 2, 1
+		if failureStep == 0 {
+			wantCodes, wantRevoked = 3, 2
+		}
+		if err != nil || codes != wantCodes || revoked != wantRevoked || acknowledged != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
 			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d addresses=%d acknowledged=%d reads=%d err=%v",
 				codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses, acknowledged, broker.gets, err)
 		}

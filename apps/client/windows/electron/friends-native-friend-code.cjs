@@ -9,7 +9,7 @@ const hexId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 // Relay issuance does not return a bearer on retry, so keep the same ID
 // available for explicit revocation when the outcome of issuance is unknown.
 async function changeCurrentFriendsCode({ identity, devices, rosters, admissions, profileId, route,
-  codeId, operation, requireCurrent, clock = Date.now, signal, openTLS }) {
+  codeId, operation, requireCurrent, clock = Date.now, signal, openTLS, finalizeIssue }) {
   if (!hexId(codeId)) throw new TypeError('Invalid Friends code issue ID');
   if (!['issue', 'revoke'].includes(operation) || typeof requireCurrent !== 'function') {
     throw new TypeError('Invalid Friends code operation');
@@ -61,7 +61,7 @@ async function changeCurrentFriendsCode({ identity, devices, rosters, admissions
           const observed = currentTime();
           if (observed === null || observed >= current.expiresAtMs || current.rosterHead !== signed.rosterHead ||
               current.deviceKey !== local.deviceKey || !requireGrant()) return null;
-          return effect(observed);
+          return effect(observed, current.expiresAtMs, requireGrant);
         });
       });
     }
@@ -91,9 +91,19 @@ async function changeCurrentFriendsCode({ identity, devices, rosters, admissions
     }
 
     const issued = await mailbox.issueFriendCode(codeId, send);
-    return await withCurrent(nowMs => issued.expiresAtMs > nowMs
-      ? { status: 'issued', codeId, friendCode: issued.friendCode, expiresAtMs: issued.expiresAtMs }
-      : null) ?? { status: 'indeterminate', codeId };
+    return await withCurrent(async (nowMs, rosterExpiry, requireGrant) => {
+      if (issued.expiresAtMs <= nowMs) return null;
+      const result = { status: 'issued', codeId, friendCode: issued.friendCode, expiresAtMs: issued.expiresAtMs };
+      if (!finalizeIssue) return result;
+      const validUntilMs = Math.min(issued.expiresAtMs, rosterExpiry, admission.admission.result.expiresAtMs);
+      const live = () => {
+        const observed = currentTime();
+        return observed !== null && observed < validUntilMs && requireGrant();
+      };
+      if (!live()) return null;
+      const finalized = await finalizeIssue(result, { validUntilMs, requireCurrent: live });
+      return live() ? finalized : null;
+    }) ?? { status: 'indeterminate', codeId };
   } catch {
     return handedOff ? { status: 'indeterminate', codeId } : unavailable;
   } finally {

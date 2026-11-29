@@ -1,21 +1,25 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createHash, createPrivateKey } = require('node:crypto');
+const { createHash, createPrivateKey, randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { Readable } = require('node:stream');
 const { connect } = require('node:tls');
+const { CredentialStore } = require('../electron/credentials.cjs');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { uploadResumableRelayAttachment } = require('../electron/dm-relay-attachment-upload.cjs');
 const { signRelayDeviceChallenge } = require('../electron/dm-relay-session.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { contactCardLifetimeMs, readVerifiedSignedContactCard } = require('../electron/friends-contact-exchange.cjs');
+const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { createFriendsOwnInvites } = require('../electron/friends-own-invites.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { changeCurrentFriendsCode } = require('../electron/friends-native-friend-code.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
-const { fixtureAdmissionStorage, fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
+const { fixtureAdmissionStorage, fixtureProtector, fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
 const deny = error => error.code === 'DM_RELAY_MAILBOX_DENIED';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -41,8 +45,8 @@ async function prepareFriendCodeAdapter(fixture, deviceKey, signal) {
   assert.equal(observed.decision, 'accepted');
   assert.equal(observed.head.digest, rosterHead);
   const admissions = new FriendsRelayAdmissions({ storage: fixtureAdmissionStorage(credentials), profileId, clock });
-  const admission = await admissions.save({ expectedRevision: 0, requireCurrent: () => true,
-    result: { origin, relayId, generationId, fingerprint, grantId, profileId, deviceId, expiresAtMs: grantExpiresAtMs } });
+  const grant = { origin, relayId, generationId, fingerprint, grantId, profileId, deviceId, expiresAtMs: grantExpiresAtMs };
+  const admission = await admissions.save({ expectedRevision: 0, requireCurrent: () => true, result: grant });
   assert.equal(admission.status, 'saved');
   const identity = { async get() { return { profileId, profileKey: pinnedRoot }; } };
   const devices = {
@@ -55,7 +59,7 @@ async function prepareFriendCodeAdapter(fixture, deviceKey, signal) {
     },
   };
   const openTLS = fixtureTLS(fixture, origin, fingerprint);
-  return async (operation, codeId, retireAt) => {
+  async function changeCode(operation, codeId, retireAt) {
     let current = true;
     let gates = 0;
     const checkedRosters = {
@@ -72,7 +76,110 @@ async function prepareFriendCodeAdapter(fixture, deviceKey, signal) {
       codeId, operation, requireCurrent: () => current, clock, signal, openTLS });
     assert.equal(gates, retireAt ?? 5, 'check begin, signature, finish, operation, and reply at protected handoffs');
     return result;
-  };
+  }
+  return { changeCode, devices, rosters, route, grant, clock, openTLS };
+}
+
+const ownInvitesFixtureRow = 'fixture:own-invites';
+
+// One encrypted fixture credential models a single committed writer. A new
+// scoped object reads the same bytes after every commit.
+function ownInviteStorage(credentials, profileId) {
+  return { async transaction(work, beforeCommit) {
+    const rows = new Map(JSON.parse(await credentials.load(ownInvitesFixtureRow, { required: true }) ?? '[]'));
+    const keyFor = (space, id) => space + ':' + id;
+    let dirty = false;
+    const result = await work({
+      async readInboxActivityHead({ profileId: owner }) { assert.equal(owner, profileId); return 0; },
+      async getState(space, id) {
+        const encoded = rows.get(keyFor(space, id));
+        return encoded ? Buffer.from(encoded, 'base64') : null;
+      },
+      async putState(space, id, value) {
+        rows.set(keyFor(space, id), value.toString('base64'));
+        dirty = true;
+      },
+      async removeState(space, id) {
+        rows.delete(keyFor(space, id));
+        dirty = true;
+      },
+    });
+    beforeCommit?.();
+    if (dirty) await credentials.save(ownInvitesFixtureRow, JSON.stringify([...rows]));
+    return result;
+  } };
+}
+
+async function exerciseOwnInvites(fixture, adapter, signal) {
+  const { devices, rosters, route, grant, clock, openTLS } = adapter;
+  const { profileId, deviceId } = grant;
+  const { directory } = fixture.friendCodeAuthority;
+  const key = randomBytes(32);
+  try {
+    const credentials = () => new CredentialStore(directory, fixtureProtector(key));
+    const owner = credentials();
+    const rootKey = Buffer.from(fixture.friendCodeAuthority.rootKey, 'base64');
+    try {
+      await owner.save('pawtalk:friends:root:v1', rootKey.toString('base64url'));
+    } finally { rootKey.fill(0); }
+    const identity = new FriendsIdentity(owner);
+    assert.equal((await identity.get()).profileId, profileId);
+    const current = () => true;
+    const openScope = () => ({ profileId, localDeviceId: deviceId, storage: ownInviteStorage(credentials(), profileId),
+      requireCurrent: current, signal });
+    const scope = openScope();
+    const admissions = new FriendsRelayAdmissions({ storage: scope.storage, profileId, clock });
+    assert.equal((await admissions.save({ expectedRevision: 0, result: grant, requireCurrent: current })).status, 'saved');
+
+    const service = createFriendsOwnInvites({ identity, devices, rosters, clock, openTLS });
+    assert.deepEqual(await service.listRoutes({ scope, current }), { routes: [route], nextCursor: null });
+    assert.deepEqual(await service.list({ scope, route, current }), { items: [], nextCursor: null });
+    let reserved;
+    const issuing = createFriendsOwnInvites({ identity, devices, rosters, clock,
+      async openTLS(...args) {
+        const before = await service.list({ scope: openScope(), route, current });
+        assert.equal(before.items.length, 1, 'issue ID must be committed before opening TLS');
+        [reserved] = before.items;
+        assert.match(reserved.codeId, /^[a-f0-9]{64}$/);
+        assert.equal(reserved.expiresAtMs, null);
+        return openTLS(...args);
+      },
+    });
+    const issued = await issuing.issue({ scope, route, current });
+    assert.equal(issued.status, 'issued');
+    assert.equal(/^[A-Za-z0-9_-]{43}$/.test(issued.friendCode), true);
+    const verified = readVerifiedSignedContactCard(issued.cardText, clock());
+    assert.equal(verified.status, 'verified-card');
+    assert.equal(verified.identity.profileId, profileId);
+    assert.equal(verified.identity.purpose, 'friend-request');
+    assert.deepEqual(verified.identity.routes, [route]);
+    assert.equal(verified.expiresAtMs, issued.expiresAtMs);
+    assert(issued.expiresAtMs <= Math.min(grant.expiresAtMs, reserved.createdAtMs + contactCardLifetimeMs));
+
+    const reopened = openScope();
+    const { items, nextCursor } = await service.list({ scope: reopened, route, current });
+    assert.equal(nextCursor, null);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].codeId, reserved.codeId);
+    assert.equal(items[0].createdAtMs, reserved.createdAtMs);
+    assert(items[0].expiresAtMs >= issued.expiresAtMs);
+    assert.equal(Object.hasOwn(items[0], 'friendCode'), false);
+    const persisted = JSON.parse(await credentials().load(ownInvitesFixtureRow, { required: true }));
+    const bearerBytes = Buffer.from(issued.friendCode, 'base64url');
+    try {
+      for (const [, value] of persisted) {
+        const raw = Buffer.from(value, 'base64');
+        try {
+          assert.equal(raw.includes(issued.friendCode) || raw.includes(bearerBytes), false, 'bearer must not be stored');
+        } finally { raw.fill(0); }
+      }
+    } finally { bearerBytes.fill(0); }
+
+    assert.deepEqual(await service.revoke({ scope: reopened, route, codeId: reserved.codeId, current }), { status: 'revoked' });
+    assert.deepEqual(await service.list({ scope: openScope(), route, current }), { items: [], nextCursor: null });
+  } finally {
+    key.fill(0);
+  }
 }
 
 async function exerciseDirectConsent({ sender, recipient, submission, key, termsDigest, routeExpiresAtMs }) {
@@ -302,7 +409,8 @@ async function main() {
     const sibling = await open(fixture.sibling);
     if (fixture.foreign) {
       const foreign = await open(fixture.foreign);
-      const changeCode = await prepareFriendCodeAdapter(fixture, decodeKey(fixture.recipient), signal);
+      const adapter = await prepareFriendCodeAdapter(fixture, decodeKey(fixture.recipient), signal);
+      const { changeCode } = adapter;
       const codeId = 'f'.repeat(64);
       const stopped = await changeCode('issue', codeId, 4);
       assert.equal(stopped.status, 'unavailable');
@@ -409,6 +517,7 @@ async function main() {
         assert.equal(hidden.codeId, hiddenCodeId);
         assert.equal(Object.hasOwn(hidden, 'friendCode'), false);
         assert.deepEqual(await changeCode('revoke', hiddenCodeId), { status: 'revoked', codeId: hiddenCodeId });
+        await exerciseOwnInvites(fixture, adapter, signal);
         return;
       }
       if (fixture.failClaim) {

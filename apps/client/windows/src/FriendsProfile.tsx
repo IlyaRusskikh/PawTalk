@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } f
 import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
-import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstContactAccess, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
+import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstContactAccess, type FriendsOwnInvitationAccess, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
@@ -41,6 +41,7 @@ type FriendsProfileAccess = {
   copyContactCard?(profileId: string): Promise<void>;
   showContactCard?: NonNullable<NonNullable<Window['desktop']>['showFriendsContactCard']>;
   copyShownContactCard?: NonNullable<NonNullable<Window['desktop']>['copyShownFriendsContactCard']>;
+  ownInvites?: FriendsOwnInvitationAccess;
   inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
   relayChoices?: FriendsRelayChoiceAccess;
   firstContact?: FriendsFirstContactAccess;
@@ -51,6 +52,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply,
     showFriendsContactCard, copyShownFriendsContactCard,
+    listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
@@ -75,6 +77,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
+      ownInvites: listFriendsOwnInviteRoutes && listFriendsOwnInvites && issueFriendsOwnInvite && revokeFriendsOwnInvite
+        ? { listRoutes: listFriendsOwnInviteRoutes, listInvites: listFriendsOwnInvites, issue: issueFriendsOwnInvite, revoke: revokeFriendsOwnInvite }
+        : undefined,
       firstContact: previewFriendsFirstContact && queueFriendsFirstContact
         ? { preview: previewFriendsFirstContact, queue: queueFriendsFirstContact } : undefined,
       relayChoices: previewFriendsRelayChoices && previewFriendsRelayRevocation && applyFriendsRelayChoice
@@ -112,7 +117,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear, relayChoices, firstContact, firstDevice,
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, firstContact, firstDevice,
   history, directory, blocked, page, headingRef, onCreated, onOpenFriends, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -303,7 +308,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
             setShowingOwnCard(true);
           }}>{t('Моя карточка профиля')}</Button>
           {showingOwnCard && <FriendsOwnContactCard key={state.profileId} profileId={state.profileId}
-            load={showContactCard} copy={copyShownContactCard} onClear={onPrivacyClear} onPrivacyDismiss={dismissOwnCard}
+            load={showContactCard} copy={copyShownContactCard} ownInvites={ownInvites} onClear={onPrivacyClear} onPrivacyDismiss={dismissOwnCard}
             onClose={() => { restoreOwnCardFocus.current = true; setShowingOwnCard(false); }}/>}
         </>}
         {copyStatus.status === 'copying' && copyStatus.target === 'card' &&
