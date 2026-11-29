@@ -101,6 +101,103 @@ def accept_relay_checkpoint_peer(listener, process, deadline):
             return
 
 
+@contextmanager
+def relay_process_checkpoint_capture(listener, process, request, *, secret, max_attachments, max_broker_bytes,
+                                     deadline, require_paused, open_component, require_durable_components):
+    """Bind one publisher capture to its already-held supervisor pause and pidfd.
+
+    The supervisor continues to own the process reference, pause, listener,
+    and staged byte handles. Closing this scope cannot resume the runtime.
+    """
+    if (sys.platform != 'linux' or type(deadline) not in (int, float) or not math.isfinite(deadline)
+            or not all(callable(callback) for callback in (require_paused, open_component, require_durable_components))):
+        raise ValueError('Invalid Relay process checkpoint capture scope')
+    _require_relay_host_secret(secret, 'checkpoint capture scope')
+    capture = _RelayProcessCheckpointCapture(listener, process, request, secret, max_attachments, max_broker_bytes,
+                                            deadline, require_paused, open_component, require_durable_components)
+    try:
+        capture.require_current(request)
+        yield capture
+    finally:
+        capture._active = False
+
+
+class _RelayProcessCheckpointCapture:
+    def __init__(self, listener, process, request, secret, max_attachments, max_broker_bytes, deadline,
+                 require_paused, open_component, require_durable_components):
+        self._listener = listener
+        self._process = process
+        self._process_fd = process.fileno()
+        self._peer = process.peer
+        self._request = request
+        self.secret = secret
+        self._max_attachments = max_attachments
+        self._max_broker_bytes = max_broker_bytes
+        self._deadline = deadline
+        self._require_paused = require_paused
+        self._open = open_component
+        self._require_durable = require_durable_components
+        self._active = True
+        self._started = False
+        self._received = False
+
+    def require_current(self, request):
+        if not self._active or request is not self._request:
+            raise ValueError('Relay checkpoint capture does not match the held request')
+        # A failed check retires this capture even if a subsequent callback
+        # would succeed. The holder keeps the same pidfd open throughout.
+        self._active = False
+        self._require_process()
+        _check_owner(lambda: self._require_paused(request), self._deadline)
+        self._require_process()
+        self._active = True
+
+    def _require_process(self):
+        if self._process.fileno() != self._process_fd or self._process.peer != self._peer:
+            raise ValueError('Relay checkpoint process reference changed')
+        self._process.require_live()
+
+    def produce_checkpoint(self, request, deadline):
+        if self._started:
+            raise ValueError('Relay checkpoint capture was already used')
+        deadline = min(deadline, self._deadline)
+
+        def require():
+            self.require_current(request)
+
+        _check_owner(require, deadline)
+        self._started = True
+        try:
+            with accept_relay_checkpoint_peer(self._listener, self._process, deadline) as channel:
+                receipt = capture_relay_checkpoint_receipt(
+                    channel, request.wire(), secret=self.secret, max_attachments=self._max_attachments,
+                    max_broker_bytes=self._max_broker_bytes, deadline=deadline, require_paused=require)
+        except (OSError, ValueError):
+            self._active = False
+            raise
+        self._received = True
+        return receipt
+
+    def open_component(self, path, deadline):
+        if not self._received:
+            raise ValueError('Relay checkpoint capture has no staged receipt')
+        _check_owner(lambda: self.require_current(self._request), deadline)
+        return self._open(path, min(deadline, self._deadline))
+
+    def require_durable_components(self, request, files, deadline):
+        if not self._received:
+            raise ValueError('Relay checkpoint capture has no staged receipt')
+        deadline = min(deadline, self._deadline)
+
+        def require():
+            self.require_current(request)
+
+        _check_owner(require, deadline)
+        result = self._require_durable(request, files, deadline)
+        _check_owner(require, deadline)
+        return result
+
+
 def _compact(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')
 

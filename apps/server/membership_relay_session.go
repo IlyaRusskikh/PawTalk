@@ -193,6 +193,11 @@ func (runtime *relaySessionRuntime) stop() {
 	fence := runtime.store.relayEffectFence()
 	fence.Lock()
 	defer fence.Unlock()
+	runtime.stopFenced()
+}
+
+// The caller already holds the shared Relay effect fence.
+func (runtime *relaySessionRuntime) stopFenced() {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	runtime.closed = true

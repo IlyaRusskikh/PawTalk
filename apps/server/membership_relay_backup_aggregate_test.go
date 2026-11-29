@@ -131,6 +131,94 @@ func (broker *testAggregateRelayBroker) close() error {
 	return nil
 }
 
+type testFinalAggregateRelayBroker struct {
+	*testAggregateRelayBroker
+	failClose bool
+}
+
+func (broker *testFinalAggregateRelayBroker) freezeFinalRelayBrokerCheckpoint(ctx context.Context,
+	request relaySQLiteCheckpointRequest) (relayFinalFrozenBrokerCheckpoint, error) {
+	lease, err := broker.freezeRelayBrokerCheckpoint(ctx, request)
+	if lease == nil {
+		return nil, err
+	}
+	return broker, err
+}
+
+func (broker *testFinalAggregateRelayBroker) close() error {
+	if broker.failClose {
+		broker.trace = append(broker.trace, "close-failed")
+		return errRelayAggregateCheckpointInvalid
+	}
+	return broker.testAggregateRelayBroker.close()
+}
+
+func (broker *testFinalAggregateRelayBroker) retire() error {
+	broker.trace = append(broker.trace, "retire")
+	broker.mutation.Unlock()
+	return nil
+}
+
+func TestRelayAggregateFinalCheckpointRetiresOnAmbiguousCompletion(t *testing.T) {
+	for _, mode := range []string{"host failed after receipt", "broker continuity lost", "broker failed to resume"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture, mailbox, broker, request, staging := testRelayAggregateCheckpoint(t)
+			mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker, failClose: mode == "broker failed to resume"}
+			called := false
+			_, err := mailbox.captureAggregateRelayCheckpoint(t.Context(), staging, request, 1024,
+				func(_ context.Context, receipt relayAggregateCheckpoint, requireCurrent func() error) error {
+					called = true
+					if receipt.relaySQLiteCheckpointRequest != request || requireCurrent() != nil {
+						return errors.New("bad checkpoint reached caller")
+					}
+					switch mode {
+					case "host failed after receipt":
+						return errRelayAggregateCheckpointInvalid
+					case "broker continuity lost":
+						broker.invalidated = true
+					}
+					return nil
+				})
+			if !called || !errors.Is(err, errRelayAggregateCheckpointInvalid) ||
+				broker.trace[len(broker.trace)-1] != "retire" || !fixture.gate.runtime.closed {
+				t.Fatalf("unsafe final capture failure: called=%t err=%v trace=%v", called, err, broker.trace)
+			}
+			if _, err := staging.Stat("checkpoint-" + request.OperationID); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failure kept staged files available: %v", err)
+			}
+			fence := fixture.gate.runtime.store.relayEffectFence()
+			if !fence.TryLock() {
+				t.Fatal("retiring Relay blocked the Community owner")
+			}
+			fence.Unlock()
+		})
+	}
+}
+
+func TestRelayAggregateFinalCheckpointBoundsWaitingForTheRoomWriter(t *testing.T) {
+	fixture, mailbox, broker, request, staging := testRelayAggregateCheckpoint(t)
+	mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
+	fence := fixture.gate.runtime.store.relayEffectFence()
+	fence.Lock()
+	defer fence.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Millisecond)
+	defer cancel()
+	called := false
+	_, err := mailbox.captureAggregateRelayCheckpoint(ctx, staging, request, 1024,
+		func(context.Context, relayAggregateCheckpoint, func() error) error {
+			called = true
+			return nil
+		})
+	if !errors.Is(err, context.DeadlineExceeded) || called || len(broker.trace) != 0 {
+		t.Fatalf("blocked writer allowed checkpoint: called=%t err=%v trace=%v", called, err, broker.trace)
+	}
+	for _, stripe := range mailbox.attachments.effects {
+		if len(stripe) != 0 {
+			t.Fatal("deadline retained an attachment effect stripe")
+		}
+	}
+}
+
 func testRelayAggregateCheckpoint(t *testing.T) (*managedAttachmentTestFixture, relayDeviceMailbox, *testAggregateRelayBroker,
 	relaySQLiteCheckpointRequest, *os.Root) {
 	t.Helper()

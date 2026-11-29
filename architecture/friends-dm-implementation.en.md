@@ -424,6 +424,8 @@ The integration runs against the Go Server, Python Manager and SQLite on Windows
 
 For a qualified Linux Compose launch, Manager can create a separate checkpoint socket in the protected runtime directory after Compose verifies its initial contents. It checks the Server process descriptor and kernel peer credentials before accepting the exchange. Server connects through the pinned read-only runtime directory and checks the launcher key and Manager credentials before sending a challenge. The authority socket stays available for the fresh checks required during capture. The supervisor must keep checking process liveness during the write pause and provide a verified broker snapshot.
 
+The final capture path can retain the room, attachment and broker write fences after sending the receipt. It releases them after the trusted supervisor confirms durable invalidation of the final record. If the exchange times out or release is ambiguous, Server retires the exact Relay runtime and requests broker retirement before releasing the Community fence. On Linux, Manager binds the capture to the original process descriptor and rechecks liveness during receipt and file verification. The integrated fixture exercises the Manager SQLite transition using a test broker and private test confirmation. The installed supervisor and its release channel still require integration.
+
 A qualified standalone owner can opt into the sibling-device bootstrap capabilities together. The owner validates the collection limits, signed Signal identity and prekey capabilities, and the durable receipt schema before it exposes the signed TLS capabilities. Ordinary standalone configurations leave the capability set disabled.
 
 ### Linux Manager DM Relay overview

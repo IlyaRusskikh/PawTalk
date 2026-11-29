@@ -141,19 +141,23 @@ func (gate *relayAuthorityGate) holdCurrent(ctx context.Context) (context.Contex
 	}
 	fence := gate.runtime.store.relayEffectFence()
 	fence.Lock()
+	return gate.holdCurrentFenced(ctx, fence.Unlock)
+}
+
+func (gate *relayAuthorityGate) holdCurrentFenced(ctx context.Context, unlock func()) (context.Context, verifiedRelayHostObservation, func(), error) {
 	if err := ctx.Err(); err != nil {
-		fence.Unlock()
+		unlock()
 		return nil, verifiedRelayHostObservation{}, nil, err
 	}
 	_, observation, err := gate.observeCurrent(ctx)
 	if err != nil {
-		fence.Unlock()
+		unlock()
 		return nil, verifiedRelayHostObservation{}, nil, err
 	}
 	bounded, cancel := context.WithDeadline(ctx, observation.deadline)
 	return bounded, observation, func() {
 		cancel()
-		fence.Unlock()
+		unlock()
 	}, nil
 }
 

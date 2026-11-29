@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"time"
 )
 
 const relayBrokerCheckpointFile = "broker.snapshot"
@@ -39,6 +40,21 @@ type relayFrozenBrokerCheckpoint interface {
 	// checkpoint context expired. Report any loss of continuity detected
 	// before releasing the lease. The adapter owns a bounded recovery path.
 	close() error
+}
+
+// Final capture needs a distinct retirement path. A failed final publication
+// may already be durable on the host, so an ordinary close that resumes the
+// broker is insufficient. This capability grants no production admission.
+type relayFinalBrokerCheckpointProvider interface {
+	freezeFinalRelayBrokerCheckpoint(context.Context, relaySQLiteCheckpointRequest) (relayFinalFrozenBrokerCheckpoint, error)
+}
+
+type relayFinalFrozenBrokerCheckpoint interface {
+	relayFrozenBrokerCheckpoint
+	// If close fails, it must leave work fenced until retire completes.
+	// Retire the exact generation's active writer without resuming its work,
+	// including after deadline expiry or a failed close. This must be bounded.
+	retire() error
 }
 
 type relayAggregateCheckpoint struct {
@@ -71,11 +87,25 @@ func (checkpoint relayAggregateCheckpoint) mac(secret [32]byte) ([]byte, error) 
 // a policy allowing publication, restore, or managed export.
 func (mailbox relayDeviceMailbox) produceAggregateRelayCheckpoint(ctx context.Context, staging *os.Root,
 	request relaySQLiteCheckpointRequest, maxBrokerBytes int64) (relayAggregateCheckpoint, error) {
+	return mailbox.captureAggregateRelayCheckpoint(ctx, staging, request, maxBrokerBytes, nil)
+}
+
+// The trusted supervisor must hold its separate pause and prove that it has
+// durably invalidated any final checkpoint before returning success. Keep the
+// application and broker fenced through the complete callback. A timeout or
+// ambiguous response retires this runtime while the fences are still held.
+// The callback must honor its context and must not reenter the fenced writer.
+type confirmRelayCheckpointRelease func(context.Context, relayAggregateCheckpoint, func() error) error
+
+func (mailbox relayDeviceMailbox) captureAggregateRelayCheckpoint(ctx context.Context, staging *os.Root,
+	request relaySQLiteCheckpointRequest, maxBrokerBytes int64, confirmRelease confirmRelayCheckpointRelease,
+) (result relayAggregateCheckpoint, resultErr error) {
 	var zero relayAggregateCheckpoint
 	provider, capable := mailbox.broker.(relayBrokerCheckpointProvider)
-	if !capable || mailbox.gate == nil || mailbox.attachments == nil || mailbox.attachments.gate != mailbox.gate ||
+	finalProvider, finalCapable := mailbox.broker.(relayFinalBrokerCheckpointProvider)
+	if !capable || mailbox.gate == nil || mailbox.gate.runtime == nil || mailbox.attachments == nil || mailbox.attachments.gate != mailbox.gate ||
 		staging == nil || !request.valid() || maxBrokerBytes <= 0 || maxBrokerBytes > relayHostSafeInteger ||
-		!filepath.IsAbs(staging.Name()) || filepath.Clean(staging.Name()) != staging.Name() {
+		!filepath.IsAbs(staging.Name()) || filepath.Clean(staging.Name()) != staging.Name() || (confirmRelease != nil && !finalCapable) {
 		return zero, errRelayAggregateCheckpointInvalid
 	}
 	gate, attachments := mailbox.gate, mailbox.attachments
@@ -88,7 +118,7 @@ func (mailbox relayDeviceMailbox) produceAggregateRelayCheckpoint(ctx context.Co
 		return zero, err
 	}
 	defer unlock()
-	held, observed, release, err := gate.holdCurrent(ctx)
+	held, observed, release, err := gate.holdCheckpointCurrent(ctx)
 	if err != nil {
 		return zero, err
 	}
@@ -96,11 +126,26 @@ func (mailbox relayDeviceMailbox) produceAggregateRelayCheckpoint(ctx context.Co
 	if observed.binding != request.Binding || observed.head != request.Head {
 		return zero, errRelayAggregateCheckpointInvalid
 	}
-	frozen, err := provider.freezeRelayBrokerCheckpoint(held, request)
+	var frozen relayFrozenBrokerCheckpoint
+	var final relayFinalFrozenBrokerCheckpoint
+	if confirmRelease == nil {
+		frozen, err = provider.freezeRelayBrokerCheckpoint(held, request)
+	} else {
+		final, err = finalProvider.freezeFinalRelayBrokerCheckpoint(held, request)
+		frozen = final
+	}
 	closed := false
 	if frozen != nil {
 		defer func() {
-			if !closed {
+			if closed {
+				return
+			}
+			if final != nil {
+				gate.runtime.stopFenced()
+				if err := final.retire(); err != nil {
+					resultErr = errors.Join(resultErr, err)
+				}
+			} else {
 				_ = frozen.close()
 			}
 		}()
@@ -168,15 +213,56 @@ func (mailbox relayDeviceMailbox) produceAggregateRelayCheckpoint(ctx context.Co
 		return zero, err
 	}
 	checkpoint.MAC = hex.EncodeToString(proof)
-	closed = true
+	if confirmRelease != nil {
+		requireCurrent := func() error {
+			if held.Err() != nil || !gate.runtime.matchesHostObservation(gate.project, observed.head, observed) {
+				return errRelayHostObservationDenied
+			}
+			if err := final.requireCurrent(held); err != nil {
+				return err
+			}
+			return held.Err()
+		}
+		if err := requireCurrent(); err != nil {
+			return zero, err
+		}
+		if err := confirmRelease(held, checkpoint, requireCurrent); err != nil {
+			return zero, err
+		}
+		if err := requireCurrent(); err != nil {
+			return zero, err
+		}
+	} else {
+		closed = true
+	}
 	if err := frozen.close(); err != nil {
 		return zero, err
 	}
+	closed = true
 	if !gate.runtime.matchesHostObservation(gate.project, observed.head, observed) || held.Err() != nil {
 		return zero, errRelayHostObservationDenied
 	}
 	complete = true
 	return checkpoint, nil
+}
+
+func (gate *relayAuthorityGate) holdCheckpointCurrent(ctx context.Context) (context.Context, verifiedRelayHostObservation, func(), error) {
+	fence := gate.runtime.store.relayEffectFence()
+	if !fence.TryLock() {
+		wait := time.NewTicker(5 * time.Millisecond)
+		defer wait.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil, verifiedRelayHostObservation{}, nil, ctx.Err()
+			case <-wait.C:
+				if fence.TryLock() {
+					return gate.holdCurrentFenced(ctx, fence.Unlock)
+				}
+			}
+		}
+	}
+	return gate.holdCurrentFenced(ctx, fence.Unlock)
 }
 
 func removeRelayAggregateCheckpointFiles(operation *os.Root, checkpoint relayAggregateCheckpoint) {

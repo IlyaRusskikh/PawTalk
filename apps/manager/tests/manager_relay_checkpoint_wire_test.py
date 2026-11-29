@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import stat
 import struct
@@ -23,10 +24,12 @@ from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, relay_compose_checkpoint_listener,
+    relay_process_checkpoint_capture,
 )
 from pawtalk_manager.relay_final_checkpoint import (
     _RelayFinalCheckpointPublisher, _STATE_FILE, _checkpoint_transaction, _read_record,
 )
+from pawtalk_manager.runtime import RelayRuntimeProcess
 
 
 class CheckpointWireTests(unittest.TestCase):
@@ -199,7 +202,126 @@ class CheckpointPeerTests(unittest.TestCase):
                     pass
 
 
-def interop(address, raw_expected, root):
+_CAPTURE_PEER = r'''
+import hashlib, hmac, json, socket, struct, sys
+
+def frame(*fields):
+    encoded = [field.encode('ascii') for field in fields]
+    return b''.join(struct.pack('>I', len(field)) + field for field in encoded)
+
+def mac(kind, *fields):
+    return hmac.new(secret, frame('pawtalk-relay-checkpoint-wire-' + kind + '-v1', *fields), hashlib.sha256).digest()
+
+address, raw_receipt, key = sys.argv[1:]
+secret, receipt = bytes.fromhex(key), raw_receipt.encode('ascii')
+binding = json.loads(raw_receipt)['Binding']
+nonce = 'e' * 64
+challenge = {'nonce': nonce, 'mac': mac('challenge', binding['project'], binding['relayId'], binding['generation'],
+                                      binding['runtimeId'], json.loads(raw_receipt)['StateBinding'], nonce).hex()}
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect(address)
+    with peer.makefile('rb') as request:
+        body = json.dumps(challenge, separators=(',', ':')).encode('ascii')
+        peer.sendall(struct.pack('>I', len(body)) + body)
+        size = struct.unpack('>I', request.read(4))[0]
+        incoming = json.loads(request.read(size))
+        reply = mac('receipt', nonce, incoming['mac'], hashlib.sha256(receipt).hexdigest()) + receipt
+        sys.stdout.buffer.write(b'R')
+        sys.stdout.buffer.flush()
+        peer.sendall(struct.pack('>I', len(reply)) + reply)
+        sys.stdin.buffer.read(1)
+'''
+
+
+@unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and os.geteuid() == 0,
+                     'Linux root and pidfd required for the qualified test peer')
+class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.scope = fixture.RelayCheckpointReceiverTests('test_scoped_exact_streams_return_immutable_evidence')
+        self.addCleanup(self.scope.doCleanups)
+        self.scope.setUp()
+        receipt = self.scope.receipt()
+        expected = {key: receipt[key] for key in ('Binding', 'Head', 'OperationID', 'StateBinding')}
+        self.request = SimpleNamespace(wire=lambda: expected)
+        self.raw = json.dumps(receipt, separators=(',', ':')).encode('ascii')
+        self.retained = []
+
+    @contextmanager
+    def peer(self):
+        with TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as listener:
+            address = str(Path(root) / 'capture.sock')
+            os.chown(root, 0, 65532)
+            os.chmod(root, 0o750)
+            listener.bind(address)
+            os.chown(address, 0, 65532)
+            os.chmod(address, 0o660)
+            listener.listen()
+            listener.setblocking(False)
+            child = subprocess.Popen([sys.executable, '-c', _CAPTURE_PEER, address, self.raw.decode('ascii'),
+                                      self.scope.secret.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     user=65532, group=65532, extra_groups=())
+            try:
+                process = RelayRuntimeProcess(child.pid)
+                try:
+                    yield listener, process, child
+                finally:
+                    process.close()
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                with child:
+                    child.wait(timeout=2)
+
+    def capture(self, listener, process, require, deadline):
+        def retain(request, files, _deadline):
+            self.assertIs(request, self.request)
+            self.retained.append(files)
+
+        return relay_process_checkpoint_capture(listener, process, self.request, secret=self.scope.secret, max_attachments=2,
+                                                max_broker_bytes=1024, deadline=deadline, require_paused=require,
+                                                open_component=self.scope.open_component, require_durable_components=retain)
+
+    def test_real_pinned_peer_one_shot_receipt_and_scoped_files(self):
+        with self.peer() as (listener, process, child):
+            deadline = time.monotonic() + 4
+            with self.capture(listener, process, lambda request: self.assertIs(request, self.request), deadline) as capture:
+                with self.assertRaisesRegex(ValueError, 'no staged receipt'):
+                    capture.open_component(self.scope.sqlite, deadline)
+                self.assertEqual(capture.produce_checkpoint(self.request, deadline), self.raw)
+                proof = self.scope.verify(self.raw, require_live=lambda: capture.require_current(self.request),
+                                          open_component=capture.open_component)
+                capture.require_durable_components(self.request, proof.files, deadline)
+                self.assertEqual(self.retained, [proof.files])
+                with self.assertRaisesRegex(ValueError, 'already used'):
+                    capture.produce_checkpoint(self.request, deadline)
+                self.assertIsNone(child.poll())
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=2), 0)
+                with self.assertRaisesRegex(ValueError, 'Server process exited'):
+                    capture.open_component(self.scope.sqlite, deadline)
+            with self.assertRaisesRegex(ValueError, 'held request'):
+                capture.require_current(self.request)
+
+    def test_buffered_valid_receipt_does_not_survive_exact_process_exit(self):
+        with self.peer() as (listener, process, child):
+            deadline = time.monotonic() + 4
+
+            def require(request):
+                self.assertIs(request, self.request)
+                if select.select([child.stdout], [], [], 0)[0]:
+                    self.assertEqual(child.stdout.read(1), b'R')
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=2), 0)
+
+            with self.capture(listener, process, require, deadline) as capture:
+                with self.assertRaisesRegex(ValueError, 'Server process exited'):
+                    capture.produce_checkpoint(self.request, deadline)
+                with self.assertRaisesRegex(ValueError, 'held request'):
+                    capture.require_current(self.request)
+            self.assertEqual(self.scope.opened, [])
+
+
+def interop(address, raw_expected, root, *, retained=False):
     """Run the private publisher against the Go test's isolated staged server."""
     expected = json.loads(raw_expected)
     binding, head = expected['Binding'], expected['Head']
@@ -222,6 +344,31 @@ def interop(address, raw_expected, root):
         def require_current(self, request):
             if self.request is not request:
                 raise ValueError('interop capture scope ended')
+
+        @contextmanager
+        def hold_resume(self, request, _deadline):
+            if request.wire() != expected:
+                raise ValueError('interop resume scope mismatch')
+            self.request = request
+            try:
+                yield self
+            finally:
+                self.request = None
+
+        def resume_writes(self, request, deadline):
+            self.require_current(request)
+            with _checkpoint_transaction(manager.directory / _STATE_FILE, deadline) as (database, _):
+                state = _read_record(database)
+                if state.phase != 'writable' or state.request != request:
+                    raise ValueError('interop writer opened before durable invalidation')
+            # The test supervisor exposes a fixture marker in place of the
+            # future authenticated release channel.
+            pending = staging / 'fixture-manager-invalidated.pending'
+            with pending.open('xb') as marker:
+                marker.write(request.operation_id.encode('ascii'))
+                marker.flush()
+                os.fsync(marker.fileno())
+            pending.replace(staging / 'fixture-manager-invalidated')
 
         @property
         def secret(self):
@@ -267,11 +414,14 @@ def interop(address, raw_expected, root):
         with _checkpoint_transaction(manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
             if record.phase != 'final' or record != _read_record(database):
                 raise ValueError('interop did not persist the exact final checkpoint')
+        if retained:
+            publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
+                             deadline=time.monotonic()+5)
         sys.stdout.buffer.write(supervisor.receipt)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 5 and sys.argv[1] == '--interop':
-        interop(*sys.argv[2:])
+    if len(sys.argv) == 5 and sys.argv[1] in ('--interop', '--interop-retained'):
+        interop(*sys.argv[2:], retained=sys.argv[1] == '--interop-retained')
     else:
         unittest.main()
