@@ -267,6 +267,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		nativeBroker = newRelaySignalQualificationBroker(t, ctx)
 		mailbox.broker = nativeBroker
 		mailbox.limits = relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 8}
+		if historyInteractive {
+			// Five authored events and five reverse receipts remain reserved
+			// while the fixture broker intentionally retains all packets.
+			mailbox.limits.MaxReservations = 12
+		}
 	}
 	if friendRequest {
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}

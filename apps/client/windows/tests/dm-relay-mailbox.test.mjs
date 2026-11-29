@@ -237,6 +237,7 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
     getPublicKey() { return new PublicKey(Buffer.concat([Buffer.of(5), this.encoded])); }
   }
   let decrypted = 0;
+  let receiptEncryptions = 0;
   class SignalStore {}
   const api = { PublicKey, PrivateKey,
     ProtocolAddress: { new: (name, deviceId) => ({ name: () => name, deviceId: () => deviceId }) },
@@ -244,6 +245,11 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
     SessionStore: SignalStore, IdentityKeyStore: SignalStore, PreKeyStore: SignalStore,
     SignedPreKeyStore: SignalStore, KyberPreKeyStore: SignalStore,
     async signalDecrypt(packet) { decrypted++; return packet; },
+    async signalEncrypt(plaintext) {
+      assert.equal(JSON.parse(plaintext.toString('utf8')).kind, 'saved');
+      const encrypted = Buffer.of(++receiptEncryptions, 0x31);
+      return { type: () => 2, serialize: () => encrypted };
+    },
   };
   await raw.transaction(tx => provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 7 },
     new PrivateKey(Buffer.alloc(32, 21))));
@@ -336,7 +342,11 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
   const accepted = await receive(address);
   assert.equal(accepted.kind, 'friends-interactive');
   assert.equal(accepted.historyChanged, true);
-  assert.equal((await receive(address)).duplicate, true);
+  assert.deepEqual(accepted.receipt, Buffer.of(2, 2, 0x31));
+  const replay = await receive(address);
+  assert.equal(replay.duplicate, true);
+  assert.deepEqual(replay.receipt, accepted.receipt);
+  assert.equal(receiptEncryptions, 2);
   authorized = false;
   await assert.rejects(decrypt(Buffer.of(2, 9)), /authority is no longer current/);
   now = authority.expiresAtMs;

@@ -7,6 +7,8 @@ const maxPlaintextBytes = 64 * 1024;
 const maxCiphertextBytes = 256 * 1024;
 const addressFields = ['envelopeId', 'senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId'];
 const idPattern = /^[a-f0-9]{64}$/;
+const interactiveReceiptNamespace = 'dm-incoming-interactive-receipt';
+const interactiveReceiptHeaderBytes = 33;
 
 function requireId(value) {
   if (typeof value !== 'string' || !idPattern.test(value)) throw new Error('Invalid DM identifier or digest');
@@ -72,6 +74,60 @@ async function rejectInteractiveReservation(tx, target) {
   if (marker == null) return;
   marker.fill(0);
   throw new Error('DM envelope reserved for an interactive event');
+}
+
+async function interactiveReceipt(tx, target, packetDigest, retry, admitted) {
+  const key = addressFields.map(field => target[field]).join('.');
+  const packetHash = Buffer.from(packetDigest, 'hex');
+  const saved = await tx.getState(interactiveReceiptNamespace, key);
+  if (saved !== null) {
+    try {
+      if (!retry || !Buffer.isBuffer(saved) || saved.length <= interactiveReceiptHeaderBytes ||
+          saved.length > interactiveReceiptHeaderBytes + maxCiphertextBytes || saved[0] !== 1 ||
+          !saved.subarray(1, interactiveReceiptHeaderBytes).equals(packetHash)) {
+        throw new Error('Invalid protected interactive DM receipt');
+      }
+      return Buffer.from(saved.subarray(interactiveReceiptHeaderBytes));
+    } finally {
+      if (Buffer.isBuffer(saved)) saved.fill(0);
+    }
+  }
+
+  // A durable rejection or incomplete journal does not save the event.
+  if (!admitted) return null;
+  const plaintext = encodeDMReceipt(target, packetDigest);
+  try {
+    const ciphertext = Buffer.from(checkBytes(await tx.encryptReceipt(target, plaintext)));
+    const record = Buffer.concat([Buffer.of(1), packetHash, ciphertext]);
+    try {
+      await tx.insertState(interactiveReceiptNamespace, key, record);
+    } finally {
+      record.fill(0);
+    }
+    return ciphertext;
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+async function finishInteractiveEnvelope(tx, target, packetDigest, result, receiptEnabled, retry, requireCurrent) {
+  requireCurrent();
+  if (!receiptEnabled) return { ...result, kind: 'friends-interactive' };
+  if (result?.duplicate !== retry) throw new Error('Interactive DM envelope was not admitted');
+  if (!retry) {
+    const marker = await tx.getIncomingInteractive?.(target);
+    try {
+      if (!Buffer.isBuffer(marker) || marker.length === 0) throw new Error('Missing protected interactive DM admission');
+    } finally {
+      if (Buffer.isBuffer(marker)) marker.fill(0);
+    }
+  }
+  requireCurrent();
+  const failedProjection = result.projection?.status;
+  const admitted = failedProjection !== 'capacity-incomplete' && failedProjection !== 'history-conflict';
+  const receipt = await interactiveReceipt(tx, target, packetDigest, retry, admitted);
+  requireCurrent();
+  return { ...result, kind: 'friends-interactive', ...(receipt ? { receipt } : { receiptWithheld: true }) };
 }
 
 // The trusted main process supplies an address derived from its own receiving
@@ -155,6 +211,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
   const original = reverseAddress(target);
   const packet = Buffer.from(checkBytes(ciphertext));
   const packetDigest = digest(packet);
+  const interactiveReceipts = interactive?.receipts === true;
   return storage.transaction(async tx => {
     requireCurrent();
     const previous = await tx.getIncoming(target);
@@ -167,8 +224,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       if (interactiveRecord !== null) {
         if (previous || pending || file || !interactive) throw new Error('Conflicting or unavailable incoming DM interactive envelope');
         const result = await interactive.retry(tx, target, interactiveRecord, packetDigest);
-        requireCurrent();
-        return { ...result, kind: 'friends-interactive' };
+        return await finishInteractiveEnvelope(tx, target, packetDigest, result, interactiveReceipts, true, requireCurrent);
       }
       if (file !== null) {
         if (previous || pending || !attachment) throw new Error('Conflicting incoming DM file envelope');
@@ -213,8 +269,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-interactive' && pending === null && interactive) {
         const result = await interactive.stage(tx, target, plaintext, packetDigest);
-        requireCurrent();
-        return { ...result, kind };
+        return await finishInteractiveEnvelope(tx, target, packetDigest, result, interactiveReceipts, false, requireCurrent);
       }
       throw new Error('DM envelope has no matching message or outgoing receipt');
     } finally {

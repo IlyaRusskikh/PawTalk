@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import delivery from '../electron/dm-message-delivery.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
 
 const { encodeDMText, encodeDMReceipt, receiveDMText, acceptDMReceipt, retryDMReceipt, acceptDiscoveredDMEnvelope } = delivery;
+const { DMTransactionalState } = transactional;
 
 const address = Object.freeze({
   envelopeId: 'a'.repeat(64),
@@ -374,6 +376,157 @@ test('cancellation after staging a discovered write rolls back the record and ra
       assert.equal(fixture.durable().messageRatchetSteps, 0);
       assert.equal(fixture.durable().incoming, null);
       if (isReceipt) assert.equal(fixture.durable().outgoing.receiptDigest, null);
+    });
+  }
+});
+
+const interactiveReceiptNamespace = 'dm-incoming-interactive-receipt';
+const interactiveReceiptKey = [address.envelopeId, address.senderProfileId, address.senderDeviceId,
+  address.recipientProfileId, address.recipientDeviceId].join('.');
+
+function interactiveFixture(t) {
+  let committed = new Map();
+  let pending;
+  const failures = {};
+  const open = () => new DMTransactionalState({
+    begin() { pending = new Map(committed); },
+    commit() { committed = pending; pending = undefined; },
+    rollback() { pending = undefined; },
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, bytes, insertOnly) {
+      if (failures.receiptWrite && key.startsWith(`state.${interactiveReceiptNamespace}.`)) throw failures.receiptWrite;
+      if (insertOnly && pending.has(key)) throw new Error('duplicate fixture state');
+      pending.set(key, Buffer.from(bytes));
+    },
+    remove(key) { pending.delete(key); },
+    close() {},
+  }, address.recipientProfileId);
+  let raw = open();
+  t.after(() => raw.close());
+  const stage = t.mock.fn(async (tx, target, plaintext, packetDigest) => {
+    assert.deepEqual(target, address);
+    assert.deepEqual(JSON.parse(plaintext), { kind: 'friends-interactive' });
+    if (failures.stage) throw failures.stage;
+    if (!failures.noReservation) await tx.reserveIncomingInteractive(target, Buffer.from(packetDigest, 'hex'));
+    await tx.putState('fixture-event', target.envelopeId, Buffer.of(1));
+    return { duplicate: false, historyChanged: true, ...(failures.projection && { projection: failures.projection }) };
+  });
+  const retry = t.mock.fn(async (_tx, target, saved, packetDigest) => {
+    assert.deepEqual(target, address);
+    if (!saved.equals(Buffer.from(packetDigest, 'hex'))) throw new Error('fixture interactive packet changed');
+    return { duplicate: true, ...(failures.projection && { projection: failures.projection }) };
+  });
+  const decrypt = t.mock.fn(async (tx, target) => {
+    assert.deepEqual(target, address);
+    await tx.insertState('fixture-ratchet', 'incoming', Buffer.of(1));
+    return Buffer.from('{"kind":"friends-interactive"}');
+  });
+  const encrypt = t.mock.fn(async (tx, target, plaintext) => {
+    assert.deepEqual(target, address);
+    assert.deepEqual(plaintext, encodeDMReceipt(target, messageDigest));
+    await tx.insertState('fixture-ratchet', 'reverse', Buffer.of(1));
+    return Buffer.from(receiptCiphertext);
+  });
+  const discover = (receipts, ciphertext = messageCiphertext) => {
+    const storage = { transaction: work => raw.transaction(tx => work(Object.freeze({ ...tx,
+      decryptMessage: (...args) => decrypt(tx, ...args), encryptReceipt: (...args) => encrypt(tx, ...args),
+    })), failures.beforeCommit) };
+    return acceptDiscoveredDMEnvelope({ address, ciphertext, storage,
+      interactive: { stage, retry, ...(receipts !== undefined && { receipts }) } });
+  };
+  return { failures, discover, stage, retry, decrypt, encrypt,
+    read: () => raw.transaction(async tx => ({ interactive: await tx.getIncomingInteractive(address),
+      event: await tx.getState('fixture-event', address.envelopeId), receipt: await tx.getState(interactiveReceiptNamespace, interactiveReceiptKey),
+      incoming: await tx.getState('fixture-ratchet', 'incoming'), reverse: await tx.getState('fixture-ratchet', 'reverse') })),
+    putReceipt: bytes => raw.transaction(tx => tx.putState(interactiveReceiptNamespace, interactiveReceiptKey, bytes)),
+    async reopen() { await raw.close(); raw = open(); },
+  };
+}
+
+test('interactive admission commits one reverse Signal receipt and reuses its exact bytes after reopen', async t => {
+  const f = interactiveFixture(t);
+  const first = await f.discover(true);
+  assert.deepEqual(first, { kind: 'friends-interactive', duplicate: false, historyChanged: true, receipt: receiptCiphertext });
+  assert.deepEqual(await f.read(), { interactive: Buffer.from(messageDigest, 'hex'), event: Buffer.of(1), incoming: Buffer.of(1),
+    reverse: Buffer.of(1), receipt: Buffer.concat([Buffer.of(1), Buffer.from(messageDigest, 'hex'), receiptCiphertext]) });
+  first.receipt.fill(0);
+  await f.reopen();
+  const replay = await f.discover(true);
+  assert.deepEqual(replay, { kind: 'friends-interactive', duplicate: true, receipt: receiptCiphertext });
+  assert.equal(f.stage.mock.callCount(), 1);
+  assert.equal(f.retry.mock.callCount(), 1);
+  assert.equal(f.decrypt.mock.callCount(), 1);
+  assert.equal(f.encrypt.mock.callCount(), 1);
+
+  const sender = createFixture();
+  assert.deepEqual(await sender.accept(replay.receipt), { duplicate: false });
+  assert.equal(sender.durable().outgoing.receiptDigest, receiptDigest);
+});
+
+test('interactive conflict or capacity rejection cannot mint a saved receipt', async t => {
+  for (const status of ['capacity-incomplete', 'history-conflict']) {
+    await t.test(status, async subtest => {
+      const f = interactiveFixture(subtest);
+      f.failures.projection = { status };
+      assert.equal((await f.discover(true)).receiptWithheld, true);
+      assert.equal((await f.discover(true)).receiptWithheld, true);
+      assert.equal((await f.read()).receipt, null);
+      assert.equal(f.encrypt.mock.callCount(), 0);
+    });
+  }
+  const verified = interactiveFixture(t);
+  const accepted = await verified.discover(true);
+  verified.failures.projection = { status: 'history-conflict' };
+  assert.deepEqual((await verified.discover(true)).receipt, accepted.receipt);
+  assert.equal(verified.encrypt.mock.callCount(), 1);
+});
+
+test('legacy interactive staging leaves no receipt and upgrades only after a validated opted-in retry', async t => {
+  const f = interactiveFixture(t);
+  assert.deepEqual(await f.discover(undefined), { kind: 'friends-interactive', duplicate: false, historyChanged: true });
+  assert.deepEqual(await f.discover('true'), { kind: 'friends-interactive', duplicate: true });
+  assert.equal((await f.read()).receipt, null);
+  await assert.rejects(f.discover(true, Buffer.from('a different interactive packet')), /packet changed/);
+  assert.equal(f.encrypt.mock.callCount(), 0);
+  assert.deepEqual(await f.discover(true), { kind: 'friends-interactive', duplicate: true, receipt: receiptCiphertext });
+  assert.deepEqual(await f.discover(false), { kind: 'friends-interactive', duplicate: true });
+  assert.equal(f.decrypt.mock.callCount(), 1);
+  assert.equal(f.encrypt.mock.callCount(), 1);
+});
+
+test('interactive receipt write, admission failure or late revocation rolls back the event and both ratchets', async t => {
+  for (const kind of ['receiptWrite', 'beforeCommit', 'stage', 'noReservation']) {
+    await t.test(kind, async subtest => {
+      const f = interactiveFixture(subtest);
+      const stopped = new Error('fixture transaction stopped');
+      f.failures[kind] = kind === 'beforeCommit' ? () => { throw stopped; } : stopped;
+      await assert.rejects(f.discover(true), kind === 'noReservation' ? /Missing protected interactive DM admission/ : stopped);
+      assert.deepEqual(await f.read(), { event: null, interactive: null, receipt: null, incoming: null, reverse: null });
+      assert.equal(f.encrypt.mock.callCount(), ['stage', 'noReservation'].includes(kind) ? 0 : 1);
+      delete f.failures[kind];
+      assert.deepEqual((await f.discover(true)).receipt, receiptCiphertext);
+    });
+  }
+});
+
+test('malformed, mismatched and orphaned interactive receipts never mint replacement bytes', async t => {
+  for (const [name, bytes, alreadyAdmitted] of [
+    ['unknown version', Buffer.concat([Buffer.of(2), Buffer.from(messageDigest, 'hex'), receiptCiphertext]), true],
+    ['missing ciphertext', Buffer.concat([Buffer.of(1), Buffer.from(messageDigest, 'hex')]), true],
+    ['different digest', Buffer.concat([Buffer.of(1), Buffer.from(receiptDigest, 'hex'), receiptCiphertext]), true],
+    ['oversized ciphertext', Buffer.concat([Buffer.of(1), Buffer.from(messageDigest, 'hex'), Buffer.alloc(256 * 1024 + 1)]), true],
+    ['orphaned receipt', Buffer.concat([Buffer.of(1), Buffer.from(messageDigest, 'hex'), receiptCiphertext]), false],
+  ]) {
+    await t.test(name, async subtest => {
+      const f = interactiveFixture(subtest);
+      if (alreadyAdmitted) await f.discover(undefined);
+      await f.putReceipt(bytes);
+      await assert.rejects(f.discover(true), /Invalid protected interactive DM receipt/);
+      const state = await f.read();
+      assert.deepEqual(state.receipt, bytes);
+      assert.equal(state.reverse, null);
+      assert.deepEqual(state.event, alreadyAdmitted ? Buffer.of(1) : null);
+      assert.equal(f.encrypt.mock.callCount(), 0);
     });
   }
 });

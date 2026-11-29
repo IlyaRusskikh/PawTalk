@@ -774,6 +774,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const interactive = events && typeof events.stage === 'function' && typeof events.retry === 'function' ? Object.freeze({
             stage: events.stage.bind(events),
             retry: events.retry.bind(events),
+            ...(events.receipts === true && { receipts: true }),
           }) : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),

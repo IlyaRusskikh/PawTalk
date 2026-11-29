@@ -26,40 +26,55 @@ type relayNativeHistoryPacket struct {
 	routeRevision                                      int64
 }
 
+type relayNativeInteractiveReceipt struct {
+	EnvelopeID     string `json:"envelopeId"`
+	SenderDeviceID string `json:"senderDeviceId"`
+	Digest         string `json:"digest"`
+}
+
 // The real mailbox processes both submissions. The fixture discards only the
 // first successful submit reply after publication and the first receipt
 // acknowledgement before that request can enter the mailbox.
 type relayFirstContactLostReply struct {
-	next                http.Handler
-	bilateralConsent    bool
-	revokeConsent       bool
-	selectionRevocation bool
-	historyDirect       bool
-	historyRecovery     bool
-	historyFiles        bool
-	historyInteractive  bool
-	directory           string
-	mu                  sync.Mutex
-	attempts            []relayNativeFirstContactAttempt
-	acknowledgements    []relayNativeFirstContactAttempt
-	resolved            []relayNativeFirstContactAttempt
-	resolutionACKs      []relayNativeFirstContactAttempt
-	fetches             int
-	identityReads       int
-	halfConfirmed       string
-	consentReplies      []bool
-	confirmedDigest     string
-	recoveryLookups     []string
-	recoveryIssuance    int
-	offlineRequests     int
-	directSubmits       []int
-	historyPackets      []relayNativeHistoryPacket
-	reservation         relayAttachmentV2HTTPReply
-	attachmentBytes     int64
-	attachmentUploads   int
-	attachmentDownloads int
-	invalidations       []relayNativeFirstContactAttempt
-	invalidateStatus    []int
+	next                 http.Handler
+	bilateralConsent     bool
+	revokeConsent        bool
+	selectionRevocation  bool
+	historyDirect        bool
+	historyRecovery      bool
+	historyFiles         bool
+	historyInteractive   bool
+	directory            string
+	mu                   sync.Mutex
+	attempts             []relayNativeFirstContactAttempt
+	acknowledgements     []relayNativeFirstContactAttempt
+	resolved             []relayNativeFirstContactAttempt
+	resolutionACKs       []relayNativeFirstContactAttempt
+	fetches              int
+	identityReads        int
+	halfConfirmed        string
+	consentReplies       []bool
+	confirmedDigest      string
+	recoveryLookups      []string
+	recoveryIssuance     int
+	offlineRequests      int
+	directSubmits        []int
+	historyPackets       []relayNativeHistoryPacket
+	interactiveSender    relaySessionClientExpectation
+	interactiveReader    relaySessionClientExpectation
+	firstInteractive     relayNativeHistoryPacket
+	lostReceipt          relayNativeHistoryPacket
+	replayedReceipt      relayNativeHistoryPacket
+	replayedReceiptCount int
+	prematureRetry       int
+	prematureACK         int
+	firstInteractiveACKs int
+	reservation          relayAttachmentV2HTTPReply
+	attachmentBytes      int64
+	attachmentUploads    int
+	attachmentDownloads  int
+	invalidations        []relayNativeFirstContactAttempt
+	invalidateStatus     []int
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +155,18 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		fixture.mu.Lock()
 		fixture.resolutionACKs = append(fixture.resolutionACKs, relayNativeFirstContactAttempt{request.requestID, request.digest})
 		fixture.mu.Unlock()
+	case "acknowledge":
+		if fixture.historyInteractive {
+			fixture.mu.Lock()
+			if request.envelopeID == fixture.firstInteractive.envelopeID && request.digest == fixture.firstInteractive.digest &&
+				request.senderID == fixture.interactiveSender.ProfileID && request.senderDeviceID == fixture.interactiveSender.DeviceID {
+				fixture.firstInteractiveACKs++
+				if fixture.replayedReceiptCount == 0 {
+					fixture.prematureACK++
+				}
+			}
+			fixture.mu.Unlock()
+		}
 	case "acknowledgeFriend":
 		fixture.mu.Lock()
 		drop := len(fixture.acknowledgements) == 0
@@ -208,8 +235,31 @@ func (fixture *relayFirstContactLostReply) observeInvalidation(w http.ResponseWr
 
 func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.ResponseWriter, r *http.Request, request relayMailboxHTTPRequest) {
 	advanced := fixture.historyRecovery && fixture.markerExists("advance-clock")
-	reply := &relayFirstContactFixtureResponse{ResponseWriter: w}
+	drop := false
+	if fixture.historyInteractive && request.op == "submit" {
+		fixture.mu.Lock()
+		firstReceipt := request.envelopeID == fixture.firstInteractive.envelopeID &&
+			request.recipientID == fixture.interactiveSender.ProfileID && request.recipientDeviceID == fixture.interactiveSender.DeviceID
+		if firstReceipt && fixture.lostReceipt.envelopeID != "" && !fixture.markerExists("interactive-recipient-reopened") {
+			fixture.prematureRetry++
+			fixture.mu.Unlock()
+			_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+			return
+		}
+		drop = firstReceipt && fixture.lostReceipt.envelopeID == ""
+		fixture.mu.Unlock()
+	}
+	reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
 	fixture.next.ServeHTTP(reply, r)
+	marker := ""
+	defer func() {
+		if marker != "" {
+			_ = os.WriteFile(filepath.Join(fixture.directory, marker), []byte{1}, 0o600)
+		}
+		if reply.discard {
+			panic(http.ErrAbortHandler)
+		}
+	}()
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
 	if advanced && (request.op == "issueDirectConsent" || request.op == "confirmDirectConsent") {
@@ -232,8 +282,24 @@ func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.Response
 			if err == nil {
 				digest := sha256.Sum256(packet)
 				clear(packet)
-				fixture.historyPackets = append(fixture.historyPackets, relayNativeHistoryPacket{request.envelopeID,
-					request.recipientID, request.recipientDeviceID, hex.EncodeToString(digest[:]), request.routeRevision})
+				observed := relayNativeHistoryPacket{request.envelopeID,
+					request.recipientID, request.recipientDeviceID, hex.EncodeToString(digest[:]), request.routeRevision}
+				fixture.historyPackets = append(fixture.historyPackets, observed)
+				if fixture.historyInteractive && request.op == "submit" {
+					if fixture.firstInteractive.envelopeID == "" && request.recipientID == fixture.interactiveReader.ProfileID &&
+						request.recipientDeviceID == fixture.interactiveReader.DeviceID {
+						fixture.firstInteractive = observed
+					}
+					if reply.discard {
+						fixture.lostReceipt = observed
+						marker = "interactive-receipt-lost"
+					} else if observed.envelopeID == fixture.lostReceipt.envelopeID &&
+						observed.recipientID == fixture.interactiveSender.ProfileID && observed.recipientDeviceID == fixture.interactiveSender.DeviceID {
+						fixture.replayedReceipt = observed
+						fixture.replayedReceiptCount++
+						marker = "interactive-receipt-replayed"
+					}
+				}
 			}
 		}
 		return
@@ -308,7 +374,12 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	}
 	if lost.bilateralConsent {
 		lost.mu.Lock()
+		lost.directory = directory
 		lost.halfConfirmed = filepath.Join(directory, "half-confirmed")
+		if lost.historyInteractive {
+			lost.interactiveSender = fixture["sender"].(relayMailboxHTTPClientDevice).Expected
+			lost.interactiveReader = fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
+		}
 		lost.mu.Unlock()
 	}
 	command.Env = append(os.Environ(), "PAWTALK_TEST_SIGNAL_RELAY_DIRECTORY="+directory)
@@ -323,12 +394,13 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
 	}
 	var result struct {
-		RequestID          string `json:"requestId"`
-		ReceiptDigest      string `json:"receiptDigest"`
-		ResolutionDigest   string `json:"resolutionDigest"`
-		DirectDigest       string `json:"directDigest"`
-		AttachmentBytes    int64  `json:"attachmentBytes"`
-		InteractiveObjects int    `json:"interactiveObjects"`
+		RequestID           string                          `json:"requestId"`
+		ReceiptDigest       string                          `json:"receiptDigest"`
+		ResolutionDigest    string                          `json:"resolutionDigest"`
+		DirectDigest        string                          `json:"directDigest"`
+		AttachmentBytes     int64                           `json:"attachmentBytes"`
+		InteractiveObjects  int                             `json:"interactiveObjects"`
+		InteractiveReceipts []relayNativeInteractiveReceipt `json:"interactiveReceipts"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.RequestID, 64) ||
 		!validHexID(result.ReceiptDigest, 64) || !validHexID(result.ResolutionDigest, 64) ||
@@ -344,6 +416,9 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	consentReplies := append([]bool(nil), lost.consentReplies...)
 	directSubmits := append([]int(nil), lost.directSubmits...)
 	historyPackets := append([]relayNativeHistoryPacket(nil), lost.historyPackets...)
+	lostReceipt, replayedReceipt := lost.lostReceipt, lost.replayedReceipt
+	replayCount, earlyRetry, earlyACK := lost.replayedReceiptCount, lost.prematureRetry, lost.prematureACK
+	firstACKs := lost.firstInteractiveACKs
 	reservation, attachmentBytes := lost.reservation, lost.attachmentBytes
 	uploads, downloads := lost.attachmentUploads, lost.attachmentDownloads
 	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
@@ -381,33 +456,52 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	packets, err := broker.verifiedPackets(ctx)
 	wantPackets := 2
 	if lost.historyInteractive {
-		wantPackets += 5
+		wantPackets += 10
 		if result.InteractiveObjects != 2 || len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] {
 			t.Fatal("native interactive objects were not confirmed across both current devices")
 		}
 		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected
 		recipient := fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
-		unique := make(map[string]relayNativeHistoryPacket)
+		type direction struct{ envelopeID, recipientDeviceID string }
+		unique := make(map[direction]relayNativeHistoryPacket)
+		events := make(map[string]relayNativeHistoryPacket)
 		for _, packet := range historyPackets {
 			if !validHexID(packet.envelopeID, 64) || packet.routeRevision != 1 ||
 				!((packet.recipientID == sender.ProfileID && packet.recipientDeviceID == sender.DeviceID) ||
 					(packet.recipientID == recipient.ProfileID && packet.recipientDeviceID == recipient.DeviceID)) {
 				t.Fatal("interactive packet left its exact route or device pair")
 			}
-			if previous, ok := unique[packet.envelopeID]; ok && previous != packet {
+			key := direction{packet.envelopeID, packet.recipientDeviceID}
+			if previous, ok := unique[key]; ok && previous != packet {
 				t.Fatal("an interactive retry changed its addressed packet")
 			}
-			unique[packet.envelopeID] = packet
-		}
-		if len(unique) != 5 {
-			t.Fatalf("expected five addressed interactive events, got %d", len(unique))
-		}
-		for _, packet := range unique {
-			if countRelayPacketDigest(packets, packet.digest) != 1 {
-				t.Fatal("interactive event did not match one broker packet")
+			unique[key] = packet
+			if _, seen := events[packet.envelopeID]; !seen {
+				events[packet.envelopeID] = packet
 			}
 		}
+		if len(unique) != 10 || len(events) != 5 || len(result.InteractiveReceipts) != 5 {
+			t.Fatalf("expected five interactive events with one reverse receipt each, got packets=%d events=%d protected receipts=%d",
+				len(unique), len(events), len(result.InteractiveReceipts))
+		}
+		for _, committed := range result.InteractiveReceipts {
+			event, exists := events[committed.EnvelopeID]
+			if !exists || committed.SenderDeviceID == event.recipientDeviceID {
+				t.Fatal("protected receipt did not name a distinct reverse device")
+			}
+			delete(events, committed.EnvelopeID)
+			receipt, exists := unique[direction{committed.EnvelopeID, committed.SenderDeviceID}]
+			if !exists || receipt.digest != committed.Digest || event.digest == receipt.digest ||
+				countRelayPacketDigest(packets, event.digest) != 1 || countRelayPacketDigest(packets, receipt.digest) != 1 {
+				t.Fatal("protected device receipt did not match the exact reverse broker packet")
+			}
+		}
+		if lostReceipt.envelopeID == "" || lostReceipt != replayedReceipt || replayCount != 1 || earlyRetry != 0 || earlyACK != 0 || firstACKs != 1 {
+			t.Fatalf("expected one exact interactive receipt retry after reopening before acknowledging inbound: replay=%d early retry=%d ACKs=%d early ACKs=%d",
+				replayCount, earlyRetry, firstACKs, earlyACK)
+		}
 		t.Log("native Paw poll vote and close plus checklist mark projected on both devices after SQLCipher reopen")
+		t.Log("five native encrypted event receipts matched protected sender delivery state; one exact receipt replay followed a lost reply and recipient reopen")
 	} else if lost.historyDirect {
 		wantPackets += 2
 		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected

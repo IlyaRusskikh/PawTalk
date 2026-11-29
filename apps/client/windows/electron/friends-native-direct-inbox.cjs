@@ -63,6 +63,7 @@ function bindInteractive(policy, lease, address, storage, current) {
   });
   let used = false;
   return { requireCurrent: () => !used || supported(), interactive: Object.freeze({
+    receipts: true,
     stage(...args) { used = true; return receiver.stage(...args); },
     retry(...args) { used = true; return receiver.retry(...args); },
   }) };
