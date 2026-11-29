@@ -780,13 +780,14 @@ function conversationFixture(t, onBadgeChanged) {
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start() {
+  function start(messaging) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
       mayRead: () => foreground,
       now: () => now,
       onBadgeChanged,
+      messaging,
     });
     t.after(() => service.close());
     return service;
@@ -829,6 +830,101 @@ function conversationFixture(t, onBadgeChanged) {
     },
   };
 }
+
+test('queueing text requires the current conversation and returns only a durable staged intent', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 40);
+  await setup.setFriend(other, 50);
+  const address = { peerId: contact.id };
+  const withoutMessaging = setup.start();
+  assert.equal((await withoutMessaging.conversation(address)).sendToken, undefined);
+  assert.deepEqual(await withoutMessaging.sendConversation({ ...address, token: 'a'.repeat(32), text: 'private' }),
+    { status: 'unavailable' });
+  await withoutMessaging.close();
+
+  const attempted = [];
+  const stage = t.mock.fn(async ({ store, profileId: owner, peerId: target, expectedPairRevision, messageId, text, requireCurrent }) => {
+    assert.equal(owner, profileId);
+    assert.equal(target, contact.id);
+    assert.equal(expectedPairRevision, 1);
+    assert.deepEqual(Object.keys(store), ['transaction']);
+    assert.equal(requireCurrent(), true);
+    attempted.push(messageId);
+    if (attempted.length === 1) throw new Error('uncertain result');
+    await store.transaction(tx => tx.putState('fixture-outbox', messageId, Buffer.from(text)));
+    return { status: 'staged' };
+  });
+  const service = setup.start({ stage });
+  const first = await service.conversation(address);
+  assert.match(first.sendToken, /^[a-f0-9]{32}$/);
+  assert.notEqual(first.sendToken, first.draftToken);
+  assert.equal((await service.conversation({ ...address, cursor: first.nextCursor })).sendToken, undefined);
+  assert.deepEqual(await service.saveConversationDraft({ ...address, text: 'draft text', token: first.draftToken }), { status: 'saved' });
+  const intent = { ...address, text: 'private', token: first.sendToken };
+  assert.deepEqual(await service.sendConversation({ ...intent, text: '  ' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, recipientDeviceId: 'spoof' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, token: first.draftToken }), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, peerId: other.id }), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation(intent), { status: 'unavailable' });
+  assert.deepEqual(await service.sendConversation({ ...intent, text: 'different after uncertainty' }), { status: 'invalid-request' });
+  const openedAgain = await service.conversation(address);
+  assert.notEqual(openedAgain.sendToken, first.sendToken);
+  assert.deepEqual(await service.sendConversation(intent), { status: 'invalid-request' });
+  const retry = { ...intent, token: openedAgain.sendToken };
+  const queued = await service.sendConversation(retry);
+  assert.deepEqual(queued, { status: 'queued', messageId: attempted[0], sendToken: queued.sendToken });
+  assert.match(queued.sendToken, /^[a-f0-9]{32}$/);
+  assert.notEqual(queued.sendToken, first.sendToken);
+  assert.deepEqual(attempted, [queued.messageId, queued.messageId]);
+  assert.deepEqual(await service.sendConversation(retry), { status: 'invalid-request' });
+  assert.deepEqual(await setup.store.transaction(tx => tx.getState('fixture-outbox', queued.messageId)), Buffer.from(intent.text));
+  const recovered = await service.conversation(address);
+  assert.equal(recovered.draft, 'draft text');
+  assert.equal((await service.sendConversation({ ...intent, token: recovered.sendToken })).messageId, queued.messageId);
+  assert.equal(stage.mock.callCount(), 2);
+});
+
+test('send lease rejects changed pairs and rolls a staged operation back on foreground revocation', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let staged;
+  let invoked = 0;
+  const service = setup.start({
+    async stage({ store, messageId, signal, requireCurrent }) {
+      invoked++;
+      assert.equal(signal.aborted, false);
+      staged = messageId;
+      return store.transaction(async tx => {
+        await tx.putState('fixture-outbox', messageId, Buffer.from('queued'));
+        entered.resolve(signal);
+        await resume.promise;
+        assert.equal(requireCurrent(), false);
+        return { status: 'staged' };
+      });
+    },
+  });
+  const input = { peerId: contact.id, text: 'private' };
+  const { sendToken: stale } = await service.conversation({ peerId: contact.id });
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await service.sendConversation({ ...input, token: stale }), { status: 'none' });
+  assert.equal(invoked, 0);
+  await setup.setFriend(contact, 70);
+  const { sendToken: token } = await service.conversation({ peerId: contact.id });
+  const pending = service.sendConversation({ ...input, token });
+  const signal = await entered.promise;
+  const invalidation = service.invalidate();
+  assert.equal(signal.aborted, true);
+  resume.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await invalidation;
+  assert.equal(await setup.store.transaction(tx => tx.getState('fixture-outbox', staged)), null);
+  assert.deepEqual(await service.sendConversation({ ...input, token }), { status: 'invalid-request' });
+});
 
 test('local relationship actions close authorization while preserving archived incoming history', async t => {
   const onBadgeChanged = t.mock.fn();

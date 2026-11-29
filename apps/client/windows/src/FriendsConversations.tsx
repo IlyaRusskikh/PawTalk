@@ -20,6 +20,7 @@ export type FriendsHistoryAccess = {
   setFavorite?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactFavorite']>;
   setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
+  send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
@@ -41,6 +42,7 @@ type HistoryView = Page & {
   hidden?: boolean;
   draft?: string;
   draftToken?: string;
+  sendToken?: string;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   unreadFrom?: number;
   readToken?: string;
@@ -66,6 +68,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   return {
     ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
+    sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
     draft: firstPage ? (confirmed?.draftToken ? confirmed.draft : undefined) : previous.draft,
     unreadFrom: firstPage ? confirmed?.unreadFrom : previous.unreadFrom ?? confirmed?.unreadFrom,
     readToken: firstPage ? confirmed?.readToken : confirmed?.readToken ?? previous.readToken,
@@ -74,7 +77,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search,
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, search,
   removeMessage, clearHistory, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
   runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -182,6 +185,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
+              sendToken: page.sendToken,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -564,6 +568,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  function sendMessage(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult> {
+    if (!send || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        view.peerId !== peerId || view.sendToken !== token) return Promise.resolve({ status: 'unavailable' });
+    return runHistoryOperation(() => send(peerId, text, token), result => {
+      if (result.status !== 'queued') return;
+      setView(previous => previous?.kind === 'conversation' && previous.peerId === peerId && previous.sendToken === token
+        ? { ...previous, sendToken: result.sendToken } : previous);
+    });
+  }
+
   function openRelationship(action: RelationshipAction, trigger: HTMLButtonElement) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     relationshipTrigger.current = trigger;
@@ -734,7 +748,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
-            initialText={view.draft ?? ''} save={saveDraft} onClear={onClear} onUnavailable={close}/>}
+            initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
+            onClear={onClear} onUnavailable={close}/>}
         {view.kind === 'conversation' && aliasEditor &&
           <Modal title={t('Изменить псевдоним')}
             error={aliasEditor.status === 'error' ? t('Не удалось сохранить псевдоним. Попробуйте ещё раз.') : undefined}

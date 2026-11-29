@@ -39,6 +39,7 @@ contextBridge.exposeInMainWorld('desktop', {
   setFriendsContactFavorite: (peerId, favorite) => ipcRenderer.invoke('friends-contact-favorite-set', { peerId, favorite }),
   setFriendsContactHidden: (peerId, hidden) => ipcRenderer.invoke('friends-contact-hidden-set', { peerId, hidden }),
   saveFriendsDraft: (peerId, text, token) => ipcRenderer.invoke('friends-conversation-draft-save', { peerId, text, token }),
+  sendFriendsConversation: (peerId, text, token) => ipcRenderer.invoke('friends-conversation-send', { peerId, text, token }),
   listFriendsConversations: (cursor = null) => ipcRenderer.invoke('friends-conversations-list', { cursor }),
   listFriendsContacts: (cursor = null, hiddenOnly) => ipcRenderer.invoke('friends-contacts-list',
     { cursor, ...(hiddenOnly === undefined ? {} : { hiddenOnly }) }),

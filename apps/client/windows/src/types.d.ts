@@ -51,6 +51,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   readToken?: string;
   draft?: string;
   draftToken?: string;
+  sendToken?: string;
 })
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsConversationReadResult = { status: 'marked' } | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
@@ -62,6 +63,8 @@ type FriendsContactHiddenResult = { status: 'updated'; hidden: boolean }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsConversationSendResult = { status: 'queued'; messageId: string; sendToken: string }
+  | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true }
@@ -107,6 +110,7 @@ interface Window {
     setFriendsContactFavorite?(peerId: string, favorite: boolean): Promise<FriendsContactFavoriteResult>;
     setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;
+    sendFriendsConversation?(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;

@@ -1379,6 +1379,69 @@ async function run() {
   (await request(blockedPages, 1, [null])).resolve({ status:'ready', rows:[], nextCursor:null });
   await until(() => !relationshipDialog() && shown('Нет заблокированных контактов.'), 'Unblock did not refresh the blocked list');
 
+  const conversationSends = [];
+  window.desktop.sendFriendsConversation = (...args) => deferred(conversationSends, args);
+  const queuedNotice = 'Сообщение добавлено в очередь.';
+  const c2DraftToken = 'c2-durable-draft';
+  const c2Original = 'Первый **текст**';
+  const c2Replacement = 'Новый черновик';
+  const c2SendToken = 'c2-send-first';
+  const c2NextToken = 'c2-send-second';
+  const c2ThirdToken = 'c2-send-third';
+  const queueRejection = 'Не удалось добавить сообщение в очередь.';
+  function sendEnter(options = {}) {
+    const event = new KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true, ...options });
+    draftEditor().dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  await enterFriends([{ peerId }]);
+  const sendOpen = opens.length;
+  await click(peerId);
+  (await request(opens, sendOpen, [peerId, null])).resolve({
+    ...history('c', 'Incoming message with send available'), peerId,
+    draft:c2Original, draftToken:c2DraftToken, sendToken:c2SendToken,
+  });
+  await until(() => exactDraft(c2Original) && button('Отправить'), 'Confirmed send capability did not expose the real composer');
+  check(!sendEnter({ shiftKey:true }) && !sendEnter({ isComposing:true }) && conversationSends.length === 0,
+    'Shift+Enter or the IME sent an unfinished draft');
+
+  const draftCountBeforeSend = draftSaves.length;
+  check(sendEnter(), 'Composer did not prevent an Enter newline when sending');
+  const rejected = await request(conversationSends, 0, [peerId, c2Original, c2SendToken]);
+  check(sendEnter({ repeat:true }) && conversationSends.length === 1 && draftEditor().value === c2Original,
+    'Repeated Enter duplicated a request or erased the pending draft');
+  rejected.resolve({ status:'unavailable' });
+  await until(() => exactDraft(c2Original) && shown(queueRejection), 'A rejected queue operation erased the draft or hid its failure');
+  check(draftSaves.length === draftCountBeforeSend, 'A rejected send changed the persisted draft');
+
+  await click('Отправить');
+  const firstQueued = await request(conversationSends, 1, [peerId, c2Original, c2SendToken]);
+  (await saveDraft(c2Replacement, c2DraftToken)).resolve({ status:'saved' });
+  firstQueued.resolve({ status:'queued', messageId:'e'.repeat(64), sendToken:c2NextToken });
+  await until(() => shown(queuedNotice) && exactDraft(c2Replacement), 'Queue acknowledgement erased newer editor input');
+  check(draftSaves.length === draftCountBeforeSend + 1, 'Acknowledging an old draft cleared a replacement on disk');
+  check(!profile().querySelector('.friends-conversations-messages').textContent.includes(c2Original),
+    'A queued message appeared as an authoritative timeline entry');
+
+  check(sendEnter(), 'Composer lost Enter after send token renewal');
+  (await request(conversationSends, 2, [peerId, c2Replacement, c2NextToken])).resolve({
+    status:'queued', messageId:'f'.repeat(64), sendToken:c2ThirdToken,
+  });
+  (await request(draftSaves, draftCountBeforeSend + 1, [peerId, '', c2DraftToken])).resolve({ status:'saved' });
+  await until(() => shown(queuedNotice) && exactDraft(''), 'Confirmed staging did not clear the matching draft');
+
+  const hiddenText = 'Черновик перед блокировкой Windows';
+  (await saveDraft(hiddenText, c2DraftToken)).resolve({ status:'saved' });
+  check(sendEnter(), 'Composer did not send after clearing an acknowledged draft');
+  const staleSend = await request(conversationSends, 3, [peerId, hiddenText, c2ThirdToken]);
+  for (const listener of listeners) listener();
+  await until(() => !draftEditor(), 'Revocation left the active composer visible');
+  staleSend.resolve({ status:'queued', messageId:'b'.repeat(64), sendToken:'stale-c2-token' });
+  await delay(70);
+  check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3,
+    'A stale queue result after revocation exposed data or mutated a later draft');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');

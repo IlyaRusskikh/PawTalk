@@ -1,6 +1,6 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
@@ -17,11 +17,19 @@ const directoryScanSize = 12;
 const maxCursors = 128;
 const maxReadTokens = 128;
 const maxDraftTokens = 128;
+const maxSendIntents = 128;
 const maxRelationshipTokens = 128;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
 const lastConversationSize = friendSinceOffset + 8;
+
+class ConversationSendRevoked extends Error {
+  constructor(status) {
+    super('Friends conversation cannot queue outgoing text');
+    this.status = status;
+  }
+}
 
 function readRequest(request, operation) {
   const addressed = operation === 'read' || operation === 'conversation';
@@ -218,17 +226,20 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged }) {
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, messaging }) {
   const cursors = new Map();
   const searchCursors = new Map();
   const bookmarkCursors = new Map();
   const readTokens = new Map();
   const draftTokens = new Map();
   const relationshipTokens = new Map();
+  const sendIntents = new Map();
   let revision = 0;
   let current;
   let active;
   let pendingDraft;
+  let sendSlot;
+  let sending;
   let closure = Promise.resolve();
   let ended = false;
   let failed = false;
@@ -246,6 +257,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     pending?.resolve({ status: 'locked' });
   }
 
+  function revokeSend() {
+    sendSlot = undefined;
+    const controller = sending;
+    sending = undefined;
+    controller?.abort();
+  }
+
   function revoke() {
     revision++;
     cursors.clear();
@@ -255,6 +273,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     draftTokens.clear();
     relationshipTokens.clear();
     discardPendingDraft();
+    revokeSend();
     const store = current?.store;
     current = undefined;
     return closeStore(store);
@@ -362,6 +381,108 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     searchCursors.clear();
     invalidateBookmarks(peerId);
+    for (const [key, intent] of sendIntents) {
+      if (intent.peerId === peerId) sendIntents.delete(key);
+    }
+    if (sendSlot?.peerId === peerId) revokeSend();
+  }
+
+  function newSendIntent(peerId, friendSinceMs, pairRevision) {
+    return { peerId, friendSinceMs, pairRevision, messageId: randomBytes(32).toString('hex') };
+  }
+
+  function issueSendToken(profileId, peerId, friendSinceMs, pairRevision, fresh = false) {
+    if (typeof messaging?.stage !== 'function') return undefined;
+    const token = randomBytes(16).toString('hex');
+    const key = profileId + '.' + peerId;
+    const retained = fresh ? undefined : sendIntents.get(key);
+    const intent = retained?.friendSinceMs === friendSinceMs && retained.pairRevision === pairRevision
+      ? retained : newSendIntent(peerId, friendSinceMs, pairRevision);
+    sendSlot = { token, key, profileId, peerId, friendSinceMs, pairRevision, intent };
+    return token;
+  }
+
+  async function sendConversation(store, profileId, request, epoch) {
+    const slot = sendSlot;
+    if (typeof messaging?.stage !== 'function') return { status: 'unavailable' };
+    if (!slot || request.token !== slot.token || request.peerId !== slot.peerId || profileId !== slot.profileId) {
+      return { status: 'invalid-request' };
+    }
+    const controller = new AbortController();
+    sending = controller;
+    const requireCurrent = () => allowed(epoch) && sendSlot === slot && sending === controller && !controller.signal.aborted;
+    const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+    async function checkIdentity() {
+      const identity = await readIdentity();
+      if (!requireCurrent() || identity?.profileId !== profileId) throw new ConversationSendRevoked('locked');
+    }
+    async function withinCurrentPair(tx, callback) {
+      if (!requireCurrent()) throw new ConversationSendRevoked('locked');
+      const pair = await readCurrentFriend(tx, pairs, profileId, slot.peerId);
+      if (!pair || pair.friendSinceMs !== slot.friendSinceMs || pair.revision !== slot.pairRevision) {
+        throw new ConversationSendRevoked('none');
+      }
+      await checkIdentity();
+      const result = await callback(tx);
+      await checkIdentity();
+      return result;
+    }
+    // Recheck authorization in the writer used by the provider, not only at
+    // the IPC entry. Holding a read-only preflight never pins a later write.
+    const guard = source => ({
+      transaction(callback) {
+        if (!requireCurrent()) throw new ConversationSendRevoked('locked');
+        return source.transaction(tx => withinCurrentPair(tx, callback));
+      },
+    });
+    const scopedStore = Object.freeze({
+      ...guard(store),
+      ...(typeof store.delivery === 'function' && {
+        delivery: bind => Object.freeze(guard(store.delivery(bind))),
+      }),
+    });
+    try {
+      const textDigest = createHash('sha256').update(request.text).digest('hex');
+      if (slot.intent.textDigest !== undefined && slot.intent.textDigest !== textDigest) {
+        if (!slot.intent.queued) return { status: 'invalid-request' };
+        slot.intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
+      }
+      await scopedStore.transaction(() => {});
+      const intent = slot.intent;
+      if (!intent.queued) {
+        const previousDigest = intent.textDigest;
+        intent.textDigest = textDigest;
+        sendIntents.delete(slot.key);
+        sendIntents.set(slot.key, intent);
+        if (sendIntents.size > maxSendIntents) sendIntents.delete(sendIntents.keys().next().value);
+        const result = await messaging.stage({
+          store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
+          expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
+          signal: controller.signal, requireCurrent,
+        });
+        if (result?.status === 'staged' || result?.status === 'already-staged') intent.queued = true;
+        await checkIdentity();
+        if (!intent.queued) {
+          if (result?.status === 'unavailable' && previousDigest === undefined) {
+            intent.textDigest = undefined;
+            sendIntents.delete(slot.key);
+          }
+          return { status: 'unavailable' };
+        }
+      }
+      return {
+        status: 'queued', messageId: intent.messageId,
+        sendToken: issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true),
+      };
+    } catch (error) {
+      if (!requireCurrent()) return { status: 'locked' };
+      if (error instanceof ConversationSendRevoked) return { status: error.status };
+      // Preserve the intent and its digest for an exact retry if the provider
+      // could not establish whether staging finished.
+      return { status: 'unavailable' };
+    } finally {
+      if (sending === controller) sending = undefined;
+    }
   }
 
   function changeHistory(store, profileId, request, epoch, operation) {
@@ -468,7 +589,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
-      return { payload: reply, cursor, friendSinceMs, unread: snapshot, markThrough };
+      return { payload: reply, cursor, friendSinceMs, pairRevision: pair.revision, unread: snapshot, markThrough };
     });
   }
 
@@ -491,7 +612,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         readTokens.clear();
         draftTokens.clear();
         relationshipTokens.clear();
+        sendIntents.clear();
         discardPendingDraft();
+        revokeSend();
         const store = current.store;
         current = undefined;
         await closeStore(store);
@@ -572,6 +695,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           ? await readRelationship(current.store, profileId, request.peerId, epoch)
           : await changeRelationship(current.store, profileId, request, epoch);
         if (page.status === 'updated') invalidateRelationship(request.peerId);
+      } else if (operation === 'send') {
+        page = await sendConversation(current.store, profileId, request, epoch);
       } else if (removal || operation === 'bookmark') {
         page = await changeHistory(current.store, profileId, request, epoch, operation);
         if (page.status === 'removed' || page.status === 'cleared') {
@@ -634,7 +759,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (relationshipTokens.size > maxRelationshipTokens) relationshipTokens.delete(relationshipTokens.keys().next().value);
         return { status: 'ready', relationship: page.relationship, token };
       }
-      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || conversation || relationship) && page.status) {
+      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || conversation || relationship ||
+          operation === 'send') && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
@@ -679,6 +805,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         draftTokens.set(token, { profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs });
         if (draftTokens.size > maxDraftTokens) draftTokens.delete(draftTokens.keys().next().value);
         payload.draftToken = token;
+        const sendToken = issueSendToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
+        if (sendToken !== undefined) payload.sendToken = sendToken;
       }
       return { status: 'ready', ...payload, nextCursor };
     } catch (error) {
@@ -700,6 +828,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'badge-store') request = { cursor: null, canRead: input };
     else if (operation === 'alias' || operation === 'favorite' || operation === 'hidden') request = readContactUpdate(input, operation);
     else if (operation === 'draft') request = readDraftRequest(input);
+    else if (operation === 'send') {
+      request = readDraftRequest(input);
+      if (!request?.text.trim()) return Promise.resolve({ status: 'invalid-request' });
+    }
     else if (operation === 'search') request = readSearchRequest(input);
     else if (operation === 'remove') request = readRemoveRequest(input);
     else if (operation === 'clear') request = readClearRequest(input);
@@ -821,6 +953,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     setContactFavorite: input => read(input, 'favorite'),
     setContactHidden: input => read(input, 'hidden'),
     saveConversationDraft: input => read(input, 'draft'),
+    sendConversation: input => read(input, 'send'),
     requests: input => read(input, 'requests'),
     blocked: input => read(input, 'blocked'),
     getRelationship: input => read(input, 'relationship-get'),
@@ -834,6 +967,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     invalidate,
     close() {
       ended = true;
+      sendIntents.clear();
       return invalidate();
     },
   });
@@ -854,6 +988,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-conversation-resume', 'resumeConversation', 0],
     ['friends-conversation-mark-read', 'markConversationRead', 1],
     ['friends-conversation-draft-save', 'saveConversationDraft', 1],
+    ['friends-conversation-send', 'sendConversation', 1],
     ['friends-contacts-list', 'friends', 1],
     ['friends-contact-alias-set', 'setContactAlias', 1],
     ['friends-contact-favorite-set', 'setContactFavorite', 1],
@@ -870,7 +1005,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared']
+      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued']
         .includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }

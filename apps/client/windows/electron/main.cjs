@@ -94,7 +94,7 @@ function authorized(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Unauthorized IPC');
 }
 
-function configureFriendsHistory(identity, documentUrl) {
+function configureFriendsHistory(identity, documentUrl, messaging) {
   const keyProvider = new DMStorageKeyProvider({ root: path.join(app.getPath('userData'), 'messenger'), safeStorage });
   const nativePath = app.isPackaged
     ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
@@ -144,6 +144,7 @@ function configureFriendsHistory(identity, documentUrl) {
     initializeStore: profileId => openStore(profileId, true),
     mayRead,
     onBadgeChanged: badges.refresh,
+    messaging,
   });
   function revokeHistory() {
     badges.clear();
@@ -378,11 +379,25 @@ function registerIPC() {
     if (input.active) duckTimer = setTimeout(restoreAudio, 2000);
   });
 }
+let developmentFriendsMessaging;
+let bootstrapStarted = false;
+module.exports = Object.freeze({
+  // A trusted development runner can supply its already-authorized test route
+  // provider before Paw starts. The packaged entry and renderer cannot enable it.
+  configureDevelopmentFriendsMessaging(messaging) {
+    if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging || typeof messaging?.stage !== 'function') {
+      throw new Error('Development Friends messaging cannot be configured');
+    }
+    developmentFriendsMessaging = Object.freeze({ stage: messaging.stage.bind(messaging) });
+  },
+});
+
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', (_event, args) => { acceptInvitation(args); win?.restore(); win?.show(); win?.focus(); });
   app.on('open-url', (event, address) => { event.preventDefault(); acceptInvitation([address]); win?.show(); win?.focus(); });
   app.whenReady().then(async () => {
+    bootstrapStarted = true;
     if (app.isPackaged && !process.argv.includes('--smoke')) app.setAsDefaultProtocolClient('pawtalk');
     for (const location of [path.join(app.getPath('userData'), 'language.json'), path.join(path.dirname(app.getPath('exe')), 'language.json')]) {
       try { const saved = JSON.parse(fs.readFileSync(location, 'utf8')); if (['en', 'ru'].includes(saved.language)) { language = saved.language; break; } } catch {}
@@ -456,7 +471,8 @@ else {
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
     const friendsIdentity = new FriendsIdentity(credentials);
     const appDocument = path.join(__dirname, '../dist/index.html');
-    friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href);
+    friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
+      developmentFriendsMessaging);
     registerIPC();
     if (showOnLaunch) win.show();
     membershipIPC.start();

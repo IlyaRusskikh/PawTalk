@@ -16,6 +16,7 @@ const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
 const markChannel = 'friends-conversation-mark-read';
 const draftChannel = 'friends-conversation-draft-save';
+const sendChannel = 'friends-conversation-send';
 const contactsChannel = 'friends-contacts-list';
 const aliasChannel = 'friends-contact-alias-set';
 const favoriteChannel = 'friends-contact-favorite-set';
@@ -88,6 +89,10 @@ function fixture(read = async () => page, mayReply = () => true) {
         conversations.push(['draft', ...args]);
         return { status: 'saved' };
       },
+      async sendConversation(...args) {
+        conversations.push(['send', ...args]);
+        return { status: 'queued', messageId: 'b'.repeat(64), sendToken: 'd'.repeat(32) };
+      },
       async friends(...args) {
         directories.push(['friends', ...args]);
         return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
@@ -156,7 +161,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   });
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
-    resumeChannel, markChannel, draftChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
+    resumeChannel, markChannel, draftChannel, sendChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
@@ -176,6 +181,7 @@ function fixture(read = async () => page, mayReply = () => true) {
     resume: (...args) => Promise.resolve().then(() => handlers.get(resumeChannel)(event, ...args)),
     mark: (...args) => Promise.resolve().then(() => handlers.get(markChannel)(event, ...args)),
     saveDraft: (...args) => Promise.resolve().then(() => handlers.get(draftChannel)(event, ...args)),
+    send: (...args) => Promise.resolve().then(() => handlers.get(sendChannel)(event, ...args)),
     contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
     requests: (...args) => Promise.resolve().then(() => handlers.get(requestsChannel)(event, ...args)),
     blocked: (...args) => Promise.resolve().then(() => handlers.get(blockedChannel)(event, ...args)),
@@ -428,4 +434,19 @@ test('draft IPC accepts one guarded request and withholds a successful response 
   assert.deepEqual(await saveDraft(input), { status: 'locked' });
   assert.deepEqual(conversations, [['draft', input], ['draft', input]]);
   assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('send IPC guards its invoker and does not reveal a staged identifier after revocation', async () => {
+  let allowed = true;
+  const { send, conversations, event, denied } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId, text: 'private message', token: 'a'.repeat(32) };
+  assert.deepEqual(await send(), { status: 'invalid-request' });
+  assert.deepEqual(await send(input, undefined), { status: 'invalid-request' });
+  event.allowed = false;
+  await assert.rejects(send(input), denied);
+  event.allowed = true;
+  assert.deepEqual(await send(input), { status: 'queued', messageId: 'b'.repeat(64), sendToken: 'd'.repeat(32) });
+  allowed = false;
+  assert.deepEqual(await send(input), { status: 'locked' });
+  assert.deepEqual(conversations, [['send', input], ['send', input]]);
 });
