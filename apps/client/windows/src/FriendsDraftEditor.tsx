@@ -1,23 +1,28 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { messagePreview } from '../../../../shared/chat-format.mjs';
+import { Icon } from './Controls';
 import { FormattingTextarea } from './FormattingTextarea';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
 const draftLimit = 4096;
+export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
-export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, onClear, onUnavailable }: {
+export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, reply, onCancelReply, onClear, onUnavailable }: {
   peerId: string;
   token: string;
   initialText: string;
   save: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   sendToken?: string;
+  reply?: { target: FriendsReplyTarget; text: string };
+  onCancelReply?(): void;
   onClear(callback: () => void): () => void;
   onUnavailable(): void;
 }) {
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(initialText ? 'saved' : 'idle');
-  const [sendStatus, setSendStatus] = useState<'idle' | 'sending' | 'queued' | 'error'>('idle');
+  const [sendStatus, setSendStatus] = useState<'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'error'>('idle');
   const input = useRef<HTMLTextAreaElement>(null);
   const active = useRef(false);
   const generation = useRef(0);
@@ -86,12 +91,13 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     setSendStatus('sending');
     input.current?.focus();
     try {
-      const result = await send(peerId, submitted.text, sendToken);
+      const result = reply ? await send(peerId, submitted.text, sendToken, reply.target) : await send(peerId, submitted.text, sendToken);
       if (!mayDisplay()) return;
       if (result.status === 'queued') {
         setSendStatus('queued');
         if (draft.current.revision === submitted.revision) void persist('');
-      } else if (result.status === 'locked' || result.status === 'identity-required') onUnavailable();
+      } else if (result.status === 'recovered' || result.status === 'retry-ready') setSendStatus(result.status);
+      else if (result.status === 'locked' || result.status === 'identity-required') onUnavailable();
       else setSendStatus('error');
     } catch {
       if (mayDisplay()) setSendStatus('error');
@@ -100,8 +106,20 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     }
   }
 
+  function cancelReply() {
+    if (sendPending.current || !active.current || document.hidden || !document.hasFocus()) return;
+    onCancelReply?.();
+    input.current?.focus();
+  }
+
   return <form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || undefined}
     onSubmit={event => { event.preventDefault(); void submit(); }}>
+    {canSend && reply && <div className="member-compose-context chat-reply-draft">
+      <Icon name="reply" size={16}/>
+      <div><span className="chat-reply-text" dir="auto">{messagePreview(reply.text, t('Спойлер')).slice(0, 240)}</span></div>
+      <button type="button" className="icon-button" aria-label={t('Отменить ответ')} disabled={sendStatus === 'sending'}
+        onClick={cancelReply}>×</button>
+    </div>}
     <label>{t(canSend ? 'Сообщение' : 'Черновик сообщения')}
       <FormattingTextarea ref={input} rows={3} maxLength={draftLimit} value={text} dir="auto"
         autoComplete="off" spellCheck={false} aria-describedby={canSend ? undefined : id}
@@ -110,6 +128,12 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           void persist(event.target.value);
         }}
         onKeyDown={event => {
+          if (canSend && reply && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+            event.preventDefault();
+            event.stopPropagation();
+            cancelReply();
+            return;
+          }
           if (!canSend || event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
               event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           event.preventDefault();
@@ -121,6 +145,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       : <p id={id}>{t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.')}</p>}
     {sendStatus === 'sending' && <p role="status">{t('Сохраняем сообщение в очереди…')}</p>}
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
+    {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}
+    {sendStatus === 'retry-ready' && <p role="status">{t('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.')}</p>}
     {sendStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить сообщение в очередь.')}</p>}
     {status === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
     {status === 'saved' && <p role="status">{t('Черновик сохранён.')}</p>}

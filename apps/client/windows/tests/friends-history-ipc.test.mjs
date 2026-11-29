@@ -37,7 +37,8 @@ const page = Object.freeze({
   nextCursor: null,
 });
 
-function fixture(read = async () => page, mayReply = () => true) {
+function fixture(read = async () => page, mayReply = () => true,
+  sendResult = { status: 'queued', messageId: 'b'.repeat(64), sendToken: 'd'.repeat(32) }) {
   const handlers = new Map();
   const reads = [];
   const searches = [];
@@ -94,7 +95,7 @@ function fixture(read = async () => page, mayReply = () => true) {
       },
       async sendConversation(...args) {
         conversations.push(['send', ...args]);
-        return { status: 'queued', messageId: 'b'.repeat(64), sendToken: 'd'.repeat(32) };
+        return sendResult;
       },
       async deliveryStatuses(...args) {
         conversations.push(['delivery', ...args]);
@@ -470,6 +471,19 @@ test('send IPC guards its invoker and does not reveal a staged identifier after 
   allowed = false;
   assert.deepEqual(await send(input), { status: 'locked' });
   assert.deepEqual(conversations, [['send', input], ['send', input]]);
+});
+
+test('send IPC fences both settled-original and retry-ready responses after revocation', async () => {
+  const input = { peerId: request.peerId, text: 'private message', token: 'a'.repeat(32) };
+  for (const status of ['recovered', 'retry-ready']) {
+    let allowed = true;
+    const result = { status, sendToken: 'c'.repeat(32),
+      ...(status === 'recovered' && { item: page.items[0], messageId: page.items[0].messageId }) };
+    const { send } = fixture(async () => page, () => allowed, result);
+    assert.deepEqual(await send(input), result);
+    allowed = false;
+    assert.deepEqual(await send(input), { status: 'locked' });
+  }
 });
 
 test('delivery status IPC authorizes the frame on entry and fences a revoked result', async () => {

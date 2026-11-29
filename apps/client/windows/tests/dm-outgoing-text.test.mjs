@@ -203,6 +203,28 @@ test('reply send uses explicit v2 opt-in, exact pair-local direction and no prev
   assert.equal(f.attempts(), 1);
 });
 
+test('protected send recovery proves the exact logical text and reference even after local deletion', async t => {
+  const f = await fixture(t, { history: true });
+  const target = { messageId: id('8'), author: 'recipient' };
+  const intent = { ...historyScope, messageId, replyTo: target,
+    textDigest: createHash('sha256').update(JSON.stringify(f.options.text)).digest() };
+  const verify = (changes = {}) => f.raw.transaction(tx => tx.hasCommittedOutgoingIntent({ ...intent, ...changes }));
+  assert.equal(await verify(), false);
+  await f.raw.transaction(tx => tx.saveIncoming(incoming(id('9')), { messageId: target.messageId,
+    text: 'protected quote', digest: id('1'), receipt: Buffer.of(1) }));
+  assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'staged' });
+  assert.equal(await verify(), true);
+  assert.equal(await verify({ peerId: id('3') }), false);
+  await assert.rejects(() => verify({ profileId: id('4') }), /Wrong DM unread profile or peer/);
+  await assert.rejects(() => verify({ textDigest: Buffer.alloc(32) }), /Conflicting committed DM intent/);
+  await assert.rejects(() => verify({ replyTo: { ...target, author: 'sender' } }), /Conflicting committed DM intent/);
+  await assert.rejects(() => verify({ replyTo: undefined }), /Conflicting committed DM intent/);
+  await f.raw.transaction(tx => tx.removeIncomingHistory({ ...historyScope, messageId: target.messageId }));
+  await f.raw.transaction(tx => tx.removeOutgoingHistory({ ...historyScope, messageId }));
+  assert.equal(await verify(), true);
+  await assert.rejects(() => verify({ replyTo: { ...target, messageId: id('6') } }), /Conflicting committed DM intent/);
+});
+
 test('an authenticated v2 reply commits once, binds its author role and rejects modified logical replays', async t => {
   const f = await fixture(t, { history: true });
   await f.stage();

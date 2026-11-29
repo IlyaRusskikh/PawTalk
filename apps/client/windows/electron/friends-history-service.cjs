@@ -109,6 +109,22 @@ function readDraftRequest(request) {
   return { peerId: request.peerId, text: request.text, token: request.token, cursor: null };
 }
 
+function readSendRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return null;
+  if (!Object.hasOwn(request, 'replyTo')) return readDraftRequest(request);
+  if (Reflect.ownKeys(request).length !== 4 ||
+      !['peerId', 'text', 'token'].every(key => Object.hasOwn(request, key))) return null;
+  const { peerId, text, token, replyTo } = request;
+  const base = readDraftRequest({ peerId, text, token });
+  if (!base || !replyTo || typeof replyTo !== 'object' || Array.isArray(replyTo) ||
+      Reflect.ownKeys(replyTo).length !== 2 || !Object.hasOwn(replyTo, 'messageId') ||
+      !Object.hasOwn(replyTo, 'direction')) return null;
+  const { messageId, direction } = replyTo;
+  if (typeof messageId !== 'string' || !profilePattern.test(messageId) ||
+      (direction !== 'incoming' && direction !== 'outgoing')) return null;
+  return { ...base, replyTo: Object.freeze({ messageId, author: direction === 'outgoing' ? 'sender' : 'recipient' }) };
+}
+
 function readDeliveryStatusRequest(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request) || Reflect.ownKeys(request).length !== 3 ||
       !['peerId', 'token', 'messageIds'].every(key => Object.hasOwn(request, key))) return null;
@@ -761,16 +777,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!slot || request.token !== slot.token || request.peerId !== slot.peerId || profileId !== slot.profileId) {
       return { status: 'invalid-request' };
     }
+    const { replyTo } = request;
     const controller = new AbortController();
     sending = controller;
-    const requireCurrent = () => allowed(epoch) && sendSlot === slot && sending === controller && !controller.signal.aborted;
+    const sendCurrent = () => allowed(epoch) && sendSlot === slot && sending === controller && !controller.signal.aborted;
+    let replyIsCurrent;
+    const requireCurrent = () => sendCurrent() && (!replyTo || replyIsCurrent?.() === true);
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     async function checkIdentity() {
       const identity = await readIdentity();
-      if (!requireCurrent() || identity?.profileId !== profileId) throw new ConversationSendRevoked('locked');
+      if (!sendCurrent() || identity?.profileId !== profileId) throw new ConversationSendRevoked('locked');
     }
-    async function withinCurrentPair(tx, callback) {
-      if (!requireCurrent()) throw new ConversationSendRevoked('locked');
+    async function withinCurrentPair(tx, callback, checkCommit) {
+      if (!sendCurrent()) throw new ConversationSendRevoked('locked');
       const pair = await readCurrentFriend(tx, pairs, profileId, slot.peerId);
       if (!pair || pair.friendSinceMs !== slot.friendSinceMs || pair.revision !== slot.pairRevision) {
         throw new ConversationSendRevoked('none');
@@ -778,14 +797,29 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       await checkIdentity();
       const result = await callback(tx);
       await checkIdentity();
+      checkCommit?.();
       return result;
     }
-    // Recheck authorization in the writer used by the provider, not only at
-    // the IPC entry. Holding a read-only preflight never pins a later write.
+    async function checkReplyTarget(tx, messageId) {
+      const address = { senderProfileId: profileId, recipientProfileId: slot.peerId };
+      if (await tx.hasOutgoingReplyTarget?.(address, messageId, replyTo) !== true) {
+        throw new ConversationSendRevoked('unavailable');
+      }
+    }
+    function checkReplyAuthority() {
+      if (replyTo && replyIsCurrent?.() !== true) throw new ConversationSendRevoked('unavailable');
+    }
+    // The writer must check the quote and audience again before advancing any session.
     const guard = source => ({
       transaction(callback) {
-        if (!requireCurrent()) throw new ConversationSendRevoked('locked');
-        return source.transaction(tx => withinCurrentPair(tx, callback));
+        if (!sendCurrent()) throw new ConversationSendRevoked('locked');
+        return source.transaction(tx => withinCurrentPair(tx, async () => {
+          checkReplyAuthority();
+          if (replyTo) await checkReplyTarget(tx, slot.intent.messageId);
+          if (!sendCurrent()) throw new ConversationSendRevoked('locked');
+          checkReplyAuthority();
+          return callback(tx);
+        }, checkReplyAuthority));
       },
     });
     const scopedStore = Object.freeze({
@@ -794,42 +828,91 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         delivery: bind => Object.freeze(guard(store.delivery(bind))),
       }),
     });
+    function markQueued(intent, recovered = false) {
+      intent.queued = true;
+      intent.recovered = recovered;
+      if (current?.store === store) current.outbox?.worker?.wake();
+    }
+    function observeIntent(intent) {
+      return store.transaction(tx => withinCurrentPair(tx, () => tx.hasCommittedOutgoingIntent?.({
+        profileId, peerId: slot.peerId, messageId: intent.messageId,
+        textDigest: intent.textDigest, replyTo: intent.replyTo,
+      }) ?? null));
+    }
+    function forgetIntent(intent) {
+      intent.contentDigest = undefined;
+      intent.textDigest = undefined;
+      intent.replyTo = undefined;
+      sendIntents.delete(slot.key);
+    }
     try {
-      const textDigest = createHash('sha256').update(request.text).digest('hex');
-      if (slot.intent.textDigest !== undefined && slot.intent.textDigest !== textDigest) {
-        if (!slot.intent.queued) return { status: 'invalid-request' };
-        slot.intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
+      const contentDigest = createHash('sha256').update(JSON.stringify([request.text, replyTo ?? null])).digest('hex');
+      let intent = slot.intent;
+      const changed = intent.contentDigest !== undefined && intent.contentDigest !== contentDigest;
+      if (intent.contentDigest !== undefined && !intent.queued) {
+        const committed = await observeIntent(intent);
+        if (committed === true) markQueued(intent, true);
+        else if (changed) {
+          if (committed !== false) return { status: 'invalid-request' };
+          forgetIntent(intent);
+          return { status: 'retry-ready', sendToken: issueSendToken(profileId, slot.peerId, slot.friendSinceMs,
+            slot.pairRevision, true) };
+        }
       }
-      await scopedStore.transaction(() => {});
-      const intent = slot.intent;
+      const recoveringEarlierSend = changed && intent.recovered === true;
+      if (changed && !recoveringEarlierSend) {
+        slot.intent = intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
+      }
       if (!intent.queued) {
-        const previousDigest = intent.textDigest;
-        intent.textDigest = textDigest;
+        if (replyTo && typeof messaging.authorizeReply !== 'function') return { status: 'unavailable' };
+        if (replyTo?.author === 'sender' && replyTo.messageId === intent.messageId) return { status: 'invalid-request' };
+        await store.transaction(tx => withinCurrentPair(tx, () => {
+          if (replyTo) return checkReplyTarget(tx, intent.messageId);
+        }));
+        if (replyTo) {
+          const authority = await messaging.authorizeReply({
+            profileId, peerId: slot.peerId, signal: controller.signal, requireCurrent: sendCurrent,
+          });
+          await checkIdentity();
+          if (typeof authority !== 'function') return { status: 'unavailable' };
+          replyIsCurrent = authority;
+          await scopedStore.transaction(() => {});
+        }
+        const previousDigest = intent.contentDigest;
+        intent.contentDigest = contentDigest;
+        intent.textDigest = createHash('sha256').update(JSON.stringify(request.text)).digest();
+        intent.replyTo = replyTo;
         sendIntents.delete(slot.key);
         sendIntents.set(slot.key, intent);
         if (sendIntents.size > maxSendIntents) sendIntents.delete(sendIntents.keys().next().value);
-        const result = await messaging.stage({
-          store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
-          expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
-          signal: controller.signal, requireCurrent,
-        });
-        if (result?.status === 'staged' || result?.status === 'already-staged') {
-          intent.queued = true;
-          if (current?.store === store) current.outbox?.worker?.wake();
+        let result;
+        try {
+          result = await messaging.stage({
+            store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
+            expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
+            ...(replyTo && { replyTo, allowReplyV2: true }),
+            signal: controller.signal, requireCurrent,
+          });
+        } catch (error) {
+          if (!sendCurrent() || error instanceof ConversationSendRevoked) throw error;
+          if (await observeIntent(intent) !== true) throw error;
+          markQueued(intent, true);
         }
+        if (result?.status === 'staged' || result?.status === 'already-staged') markQueued(intent);
         await checkIdentity();
         if (!intent.queued) {
-          if (result?.status === 'unavailable' && previousDigest === undefined) {
-            intent.textDigest = undefined;
-            sendIntents.delete(slot.key);
+          const committed = await observeIntent(intent);
+          if (committed === true) markQueued(intent, true);
+          else {
+            if (result?.status === 'unavailable' && previousDigest === undefined) forgetIntent(intent);
+            return { status: 'unavailable' };
           }
-          return { status: 'unavailable' };
         }
       }
       let item;
       try {
-        const outgoing = await scopedStore.transaction(tx => tx.readOutgoingHistory?.({ profileId, peerId: slot.peerId,
-          messageId: intent.messageId, nowMs: now() }));
+        const outgoing = await store.transaction(tx => withinCurrentPair(tx, () =>
+          tx.readOutgoingHistory?.({ profileId, peerId: slot.peerId, messageId: intent.messageId, nowMs: now() })));
         if (outgoing?.direction === 'outgoing' && outgoing.messageId === intent.messageId) {
           [item] = projectPage({ items: [outgoing], nextCursor: null }, false, 'delivery').payload.items;
         }
@@ -839,15 +922,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       await checkIdentity();
       return {
-        status: 'queued', messageId: intent.messageId,
+        status: recoveringEarlierSend ? 'recovered' : 'queued', messageId: intent.messageId,
         ...(item && { item }),
         sendToken: issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true),
       };
     } catch (error) {
-      if (!requireCurrent()) return { status: 'locked' };
+      if (!sendCurrent()) return { status: 'locked' };
       if (error instanceof ConversationSendRevoked) return { status: error.status };
-      // Preserve the intent and its digest for an exact retry if the provider
-      // could not establish whether staging finished.
+      // Preserve the intent if its exact commit could not be determined.
       return { status: 'unavailable' };
     } finally {
       if (sending === controller) sending = undefined;
@@ -1070,7 +1152,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
-      return { payload: reply, cursor, friendSinceMs, pairRevision: pair.revision, unread: snapshot, markThrough, updateHead };
+      const canReply = typeof messaging?.authorizeReply === 'function' && typeof tx.hasOutgoingReplyTarget === 'function';
+      return { payload: reply, cursor, friendSinceMs, pairRevision: pair.revision, unread: snapshot, markThrough, updateHead, canReply };
     });
   }
 
@@ -1372,7 +1455,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (draftTokens.size > maxDraftTokens) draftTokens.delete(draftTokens.keys().next().value);
         payload.draftToken = token;
         const sendToken = issueSendToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
-        if (sendToken !== undefined) payload.sendToken = sendToken;
+        if (sendToken !== undefined) {
+          payload.sendToken = sendToken;
+          if (projection.canReply) payload.canReply = true;
+        }
         if (payload.outgoingHistory) {
           const deliveryToken = randomBytes(16).toString('hex');
           deliverySlot = { token: deliveryToken, profileId, peerId: payload.peerId,
@@ -1411,7 +1497,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'conversation-updates') request = readConversationUpdateRequest(input);
     else if (operation === 'request-resolve') request = readRequestAction(input);
     else if (operation === 'send') {
-      request = readDraftRequest(input);
+      request = readSendRequest(input);
       if (!request?.text.trim()) return Promise.resolve({ status: 'invalid-request' });
     }
     else if (operation === 'search') request = readSearchRequest(input);
@@ -1605,7 +1691,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued']
+      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready']
         .includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }

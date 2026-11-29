@@ -1635,6 +1635,7 @@ async function run() {
     items:pastRows, nextCursor:olderCursor, deliveryToken:liveDeliveryToken, updateCursor:firstCursor,
     draft:textToSend, draftToken:liveDraftToken, sendToken:liveSendToken });
   const initialRefresh = await request(liveReads, 0, [peerId, liveDeliveryToken, firstCursor]);
+  check(!messages().querySelector('[aria-label="Ответить"]'), 'A conversation without an authorized reply capability exposed reply actions');
   publishDirectoryChange();
   publishDirectoryChange();
   initialRefresh.resolve({ status:'busy' });
@@ -1702,6 +1703,78 @@ async function run() {
   check(!shown('Private stale live row') && liveReads.length === 4, 'Revoked live read rendered or continued loading');
   scroller.classList.remove('friends-workspace');
   scroller.removeAttribute('style');
+
+  await enterFriends([{ peerId }]);
+  const replyOpen = opens.length;
+  await click(peerId);
+  const replyDraftToken = 'reply-draft-token';
+  const replySendToken = 'reply-send-token';
+  const quotedIncoming = { messageId:'4'.repeat(64), sequence:2, text:'Incoming target ||private spoiler text||' };
+  const quotedOutgoing = { ...ownItem, messageId:'8'.repeat(64), text:'Earlier outgoing target' };
+  const replyBody = 'Reply text stays editable';
+  const replyReplacement = 'New draft while reply is committing';
+  (await request(opens, replyOpen, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true, canReply:true,
+    items:[quotedOutgoing, quotedIncoming], draft:replyBody, draftToken:replyDraftToken, sendToken:replySendToken });
+  const replyContext = () => profile()?.querySelector('.friends-draft-editor .chat-reply-draft');
+  const replyButton = direction => messages()?.querySelector('li[id*="-' + direction + ':"] [aria-label="Ответить"]');
+  (await until(() => replyButton('incoming'), 'Authorized incoming reply action is missing')).click();
+  await until(() => replyContext()?.textContent.includes('Спойлер') && document.activeElement === draftEditor(),
+    'Reply selection did not show a safe quote and focus the editor');
+  check(!replyContext().textContent.includes('private spoiler text') && exactDraft(replyBody), 'Quote exposed a spoiler or replaced the draft text');
+  draftEditor().dispatchEvent(new KeyboardEvent('keydown', { key:'Escape', bubbles:true, cancelable:true }));
+  await until(() => !replyContext() && exactDraft(replyBody) && document.activeElement === draftEditor(), 'Escape changed the reply text or lost editor focus');
+
+  (await until(() => replyButton('outgoing'), 'Authorized outgoing reply action is missing')).click();
+  await until(() => replyContext()?.textContent.includes(quotedOutgoing.text), 'Outgoing reply target did not appear');
+  const replySendIndex = conversationSends.length;
+  check(sendEnter(), 'Enter did not submit the reply');
+  const outgoingTarget = { messageId:quotedOutgoing.messageId, direction:'outgoing' };
+  (await request(conversationSends, replySendIndex, [peerId, replyBody, replySendToken, outgoingTarget])).resolve({ status:'unavailable' });
+  await until(() => shown(queueRejection) && replyContext() && exactDraft(replyBody), 'A rejected reply cleared the local context');
+  check(sendEnter(), 'The rejected reply was not retryable');
+  const acceptedReply = await request(conversationSends, replySendIndex + 1, [peerId, replyBody, replySendToken, outgoingTarget]);
+  (await saveDraft(replyReplacement, replyDraftToken)).resolve({ status:'saved' });
+  acceptedReply.resolve({ status:'queued', messageId:'a'.repeat(64), sendToken:'reply-rotated-token' });
+  await until(() => !replyContext() && exactDraft(replyReplacement), 'The sent quote did not clear independently of replacement text');
+
+  replyButton('incoming').click();
+  await until(() => replyContext(), 'Incoming reply selection was not restored');
+  const nextFastRemoval = removals.length;
+  const fastDelete = () => removeButton('Incoming target').dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true, shiftKey:true }));
+  fastDelete();
+  const rejectedFast = await request(removals, nextFastRemoval, [peerId, quotedIncoming.messageId]);
+  check(!removalDialog(), 'Shift-click displayed the normal confirmation');
+  rejectedFast.resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось удалить сообщение. Попробуйте ещё раз.') && replyContext(), 'Failed Shift-click hid the error or lost the quote');
+  fastDelete();
+  (await request(removals, nextFastRemoval + 1, [peerId, quotedIncoming.messageId])).resolve({ status:'removed' });
+  (await request(opens, replyOpen + 1, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true, canReply:true,
+    items:[quotedOutgoing], draft:replyReplacement, draftToken:'reply-new-draft-token', sendToken:'reply-new-send-token' });
+  await until(() => !replyContext() && exactDraft(replyReplacement) && !removalDialog(), 'Fast deletion did not clear only the deleted quote');
+  await until(() => !shown('Incoming target') && removeButton(quotedOutgoing.text)?.getAttribute('aria-disabled') === null,
+    'Shift-delete did not finish reloading the protected conversation');
+  const recoveryIndex = conversationSends.length;
+  await click('Отправить');
+  const recoveredOutgoing = { ...ownItem, messageId:'b'.repeat(64), text:'Earlier quoted message was committed' };
+  (await request(conversationSends, recoveryIndex, [peerId, replyReplacement, 'reply-new-send-token'])).resolve({
+    status:'recovered', messageId:recoveredOutgoing.messageId, item:recoveredOutgoing, sendToken:'reply-recovery-token',
+  });
+  await until(() => shown(recoveredOutgoing.text) && shown('Предыдущий ответ уже в очереди.') && exactDraft(replyReplacement),
+    'Recovery hid the original reply or cleared the current draft');
+  await delay(20);
+  check(conversationSends.length === recoveryIndex + 1, 'Recovery silently attempted to send the current draft');
+  check(sendEnter(), 'Could not send explicitly after recovery');
+  (await request(conversationSends, recoveryIndex + 1, [peerId, replyReplacement, 'reply-recovery-token'])).resolve({
+    status:'retry-ready', sendToken:'reply-fresh-retry-token',
+  });
+  await until(() => shown('Для отправки нажмите «Отправить» ещё раз.') && exactDraft(replyReplacement),
+    'A fresh retry token consumed the unsent draft');
+  await delay(20);
+  check(conversationSends.length === recoveryIndex + 2, 'Retry readiness silently submitted the current draft');
+  (await until(() => replyButton('outgoing'), 'Missing remaining reply after Shift-delete')).click();
+  await until(() => replyContext(), 'Missing quote before lock');
+  for (const listener of listeners) listener();
+  await until(() => !replyContext() && !draftEditor(), 'Protection lock did not clear the quote and editor');
 
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;

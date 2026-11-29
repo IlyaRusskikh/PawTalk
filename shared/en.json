@@ -817,6 +817,8 @@
   "Черновик сообщения": "Message draft",
   "Отправка пока недоступна. Черновик сохраняется на этом устройстве.": "Sending is unavailable. Your draft is saved on this device.",
   "Черновик сохранён.": "Draft saved.",
+  "Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.": "Your previous reply is already queued. Your current text is still in the editor.",
+  "Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.": "Your current text is still in the editor. Select Send again to send it.",
   "Не удалось сохранить черновик.": "Could not save the draft.",
   "Изменить псевдоним": "Edit nickname",
   "Личный псевдоним": "Private nickname",

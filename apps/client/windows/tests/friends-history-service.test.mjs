@@ -1171,6 +1171,198 @@ test('queueing text requires the current conversation and returns only a durable
   assert.equal(stage.mock.callCount(), 2);
 });
 
+test('reply sends require the current conversation, a protected target and an authorized v2 audience', async t => {
+  const targetId = id('b');
+  let targetVisible = true;
+  const hasOutgoingReplyTarget = t.mock.fn(async (_address, _messageId, replyTo) =>
+    targetVisible && replyTo.messageId === targetId && replyTo.author === 'recipient');
+  const setup = conversationFixture(t, undefined, undefined, { hasOutgoingReplyTarget });
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 40);
+  await setup.setFriend(other, 50);
+  const address = { peerId: contact.id };
+  const replyTo = { messageId: targetId, direction: 'incoming' };
+  let nextStageUncertain = true;
+  const stage = t.mock.fn(async ({ store, messageId, text, replyTo, allowReplyV2, requireCurrent }) => {
+    assert.deepEqual(replyTo, { messageId: targetId, author: 'recipient' });
+    assert.equal(allowReplyV2, true);
+    assert.equal(requireCurrent(), true);
+    await store.transaction(tx => tx.putState('fixture-outbox', messageId, Buffer.from(text)));
+    if (nextStageUncertain) {
+      nextStageUncertain = false;
+      throw new Error('unknown staging result');
+    }
+    return { status: 'already-staged' };
+  });
+  const withoutAuthority = setup.start({ stage });
+  const unsupported = await withoutAuthority.conversation(address);
+  assert.equal(unsupported.canReply, undefined);
+  assert.deepEqual(await withoutAuthority.sendConversation({ ...address, token: unsupported.sendToken, text: 'reply', replyTo }),
+    { status: 'unavailable' });
+  assert.equal(stage.mock.callCount(), 0);
+  await withoutAuthority.close();
+
+  let authorized = false;
+  const authorizeReply = t.mock.fn(async authority => {
+    assert.deepEqual(Object.keys(authority), ['profileId', 'peerId', 'signal', 'requireCurrent']);
+    assert.equal(authority.profileId, profileId);
+    assert.equal(authority.peerId, contact.id);
+    assert.equal(authority.signal.aborted, false);
+    assert.equal(authority.requireCurrent(), true);
+    return () => authorized;
+  });
+  const service = setup.start({ stage, authorizeReply });
+  const first = await service.conversation(address);
+  assert.equal(first.canReply, true);
+  assert.equal((await service.conversation({ ...address, cursor: first.nextCursor })).canReply, undefined);
+  const intent = { ...address, token: first.sendToken, text: 'reply', replyTo };
+  assert.deepEqual(await service.sendConversation({ ...intent, peerId: other.id }), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, token: first.draftToken }), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, replyTo: { ...replyTo, preview: 'foreign content' } }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, replyTo: { ...replyTo, direction: 'recipient' } }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, replyTo: null }), { status: 'invalid-request' });
+  targetVisible = false;
+  assert.deepEqual(await service.sendConversation(intent), { status: 'unavailable' });
+  assert.equal(authorizeReply.mock.callCount(), 0);
+  targetVisible = true;
+  assert.deepEqual(await service.sendConversation(intent), { status: 'unavailable' });
+  assert.equal(authorizeReply.mock.callCount(), 1);
+  assert.equal(stage.mock.callCount(), 0);
+
+  authorized = true;
+  assert.deepEqual(await service.sendConversation(intent), { status: 'unavailable' });
+  assert.deepEqual(await service.sendConversation({ ...intent, replyTo: { ...replyTo, direction: 'outgoing' } }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await service.sendConversation({ ...intent, replyTo: { ...replyTo, messageId: id('c') } }),
+    { status: 'invalid-request' });
+  const { replyTo: _, ...plain } = intent;
+  assert.deepEqual(await service.sendConversation(plain), { status: 'invalid-request' });
+  assert.equal(authorizeReply.mock.callCount(), 2);
+  const reopened = await service.conversation(address);
+  assert.deepEqual(await service.sendConversation(intent), { status: 'invalid-request' });
+  const queued = await service.sendConversation({ ...intent, token: reopened.sendToken });
+  assert.equal(queued.status, 'queued');
+  assert.deepEqual(stage.mock.calls.map(call => call.arguments[0].messageId), [queued.messageId, queued.messageId]);
+  assert.deepEqual(hasOutgoingReplyTarget.mock.calls.at(-1).arguments, [
+    { senderProfileId: profileId, recipientProfileId: contact.id }, queued.messageId,
+    { messageId: targetId, author: 'recipient' },
+  ]);
+});
+
+test('reply send rolls back when the audience authorization expires in the protected writer', async t => {
+  let targetVisible = true;
+  let authorized = true;
+  const setup = conversationFixture(t, undefined, undefined, {
+    hasOutgoingReplyTarget: async () => targetVisible,
+  });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const address = { peerId: contact.id };
+  const stage = t.mock.fn(async ({ store, messageId, replyTo, requireCurrent }) => {
+    assert.deepEqual(replyTo, { messageId: id('c'), author: 'sender' });
+    return store.transaction(async tx => {
+      await tx.putState('fixture-outbox', messageId, Buffer.from('private'));
+      authorized = false;
+      assert.equal(requireCurrent(), false);
+      return { status: 'staged' };
+    });
+  });
+  const service = setup.start({ stage, async authorizeReply() { return () => authorized; } });
+  const first = await service.conversation(address);
+  await service.saveConversationDraft({ ...address, token: first.draftToken, text: 'kept draft' });
+  const intent = { ...address, token: first.sendToken, text: 'private', replyTo: { messageId: id('c'), direction: 'outgoing' } };
+  assert.deepEqual(await service.sendConversation(intent), { status: 'unavailable' });
+  const { messageId } = stage.mock.calls[0].arguments[0];
+  assert.equal(await setup.store.transaction(tx => tx.getState('fixture-outbox', messageId)), null);
+  authorized = true;
+  targetVisible = false;
+  assert.deepEqual(await service.sendConversation(intent), { status: 'unavailable' });
+  assert.equal(stage.mock.callCount(), 1);
+  assert.equal((await service.conversation(address)).draft, 'kept draft');
+});
+
+for (const deferred of [false, true]) {
+  test('an exact committed reply recovers after quote and audience loss ' + (deferred ? 'on retry' : 'in the failing send'), async t => {
+    let targetVisible = true;
+    let proofAvailable = !deferred;
+    let committed;
+    const authorizeReply = t.mock.fn(async () => () => targetVisible);
+    const setup = conversationFixture(t, undefined, undefined, {
+      hasOutgoingReplyTarget: async () => targetVisible,
+      async hasCommittedOutgoingIntent({ messageId }) {
+        if (!proofAvailable) throw new Error('temporarily unavailable');
+        return committed === messageId;
+      },
+    });
+    const contact = setup.peer();
+    await setup.setFriend(contact, 40);
+    const service = setup.start({ authorizeReply, async stage({ messageId }) {
+      committed = messageId;
+      targetVisible = false;
+      throw new Error('lost stage response');
+    } });
+    const address = { peerId: contact.id };
+    const { sendToken } = await service.conversation(address);
+    const request = { ...address, token: sendToken, text: 'reply', replyTo: { messageId: id('c'), direction: 'incoming' } };
+    const firstResult = await service.sendConversation(request);
+    if (deferred) {
+      assert.deepEqual(firstResult, { status: 'unavailable' });
+      proofAvailable = true;
+    }
+    const recovered = deferred ? await service.sendConversation(request) : firstResult;
+    assert.equal(recovered.status, 'queued');
+    assert.equal(recovered.messageId, committed);
+    assert.equal(authorizeReply.mock.callCount(), 1);
+  });
+}
+
+for (const wasCommitted of [true, false]) {
+  test('a changed draft requires a new send after an uncertain quoted intent ' + (wasCommitted ? 'committed' : 'rolled back'), async t => {
+    let proofAvailable = false;
+    const stage = t.mock.fn(async ({ replyTo }) => {
+      if (replyTo) throw new Error('lost stage response');
+      return { status: 'staged' };
+    });
+    const hasCommittedOutgoingIntent = t.mock.fn(async () => {
+      if (!proofAvailable) throw new Error('temporarily unavailable');
+      return wasCommitted;
+    });
+    const setup = conversationFixture(t, undefined, undefined, {
+      hasOutgoingReplyTarget: async () => true, hasCommittedOutgoingIntent,
+    });
+    const contact = setup.peer();
+    await setup.setFriend(contact, 40);
+    const service = setup.start({ stage, async authorizeReply() { return () => true; } });
+    const address = { peerId: contact.id };
+    const { sendToken, draftToken } = await service.conversation(address);
+    const draft = { ...address, token: draftToken, text: 'keep my draft' };
+    await service.saveConversationDraft(draft);
+    const plain = { ...address, token: sendToken, text: draft.text };
+    const quote = { messageId: id('c'), direction: 'incoming' };
+    assert.deepEqual(await service.sendConversation({ ...plain, replyTo: quote }), { status: 'unavailable' });
+    assert.deepEqual(await service.sendConversation(plain), { status: 'unavailable' });
+    assert.equal(stage.mock.callCount(), 1);
+    proofAvailable = true;
+    const resolution = await service.sendConversation(plain);
+    const original = stage.mock.calls[0].arguments[0];
+    assert.deepEqual(resolution, wasCommitted
+      ? { status: 'recovered', messageId: original.messageId, sendToken: resolution.sendToken }
+      : { status: 'retry-ready', sendToken: resolution.sendToken });
+    assert.equal(stage.mock.callCount(), 1);
+    assert.equal(hasCommittedOutgoingIntent.mock.calls.at(-1).arguments[0].messageId, original.messageId);
+    assert.deepEqual(hasCommittedOutgoingIntent.mock.calls.at(-1).arguments[0].replyTo,
+      { messageId: quote.messageId, author: 'recipient' });
+    const replacement = await service.sendConversation({ ...plain, token: resolution.sendToken });
+    assert.equal(replacement.status, 'queued');
+    assert.notEqual(replacement.messageId, original.messageId);
+    assert.equal(stage.mock.callCount(), 2);
+    assert.equal((await service.conversation(address)).draft, draft.text);
+  });
+}
+
 async function setPendingFixtureRequest(setup, peer, { incoming = true, changedAtMs = 60 } = {}) {
   const pairs = new FriendsPairStore({ storage: setup.store, localProfileId: profileId });
   const previous = await pairs.readPair(profileId, peer.id);

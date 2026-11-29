@@ -604,6 +604,26 @@ function openTransaction(connection, profileId) {
         ensurePermission();
       });
     },
+    hasCommittedOutgoingIntent({ profileId: owner, peerId, messageId, textDigest, replyTo }) {
+      const timeline = timelineKeys(owner, peerId);
+      identifier(messageId);
+      const expectedText = blob(textDigest, 32, 32);
+      const expectedReply = encodeStoredReplyReference(replyTo, messageId);
+      const scope = { senderProfileId: owner, recipientProfileId: peerId };
+      return run(async () => {
+        const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
+        const deleted = await read(timeline.outgoingDeleted + messageId, 32, 32);
+        const savedReply = await read(replyKey(scope, messageId), 33, 33);
+        if (raw === null && deleted === null && savedReply === null) return false;
+        if ((raw === null) === (deleted === null) ||
+            (savedReply === null ? expectedReply !== null : expectedReply === null || !savedReply.equals(expectedReply))) {
+          throw new Error('Conflicting committed DM intent');
+        }
+        const savedText = deleted ?? outgoingTextDigest(readOutgoingHistoryRecord(raw, owner, peerId).text);
+        if (!savedText.equals(expectedText)) throw new Error('Conflicting committed DM intent');
+        return true;
+      });
+    },
     hasOutgoingReplyTarget(address, messageId, replyTo) {
       const owner = address.senderProfileId;
       const peerId = address.recipientProfileId;
@@ -914,6 +934,7 @@ function openTransaction(connection, profileId) {
     delete operations.removeOutgoingHistory;
     delete operations.clearConversationHistory;
     delete operations.hasOutgoingReplyTarget;
+    delete operations.hasCommittedOutgoingIntent;
   }
   const api = Object.fromEntries(Object.entries(operations).map(([name, operation]) => [name, (...args) => {
     if (!accepting) return Promise.reject(new Error('DM transaction is closed'));

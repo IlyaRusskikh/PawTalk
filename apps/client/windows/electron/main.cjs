@@ -393,7 +393,10 @@ module.exports = Object.freeze({
         (!messaging?.requestActions && !messaging?.inbox && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    const { outbox, requestActions, inbox } = messaging;
+    const { outbox, requestActions, inbox, authorizeReply } = messaging;
+    if (authorizeReply !== undefined && (typeof messaging.stage !== 'function' || typeof authorizeReply !== 'function')) {
+      throw new Error('Development Friends reply authorization cannot be configured');
+    }
     if (inbox !== undefined && ['getDeviceId', 'subscribeRoutes', 'resolvePeer'].some(method => typeof inbox?.[method] !== 'function')) {
       throw new Error('Development Friends inbox cannot be configured');
     }
@@ -408,6 +411,7 @@ module.exports = Object.freeze({
     }
     developmentFriendsMessaging = Object.freeze({
       ...(typeof messaging.stage === 'function' && { stage: messaging.stage.bind(messaging) }),
+      ...(authorizeReply && { authorizeReply: authorizeReply.bind(messaging) }),
       ...(requestActions && { requestActions: Object.freeze({
         resolveRequest: requestActions.resolveRequest.bind(requestActions),
         submitResolution: requestActions.submitResolution.bind(requestActions),

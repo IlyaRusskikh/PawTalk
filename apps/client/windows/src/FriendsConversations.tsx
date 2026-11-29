@@ -3,7 +3,7 @@ import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { Icon } from './Controls';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
-import { FriendsDraftEditor } from './FriendsDraftEditor';
+import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch } from './FriendsHistorySearch';
 import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
@@ -49,6 +49,7 @@ type HistoryView = Page & {
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  canReply?: true;
   deliveryToken?: string;
   updateCursor?: string;
   awaitingTimeline?: string[];
@@ -69,6 +70,7 @@ type Removal = {
   target: { messageId: string; text: string; direction?: 'outgoing' } | null;
   status: 'confirm' | 'removing' | 'refreshing' | 'error';
 };
+type ReplyDraft = { peerId: string; draftToken: string; target: FriendsReplyTarget };
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
 
 function historyKey({ messageId, direction = 'incoming' }: { messageId: string; direction?: 'incoming' | 'outgoing' }) {
@@ -100,6 +102,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
+    canReply: firstPage ? confirmed?.canReply : previous.canReply,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
     awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
@@ -129,6 +132,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
   const [removal, setRemoval] = useState<Removal | null>(null);
+  const [immediateRemovalError, setImmediateRemovalError] = useState(false);
+  const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [deliveryId, setDeliveryId] = useState<string | null>(null);
@@ -170,6 +175,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const searchOpen = searchDialog !== null;
   const removalOpen = removal !== null;
   const listContacts = contacts?.list;
+  const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && view.canReply && send &&
+    view.sendToken && view.draftToken && saveDraft);
+  const replyScope = canReply && view?.kind === 'conversation' && replyDraft?.peerId === view.peerId &&
+    replyDraft.draftToken === view.draftToken ? replyDraft : null;
+  const replyItem = replyScope && view?.kind === 'conversation'
+    ? view.items.find(item => historyKey(item) === historyKey(replyScope.target)) : undefined;
   const deliveryMessage = view?.kind === 'conversation' && view.items.find(
     (item): item is FriendsOutgoingMessage => item.direction === 'outgoing' && !!item.deliveryStatus && item.messageId === deliveryId,
   );
@@ -223,6 +234,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setPreferenceError(null);
       setSearchDialog(null);
       setRemoval(null);
+      setImmediateRemovalError(false);
+      setReplyDraft(null);
       setBookmarksOpen(false);
       setNotificationsOpen(false);
       setDeliveryId(null);
@@ -246,7 +259,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, deliveryToken: page.deliveryToken, updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
+              sendToken: page.sendToken, canReply: page.canReply, deliveryToken: page.deliveryToken,
+              updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -399,6 +413,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setPreferenceError(null);
     setSearchDialog(null);
     setRemoval(null);
+    setImmediateRemovalError(false);
+    setReplyDraft(null);
     setBookmarksOpen(false);
     setNotificationsOpen(false);
     deliveryTrigger.current = null;
@@ -564,6 +580,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++request.current;
+    setImmediateRemovalError(false);
+    if (next.kind !== 'conversation' || next.cursor === null) setReplyDraft(null);
     setView({ ...next, status: 'loading' });
 
     function mayDisplay() {
@@ -722,16 +740,23 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRemoval(null);
   }
 
-  function confirmRemoval(trigger: HTMLButtonElement, target: Removal['target']) {
+  function requestRemoval(trigger: HTMLButtonElement, target: Removal['target'], skipConfirmation = false) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    setImmediateRemovalError(false);
+    const selection: Removal = { target, status: 'confirm' };
+    if (target && skipConfirmation) {
+      void removeFromHistory(selection, trigger);
+      return;
+    }
     removalTrigger.current = trigger;
-    setRemoval({ target, status: 'confirm' });
+    setRemoval(selection);
   }
 
-  async function removeFromHistory() {
-    if (!removal || !view || view.kind === 'list' || view.status !== 'ready' ||
+  async function removeFromHistory(selection = removal, immediateTrigger?: HTMLButtonElement) {
+    if (!selection || !view || view.kind === 'list' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
-    const target = removal.target;
+    const attempt = selection;
+    const target = attempt.target;
     if (target ? !removeMessage : !clearHistory) return;
     pending.current = true;
     writeInFlight.current = true;
@@ -739,7 +764,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     const mayDisplay = () => current === request.current && !document.hidden && document.hasFocus();
     let refreshed: HistoryView | undefined;
     setWritingConversation(true);
-    setRemoval({ ...removal, status: 'removing' });
+    if (!immediateTrigger) setRemoval({ ...attempt, status: 'removing' });
+    function showRemovalError() {
+      if (immediateTrigger) setImmediateRemovalError(true);
+      else setRemoval({ ...attempt, status: 'error' });
+    }
+    function finishRemoval() {
+      if (!immediateTrigger) closeRemoval();
+      else if (document.activeElement === document.body || document.activeElement === immediateTrigger) {
+        (archive.current?.querySelector<HTMLTextAreaElement>('.friends-draft-editor textarea') ?? heading.current)?.focus();
+      }
+    }
     try {
       await runConversationOperation(async () => {
         let result;
@@ -752,14 +787,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return;
         }
         if (result?.status !== 'removed' && result?.status !== 'cleared' && result?.status !== 'none') {
-          setRemoval({ ...removal, status: 'error' });
+          showRemovalError();
           return;
         }
+        setReplyDraft(previous => previous && (!target || historyKey(previous.target) === historyKey(target)) ? null : previous);
         const items = target ? view.items.filter(item => item.direction !== target.direction || item.messageId !== target.messageId)
           : clearMixed ? [] : view.items.filter(item => item.direction === 'outgoing');
         refreshed = { ...view, cursor: null, readToken: undefined, items };
         setView({ ...refreshed, status: 'loading' });
-        setRemoval({ target: target && { ...target, text: '' }, status: 'refreshing' });
+        if (!immediateTrigger) setRemoval({ target: target && { ...target, text: '' }, status: 'refreshing' });
         const confirmedPage = view.kind === 'conversation' ? await open?.(view.peerId, null) : undefined;
         const page = view.kind === 'conversation' ? confirmedPage : await read(view.peerId, null);
         if (!mayDisplay()) return;
@@ -770,14 +806,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return;
         }
         setView(page.status === 'ready' ? updatedHistory(refreshed, page, confirmed) : { ...refreshed, status: 'error' });
-        closeRemoval();
+        finishRemoval();
       });
     } catch {
       if (mayDisplay()) {
         if (refreshed) {
           setView({ ...refreshed, status: 'error' });
-          closeRemoval();
-        } else setRemoval({ ...removal, status: 'error' });
+          finishRemoval();
+        } else showRemovalError();
       }
     } finally {
       writeInFlight.current = false;
@@ -814,12 +850,23 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
-  function sendMessage(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult> {
+  function selectReply(target: FriendsReplyTarget) {
+    if (!canReply || view?.kind !== 'conversation' || !view.draftToken || pending.current || writeInFlight.current ||
+        searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    setReplyDraft({ peerId: view.peerId, draftToken: view.draftToken, target });
+    archive.current?.querySelector<HTMLTextAreaElement>('.friends-draft-editor textarea')?.focus();
+  }
+
+  function sendMessage(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult> {
     if (!send || view?.kind !== 'conversation' || view.status !== 'ready' ||
         view.peerId !== peerId || view.sendToken !== token) return Promise.resolve({ status: 'unavailable' });
-    return runHistoryOperation(() => send(peerId, text, token), result => {
-      if (result.status !== 'queued') return;
-      const item = result.item;
+    if (replyTo && (!replyScope || !replyItem || historyKey(replyScope.target) !== historyKey(replyTo))) {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+    return runHistoryOperation(() => replyTo ? send(peerId, text, token, replyTo) : send(peerId, text, token), result => {
+      if (result.status !== 'queued' && result.status !== 'recovered' && result.status !== 'retry-ready') return;
+      if (result.status === 'queued' && replyTo) setReplyDraft(previous => previous === replyScope ? null : previous);
+      const item = result.status === 'retry-ready' ? undefined : result.item;
       setView(previous => {
         if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.sendToken !== token) return previous;
         const key = item && historyKey(item);
@@ -927,7 +974,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             (view.items.some(item => clearMixed || item.direction !== 'outgoing') || view.cursor !== null) &&
             <Button type="button" className="friends-history-clear" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
-              onClick={event => confirmRemoval(event.currentTarget, null)}>{t(clearHistoryLabel)}</Button>}
+              onClick={event => requestRemoval(event.currentTarget, null)}>{t(clearHistoryLabel)}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setFavorite &&
             <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void togglePreference('favorite')}>
               {t(view.favorite ? 'Убрать из избранного' : 'Добавить в избранное')}
@@ -955,6 +1002,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             : 'Не удалось изменить видимость диалога. Попробуйте ещё раз.')}</p>}
         {view.kind !== 'list' && bookmarkError &&
           <p className="text-error" role="alert">{t('Не удалось изменить закладку в защищённом хранилище.')}</p>}
+        {view.kind !== 'list' && immediateRemovalError &&
+          <p className="text-error" role="alert">{t('Не удалось удалить сообщение. Попробуйте ещё раз.')}</p>}
         {view.kind === 'list' && view.peers.length > 0 && <ul className="friends-conversations-peers">
           {view.peers.map(peerId => <li key={peerId}>
             <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load({
@@ -973,11 +1022,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const targetId = reference?.status === 'available' && referenceKey !== key &&
                 referenceKey && timelineKeys?.has(referenceKey) ? `${id}-${referenceKey}` : undefined;
               const quote = reference && <FriendsReplyQuote reply={reference} targetId={targetId}/>;
+              const replyAction = canReply && <button type="button" className="icon-button" aria-label={t('Ответить')}
+                title={t('Ответить')} aria-disabled={writingConversation || searching || undefined}
+                onClick={() => selectReply({ messageId: item.messageId, direction: item.direction ?? 'incoming' })}>
+                <Icon name="reply" size={16}/>
+              </button>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} tabIndex={-1} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
                 {view.kind === 'conversation' && <div className="friends-outgoing-actions">
+                  {replyAction}
                   {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
@@ -985,7 +1040,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   {view.outgoingHistory && removeMessage && view.status === 'ready' && <button type="button"
                     className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
                     aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
-                    onClick={event => confirmRemoval(event.currentTarget, { messageId: item.messageId, text: item.text, direction: 'outgoing' })}>
+                    onClick={event => requestRemoval(event.currentTarget,
+                      { messageId: item.messageId, text: item.text, direction: 'outgoing' }, event.shiftKey)}>
                     <Icon name="trash" size={16}/>
                   </button>}
                 </div>}
@@ -995,6 +1051,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
+                {replyAction}
                 {setBookmark && view.status === 'ready' && <button type="button"
                   className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}
                   aria-label={t(item.bookmarked ? 'Удалить закладку' : 'Добавить в закладки')}
@@ -1005,7 +1062,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {removeMessage && view.status === 'ready' && <button type="button" className="icon-button friends-message-remove"
                   aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')} aria-haspopup="dialog"
                   aria-disabled={writingConversation || searching || undefined}
-                  onClick={event => confirmRemoval(event.currentTarget, { messageId: item.messageId, text: item.text })}>
+                  onClick={event => requestRemoval(event.currentTarget, { messageId: item.messageId, text: item.text }, event.shiftKey)}>
                   <Icon name="trash" size={16}/>
                 </button>}
               </li>;
@@ -1030,6 +1087,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
+            reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.text } : undefined}
+            onCancelReply={() => setReplyDraft(null)}
             onClear={onClear} onUnavailable={close}/>}
         {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog message={deliveryMessage}
           peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}/>}
