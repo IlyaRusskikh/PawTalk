@@ -176,7 +176,7 @@ func TestWindowsRelayScopedBootstrapNativeChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bootstrap, err := readQualifiedWindowsRelayScopedBootstrap(windows.Handle(handle), user.User.Sid, expected)
+	bootstrap, err := readWindowsRelayScopedBootstrap(windows.Handle(handle), user.User.Sid)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -64,31 +64,6 @@ func (run *windowsRelayResidentRun) state() windowsRelayResidentState {
 	}
 }
 
-// A future trusted resident plan source supplies a freshly qualified plan.
-// Receiving a status or stop request cannot install, enroll or start a run.
-func (owner *windowsRelayResidentOwner) start(plan windowsRelayVerifiedLaunchPlan) error {
-	var id [windowsRelayResidentID]byte
-	if !windowsRelayLaunchHex(plan.binding.RuntimeID, 2*len(id)) {
-		return errWindowsRelayLaunchPlan
-	}
-	n, err := hex.Decode(id[:], []byte(plan.binding.RuntimeID))
-	if err != nil || n != len(id) || id == [windowsRelayResidentID]byte{} ||
-		!strings.EqualFold(filepath.Clean(plan.root), owner.root) {
-		return errWindowsRelayLaunchPlan
-	}
-	owner.mu.Lock()
-	defer owner.mu.Unlock()
-	if owner.closing || (owner.run != nil && (owner.run.id == id || owner.run.state() != windowsRelayResidentDrained)) {
-		return errWindowsRelayResidentOccupied
-	}
-	launch, err := startWindowsRelayManagedLaunch(owner.life, plan)
-	if err != nil {
-		return err
-	}
-	owner.run = &windowsRelayResidentRun{id: id, launch: launch}
-	return nil
-}
-
 func (owner *windowsRelayResidentOwner) dispatch(operation byte, id [windowsRelayResidentID]byte) (windowsRelayResidentState, [windowsRelayResidentID]byte) {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()

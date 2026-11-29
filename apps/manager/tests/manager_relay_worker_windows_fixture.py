@@ -18,16 +18,21 @@ _FIRST = dict(revision=1, operation='d' * 64, digest='e' * 64)
 _NEXT = dict(revision=2, operation='f' * 64, digest='0' * 64)
 
 
-def worker(root, manager, server, genesis=None):
+def worker(root, manager, server, genesis=None, *, installed_snapshot=False):
     # Only this fixture trusts its synthetic installed package and temp root.
     config.secure = lambda _path: None
     controller.admin = lambda: True
     release.RELAY_RECOVERY_ARTIFACTS = {'compose': {}, 'windows': {_ARTIFACT: 2}}
     instance = controller.Controller(root, runtime=object())
-    if not instance.state_file.exists():
-        instance.directory.mkdir(parents=True, exist_ok=True)
-        installed = dict(project=_PROJECT, windows={'sha256': _ARTIFACT})
-        config.save(instance.state_file, installed)
+    if installed_snapshot or not instance.state_file.exists():
+        if installed_snapshot:
+            installed = json.loads(instance.state_file.read_text(encoding='utf-8'))
+            if installed != dict(project=_PROJECT, volume=_PROJECT, windows={'sha256': _ARTIFACT}):
+                raise ValueError('Invalid scoped fixture installation snapshot')
+        else:
+            instance.directory.mkdir(parents=True, exist_ok=True)
+            installed = dict(project=_PROJECT, windows={'sha256': _ARTIFACT})
+            config.save(instance.state_file, installed)
         with config.lock(instance.relay_recovery.lock_file, timeout=3):
             first = _FIRST if genesis is None else controller._relay_reset_head(json.loads(genesis))
             instance.relay_recovery._provision_locked(
@@ -105,6 +110,8 @@ def server():
 if __name__ == '__main__':
     if sys.argv[1] == 'worker':
         raise SystemExit(worker(*sys.argv[2:]))
+    if sys.argv[1] == 'worker-installed':
+        raise SystemExit(worker(*sys.argv[2:], installed_snapshot=True))
     if sys.argv[1:] == ['server']:
         raise SystemExit(server())
     if len(sys.argv) == 3 and sys.argv[1] == 'lease':

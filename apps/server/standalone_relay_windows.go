@@ -50,16 +50,6 @@ func prepareStandaloneWindowsRelay(ctx context.Context, store *membershipStore, 
 	return prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap)
 }
 
-func prepareStandaloneWindowsScopedRelay(ctx context.Context, store *membershipStore, inherited windows.Handle, owner *windows.SID,
-	expected relayWindowsScopedBootstrapMetadata, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
-	bootstrap, err := readQualifiedWindowsRelayScopedBootstrap(inherited, owner, expected)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer bootstrap.relayWindowsBootstrap.close()
-	return prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, expected.relayHostBinding, expected.Genesis, policy, &bootstrap.relayWindowsBootstrap)
-}
-
 func prepareStandaloneWindowsRelayBootstrap(ctx context.Context, store *membershipStore, owner *windows.SID,
 	binding relayHostBinding, genesis string, policy standaloneRelayPolicy, bootstrap *relayWindowsBootstrap) (*relayMailboxHTTPHandler, func(), error) {
 	var payload *windowsRelayAttachmentLease

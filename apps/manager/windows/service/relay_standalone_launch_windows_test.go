@@ -30,11 +30,13 @@ import (
 )
 
 func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { testWindowsRelayManagedStandalone(t, false) })
-	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true) })
+	t.Run("legacy", func(t *testing.T) { testWindowsRelayManagedStandalone(t, false, "") })
+	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "") })
+	t.Run("changed installed bytes", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "installed bytes") })
+	t.Run("wrong volume owner", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "volume owner") })
 }
 
-func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
+func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState string) {
 	t.Helper()
 	python := os.Getenv("PAWTALK_TEST_RELAY_AUTHORITY_PYTHON")
 	exe := os.Getenv("PAWTALK_TEST_RELAY_SERVER_BOOTSTRAP_EXE")
@@ -60,9 +62,10 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
-	dir := filepath.Join(root, "fixture-server")
-	if err := os.Mkdir(dir, 0700); err != nil {
+	root := windowsRelayQualifiedTestDirectory(t)
+	planDir := filepath.Join(root, "fixture-server")
+	dir := planDir
+	if err := os.Mkdir(planDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
@@ -75,10 +78,10 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
 	}
 	genesis := strings.Repeat("d", 64)
 	helper := "-test.run=^TestWindowsRelayManagedStartupFixture$"
-	if output, err := exec.CommandContext(ctx, exe, helper, "--", "plan", string(raw), genesis, dir).CombinedOutput(); err != nil {
+	if output, err := exec.CommandContext(ctx, exe, helper, "--", "plan", string(raw), genesis, planDir).CombinedOutput(); err != nil {
 		t.Fatalf("fixture genesis planner: %v\n%s", err, output)
 	}
-	checkpoint, err := os.ReadFile(filepath.Join(dir, "fixture-genesis-plan.json"))
+	checkpoint, err := os.ReadFile(filepath.Join(planDir, "fixture-genesis-plan.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,6 +93,40 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
 	descriptor, err := windows.SecurityDescriptorFromString("O:" + user + "D:P(A;;GA;;;" + user + ")")
 	if err != nil {
 		t.Fatal(err)
+	}
+	var scope []byte
+	if scoped {
+		dir = filepath.Join(root, "var", "lib", "pawtalk-data", binding.Project)
+		control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+		for _, path := range []string{dir, control} {
+			if err := os.MkdirAll(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ownerProject := binding.Project
+		if changedState == "volume owner" {
+			ownerProject = "pawtalk-ffffffffffff"
+		}
+		if err := os.WriteFile(dir+".owner", []byte(ownerProject), 0600); err != nil {
+			t.Fatal(err)
+		}
+		installed, err := json.Marshal(map[string]any{"project": binding.Project, "volume": binding.Project,
+			"windows": map[string]string{"sha256": strings.Repeat("c", 64)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateDigest := sha256.Sum256(installed)
+		if changedState == "installed bytes" {
+			installed = append(installed, '\n')
+		}
+		if err := os.WriteFile(filepath.Join(control, "installed.json"), installed, 0600); err != nil {
+			t.Fatal(err)
+		}
+		plan := windowsRelayVerifiedLaunchPlan{binding: binding, genesis: genesis, stateBinding: hex.EncodeToString(stateDigest[:])}
+		scope, err = plan.scopedBootstrap()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	payloadPath := filepath.Join(dir, "relay-payload-"+binding.RelayID+"-"+binding.Generation)
 	payloadSD, err := windows.SecurityDescriptorFromString("O:" + user + "D:P(A;OICI;FA;;;" + user + ")")
@@ -118,22 +155,13 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
 		}
 	}()
 	port := reserveWindowsRelayFixturePort(t)
-	var scope []byte
-	stateDigest := sha256.Sum256(checkpoint)
-	stateBinding := hex.EncodeToString(stateDigest[:])
-	if scoped {
-		plan := windowsRelayVerifiedLaunchPlan{binding: binding, genesis: genesis, stateBinding: stateBinding}
-		scope, err = plan.scopedBootstrap()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+
 	child, err := createWindowsRelaySuspendedChildWithPayload(exe, func(inherited windows.Handle) []string {
 		args := []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
 			genesis, dir, strconv.Itoa(port), livekit}
 		if scoped {
 			args[2] = "serve-scoped"
-			args = append(args, stateBinding)
+			args = append(args, root)
 		}
 		return args
 	}, dir, nil, 0, descriptor, payload, nil)
@@ -152,7 +180,11 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
 	secret := [32]byte{44, 31}
 	worker, err := startWindowsRelayAuthorityWorker(ctx, host.process, binding, secret,
 		func(lifetime context.Context, handles []string) *exec.Cmd {
-			args := []string{"-B", "-I", fixture, "worker", root}
+			workerMode := "worker"
+			if scoped {
+				workerMode = "worker-installed"
+			}
+			args := []string{"-B", "-I", fixture, workerMode, root}
 			cmd := exec.CommandContext(lifetime, python, append(append(args, handles...), string(checkpoint))...)
 			cmd.Stderr = os.Stderr
 			return cmd
@@ -228,6 +260,15 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
 		t.Fatalf("expected standalone Community API 3, got %d", community.Protocol)
 	}
 	const mailbox = "/api/dm/v1/mailbox"
+	if changedState != "" {
+		request(http.MethodPost, mailbox, `{"op":"begin"}`, http.StatusNotFound, nil)
+		reopened, err := openPayload()
+		if err != nil {
+			t.Fatalf("rejected Relay start retained the payload handle: %v", err)
+		}
+		windows.CloseHandle(reopened)
+		return
+	}
 	challenge := fmt.Sprintf(`{"op":"begin","profileId":"%s","deviceId":"%s","rosterHead":"%s","scopes":8}`,
 		strings.Repeat("4", 64), strings.Repeat("5", 64), strings.Repeat("6", 64))
 	var relay struct {

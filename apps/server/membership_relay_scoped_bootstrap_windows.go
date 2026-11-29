@@ -100,18 +100,3 @@ func readWindowsRelayScopedBootstrap(inherited windows.Handle, owner *windows.SI
 	}
 	return relayWindowsScopedBootstrap{relayWindowsBootstrap: bootstrap, metadata: metadata}, nil
 }
-
-// The trusted launch owner provides the expected scope independently from the
-// handoff. A structurally valid inherited frame alone cannot select state.
-func readQualifiedWindowsRelayScopedBootstrap(inherited windows.Handle, owner *windows.SID,
-	expected relayWindowsScopedBootstrapMetadata) (relayWindowsScopedBootstrap, error) {
-	bootstrap, err := readWindowsRelayScopedBootstrap(inherited, owner)
-	if err != nil {
-		return relayWindowsScopedBootstrap{}, err
-	}
-	if bootstrap.metadata != expected {
-		bootstrap.relayWindowsBootstrap.close()
-		return relayWindowsScopedBootstrap{}, errRelayHostObservationDenied
-	}
-	return bootstrap, nil
-}

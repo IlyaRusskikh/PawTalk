@@ -39,8 +39,8 @@ func TestWindowsRelayManagedStartupFixture(t *testing.T) {
 	case len(args) == 7 && args[0] == "serve":
 		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6], "")
 	case len(args) == 8 && args[0] == "serve-scoped":
-		if !validHexID(args[7], 64) {
-			t.Fatal("invalid expected installed state")
+		if !filepath.IsAbs(args[7]) {
+			t.Fatal("invalid fixture installation root")
 		}
 		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6], args[7])
 	default:
