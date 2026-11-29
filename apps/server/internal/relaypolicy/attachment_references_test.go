@@ -85,7 +85,7 @@ func TestDeviceAttachmentManifestBindsExactPublishedReferences(t *testing.T) {
 		bad := save(byte(10+index), object, true)
 		bind(fixture.envelope, true, [][32]byte{bad}, ErrAttachmentUnavailable)
 	}
-	for _, ids := range [][][32]byte{{first, first}, {{}}, make([][32]byte, maxDeviceAttachments+1)} {
+	for _, ids := range [][][32]byte{{first, first}, {{}}, make([][32]byte, MaxDeviceAttachments+1)} {
 		bind(fixture.envelope, true, ids, ErrAttachmentUnavailable)
 	}
 	manifest := [][32]byte{first, second}

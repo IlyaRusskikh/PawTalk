@@ -26,6 +26,8 @@ the new Server. This source combination does not change the published catalog.
 
 ## Development feature capabilities
 
+The supervised Friends/DM Relay mailbox advertises `PawTalk-Attachments: 1` on authenticated session establishment only when its generation store is enabled for transfers. Clients require that capability for attachment operations. Text-only DM continues to use its existing wire format. This development capability is scoped to the Relay mailbox. See [the Friends and DM Relay contract](../../architecture/friends-dm-implementation.en.md).
+
 The source retains API/data schema 2 and adds optional activity-v1, attachment-removal-v1, link-cancel-v1, server-avatar-v1, polls-v1, system-poll-results-v1, chat-events-v1, server-events-v1 and message-events-v1. Upgrade Server first. Without capabilities, basic chat/voice remain available; avatar/poll creation is hidden and unsupported attachment removal/link cancellation asks for a Server update. Older Clients ignore extra state fields and display a poll as question text without voting controls. Notification mutes and the jump button are local Client features. Active chats use an authenticated WebSocket when chat-events-v1 is advertised; older Servers keep polling. Manager API and release contracts are unchanged.
 
 Existing API 2 databases gain additive tables without rewriting identities or legacy tables; this is not API 1 migration. See [implementation contracts](../../architecture/chat-features.en.md).

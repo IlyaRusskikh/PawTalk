@@ -63,7 +63,7 @@ function fixtureCertificate() {
 }
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
-  friendResolution = false) {
+  friendResolution = false, attachmentHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -108,6 +108,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           reply(response, 200, { credential: token }, {
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
+            ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
           });
           break;
         default:
@@ -186,6 +187,105 @@ test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', a
   mailbox.close();
   await assert.rejects(mailbox.fetch(address), closed);
   assert.equal(relay.seen.length, 5);
+});
+
+const attachmentReservation = {
+  requestId: hexId('1'), recipientId: destination.recipientId, recipientDeviceId: destination.recipientDeviceId,
+  envelopeId: destination.envelopeId, expiresAtMs: destination.expiresAtMs, ciphertextBytes: bytes.length, digest,
+};
+const attachedDestination = { ...destination, attachmentIds: [hexId('2'), hexId('3')] };
+
+test('attachment controls preserve order and the ciphertext ceiling through the authorized handoff', async t => {
+  let attempts = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'reserveAttachment') {
+      reply(response, 200, { objectId: hexId('2'), state: attempts++ ? 'published' : 'reserved' });
+    } else if (input.op === 'submitWithAttachments') {
+      reply(response, 200, { sequence: '92' });
+    } else return false;
+    return true;
+  }, undefined, {}, true, false, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsAttachments, true);
+  assert.deepEqual(await mailbox.reserveAttachment(attachmentReservation), { objectId: hexId('2'), state: 'reserved' });
+  assert.deepEqual(await mailbox.reserveAttachment(attachmentReservation), { objectId: hexId('2'), state: 'published' });
+
+  const ciphertext = Buffer.alloc(256 * 1024, 0xf0);
+  const encoded = ciphertext.toString('base64');
+  const ids = Array.from({ length: 32 }, (_, index) => (index + 1).toString(16).padStart(64, '0'));
+  const originalIds = [...ids];
+  let releaseHandoff;
+  const wait = new Promise(resolve => { releaseHandoff = resolve; });
+  const submission = mailbox.submitWithAttachments({ ...destination, ciphertext, attachmentIds: ids }, {
+    async withSend(handoff) {
+      await wait;
+      assert.equal(relay.seen.length, 4);
+      handoff();
+    },
+  });
+  ciphertext.fill(0);
+  ids.reverse();
+  releaseHandoff();
+  assert.equal(await submission, '92');
+  assert.deepEqual(relay.seen.slice(2), [
+    { op: 'reserveAttachment', ...attachmentReservation },
+    { op: 'reserveAttachment', ...attachmentReservation },
+    { op: 'submitWithAttachments', ...destination, ciphertext: encoded, attachmentIds: originalIds },
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('attachment capability, send scope and local validation deny traffic without falling back to submit', async t => {
+  for (const header of [undefined, '2', ['1', '1']]) {
+    const legacy = await fixture(t, (input, response, reply) => {
+      assert.equal(input.op, 'submit');
+      reply(response, 200, { sequence: '7' }, { 'PawTalk-Attachments': '1' });
+      return true;
+    }, undefined, {}, true, false, header);
+    const mailbox = await legacy.open();
+    assert.equal(mailbox.supportsAttachments, false);
+    await assert.rejects(mailbox.reserveAttachment(attachmentReservation), denied);
+    await assert.rejects(mailbox.submitWithAttachments(attachedDestination), denied);
+    await assert.rejects(mailbox.submit(attachedDestination), invalid);
+    assert.equal(await mailbox.submit(destination), '7');
+    assert.equal(mailbox.supportsAttachments, false);
+    assert.deepEqual(legacy.seen.map(operation => operation.op), ['begin', 'finish', 'submit']);
+  }
+  const receiver = await fixture(t, undefined, undefined, { scopes: 8 }, true, false, '1');
+  const readOnly = await receiver.open();
+  await assert.rejects(readOnly.reserveAttachment(attachmentReservation), denied);
+  await assert.rejects(readOnly.submitWithAttachments(attachedDestination), denied);
+  assert.deepEqual(receiver.seen.map(operation => operation.op), ['begin', 'finish']);
+
+  const ready = await fixture(t, undefined, undefined, {}, true, false, '1');
+  const mailbox = await ready.open();
+  for (const ciphertextBytes of [0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(mailbox.reserveAttachment({ ...attachmentReservation, ciphertextBytes }), invalid);
+  }
+  await assert.rejects(mailbox.reserveAttachment({ ...attachmentReservation, requestId: hexId('0') }), invalid);
+  await assert.rejects(mailbox.reserveAttachment({ ...attachmentReservation, digest: 'bad' }), invalid);
+  await assert.rejects(mailbox.reserveAttachment({ ...attachmentReservation, ciphertext: bytes }), invalid);
+  for (const attachmentIds of [[], Array(33).fill(hexId('2')), [hexId('2'), hexId('2')], [hexId('0')], [hexId('A')]]) {
+    await assert.rejects(mailbox.submitWithAttachments({ ...attachedDestination, attachmentIds }), invalid);
+  }
+  await assert.rejects(mailbox.submitWithAttachments(attachedDestination, {
+    beforeSend() { throw Object.assign(new Error('local authorization ended'), denied); },
+  }), denied);
+  assert.deepEqual(ready.seen.map(operation => operation.op), ['begin', 'finish']);
+});
+
+test('attachment protocol rejects malformed reservations and preserves ordinary Relay denial semantics', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'reserveAttachment') reply(response, 200, { objectId: hexId('0'), state: 'published' });
+    else if (input.op === 'submitWithAttachments') reply(response, 403, { error: 'denied' });
+    else return false;
+    return true;
+  }, undefined, {}, true, false, '1');
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.submitWithAttachments(attachedDestination), denied);
+  await assert.rejects(mailbox.reserveAttachment(attachmentReservation), protocol);
+  await assert.rejects(mailbox.submit(destination), closed);
+  assert.deepEqual(relay.seen.map(operation => operation.op), ['begin', 'finish', 'submitWithAttachments', 'reserveAttachment']);
 });
 
 const friendRequest = {

@@ -19,6 +19,14 @@ type standaloneRelayPolicy struct {
 	maxInFlight   int
 	friendRequest *relayFriendRequestPolicy
 	signalPreKeys *relaySignalPreKeyPolicy
+	attachments   *standaloneRelayAttachmentPolicy
+}
+
+// A qualified launch owner opens the trusted generation store and keeps it
+// alive until the Relay server has shut down and joined its requests.
+type standaloneRelayAttachmentPolicy struct {
+	files  relayAttachmentStore
+	limits relaypolicy.AttachmentLimits
 }
 
 type standaloneRelayHostTransport interface {
@@ -49,6 +57,13 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: policy.directRoute,
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys,
+	}
+	if policy.attachments != nil {
+		mailbox.attachments, err = newRelayAttachmentMailbox(gate, policy.attachments.files, policy.directRoute, policy.attachments.limits)
+		if err != nil {
+			sessions.stop()
+			return nil, nil, err
+		}
 	}
 	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), sessions.stop, nil
 }

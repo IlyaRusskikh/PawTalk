@@ -23,6 +23,10 @@ type relayAttachmentTestReader func([]byte) (int, error)
 
 func (read relayAttachmentTestReader) Read(p []byte) (int, error) { return read(p) }
 
+func attachmentTestBody(reader io.Reader) func(context.Context, func(io.Reader) error) error {
+	return func(_ context.Context, consume func(io.Reader) error) error { return consume(reader) }
+}
+
 type relayAttachmentTestLease interface {
 	relayAttachmentStore
 	close() error
@@ -163,7 +167,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		t.Fatal("the operation unexpectedly read the incoming body")
 		return 0, io.EOF
 	})
-	if _, err := mailbox.upload(ctx, sha256.Sum256([]byte("foreign binding")), credential, reserved.ID, noRead); err == nil {
+	if _, err := mailbox.upload(ctx, sha256.Sum256([]byte("foreign binding")), credential, reserved.ID, input.CiphertextBytes, attachmentTestBody(noRead)); err == nil {
 		t.Fatal("upload accepted on a different connection binding")
 	}
 	if err := mailbox.expire(ctx, reserved.ID); !errors.Is(err, relaypolicy.ErrAttachmentUnavailable) {
@@ -181,7 +185,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		fixture.hostAvailable = false
 		return body.Read(p)
 	})
-	if _, err := mailbox.upload(ctx, fixture.binding, credential, reserved.ID, withdrawHost); !errors.Is(err, errRelayHostObservationDenied) {
+	if _, err := mailbox.upload(ctx, fixture.binding, credential, reserved.ID, input.CiphertextBytes, attachmentTestBody(withdrawHost)); !errors.Is(err, errRelayHostObservationDenied) {
 		t.Fatalf("upload finalized after the host became unavailable: %v", err)
 	}
 	name := filepath.Join(directory, hex.EncodeToString(reserved.ID[:]))
@@ -212,7 +216,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	if _, err := mailbox.reserve(ctx, fixture.binding, credential, second); !errors.Is(err, relaypolicy.ErrAttachmentFull) {
 		t.Fatalf("unfinished publication released its quota: %v", err)
 	}
-	published, err := mailbox.upload(ctx, fixture.binding, credential, reserved.ID, noRead)
+	published, err := mailbox.upload(ctx, fixture.binding, credential, reserved.ID, input.CiphertextBytes, attachmentTestBody(noRead))
 	if err != nil || published.ID != reserved.ID || published.State != relaypolicy.AttachmentPublished {
 		t.Fatalf("exact publication recovery: %+v, %v", published, err)
 	}
@@ -312,7 +316,7 @@ func TestManagedRelayAttachmentDownloadsOnlyPublishedMessageReference(t *testing
 	}
 	upload := func(id [32]byte) {
 		t.Helper()
-		if _, err := attachments.upload(ctx, fixture.binding, fixture.senderToken, id, bytes.NewReader(payload)); err != nil {
+		if _, err := attachments.upload(ctx, fixture.binding, fixture.senderToken, id, int64(len(payload)), attachmentTestBody(bytes.NewReader(payload))); err != nil {
 			t.Fatal(err)
 		}
 	}

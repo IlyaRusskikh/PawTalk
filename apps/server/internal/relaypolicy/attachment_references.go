@@ -10,7 +10,7 @@ import (
 
 const (
 	DeviceAttachmentTable = "relay_device_mailbox_attachments"
-	maxDeviceAttachments  = 32
+	MaxDeviceAttachments  = 32
 	attachmentIDBytes     = 32
 )
 
@@ -22,7 +22,7 @@ const (
 func BindDeviceAttachments(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	envelope DeviceMailboxRecord, routeRevision int64, fresh bool, ids [][32]byte) error {
 	if tx == nil || !scope.valid() || !validAttachmentEnvelope(envelope, routeRevision, now) ||
-		len(ids) > maxDeviceAttachments || (fresh && envelope.Sequence != 0) {
+		len(ids) > MaxDeviceAttachments || (fresh && envelope.Sequence != 0) {
 		return ErrAttachmentUnavailable
 	}
 	var manifest []byte
@@ -141,7 +141,7 @@ func readDeviceAttachmentManifest(ctx context.Context, tx *sql.Tx, scope FriendC
 	if err != nil {
 		return nil, 0, err
 	}
-	if routeRevision <= 0 || len(encoded) == 0 || len(encoded) > maxDeviceAttachments*attachmentIDBytes ||
+	if routeRevision <= 0 || len(encoded) == 0 || len(encoded) > MaxDeviceAttachments*attachmentIDBytes ||
 		len(encoded)%attachmentIDBytes != 0 {
 		return nil, 0, ErrAttachmentJournal
 	}

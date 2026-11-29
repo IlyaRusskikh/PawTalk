@@ -8,6 +8,8 @@ const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs')
 const endpoint = '/api/dm/v1/mailbox';
 const maxCiphertextBytes = 256 * 1024;
 const maxWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 1024;
+const maxAttachedMessageWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 4096;
+const maxAttachmentsPerMessage = 32;
 const maxControlBytes = 4096;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
@@ -75,6 +77,16 @@ function requireSequence(sequence) {
 function sequenceFrom(reply) {
   if (!isShape(reply, ['sequence'])) throw mailboxError('PROTOCOL');
   return requireSequence(reply.sequence);
+}
+
+function attachmentId(value) {
+  return hex(value) && value !== '0'.repeat(64);
+}
+
+function attachmentReservationFrom(reply) {
+  if (!isShape(reply, ['objectId', 'state']) || !attachmentId(reply.objectId)
+      || (reply.state !== 'reserved' && reply.state !== 'published')) throw mailboxError('PROTOCOL');
+  return { objectId: reply.objectId, state: reply.state };
 }
 
 function friendCodeIssueFrom(reply) {
@@ -260,6 +272,13 @@ function senderAddress(input) {
   return { senderId, senderDeviceId, envelopeId };
 }
 
+function outgoingEnvelope(input) {
+  const { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext } = input ?? {};
+  if (![recipientId, recipientDeviceId, envelopeId].every(value => hex(value)) || !timestamp(expiresAtMs)
+      || !Buffer.isBuffer(ciphertext) || !ciphertext.length || ciphertext.length > maxCiphertextBytes) throw mailboxError('INVALID');
+  return { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext: ciphertext.toString('base64') };
+}
+
 // Node's HTTP parser provides HTTP/1.1 framing. The agent owns exactly this
 // one already connected socket. A miss in the keep-alive pool ends the session.
 class MailboxAgent extends https.Agent {
@@ -358,6 +377,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let credential;
   let supportsFriendRosterChain = false;
   let supportsFriendResolution = false;
+  let supportsAttachments = false;
   let tail = Promise.resolve();
   let pending = 0;
 
@@ -378,7 +398,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   async function exchange(payload, parse, maxBytes = maxControlBytes, authorize = true, operationSignal) {
     if (lifetime.signal.aborted || !socket.writable || (authorize && !credential)) throw mailboxError('CLOSED');
     const body = Buffer.from(JSON.stringify(payload), 'utf8');
-    if (body.length > maxWireBytes) throw mailboxError('INVALID');
+    const limit = payload.op === 'submitWithAttachments' ? maxAttachedMessageWireBytes : maxWireBytes;
+    if (body.length > limit) throw mailboxError('INVALID');
     const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
     if (authorize) headers.Authorization = 'Bearer ' + credential;
     try {
@@ -392,6 +413,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           if (payload.op === 'finish') {
             supportsFriendRosterChain = response.headers['pawtalk-friend-roster-chain'] === '1';
             supportsFriendResolution = response.headers['pawtalk-friend-resolution'] === '1';
+            supportsAttachments = response.headers['pawtalk-attachments'] === '1';
           }
           readMailboxResponse(response, socket, maxBytes, resolve, reject);
         });
@@ -481,12 +503,33 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   const mailbox = Object.freeze({
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendResolution() { return supportsFriendResolution; },
+    get supportsAttachments() { return supportsAttachments; },
     async submit(input, guard) {
-      const { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext } = input ?? {};
-      if (![recipientId, recipientDeviceId, envelopeId].every(value => hex(value)) || !timestamp(expiresAtMs)
-        || !Buffer.isBuffer(ciphertext) || !ciphertext.length || ciphertext.length > maxCiphertextBytes) throw mailboxError('INVALID');
-      return serial(() => ({ op: 'submit', recipientId, recipientDeviceId, envelopeId, expiresAtMs,
-        ciphertext: ciphertext.toString('base64') }), sequenceFrom, undefined, ...sendGuard(guard));
+      if (input != null && Object.hasOwn(input, 'attachmentIds')) throw mailboxError('INVALID');
+      const envelope = outgoingEnvelope(input);
+      return serial(() => ({ op: 'submit', ...envelope }), sequenceFrom, undefined, ...sendGuard(guard));
+    },
+    async reserveAttachment(input, guard) {
+      if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requestId', 'recipientId', 'recipientDeviceId', 'envelopeId', 'expiresAtMs', 'ciphertextBytes', 'digest'])) {
+        throw mailboxError('INVALID');
+      }
+      const { requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertextBytes, digest } = input;
+      if (!attachmentId(requestId) || ![recipientId, recipientDeviceId, envelopeId, digest].every(value => hex(value))
+          || !timestamp(expiresAtMs) || !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'reserveAttachment', requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs,
+        ciphertextBytes, digest }), attachmentReservationFrom, maxControlBytes, ...sendGuard(guard));
+    },
+    async submitWithAttachments(input, guard) {
+      if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
+      if (!isShape(input, ['recipientId', 'recipientDeviceId', 'envelopeId', 'expiresAtMs', 'ciphertext', 'attachmentIds'])
+          || !Array.isArray(input.attachmentIds) || !input.attachmentIds.length || input.attachmentIds.length > maxAttachmentsPerMessage) {
+        throw mailboxError('INVALID');
+      }
+      const attachmentIds = [...input.attachmentIds];
+      if (!attachmentIds.every(attachmentId) || new Set(attachmentIds).size !== attachmentIds.length) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'submitWithAttachments', ...outgoingEnvelope(input), attachmentIds }),
+        sequenceFrom, maxControlBytes, ...sendGuard(guard));
     },
     async fetch(input, guard) {
       return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, ...sendGuard(guard));

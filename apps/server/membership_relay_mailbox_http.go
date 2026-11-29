@@ -26,6 +26,7 @@ const (
 type relayMailboxHTTPHandler struct {
 	mailbox       relayDeviceMailbox
 	slots         chan struct{}
+	transferSlots chan struct{}
 	inboxCursors  relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
 	friendCursors relayInboxCursors[relaypolicy.FriendRequestInboxKey]
 }
@@ -37,7 +38,12 @@ func newRelayMailboxHTTPHandler(mailbox relayDeviceMailbox, maxInFlight int) htt
 	if maxInFlight <= 0 {
 		return http.NotFoundHandler()
 	}
-	return &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight)}
+	handler := &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight)}
+	if mailbox.attachments != nil && maxInFlight >= 2 {
+		// Reserve capacity within the existing total for short mailbox requests.
+		handler.transferSlots = make(chan struct{}, maxInFlight/2)
+	}
+	return handler
 }
 
 type relayMailboxCiphertextReply struct {
@@ -54,6 +60,10 @@ type relayMailboxHTTPRequest struct {
 	expiresAtMS                          int64
 	ciphertext                           string
 	digest                               string
+	objectID                             string
+	attachmentIDs                        []string
+	ciphertextBytes                      int64
+	offset                               *int64
 	cursor                               *string
 	signalPublicKey                      string
 	knownRevision                        int64
@@ -74,6 +84,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requesterId": &request.requesterID,
+		"objectId":    &request.objectID, "attachmentIds": &request.attachmentIDs,
+		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
 	decoder := json.NewDecoder(body)
 	open, err := decoder.Token()
@@ -106,6 +118,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"nonce", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "submitWithAttachments":
+		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
+	case "reserveAttachment":
+		expected = []string{"requestId", "recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertextBytes", "digest"}
+	case "fetchAttachment":
+		expected = []string{"senderId", "senderDeviceId", "envelopeId", "objectId", "offset"}
 	case "issueFriendCode", "revokeFriendCode":
 		expected = []string{"codeId"}
 	case "submitFriend":
@@ -183,6 +201,10 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method == http.MethodPut {
+		handler.serveAttachmentUploadHTTP(w, r)
+		return
+	}
 
 	controller := http.NewResponseController(w)
 	ctx, cancel := context.WithTimeout(r.Context(), relayMailboxRequestTimeout)
@@ -198,10 +220,13 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 
 	// Require the HTTP/1.1 session used by the private Client transport and take
 	// the TLS exporter from the actual request, never a client-supplied header.
-	if r.Method != http.MethodPost || r.ProtoMajor != 1 || r.ProtoMinor != 1 ||
-		r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.Header.Get("Origin") != "" ||
+	maxRequest := int64(relayMailboxRequestLimit)
+	if handler.transferSlots != nil {
+		maxRequest = relayAttachmentHTTPManifestLimit
+	}
+	if r.Method != http.MethodPost || !relayMailboxTLSRequest(r) ||
 		r.Header.Get("Content-Type") != "application/json" || len(r.TransferEncoding) != 0 ||
-		r.ContentLength <= 0 || r.ContentLength > relayMailboxRequestLimit {
+		r.ContentLength <= 0 || r.ContentLength > maxRequest {
 		w.Header().Set("Connection", "close")
 		_ = writeRelayMailboxHTTP(w, http.StatusForbidden, map[string]string{"error": "denied"})
 		return
@@ -215,8 +240,11 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, relayMailboxRequestLimit)
+	body := http.MaxBytesReader(w, r.Body, maxRequest)
 	request, parseErr := readRelayMailboxHTTPRequest(body)
+	if request.op != "submitWithAttachments" && r.ContentLength > relayMailboxRequestLimit {
+		parseErr = errRelaySessionDenied
+	}
 	headers := r.Header.Values("Authorization")
 	binding, bindErr := relayTLSStateBinding(*r.TLS)
 	written := false
@@ -231,10 +259,19 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.friendResolutionEnabled() {
 			w.Header().Set("PawTalk-Friend-Resolution", "1")
 		}
+		if request.op == "finish" && handler.attachmentHTTPReady() {
+			w.Header().Set("PawTalk-Attachments", "1")
+		}
 		return writeRelayMailboxHTTP(w, http.StatusOK, value)
 	}
 	if parseErr == nil && bindErr == nil {
-		if err := handler.handle(ctx, controller, request, headers, binding, reply); err == nil {
+		var err error
+		if request.op == "fetchAttachment" {
+			err = handler.serveAttachmentDownloadHTTP(w, r, controller, request, binding, &written)
+		} else {
+			err = handler.handle(ctx, controller, request, headers, binding, reply)
+		}
+		if err == nil {
 			return
 		}
 	}
@@ -249,6 +286,19 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	if err := writeRelayMailboxHTTP(w, http.StatusForbidden, map[string]string{"error": "denied"}); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func relayMailboxTLSRequest(r *http.Request) bool {
+	return r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.TLS != nil &&
+		r.TLS.Version == tls.VersionTLS13 && len(r.Header.Values("Origin")) == 0
+}
+
+func relayMailboxBearer(authorization []string) (string, error) {
+	if len(authorization) != 1 || !strings.HasPrefix(authorization[0], "Bearer "+relaySessionTokenPrefix) ||
+		len(authorization[0]) != len("Bearer "+relaySessionTokenPrefix)+43 {
+		return "", errRelaySessionDenied
+	}
+	return strings.TrimPrefix(authorization[0], "Bearer "), nil
 }
 
 func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *http.ResponseController,
@@ -281,11 +331,13 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}
 		return nil
 	}
-	if len(authorization) != 1 || !strings.HasPrefix(authorization[0], "Bearer "+relaySessionTokenPrefix) ||
-		len(authorization[0]) != len("Bearer "+relaySessionTokenPrefix)+43 {
-		return errRelaySessionDenied
+	credential, err := relayMailboxBearer(authorization)
+	if err != nil {
+		return err
 	}
-	credential := strings.TrimPrefix(authorization[0], "Bearer ")
+	if request.op == "reserveAttachment" {
+		return handler.reserveAttachmentHTTP(ctx, request, binding, credential, reply)
+	}
 	scope := relayInboxScope(binding, credential)
 	if request.op == "pending" {
 		after, err := handler.inboxCursors.resolve(request.cursor, scope)
@@ -449,7 +501,7 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if !validHexID(request.envelopeID, 64) {
 		return errRelaySessionDenied
 	}
-	if request.op == "submit" {
+	if request.op == "submit" || request.op == "submitWithAttachments" {
 		if !validHexID(request.recipientID, 64) || !validHexID(request.recipientDeviceID, 64) || request.expiresAtMS <= 0 {
 			return errRelaySessionDenied
 		}
@@ -457,9 +509,19 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		if err != nil {
 			return err
 		}
+		var ids [][32]byte
+		if request.op == "submitWithAttachments" {
+			if !handler.attachmentHTTPReady() {
+				return relaypolicy.ErrAttachmentUnavailable
+			}
+			ids, err = decodeHTTPAttachmentIDs(request.attachmentIDs)
+			if err != nil {
+				return err
+			}
+		}
 		sequence, err := mailbox.submit(ctx, binding, credential, relayDeviceSubmission{
 			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID, EnvelopeID: request.envelopeID,
-			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: bytes,
+			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: bytes, AttachmentIDs: ids,
 		})
 		if err != nil {
 			return err

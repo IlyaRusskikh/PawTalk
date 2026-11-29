@@ -19,8 +19,7 @@ type relayAttachmentStore interface {
 }
 
 // One owner is shared by the attachment runtime of a single managed generation.
-// Transfer callers must bound reads independently: canceling a context cannot
-// interrupt an arbitrary io.Reader blocked inside Read.
+// Transfer callers enforce the supplied context on the underlying socket.
 type relayAttachmentMailbox struct {
 	gate      *relayAuthorityGate
 	files     relayAttachmentStore
@@ -147,7 +146,11 @@ func relayAttachmentFileFromRecord(record relaypolicy.AttachmentReservation) rel
 // fresh authority check commits publication. Failed finalization retains the
 // charge. An exact retry can reconcile a file the earlier attempt left behind.
 func (mailbox *relayAttachmentMailbox) upload(ctx context.Context, binding [32]byte, credential string,
-	id [32]byte, ciphertext io.Reader) (relaypolicy.AttachmentReservation, error) {
+	id [32]byte, length int64,
+	read func(context.Context, func(io.Reader) error) error) (relaypolicy.AttachmentReservation, error) {
+	if length <= 0 || read == nil {
+		return relaypolicy.AttachmentReservation{}, relaypolicy.ErrAttachmentUnavailable
+	}
 	var result relaypolicy.AttachmentReservation
 	err := mailbox.withObject(ctx, id, func() error {
 		var record relaypolicy.AttachmentReservation
@@ -161,13 +164,18 @@ func (mailbox *relayAttachmentMailbox) upload(ctx context.Context, binding [32]b
 			if err != nil {
 				return err
 			}
+			if record.Request.CiphertextBytes != length {
+				return relaypolicy.ErrAttachmentUnavailable
+			}
 			deadline, err = mailbox.verifyUpload(ctx, tx, session, record, mailbox.gate.clock())
 			return err
 		}); err != nil {
 			return err
 		}
 		transfer, cancel := context.WithTimeout(ctx, deadline.Sub(mailbox.gate.clock()))
-		err := mailbox.files.writeRelayAttachment(transfer, relayAttachmentFileFromRecord(record), ciphertext)
+		err := read(transfer, func(ciphertext io.Reader) error {
+			return mailbox.files.writeRelayAttachment(transfer, relayAttachmentFileFromRecord(record), ciphertext)
+		})
 		cancel()
 		if err != nil {
 			return err
