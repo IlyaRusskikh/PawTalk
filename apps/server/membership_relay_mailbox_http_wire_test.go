@@ -37,6 +37,12 @@ func TestRelayMailboxHTTPRejectsAmbiguousOperations(t *testing.T) {
 		`{"op":"getFriendRosterChain","senderId":"p","requestId":"r","rosterHead":"h","knownHead":"k"}`,
 		`{"op":"getFriendRosterChain","senderId":"p","requestId":"r","rosterHead":"h","knownHead":"k","knownRevision":"1"}`,
 		`{"op":"getFriendRosterChain","senderId":"p","requestId":"r","rosterHead":"h","knownHead":"k","knownRevision":1,"deviceId":"d"}`,
+		`{"op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":0,"knownHead":"","recipientDeviceId":null}`,
+		`{"op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":null,"knownHead":"","recipientDeviceId":""}`,
+		`{"op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":0,"knownHead":null,"recipientDeviceId":""}`,
+		`{"op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":0,"knownHead":""}`,
+		`{"op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":0,"knownHead":"","recipientDeviceId":"","requesterId":"forged"}`,
+		`{"op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":0,"knownRevision":1,"knownHead":"","recipientDeviceId":""}`,
 		`{"op":"acknowledgeFriend","senderId":"s","requestId":"r"}`,
 		`{"op":"acknowledgeFriend","senderId":"s","requestId":"r","digest":"d","recipientDeviceId":"d"}`,
 		`{"op":"submitFriendResolution","requesterId":"s","requestId":"r","expiresAtMs":5,"ciphertext":"YQ==","accept":true}`,
@@ -55,5 +61,10 @@ func TestRelayMailboxHTTPRejectsAmbiguousOperations(t *testing.T) {
 	request, err = readRelayMailboxHTTPRequest(strings.NewReader(`{"op":"getFriendRosterChain","senderId":"p","requestId":"r","rosterHead":"h","knownHead":"k","knownRevision":1}`))
 	if err != nil || request.knownRevision != 1 || request.knownHead != "k" || request.rosterHead != "h" {
 		t.Fatalf("could not parse exact roster chain request: %v", err)
+	}
+	request, err = readRelayMailboxHTTPRequest(strings.NewReader(`{"knownHead":"","op":"getFriendTarget","recipientId":"p","friendCode":"c","requestId":"r","knownRevision":0,"recipientDeviceId":""}`))
+	if err != nil || request.op != "getFriendTarget" || request.recipientID != "p" || request.friendCode != "c" ||
+		request.requestID != "r" || request.knownRevision != 0 || request.knownHead != "" || request.recipientDeviceID != "" {
+		t.Fatalf("could not parse exact target discovery schema: %v", err)
 	}
 }

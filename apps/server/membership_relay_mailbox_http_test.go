@@ -286,11 +286,15 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	ciphertext := []byte("synthetic opaque mailbox packet\x00\xff")
 	var foreignDevice *relayMailboxHTTPClientDevice
 	var codeAuthority *relayFriendCodeClientAuthority
+	var targetSenderAuthority *relayFriendCodeClientAuthority
 	if friendRequest {
 		x := device(foreignRoster, foreign.device, relayRequestReceive)
 		foreignDevice = &x
 		codeAuthority = &relayFriendCodeClientAuthority{
 			GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof,
+		}
+		targetSenderAuthority = &relayFriendCodeClientAuthority{
+			GrantID: senderGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: senderProof,
 		}
 		if failFinal == "" {
 			// This isolated profile signs a real routed contact card in Node.
@@ -302,21 +306,23 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 		}
 	}
 	input, err := json.Marshal(struct {
-		Foreign             *relayMailboxHTTPClientDevice   `json:"foreign,omitempty"`
-		FriendCodeAuthority *relayFriendCodeClientAuthority `json:"friendCodeAuthority,omitempty"`
-		FailClaim           bool                            `json:"failClaim,omitempty"`
-		FinishClean         bool                            `json:"finishClean,omitempty"`
-		Origin              string                          `json:"origin"`
-		CertPEM             string                          `json:"certPem"`
-		Sender              relayMailboxHTTPClientDevice    `json:"sender"`
-		Recipient           relayMailboxHTTPClientDevice    `json:"recipient"`
-		Sibling             relayMailboxHTTPClientDevice    `json:"sibling"`
-		EnvelopeID          string                          `json:"envelopeId"`
-		ExpiresAtMS         int64                           `json:"expiresAtMs"`
-		Ciphertext          []byte                          `json:"ciphertext"`
+		Foreign                     *relayMailboxHTTPClientDevice   `json:"foreign,omitempty"`
+		FriendCodeAuthority         *relayFriendCodeClientAuthority `json:"friendCodeAuthority,omitempty"`
+		FriendTargetSenderAuthority *relayFriendCodeClientAuthority `json:"friendTargetSenderAuthority,omitempty"`
+		FailClaim                   bool                            `json:"failClaim,omitempty"`
+		FinishClean                 bool                            `json:"finishClean,omitempty"`
+		Origin                      string                          `json:"origin"`
+		CertPEM                     string                          `json:"certPem"`
+		Sender                      relayMailboxHTTPClientDevice    `json:"sender"`
+		Recipient                   relayMailboxHTTPClientDevice    `json:"recipient"`
+		Sibling                     relayMailboxHTTPClientDevice    `json:"sibling"`
+		EnvelopeID                  string                          `json:"envelopeId"`
+		ExpiresAtMS                 int64                           `json:"expiresAtMs"`
+		Ciphertext                  []byte                          `json:"ciphertext"`
 	}{
 		Origin: testServer.URL, CertPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
-		Foreign: foreignDevice, FriendCodeAuthority: codeAuthority, FailClaim: failFinal == "claim", FinishClean: failFinal == "",
+		Foreign: foreignDevice, FriendCodeAuthority: codeAuthority, FriendTargetSenderAuthority: targetSenderAuthority,
+		FailClaim: failFinal == "claim", FinishClean: failFinal == "",
 		Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
 		Sibling: device(recipientRoster, sibling, recipientScopes), EnvelopeID: envelopeID,
 		ExpiresAtMS: expires.UnixMilli(), Ciphertext: ciphertext,

@@ -25,11 +25,20 @@ type ClaimedSignalPreKey struct {
 }
 
 func (claim SignalPreKeyClaim) valid() bool {
+	return claim.validTarget(false)
+}
+
+func (claim SignalPreKeyClaim) validTarget(optionalRecipientDevice bool) bool {
 	for _, id := range [...]string{claim.RequesterID, claim.RequesterDeviceID, claim.RecipientID,
-		claim.RecipientDeviceID, claim.RecipientRosterHead, claim.RequestID} {
+		claim.RecipientRosterHead, claim.RequestID} {
 		if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
 			return false
 		}
+	}
+	device := claim.RecipientDeviceID
+	if !(optionalRecipientDevice && device == "") &&
+		(len(device) != 64 || strings.Trim(device, "0123456789abcdef") != "") {
+		return false
 	}
 	return claim.RequesterID != claim.RecipientID && validGrantID(claim.RequesterGrantID)
 }

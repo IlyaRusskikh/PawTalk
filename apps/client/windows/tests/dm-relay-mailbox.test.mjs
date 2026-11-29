@@ -89,8 +89,9 @@ function fixtureCertificate() {
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader, verifyFinish) {
   const { key, cert, fingerprint } = fixtureCertificate();
+  const { friendTargetHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
-    deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
+    deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
     profileId: expected.profileId, deviceId: expected.deviceId, rosterHead: expected.rosterHead, scopes: expected.scopes,
     runtimeId: '1'.repeat(32), nonce, issuedMs: 1_800_000_000_000, expiresMs: 1_800_000_005_000 };
@@ -142,6 +143,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           else assert.deepEqual(input, { op: 'finish', nonce, signature });
           reply(response, 200, { credential: token }, {
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
+            ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -931,6 +933,110 @@ function friendRosterChain(count, firstRevision = friendRosterRange.knownRevisio
     ...(index === 1 && { approval: { ...roster.approval, writerDevice: hexId('9') } }),
   }));
 }
+
+const friendTargetLookup = {
+  recipientId: friendRequest.recipientId, friendCode: friendRequest.friendCode, requestId: friendRequest.requestId,
+  knownRevision: 0, knownHead: '', recipientDeviceId: '',
+};
+const friendTargetGuard = { withSend: start => start() };
+
+function friendTargetFacts(knownRevision = 0) {
+  const { roster, proof } = friendSenderFacts();
+  const history = knownRevision ? friendRosterChain(3, knownRevision) : [];
+  return { peerDeviceId: proof.deviceId, issuedNotBeforeMs: friendRequest.expiresAtMs - 1000, expiresAtMs: friendRequest.expiresAtMs,
+    roster: history.length ? history.at(-1) : roster, chain: history.slice(0, -1) };
+}
+
+test('first-contact target lookup snapshots the exact code and retry device and parses a bounded chain', async t => {
+  const fresh = friendTargetFacts();
+  const later = friendTargetFacts(5);
+  const known = { ...friendTargetLookup, knownRevision: 5, knownHead: hexId('7'), recipientDeviceId: fresh.peerDeviceId };
+  const unchanged = { ...known, knownRevision: later.roster.record.revision };
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.equal(input.op, 'getFriendTarget');
+    if (input.knownRevision === 0) reply(response, 200, fresh);
+    else if (input.knownRevision === 5) reply(response, 200, later);
+    else reply(response, 200, { ...later, chain: [] });
+    return true;
+  }, undefined, { scopes: 1, friendTargetHeader: '1' });
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsFriendTarget, true);
+  const draft = { ...friendTargetLookup };
+  assert.deepEqual(await mailbox.lookupFriendTarget(draft, { withSend(start) {
+    draft.friendCode = Buffer.alloc(32).toString('base64url');
+    draft.recipientDeviceId = hexId('d');
+    start();
+  } }), fresh);
+  const result = await mailbox.lookupFriendTarget(known, friendTargetGuard);
+  assert.deepEqual(result, later);
+  assert.equal(Object.isFrozen(result), true);
+  assert.equal(Object.isFrozen(result.roster.record.devices), true);
+  assert.equal(Object.isFrozen(result.chain), true);
+  assert.equal(Object.isFrozen(result.chain[0].record), true);
+  assert.deepEqual(await mailbox.lookupFriendTarget(unchanged, friendTargetGuard), { ...later, chain: [] });
+  assert.deepEqual(relay.seen.slice(2), [friendTargetLookup, known, unchanged].map(body => ({ op: 'getFriendTarget', ...body })));
+});
+
+test('older or incorrectly scoped Relay sessions never receive a first-contact lookup bearer', async t => {
+  for (const [scope, header] of [[1, undefined], [1, '0'], [1, '1, 1'], [1, ['1', '1']], [2, '1']]) {
+    const relay = await fixture(t, () => assert.fail('lookup must not send the bearer'), undefined, { scopes: scope, friendTargetHeader: header });
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsFriendTarget, header === '1');
+    await assert.rejects(mailbox.lookupFriendTarget(friendTargetLookup, friendTargetGuard), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  }
+});
+
+test('first-contact lookup rejects invalid inputs and cannot start after the trusted handoff retires', async t => {
+  const relay = await fixture(t, () => assert.fail('invalid lookup must not send the bearer'), undefined, { scopes: 1, friendTargetHeader: '1' });
+  const mailbox = await relay.open();
+  for (const input of [
+    { ...friendTargetLookup, recipientId: relay.expected.profileId },
+    { ...friendTargetLookup, requestId: hexId('A') },
+    { ...friendTargetLookup, friendCode: friendTargetLookup.friendCode + '=' },
+    { ...friendTargetLookup, knownRevision: -1 },
+    { ...friendTargetLookup, knownRevision: 1 },
+    { ...friendTargetLookup, knownHead: hexId('d') },
+    { ...friendTargetLookup, knownRevision: Number.MAX_SAFE_INTEGER + 1 },
+    { ...friendTargetLookup, recipientDeviceId: null },
+    { ...friendTargetLookup, extra: true },
+  ]) await assert.rejects(mailbox.lookupFriendTarget(input, friendTargetGuard), invalid);
+  await assert.rejects(mailbox.lookupFriendTarget(friendTargetLookup), invalid);
+  await assert.rejects(mailbox.lookupFriendTarget(friendTargetLookup, { beforeSend() {} }), invalid);
+  let late;
+  await assert.rejects(mailbox.lookupFriendTarget(friendTargetLookup, { withSend(start) { late = start; } }), invalid);
+  assert.throws(() => late(), invalid);
+  const retired = new AbortController();
+  await assert.rejects(mailbox.lookupFriendTarget(friendTargetLookup, {
+    signal: retired.signal, withSend(start) { retired.abort(); start(); },
+  }), closed);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('first-contact target responses deny misbound, stale, oversized or ambiguous roster windows', async t => {
+  const facts = friendTargetFacts(5);
+  const lookup = { ...friendTargetLookup, knownRevision: 5, knownHead: hexId('d'), recipientDeviceId: facts.peerDeviceId };
+  for (const [input, response] of [
+    [{ ...lookup, recipientDeviceId: hexId('d') }, facts],
+    [lookup, { ...facts, peerDeviceId: hexId('d') }],
+    [lookup, { ...facts, expiresAtMs: facts.issuedNotBeforeMs }],
+    [lookup, { ...facts, issuedNotBeforeMs: 0 }],
+    [lookup, { ...facts, chain: [] }],
+    [lookup, { ...facts, chain: [...facts.chain].reverse() }],
+    [lookup, { ...facts, chain: friendRosterChain(17) }],
+    [lookup, { ...facts, roster: friendTargetFacts().roster, chain: [] }],
+    [lookup, { ...facts, roster: { ...facts.roster, root: Buffer.alloc(32, 34).toString('base64url') } }],
+    [lookup, { ...facts, friendCode: friendTargetLookup.friendCode }],
+    [friendTargetLookup, facts],
+  ]) {
+    const relay = await fixture(t, (_input, res, reply) => { reply(res, 200, response); return true; }, undefined,
+      { scopes: 1, friendTargetHeader: '1' });
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.lookupFriendTarget(input, friendTargetGuard), { ...protocol, message: 'Relay mailbox protocol' });
+    await assert.rejects(mailbox.lookupFriendTarget(input, friendTargetGuard), closed);
+    assert.equal(relay.seen.length, 3);
+  }
+});
 
 test('first-contact roster chain is fetched on the authenticated connection and frozen', async t => {
   const chain = friendRosterChain(16);

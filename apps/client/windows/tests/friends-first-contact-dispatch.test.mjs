@@ -89,6 +89,8 @@ async function fixture(t, native) {
         assert.equal(args.profileId, profileId);
         assert.equal(args.localDeviceId, localDeviceId);
         assert.equal(args.friendCode, friendCode);
+        assert.match(args.requestId, /^[a-f0-9]{64}$/);
+        assert.equal(typeof args.storage.transaction, 'function');
         assert.equal(args.requireCurrent(), true);
         return callback(args);
       } });
@@ -271,10 +273,32 @@ test('an admission is usable only after one completed guarded handoff', async t 
   const missing = f.dispatch(async () => f.admission);
   assert.deepEqual(await f.queue(missing, (await f.preview(missing)).draft), unavailable);
   assert.deepEqual(await f.list(), []);
+  const revoked = f.dispatch(async ({ withCurrent }) => {
+    await assert.rejects(withCurrent(() => assert.fail('retired admission sent the code'), work => work(() => false)));
+    return f.admission;
+  });
+  assert.deepEqual(await f.queue(revoked, (await f.preview(revoked)).draft), unavailable);
+  assert.deepEqual(await f.list(), []);
   const repeated = f.dispatch(async ({ withCurrent }) => {
     await withCurrent(() => {});
     await assert.rejects(withCurrent(() => assert.fail('second handoff started')));
     return f.admission;
   });
   assert.equal((await f.queue(repeated, (await f.preview(repeated)).draft)).status, 'queued');
+});
+
+test('recipient and grant authority can fence the protected queue commit after lookup', async t => {
+  const f = await fixture(t);
+  await f.select();
+  const api = f.dispatch(async ({ withCurrent, requireQueueCurrent }) => {
+    await withCurrent(() => {});
+    return { ...f.admission, holdQueue(work) {
+      assert.equal(requireQueueCurrent(), true);
+      let checks = 0;
+      return work(() => ++checks < 3);
+    } };
+  });
+  assert.deepEqual(await f.queue(api, (await f.preview(api)).draft), unavailable);
+  assert.deepEqual(await f.list(), []);
+  assert.equal(f.counts().signing, 1);
 });

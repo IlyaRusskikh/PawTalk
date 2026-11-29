@@ -16,7 +16,9 @@ const { contactCardLifetimeMs, readVerifiedSignedContactCard } = require('../ele
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { createFriendsOwnInvites } = require('../electron/friends-own-invites.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { changeCurrentFriendsCode } = require('../electron/friends-native-friend-code.cjs');
+const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
 const { fixtureAdmissionStorage, fixtureProtector, fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
@@ -78,6 +80,70 @@ async function prepareFriendCodeAdapter(fixture, deviceKey, signal) {
     return result;
   }
   return { changeCode, devices, rosters, route, grant, clock, openTLS };
+}
+
+async function prepareFriendTargetResolver(fixture, deviceKey, signal, lookup) {
+  const { profileId, deviceId: localDeviceId, relayId, generationId, fingerprint, rosterHead } = fixture.sender.expected;
+  const { grantId, grantExpiresAtMs, roster } = fixture.friendTargetSenderAuthority;
+  const origin = 'https://relay.pawtalk.net';
+  const route = { origin, relayId, generationId, tlsFingerprint: fingerprint };
+  const peerProfileId = lookup.recipientId;
+  const peerRoot = fixture.friendCodeAuthority.roster.root;
+  const clock = Date.now;
+  const records = new Map();
+  const credentials = {
+    async load(key) { return records.get(key) ?? null; },
+    async save(key, value) { records.set(key, value); },
+  };
+  const storage = fixtureAdmissionStorage(credentials);
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+  assert.equal(roster.approval.writerDevice, localDeviceId);
+  const observed = await rosters.observe({ localProfileId: profileId, pinnedRoot: roster.root, proof: roster, nowMs: clock() });
+  assert.equal(observed.decision, 'accepted');
+  assert.equal(observed.head.digest, rosterHead);
+  const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+  const requireCurrent = () => !signal.aborted;
+  const saved = await admissions.save({ expectedRevision: 0, requireCurrent,
+    result: { origin, relayId, generationId, fingerprint, grantId, profileId, deviceId: localDeviceId, expiresAtMs: grantExpiresAtMs } });
+  assert.equal(saved.status, 'saved');
+  const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
+  const selected = await selections.select({ localDeviceId, peerProfileId, route, expectedRevision: 0, requireCurrent });
+  assert.equal(selected.status, 'selected');
+  const identity = { async get() { return { profileId, profileKey: roster.root }; } };
+  const devices = {
+    async get(requested) {
+      assert.equal(requested, profileId);
+      return { profileId, deviceId: localDeviceId, deviceKey: roster.approval.writerKey };
+    },
+    signRelayChallenge({ withCurrent, ...challenge }) {
+      return withCurrent(() => signRelayDeviceChallenge({ ...challenge, deviceKey, clock }));
+    },
+  };
+  const resolve = createNativeFriendsTargetLookup({ identity, devices, rosters, clock, openTLS: fixtureTLS(fixture, origin, fingerprint) });
+  const remoteScope = { localProfileId: profileId, pinnedRoot: peerRoot };
+  assert.equal(await rosters.readCheckpoint(remoteScope), null);
+  return async function resolveCurrentTarget(expected) {
+    let handoffs = 0;
+    const input = { route, peerProfileId, peerRoot, profileId, localDeviceId, requestId: lookup.requestId, friendCode: lookup.friendCode,
+      storage, signal, requireCurrent, async withCurrent(start, withAuthority) {
+        const accepted = await selections.withCurrent(selected.selection, () => withAuthority(requireAuthority => {
+          assert.equal(requireAuthority(), true);
+          handoffs++;
+          start();
+          return true;
+        }), requireCurrent);
+        assert.equal(accepted, true);
+      } };
+    assert.equal(await resolve({ ...input, route: { ...route, tlsFingerprint: '4'.repeat(64) } }), null);
+    assert.equal(handoffs, 0, 'a route outside the current selection cannot send an invitation code');
+    const target = await resolve(input);
+    assert.deepEqual(target, { peerDeviceId: expected.peerDeviceId, issuedNotBeforeMs: expected.issuedNotBeforeMs,
+      expiresAtMs: expected.expiresAtMs });
+    assert.equal(handoffs, 1);
+    const checkpoint = await rosters.readCheckpoint(remoteScope);
+    assert.equal(checkpoint?.head.digest, fixture.recipient.expected.rosterHead);
+    assert.equal(checkpoint.head.revision, expected.roster.record.revision);
+  };
 }
 
 const ownInvitesFixtureRow = 'fixture:own-invites';
@@ -440,6 +506,25 @@ async function main() {
       await assert.rejects(sender.submitDeviceFriendRequest({ ...first, recipientId: 'd'.repeat(64) }), deny);
       const claim = { recipientId: first.recipientId, recipientDeviceId: submission.recipientDeviceId,
         requestId: first.requestId, friendCode: first.friendCode };
+      const lookup = { ...claim, recipientDeviceId: '', knownRevision: 0, knownHead: '' };
+      let targetHandoffs = 0;
+      const targetGuard = { withSend(start) { targetHandoffs++; start(); } };
+      assert.equal(sender.supportsFriendTarget, true);
+      await assert.rejects(sender.lookupFriendTarget(lookup), { code: 'DM_RELAY_MAILBOX_INVALID' });
+      await assert.rejects(foreign.lookupFriendTarget(lookup, targetGuard), deny);
+      assert.equal(targetHandoffs, 0, 'invalid and unauthorized local calls must not hand off a code');
+      await assert.rejects(sender.lookupFriendTarget({ ...lookup, friendCode: Buffer.alloc(32).toString('base64url') }, targetGuard), deny);
+      await assert.rejects(sender.lookupFriendTarget({ ...lookup, recipientDeviceId: 'd'.repeat(64) }, targetGuard), deny);
+      const initialTarget = await sender.lookupFriendTarget(lookup, targetGuard);
+      assert.equal(initialTarget.peerDeviceId, claim.recipientDeviceId);
+      assert(initialTarget.issuedNotBeforeMs <= Date.now());
+      assert(initialTarget.expiresAtMs > expiresAtMs);
+      assert.deepEqual(initialTarget.roster, fixture.friendCodeAuthority.roster);
+      assert.deepEqual(initialTarget.chain, []);
+      await assert.rejects(sender.lookupFriendTarget({ ...lookup, knownRevision: initialTarget.roster.record.revision,
+        knownHead: '0'.repeat(64) }, targetGuard), deny);
+      const resolveNativeTarget = fixture.finishClean && await prepareFriendTargetResolver(fixture, senderKey, signal, lookup);
+      if (resolveNativeTarget) await resolveNativeTarget(initialTarget);
       await assert.rejects(sender.submitDeviceFriendRequest(first), deny);
       await assert.rejects(foreign.claimSignalPreKey(claim), deny);
       await assert.rejects(sender.claimSignalPreKey({ ...claim, friendCode: Buffer.alloc(32).toString('base64url') }), deny);
@@ -472,6 +557,19 @@ async function main() {
       } }), deny);
       const accepted = await sender.submitDeviceFriendRequest(first);
       assert.deepEqual(accepted, { sequence: '41', expiresAtMs });
+      const exactLookup = { ...lookup, recipientDeviceId: claim.recipientDeviceId,
+        knownRevision: initialTarget.roster.record.revision, knownHead: fixture.recipient.expected.rosterHead };
+      const consumedTarget = await sender.lookupFriendTarget(exactLookup, targetGuard);
+      assert.equal(consumedTarget.peerDeviceId, initialTarget.peerDeviceId);
+      assert.equal(consumedTarget.issuedNotBeforeMs, initialTarget.issuedNotBeforeMs);
+      assert(consumedTarget.expiresAtMs <= expiresAtMs && consumedTarget.expiresAtMs > Date.now());
+      assert.deepEqual(consumedTarget.roster, initialTarget.roster);
+      assert.deepEqual(consumedTarget.chain, []);
+      assert.deepEqual(await sender.lookupFriendTarget(exactLookup, targetGuard), consumedTarget);
+      await assert.rejects(sender.lookupFriendTarget({ ...exactLookup, requestId: 'c'.repeat(64) }, targetGuard), deny);
+      await assert.rejects(sender.lookupFriendTarget({ ...exactLookup, recipientDeviceId: fixture.sibling.expected.deviceId }, targetGuard), deny);
+      await assert.rejects(foreign.lookupFriendTarget(exactLookup, targetGuard), deny);
+      if (resolveNativeTarget) await resolveNativeTarget(consumedTarget);
       await assert.rejects(sender.claimSignalPreKey(claim), deny);
       assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
       await assert.rejects(sender.submitDeviceFriendRequest({ ...first, ciphertext: Buffer.from('changed') }), deny);

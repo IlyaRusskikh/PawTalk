@@ -146,9 +146,9 @@ func RecordFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, no
 }
 
 type liveFriendCode struct {
-	CodeID, GrantID           string
-	ExpiresMS, GrantExpiresMS int64
-	UseLimit                  int
+	CodeID, GrantID                     string
+	IssuedMS, ExpiresMS, GrantExpiresMS int64
+	UseLimit                            int
 }
 
 func resolveFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
@@ -164,11 +164,11 @@ func resolveFriendCode(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, n
 	digest := sha256.Sum256(decoded)
 	clear(decoded)
 	err = tx.QueryRowContext(ctx, `
-		SELECT code_id, issuer_grant_id, expires_at_ms, use_limit FROM relay_friend_codes
+		SELECT code_id, issuer_grant_id, issued_at_ms, expires_at_ms, use_limit FROM relay_friend_codes
 		WHERE relay_id = ? AND generation_id = ? AND recipient_id = ? AND code_digest = ?
 		  AND issued_at_ms <= ? AND expires_at_ms > ? AND revoked_at_ms IS NULL`,
 		scope.RelayID, scope.GenerationID, recipientID, digest[:], nowMS, nowMS).
-		Scan(&code.CodeID, &code.GrantID, &code.ExpiresMS, &code.UseLimit)
+		Scan(&code.CodeID, &code.GrantID, &code.IssuedMS, &code.ExpiresMS, &code.UseLimit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return liveFriendCode{}, ErrFriendCodeUnavailable
 	}

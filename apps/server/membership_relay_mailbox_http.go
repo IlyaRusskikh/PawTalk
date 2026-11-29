@@ -97,12 +97,26 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		return request, errRelaySessionDenied
 	}
 	seen := make(map[string]bool, 7)
+	var nullTargetField bool
 	for decoder.More() {
 		name, err := decoder.Token()
 		key, ok := name.(string)
 		target := fields[key]
-		if err != nil || !ok || target == nil || seen[key] || decoder.Decode(target) != nil {
+		if err != nil || !ok || target == nil || seen[key] {
 			return request, errRelaySessionDenied
+		}
+		switch key {
+		case "recipientDeviceId", "knownRevision", "knownHead":
+			// The target lookup distinguishes empty/zero from JSON null.
+			var raw json.RawMessage
+			if decoder.Decode(&raw) != nil || json.Unmarshal(raw, target) != nil {
+				return request, errRelaySessionDenied
+			}
+			nullTargetField = nullTargetField || string(raw) == "null"
+		default:
+			if decoder.Decode(target) != nil {
+				return request, errRelaySessionDenied
+			}
 		}
 		seen[key] = true
 	}
@@ -153,6 +167,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "requestId"}
 	case "getFriendRosterChain":
 		expected = []string{"senderId", "requestId", "knownRevision", "knownHead", "rosterHead"}
+	case "getFriendTarget":
+		if nullTargetField {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"recipientId", "friendCode", "requestId", "knownRevision", "knownHead", "recipientDeviceId"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
 	case "claimPreKey":
@@ -274,6 +293,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		written = true
 		if request.op == "finish" && handler.mailbox.friendRequests != nil && handler.mailbox.signalPreKeys != nil {
 			w.Header().Set("PawTalk-Friend-Roster-Chain", "1")
+		}
+		if request.op == "finish" && handler.mailbox.friendTargetHTTPEnabled() {
+			w.Header().Set("PawTalk-Friend-Target", "1")
 		}
 		if request.op == "finish" && handler.mailbox.friendResolutionEnabled() {
 			w.Header().Set("PawTalk-Friend-Resolution", "1")
@@ -411,6 +433,15 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}
 		return mailbox.discoverFriendRequests(ctx, binding, credential, after,
 			replyMailboxPage[relaypolicy.FriendRequestInboxKey, relayPendingFriendRequest](&handler.friendCursors, scope, controller, reply))
+	}
+	if request.op == "getFriendTarget" {
+		return mailbox.friendTarget(ctx, binding, credential, relayFriendTargetRequest{
+			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID,
+			RequestID: request.requestID, FriendCode: request.friendCode,
+			KnownRevision: request.knownRevision, KnownHead: request.knownHead,
+		}, func(handoff context.Context, target relayFriendTargetReply) error {
+			return relayMailboxHandoff(handoff, controller, func() error { return reply(target) })
+		})
 	}
 	if request.op == "claimPreKey" {
 		return mailbox.claimSignalPreKey(ctx, binding, credential, relaySignalPreKeyRequest{

@@ -55,10 +55,14 @@ const client = new Promise(resolve => {
 const main = require('../electron/main.cjs');
 const withSetupPolicy = process.argv.includes('--with-first-device-policy');
 const withOwnInvites = process.argv.includes('--with-own-invites');
-if (withSetupPolicy || withOwnInvites) main.configureDevelopmentFriendsMessaging({
+const withNativeTarget = process.argv.includes('--with-native-target');
+if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelopmentFriendsMessaging({
   ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
   ...(withOwnInvites && { enableOwnInvites: true }),
+  ...(withNativeTarget && { firstContactRequests: { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
 });
+const verifiedCard = profileId => ({ status: 'verified-card', profileId,
+  ...(withNativeTarget && { canQueueFirstContact: true }) });
 
 async function credentialNames() {
   try {
@@ -133,7 +137,7 @@ client.then(async window => {
   assert.equal(payload.purpose, 'identity-only');
   assert.deepEqual(payload.routes, []);
   const preview = await run(`window.desktop.inspectFriendsContactCard(${JSON.stringify(copiedCard)})`);
-  assert.deepEqual(preview, { status: 'verified-card', profileId: created.profileId });
+  assert.deepEqual(preview, verifiedCard(created.profileId));
   assert.deepEqual(await run("window.desktop.inspectFriendsContactCard('not a card')"), { status: 'invalid-card' });
   assert.deepEqual(await credentialNames(), afterCreate);
   assert.deepEqual(await fs.readFile(credentialFile), beforeCopy);
@@ -165,13 +169,14 @@ client.then(async window => {
   assert.ok(shown.expiresAtMs > Date.now());
   assert.equal(copiedCard, undefined, 'previewing does not modify the clipboard');
   assert.deepEqual(await run(`window.desktop.inspectFriendsContactCard(${JSON.stringify(shown.text)})`),
-    { status: 'verified-card', profileId: created.profileId });
+    verifiedCard(created.profileId));
   assert.deepEqual(await run(`window.desktop.previewFriendsRelayChoices(${JSON.stringify(shown.text)})`), { status: 'none' });
   assert.deepEqual(await run("window.desktop.previewFriendsRelayChoices('https://relay.pawtalk.net')"), { status: 'invalid-card' });
   assert.deepEqual(await run(`window.desktop.applyFriendsRelayChoice('${'f'.repeat(32)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.friendsRelayEnrollmentPreview('${'a'.repeat(64)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.friendsRelayEnrollmentApply('${'b'.repeat(32)}')`), { status: 'unavailable' });
-  assert.deepEqual(await run(`window.desktop.previewFriendsFirstContact(${JSON.stringify(shown.text)}, '${'A'.repeat(43)}')`), { status: 'none' });
+  assert.deepEqual(await run(`window.desktop.previewFriendsFirstContact(${JSON.stringify(shown.text)}, '${'A'.repeat(43)}')`),
+    { status: withNativeTarget ? 'unavailable' : 'none' });
   assert.deepEqual(await run(`window.desktop.queueFriendsFirstContact('${'e'.repeat(32)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.actOnFriendsInteractiveMessage(${JSON.stringify({ peerId: attachment.peerId,
     token: queueTarget.token, messageId: attachment.messageId, direction: 'incoming', action: { kind: 'vote', choiceId: null },

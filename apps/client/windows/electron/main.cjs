@@ -26,6 +26,7 @@ const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
+const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
 const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
 const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
@@ -278,7 +279,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   let firstContactForeground;
   clearFirstContactPreview = registerFriendsFirstContactIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
-    dispatch: firstContact && createFriendsFirstContactDispatch({ identity, resolveAdmission: firstContact.resolveAdmission,
+    dispatch: firstContact && createFriendsFirstContactDispatch({ identity,
+      resolveAdmission: firstContact.resolveAdmission ?? createNativeFriendsTargetLookup({ identity, devices: relayDevice, rosters: rosterReader }),
       readOwnDevice: profileId => relayDevice.get(profileId) }),
     async confirmRequest({ peerProfileId, route }) {
       firstContactForeground = foregroundRevision;
@@ -591,7 +593,8 @@ module.exports = Object.freeze({
       throw new Error('Development Friends messaging cannot be configured');
     }
     const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
-    if (firstContactRequests !== undefined && ['resolveAdmission', 'openWorker'].some(method => typeof firstContactRequests?.[method] !== 'function')) {
+    if (firstContactRequests !== undefined && (typeof firstContactRequests?.openWorker !== 'function' ||
+        (firstContactRequests.resolveAdmission !== undefined && typeof firstContactRequests.resolveAdmission !== 'function'))) {
       throw new Error('Development Friends first-contact requests cannot be configured');
     }
     if (readFirstDeviceRosterPolicy !== undefined && typeof readFirstDeviceRosterPolicy !== 'function') {
@@ -636,7 +639,7 @@ module.exports = Object.freeze({
         submitResolution: requestActions.submitResolution.bind(requestActions),
         listPendingResolutions: requestActions.listPendingResolutions.bind(requestActions),
       }) }),
-      ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission.bind(firstContactRequests),
+      ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         openWorker: firstContactRequests.openWorker.bind(firstContactRequests) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),
         subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),

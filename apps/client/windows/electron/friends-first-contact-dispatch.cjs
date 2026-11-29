@@ -153,29 +153,33 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       let resolving = true;
       let handoffStarted = false;
       let handoffAccepted = false;
-      const withCurrent = async start => {
-        if (!resolving || handoffStarted || typeof start !== 'function') throw unavailable();
+      const withCurrent = async (start, withAuthority = work => work(() => true)) => {
+        if (!resolving || handoffStarted || typeof start !== 'function' || typeof withAuthority !== 'function') throw unavailable();
         handoffStarted = true;
         await confirmDevice();
-        const accepted = await inCurrentSelection(() => storage.transaction(async tx => {
+        const accepted = await inCurrentSelection(() => withAuthority(requireAuthority => storage.transaction(async tx => {
           const pair = await readCurrentPair(tx);
-          if (await alreadyQueued(tx, pair) || !resolving) throw unavailable();
+          if (await alreadyQueued(tx, pair) || !resolving || requireAuthority() !== true) throw unavailable();
           requireLive();
           start();
           return true;
-        }));
+        })));
         if (accepted !== true) throw unavailable();
         handoffAccepted = true;
       };
       let admission;
       try {
-        admission = await resolveAdmission({ route, peerProfileId, peerRoot, profileId, localDeviceId, friendCode, signal: signal ?? scope.signal,
-          requireCurrent: () => { try { return resolving && requireLive(); } catch { return false; } }, withCurrent });
+        admission = await resolveAdmission({ route, peerProfileId, peerRoot, profileId, localDeviceId, friendCode, requestId, storage,
+          signal: signal ?? scope.signal,
+          requireCurrent: () => { try { return resolving && requireLive(); } catch { return false; } },
+          requireQueueCurrent: () => { try { return requireLive(); } catch { return false; } }, withCurrent });
       } finally {
         resolving = false;
       }
-      if (!handoffAccepted || !admission || typeof admission !== 'object' || Reflect.ownKeys(admission).length !== admissionFields.length ||
-          !admissionFields.every(field => Object.hasOwn(admission, field))) throw unavailable();
+      if (!handoffAccepted || !admission || typeof admission !== 'object' ||
+          Reflect.ownKeys(admission).some(field => !admissionFields.includes(field) && field !== 'holdQueue') ||
+          !admissionFields.every(field => Object.hasOwn(admission, field)) ||
+          (Object.hasOwn(admission, 'holdQueue') && typeof admission.holdQueue !== 'function')) throw unavailable();
       const { peerDeviceId, issuedNotBeforeMs, expiresAtMs: admissionExpiresAtMs } = admission ?? {};
       if (!isId(peerDeviceId) || !isTime(issuedNotBeforeMs) || !isTime(admissionExpiresAtMs) ||
           issuedNotBeforeMs >= admissionExpiresAtMs) throw unavailable();
@@ -194,17 +198,25 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
           issued.proof.expiresAtMs !== deadline) throw unavailable();
       await confirmDevice();
 
-      const guardedStorage = { transaction: work => storage.transaction(async tx => {
-        const pair = await readCurrentPair(tx);
-        if (await alreadyQueued(tx, pair)) return { status: 'already-saved', requestId };
-        const result = await work(tx);
-        requireLive();
-        return result;
-      }, requireLive) };
-      const queued = await inCurrentSelection(() => queueFirstContactRequest({ storage: guardedStorage, now: () => check(deadline), intent: {
-        localProfileId: profileId, localDeviceId, peerProfileId, peerDeviceId, relayId: route.relayId, generationId: route.generationId,
-        friendCode, proof: issued.proof, peerCard, expectedPairRevision: pairRevision, admissionExpiresAtMs, issuedNotBeforeMs,
-      } }));
+      const holdQueue = admission.holdQueue ?? (work => work(() => true));
+      const queued = await inCurrentSelection(() => holdQueue(requireAuthority => {
+        const beforeCommit = () => {
+          requireLive();
+          if (requireAuthority() !== true) throw unavailable();
+        };
+        const guardedStorage = { transaction: work => storage.transaction(async tx => {
+          const pair = await readCurrentPair(tx);
+          if (await alreadyQueued(tx, pair)) return { status: 'already-saved', requestId };
+          beforeCommit();
+          const result = await work(tx);
+          beforeCommit();
+          return result;
+        }, beforeCommit) };
+        return queueFirstContactRequest({ storage: guardedStorage, now: () => check(deadline), intent: {
+          localProfileId: profileId, localDeviceId, peerProfileId, peerDeviceId, relayId: route.relayId, generationId: route.generationId,
+          friendCode, proof: issued.proof, peerCard, expectedPairRevision: pairRevision, admissionExpiresAtMs, issuedNotBeforeMs,
+        } });
+      }));
       if (queued?.status === 'saved') return { status: 'queued', requestId };
       if (queued?.status === 'already-saved') return { status: 'already-queued', requestId };
       return { status: queued?.status === 'intent-expired' ? 'expired' : 'unavailable' };
