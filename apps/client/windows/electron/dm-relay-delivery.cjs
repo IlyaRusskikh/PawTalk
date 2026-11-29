@@ -249,7 +249,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
           guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent));
         requireCurrent();
         return proof;
-      }, route);
+      }, route, target.envelopeId);
       requireCurrent();
       if (!peer) {
         summary.skipped++;

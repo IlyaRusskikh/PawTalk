@@ -18,12 +18,12 @@ import { signatureFrame } from '../../../../shared/framing.mjs';
 const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
-const { acceptDMReceipt, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
+const { acceptDMReceipt, acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
-const { interactiveDeviceRef } = require('../electron/dm-interactive-envelope.cjs');
+const { encodeDMInteractiveEnvelope, interactiveDeviceRef } = require('../electron/dm-interactive-envelope.cjs');
 const { outgoingAcceptanceKey } = require('../electron/dm-outgoing-history.cjs');
 const { submitStagedRelayDMInteractive, processRelayInteractiveOutboxPage } = require('../electron/dm-relay-interactive-outbox-worker.cjs');
 const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction } = require('../electron/friends-sealed-file-store.cjs');
@@ -46,6 +46,7 @@ const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsDirectInbox } = require('../electron/friends-native-direct-inbox.cjs');
+const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
 const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electron/dm-signal-binding.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
@@ -222,8 +223,8 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
   const peerProfileId = hexId('a');
   const peerDeviceId = hexId('b');
   const address = { recipientProfileId: profileId, recipientDeviceId: deviceId,
-    senderProfileId: peerProfileId, senderDeviceId: peerDeviceId };
-  const raw = resolutionStorage(t, profileId);
+    senderProfileId: peerProfileId, senderDeviceId: peerDeviceId, envelopeId: hexId('c') };
+  const raw = resolutionStorage(t, profileId, true);
   class PublicKey {
     static deserialize(encoded) { return new PublicKey(encoded); }
     constructor(encoded) { this.encoded = Buffer.from(encoded); }
@@ -252,13 +253,20 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
   let releases = 0;
   let acquisitions = 0;
   let held = false;
+  let supportsInteractive = true;
   let authority = { context: { localProfileId: profileId, localDeviceId: deviceId, peerProfileId, peerDeviceId, route },
-    pin, expiresAtMs: now + 500 };
+    pin, expiresAtMs: now + 500, routeBinding: { digest: hexId('d'), sendRevision: 9, receiveRevision: 11 } };
   const store = { transaction(work) {
     assert.equal(held, true);
     return raw.transaction(work);
   }, delivery: bind => raw.delivery(bind) };
   const provider = createNativeFriendsDirectInbox({ api, devices: { get: async () => ({ profileId, deviceId }) },
+    interactive: { limits: { maxPayloadBytes: 4096, maxEnvelopeRecords: 8, maxAdmissionBytes: 8192,
+      journal: { maxEventBytes: 2048, maxEvents: 8, maxJournalBytes: 8192 } },
+    supportsPeer(permission) {
+      assert.deepEqual(permission, { ...authority.context, consentDigest: authority.routeBinding.digest });
+      return supportsInteractive;
+    } },
     subscribeRoutes() {}, clock: () => now, async acquireRoute(input) {
       acquisitions++;
       assert.deepEqual([input.profileId, input.peerId, input.peerDeviceId, input.route], [profileId, peerProfileId, peerDeviceId, route]);
@@ -292,13 +300,50 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
   await assert.rejects(decrypt(Buffer.of(3, 1)), DMSignalPacketRejected);
   assert.deepEqual(await decrypt(Buffer.of(2, 9)), Buffer.of(9));
   assert.equal(decrypted, 1);
+
+  supportsInteractive = false;
+  const textOnly = await resolvePeer();
+  assert.equal(textOnly.interactive, undefined);
+  assert.deepEqual(await textOnly.withCurrent(() => textOnly.storage.transaction(tx => tx.decryptMessage(address, Buffer.of(2, 10)))),
+    Buffer.of(10));
+  textOnly.release();
+  supportsInteractive = true;
+
+  const binding = nativeInteractiveScope({ context: { localProfileId: peerProfileId, localDeviceId: peerDeviceId,
+    peerProfileId: profileId, peerDeviceId: deviceId, route },
+  routeBinding: { digest: authority.routeBinding.digest, sendRevision: authority.routeBinding.receiveRevision } }, true);
+  const rootEventId = hexId('1');
+  const options = [rootEventId, hexId('2')];
+  const body = { objectId: hexId('3'), rootMessageId: hexId('4'), rootEventId, authorProfileId: peerProfileId,
+    writerSequence: 1, previousWriterEventId: null,
+    event: { id: rootEventId, type: 'poll.create', parents: [], actorProfileId: peerProfileId, options,
+      closeDeviceRef: interactiveDeviceRef(peerDeviceId, binding.originAuthorization) },
+    definition: { title: 'An exact native poll', labels: options.map(optionId => ({ optionId, label: optionId[0] })), showInterim: false } };
+  const receive = (target, retireBeforeCommit = false, recipientAuthorization = binding.recipientAuthorization) =>
+    acceptDiscoveredDMEnvelope({ address: target,
+    ciphertext: Buffer.concat([Buffer.of(2), encodeDMInteractiveEnvelope(target, body, { maxPayloadBytes: 4096,
+      originAuthorization: binding.originAuthorization, recipientAuthorization })]),
+    storage: { transaction: work => peer.withCurrent(() => peer.storage.transaction(async tx => {
+      const result = await work(tx);
+      if (retireBeforeCommit) supportsInteractive = false;
+      return result;
+    }, peer.beforeCommit)) }, interactive: peer.interactive });
+  await assert.rejects(receive({ ...address, envelopeId: hexId('e') }), /Invalid protected Friends interactive admission/);
+  await assert.rejects(receive(address, false, hexId('f')), { code: 'DM_INTERACTIVE_ENVELOPE_INVALID' });
+  await assert.rejects(receive(address, true), /authority is no longer current/);
+  assert.equal(await raw.transaction(tx => tx.getIncomingInteractive(address)), null);
+  supportsInteractive = true;
+  const accepted = await receive(address);
+  assert.equal(accepted.kind, 'friends-interactive');
+  assert.equal(accepted.historyChanged, true);
+  assert.equal((await receive(address)).duplicate, true);
   authorized = false;
   await assert.rejects(decrypt(Buffer.of(2, 9)), /authority is no longer current/);
   now = authority.expiresAtMs;
   assert.equal(peer.requireCurrent(), false);
   peer.release();
   peer.release();
-  assert.equal(releases, 3);
+  assert.equal(releases, 4);
 });
 
 test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', async t => {
@@ -2520,7 +2565,7 @@ test('interactive Relay retries exact staged bytes through the protected write a
   let submissions = 0;
   const relay = await fixture(t, (input, response, reply) => {
     assert.deepEqual(input, { op: 'submit', recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
-      envelopeId: address.envelopeId, ciphertext: bytes.toString('base64'), expiresAtMs });
+      envelopeId: address.envelopeId, ciphertext: bytes.toString('base64'), expiresAtMs, routeRevision: 3 });
     if (++submissions === 1) response.destroy();
     else reply(response, 200, { sequence: '18' });
     return true;
@@ -2590,14 +2635,19 @@ test('interactive Relay retries exact staged bytes through the protected write a
   assert.deepEqual(protectedHandoffs, []);
   assert.equal(await marker(), null);
 
-  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request, route: route() }), { status: 'retry' });
+  const released = t.mock.fn();
+  const scopedRoute = connection => ({ ...route(connection), routeRevision: 3, readPrepared: outbox.readPrepared, release: released });
+  const discovery = { ...outbox, readPrepared() { assert.fail('a scoped retry cannot read prepared bytes without the route'); } };
+  await assert.rejects(submitStagedRelayDMInteractive({ ...request, route: { ...route(), routeRevision: 3 } }), /scoped prepared reader/);
+  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request, outbox: discovery, route: scopedRoute(mailbox) }), { status: 'retry' });
   assert.equal(await marker(), null);
   const retry = await relay.open({ origin: verifiedRelay.origin });
   const accepted = [];
-  assert.deepEqual(await processRelayInteractiveOutboxPage({ storage, outbox, local, pageLimit: 1, now: request.now,
-    mayProceed: request.mayProceed, resolveRoute: () => route(retry), onAccepted: (...args) => accepted.push(args) }),
+  assert.deepEqual(await processRelayInteractiveOutboxPage({ storage, outbox: discovery, local, pageLimit: 1, now: request.now,
+    mayProceed: request.mayProceed, resolveRoute: () => scopedRoute(retry), onAccepted: (...args) => accepted.push(args) }),
   { accepted: 1, delivered: 0, deferred: 0, failed: 0, nextCursor: null });
   assert.deepEqual(accepted, [[address, expiresAtMs]]);
+  assert.equal(released.mock.callCount(), 1);
   assert.deepEqual(protectedHandoffs, [true, true]);
   assert.equal(submissions, 2);
   assert.equal(sealed, 1);

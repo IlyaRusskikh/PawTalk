@@ -695,7 +695,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (mayRead()) return onBadgeChanged();
           }).catch(() => {});
         },
-        async resolvePeer(address, operationSignal, fetchSignalIdentity, route) {
+        async resolvePeer(address, operationSignal, fetchSignalIdentity, route, envelopeId) {
           const peerId = address.senderProfileId;
           const requireCurrent = () => mayRead() && !operationSignal.aborted;
           async function requireProfile() {
@@ -747,7 +747,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             return scoped;
           }
           const lookup = scope(store);
-          const peer = await provider.resolvePeer({ address, route, signal: operationSignal, requireCurrent,
+          const peer = await provider.resolvePeer({ address, route, envelopeId, signal: operationSignal, requireCurrent,
             store: Object.freeze({ ...lookup,
               ...(typeof store.delivery === 'function' && { delivery: bind => scope(store.delivery(bind), true) }),
             }),

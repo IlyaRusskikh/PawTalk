@@ -56,7 +56,8 @@ const main = require('../electron/main.cjs');
 const withSetupPolicy = process.argv.includes('--with-first-device-policy');
 const withOwnInvites = process.argv.includes('--with-own-invites');
 const withNativeAttachments = process.argv.includes('--with-native-attachments');
-const withNativeWorker = withNativeAttachments || process.argv.includes('--with-native-first-contact');
+const withNativeInteractive = process.argv.includes('--with-native-interactive');
+const withNativeWorker = withNativeAttachments || withNativeInteractive || process.argv.includes('--with-native-first-contact');
 const withNativeTarget = withNativeWorker || process.argv.includes('--with-native-target');
 if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelopmentFriendsMessaging({
   ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
@@ -65,6 +66,9 @@ if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelop
     api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
     directTextTTL: 15_000,
     ...(withNativeAttachments && { attachments: { fileTTL: 60_000, supportsPeer: () => false } }),
+    ...(withNativeInteractive && { interactive: { ttl: 30_000, pageLimit: 8, supportsPeer: () => false,
+      limits: { maxPayloadBytes: 8192, maxPendingEnvelopes: 16, maxEnvelopeRecords: 32, maxAdmissionBytes: 64 * 1024,
+        journal: { maxEventBytes: 4096, maxEvents: 32, maxJournalBytes: 64 * 1024 } } } }),
   } } : { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
 });
 const verifiedCard = profileId => ({ status: 'verified-card', profileId,
@@ -186,7 +190,7 @@ client.then(async window => {
   assert.deepEqual(await run(`window.desktop.queueFriendsFirstContact('${'e'.repeat(32)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.actOnFriendsInteractiveMessage(${JSON.stringify({ peerId: attachment.peerId,
     token: queueTarget.token, messageId: attachment.messageId, direction: 'incoming', action: { kind: 'vote', choiceId: null },
-  })})`), { status: 'unavailable' });
+  })})`), { status: withNativeInteractive ? 'invalid-request' : 'unavailable' });
   const copyShown = `window.desktop.copyShownFriendsContactCard('${created.profileId}',${JSON.stringify(shown.text)})`;
   assert.equal(await run(copyShown), undefined);
   assert.equal(copiedCard, shown.text, 'the clipboard receives the exact shown identity-only card');

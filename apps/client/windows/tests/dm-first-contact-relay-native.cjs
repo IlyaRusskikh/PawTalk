@@ -293,8 +293,63 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
   return { messageId, text: attachment.metadata.name };
 }
 
+const interactiveLimits = Object.freeze({ maxPayloadBytes: 8192, maxPendingEnvelopes: 16, maxEnvelopeRecords: 32,
+  maxAdmissionBytes: 64 * 1024, journal: { maxEventBytes: 4096, maxEvents: 32, maxJournalBytes: 64 * 1024 } });
+const pollTitle = 'Weekend plans';
+const checklistTitle = 'Packing list';
+
+async function sendInteractiveThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal }) {
+  const to = { peerId: recipient.local.profileId };
+  const from = { peerId: sender.local.profileId };
+  async function waitFor(history, input, ready, step = 'interactive history') {
+    const deadline = Date.now() + 9_000;
+    for (;;) {
+      signal.throwIfAborted();
+      const page = await history.conversation(input);
+      const item = page.status === 'ready' && ready(page);
+      if (item) return { page, item };
+      if (Date.now() >= deadline) throw new Error(step + ' unavailable: ' + JSON.stringify({
+        status: page.status, canInteract: page.canInteract, canCreateInteractive: page.canCreateInteractive,
+        items: page.items?.map(row => ({ text: row.text, kind: row.interactive?.kind, status: row.interactive?.status })),
+      }));
+      await delay(50, undefined, { signal });
+    }
+  }
+  async function create(operationId, creation) {
+    const { page } = await waitFor(senderHistory, to, value => value.canCreateInteractive);
+    assert.deepEqual(await senderHistory.createInteractiveMessage({ ...to, token: page.deliveryToken,
+      operationId, creation }), { status: 'queued' });
+  }
+  async function act(history, input, direction, title, action) {
+    const { page, item } = await waitFor(history, input, value => value.canInteract &&
+      value.items.find(row => row.text === title && row.interactive), title + ' action');
+    assert.deepEqual(await history.actOnInteractiveMessage({ ...input, direction, token: page.deliveryToken,
+      messageId: item.messageId, action: action(item.interactive) }), { status: 'queued' });
+  }
+  await create('1'.repeat(32), { kind: 'poll', title: pollTitle, options: ['Saturday', 'Sunday'], showInterim: true });
+  await act(recipientHistory, from, 'incoming', pollTitle, poll => {
+    assert.deepEqual(poll.options.map(option => option.label), ['Saturday', 'Sunday']);
+    return { kind: 'vote', choiceId: poll.options[1].id };
+  });
+  await waitFor(senderHistory, to, page => page.items.find(item => item.text === pollTitle &&
+    item.interactive?.tally?.votingProfiles === 1));
+  await act(senderHistory, to, 'outgoing', pollTitle, poll => {
+    assert.equal(poll.canClose, true);
+    return { kind: 'close' };
+  });
+  await waitFor(recipientHistory, from, page => page.items.find(item => item.text === pollTitle &&
+    item.interactive?.status === 'closed' && item.interactive.tally?.votingProfiles === 1));
+  await create('2'.repeat(32), { kind: 'checklist', title: checklistTitle, items: ['Camera', 'Coat'] });
+  await act(recipientHistory, from, 'incoming', checklistTitle, checklist => {
+    assert.deepEqual(checklist.items.map(item => item.label.text), ['Camera', 'Coat']);
+    return { kind: 'mark', itemId: checklist.items[0].id, checked: true };
+  });
+  await waitFor(senderHistory, to, page => page.items.find(item => item.text === checklistTitle &&
+    item.interactive?.items[0]?.mark === 'checked'));
+}
+
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
-  selectionRevocation, historyDirect, historyRecovery, historyFiles, clockAdvanceMs }) {
+  selectionRevocation, historyDirect, historyRecovery, historyFiles, historyInteractive, clockAdvanceMs }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
   let allowRecipientConsent = false;
@@ -328,7 +383,15 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const consent = bilateralConsent ? createConsent(party) : null;
     if (!historyDirect) return openNativeHistory(party, { requestActions, ...(consent && { acceptedConsent: consent }) });
     const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
-    const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent,
+    const interactive = historyInteractive ? { ttl: 30_000, pageLimit: 8, limits: interactiveLimits, supportsPeer(permission) {
+      const peer = party === sender ? recipient : sender;
+      const active = observations.get(party);
+      return active?.digest === permission.consentDigest && permission.localProfileId === party.local.profileId &&
+        permission.localDeviceId === party.local.deviceId && permission.peerProfileId === peer.local.profileId &&
+        permission.peerDeviceId === peer.local.deviceId && permission.route.relayId === route.relayId &&
+        permission.route.generationId === route.generationId;
+    } } : undefined;
+    const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive,
       textTTL: historyRecovery ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
@@ -455,7 +518,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             }
           };
         }
-        historyMessage = attachment ? await sendAttachmentThroughHistory({ sender, recipient, senderHistory, recipientHistory,
+        if (historyInteractive) await sendInteractiveThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal });
+        else historyMessage = attachment ? await sendAttachmentThroughHistory({ sender, recipient, senderHistory, recipientHistory,
           signal, attachment }) : await sendThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, restoreOnline });
       } else {
         directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, revoke, activate });
@@ -497,11 +561,29 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       }
     }
   }
-  return { resolutionDigest: receipt.digest, directDigest, ...(attachment && { attachmentBytes: attachment.metadata.bytes }) };
+  if (historyInteractive) {
+    for (const [party, peer] of [[sender, recipient], [recipient, sender]]) {
+      const history = openNativeHistory(party, { interactiveHistoryLimits: interactiveLimits.journal });
+      try {
+        const page = await history.conversation({ peerId: peer.local.profileId });
+        assert.equal(page.status, 'ready');
+        assert.equal(page.items.length, 2);
+        const poll = page.items.find(item => item.text === pollTitle)?.interactive;
+        assert.equal(poll?.status, 'closed');
+        assert.deepEqual(poll.tally.options.map(option => option.votes), [0, 1]);
+        const checklist = page.items.find(item => item.text === checklistTitle)?.interactive;
+        assert.deepEqual(checklist?.items.map(item => item.mark), ['checked', 'unchecked']);
+      } finally {
+        await history.close();
+      }
+    }
+  }
+  return { resolutionDigest: receipt.digest, directDigest, ...(attachment && { attachmentBytes: attachment.metadata.bytes }),
+    ...(historyInteractive && { interactiveObjects: 2 }) };
 }
 
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout(fixture.historyFiles ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
+  const signal = AbortSignal.timeout((fixture.historyFiles || fixture.historyInteractive) ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
   const parties = [];
   let mailbox;
   let receiver;
@@ -610,7 +692,7 @@ async function exercise(fixture, api, native) {
     const exchange = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS,
       bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent, historyDirect: fixture.historyDirect,
       selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
-      clockAdvanceMs: fixture.clockAdvanceMs });
+      historyInteractive: fixture.historyInteractive, clockAdvanceMs: fixture.clockAdvanceMs });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();

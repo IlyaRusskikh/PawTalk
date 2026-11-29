@@ -6,6 +6,7 @@ const { listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFrie
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
+const { createNativeFriendsInteractiveOutbox } = require('./friends-native-interactive-outbox.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -15,7 +16,7 @@ const routeKey = ({ origin, relayId, generationId, tlsFingerprint }) =>
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, clock = Date.now }) {
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, clock = Date.now }) {
   const entries = new Map();
   const subscribers = new Set();
   const boundSignals = new WeakSet();
@@ -231,10 +232,14 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   }
 
   const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });
+  const interactiveOutbox = interactive === undefined ? null
+    : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock });
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock }),
     ...(files && { fileOutbox: files.fileOutbox }),
-    inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock, attachments: files?.incoming }) });
+    ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
+    inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
+      attachments: files?.incoming, interactive }) });
 }
 
 module.exports = { createNativeFriendsDirectMessaging };

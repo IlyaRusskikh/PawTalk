@@ -59,6 +59,10 @@ func TestRelayFriendsAttachmentElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "attachments")
 }
 
+func TestRelayFriendsInteractiveElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "interactive")
+}
+
 // Installed by the Windows fixture alongside the real attachment directory lease.
 var newNativeRelayAttachmentMailbox func(*testing.T, *relayAuthorityGate) *relayAttachmentMailbox
 

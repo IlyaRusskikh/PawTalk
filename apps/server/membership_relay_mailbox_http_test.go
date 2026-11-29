@@ -71,6 +71,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	historyDirect := nativeHistoryMode != ""
 	historyRecovery := nativeHistoryMode == "recover"
 	historyFiles := nativeHistoryMode == "attachments"
+	historyInteractive := nativeHistoryMode == "interactive"
 	var node string
 	if electron == "" {
 		var err error
@@ -83,7 +84,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyRecovery {
 		timeout = 40 * time.Second
 	}
-	if historyFiles {
+	if historyFiles || historyInteractive {
 		timeout = 55 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
@@ -317,7 +318,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
 			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
-			historyFiles: historyFiles, directory: directory}
+			historyFiles: historyFiles, historyInteractive: historyInteractive, directory: directory}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -369,6 +370,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"historyDirect":       historyDirect,
 			"historyRecovery":     historyRecovery,
 			"historyFiles":        historyFiles,
+			"historyInteractive":  historyInteractive,
 			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})
 		wantTransitions, wantRoutes := 10, 0

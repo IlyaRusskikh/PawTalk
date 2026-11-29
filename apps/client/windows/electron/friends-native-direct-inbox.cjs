@@ -4,6 +4,9 @@ const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs'
 const { DMSignalPacketRejected, createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
+const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
+const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
+const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -26,14 +29,54 @@ function readPinnedSignalKey(api, pin) {
   }
 }
 
+function readInteractivePolicy(input) {
+  if (input === undefined) return null;
+  const { limits, supportsPeer } = input ?? {};
+  const { maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, journal } = limits ?? {};
+  if (typeof supportsPeer !== 'function' || !isTime(maxPayloadBytes) || maxPayloadBytes > 64 * 1024 ||
+      !isTime(maxEnvelopeRecords) || !isTime(maxAdmissionBytes) || maxAdmissionBytes > 1024 * 1024) {
+    throw new TypeError('Trusted Friends interactive inbox policy is required');
+  }
+  return Object.freeze({ supportsPeer, limits: Object.freeze({ maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes,
+    journal: Object.freeze(validateFriendsInteractiveJournalLimits(journal)) }) });
+}
+
+function bindInteractive(policy, lease, address, storage, current) {
+  if (!policy || !isId(address.envelopeId)) return null;
+  const scope = nativeInteractiveScope(lease, false);
+  if (!scope) return null;
+  const { originAuthorization, recipientAuthorization, permission } = scope;
+  const supported = () => current() && policy.supportsPeer(permission) === true;
+  if (!supported()) return null;
+
+  const { recipientProfileId: profileId, recipientDeviceId, senderProfileId: peerId, senderDeviceId, envelopeId } = address;
+  const receiver = createDMInteractiveReceiver({ profileId, storage, limits: policy.limits,
+    requireCurrent: query => query.profileId === profileId && query.peerId === peerId && supported(),
+    authorizePeer({ address: target }) {
+      if (!supported() || target.recipientProfileId !== profileId || target.recipientDeviceId !== recipientDeviceId ||
+          target.senderProfileId !== peerId || target.senderDeviceId !== senderDeviceId || target.envelopeId !== envelopeId) return null;
+      return { originAuthorization, recipientAuthorization };
+    },
+    // V2 definitions are admitted inside the protected journal transaction.
+    // The native path has no independently authorized legacy definition feed.
+    resolveObject: () => null,
+  });
+  let used = false;
+  return { requireCurrent: () => !used || supported(), interactive: Object.freeze({
+    stage(...args) { used = true; return receiver.stage(...args); },
+    retry(...args) { used = true; return receiver.retry(...args); },
+  }) };
+}
+
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
-function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, clock = Date.now }) {
+function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
       typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
+  const interactivePolicy = readInteractivePolicy(interactive);
 
   async function getDeviceId({ profileId, signal }) {
     if (!isId(profileId)) return null;
@@ -43,7 +86,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
     return local?.profileId === profileId && isId(local.deviceId) ? local.deviceId : null;
   }
 
-  async function resolvePeer({ address, route: input, store, signal, requireCurrent }) {
+  async function resolvePeer({ address, envelopeId = address?.envelopeId, route: input, store, signal, requireCurrent }) {
     const { recipientProfileId: profileId, recipientDeviceId: deviceId,
       senderProfileId: peerProfileId, senderDeviceId: peerDeviceId } = address ?? {};
     const route = readPrivateContactCardRoutes([input])?.[0];
@@ -111,11 +154,14 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       });
       const attachment = attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
         requireCurrent: current });
+      const events = bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
+      const peerCurrent = () => current() && (events?.requireCurrent() ?? true);
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
         ...(attachment && { attachment }),
-        requireCurrent: current, withCurrent, release,
-        beforeCommit() { if (!current()) throw stale(); } });
+        ...(events && { interactive: events.interactive }),
+        requireCurrent: peerCurrent, withCurrent, release,
+        beforeCommit() { if (!peerCurrent()) throw stale(); } });
     } finally {
       if (!transferred) release();
     }

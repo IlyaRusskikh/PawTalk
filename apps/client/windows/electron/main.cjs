@@ -127,12 +127,14 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const firstContact = messaging?.firstContactRequests;
   const nativeSignal = firstContact?.nativeSignal;
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
+  const nativeInteractive = nativeSignal?.interactive;
   const attachmentDirectory = profileId => path.join(messengerRoot, profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory } }),
+    ...(nativeInteractive && { interactive: nativeInteractive }),
   });
   const protectedMessaging = nativeSignal ? {
     ...direct,
@@ -658,6 +660,22 @@ module.exports = Object.freeze({
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
     const directTextTTL = nativeSignal?.directTextTTL;
     const attachments = nativeSignal?.attachments;
+    const interactive = nativeSignal?.interactive;
+    let nativeInteractive;
+    if (interactive !== undefined) {
+      const { ttl, pageLimit, limits, supportsPeer } = interactive ?? {};
+      const { maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, maxPendingEnvelopes, journal } = limits ?? {};
+      if (directTextTTL === undefined || inbox !== undefined || interactiveOutbox !== undefined || messaging.interactiveHistoryLimits !== undefined ||
+          typeof supportsPeer !== 'function' || ![ttl, pageLimit, maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, maxPendingEnvelopes]
+            .every(value => Number.isSafeInteger(value) && value > 0) || pageLimit > maxPendingEnvelopes ||
+          maxPayloadBytes > 64 * 1024 || maxAdmissionBytes > 1024 * 1024 || maxPendingEnvelopes > Math.floor((1024 * 1024 - 64) / 195)) {
+        throw new Error('Development Friends interactive transport cannot be configured');
+      }
+      nativeInteractive = Object.freeze({ ttl, pageLimit, supportsPeer: supportsPeer.bind(interactive), limits: Object.freeze({
+        maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, maxPendingEnvelopes,
+        journal: Object.freeze(validateFriendsInteractiveJournalLimits(journal)),
+      }) });
+    }
     const openFirstContactWorker = firstContactRequests?.openWorker;
     const openFirstContactReceiver = firstContactRequests?.openReceiver;
     const validNativeSignal = nativeSignal && typeof nativeSignal.api?.PrivateKey?.deserialize === 'function' &&
@@ -732,6 +750,7 @@ module.exports = Object.freeze({
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
           maximumRequests: nativeSignal.maximumRequests, directTextTTL, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
+          interactive: nativeInteractive,
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }) }) }

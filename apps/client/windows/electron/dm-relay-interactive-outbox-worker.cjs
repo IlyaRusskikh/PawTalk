@@ -28,7 +28,11 @@ async function submitStagedRelayDMInteractive({ storage, outbox, route, address,
       !Object.values(target).every(isId) || !positive(expiresAtMs) || target.senderProfileId === target.recipientProfileId) {
     throw new TypeError('Trusted addressed interactive Relay send required');
   }
-  const { mailbox, relayId, generationId } = route;
+  const { mailbox, relayId, generationId, routeRevision } = route;
+  if (routeRevision !== undefined && (!positive(routeRevision) || typeof route.readPrepared !== 'function')) {
+    throw new TypeError('Interactive route revision requires a scoped prepared reader');
+  }
+  const readPrepared = route.readPrepared?.bind(route) ?? outbox.readPrepared.bind(outbox);
   let observed = 0;
   function check() {
     signal?.throwIfAborted();
@@ -41,7 +45,7 @@ async function submitStagedRelayDMInteractive({ storage, outbox, route, address,
   }
   const protectedWrite = work => route.withCurrent(() => storage.transaction(async tx => {
     check();
-    const prepared = await outbox.readPrepared(tx, target);
+    const prepared = await readPrepared(tx, target);
     check();
     return work(tx, prepared);
   }));
@@ -63,7 +67,8 @@ async function submitStagedRelayDMInteractive({ storage, outbox, route, address,
           !current.ciphertext.equals(ciphertext)) throw new OutgoingAuthorityLost();
     }
     const sequence = await mailbox.submit({ recipientId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
-      envelopeId: target.envelopeId, expiresAtMs, ciphertext }, { signal, async withSend(start) {
+      envelopeId: target.envelopeId, expiresAtMs, ciphertext, ...(routeRevision !== undefined && { routeRevision }) },
+    { signal, async withSend(start) {
       const started = await protectedWrite((tx, current) => {
         requireExact(current);
         if (received(current)) throw new OutgoingAlreadyDelivered();
@@ -101,10 +106,11 @@ async function processRelayInteractiveOutboxPage({ storage, outbox, local, pageL
   check();
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor };
   for (const { address, expiresAtMs } of items) {
+    let route;
     try {
       if (address.senderProfileId !== local.profileId || address.senderDeviceId !== local.deviceId) throw new OutgoingAuthorityLost();
       if (!shouldAttempt(address)) continue;
-      const route = await resolveRoute({ ...address }, signal);
+      route = await resolveRoute({ ...address }, signal);
       check();
       if (!route) {
         summary.deferred++;
@@ -120,6 +126,8 @@ async function processRelayInteractiveOutboxPage({ storage, outbox, local, pageL
     } catch {
       check();
       summary.failed++;
+    } finally {
+      await route?.release?.();
     }
   }
   return summary;
