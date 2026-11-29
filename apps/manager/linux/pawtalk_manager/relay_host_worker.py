@@ -2,8 +2,11 @@
 
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 from pathlib import Path
+import re
+import stat
 import sys
 import time
 
@@ -16,6 +19,10 @@ from pawtalk_manager.controller import (
     _reject_relay_socket_json_constant, _unique_relay_socket_json_object,
 )
 
+from pawtalk_manager.release import _read_relay_file, _read_relay_record, loads, verify_snapshot
+
+_PLAN_SCHEMA = 'pawtalk-windows-relay-plan-v1'
+_PLAN_LIMIT = 4096
 _CALL_LIMIT_MS = 5000
 _WORKER_FRAME_LIMIT = _RELAY_HOST_SOCKET_LIMIT + 8
 
@@ -129,13 +136,67 @@ def _serve(controller, incoming, outgoing, require_live):
             _write_frame(outgoing, response)
 
 
+def _inspect_plan(incoming, outgoing):
+    raw = _read_frame(incoming)
+    if raw is None or len(raw) > _PLAN_LIMIT or incoming.read(1):
+        raise ValueError('Invalid Windows Relay plan request frame')
+    request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                         parse_constant=_reject_relay_socket_json_constant)
+    fields = {'schema', 'nonce', 'root', 'runtimeId'}
+    if (not isinstance(request, dict) or set(request) != fields
+            or not all(isinstance(request[key], str) for key in fields) or request['schema'] != _PLAN_SCHEMA
+            or any(not re.fullmatch(r'[a-f0-9]{32}', request[key]) or request[key] == '0'*32
+                   for key in ('nonce', 'runtimeId')) or request['nonce'] == request['runtimeId']):
+        raise ValueError('Invalid Windows Relay plan request')
+    root = Path(request['root'])
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError('Invalid Windows Relay installation root')
+    controller = Controller(root)
+    with lock(controller.relay_recovery.lock_file, timeout=5):
+        if _read_relay_record(controller.journal, 256 * 1024, 'Windows Manager transaction') is not None:
+            raise ValueError('Complete the Windows Manager transaction before qualifying Relay')
+        state, authority = controller._qualified_relay_authority_locked()
+        relay_id = authority.get('relayId')
+        identity = state.get('identity')
+        if relay_id is None or not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
+            raise ValueError('Windows Relay requires initialized installed authority')
+        for directory in (root/'etc', controller.etc):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError('Unsafe Windows Relay release trust directory')
+        keys = _read_relay_record(controller.etc/'trust.json', 64 * 1024, 'installed Windows release trust')
+        verify_snapshot({'state': state}, keys)
+        installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
+        if installed is None or loads(installed.decode('utf-8')) != state:
+            raise ValueError('Windows Relay installed state changed')
+        hashes = controller.runtime.relay_launch_files(state)
+        response = {
+            'schema': _PLAN_SCHEMA, 'nonce': request['nonce'], 'root': str(root), 'runtimeId': request['runtimeId'],
+            'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
+            'genesis': authority['committed']['operation'] if authority.get('genesisAvailable') is True else '',
+            'version': state['version'], 'volume': state['volume'], 'archiveSHA256': state['windows']['sha256'],
+            'serverSHA256': hashes['pawtalk-server.exe'], 'livekitSHA256': hashes['livekit-server.exe'],
+            'installedSHA256': hashlib.sha256(installed).hexdigest(),
+        }
+        body = json.dumps(response, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(body) > _PLAN_LIMIT:
+            raise ValueError('Windows Relay launch plan exceeds the frame limit')
+        _write_frame(outgoing, body)
+
+
 def main(args):
-    if sys.platform != 'win32' or len(args) != 3:
+    inspect_plan = args == ['--inspect-plan']
+    if sys.platform != 'win32' or (not inspect_plan and len(args) != 3):
         return 1
-    root = Path(args[0])
     try:
         kernel = _windows_kernel()
-        if not root.is_absolute() or not _local_system(kernel):
+        if not _local_system(kernel):
+            return 1
+        if inspect_plan:
+            _inspect_plan(sys.stdin.buffer, sys.stdout.buffer)
+            return 0
+        root = Path(args[0])
+        if not root.is_absolute():
             return 1
         manager, server = map(int, args[1:])
         if not 0 < manager <= sys.maxsize or not 0 < server <= sys.maxsize:
@@ -143,7 +204,7 @@ def main(args):
         live = _process_liveness(kernel, manager, server)
         _serve(Controller(root), sys.stdin.buffer, sys.stdout.buffer, live)
         return 0
-    except (OSError, ValueError, RecursionError):
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
         return 1
 
 

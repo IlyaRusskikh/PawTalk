@@ -71,7 +71,7 @@ RELAY_RECOVERY_ARTIFACTS = {
 }
 
 
-def _read_relay_record(path, limit, label):
+def _read_relay_file(path, limit, label):
     try:
         expected = path.lstat()
     except FileNotFoundError:
@@ -88,6 +88,16 @@ def _read_relay_record(path, limit, label):
             raw = record.read(limit + 1)
         if len(raw) > limit:
             raise ValueError(label + ' is too large')
+        return raw
+    except (OSError, ValueError) as error:
+        raise ValueError('Unable to read ' + label) from error
+
+
+def _read_relay_record(path, limit, label):
+    raw = _read_relay_file(path, limit, label)
+    if raw is None:
+        return None
+    try:
         value = loads(raw.decode('utf-8'))
         if not isinstance(value, dict):
             raise ValueError('Invalid ' + label)

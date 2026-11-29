@@ -1,0 +1,183 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
+
+func qualifyWindowsRelayInstalledPlan(root string, reply windowsRelayInstalledPlanResponse,
+	readOnly, volumeOwner func(windows.Handle) bool) (windowsRelayQualifiedInstalledPlan, error) {
+	denied := windowsRelayQualifiedInstalledPlan{}
+	if !filepath.IsAbs(root) || !strings.EqualFold(root, reply.Root) || !validWindowsRelayPlanVersion(reply.Version) ||
+		!validWindowsRelayPlanVolume(reply.Project, reply.Volume) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	installed, err := readWindowsRelayPlanFile(filepath.Join(root, "var", "lib", "pawtalk-manager", "installed.json"), 4*1024*1024, readOnly)
+	if err != nil {
+		return denied, err
+	}
+	digest := sha256.Sum256(installed)
+	if hex.EncodeToString(digest[:]) != reply.InstalledSHA256 || !windowsRelayPlanMatchesInstalled(installed, reply) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	workDir := filepath.Join(root, "opt", "pawtalk-server", reply.Version)
+	marker, err := readWindowsRelayPlanFile(filepath.Join(workDir, "verified.json"), 16*1024, readOnly)
+	if err != nil {
+		return denied, err
+	}
+	if !windowsRelayPlanMatchesImages(marker, reply) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	result := windowsRelayQualifiedInstalledPlan{
+		root: root, workDir: workDir,
+		serverImage:  filepath.Join(workDir, "pawtalk-server.exe"),
+		liveKitImage: filepath.Join(workDir, "livekit-server.exe"),
+		dataDir:      filepath.Join(root, "var", "lib", "pawtalk-data", reply.Volume),
+		binding: windowsRelayWorkerBinding{
+			Project: reply.Project, RelayID: reply.RelayID, Generation: reply.Generation, RuntimeID: reply.RuntimeID,
+		},
+		genesis: reply.Genesis, stateBinding: reply.InstalledSHA256,
+	}
+	if err := verifyWindowsRelayPlanImage(result.serverImage, reply.ServerSHA256, &result.imageSHA256, readOnly); err != nil {
+		return denied, err
+	}
+	if err := verifyWindowsRelayPlanImage(result.liveKitImage, reply.LiveKitSHA256, &result.liveKitSHA256, readOnly); err != nil {
+		return denied, err
+	}
+	directories, err := pinWindowsRelayLaunchDirectories(result.dataDir)
+	if err != nil {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	defer directories.close()
+	if !volumeOwner(directories[len(directories)-1]) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	owner, err := readWindowsRelayPlanFile(result.dataDir+".owner", 64, volumeOwner)
+	if err != nil || string(owner) != reply.Project {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	return result, nil
+}
+
+func windowsRelayPlanMatchesInstalled(encoded []byte, reply windowsRelayInstalledPlanResponse) bool {
+	fields, err := windowsRelayPlanJSONObject(encoded)
+	if err != nil {
+		return false
+	}
+	var project, version, volume, archive string
+	localPackage := fields["localPackage"]
+	if len(localPackage) != 0 && string(localPackage) != "null" && string(localPackage) != `""` {
+		return false
+	}
+	artifact, err := windowsRelayPlanJSONObject(fields["windows"])
+	return err == nil && windowsRelayPlanString(artifact["sha256"], &archive) && archive == reply.ArchiveSHA256 &&
+		windowsRelayPlanString(fields["project"], &project) && project == reply.Project &&
+		windowsRelayPlanString(fields["version"], &version) && version == reply.Version &&
+		windowsRelayPlanString(fields["volume"], &volume) && volume == reply.Volume
+}
+
+func windowsRelayPlanMatchesImages(encoded []byte, reply windowsRelayInstalledPlanResponse) bool {
+	fields, err := windowsRelayPlanJSONObject(encoded)
+	if err != nil || len(fields) != 2 {
+		return false
+	}
+	files, err := windowsRelayPlanJSONObject(fields["files"])
+	var archive, server, liveKit string
+	return err == nil && windowsRelayPlanString(fields["sha256"], &archive) && archive == reply.ArchiveSHA256 &&
+		windowsRelayPlanString(files["pawtalk-server.exe"], &server) && server == reply.ServerSHA256 &&
+		windowsRelayPlanString(files["livekit-server.exe"], &liveKit) && liveKit == reply.LiveKitSHA256
+}
+
+func verifyWindowsRelayPlanImage(path, digest string, imageSHA256 *[sha256.Size]byte, authorize func(windows.Handle) bool) error {
+	if !windowsRelayLaunchHex(digest, 2*sha256.Size) {
+		return errWindowsRelayInstalledPlan
+	}
+	if _, err := hex.Decode(imageSHA256[:], []byte(digest)); err != nil {
+		return errWindowsRelayInstalledPlan
+	}
+	image, err := openWindowsRelayVerifiedImage(path, *imageSHA256)
+	if err != nil {
+		return errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	defer image.Close()
+	if !authorize(windows.Handle(image.Fd())) {
+		return errWindowsRelayInstalledPlan
+	}
+	return nil
+}
+
+func windowsRelayPlanInstallerSecurity(handle windows.Handle) bool {
+	return windowsRelayPlanFileSecurity(handle, true)
+}
+
+func windowsRelayPlanInstallerParents(install string, parents windowsRelayLaunchDirectories) bool {
+	pinnedInstall := false
+	for _, parent := range parents {
+		if !pinnedInstall {
+			_, pinnedInstall = windowsRelayFinalLaunchPath(parent, install, true)
+		}
+		if pinnedInstall && !windowsRelayPlanInstallerSecurity(parent) {
+			return false
+		}
+	}
+	return pinnedInstall
+}
+
+func windowsRelayPlanDataOwnerSecurity(handle windows.Handle) bool {
+	return windowsRelayPlanFileSecurity(handle, false)
+}
+
+// The installer tree is publicly readable. The managed data tree instead
+// allows LocalService's normal data access, with ownership/ACL writes reserved
+// to SYSTEM and Administrators in both trees.
+func windowsRelayPlanFileSecurity(handle windows.Handle, public bool) bool {
+	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := descriptor.Owner()
+	if err != nil || owner == nil ||
+		(!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) && !owner.IsWellKnown(windows.WinLocalSystemSid)) {
+		return false
+	}
+	count := uint16(3)
+	if public {
+		count = 4
+	}
+	dacl := windowsRelayParkDACL(descriptor, count)
+	if dacl == nil {
+		return false
+	}
+	const localDataAccess = 0x001301bf
+	const readExecute = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE
+	const genericReadExecute = windows.GENERIC_READ | windows.GENERIC_EXECUTE
+	var system, admin, local, users bool
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		ace, sid := readWindowsRelayParkACE(dacl, i, 0)
+		if ace == nil {
+			ace, sid = readWindowsRelayParkACE(dacl, i, windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE)
+		}
+		if ace == nil {
+			return false
+		}
+		switch {
+		case sid.IsWellKnown(windows.WinLocalSystemSid):
+			system = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+		case sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
+			admin = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+		case sid.IsWellKnown(windows.WinLocalServiceSid):
+			local = public && (ace.Mask == readExecute || ace.Mask == genericReadExecute) || !public && ace.Mask == localDataAccess
+		case public && sid.IsWellKnown(windows.WinBuiltinUsersSid):
+			users = ace.Mask == readExecute || ace.Mask == genericReadExecute
+		default:
+			return false
+		}
+	}
+	return system && admin && local && (!public || users)
+}

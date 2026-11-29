@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import controller, native, release as recovery, runtime
+from pawtalk_manager import controller, native, relay_host_worker, release as recovery, runtime
 from pawtalk_manager.release import IMAGE
 
 
@@ -153,6 +153,82 @@ class RecoveryFloorTests(unittest.TestCase):
         self.assertRegex(result['committed']['digest'], r'^[a-f0-9]{64}$')
         self.assertEqual(recovery.read_relay_recovery_floor(self.control)['authority'], result)
         self.assertEqual(list(data.iterdir()), [])
+
+    def test_windows_relay_plan_uses_only_the_exact_installed_snapshot(self):
+        state = dict(self.state, version='0.16.1', identity='4'*64, serverManifest='fixture signed receipt')
+        manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))
+        installed = json.dumps(state).encode()
+        manager.state_file.write_bytes(installed)
+        manager.etc.mkdir(parents=True)
+        trust = {'server': {'test': 'test release key'}}
+        (manager.etc/'trust.json').write_text(json.dumps(trust), encoding='utf-8')
+        volume = manager.runtime.data(state)
+        volume.mkdir(parents=True)
+        owner = volume.with_name(volume.name+'.owner')
+        owner.write_text(self.project, encoding='ascii')
+        binary = manager.runtime.binary(state)
+        binary.parent.mkdir(parents=True)
+        files = dict.fromkeys(native.SERVER_FILES, 'd'*64)
+        for path, data in ((binary, b'Server fixture'), (binary.with_name('livekit-server.exe'), b'LiveKit fixture')):
+            path.write_bytes(data)
+            files[path.name] = hashlib.sha256(data).hexdigest()
+        binary.with_name('verified.json').write_text(json.dumps({'sha256': self.archive, 'files': files}), encoding='utf-8')
+        relay_id, generation, operation = 'c'*64, 'd'*64, 'e'*64
+        authority = {'relayId': relay_id, 'generation': generation, 'pending': None,
+                     'committed': {'revision': 1, 'operation': operation, 'digest': '6'*64}, 'genesisAvailable': True}
+        self.write_floor(schema=2, authority=authority)
+        (self.control/recovery.RELAY_PROVISIONED_FILE).write_text(json.dumps({'schema': 1, 'project': self.project}),
+                                                                encoding='utf-8')
+        request = {'schema': relay_host_worker._PLAN_SCHEMA, 'root': str(self.root.resolve()),
+                   'nonce': '7'*32, 'runtimeId': '8'*32}
+
+        def inspect(payload=request, *, suffix=b''):
+            source, output = BytesIO(), BytesIO()
+            relay_host_worker._write_frame(source, json.dumps(payload).encode())
+            source.write(suffix)
+            source.seek(0)
+            relay_host_worker._inspect_plan(source, output)
+            output.seek(0)
+            response = json.loads(relay_host_worker._read_frame(output))
+            self.assertEqual(output.read(), b'')
+            return response
+
+        with (patch.object(relay_host_worker, 'Controller', return_value=manager),
+              patch.object(controller, 'WINDOWS', True),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {self.archive: 2}}),
+              patch.object(relay_host_worker, 'verify_snapshot') as verify):
+            self.assertEqual(inspect(), {
+                **request, 'project': self.project, 'relayId': relay_id, 'generation': generation,
+                'genesis': operation, 'version': state['version'], 'volume': state['volume'],
+                'archiveSHA256': self.archive, 'serverSHA256': files[binary.name], 'livekitSHA256': files['livekit-server.exe'],
+                'installedSHA256': hashlib.sha256(installed).hexdigest(),
+            })
+            verify.assert_called_once_with({'state': state}, trust)
+            with self.assertRaisesRegex(ValueError, 'request frame'):
+                inspect(suffix=b'extra')
+            with self.assertRaisesRegex(ValueError, 'plan request'):
+                inspect(dict(request, runtimeId=request['nonce']))
+            with self.assertRaisesRegex(ValueError, 'plan request'):
+                inspect(dict(request, exe='pawtalk-server.exe'))
+            manager.journal.write_text('{}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Manager transaction'):
+                inspect()
+            manager.journal.unlink()
+            self.write_floor(schema=2, authority=dict(authority, quarantined=True))
+            with self.assertRaisesRegex(ValueError, 'quarantined'):
+                inspect()
+            self.write_floor(schema=2, authority=authority)
+            verify.side_effect = ValueError('fixture signature denied')
+            with self.assertRaisesRegex(ValueError, 'signature denied'):
+                inspect()
+            verify.side_effect = None
+            owner.write_text('pawtalk-'+'9'*12, encoding='ascii')
+            with self.assertRaisesRegex(ValueError, 'ownership mismatch'):
+                inspect()
+            owner.write_text(self.project, encoding='ascii')
+            binary.with_name('livekit-server.exe').write_bytes(b'altered media executable')
+            with self.assertRaisesRegex(ValueError, 'executable changed'):
+                inspect()
 
     def test_invalid_or_unsafe_host_record_is_denied(self):
         invalid = (

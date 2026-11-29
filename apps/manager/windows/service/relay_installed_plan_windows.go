@@ -1,0 +1,304 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/windows"
+)
+
+const windowsRelayInstalledPlanSchema = "pawtalk-windows-relay-plan-v1"
+
+var errWindowsRelayInstalledPlan = errors.New("qualified Windows Relay installed plan was rejected")
+
+type windowsRelayInstalledPlanRequest struct {
+	Schema    string `json:"schema"`
+	Nonce     string `json:"nonce"`
+	Root      string `json:"root"`
+	RuntimeID string `json:"runtimeId"`
+}
+
+type windowsRelayInstalledPlanResponse struct {
+	windowsRelayInstalledPlanRequest
+	Project, RelayID, Generation, Genesis, Version, Volume      string
+	ArchiveSHA256, ServerSHA256, LiveKitSHA256, InstalledSHA256 string
+}
+
+// Qualification describes a checked snapshot. A future launcher must verify
+// the current authority again before starting the protected Server writer.
+type windowsRelayQualifiedInstalledPlan struct {
+	root, serverImage, workDir, liveKitImage, dataDir string
+	imageSHA256, liveKitSHA256                        [sha256.Size]byte
+	binding                                           windowsRelayWorkerBinding
+	genesis, stateBinding                             string
+}
+
+func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context) (windowsRelayQualifiedInstalledPlan, error) {
+	denied := windowsRelayQualifiedInstalledPlan{}
+	root, local := windowsRelayLocalLaunchPath(owner.root)
+	if !local || !windowsRelayExistingParkRoot(root) || owner.life.Err() != nil || ctx.Err() != nil {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	if _, err := localWindowsRelaySystem(); err != nil {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	request, err := newWindowsRelayInstalledPlanRequest(root)
+	if err != nil {
+		return denied, err
+	}
+	limit, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	deactivate := context.AfterFunc(owner.life, cancel)
+	defer deactivate()
+	snapshot, err := inspectWindowsRelayPlanWorker(limit, base(), request)
+	if err != nil {
+		return denied, err
+	}
+	qualified, err := qualifyWindowsRelayInstalledPlan(root, snapshot, windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
+	if err != nil || limit.Err() != nil || owner.life.Err() != nil {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err, limit.Err(), owner.life.Err())
+	}
+	return qualified, nil
+}
+
+func newWindowsRelayInstalledPlanRequest(root string) (windowsRelayInstalledPlanRequest, error) {
+	var nonce, runtimeID [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return windowsRelayInstalledPlanRequest{}, err
+	}
+	if _, err := rand.Read(runtimeID[:]); err != nil {
+		return windowsRelayInstalledPlanRequest{}, err
+	}
+	if nonce == ([16]byte{}) || runtimeID == ([16]byte{}) || nonce == runtimeID {
+		return windowsRelayInstalledPlanRequest{}, errWindowsRelayInstalledPlan
+	}
+	return windowsRelayInstalledPlanRequest{
+		Schema: windowsRelayInstalledPlanSchema, Nonce: hex.EncodeToString(nonce[:]), Root: root,
+		RuntimeID: hex.EncodeToString(runtimeID[:]),
+	}, nil
+}
+
+func inspectWindowsRelayPlanWorker(ctx context.Context, install string, request windowsRelayInstalledPlanRequest) (windowsRelayInstalledPlanResponse, error) {
+	denied := windowsRelayInstalledPlanResponse{}
+	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	if err != nil || !strings.EqualFold(install, filepath.Join(programData, "PawTalk Server Manager")) {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	script, err := shippedWindowsRelayWorker(install)
+	if err != nil {
+		return denied, err
+	}
+	installMarker := filepath.Join(install, ".pawtalk-manager-install")
+	marker, err := readWindowsRelayPlanFile(installMarker, 64, windowsRelayPlanInstallerSecurity)
+	if err != nil || string(marker) != "pawtalk-manager-install-v1" {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	// Hold the executable/script files and their local directories through the
+	// one-shot response. The installer protects both these trees recursively.
+	for _, path := range []string{script, filepath.Join(install, "runtime", "python.exe"), filepath.Join(install, "pawtalkctl.exe")} {
+		file, parents, err := pinWindowsRelayPlanFile(path, windowsRelayPlanInstallerSecurity)
+		if err != nil {
+			return denied, err
+		}
+		defer parents.close()
+		defer file.Close()
+		if !windowsRelayPlanInstallerParents(install, parents) {
+			return denied, errWindowsRelayInstalledPlan
+		}
+	}
+	systemRoot, err := windows.GetWindowsDirectory()
+	if err != nil {
+		return denied, err
+	}
+	command := python(ctx, script, "--inspect-plan")
+	command.Dir = install
+	command.Env = []string{"SystemRoot=" + systemRoot, "WINDIR=" + systemRoot,
+		"PAWTALK_MANAGER_HOST=" + filepath.Join(install, "pawtalkctl.exe"), "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"}
+	return exchangeWindowsRelayInstalledPlan(command, request)
+}
+
+type windowsRelayPlanOutput struct{ data bytes.Buffer }
+
+func (output *windowsRelayPlanOutput) Write(data []byte) (int, error) {
+	if len(data) > 4+windowsRelayFrameLimit-output.data.Len() {
+		return 0, errWindowsRelayInstalledPlan
+	}
+	return output.data.Write(data)
+}
+
+func exchangeWindowsRelayInstalledPlan(command *exec.Cmd, request windowsRelayInstalledPlanRequest) (windowsRelayInstalledPlanResponse, error) {
+	denied := windowsRelayInstalledPlanResponse{}
+	body, err := json.Marshal(request)
+	if err != nil || len(body) > windowsRelayFrameLimit {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	var input bytes.Buffer
+	if err := writeWindowsRelayWorkerFrame(&input, body); err != nil {
+		return denied, err
+	}
+	var output windowsRelayPlanOutput
+	command.Stdin = &input
+	command.Stdout = &output
+	command.WaitDelay = time.Second
+	if err := command.Run(); err != nil {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	response, err := readWindowsRelayWorkerFrame(&output.data)
+	if err != nil || output.data.Len() != 0 {
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	return decodeWindowsRelayInstalledPlan(request, response)
+}
+
+func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, encoded []byte) (windowsRelayInstalledPlanResponse, error) {
+	denied := windowsRelayInstalledPlanResponse{}
+	if len(encoded) > windowsRelayFrameLimit {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	fields, err := windowsRelayPlanJSONObject(encoded)
+	if err != nil {
+		return denied, err
+	}
+	var reply windowsRelayInstalledPlanResponse
+	shape := []struct {
+		key string
+		to  *string
+	}{
+		{"schema", &reply.Schema}, {"nonce", &reply.Nonce}, {"root", &reply.Root}, {"runtimeId", &reply.RuntimeID},
+		{"project", &reply.Project}, {"relayId", &reply.RelayID}, {"generation", &reply.Generation}, {"genesis", &reply.Genesis},
+		{"version", &reply.Version}, {"volume", &reply.Volume}, {"archiveSHA256", &reply.ArchiveSHA256},
+		{"serverSHA256", &reply.ServerSHA256}, {"livekitSHA256", &reply.LiveKitSHA256}, {"installedSHA256", &reply.InstalledSHA256},
+	}
+	if len(fields) != len(shape) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	for _, field := range shape {
+		if !windowsRelayPlanString(fields[field.key], field.to) {
+			return denied, errWindowsRelayInstalledPlan
+		}
+	}
+	if reply.Schema != windowsRelayInstalledPlanSchema || reply.Nonce != request.Nonce || reply.RuntimeID != request.RuntimeID ||
+		!windowsRelayLaunchHex(reply.Nonce, 32) || !windowsRelayLaunchHex(reply.RuntimeID, 32) ||
+		!filepath.IsAbs(reply.Root) || !strings.EqualFold(reply.Root, filepath.Clean(reply.Root)) ||
+		!strings.EqualFold(reply.Root, request.Root) ||
+		!strings.HasPrefix(reply.Project, "pawtalk-") || !windowsRelayLaunchHex(strings.TrimPrefix(reply.Project, "pawtalk-"), 12) ||
+		!validWindowsRelayPlanVersion(reply.Version) || !validWindowsRelayPlanVolume(reply.Project, reply.Volume) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	for _, digest := range []string{reply.RelayID, reply.Generation, reply.ArchiveSHA256, reply.ServerSHA256, reply.LiveKitSHA256, reply.InstalledSHA256} {
+		if !windowsRelayLaunchHex(digest, 64) {
+			return denied, errWindowsRelayInstalledPlan
+		}
+	}
+	if reply.Genesis != "" && !windowsRelayLaunchHex(reply.Genesis, 64) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	return reply, nil
+}
+
+func validWindowsRelayPlanVersion(version string) bool {
+	if !versionPattern.MatchString(version) {
+		return false
+	}
+	_, pre, exists := strings.Cut(version, "-")
+	if !exists {
+		return true
+	}
+	for _, part := range strings.Split(pre, ".") {
+		if part == "" || (len(part) > 1 && part[0] == '0' && strings.Trim(part, "0123456789") == "") {
+			return false
+		}
+	}
+	return true
+}
+
+func validWindowsRelayPlanVolume(project, volume string) bool {
+	if volume == project {
+		return true
+	}
+	restore, present := strings.CutPrefix(volume, project+"-restore-")
+	return present && windowsRelayLaunchHex(restore, 12)
+}
+
+func windowsRelayPlanJSONObject(encoded []byte) (map[string]json.RawMessage, error) {
+	if !utf8.Valid(encoded) {
+		return nil, errWindowsRelayInstalledPlan
+	}
+	input := json.NewDecoder(bytes.NewReader(encoded))
+	if token, err := input.Token(); err != nil || token != json.Delim('{') {
+		return nil, errWindowsRelayInstalledPlan
+	}
+	fields := make(map[string]json.RawMessage)
+	for input.More() {
+		token, err := input.Token()
+		key, valid := token.(string)
+		if err != nil || !valid || fields[key] != nil {
+			return nil, errWindowsRelayInstalledPlan
+		}
+		var value json.RawMessage
+		if err := input.Decode(&value); err != nil {
+			return nil, errWindowsRelayInstalledPlan
+		}
+		fields[key] = value
+	}
+	if token, err := input.Token(); err != nil || token != json.Delim('}') {
+		return nil, errWindowsRelayInstalledPlan
+	}
+	if _, err := input.Token(); err != io.EOF {
+		return nil, errWindowsRelayInstalledPlan
+	}
+	return fields, nil
+}
+
+func windowsRelayPlanString(field json.RawMessage, destination *string) bool {
+	return len(field) > 1 && field[0] == '"' && json.Unmarshal(field, destination) == nil
+}
+
+func pinWindowsRelayPlanFile(path string, authorize func(windows.Handle) bool) (*os.File, windowsRelayLaunchDirectories, error) {
+	parents, err := pinWindowsRelayLaunchDirectories(filepath.Dir(path))
+	if err != nil {
+		return nil, nil, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		parents.close()
+		return nil, nil, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	var filesystem [16]uint16
+	kind, kindErr := windows.GetFileType(handle)
+	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact || kindErr != nil || kind != windows.FILE_TYPE_DISK ||
+		windows.GetVolumeInformationByHandle(handle, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))) != nil ||
+		windows.UTF16ToString(filesystem[:]) != "NTFS" || !authorize(handle) {
+		windows.CloseHandle(handle)
+		parents.close()
+		return nil, nil, errWindowsRelayInstalledPlan
+	}
+	return os.NewFile(uintptr(handle), path), parents, nil
+}
+
+func readWindowsRelayPlanFile(path string, limit int64, authorize func(windows.Handle) bool) ([]byte, error) {
+	file, parents, err := pinWindowsRelayPlanFile(path, authorize)
+	if err != nil {
+		return nil, err
+	}
+	defer parents.close()
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(body)) > limit {
+		return nil, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	return body, nil
+}

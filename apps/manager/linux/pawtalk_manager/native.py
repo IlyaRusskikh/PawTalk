@@ -13,7 +13,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from .config import atomic, save, source_file
 from .platforms import host, admin, protect, secure
-from .release import REPO, _read_relay_record, fetch, require_compatible_relay_server, require_relay_recovery_artifact
+from .release import (
+    REPO, _read_relay_file, _read_relay_record, fetch,
+    require_compatible_relay_server, require_relay_recovery_artifact,
+)
 
 
 SERVER_FILES={'pawtalk-server.exe','livekit-server.exe','LICENSE','THIRD_PARTY_NOTICES.md','GO-LICENSE','LIVEKIT-LICENSE','GO-DEPENDENCIES-LICENSE'}
@@ -218,30 +221,51 @@ class NativeRuntime:
             raise ValueError('Invalid Relay genesis identity or operation')
         qualification = {'schema': 1, 'project': state['project'], 'minimumProtocol': 2}
         require_relay_recovery_artifact(qualification, state, windows=True)
-        self.check_volume(state)
+        self.relay_launch_files(state, include_media=False)
         binary = self.binary(state)
-        for directory in (self.root, self.root / 'opt', binary.parent.parent, binary.parent):
-            info = directory.lstat()
-            if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError('Unsafe installed Windows Relay Server directory')
-        marker = _read_relay_record(binary.parent / 'verified.json', 16 * 1024, 'installed Windows Server marker')
-        if (marker is None or set(marker) != {'sha256', 'files'} or marker['sha256'] != state['windows']['sha256']
-                or not isinstance(marker['files'], dict) or set(marker['files']) != SERVER_FILES):
-            raise ValueError('Invalid installed Windows Relay Server marker')
-        info = binary.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            raise ValueError('Unsafe installed Windows Relay Server executable')
-        with binary.open('rb') as stream:
-            if (not os.path.samestat(info, os.fstat(stream.fileno()))
-                    or hashlib.file_digest(stream, 'sha256').hexdigest() != marker['files'][binary.name]):
-                raise ValueError('Installed Windows Relay Server executable changed')
         result = subprocess.run([str(binary), 'serve', 'relay-genesis-plan', relay_id, generation, operation],
                                 cwd=binary.parent, env=self.env(state, config), stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
         if result.returncode:
             raise RuntimeError('Windows Server Relay genesis plan failed')
         return result.stdout
+
+    def relay_launch_files(self, state, *, include_media=True):
+        binary = self.binary(state)
+        volume = self.data(state)
+        directories = (self.root, self.root/'opt', binary.parent.parent, binary.parent)
+        if include_media:
+            directories += (self.root/'var', volume.parent.parent, volume.parent, volume)
+        for directory in directories:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError('Unsafe installed Windows Relay directory')
+        if include_media:
+            owner = volume.with_name(volume.name + '.owner')
+            if _read_relay_file(owner, 64, 'Windows Relay data owner') != state['project'].encode('ascii'):
+                raise ValueError('Windows Relay data directory ownership mismatch')
+        else:
+            self.check_volume(state)
+        marker = _read_relay_record(binary.parent/'verified.json', 16 * 1024, 'installed Windows Server marker')
+        if (marker is None or set(marker) != {'sha256', 'files'} or marker['sha256'] != state['windows']['sha256']
+                or not isinstance(marker['files'], dict) or set(marker['files']) != SERVER_FILES):
+            raise ValueError('Invalid installed Windows Relay Server marker')
+        paths = (binary, binary.with_name('livekit-server.exe')) if include_media else (binary,)
+        result = {}
+        for path in paths:
+            expected = marker['files'][path.name]
+            if not isinstance(expected, str) or not re.fullmatch(r'[a-f0-9]{64}', expected):
+                raise ValueError('Invalid installed Windows Relay executable digest')
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 512 * 1024 * 1024
+                    or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Unsafe installed Windows Relay Server executable')
+            with path.open('rb') as stream:
+                if (not os.path.samestat(info, os.fstat(stream.fileno()))
+                        or hashlib.file_digest(stream, 'sha256').hexdigest() != expected):
+                    raise ValueError('Installed Windows Relay Server executable changed')
+            result[path.name] = expected
+        return result
 
     def migration_command(self,state,config,*args,archive=None):
         self.check_volume(state)
