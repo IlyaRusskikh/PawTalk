@@ -626,8 +626,9 @@ class DMTransactionalState {
   delivery(bindCrypto) {
     return Object.freeze({
       transaction: callback => this.transaction(tx => {
-        const { decryptMessage, encryptReceipt, decryptReceipt } = bindCrypto(tx);
-        return callback(Object.freeze({ ...tx, decryptMessage, encryptReceipt, decryptReceipt }));
+        const { encryptMessage, decryptMessage, encryptReceipt, decryptReceipt } = bindCrypto(tx);
+        return callback(Object.freeze({ ...tx, decryptMessage, encryptReceipt, decryptReceipt,
+          ...(typeof encryptMessage === 'function' && { encryptMessage }) }));
       }),
     });
   }

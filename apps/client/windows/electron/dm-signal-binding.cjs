@@ -334,7 +334,13 @@ function createDMSignalBinding({ api, local, peer }) {
         if ((await sessions.getSession(remoteAddress))?.hasCurrentState()) throw new Error('Active Signal session already exists');
         await api.processPreKeyBundle(bundle, remoteAddress, localAddress, sessions, identity);
       },
-      encryptMessage: (address, plaintext) => encrypt(address, plaintext, true),
+      async encryptMessage(address, plaintext, { requireWhisper = false } = {}) {
+        const wire = await encrypt(address, plaintext, true);
+        if (requireWhisper && wire[0] !== api.CiphertextMessageType.Whisper) {
+          throw new Error('DM text requires an established Signal session');
+        }
+        return wire;
+      },
       decryptMessage: (address, wire) => decrypt(address, wire, false),
       encryptReceipt: (address, plaintext) => encrypt(address, plaintext, false),
       decryptReceipt: (address, wire) => decrypt(address, wire, true),

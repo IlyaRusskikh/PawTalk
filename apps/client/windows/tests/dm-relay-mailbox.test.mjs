@@ -13,8 +13,9 @@ const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
 const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
-const { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
+const { submitStagedRelayDMText, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
+const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
 const { stageFirstContactResolution } = require('../electron/friends-first-contact-resolution-send.cjs');
@@ -713,6 +714,96 @@ test('response transport retries the exact packet and fences handoff against a l
   assert.deepEqual(protectedHandoffs, [true, true]);
   assert.equal(submissions, 2);
   assert.equal(encrypted, 1);
+});
+
+test('ordinary DM submission reuses the staged bytes and fences the network handoff against a committed block', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 60_000;
+  const outgoing = { senderProfileId: local.profileId, senderDeviceId: local.deviceId,
+    recipientProfileId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId: hexId('c') };
+  const otherOutgoing = { ...outgoing, envelopeId: hexId('e') };
+  let submissions = 0;
+  let pairs;
+  const relay = await fixture(t, async (input, response, reply) => {
+    assert.deepEqual(input, { op: 'submit', recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
+      envelopeId: outgoing.envelopeId, expiresAtMs, ciphertext: bytes.toString('base64') });
+    assert.equal((await pairs.readPair(local.profileId, peer.profileId)).pair.blocked, false);
+    if (++submissions === 1) response.destroy();
+    else reply(response, 200, { sequence: '18' });
+    return true;
+  }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
+  const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
+  const seed = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId);
+  const { storage } = seed;
+  pairs = seed.pairs;
+  const pending = await pairs.readPair(local.profileId, peer.profileId);
+  const transition = applyFriendshipEvent({ localProfileId: local.profileId, peerProfileId: peer.profileId,
+    previous: pending.pair, nowMs, maximumRequests: 8,
+    event: { kind: 'accept', actorProfileId: local.profileId, requestId, requestDigest: seed.request.requestDigest } });
+  assert.equal(transition.decision, 'friends');
+  assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, pending, { ...pending, pair: transition.nextState }), true);
+  let encrypted = 0;
+  const delivery = storage.delivery(() => ({
+    encryptMessage(target, plaintext, options) {
+      encrypted++;
+      assert.deepEqual(target, target.envelopeId === outgoing.envelopeId ? outgoing : otherOutgoing);
+      assert.equal(JSON.parse(plaintext.toString()).text, 'Synthetic ordinary DM');
+      assert.equal(options.requireWhisper, true);
+      return bytes;
+    },
+  }));
+  const stage = { storage: delivery, address: outgoing, messageId: hexId('d'), text: 'Synthetic ordinary DM',
+    expiresAtMs, requireCurrent: () => true, now: () => nowMs };
+  assert.equal((await stageOutgoingDMText(stage)).status, 'staged');
+  assert.equal((await stageOutgoingDMText(stage)).status, 'already-staged');
+  assert.equal((await stageOutgoingDMText({ ...stage, address: otherOutgoing, messageId: hexId('f') })).status, 'staged');
+  const payload = { recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
+    envelopeId: outgoing.envelopeId, expiresAtMs, ciphertext: bytes };
+  for (const guard of ['invalid', [], { beforeSend() {}, unrecognized: true }, { beforeSend() {}, withSend() {} }]) {
+    await assert.rejects(mailbox.submit(payload, guard), invalid);
+  }
+
+  const transactionScope = new AsyncLocalStorage();
+  const transaction = storage.transaction.bind(storage);
+  t.mock.method(storage, 'transaction', callback => transaction(tx => transactionScope.run(tx, () => callback(tx))));
+  const protectedHandoffs = [];
+  const request = https.request;
+  t.mock.method(https, 'request', function (url, options, callback) {
+    if (options?.headers?.Authorization) protectedHandoffs.push(Boolean(transactionScope.getStore()));
+    return request.call(this, url, options, callback);
+  });
+  const submit = (connection, withCurrent = callback => callback(), address = outgoing) => submitStagedRelayDMText({
+    storage, mailbox: connection, address, withCurrent, requireCurrent: () => true, now: () => nowMs,
+  });
+  assert.deepEqual(await submit(mailbox), { status: 'retry' });
+  const reconnected = await relay.open({ origin: route.origin });
+  assert.deepEqual(await submit(reconnected), { status: 'relay-accepted', sequence: '18' });
+  let receiptChecks = 0;
+  assert.deepEqual(await submit(reconnected, async callback => {
+    if (++receiptChecks === 2) await storage.transaction(tx => tx.markDelivered(otherOutgoing, digest));
+    return callback();
+  }, otherOutgoing), { status: 'delivered' });
+  assert.equal(receiptChecks, 2);
+  let inspections = 0;
+  assert.deepEqual(await submit(reconnected, async callback => {
+    if (++inspections === 2) {
+      const current = await pairs.readPair(local.profileId, peer.profileId);
+      const blocked = applyFriendshipEvent({ localProfileId: local.profileId, peerProfileId: peer.profileId,
+        previous: current.pair, nowMs, maximumRequests: 8,
+        event: { kind: 'block', actorProfileId: local.profileId, expectedRevision: current.pair.revision } });
+      assert.equal(blocked.decision, 'blocked');
+      assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, current, { ...current, pair: blocked.nextState }), true);
+    }
+    return callback();
+  }), { status: 'authority-expired' });
+  assert.equal(inspections, 2);
+  assert.deepEqual(protectedHandoffs, [true, true]);
+  assert.equal(encrypted, 2);
+  assert.equal(submissions, 2);
 });
 
 test('an authenticated receive mailbox exports only its own pinned route', async t => {

@@ -51,6 +51,7 @@ function fixture() {
   let ecInMessage = 5;
   let parseFailure;
   let decryptFailure;
+  let encryptedType = 2;
   const api = {
     ProtocolAddress: { new: (name, id) => ({ name: () => name, deviceId: () => id }) },
     PrivateKey: Record, PublicKey: Record, SessionRecord: Record, PreKeyBundle: class {},
@@ -65,9 +66,10 @@ function fixture() {
       return { preKeyId: () => ecInMessage };
     } },
     async processPreKeyBundle() { traces.push('prepare'); },
-    async signalEncrypt() {
+    async signalEncrypt(_, destination, __, sessions) {
       traces.push('encrypt');
-      return { type: () => 2, serialize: () => Buffer.from([9]) };
+      if (encryptedType === 3) await sessions.saveSession(destination, new Record(10));
+      return { type: () => encryptedType, serialize: () => Buffer.from([9]) };
     },
     async signalDecryptPreKey(_, source, __, sessions, identities, ec, signed, kyber) {
       traces.push('decrypt');
@@ -97,6 +99,7 @@ function fixture() {
     setSigned(id) { signedInMessage = id; },
     setParseFailure(error) { parseFailure = error; },
     setDecryptFailure(error) { decryptFailure = error; },
+    setEncryptedType(value) { encryptedType = value; },
     bundle(overrides = {}) {
       return Object.assign(new api.PreKeyBundle(), {
         deviceId: () => 1, identityKey: () => remotePublicKey, preKeyId: () => 5,
@@ -167,6 +170,20 @@ test('dispatch binds both Friends devices and the message direction before invok
   assert.deepEqual(f.traces, []);
   assert.deepEqual(await f.database.transaction(tx => f.bind(tx).encryptReceipt(address, plaintext)),
     Buffer.from([2, 9]));
+});
+
+test('outgoing ordinary text refuses PreKey output and rolls back any ratchet write', async () => {
+  const f = fixture();
+  const sendAddress = { senderProfileId: local.profileId, senderDeviceId: local.deviceId,
+    recipientProfileId: remote.profileId, recipientDeviceId: remote.deviceId };
+  f.setEncryptedType(3);
+  await assert.rejects(f.database.delivery(f.bind).transaction(tx =>
+    tx.encryptMessage(sendAddress, plaintext, { requireWhisper: true })), /requires an established Signal session/);
+  assert.equal(f.state().size, 0);
+  assert.deepEqual(await f.database.transaction(tx => f.bind(tx).encryptMessage(sendAddress, plaintext)), wire);
+  f.setEncryptedType(2);
+  assert.deepEqual(await f.database.delivery(f.bind).transaction(tx =>
+    tx.encryptMessage(sendAddress, plaintext, { requireWhisper: true })), Buffer.of(2, 9));
 });
 
 test('EC/PQ consumption rolls back together and successful consumption prevents key ID reuse', async () => {

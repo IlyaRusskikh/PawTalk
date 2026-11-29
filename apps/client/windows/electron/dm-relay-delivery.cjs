@@ -3,8 +3,62 @@
 const { createHash } = require('node:crypto');
 const { requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
+const { readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
 
 const activeInboxPages = new WeakSet();
+
+class OutgoingAuthorityLost extends Error {}
+class OutgoingAlreadyDelivered extends Error {}
+
+// Main obtains a current route lease first. The protected store owns the
+// relationship check, including at the synchronous HTTPS handoff.
+async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, signal, now = Date.now }) {
+  const target = copyDMAddress(address);
+  if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function') {
+    throw new TypeError('Trusted DM send authority is required');
+  }
+  let lastObserved = 0;
+  function liveTime() {
+    signal?.throwIfAborted();
+    const at = now();
+    if (!Number.isSafeInteger(at) || at <= 0 || at < lastObserved || requireCurrent() !== true) {
+      throw new OutgoingAuthorityLost();
+    }
+    lastObserved = at;
+    return at;
+  }
+  const readPrepared = tx => readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
+  try {
+    requireDirectMailbox(mailbox, target.senderProfileId, target.senderDeviceId, 'send');
+    const prepared = await withCurrent(() => storage.transaction(readPrepared));
+    if (!prepared) return { status: 'unavailable' };
+    if (liveTime() >= prepared.expiresAtMs) return { status: 'unavailable' };
+    if (prepared.receiptDigest !== null) return { status: 'delivered' };
+    const ciphertext = Buffer.from(prepared.ciphertext);
+    const sequence = await mailbox.submit({
+      recipientId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
+      envelopeId: target.envelopeId, expiresAtMs: prepared.expiresAtMs, ciphertext,
+    }, { signal, async withSend(start) {
+      const handedOff = await withCurrent(() => storage.transaction(async tx => {
+        const current = await readPrepared(tx);
+        if (!current || current.expiresAtMs !== prepared.expiresAtMs ||
+            !current.ciphertext.equals(ciphertext) || liveTime() >= current.expiresAtMs) return false;
+        if (current.receiptDigest !== null) throw new OutgoingAlreadyDelivered();
+        start();
+        return true;
+      }));
+      if (handedOff !== true) throw new OutgoingAuthorityLost();
+    } });
+    return { status: 'relay-accepted', sequence };
+  } catch (error) {
+    if (error instanceof OutgoingAlreadyDelivered) return { status: 'delivered' };
+    if (error instanceof OutgoingAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED') {
+      return { status: 'authority-expired' };
+    }
+    if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' && !signal?.aborted) return { status: 'retry' };
+    throw error;
+  }
+}
 
 function fetchAddress(address, reverse = false) {
   return reverse
@@ -168,4 +222,4 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
   return summary;
 }
 
-module.exports = { receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage };
+module.exports = { submitStagedRelayDMText, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage };
