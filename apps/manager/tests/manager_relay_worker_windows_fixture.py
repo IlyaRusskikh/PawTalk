@@ -1,0 +1,114 @@
+"""Synthetic native Windows counterpart for the isolated Go/Python bridge test."""
+
+import errno
+import json
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
+
+from pawtalk_manager import config, controller, relay_host_worker, release
+
+_PROJECT = 'pawtalk-012345abcdef'
+_RELAY = 'a' * 64
+_GENERATION = 'b' * 64
+_ARTIFACT = 'c' * 64
+_FIRST = dict(revision=1, operation='d' * 64, digest='e' * 64)
+_NEXT = dict(revision=2, operation='f' * 64, digest='0' * 64)
+
+
+def worker(root, manager, server):
+    # Only this fixture trusts its synthetic installed package and temp root.
+    config.secure = lambda _path: None
+    controller.admin = lambda: True
+    release.RELAY_RECOVERY_ARTIFACTS = {'compose': {}, 'windows': {_ARTIFACT: 2}}
+    instance = controller.Controller(root, runtime=object())
+    if not instance.state_file.exists():
+        instance.directory.mkdir(parents=True, exist_ok=True)
+        installed = dict(project=_PROJECT, windows={'sha256': _ARTIFACT})
+        config.save(instance.state_file, installed)
+        with config.lock(instance.relay_recovery.lock_file, timeout=3):
+            instance.relay_recovery._provision_locked(
+                installed, _GENERATION, 2, _FIRST, allow_genesis=True, relay_id=_RELAY)
+    live = relay_host_worker._process_liveness(relay_host_worker._windows_kernel(), int(manager), int(server))
+    try:
+        relay_host_worker._serve(instance, sys.stdin.buffer, sys.stdout.buffer, live)
+    except (OSError, ValueError):
+        return 1
+    return 0
+
+
+def _open_peer(name):
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return open(name, 'r+b')
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def server():
+    incoming = sys.stdin.buffer
+    name = relay_host_worker._read_frame(incoming).decode()
+    if not name.startswith(r'\\.\pipe\PawTalk.Relay.Host.'):
+        raise ValueError('Not a fixture Relay pipe')
+    initial = relay_host_worker._read_frame(incoming)
+    secret, binding = initial[:32], json.loads(initial[32:])
+
+    def call(operation, domain, *, valid=True, runtime_id=None, **fields):
+        now = time.time_ns() // 1_000_000
+        request_binding = binding if runtime_id is None else dict(binding, runtimeId=runtime_id)
+        request = dict(request_binding, **fields, nonce='8' * 64, issuedAtMs=now, expiresAtMs=now + 4000)
+        if operation == 'transition':
+            first, second = fields['predecessor'], fields['successor']
+            body = (fields['action'], str(first['revision']), first['operation'], first['digest'],
+                    str(second['revision']), second['operation'], second['digest'])
+        else:
+            head = fields['head']
+            body = (str(head['revision']), head['operation'], head['digest'])
+        scope = controller._relay_host_binding_scope(request_binding, 'fixture')
+        mac_fields = (*scope, request['nonce'], *body, str(now), str(now + 4000))
+        request['mac'] = controller._relay_host_mac(secret, f'pawtalk-relay-host-{domain}-request-v1', mac_fields)
+        with _open_peer(name) as channel:
+            relay_host_worker._write_frame(channel, json.dumps({'operation': operation, 'request': request}).encode())
+            try:
+                answer = relay_host_worker._read_frame(channel)
+            except OSError as error:
+                # The Windows CRT maps ERROR_PIPE_NOT_CONNECTED to EINVAL.
+                if valid or error.errno not in (errno.EINVAL, errno.EPIPE, errno.ECONNRESET):
+                    raise
+                answer = None
+        if not valid:
+            if answer is not None:
+                raise ValueError('Rejected authority request produced a response')
+            return
+        expected = controller._relay_host_mac(secret, f'pawtalk-relay-host-{domain}-response-v1', mac_fields)
+        if answer is None or json.loads(answer) != {'mac': expected}:
+            raise ValueError(f'Expected authenticated {operation} response')
+
+    call('observe', 'observation', head=_FIRST, valid=False)
+    call('genesis', 'genesis', head=_FIRST)
+    call('observe', 'observation', head=_FIRST)
+    call('transition', 'transition', action='prepare', predecessor=_FIRST, successor=_NEXT)
+    call('observe', 'observation', head=_FIRST, valid=False)
+    call('transition', 'transition', action='finalize', predecessor=_FIRST, successor=_NEXT)
+    call('observe', 'observation', head=_FIRST, valid=False)
+    call('observe', 'observation', head=_NEXT, runtime_id='9' * 32, valid=False)
+    call('observe', 'observation', head=_NEXT)
+    return 0
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'worker':
+        raise SystemExit(worker(*sys.argv[2:]))
+    if sys.argv[1:] == ['server']:
+        raise SystemExit(server())
+    if len(sys.argv) == 3 and sys.argv[1] == 'lease':
+        config.secure = lambda _path: None
+        directory = Path(sys.argv[2]) / 'var/lib/pawtalk-manager'
+        with config.lock(directory / 'relay-supervisor.lock', timeout=0):
+            raise SystemExit(0)
+    raise SystemExit(1)

@@ -96,6 +96,8 @@ The Windows host transport uses a local named pipe and the existing bounded auth
 
 The Windows launch helper creates the verified child suspended and uses an explicit handle list for the bootstrap pipe and the limited Manager process handle. The bootstrap travels separately from the ordinary Server shutdown stream. The native fixture joins the Manager launcher to the Server bootstrap reader and checks the process and initial thread descriptors. Installed SCM service configuration, privileged token policy for later threads, and the durable authority handler must be verified before enabling this path.
 
+The Windows authority bridge reuses the Manager controller's durable checkpoint operations. It runs a private worker from the protected Windows installer bootstrap and sends the launch scope through a bounded local pipe. Supervision waits for the worker to exit before returning, so a replacement can acquire the same host lock. The shared Manager archive retains its existing member list for compatibility with installed updaters. The Windows fixture verifies the durable bridge with test artifact qualification. An installed, qualified launcher still has to activate it.
+
 The Windows Client has main-process storage for the last verified roster checkpoint, scoped to the local Friends profile and pinned remote root. It serializes updates and preserves quarantine following an observed fork. A native two-process fixture using protected credentials verified quarantine on reopen and rejection of corrupt data. Verification of the roster, freshness and whole-device rollback remains outside this storage layer.
 
 ### Relay authority checkpoints and Friends navigation

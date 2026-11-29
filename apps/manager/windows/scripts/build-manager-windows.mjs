@@ -46,7 +46,7 @@ if(!bytes||createHash('sha256').update(bytes).digest('hex')!==expected){
 }
 run('tar.exe',['-xf',archive,'-C',path.join(stage,'runtime')]);
 if(tuiOnly)await rm(path.join(stage,'runtime','pythonw.exe'),{force:true});
-await stageManagerSource(root,path.join(stage,'bootstrap'));
+await stageManagerSource(root,path.join(stage,'bootstrap'),{windowsBootstrap:true});
 for(const file of ['LICENSE','THIRD_PARTY_NOTICES.md'])await cp(path.join(root,file),path.join(stage,file));
 if(nativeGo){
  const goRoot=execFileSync(go,['env','GOROOT'],{encoding:'utf8',windowsHide:true}).trim();

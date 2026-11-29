@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"time"
 	"unsafe"
 
@@ -28,6 +29,7 @@ type windowsRelayHostPipe struct {
 	pipe    windows.Handle
 	process windows.Handle
 	pid     uint32
+	root    string
 }
 
 // The privileged service must supply the handle to the exact verified Server
@@ -38,6 +40,10 @@ type windowsRelayHostPipe struct {
 // The launch token must keep subsequent thread objects equivalently isolated.
 // This check covers only the process object; serverProcess needs READ_CONTROL.
 func newWindowsRelayHostPipe(root string, serverProcess windows.Handle) (*windowsRelayHostPipe, error) {
+	if !filepath.IsAbs(root) {
+		return nil, errWindowsRelayPeer
+	}
+	root = filepath.Clean(root)
 	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return nil, errWindowsRelayPeer
@@ -65,7 +71,12 @@ func newWindowsRelayHostPipe(root string, serverProcess windows.Handle) (*window
 	if err != nil {
 		return nil, err
 	}
-	return bindWindowsRelayHostPipe(serverProcess, descriptor)
+	endpoint, err := bindWindowsRelayHostPipe(serverProcess, descriptor)
+	if err != nil {
+		return nil, err
+	}
+	endpoint.root = root
+	return endpoint, nil
 }
 
 func windowsRelayProcessSecurityMatches(descriptor *windows.SECURITY_DESCRIPTOR, system *windows.SID) bool {

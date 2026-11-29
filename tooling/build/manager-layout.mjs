@@ -14,8 +14,14 @@ export const managerSourceFiles = {
   'THIRD_PARTY_NOTICES.md': 'THIRD_PARTY_NOTICES.md',
 };
 
-export async function stageManagerSource(root, destination) {
-  for (const [installed, source] of Object.entries(managerSourceFiles)) {
+const windowsBootstrapFiles = {
+  ...managerSourceFiles,
+  'manager/pawtalk_manager/relay_host_worker.py': 'apps/manager/linux/pawtalk_manager/relay_host_worker.py',
+};
+
+export async function stageManagerSource(root, destination, { windowsBootstrap = false } = {}) {
+  const files = windowsBootstrap ? windowsBootstrapFiles : managerSourceFiles;
+  for (const [installed, source] of Object.entries(files)) {
     const output = path.join(destination, installed);
     await mkdir(path.dirname(output), { recursive: true });
     await cp(path.join(root, source), output);

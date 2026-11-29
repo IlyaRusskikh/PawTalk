@@ -223,7 +223,7 @@ def _recv_relay_socket_frame_bytes(connection, length, deadline):
         if not chunk:
             raise ValueError('Incomplete Relay host socket frame')
         data.extend(chunk)
-    return data
+    return bytes(data)
 
 
 def _unique_relay_socket_json_object(pairs):
@@ -245,6 +245,12 @@ def _read_relay_socket_request(connection, deadline):
     connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
     if connection.recv(1):
         raise ValueError('Trailing Relay host socket bytes')
+    return data
+
+
+def _decode_relay_host_request(data):
+    if not isinstance(data, bytes) or not 1 <= len(data) <= _RELAY_HOST_SOCKET_LIMIT:
+        raise ValueError('Invalid Relay host frame length')
     envelope = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
                           parse_constant=_reject_relay_socket_json_constant)
     if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
@@ -747,28 +753,36 @@ class RelayRecoveryAuthority:
                 or authority['pending'] is not None or authority.get('genesisAvailable') is True):
             raise ValueError('Relay reset worker head is not committed and clean')
 
+    def handle_runtime_request(self, data, binding, secret, deadline, require_live=None):
+        """Dispatch one bounded request after the transport has checked its caller."""
+        operation, request = _decode_relay_host_request(data)
+        if require_live is not None:
+            require_live()
+        handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
+                   'genesis': self.authorize_genesis_runtime, 'reset': self.reset_runtime}[operation]
+        _remaining_relay_host_window(deadline, 'host exchange')
+        options = {} if require_live is None else {'_require_live': require_live}
+        response = handler(binding, request, secret, time.time_ns() // 1_000_000,
+                           _connection_deadline=deadline, **options)
+        data = json.dumps(response, separators=(',', ':')).encode('utf-8')
+        if require_live is not None:
+            require_live()
+        return data
+
     def serve_runtime_connection(self, connection, binding, secret, expected_peer, *, _process=None):
         """Own and close one accepted Linux Unix stream; denial writes no frame."""
         deadline = monotonic() + 5
         with connection:
             try:
                 _require_relay_socket_peer(connection, expected_peer)
-                options = {'_connection_deadline': deadline}
+                require_live = None
                 if _process is not None:
                     if expected_peer != _process.peer:
                         raise ValueError('Relay host socket peer is not the tracked process')
                     _process.require_live()
-                    options['_require_live'] = _process.require_live
-                operation, request = _read_relay_socket_request(connection, deadline)
-                if _process is not None:
-                    _process.require_live()
-                handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
-                           'genesis': self.authorize_genesis_runtime, 'reset': self.reset_runtime}[operation]
-                _remaining_relay_host_window(deadline, 'host exchange')
-                response = handler(binding, request, secret, time.time_ns() // 1_000_000, **options)
-                data = json.dumps(response, separators=(',', ':')).encode('utf-8')
-                if _process is not None:
-                    _process.require_live()
+                    require_live = _process.require_live
+                request = _read_relay_socket_request(connection, deadline)
+                data = self.handle_runtime_request(request, binding, secret, deadline, require_live)
                 connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
                 connection.sendall(len(data).to_bytes(4, 'big') + data)
             except (OSError, ValueError, RecursionError):
