@@ -788,13 +788,14 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start(messaging, attachmentFiles) {
+  function start(messaging, attachmentFiles, onTimelineChanged) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
       mayRead: () => foreground,
       now: () => now,
       onBadgeChanged,
+      onTimelineChanged,
       messaging,
       attachmentFiles,
     });
@@ -2355,6 +2356,58 @@ test('foreground outbox resumes the same writer, wakes after staging, and drains
   await stopped.promise;
   await invalidated;
   assert.deepEqual(events, ['route stopped', 'closed']);
+});
+
+test('interactive action binds the visible conversation and revokes a delayed target resolution', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t, undefined, undefined, { readConversationTimeline: async () => ({ items: [], nextCursor: null }) });
+  const peer = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(peer, 40);
+  await setup.setFriend(other, 50);
+  const timelineChanged = t.mock.fn();
+  const target = { targetDeviceIds: [id('3')], expiresAtMs: 110_000 };
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(release.resolve);
+  let hold = false;
+  const stageAction = t.mock.fn(async request => {
+    assert.equal(request.requireCurrent(), true);
+    return { status: 'staged', historyChanged: true, privateField: 'must not reach IPC' };
+  });
+  const service = setup.start({ interactiveHistoryLimits: { maxEventBytes: 2048, maxEvents: 32, maxJournalBytes: 8192 },
+    interactiveOutbox: {
+      pageLimit: 3, getDeviceId: () => id('4'), resolveRoute: () => null,
+      openOutbox: () => ({ stageAction, list: async () => ({ items: [], nextCursor: null }), readPrepared: () => null }),
+      async resolveActionTargets(options) {
+        assert.deepEqual([options.profileId, options.peerId, options.pairRevision], [profileId, peer.id, 1]);
+        if (!hold) return target;
+        started.resolve();
+        await release.promise;
+        assert.equal(options.requireCurrent(), false);
+        return target;
+      },
+    } }, undefined, timelineChanged);
+  const opened = await service.conversation({ peerId: peer.id });
+  assert.equal(opened.canInteract, true);
+  const input = { peerId: peer.id, token: opened.deliveryToken, messageId, direction: 'incoming',
+    action: { kind: 'vote', choiceId: 'option-' + id('b') } };
+  assert.deepEqual(await service.actOnInteractiveMessage({ ...input, peerId: other.id }), { status: 'invalid-request' });
+  assert.deepEqual(await service.actOnInteractiveMessage({ ...input, action: { ...input.action, envelopeId: id('5') } }), { status: 'invalid-request' });
+  assert.deepEqual(await service.actOnInteractiveMessage(input), { status: 'queued' });
+  const { requireCurrent, ...bound } = stageAction.mock.calls[0].arguments[0];
+  const { token, ...data } = input;
+  assert.deepEqual(bound, { ...data, ...target, expectedPairRevision: 1 });
+  await nextTurn();
+  assert.equal(timelineChanged.mock.callCount(), 1);
+  hold = true;
+  const delayed = service.actOnInteractiveMessage(input);
+  await started.promise;
+  assert.deepEqual(await service.actOnInteractiveMessage(input), { status: 'busy' });
+  assert.equal((await service.conversation({ peerId: other.id })).status, 'ready');
+  release.resolve();
+  assert.deepEqual(await delayed, { status: 'locked' });
+  assert.equal(requireCurrent(), false);
+  assert.equal(stageAction.mock.callCount(), 1);
 });
 
 test('foreground interactive outbox resumes its protected lane and relinquishes it before store close', { timeout: 5000 }, async t => {

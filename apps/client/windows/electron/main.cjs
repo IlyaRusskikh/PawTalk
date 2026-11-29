@@ -146,6 +146,11 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     confirm();
     return confirm;
   }
+  function publishFriendsActivity() {
+    try {
+      if (!contents.isDestroyed()) contents.send('friends-directory-changed');
+    } catch { /* Navigation or shutdown can replace the renderer. */ }
+  }
   const badges = createFriendsBadgeMonitor({
     mayRead,
     readSnapshot: canRead => history.readBadgeSnapshot(canRead),
@@ -156,11 +161,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         if (!contents.isDestroyed()) contents.send('friends-badges-changed', counts);
       } catch { /* Navigation or shutdown can replace the renderer. */ }
     },
-    onActivityChanged() {
-      try {
-        if (!contents.isDestroyed()) contents.send('friends-directory-changed');
-      } catch { /* Navigation or shutdown can replace the renderer. */ }
-    },
+    onActivityChanged: publishFriendsActivity,
   });
   const history = createFriendsHistoryService({
     readIdentity: () => identity.get(),
@@ -168,6 +169,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     initializeStore: profileId => openStore(profileId, true),
     mayRead,
     onBadgeChanged: badges.refresh,
+    onTimelineChanged: publishFriendsActivity,
     messaging,
     attachmentFiles: {
       directory: profileId => path.join(messengerRoot, profileId, 'media'),
@@ -558,6 +560,7 @@ module.exports = Object.freeze({
       : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
     if (interactiveOutbox !== undefined && (!interactiveHistoryLimits ||
         ['getDeviceId', 'openOutbox', 'resolveRoute'].some(method => typeof interactiveOutbox?.[method] !== 'function') ||
+        (interactiveOutbox.resolveActionTargets !== undefined && typeof interactiveOutbox.resolveActionTargets !== 'function') ||
         !Number.isSafeInteger(interactiveOutbox.pageLimit) || interactiveOutbox.pageLimit <= 0)) {
       throw new Error('Development Friends interactive outbox cannot be configured');
     }
@@ -600,6 +603,9 @@ module.exports = Object.freeze({
       ...(interactiveOutbox && { interactiveOutbox: Object.freeze({
         getDeviceId: interactiveOutbox.getDeviceId.bind(interactiveOutbox), openOutbox: interactiveOutbox.openOutbox.bind(interactiveOutbox),
         resolveRoute: interactiveOutbox.resolveRoute.bind(interactiveOutbox), pageLimit: interactiveOutbox.pageLimit,
+        ...(interactiveOutbox.resolveActionTargets && {
+          resolveActionTargets: interactiveOutbox.resolveActionTargets.bind(interactiveOutbox),
+        }),
       }) }),
       ...(fileOutbox && { fileOutbox: Object.freeze({ authorizeLocal: fileOutbox.authorizeLocal.bind(fileOutbox),
         ...(fileOutbox.resolveTargets && { getDeviceId: fileOutbox.getDeviceId.bind(fileOutbox),

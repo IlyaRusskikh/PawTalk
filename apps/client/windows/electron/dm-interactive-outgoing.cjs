@@ -1,10 +1,11 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope } = require('./dm-interactive-envelope.cjs');
 const { checkDMInteractiveObject, hasDMInteractiveWriterFork } = require('./dm-interactive-receive.cjs');
-const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject } = require('./friends-interactive-history.cjs');
+const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject,
+  resolveFriendsInteractiveAction } = require('./friends-interactive-history.cjs');
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
@@ -20,6 +21,19 @@ const positive = number => Number.isSafeInteger(number) && number > 0;
 const invalid = () => Object.assign(new Error('Invalid protected Friends interactive outbox'), { code: 'DM_INTERACTIVE_OUTBOX_INVALID' });
 const digest = value => createHash('sha256').update(value).digest('hex');
 const queueEntry = address => address.recipientProfileId + address.recipientDeviceId + address.envelopeId;
+const exact = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const actionId = (value, kind) => typeof value === 'string' && value.startsWith(`${kind}-`) && isId(value.slice(kind.length + 1));
+
+function copyAction(action) {
+  if (action?.kind === 'vote' && exact(action, ['kind', 'choiceId']) &&
+      (action.choiceId === null || actionId(action.choiceId, 'option'))) return { kind: 'vote', choiceId: action.choiceId };
+  if (action?.kind === 'mark' && exact(action, ['kind', 'itemId', 'checked']) &&
+      actionId(action.itemId, 'item') && typeof action.checked === 'boolean') {
+    return { kind: 'mark', itemId: action.itemId, checked: action.checked };
+  }
+  throw invalid();
+}
 
 class OutgoingUnavailable extends Error {}
 
@@ -72,14 +86,21 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     return address;
   }
 
-  function clock() {
+  function clock(additionalCurrent = requireCurrent) {
     let observed = 0;
     return (deadline = Infinity) => {
       const time = now();
-      if (!positive(time) || time < observed || time >= deadline || requireCurrent() !== true) throw new OutgoingUnavailable();
+      if (!positive(time) || time < observed || time >= deadline || requireCurrent() !== true ||
+          (additionalCurrent !== requireCurrent && additionalCurrent() !== true)) throw new OutgoingUnavailable();
       observed = time;
       return time;
     };
+  }
+
+  async function readWriterHead(tx, scope, authorization) {
+    const head = await readRecord(tx, writers, `${profileId}.${scope.peerId}.${scope.objectId}.${deviceId}.${authorization}`);
+    if (head !== null && (!positive(head.sequence) || !isId(head.eventId))) throw invalid();
+    return head;
   }
 
   async function pairRevision(tx, address, time) {
@@ -147,7 +168,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       const before = await journal.read(tx, scope);
       if (before?.status === 'history-conflict' || before?.status === 'capacity-incomplete' ||
           before?.status === 'closed' || before?.status === 'closing-pending') throw new OutgoingUnavailable();
-      const head = await readRecord(tx, writers, writerKey);
+      const head = await readWriterHead(tx, scope, authorization.originAuthorization);
       if (body.writerSequence !== (head?.sequence ?? 0) + 1 || body.previousWriterEventId !== (head?.eventId ?? null)) {
         throw new OutgoingUnavailable();
       }
@@ -170,12 +191,59 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     return !known;
   }
 
+  async function stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check, action = false }) {
+    const { allowDefinitionV2, ...authorization } = target;
+    const requiresDefinitionV2 = action || Object.hasOwn(bodyInput ?? {}, 'definition');
+    if (requiresDefinitionV2 && !allowDefinitionV2) throw new OutgoingUnavailable();
+    const bindings = { ...authorization, maxPayloadBytes };
+    const plaintext = encodeDMInteractiveEnvelope(address, bodyInput, bindings);
+    try {
+      const body = decodeDMInteractiveEnvelope(address, plaintext, bindings);
+      const scope = { profileId, peerId: address.recipientProfileId, objectId: body.objectId,
+        rootMessageId: body.rootMessageId, rootEventId: body.rootEventId, authorProfileId: body.authorProfileId };
+      await admitFriendsInteractiveDefinition(tx, scope, body, () => journal.read(tx, scope));
+      const resolve = query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read);
+      const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event, resolveObject: resolve, check: () => check(expiresAtMs) });
+      if (await hasDMInteractiveWriterFork(tx, scope, definitionDigest)) throw new OutgoingUnavailable();
+      const marker = { scope, plaintextDigest: digest(plaintext), definitionDigest, expiresAtMs, pairRevision: revision,
+        ...authorization, ...(requiresDefinitionV2 && { requiresDefinitionV2 }) };
+      const physicalKey = `${ownerKey}.${queueEntry(address)}`;
+      const targetKey = `${ownerKey}.${scope.peerId}.${address.recipientDeviceId}.${scope.objectId}.${body.event.id}`;
+      const prior = await findPrepared(tx, address);
+      const bound = await readRecord(tx, targets, targetKey);
+      if (prior || bound || await tx.getOutgoing(address)) {
+        if (!prior || bound?.envelopeId !== address.envelopeId || Object.entries(marker).some(([key, value]) =>
+          JSON.stringify(prior.marker[key]) !== JSON.stringify(value))) throw new OutgoingUnavailable();
+        check(expiresAtMs);
+        return { status: 'already-staged' };
+      }
+      if (typeof tx.encryptMessage !== 'function') throw new OutgoingUnavailable();
+      const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest);
+      const sentAtMs = check(expiresAtMs);
+      await queueEnvelope(tx, address, sentAtMs);
+      const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
+      await tx.saveOutgoing(address, ciphertext);
+      await writeRecord(tx, envelopes, physicalKey, { ...marker, packetDigest: digest(ciphertext) }, true);
+      await writeRecord(tx, targets, targetKey, { envelopeId: address.envelopeId }, true);
+      let historyChanged;
+      if (body.definition) {
+        historyChanged = await tx.saveOutgoingInteractiveHistory(address, { messageId: body.rootMessageId,
+          text: body.definition.title, sentAtMs, expiresAtMs });
+      } else if (freshEvent) {
+        historyChanged = await tx.markInteractiveHistoryChanged?.({ profileId, peerId: scope.peerId, messageId: body.rootMessageId,
+          direction: body.authorProfileId === profileId ? 'outgoing' : 'incoming' });
+      }
+      check(expiresAtMs);
+      return { status: 'staged', ...(historyChanged && { historyChanged: true }) };
+    } finally {
+      plaintext.fill(0);
+    }
+  }
+
   async function stage({ address: input, body: inputBody, expiresAtMs }) {
     if (!positive(expiresAtMs)) throw invalid();
     const address = addressFrom(input);
     const check = clock();
-    // The main caller supplies decoded event data. Snapshot across the writer
-    // wait so no callback can replace fields after authorization begins.
     const bodyInput = structuredClone(inputBody);
     try {
       return await storage.transaction(async tx => {
@@ -183,55 +251,59 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         await tx.readInboxActivityHead({ profileId });
         const revision = await pairRevision(tx, address, check(expiresAtMs));
         if (revision === null) throw new OutgoingUnavailable();
-        const { allowDefinitionV2, ...authorization } = await verifyTarget(tx, address, () => check(expiresAtMs));
-        const requiresDefinitionV2 = Object.hasOwn(bodyInput ?? {}, 'definition');
-        if (requiresDefinitionV2 && !allowDefinitionV2) throw new OutgoingUnavailable();
-        const bindings = { ...authorization, maxPayloadBytes };
-        const plaintext = encodeDMInteractiveEnvelope(address, bodyInput, bindings);
-        try {
-          const body = decodeDMInteractiveEnvelope(address, plaintext, bindings);
-          const scope = { profileId, peerId: address.recipientProfileId, objectId: body.objectId,
-            rootMessageId: body.rootMessageId, rootEventId: body.rootEventId, authorProfileId: body.authorProfileId };
-          await admitFriendsInteractiveDefinition(tx, scope, body, () => journal.read(tx, scope));
-          const resolve = query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read);
-          const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event, resolveObject: resolve, check: () => check(expiresAtMs) });
-          if (await hasDMInteractiveWriterFork(tx, scope, definitionDigest)) throw new OutgoingUnavailable();
-          const marker = { scope, plaintextDigest: digest(plaintext), definitionDigest, expiresAtMs, pairRevision: revision,
-            ...authorization, ...(requiresDefinitionV2 && { requiresDefinitionV2 }) };
-          const physicalKey = `${ownerKey}.${queueEntry(address)}`;
-          const targetKey = `${ownerKey}.${scope.peerId}.${address.recipientDeviceId}.${scope.objectId}.${body.event.id}`;
-          const prior = await findPrepared(tx, address);
-          const bound = await readRecord(tx, targets, targetKey);
-          if (prior || bound || await tx.getOutgoing(address)) {
-            if (!prior || bound?.envelopeId !== address.envelopeId || Object.entries(marker).some(([key, value]) =>
-              JSON.stringify(prior.marker[key]) !== JSON.stringify(value))) throw new OutgoingUnavailable();
-            check(expiresAtMs);
-            return { status: 'already-staged' };
-          }
-          if (typeof tx.encryptMessage !== 'function') throw new OutgoingUnavailable();
-          const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest);
-          const sentAtMs = check(expiresAtMs);
-          await queueEnvelope(tx, address, sentAtMs);
-          const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
-          await tx.saveOutgoing(address, ciphertext);
-          await writeRecord(tx, envelopes, physicalKey, { ...marker, packetDigest: digest(ciphertext) }, true);
-          await writeRecord(tx, targets, targetKey, { envelopeId: address.envelopeId }, true);
-          let historyChanged;
-          if (body.definition) {
-            historyChanged = await tx.saveOutgoingInteractiveHistory(address, { messageId: body.rootMessageId,
-              text: body.definition.title, sentAtMs, expiresAtMs });
-          } else if (freshEvent) {
-            historyChanged = await tx.markInteractiveHistoryChanged?.({ profileId, peerId: scope.peerId, messageId: body.rootMessageId,
-              direction: body.authorProfileId === profileId ? 'outgoing' : 'incoming' });
-          }
-          check(expiresAtMs);
-          return { status: 'staged', ...(historyChanged && { historyChanged: true }) };
-        } finally {
-          plaintext.fill(0);
-        }
+        const target = await verifyTarget(tx, address, () => check(expiresAtMs));
+        return stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check });
       });
     } catch (error) {
       if (error instanceof OutgoingUnavailable) return { status: 'unavailable' };
+      throw error;
+    }
+  }
+
+  async function stageAction(input) {
+    if (!exact(input, ['targetDeviceIds', 'peerId', 'messageId', 'direction', 'action', 'expiresAtMs', 'expectedPairRevision', 'requireCurrent'])) throw invalid();
+    const { targetDeviceIds, peerId, messageId, direction, expiresAtMs, expectedPairRevision, requireCurrent: current } = input;
+    if (!Array.isArray(targetDeviceIds) || targetDeviceIds.length === 0 || targetDeviceIds.length > 10 ||
+        ![peerId, messageId].every(isId) || !['incoming', 'outgoing'].includes(direction) || !positive(expiresAtMs) ||
+        !positive(expectedPairRevision) || typeof current !== 'function') throw invalid();
+    const devices = Array.from(targetDeviceIds);
+    if (!devices.every(isId) || new Set(devices).size !== devices.length) throw invalid();
+    const action = copyAction(input.action);
+    const addresses = devices.map(recipientDeviceId => addressFrom({ ...owner, recipientProfileId: peerId, recipientDeviceId,
+      envelopeId: randomBytes(32).toString('hex') }));
+    const check = clock(current);
+    const requireLive = () => check(expiresAtMs);
+    try {
+      return await storage.transaction(async tx => {
+        requireLive();
+        await tx.readInboxActivityHead({ profileId });
+        const revision = await pairRevision(tx, addresses[0], requireLive());
+        if (revision !== expectedPairRevision) throw new OutgoingUnavailable();
+        const resolved = await resolveFriendsInteractiveAction(tx, { profileId, peerId, messageId, direction,
+          nowMs: requireLive(), action, readJournal: journal.read, check: requireLive });
+        if (!resolved) throw new OutgoingUnavailable();
+        const targets = [];
+        for (const address of addresses) targets.push(await verifyTarget(tx, address, requireLive));
+        const { originAuthorization } = targets[0];
+        if (targets.some(target => !target.allowDefinitionV2 || target.originAuthorization !== originAuthorization)) throw new OutgoingUnavailable();
+        const { scope, parents, fields } = resolved;
+        const head = await readWriterHead(tx, scope, originAuthorization);
+        const writerSequence = (head?.sequence ?? 0) + 1;
+        const previousWriterEventId = head?.eventId ?? null;
+        const event = { id: randomBytes(32).toString('hex'), parents: [...new Set(head ? [...parents, head.eventId] : parents)].sort(),
+          actorProfileId: profileId, ...fields };
+        const bodyInput = { objectId: scope.objectId, rootMessageId: scope.rootMessageId, rootEventId: scope.rootEventId,
+          authorProfileId: scope.authorProfileId, writerSequence, previousWriterEventId, event };
+        for (let index = 0; index < addresses.length; index++) {
+          const staged = await stageInTransaction({ tx, address: addresses[index], bodyInput, expiresAtMs, revision,
+            target: targets[index], check, action: true });
+          if (staged.status !== 'staged' || (index === 0 && !staged.historyChanged)) throw new OutgoingUnavailable();
+        }
+        return { status: 'staged', historyChanged: true };
+      }, requireLive);
+    } catch (error) {
+      if (error instanceof OutgoingUnavailable || error?.code === 'DM_INTERACTIVE_ENVELOPE_INVALID' ||
+          error?.code === 'FRIENDS_INTERACTIVE_CAPACITY') return { status: 'unavailable' };
       throw error;
     }
   }
@@ -289,7 +361,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     });
   }
 
-  return Object.freeze({ stage, readPrepared, list });
+  return Object.freeze({ stage, stageAction, readPrepared, list });
 }
 
 module.exports = { createDMInteractiveOutbox };

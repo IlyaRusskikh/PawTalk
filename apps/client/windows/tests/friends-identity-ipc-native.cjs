@@ -86,6 +86,7 @@ client.then(async window => {
       'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
       'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
+      'actOnFriendsInteractiveMessage',
       'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
@@ -160,6 +161,9 @@ client.then(async window => {
   assert.deepEqual(await run(`window.desktop.applyFriendsRelayChoice('${'f'.repeat(32)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.friendsRelayEnrollmentPreview('${'a'.repeat(64)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.friendsRelayEnrollmentApply('${'b'.repeat(32)}')`), { status: 'unavailable' });
+  assert.deepEqual(await run(`window.desktop.actOnFriendsInteractiveMessage(${JSON.stringify({ peerId: attachment.peerId,
+    token: queueTarget.token, messageId: attachment.messageId, direction: 'incoming', action: { kind: 'vote', choiceId: null },
+  })})`), { status: 'unavailable' });
   const copyShown = `window.desktop.copyShownFriendsContactCard('${created.profileId}',${JSON.stringify(shown.text)})`;
   assert.equal(await run(copyShown), undefined);
   assert.equal(copiedCard, shown.text, 'the clipboard receives the exact shown identity-only card');

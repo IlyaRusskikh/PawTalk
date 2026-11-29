@@ -53,6 +53,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
+    actOnFriendsInteractiveMessage,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses,
@@ -90,6 +91,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           readUpdates: readFriendsConversationUpdates, onActivity: onFriendsDirectoryChanged,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           copyText: copyFriendsMessageText, saveAttachment: saveFriendsAttachment, queueAttachment: queueFriendsAttachment,
+          actOnInteractiveMessage: actOnFriendsInteractiveMessage,
           retryAttachment: retryFriendsAttachment, previewAttachment: previewFriendsAttachment,
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences

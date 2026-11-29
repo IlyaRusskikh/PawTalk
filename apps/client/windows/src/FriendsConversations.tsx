@@ -7,7 +7,7 @@ import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
-import { FriendsInteractiveCard } from './FriendsInteractiveCard';
+import { FriendsInteractiveCard, type FriendsInteractiveAction } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
@@ -27,6 +27,7 @@ export type FriendsHistoryAccess = {
   setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
+  actOnInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['actOnFriendsInteractiveMessage']>;
   readDelivery?: NonNullable<NonNullable<Window['desktop']>['readFriendsDeliveryStatuses']>;
   readUpdates?: NonNullable<NonNullable<Window['desktop']>['readFriendsConversationUpdates']>;
   onActivity?(callback: () => void): () => void;
@@ -59,6 +60,7 @@ type HistoryView = Page & {
   sendToken?: string;
   attachmentToken?: string;
   canReply?: true;
+  canInteract?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -133,6 +135,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
     attachmentToken: firstPage ? confirmed?.attachmentToken : previous.attachmentToken,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
+    canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
     awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
@@ -147,7 +150,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 }
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
-  readUpdates, onActivity, search,
+  readUpdates, onActivity, search, actOnInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
   notifications, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
@@ -173,6 +176,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [attachmentFeedback, setAttachmentFeedback] = useState<AttachmentFeedback | null>(null);
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
+  const [interactiveFeedback, setInteractiveFeedback] = useState<{ token: string; key: string; status: 'pending' | 'failed' }>();
+  const interactivePending = useRef<string | undefined>(undefined);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [deliveryId, setDeliveryId] = useState<string | null>(null);
@@ -305,6 +310,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setAttachmentFeedback(null);
       clearAttachmentPreview();
       setAttachmentRetryFeedback(null);
+      setInteractiveFeedback(undefined);
       restoreRetryFocus.current = null;
       setBookmarksOpen(false);
       setNotificationsOpen(false);
@@ -515,6 +521,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setAttachmentFeedback(null);
     clearAttachmentPreview();
     setAttachmentRetryFeedback(null);
+    setInteractiveFeedback(undefined);
     restoreRetryFocus.current = null;
     setBookmarksOpen(false);
     setNotificationsOpen(false);
@@ -1004,6 +1011,31 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  async function submitInteractiveAction(item: HistoryItem, action: FriendsInteractiveAction) {
+    const selected = liveView.current;
+    if (!actOnInteractiveMessage || selected?.kind !== 'conversation' || selected.status !== 'ready' || !selected.canInteract ||
+        !selected.deliveryToken || interactivePending.current === selected.deliveryToken || !document.hasFocus() || document.hidden ||
+        pending.current || writeInFlight.current || searchInFlight.current) return;
+    const { deliveryToken: token, peerId } = selected;
+    const key = historyKey(item);
+    if (!selected.items.some(row => historyKey(row) === key && row.interactive)) return;
+    interactivePending.current = token;
+    setInteractiveFeedback({ token, key, status: 'pending' });
+    let accepted = false;
+    try {
+      const result = await actOnInteractiveMessage({ peerId, token, messageId: item.messageId,
+        direction: item.direction ?? 'incoming', action });
+      accepted = result.status === 'queued';
+    } catch { /* Keep the last confirmed projection when the action fails. */ }
+    finally {
+      if (interactivePending.current === token) interactivePending.current = undefined;
+      const latest = liveView.current;
+      if (mounted.current && latest?.kind === 'conversation' && latest.deliveryToken === token && document.hasFocus() && !document.hidden) {
+        setInteractiveFeedback(accepted ? undefined : { token, key, status: 'failed' });
+      }
+    }
+  }
+
   function saveCurrentAttachment(messageId: string) {
     if (!saveAttachment || !view || view.kind === 'list' || view.status !== 'ready' ||
         !timelineItems?.get(historyKey({ messageId }))?.attachment || pending.current || writeInFlight.current ||
@@ -1429,7 +1461,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {fileStatus === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
                 {fileStatus === 'saved' && <p role="status">{t('Файл сохранён.')}</p>}
                 {fileStatus === 'failed' && <p role="alert" className="text-error">{t('Не удалось сохранить файл.')}</p>}
-              </div> : item.interactive ? <FriendsInteractiveCard title={item.text} snapshot={item.interactive}/> :
+              </div> : item.interactive ? <>
+                <FriendsInteractiveCard title={item.text} snapshot={item.interactive}
+                  onAction={view.kind === 'conversation' && view.status === 'ready' && view.canInteract && view.updateCursor &&
+                    actOnInteractiveMessage && readUpdates && onActivity ? action => void submitInteractiveAction(item, action) : undefined}
+                  pending={view.kind === 'conversation' && interactiveFeedback?.token === view.deliveryToken &&
+                    interactiveFeedback?.status === 'pending'}/>
+                {view.kind === 'conversation' && interactiveFeedback?.token === view.deliveryToken && interactiveFeedback?.key === key &&
+                  interactiveFeedback.status === 'failed' && <p className="text-error" role="alert">{t('Не удалось обновить карточку.')}</p>}
+              </> :
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}

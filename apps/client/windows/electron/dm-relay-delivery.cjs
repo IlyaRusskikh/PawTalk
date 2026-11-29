@@ -293,7 +293,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard);
         await publish(target, receipt);
       }
-      if (result.kind === 'friends-interactive' && result.historyChanged === true) onTextCommitted?.();
+      if (result.kind === 'friends-interactive' && result.historyChanged === true) onTextCommitted?.(result.kind);
       await inbox.acknowledge(referenceAddress, packetDigest, result.kind === 'attachment' ? attachmentGuard : guard);
       summary.processed++;
     } catch {

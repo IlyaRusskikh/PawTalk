@@ -14,7 +14,9 @@ const fixture = `<!doctype html><html lang="ru"><head><meta charset="UTF-8"></he
 <body><nav id="paw-search-rail"></nav><div id="root"></div><output id="test-result"></output>
 <script type="module">
 import { createElement } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { FriendsInteractiveCard } from '/src/FriendsInteractiveCard.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 import '/src/home.css';
@@ -2363,17 +2365,20 @@ async function run() {
     { id:'locally-displayed-item-2', label:{ status:'conflict', texts:[checklistLabel, 'Alternate label'] }, mark:'conflict' },
   ] });
   const budget = interactiveRow('f', 'Local limit reached', { kind:'checklist', status:'capacity-incomplete' });
+  const editable = interactiveRow('8', 'Editable poll', { kind:'poll', status:'open', options:pollOptions });
   const regular = history('1', '**Ordinary Markdown still works**').items[0];
   const displayCard = row => [...(messages()?.querySelectorAll('li') ?? [])]
     .find(item => item.id.endsWith(':' + row.messageId))?.querySelector('.friends-interactive-card');
   const interactiveReads = [];
+  const interactiveActions = [];
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(interactiveReads, args);
+  window.desktop.actOnFriendsInteractiveMessage = (...args) => deferred(interactiveActions, args);
   await enterFriends([{ peerId }]);
   const interactiveOpen = opens.length;
   await click(peerId);
   (await request(opens, interactiveOpen, [peerId, null])).resolve({ ...queuePage, outgoingHistory:true,
-    deliveryToken:'interactive-delivery', updateCursor:'interactive-first',
-    items:[closedPoll, hiddenPoll, cutoff, fork, checklist, budget, fileItem, regular] });
+    deliveryToken:'interactive-delivery', updateCursor:'interactive-first', canInteract:true,
+    items:[closedPoll, hiddenPoll, cutoff, fork, checklist, budget, editable, fileItem, regular] });
   await until(() => displayCard(hiddenPoll) && displayCard(checklist) && displayCard(budget), 'Protected interactive rows did not render');
   const hiddenCard = displayCard(hiddenPoll);
   check(hiddenCard.querySelector('.poll-question').textContent === literalTitle &&
@@ -2407,6 +2412,16 @@ async function run() {
   check(JSON.stringify([...messages().querySelectorAll('li[id]')].map(row => row.id)) === JSON.stringify(visibleOrder) &&
     !shown(unknownCard.text) && displayCard(closedPoll).closest('li').querySelector('[aria-label="В очереди"]'),
     'A poll revision inserted an unloaded row, reordered history, or changed a delivery status');
+  const firstChoice = () => displayCard(editable)?.querySelector('button[aria-pressed]');
+  (await until(firstChoice, 'Live poll without missing events omitted voting controls')).click();
+  (await request(interactiveActions, 0, [{ peerId, token:'interactive-delivery', messageId:editable.messageId,
+    direction:'incoming', action:{ kind:'vote', choiceId:'opaque-choice-a' } }])).resolve({ status:'queued' });
+  check(firstChoice()?.getAttribute('aria-pressed') === 'false', 'Queuing an action changed the unconfirmed vote');
+  for (const changed of directoryListeners) changed();
+  const voted = { ...editable, interactive:{ ...editable.interactive, own:{ status:'choice', choiceId:'opaque-choice-a' } } };
+  (await request(interactiveReads, 1, [peerId, 'interactive-delivery', 'interactive-next'])).resolve({ status:'ready', items:[],
+    changedItems:[voted], updateCursor:'interactive-voted', hasMore:false });
+  await until(() => firstChoice()?.getAttribute('aria-pressed') === 'true', 'Committed vote did not update the exact visible card');
   for (const clear of listeners) clear();
   await until(() => !profile()?.querySelector('.friends-interactive-card'), 'Lock left protected interactive content visible');
 
@@ -2738,8 +2753,97 @@ async function runNavigationBadges() {
     'Navigation badge, window, or privacy-clear listeners leaked after unmount');
 }
 
+function runInteractiveCardActions() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const outside = document.body.appendChild(document.createElement('button'));
+  const renderer = createRoot(host);
+  const received = [];
+  const onAction = action => received.push(action);
+  const show = (snapshot, props) => flushSync(() => renderer.render(createElement(FriendsInteractiveCard,
+    { title: 'Test', snapshot, ...props })));
+  const buttons = () => [...host.querySelectorAll('button')];
+  const choices = () => buttons().filter(button => button.hasAttribute('aria-pressed'));
+  const checkboxes = () => [...host.querySelectorAll('input[type=checkbox]')];
+  const poll = { kind: 'poll', status: 'open', options: [{ id:'option-0', label:'A' }, { id:'option-1', label:'B' }],
+    own: { status:'choice', choiceId:'option-0' } };
+  const checklist = { kind:'checklist', status:'ready', items:[
+    { id:'item-0', label:{ status:'value', text:'Regular' }, mark:'unchecked' },
+    { id:'item-1', label:{ status:'value', text:'Conflicting' }, mark:'conflict' },
+  ] };
+  try {
+    show(poll, {});
+    check(buttons().length === 0, 'Without permission a poll must remain read-only');
+    show(poll, { onAction });
+    choices()[0].click();
+    check(received.length === 0 && choices()[0].getAttribute('aria-pressed') === 'true', 'The confirmed choice needs no replay');
+    choices()[1].click();
+    check(choices()[1].getAttribute('aria-pressed') === 'false', 'A replacement must await authoritative confirmation');
+    const withdraw = buttons().at(-1);
+    withdraw.focus();
+    withdraw.click();
+    show(poll, { onAction, pending:true });
+    check(document.activeElement === withdraw && withdraw.getAttribute('aria-disabled') === 'true', 'Withdrawal must retain pending focus');
+    show({ ...poll, own: { status:'withdrawn' } }, { onAction });
+    check(document.activeElement === choices()[0], 'Confirmed withdrawal must focus a surviving choice');
+    show({ ...poll, own: { status:'conflict' } }, { onAction });
+    check(choices().every(button => button.getAttribute('aria-pressed') === 'false'), 'A conflict is not a confirmed choice');
+    choices()[0].click();
+    show(poll, { onAction, pending:true });
+    buttons().forEach(button => button.click());
+    check(buttons().every(button => !button.disabled && button.getAttribute('aria-disabled') === 'true') &&
+      host.querySelector('[aria-busy=true]'), 'Pending poll controls must be locked and remain focusable');
+    show({ ...poll, partial:true }, { onAction });
+    check(buttons().length === 0 && document.activeElement === host.querySelector('strong'),
+      'Losing all focused controls must leave focus at the card title');
+    outside.focus();
+    show({ ...poll, status:'closed' }, { onAction });
+    check(buttons().length === 0 && document.activeElement === outside, 'A closed poll must stay read-only and leave external focus alone');
+
+    show(checklist, { onAction });
+    checkboxes()[0].click();
+    check(!checkboxes()[0].checked && checkboxes()[1].indeterminate && checkboxes()[1].disabled,
+      'Checklist state must await confirmation and show conflict as mixed');
+    show({ ...checklist, items: [ { ...checklist.items[0], mark:'checked' }, checklist.items[1] ] }, { onAction });
+    checkboxes()[0].click();
+    check(checkboxes()[0].checked, 'Unchecking must await confirmation');
+    check(buttons().length === 2 && host.querySelector('[role=group][aria-labelledby]'), 'The conflict must offer both choices by item');
+    buttons().forEach(button => button.click());
+    const resolve = buttons().at(-1);
+    resolve.focus();
+    show(checklist, { onAction, pending:true });
+    check([...buttons(), ...checkboxes()].every(control => control.disabled || control.getAttribute('aria-disabled') === 'true') &&
+      document.activeElement === resolve, 'Pending checklist controls must be locked and retain focus');
+    checkboxes()[0].focus();
+    checkboxes()[0].click();
+    check(document.activeElement === checkboxes()[0] && !checkboxes()[0].checked, 'A pending checkbox must retain focus and its confirmed value');
+    resolve.focus();
+    buttons().forEach(button => button.click());
+    show({ ...checklist, items: [checklist.items[0], { ...checklist.items[1], mark:'unchecked' }] }, { onAction });
+    check(document.activeElement === checkboxes()[1], 'Conflict resolution must keep keyboard focus on its item');
+    const originalHasFocus = document.hasFocus;
+    try {
+      document.hasFocus = () => false;
+      show({ ...checklist, status:'pending' }, { onAction });
+      check(document.activeElement === document.body, 'Projection changes must not restore card focus when the window blurs');
+    } finally {
+      document.hasFocus = originalHasFocus;
+    }
+    show({ ...checklist, partial:true }, { onAction });
+    check(buttons().length === 0 && checkboxes().every(input => input.disabled), 'A partial checklist must remain read-only');
+    check(JSON.stringify(received) === JSON.stringify([
+      { kind:'vote', choiceId:'option-1' }, { kind:'vote', choiceId:null }, { kind:'vote', choiceId:'option-0' },
+      { kind:'mark', itemId:'item-0', checked:true }, { kind:'mark', itemId:'item-0', checked:false },
+      { kind:'mark', itemId:'item-1', checked:true }, { kind:'mark', itemId:'item-1', checked:false },
+    ]), 'Interactive cards sent unexpected action intents');
+  } finally {
+    renderer.unmount();
+    host.remove();
+    outside.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(() => { result.textContent = 'FRIENDS_RENDERER_PASS'; }, error => {
+run().then(runInteractiveCardActions).then(() => { result.textContent = 'FRIENDS_RENDERER_PASS'; }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
 });
 </script></body></html>`;

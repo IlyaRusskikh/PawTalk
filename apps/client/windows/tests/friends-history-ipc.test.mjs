@@ -17,6 +17,7 @@ const resumeChannel = 'friends-conversation-resume';
 const markChannel = 'friends-conversation-mark-read';
 const draftChannel = 'friends-conversation-draft-save';
 const sendChannel = 'friends-conversation-send';
+const interactiveChannel = 'friends-interactive-act';
 const deliveryChannel = 'friends-conversation-delivery-status';
 const updatesChannel = 'friends-conversation-updates';
 const contactsChannel = 'friends-contacts-list';
@@ -110,6 +111,10 @@ function fixture(read = async () => page, mayReply = () => true,
         conversations.push(['send', ...args]);
         return sendResult;
       },
+      async actOnInteractiveMessage(...args) {
+        conversations.push(['interactive', ...args]);
+        return { status: 'queued' };
+      },
       async deliveryStatuses(...args) {
         conversations.push(['delivery', ...args]);
         return { status: 'ready', items: [{ messageId: 'b'.repeat(64), deliveryStatus: 'device-delivered' }] };
@@ -190,13 +195,15 @@ function fixture(read = async () => page, mayReply = () => true,
   });
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
-    resumeChannel, markChannel, draftChannel, sendChannel, deliveryChannel, updatesChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
+    resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, deliveryChannel, updatesChannel,
+    contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, copyTextChannel, saveAttachmentChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
     aliasRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships, clipboardWrites,
+    interactive: (...args) => handlers.get(interactiveChannel)(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
@@ -648,6 +655,21 @@ test('send IPC fences both settled-original and retry-ready responses after revo
     allowed = false;
     assert.deepEqual(await send(input), { status: 'locked' });
   }
+});
+
+test('interactive action IPC checks the invoker, exact arity and reply lease', async () => {
+  let visible = true;
+  const { interactive, event, denied, conversations } = fixture(undefined, () => visible);
+  const input = { peerId: request.peerId, messageId: 'b'.repeat(64), token: 'a'.repeat(32),
+    direction: 'incoming', action: { kind: 'vote', choiceId: null } };
+  assert.deepEqual(await interactive(input, undefined), { status: 'invalid-request' });
+  event.allowed = false;
+  await assert.rejects(interactive(input), denied);
+  event.allowed = true;
+  assert.deepEqual(await interactive(input), { status: 'queued' });
+  visible = false;
+  assert.deepEqual(await interactive(input), { status: 'locked' });
+  assert.deepEqual(conversations, [['interactive', input], ['interactive', input]]);
 });
 
 test('delivery status IPC authorizes the frame on entry and fences a revoked result', async () => {

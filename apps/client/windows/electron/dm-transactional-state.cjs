@@ -1035,6 +1035,13 @@ function openTransaction(connection, profileId) {
       const timeline = timelineKeys(owner, peerId);
       return run(() => readSequence(timeline.interactiveRevision));
     },
+    readConversationInteractiveItem({ profileId: owner, peerId, messageId, direction, nowMs }) {
+      const timeline = timelineKeys(owner, peerId);
+      const marker = interactiveHistoryKey(owner, peerId, direction, messageId);
+      if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid interactive DM history time');
+      return run(async () => await hasInteractiveHistory(marker)
+        ? readInteractiveTimelineItem(timeline, owner, peerId, messageId, direction, nowMs) : null);
+    },
     readConversationInteractiveUpdates({ profileId: owner, peerId, after, limit = 25, nowMs }) {
       if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
           !Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid interactive DM history cursor');
@@ -1556,6 +1563,7 @@ function openTransaction(connection, profileId) {
     delete operations.readConversationTimelineUpdates;
     delete operations.markInteractiveHistoryChanged;
     delete operations.readConversationInteractiveHead;
+    delete operations.readConversationInteractiveItem;
     delete operations.readConversationInteractiveUpdates;
     delete operations.scanArchivedOutgoing;
     delete operations.readOutgoingHistory;
@@ -1626,11 +1634,12 @@ class DMTransactionalState {
     return this.transaction(tx => tx.listIncomingConversations({ profileId, cursor, limit }));
   }
 
-  transaction(callback) {
+  transaction(callback, beforeCommit) {
     if (activeStore.getStore()) return Promise.reject(new Error('Nested DM transaction'));
     if (this.#closing || this.#failed) return Promise.reject(new Error('DM store is closed'));
     if (typeof callback !== 'function') return Promise.reject(new TypeError('DM transaction callback required'));
-    const current = this.#tail.then(() => this.#transact(callback));
+    if (beforeCommit !== undefined && typeof beforeCommit !== 'function') return Promise.reject(new TypeError('Invalid DM commit guard'));
+    const current = this.#tail.then(() => this.#transact(callback, beforeCommit));
     this.#tail = current.catch(() => {});
     return current;
   }
@@ -1639,11 +1648,11 @@ class DMTransactionalState {
   // operations. No cryptographic callback holds a separate DB connection.
   delivery(bindCrypto) {
     return Object.freeze({
-      transaction: callback => this.transaction(tx => {
+      transaction: (callback, beforeCommit) => this.transaction(tx => {
         const { encryptMessage, decryptMessage, encryptReceipt, decryptReceipt } = bindCrypto(tx);
         return callback(Object.freeze({ ...tx, decryptMessage, encryptReceipt, decryptReceipt,
           ...(typeof encryptMessage === 'function' && { encryptMessage }) }));
-      }),
+      }, beforeCommit),
     });
   }
 
@@ -1653,7 +1662,7 @@ class DMTransactionalState {
     return this.#closing;
   }
 
-  async #transact(callback) {
+  async #transact(callback, beforeCommit) {
     if (this.#failed) throw new Error('DM store is closed');
     const connection = this.#connection;
     try {
@@ -1667,6 +1676,8 @@ class DMTransactionalState {
     try {
       const result = await activeStore.run(this, () => callback(scoped.api));
       await scoped.seal();
+      // The guard is synchronous so revocation cannot interleave with commit.
+      beforeCommit?.();
       committing = true;
       await connection.commit();
       return result;

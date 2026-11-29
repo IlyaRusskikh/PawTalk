@@ -148,9 +148,14 @@ async function hasDMInteractiveWriterFork(tx, scope, definitionDigest) {
   return saved.fault === 1;
 }
 
+function actionId(scope, kind, internalId) {
+  const identity = JSON.stringify(['friends-interactive-action-v1', ...scopeFields.map(field => scope[field]), kind, internalId]);
+  return `${kind}-${createHash('sha256').update(identity).digest('hex')}`;
+}
+
 function pollSnapshot(record, projection, viewer) {
   const { status } = projection;
-  const options = record.definition.labels.map(({ label }, index) => ({ id: `option-${index}`, label }));
+  const options = record.definition.labels.map(({ label, optionId }) => ({ id: actionId(record.scope, 'option', optionId), label }));
   const optionIds = new Map(record.definition.labels.map(({ optionId }, index) => [optionId, options[index].id]));
   const ballot = projection.ballots.find(entry => entry.profileId === viewer);
   let own;
@@ -171,14 +176,10 @@ function pollSnapshot(record, projection, viewer) {
   return snapshot;
 }
 
-// Input row is the already-authorized directional timeline row in this same
-// transaction. A deleted row is never materialized from a surviving journal.
-async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits, requireCurrent }) {
-  if (typeof requireCurrent !== 'function') throw invalid();
+async function readVisibleDefinition(tx, { profileId, peerId, row, check }) {
   if (!row || typeof row.text !== 'string' || row.attachment) return null;
   const { messageId, direction = 'incoming' } = row;
   const key = historyKey({ profileId, peerId, messageId, direction });
-  const check = () => { if (requireCurrent() !== true) throw invalid(); };
   check();
   await tx.readInboxActivityHead({ profileId });
   const marker = await readRecord(tx, locators, key);
@@ -186,7 +187,16 @@ async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, ro
   if (!marker) return null;
   const record = await storedDefinition(tx, { profileId, peerId, objectId: marker.objectId });
   if (!record || recordLocator(record.scope) !== key || record.scope.rootEventId !== marker.rootEventId) throw invalid();
-  if (record.definition.title !== row.text) return null;
+  return record.definition.title === row.text ? record : null;
+}
+
+// Input row is the already-authorized directional timeline row in this same
+// transaction. A deleted row is never materialized from a surviving journal.
+async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits, requireCurrent }) {
+  if (typeof requireCurrent !== 'function') throw invalid();
+  const check = () => { if (requireCurrent() !== true) throw invalid(); };
+  const record = await readVisibleDefinition(tx, { profileId, peerId, row, check });
+  if (record === null) return null;
   const definition = objectDefinition(record);
   const { kind } = definition;
   const journal = createFriendsInteractiveJournal({ profileId, limits, requireCurrent: () => requireCurrent(),
@@ -201,11 +211,37 @@ async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, ro
   if (kind === 'poll') return projection.status === 'closing-pending' ? { kind, status: projection.status } :
     pollSnapshot(record, projection, profileId);
   if (projection.status !== 'ready') throw invalid();
-  const items = projection.items.map(({ label, mark }, index) => ({ id: `item-${index}`,
+  const items = projection.items.map(({ itemId, label, mark }) => ({ id: actionId(record.scope, 'item', itemId),
     label: label.status === 'value' ? { status: 'value', text: label.value } : { status: 'conflict', texts: label.values },
     mark: mark.status === 'conflict' ? 'conflict' : mark.value === true ? 'checked' : 'unchecked' }));
   return { kind, status: 'ready', items, ...(projection.pendingIds.length > 0 && { partial: true }) };
 }
 
+async function resolveFriendsInteractiveAction(tx, { profileId, peerId, messageId, direction, nowMs, action, readJournal, check }) {
+  check();
+  const row = await tx.readConversationInteractiveItem?.({ profileId, peerId, messageId, direction, nowMs });
+  check();
+  if (row?.messageId !== messageId || (row.direction ?? 'incoming') !== direction) return null;
+  const record = await readVisibleDefinition(tx, { profileId, peerId, row, check });
+  if (record === null) return null;
+  const { scope } = record;
+  const projection = await readJournal(tx, scope);
+  check();
+  if (projection?.pendingIds?.length) return null;
+  if (action.kind === 'vote' && projection?.kind === 'poll' && projection.status === 'open') {
+    const choiceId = action.choiceId === null ? null : record.root.options.find(id => actionId(scope, 'option', id) === action.choiceId);
+    if (choiceId === undefined) return null;
+    const ballot = projection.ballots.find(entry => entry.profileId === profileId);
+    return { scope, parents: [scope.rootEventId, ...ballot.heads], fields: { type: 'poll.vote', choiceId } };
+  }
+  if (action.kind === 'mark' && projection?.kind === 'checklist' && projection.status === 'ready') {
+    const item = projection.items.find(entry => actionId(scope, 'item', entry.itemId) === action.itemId);
+    if (!item) return null;
+    return { scope, parents: [item.birthEventId, ...item.mark.heads],
+      fields: { type: 'checklist.mark', itemId: item.itemId, checked: action.checked } };
+  }
+  return null;
+}
+
 module.exports = { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject, digestDMInteractiveDefinition,
-  hasDMInteractiveWriterFork, readFriendsInteractiveHistorySnapshot };
+  hasDMInteractiveWriterFork, readFriendsInteractiveHistorySnapshot, resolveFriendsInteractiveAction };

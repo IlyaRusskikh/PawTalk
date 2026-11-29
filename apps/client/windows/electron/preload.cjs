@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('desktop', {
   saveFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-save', input),
   previewFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-preview', input),
   queueFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-queue', input),
+  actOnFriendsInteractiveMessage: input => ipcRenderer.invoke('friends-interactive-act', input),
   retryFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-retry', input),
   copyFriendsMessageText: text => ipcRenderer.invoke('friends-message-text-copy', text),
   removeFriendsHistoryMessage: (peerId, messageId, direction) => ipcRenderer.invoke('friends-history-remove',

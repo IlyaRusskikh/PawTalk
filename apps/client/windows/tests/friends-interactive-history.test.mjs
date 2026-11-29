@@ -104,9 +104,12 @@ async function fixture(t, native) {
   let raw = open('initialize');
   let failPublication = false;
   let allowDefinitionV2 = false;
+  let commitAllowed = true;
+  let retireBeforeCommit = false;
   let encrypted = 0;
+  const seals = [];
   const authorizedTarget = new Map([[toPeer.recipientDeviceId, binding.originAuthorization]]);
-  const storage = { transaction: callback => raw.transaction(tx => callback(Object.freeze({ ...tx,
+  const storage = { transaction: (callback, beforeCommit) => raw.transaction(tx => callback(Object.freeze({ ...tx,
     async decryptMessage(address, bytes) {
       assert.deepEqual(address, { ...fromPeer, envelopeId: address.envelopeId });
       assert.equal(bytes[0], 0x7a);
@@ -114,13 +117,22 @@ async function fixture(t, native) {
       return Buffer.from(bytes.subarray(1));
     },
     async encryptReceipt() { return Buffer.from([2, 3]); },
-    async encryptMessage() { encrypted++; return Buffer.from([2, 4]); },
+    async encryptMessage(address, plaintext) {
+      encrypted++;
+      seals.push({ address, body: decodeDMInteractiveEnvelope(address, plaintext, { maxPayloadBytes: 4096,
+        originAuthorization: binding.recipientAuthorization, recipientAuthorization: authorizedTarget.get(address.recipientDeviceId) }) });
+      await tx.putState('test-out-ratchet', 'counter', Buffer.of(encrypted));
+      return Buffer.from([2, 4]);
+    },
     async publishIncomingInteractiveHistory(...input) {
       const saved = await tx.publishIncomingInteractiveHistory(...input);
       if (failPublication) throw new Error('fixture history write failure');
       return saved;
     },
-  }))) };
+  })), beforeCommit && (() => {
+    if (retireBeforeCommit) commitAllowed = false;
+    beforeCommit();
+  })) };
   const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
     revision: 1, changedAtMs: 60, friendSinceMs: 60,
     requests: [{ requestId: id(60), requestDigest: id(61), senderProfileId: profileId, recipientProfileId: peerId,
@@ -145,6 +157,12 @@ async function fixture(t, native) {
     append: (envelopeId, body) => receive(incomingAddress(envelopeId), encodeDMInteractiveEnvelope(incomingAddress(envelopeId), body, binding)),
     saveText: (text, messageId = rootScope.rootMessageId) => receive(incomingAddress(70), encodeDMText(incomingAddress(70), messageId, text)),
     stage: (body, address = toPeer) => outbox.stage({ address, body, expiresAtMs: 200 }),
+    stageAction: (action, overrides) => outbox.stageAction({ peerId, messageId: rootScope.rootMessageId,
+      direction: 'incoming', targetDeviceIds: [toPeer.recipientDeviceId], action, expiresAtMs: 200,
+      expectedPairRevision: 1, requireCurrent: () => commitAllowed, ...overrides }),
+    retireAtCommit: () => { retireBeforeCommit = true; },
+    queue: () => outbox.list({ limit: 8 }),
+    seals,
     prepared: (address = toPeer) => raw.transaction(tx => outbox.readPrepared(tx, address)),
     timeline: () => raw.transaction(tx => tx.readConversationTimeline({ profileId, peerId, cursor: null, limit: 20, nowMs: 100 })),
     async snapshot(messageId = rootScope.rootMessageId, transform = item => item) {
@@ -197,8 +215,10 @@ async function assertScopedProjection(t, native) {
   const row = { messageId: rootScope.rootMessageId, text: title, sequence: 1 };
   assert.deepEqual(await changes(0), { items: [row], through: 1, hasMore: true });
   assert.deepEqual(await changes(1), { items: [row], through: 2, hasMore: false });
-  const viewOptions = labels.map(({ label }, index) => ({ id: `option-${index}`, label }));
-  const visible = { kind: 'poll', status: 'open', options: viewOptions, own: { status: 'choice', choiceId: 'option-0' } };
+  const { options: viewOptions } = await f.snapshot();
+  assert.deepEqual(viewOptions.map(({ label }) => label), labels.map(({ label }) => label));
+  assert.ok(viewOptions.every(({ id }) => /^option-[0-9a-f]{64}$/.test(id)));
+  const visible = { kind: 'poll', status: 'open', options: viewOptions, own: { status: 'choice', choiceId: viewOptions[0].id } };
   assert.deepEqual(await f.snapshot(), visible);
   assert.equal(await f.snapshot(rootScope.rootMessageId, row => ({ ...row, direction: 'outgoing' })), null);
   assert.equal(await f.snapshot(rootScope.rootMessageId, row => ({ ...row, text: 'wrong caption' })), null);
@@ -212,7 +232,7 @@ async function assertScopedProjection(t, native) {
   const closed = { id: id(80), type: 'poll.close', actorProfileId: peerId, deviceRef: closeDeviceRef, parents: [peerVote.id, ownVote.id] };
   await f.append(81, eventBody(closed, 3, peerVote.id));
   assert.deepEqual(await f.snapshot(), { ...visible, status: 'closed', tally: { votingProfiles: 2, conflictingProfiles: 0,
-    options: [{ choiceId: 'option-0', votes: 1 }, { choiceId: 'option-1', votes: 1 }] } });
+    options: viewOptions.map(({ id }) => ({ choiceId: id, votes: 1 })) } });
   assert.equal(await f.remove(), true);
   assert.equal(await f.snapshot(), null);
   assert.deepEqual(await changes(2), { items: [], through: 3, hasMore: false });
@@ -297,9 +317,11 @@ test('authenticated checklist labels and a shared mark conflict project without 
   await f.append(87, eventBody(added, 3, theirs.id));
   const checked = { id: id(88), type: 'checklist.mark', parents: [added.id], actorProfileId: peerId, itemId: added.itemId, checked: true };
   await f.append(89, eventBody(checked, 4, added.id));
-  assert.deepEqual(await f.snapshot(), { kind: 'checklist', status: 'ready', items: [
-    { id: 'item-0', label: { status: 'value', text: '<b>Checklist label</b>' }, mark: 'conflict' },
-    { id: 'item-1', label: { status: 'value', text: 'New item' }, mark: 'checked' },
+  const snapshot = await f.snapshot();
+  assert.ok(snapshot.items.every(({ id }) => /^item-[0-9a-f]{64}$/.test(id)));
+  assert.deepEqual(snapshot, { kind: 'checklist', status: 'ready', items: [
+    { id: snapshot.items[0].id, label: { status: 'value', text: '<b>Checklist label</b>' }, mark: 'conflict' },
+    { id: snapshot.items[1].id, label: { status: 'value', text: 'New item' }, mark: 'checked' },
   ] });
 });
 
@@ -310,6 +332,132 @@ test('only the admitted immutable interim-result policy permits an open tally', 
   await f.append(92, eventBody(vote, 2, poll.id));
   const snapshot = await f.snapshot();
   assert.equal(snapshot.own, undefined);
-  assert.deepEqual(snapshot.tally, { options: [{ choiceId: 'option-0', votes: 1 }, { choiceId: 'option-1', votes: 0 }],
+  assert.deepEqual(snapshot.tally, { options: snapshot.options.map(({ id }, index) => ({ choiceId: id, votes: index === 0 ? 1 : 0 })),
     votingProfiles: 1, conflictingProfiles: 0 });
+});
+
+async function authorPollAction(t, native) {
+  const f = await fixture(t, native);
+  await f.append(130, { ...eventBody(poll), definition });
+  const { options: view } = await f.snapshot();
+  const vote = { kind: 'vote', choiceId: view[0].id };
+  const unavailable = { status: 'unavailable' };
+  const staged = { status: 'staged', historyChanged: true };
+  assert.deepEqual(await f.stageAction(vote), unavailable, 'legacy peer capability');
+  f.setCapability(true);
+  assert.deepEqual(await f.stageAction(vote, { direction: 'outgoing' }), unavailable);
+  assert.deepEqual(await f.stageAction(vote, { expectedPairRevision: 2 }), unavailable);
+  assert.deepEqual(await f.stageAction({ kind: 'vote', choiceId: `option-${id(80)}` }), unavailable);
+  await assert.rejects(f.stageAction({ ...vote, eventId: id(80) }), { code: 'DM_INTERACTIVE_OUTBOX_INVALID' });
+  assert.equal(f.encryptions(), 0);
+
+  const alternate = id(131);
+  f.authorizeTarget(alternate, id(132));
+  const targetDeviceIds = [toPeer.recipientDeviceId, alternate];
+  const guarded = { targetDeviceIds, requireCurrent: () => f.encryptions() < 2 };
+  assert.deepEqual(await f.stageAction(vote, guarded), unavailable);
+  assert.equal(f.encryptions(), 2);
+  assert.equal((await f.snapshot()).own, undefined);
+  assert.deepEqual(await f.queue(), { items: [], nextCursor: null });
+  assert.equal(await f.raw(tx => tx.getState('test-out-ratchet', 'counter')), null);
+  assert.equal(await f.raw(tx => tx.readConversationInteractiveHead({ profileId, peerId })), 0);
+
+  assert.deepEqual(await f.stageAction(vote, { targetDeviceIds }), staged);
+  const seals = f.seals.slice(-2);
+  assert.deepEqual(seals[0].body, seals[1].body);
+  assert.notEqual(seals[0].address.envelopeId, seals[1].address.envelopeId);
+  assert.equal(seals[0].body.writerSequence, 1);
+  assert.deepEqual(seals[0].body.event.parents, [poll.id]);
+  assert.equal(seals[0].body.event.choiceId, optionA);
+  assert.deepEqual((await f.snapshot()).own, { status: 'choice', choiceId: view[0].id });
+  assert.equal((await f.queue()).items.length, 2);
+  assert.equal(await f.raw(tx => tx.readConversationInteractiveHead({ profileId, peerId })), 1);
+
+  await f.reopen();
+  assert.deepEqual(await f.stageAction({ kind: 'vote', choiceId: null }), staged);
+  const prior = seals[0].body.event.id;
+  const withdrawal = f.seals.at(-1).body;
+  assert.equal(withdrawal.writerSequence, 2);
+  assert.equal(withdrawal.previousWriterEventId, prior);
+  assert.deepEqual(withdrawal.event.parents, [poll.id, prior].sort());
+  assert.deepEqual((await f.snapshot()).own, { status: 'withdrawn' });
+  assert.equal(await f.remove(), true);
+  assert.deepEqual(await f.stageAction(vote), unavailable);
+  assert.equal(f.encryptions(), 5);
+}
+
+test('a user vote fans out once and rolls back journal, history and every seal on late lease loss', t => authorPollAction(t));
+test('native SQLCipher preserves protected vote fanout and withdrawal after reopen', { skip: !nativePath },
+  t => authorPollAction(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('the protected writer rejects a vote after the displayed poll acquires a missing dependency', async t => {
+  const f = await fixture(t);
+  f.setCapability(true);
+  await f.append(160, { ...eventBody(poll), definition });
+  const action = { kind: 'vote', choiceId: (await f.snapshot()).options[0].id };
+  const early = { id: id(161), type: 'poll.vote', parents: [poll.id, id(162)], actorProfileId: peerId, choiceId: optionA };
+  await f.append(163, eventBody(early, 2, poll.id));
+  assert.equal((await f.snapshot()).partial, true);
+  assert.deepEqual(await f.stageAction(action), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+});
+
+test('native SQLCipher rolls back a vote if selection retires after the protected callback settles', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  f.setCapability(true);
+  await f.append(164, { ...eventBody(poll), definition });
+  f.retireAtCommit();
+  assert.deepEqual(await f.stageAction({ kind: 'vote', choiceId: (await f.snapshot()).options[0].id }), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 1);
+  assert.deepEqual(await f.queue(), { items: [], nextCursor: null });
+  assert.equal(await f.raw(tx => tx.getState('test-out-ratchet', 'counter')), null);
+  assert.equal((await f.snapshot()).own, undefined);
+});
+
+test('the author can vote on the exact outgoing history row until it is deleted', async t => {
+  const f = await fixture(t);
+  f.setCapability(true);
+  const local = { ...poll, actorProfileId: profileId,
+    closeDeviceRef: interactiveDeviceRef(toPeer.senderDeviceId, binding.recipientAuthorization) };
+  await f.stage({ ...eventBody(local, 1, null, localScope), definition });
+  const snapshot = () => f.raw(async tx => {
+    const row = await tx.readConversationInteractiveItem({ profileId, peerId, messageId: localScope.rootMessageId,
+      direction: 'outgoing', nowMs: 100 });
+    return readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits: journal, requireCurrent: () => true });
+  });
+  const vote = { kind: 'vote', choiceId: (await snapshot()).options[1].id };
+  assert.deepEqual(await f.stageAction(vote), { status: 'unavailable' });
+  assert.deepEqual(await f.stageAction(vote, { direction: 'outgoing' }), { status: 'staged', historyChanged: true });
+  assert.deepEqual((await snapshot()).own, { status: 'choice', choiceId: vote.choiceId });
+  assert.equal(f.seals.at(-1).body.previousWriterEventId, local.id);
+  assert.equal(f.seals.at(-1).body.writerSequence, 2);
+  assert.equal(await f.raw(tx => tx.removeOutgoingHistory({ profileId, peerId, messageId: localScope.rootMessageId })), true);
+  assert.deepEqual(await f.stageAction(vote, { direction: 'outgoing' }), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 2);
+});
+
+test('a checklist mark resolves the exact item incarnation and its observed conflict heads', async t => {
+  const f = await fixture(t);
+  f.setCapability(true);
+  const a = 'item-a';
+  const b = 'item-b';
+  const root = { id: rootScope.rootEventId, type: 'checklist.create', parents: [], actorProfileId: peerId,
+    items: [{ itemId: a, text: 'A' }, { itemId: b, text: 'B' }] };
+  await f.append(141, { ...eventBody(root), definition: { title: 'Checklist' } });
+  const { items: original } = await f.snapshot();
+  const theirs = { id: id(143), type: 'checklist.mark', parents: [root.id], actorProfileId: peerId, itemId: b, checked: true };
+  await f.append(142, eventBody(theirs, 2, root.id));
+  const ours = { id: id(144), type: 'checklist.mark', parents: [root.id], actorProfileId: profileId, itemId: b, checked: false };
+  await f.stage(eventBody(ours));
+  assert.equal((await f.snapshot()).items[1].mark, 'conflict');
+  const remove = { id: id(146), type: 'checklist.remove', parents: [theirs.id], actorProfileId: peerId, itemId: a };
+  await f.append(147, eventBody(remove, 3, theirs.id));
+  assert.deepEqual((await f.snapshot()).items.map(item => item.id), [original[1].id]);
+  assert.deepEqual(await f.stageAction({ kind: 'mark', itemId: original[0].id, checked: true }), { status: 'unavailable' });
+  assert.deepEqual(await f.stageAction({ kind: 'mark', itemId: original[1].id, checked: true }), { status: 'staged', historyChanged: true });
+  const marked = f.seals.at(-1).body;
+  assert.equal(marked.previousWriterEventId, ours.id);
+  assert.deepEqual(marked.event.parents, [root.id, ours.id, theirs.id].sort());
+  assert.equal(marked.event.itemId, b);
+  assert.equal((await f.snapshot()).items[0].mark, 'checked');
 });

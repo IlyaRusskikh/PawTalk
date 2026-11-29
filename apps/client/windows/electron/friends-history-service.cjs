@@ -79,6 +79,26 @@ function readRequestAction(input) {
   return { peerId, token, kind, cursor: null };
 }
 
+function readInteractiveAction(input) {
+  const fields = ['peerId', 'token', 'messageId', 'direction', 'action'];
+  if (!input || typeof input !== 'object' || Reflect.ownKeys(input).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(input, field))) return null;
+  const { peerId, token, messageId, direction, action } = input;
+  if (typeof peerId !== 'string' || !profilePattern.test(peerId) || typeof token !== 'string' || !cursorPattern.test(token) ||
+      typeof messageId !== 'string' || !profilePattern.test(messageId) || !['incoming', 'outgoing'].includes(direction) ||
+      !action || typeof action !== 'object' || !Object.hasOwn(action, 'kind')) return null;
+  const scope = { peerId, token, messageId, direction };
+  if (action.kind === 'vote' && Reflect.ownKeys(action).length === 2 && Object.hasOwn(action, 'choiceId') &&
+      (action.choiceId === null || (typeof action.choiceId === 'string' && /^option-[a-f0-9]{64}$/.test(action.choiceId)))) {
+    return { ...scope, action: { kind: 'vote', choiceId: action.choiceId } };
+  }
+  if (action.kind === 'mark' && Reflect.ownKeys(action).length === 3 && ['itemId', 'checked'].every(field => Object.hasOwn(action, field)) &&
+      typeof action.itemId === 'string' && /^item-[a-f0-9]{64}$/.test(action.itemId) && typeof action.checked === 'boolean') {
+    return { ...scope, action: { kind: 'mark', itemId: action.itemId, checked: action.checked } };
+  }
+  return null;
+}
+
 function readRequest(request, operation) {
   const addressed = operation === 'read' || operation === 'conversation';
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
@@ -390,7 +410,7 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged,
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
   messaging, attachmentFiles }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
@@ -542,12 +562,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const deviceId = await provider.getDeviceId({ profileId, signal });
       if (!mayProceed() || typeof deviceId !== 'string' || !profilePattern.test(deviceId)) return;
       await requireIdentity();
-      const scoped = source => ({ transaction: callback => source.transaction(async tx => {
+      const scoped = source => ({ transaction: (callback, beforeCommit) => source.transaction(async tx => {
         await requireIdentity();
         const result = await callback(tx);
         await requireIdentity();
+        beforeCommit?.();
         return result;
-      }) });
+      }, beforeCommit) });
       const storage = scoped(store);
       if ((file || interactive) && typeof store.delivery === 'function') {
         storage.delivery = bind => {
@@ -581,6 +602,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const outbox = await provider.openOutbox({ storage, profileId, deviceId, requireCurrent: mayProceed, signal });
         await requireIdentity();
         lifecycle.worker = createRelayInteractiveOutboxWorker({ ...workerOptions, outbox, pageLimit });
+        lifecycle.outbox = outbox;
       } else lifecycle.worker = createRelayOutboxWorker(workerOptions);
     })().catch(() => {}).finally(() => {
       if (!lifecycle.worker && lease[lane] === lifecycle) lease[lane] = undefined;
@@ -616,7 +638,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       await requireIdentity();
       if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) throw new Error('Friends inbox device unavailable');
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
-        onTextCommitted() {
+        onTextCommitted(kind) {
+          if (kind === 'friends-interactive' && mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
+            if (mayRead()) return onTimelineChanged();
+          }).catch(() => {});
           if (mayRead() && onBadgeChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onBadgeChanged();
           }).catch(() => {});
@@ -930,6 +955,47 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const provider = messaging?.interactiveOutbox;
     return provider && [provider.getDeviceId, provider.openOutbox, provider.resolveRoute].every(method => typeof method === 'function') &&
       Number.isSafeInteger(provider.pageLimit) && provider.pageLimit > 0 ? provider : null;
+  }
+
+  async function actOnInteractiveMessage(input) {
+    const request = readInteractiveAction(input);
+    if (!request) return { status: 'invalid-request' };
+    const provider = interactiveOutboxProvider();
+    if (!interactiveHistoryLimits || typeof provider?.resolveActionTargets !== 'function') return { status: 'unavailable' };
+    const { token, peerId, messageId, direction, action } = request;
+    const epoch = revision;
+    const lease = current;
+    const slot = deliverySlot;
+    if (!lease || !slot || slot.token !== token || slot.peerId !== peerId || slot.profileId !== lease.profileId) {
+      return { status: 'invalid-request' };
+    }
+    const lifecycle = lease.interactiveOutbox;
+    if (!lifecycle || lifecycle.actionPending) return { status: 'busy' };
+    const { signal } = lifecycle.controller;
+    const requireCurrent = () => !signal.aborted && allowed(epoch) && current === lease && deliverySlot === slot;
+    lifecycle.actionPending = true;
+    try {
+      await lifecycle.ready;
+      if (!requireCurrent()) return { status: 'locked' };
+      if (typeof lifecycle.outbox?.stageAction !== 'function') return { status: 'unavailable' };
+      const { profileId } = lease;
+      const target = await provider.resolveActionTargets({ profileId, peerId, pairRevision: slot.pairRevision, signal, requireCurrent });
+      if (!requireCurrent()) return { status: 'locked' };
+      if (!target) return { status: 'unavailable' };
+      const result = await lifecycle.outbox.stageAction({ peerId, messageId, direction, action, expectedPairRevision: slot.pairRevision,
+        targetDeviceIds: target.targetDeviceIds, expiresAtMs: target.expiresAtMs, requireCurrent });
+      if (result?.status === 'staged' && !signal.aborted) lifecycle.worker.wake();
+      if (!requireCurrent()) return { status: 'locked' };
+      if (result?.status !== 'staged') return { status: 'unavailable' };
+      if (result.historyChanged && onTimelineChanged) void Promise.resolve().then(() => {
+        if (requireCurrent()) return onTimelineChanged();
+      }).catch(() => {});
+      return { status: 'queued' };
+    } catch {
+      return { status: requireCurrent() ? 'unavailable' : 'locked' };
+    } finally {
+      lifecycle.actionPending = false;
+    }
   }
 
   function clearAttachmentAudience() {
@@ -2082,6 +2148,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           deliverySlot = { token: deliveryToken, profileId, peerId: payload.peerId,
             friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
           payload.deliveryToken = deliveryToken;
+          if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
+            payload.canInteract = true;
+          }
           if (projection.updateHead) {
             const { head, inboxHead } = projection.updateHead;
             deliverySlot.initialInboxHead = inboxHead;
@@ -2264,6 +2333,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     setContactHidden: input => read(input, 'hidden'),
     saveConversationDraft: input => read(input, 'draft'),
     sendConversation: input => read(input, 'send'),
+    actOnInteractiveMessage,
     deliveryStatuses: input => read(input, 'delivery-status'),
     readConversationUpdates: input => read(input, 'conversation-updates'),
     requests: input => read(input, 'requests'),
@@ -2308,6 +2378,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     ['friends-conversation-mark-read', 'markConversationRead', 1],
     ['friends-conversation-draft-save', 'saveConversationDraft', 1],
     ['friends-conversation-send', 'sendConversation', 1],
+    ['friends-interactive-act', 'actOnInteractiveMessage', 1],
     ['friends-conversation-delivery-status', 'deliveryStatuses', 1],
     ['friends-conversation-updates', 'readConversationUpdates', 1],
     ['friends-contacts-list', 'friends', 1],
