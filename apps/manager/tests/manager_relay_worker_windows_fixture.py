@@ -18,7 +18,7 @@ _FIRST = dict(revision=1, operation='d' * 64, digest='e' * 64)
 _NEXT = dict(revision=2, operation='f' * 64, digest='0' * 64)
 
 
-def worker(root, manager, server):
+def worker(root, manager, server, genesis=None):
     # Only this fixture trusts its synthetic installed package and temp root.
     config.secure = lambda _path: None
     controller.admin = lambda: True
@@ -29,8 +29,9 @@ def worker(root, manager, server):
         installed = dict(project=_PROJECT, windows={'sha256': _ARTIFACT})
         config.save(instance.state_file, installed)
         with config.lock(instance.relay_recovery.lock_file, timeout=3):
+            first = _FIRST if genesis is None else controller._relay_reset_head(json.loads(genesis))
             instance.relay_recovery._provision_locked(
-                installed, _GENERATION, 2, _FIRST, allow_genesis=True, relay_id=_RELAY)
+                installed, _GENERATION, 2, first, allow_genesis=True, relay_id=_RELAY)
     live = relay_host_worker._process_liveness(relay_host_worker._windows_kernel(), int(manager), int(server))
     try:
         relay_host_worker._serve(instance, sys.stdin.buffer, sys.stdout.buffer, live)
