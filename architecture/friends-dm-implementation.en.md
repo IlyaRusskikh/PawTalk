@@ -412,6 +412,12 @@ The protected writer saves the prepared ciphertext, outgoing history row, ratche
 
 For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
 
+### Private Relay checkpoint exchange
+
+Server and Manager can exchange an aggregate checkpoint receipt over a supplied, deadline-bound local channel. Both verify a fresh challenge bound to the installed Server, runtime, authority head and operation. Manager authenticates the exact response, checks the staged bytes against the receipt and records the final checkpoint while the independent supervisor pause is still held. The exchange closes its own capture once the reply is sent. The supervisor retains responsibility for the pause and for invalidating the final checkpoint before writes resume.
+
+The integration runs against the Go Server, Python Manager and SQLite on Windows and Linux with a test broker and a controlled pause. The installed service channel and backup export still require integration.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
