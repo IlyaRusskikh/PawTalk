@@ -9,7 +9,7 @@ const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.c
 
 const { createHash, randomBytes } = require('node:crypto');
 const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
-const { retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
+const { readStoredDMOutgoingFile, retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
@@ -220,10 +220,16 @@ function readAttachmentSelection(input, fields) {
   const selection = { peerId: input.peerId };
   for (const field of fields) {
     const pattern = field === 'token' ? cursorPattern : profilePattern;
-    if (!Object.hasOwn(input, field) || typeof input[field] !== 'string' || !pattern.test(input[field])) return null;
+    if (!Object.hasOwn(input, field) || typeof input[field] !== 'string') return null;
+    if (field === 'direction' ? input[field] !== 'outgoing' : !pattern.test(input[field])) return null;
     selection[field] = input[field];
   }
   return selection;
+}
+
+function readAttachmentPreviewSelection(input) {
+  const hasDirection = input && typeof input === 'object' && Object.hasOwn(input, 'direction');
+  return readAttachmentSelection(input, hasDirection ? ['messageId', 'direction'] : ['messageId']);
 }
 
 function validAttachmentPreview(preview) {
@@ -763,8 +769,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     try { return confirm() === true; } catch { return false; }
   }
 
-  function runAttachmentAction(input, confirmDocument, fields, enabled, work) {
-    const selection = readAttachmentSelection(input, fields);
+  function runAttachmentAction(selection, confirmDocument, enabled, work) {
     if (!selection || !enabled || typeof confirmDocument !== 'function' || attachmentAction || ended || failed) {
       return Promise.resolve({ status: 'unavailable' });
     }
@@ -775,15 +780,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function saveAttachment(input, confirmDocument) {
-    return runAttachmentAction(input, confirmDocument, ['messageId'], Boolean(attachmentFiles), saveAttachmentFromHistory);
+    return runAttachmentAction(readAttachmentSelection(input, ['messageId']), confirmDocument,
+      Boolean(attachmentFiles), saveAttachmentFromHistory);
   }
 
   function withStoredAttachment(lease, selection, requireCurrent, use = record => record) {
     const { profileId, store } = lease;
-    const readStored = attachmentFiles.read ?? readStoredDMIncomingFile;
+    const { peerId, messageId, direction } = selection;
+    const incoming = attachmentFiles.read ?? readStoredDMIncomingFile;
+    const outgoing = attachmentFiles.readOutgoing ?? readStoredDMOutgoingFile;
     return store.transaction(async tx => {
       if (!requireCurrent()) throw new AttachmentActionStopped('locked');
-      const record = await readStored(tx, { profileId, ...selection });
+      const record = direction === 'outgoing' ? await outgoing(tx, { profileId, peerId, messageId, nowMs: now() }) :
+        await incoming(tx, { profileId, peerId, messageId });
       const confirmed = await readIdentity();
       if (!requireCurrent() || confirmed?.profileId !== profileId) throw new AttachmentActionStopped('locked');
       if (!record) throw new AttachmentActionStopped('none');
@@ -843,7 +852,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   function previewAttachment(input, confirmDocument) {
     const enabled = typeof attachmentFiles?.preview === 'function' && typeof attachmentFiles.directory === 'function';
-    return runAttachmentAction(input, confirmDocument, ['messageId'], enabled, previewAttachmentFromHistory);
+    return runAttachmentAction(readAttachmentPreviewSelection(input), confirmDocument, enabled, previewAttachmentFromHistory);
   }
 
   async function previewAttachmentFromHistory(selection, documentIsCurrent) {
@@ -863,7 +872,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const originalStamp = attachmentStamp(stored);
       // Decryption and image validation do not hold the protected writer.
       preview = await attachmentFiles.preview({ directory: attachmentFiles.directory(lease.profileId),
-        address, manifest, requireCurrent, signal });
+        address, manifest, direction: selection.direction, requireCurrent, signal });
       if (!requireCurrent()) return { status: 'locked' };
       if (!validAttachmentPreview(preview)) return { status: 'unavailable' };
       await withStoredAttachment(lease, selection, requireCurrent, record => {
@@ -909,11 +918,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function queueAttachment(input, confirmDocument) {
-    return runAttachmentAction(input, confirmDocument, ['token'], attachmentQueueEnabled(), queueOutgoingAttachment);
+    return runAttachmentAction(readAttachmentSelection(input, ['token']), confirmDocument,
+      attachmentQueueEnabled(), queueOutgoingAttachment);
   }
 
   function retryAttachment(input, confirmDocument) {
-    return runAttachmentAction(input, confirmDocument, ['messageId', 'token'], attachmentQueueEnabled(), queueOutgoingAttachment);
+    return runAttachmentAction(readAttachmentSelection(input, ['messageId', 'token']), confirmDocument,
+      attachmentQueueEnabled(), queueOutgoingAttachment);
   }
 
   async function queueOutgoingAttachment(selection, documentIsCurrent) {
@@ -2157,7 +2168,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
   }
   ipcMain.handle('friends-attachment-preview', async (event, ...args) => {
     authorized(event);
-    const selection = args.length === 1 ? readAttachmentSelection(args[0], ['messageId']) : null;
+    const selection = args.length === 1 ? readAttachmentPreviewSelection(args[0]) : null;
     if (!selection || !captureAttachmentDocument) return { status: 'unavailable' };
     let confirm;
     try { ({ confirm } = captureAttachmentDocument(event)); } catch { return { status: 'locked' }; }

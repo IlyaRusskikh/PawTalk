@@ -7,10 +7,11 @@ import test from 'node:test';
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
-import { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents } from '../electron/dm-outgoing-file-intent.cjs';
+import { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
 import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
 import { beginFriendsMediaPublication, readFriendsMediaPublication } from '../electron/friends-media-publication.cjs';
+import { previewReceivedFriendsFile } from '../electron/friends-received-file-store.cjs';
 
 const id = digit => digit.repeat(64);
 const profileId = id('a');
@@ -132,6 +133,36 @@ async function queueAndDeliver(t, native) {
 test('outgoing files survive offline queueing and reopen, keeping exact per-device attempts until receipt', t => queueAndDeliver(t));
 test('native SQLCipher preserves offline file history and durable per-device attempts', { skip: !nativePath }, t =>
   queueAndDeliver(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function previewOutgoing(t, native) {
+  const f = await fixture(t, native);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+  await fs.writeFile(f.sourcePath, png);
+  const { messageId } = await f.queue();
+  await fs.unlink(f.sourcePath);
+  await f.reopen();
+  const logical = { profileId, peerId, messageId, nowMs: now() };
+  const read = (changes = {}) => f.tx(tx => readStoredDMOutgoingFile(tx, { ...logical, ...changes }));
+  const { manifest } = await read();
+  const preview = () => previewReceivedFriendsFile({ directory: f.directory, manifest, direction: 'outgoing', requireCurrent: () => true });
+  const result = await preview();
+  assert.equal(result.mediaType, 'image/png');
+  assert.deepEqual(Buffer.from(result.bytes), png);
+  assert.equal(await read({ peerId: id('d') }), null);
+  assert.equal(await read({ messageId: id('e') }), null);
+  const file = path.join(f.directory, `${manifest.file.fileId}.sealed`);
+  const corrupted = await fs.readFile(file);
+  corrupted[0] ^= 1;
+  await fs.writeFile(file, corrupted);
+  await assert.rejects(preview());
+  assert.equal(await f.tx(tx => tx.removeOutgoingHistory(logical)), true);
+  assert.equal(await read(), null);
+  assert.deepEqual(await fs.readdir(f.directory), [path.basename(file)], 'immediate access ends before physical cleanup');
+}
+
+test('outgoing preview authenticates the local copy and follows the exact protected history row', t => previewOutgoing(t));
+test('native outgoing preview resolves after SQLCipher reopen and is revoked by deletion', { skip: !nativePath }, t =>
+  previewOutgoing(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
 test('source and pair validation fail closed before queuing; deletion prevents a new network attempt', async t => {
   const f = await fixture(t);

@@ -337,6 +337,7 @@ test('attachment retry IPC accepts the exact peer, message and token and keeps f
 
 test('attachment preview IPC accepts only exact address fields and suppresses stale or unsupported bytes', async () => {
   const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64) };
+  const outgoing = { ...target, direction: 'outgoing' };
   const calls = [];
   const produced = [];
   let foreground = true;
@@ -344,7 +345,7 @@ test('attachment preview IPC accepts only exact address fields and suppresses st
   const setup = fixture(undefined, () => foreground, undefined, {
     capture: () => ({ confirm: () => currentDocument, notify: () => assert.fail('preview is inline') }),
     async preview(input, confirm) {
-      assert.deepEqual(input, target);
+      assert.deepEqual(input, calls.length === 0 ? outgoing : target);
       assert.equal(confirm(), true);
       calls.push(input);
       const call = calls.length;
@@ -355,11 +356,13 @@ test('attachment preview IPC accepts only exact address fields and suppresses st
       return { status: 'ready', mediaType: call === 4 ? 'image/gif' : 'image/jpeg', bytes, path: 'private locator' };
     },
   });
-  for (const args of [[], [target, null], [{ ...target, token: 'extra' }], [{ ...target, messageId: 'not-addressed' }]]) {
+  for (const args of [[], [target, null], [{ ...target, token: 'extra' }], [{ ...target, messageId: 'not-addressed' }],
+    [{ ...outgoing, path: 'renderer source' }], [{ ...target, direction: undefined }], [{ ...target, direction: 'incoming' }],
+    [{ ...target, direction: { kind: 'outgoing' } }]]) {
     assert.deepEqual(await setup.previewAttachment(...args), { status: 'unavailable' });
   }
   assert.deepEqual(calls, []);
-  assert.deepEqual(await setup.previewAttachment(target),
+  assert.deepEqual(await setup.previewAttachment(outgoing),
     { status: 'ready', mediaType: 'image/jpeg', bytes: produced[0] });
   assert.deepEqual(await setup.previewAttachment(target), { status: 'locked' });
   foreground = true;

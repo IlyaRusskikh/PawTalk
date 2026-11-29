@@ -241,6 +241,23 @@ async function retryFriendsFileIntent({ storage, directory, profileId, peerId, m
   });
 }
 
+async function readStoredDMOutgoingFile(tx, { profileId, peerId, messageId, nowMs }) {
+  if (![profileId, peerId, messageId].every(isId) || profileId === peerId || !positive(nowMs)) throw unavailable();
+  const logical = { profileId, peerId, messageId };
+  const history = await tx.readOutgoingHistory({ ...logical, nowMs });
+  if (!history?.attachment) return null;
+  const locator = await tx.getState(locatorNamespace, locatorKey(profileId, logical));
+  if (locator === null) return null;
+  if (locator.length !== 32) throw unavailable();
+  const fileId = locator.toString('hex');
+  const intent = await readIntent(tx, profileId, fileId);
+  if (intent?.peerId !== peerId || intent?.messageId !== messageId) throw unavailable();
+  const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: profileId, fileId });
+  if (!manifestMatches(manifest, { ...logical, deviceId: intent.deviceId, originAuthorization: intent.originAuthorization }) ||
+      JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(history.attachment)) throw unavailable();
+  return { manifest };
+}
+
 async function hasActiveFriendsFileCycle(tx, profileId, fileId, cycleId) {
   const intent = await readIntent(tx, profileId, fileId);
   return !!intent && !intent.retired && (intent.cycleId ?? fileId) === cycleId;
@@ -316,4 +333,4 @@ async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, chec
 }
 
 module.exports = { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
-  hasActiveFriendsFileCycle, readFileIntentPairState };
+  hasActiveFriendsFileCycle, readFileIntentPairState, readStoredDMOutgoingFile };

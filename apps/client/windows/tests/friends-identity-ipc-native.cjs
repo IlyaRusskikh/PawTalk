@@ -148,6 +148,7 @@ client.then(async window => {
   assert.equal(await run(copy(message)), undefined);
   assert.deepEqual(await run(saveAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(previewAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
+  assert.deepEqual(await run(previewAttachment({ ...attachment, direction: 'incoming' })), { status: 'unavailable' });
   assert.deepEqual(await run(queueAttachment({ ...queueTarget, sourcePath: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'unavailable' });
   assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
@@ -160,6 +161,7 @@ client.then(async window => {
   assert.equal(await run(rejected(copyShown, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   assert.deepEqual(await run(saveAttachment(attachment)), { status: 'locked' });
   assert.deepEqual(await run(previewAttachment(attachment)), { status: 'locked' });
+  assert.deepEqual(await run(previewAttachment({ ...attachment, direction: 'outgoing' })), { status: 'locked' });
   focused = true;
   powerMonitor.emit('lock-screen');
   assert.equal(await run(rejected(copy('synthetic locked clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);

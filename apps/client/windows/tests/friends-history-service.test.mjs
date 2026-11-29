@@ -988,9 +988,12 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
   let writers = 0;
   let record = { address: { senderProfileId: peerId, recipientProfileId: profileId },
     manifest: { file: { originalName: '**literal**.bin' }, key: 'synthetic manifest key' } };
+  let outgoingRecord = { manifest: { file: { originalName: 'outgoing.png' }, key: 'outgoing manifest key' } };
+  let nowMs = 100;
   const stores = [];
   let actions;
   const reads = [];
+  const outgoingReads = [];
   const save = t.mock.fn(async options => {
     assert.equal(writers, 0, 'bulk file verification must remain outside the protected writer');
     await prepare?.(actions);
@@ -1030,6 +1033,7 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
       return store;
     },
     mayRead: () => shown,
+    now: () => nowMs,
     attachmentFiles: {
       directory: scope => 'profile media directory: ' + scope,
       read: async (tx, scope) => {
@@ -1037,6 +1041,12 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
         assert.equal(tx.store.scope, scope.profileId);
         reads.push(scope);
         return scope.profileId === profileId && scope.peerId === peerId && scope.messageId === messageId ? record : null;
+      },
+      readOutgoing: async (tx, scope) => {
+        assert.equal(writers, 1);
+        assert.equal(tx.store.scope, scope.profileId);
+        outgoingReads.push(scope);
+        return scope.profileId === profileId && scope.peerId === peerId && scope.messageId === messageId && scope.nowMs < 200 ? outgoingRecord : null;
       },
       pick: picker, save, preview,
     },
@@ -1048,9 +1058,11 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
     rotateProfile: () => { currentProfile = otherProfileId; },
     changeFile: () => { record = { ...record, manifest: { ...record.manifest, key: 'different manifest key' } }; },
     deleteFile: () => { record = null; },
+    changeOutgoingFile: () => { outgoingRecord = { manifest: { ...outgoingRecord.manifest, key: 'replaced outgoing key' } }; },
+    expireOutgoingFile: () => { nowMs = 200; },
   };
   t.after(() => service.close());
-  return { save, picker, preview, stores, reads,
+  return { save, picker, preview, stores, reads, outgoingReads,
     saveAttachment: (input = { peerId, messageId }) => service.saveAttachment(input, () => documentCurrent),
     previewAttachment: (input = { peerId, messageId }) => service.previewAttachment(input, () => documentCurrent) };
 }
@@ -1160,6 +1172,52 @@ test('preview clears discarded bytes on lock, profile, document, attachment or m
     assert.deepEqual(await setup.previewAttachment(), { status });
     assert.deepEqual([...new Uint8Array(bytes)], [0, 0, 0]);
     assert.equal(setup.picker.mock.callCount(), 0);
+  }
+});
+
+test('preview keeps same-ID outgoing and incoming files separate before and after decryption', async t => {
+  const target = { peerId, messageId };
+  const outgoing = { ...target, direction: 'outgoing' };
+  const scope = { profileId, ...target };
+  const readOutgoing = { ...scope, nowMs: 100 };
+  const incomingBytes = Uint8Array.of(11).buffer;
+  const outgoingBytes = Uint8Array.of(12).buffer;
+  const setup = attachmentExportFixture(t, { async previewFile(options, actions) {
+    if (!options.direction) {
+      assert.equal(options.manifest.key, 'synthetic manifest key');
+      assert.equal(options.address.senderProfileId, peerId);
+      return { bytes: incomingBytes, mediaType: 'image/png' };
+    }
+    assert.equal(options.direction, 'outgoing');
+    assert.equal(options.manifest.key, 'outgoing manifest key');
+    assert.equal(options.address, undefined);
+    actions.deleteFile();
+    return { bytes: outgoingBytes, mediaType: 'image/png' };
+  } });
+  for (const invalid of [{ ...outgoing, address: {} }, { ...target, direction: 'incoming' }, { ...target, direction: undefined }]) {
+    assert.deepEqual(await setup.previewAttachment(invalid), { status: 'unavailable' });
+  }
+  assert.deepEqual(await setup.saveAttachment(outgoing), { status: 'unavailable' });
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'ready', bytes: incomingBytes, mediaType: 'image/png' });
+  assert.deepEqual(await setup.previewAttachment(outgoing), { status: 'ready', bytes: outgoingBytes, mediaType: 'image/png' });
+  assert.deepEqual(setup.reads, [scope, scope]);
+  assert.deepEqual(setup.outgoingReads, [readOutgoing, readOutgoing]);
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'none' });
+  assert.deepEqual(await setup.previewAttachment({ ...outgoing, peerId: otherPeerId }), { status: 'none' });
+  assert.equal(setup.preview.mock.callCount(), 2);
+});
+
+test('outgoing preview rechecks its selected record and expiry before returning bytes', async t => {
+  for (const transition of ['changeOutgoingFile', 'expireOutgoingFile']) {
+    const bytes = Uint8Array.of(23).buffer;
+    const setup = attachmentExportFixture(t, { async previewFile(_options, actions) {
+      actions[transition]();
+      return { bytes, mediaType: 'image/png' };
+    } });
+    assert.deepEqual(await setup.previewAttachment({ peerId, messageId, direction: 'outgoing' }), { status: 'none' });
+    assert.deepEqual([...new Uint8Array(bytes)], [0]);
+    assert.deepEqual(setup.reads, []);
+    assert.deepEqual(setup.outgoingReads.map(read => read.nowMs), [100, transition === 'expireOutgoingFile' ? 200 : 100]);
   }
 });
 

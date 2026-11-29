@@ -129,7 +129,7 @@ interface Window {
     copyFriendsProfileId?(profileId: string): Promise<void>;
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
-    previewFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentPreviewResult>;
+    previewFriendsAttachment?(input: { peerId: string; messageId: string; direction?: 'outgoing' }): Promise<FriendsAttachmentPreviewResult>;
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     retryFriendsAttachment?(input: { peerId: string; messageId: string; token: string }): Promise<FriendsAttachmentRetryResult>;
     getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;

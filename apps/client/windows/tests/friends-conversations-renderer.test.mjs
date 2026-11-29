@@ -2241,7 +2241,7 @@ async function run() {
     attachment:{ ...fileItem.attachment, bytes:16 * 1024 * 1024 + 1 } };
   const previewPage = { ...queuePage, items:[largeImage, unsupportedImage, genericImage, fileItem] };
   const attachmentRow = item => [...(messages()?.querySelectorAll('li') ?? [])]
-    .find(row => row.id.endsWith('-incoming:' + item.messageId));
+    .find(row => row.id.endsWith('-' + (item.direction ?? 'incoming') + ':' + item.messageId));
   const previewToggleFor = item => attachmentRow(item)?.querySelector('.friends-attachment-actions button[aria-expanded]');
   const previewImage = () => profile()?.querySelector('.friends-attachment-preview');
   await enterFriends([{ peerId }]);
@@ -2305,9 +2305,39 @@ async function run() {
   await enterFriends([{ peerId }]);
   const unmountOpen = opens.length;
   await click(peerId);
-  (await request(opens, unmountOpen, [peerId, null])).resolve(previewPage);
+  const outgoingImageName = 'Sent [image](https://file-preview.invalid/outgoing.png)';
+  const outgoingImage = { ...queuedFile, messageId:fileItem.messageId, text:outgoingImageName,
+    attachment:{ ...fileItem.attachment, name:outgoingImageName } };
+  (await request(opens, unmountOpen, [peerId, null])).resolve({ ...previewPage, outgoingHistory:true,
+    items:[outgoingImage, ...previewPage.items] });
   (await until(() => previewToggleFor(fileItem), 'Preview action did not return after reopening')).click();
   (await request(previewRequests, 6, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  const incomingImage = await until(previewImage, 'Incoming image disappeared beside the equal outgoing identifier');
+  check(incomingImage.closest('li') === attachmentRow(fileItem) && previewToggleFor(outgoingImage)?.getAttribute('aria-expanded') === 'false',
+    'Incoming image expanded the outgoing row with the same identifier');
+  previewToggleFor(outgoingImage).click();
+  const outgoingPreviewAddress = { peerId, messageId:fileItem.messageId, direction:'outgoing' };
+  const unavailableOutgoingPreview = await request(previewRequests, 7, [outgoingPreviewAddress]);
+  check(!incomingImage.hasAttribute('src') && !previewImage() && previewToggleFor(fileItem).getAttribute('aria-expanded') === 'false',
+    'Switching equal identifiers left the incoming source or expansion active');
+  unavailableOutgoingPreview.resolve({ status:'unavailable' });
+  await until(() => attachmentRow(outgoingImage)?.querySelector('.friends-attachment [role=alert]'), 'Unavailable outgoing preview omitted its row feedback');
+  check(!attachmentRow(fileItem)?.querySelector('.friends-attachment [role=alert]'), 'Outgoing failure affected the incoming row');
+  previewToggleFor(outgoingImage).click();
+  (await request(previewRequests, 8, [outgoingPreviewAddress])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  const sentPreview = await until(() => previewImage()?.naturalWidth === 1 && previewImage(), 'Outgoing image did not decode');
+  check(sentPreview.closest('li') === attachmentRow(outgoingImage) && sentPreview.src.startsWith('data:image/png;base64,') &&
+    sentPreview.alt === outgoingImageName && !attachmentRow(outgoingImage)?.querySelector('a[href]'),
+    'Outgoing preview was not restricted to the authorized row and a local source');
+  const outgoingRemovalIndex = removals.length;
+  attachmentRow(outgoingImage).querySelector('[aria-label="Удалить сообщение"]').dispatchEvent(new MouseEvent('click', {
+    bubbles:true, cancelable:true, shiftKey:true,
+  }));
+  (await request(removals, outgoingRemovalIndex, [peerId, fileItem.messageId, 'outgoing'])).resolve({ status:'removed' });
+  await until(() => !previewImage() && !sentPreview.hasAttribute('src'), 'Deleting the outgoing image retained its preview source');
+  (await request(opens, unmountOpen + 1, [peerId, null])).resolve(previewPage);
+  (await until(() => previewToggleFor(fileItem), 'Deleting outgoing history hid the distinct incoming attachment')).click();
+  (await request(previewRequests, 9, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
   const lastImage = await until(previewImage, 'Missing preview before leaving Friends');
   showPage('profile');
   await until(() => !previewImage() && !lastImage.hasAttribute('src'), 'Leaving Friends did not release the active preview');

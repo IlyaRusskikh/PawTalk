@@ -7,7 +7,7 @@ const path = require('node:path');
 const { inspectImage } = require('../../../../shared/image.mjs');
 const { readVerifiedFriendsFile } = require('./friends-file-crypto.cjs');
 const { friendsFileReadOptions, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
-const { receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
+const { outgoingFriendsMediaDescriptor, receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
 const { withFriendsMediaDirectory } = require('./friends-media-quota.cjs');
 const { beginFriendsMediaPublication, reconcileFriendsMediaPublication, requireAbsentFriendsMediaNames,
   syncFriendsMediaDirectory } = require('./friends-media-publication.cjs');
@@ -248,12 +248,14 @@ async function saveReceivedFriendsFile({ directory, address, manifest: rawManife
   }
 }
 
-async function previewReceivedFriendsFile({ directory, address, manifest: rawManifest, requireCurrent, signal }) {
+async function previewReceivedFriendsFile({ directory, address, manifest: rawManifest, requireCurrent, signal, direction }) {
   if (!path.isAbsolute(directory) || typeof requireCurrent !== 'function') {
     throw new TypeError('Invalid received Friends file preview inputs');
   }
   const manifest = readFriendsFileManifest(rawManifest);
-  const file = path.join(directory, receivedFriendsMediaDescriptor(address, manifest).name);
+  // Direction is resolved with the protected history locator by the caller.
+  const descriptor = direction === 'outgoing' ? outgoingFriendsMediaDescriptor(manifest) : receivedFriendsMediaDescriptor(address, manifest);
+  const file = path.join(directory, descriptor.name);
   const check = () => checkCurrent(requireCurrent, signal);
   check();
   if (manifest.file.plaintextBytes > maxPreviewBytes) return null;
