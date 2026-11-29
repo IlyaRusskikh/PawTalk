@@ -24,7 +24,7 @@ function uniqueIds(values) {
   return ids;
 }
 
-function normalize(event, { rootEventId, authorProfileId, peerProfileId }) {
+function normalizeFriendsCausalEvent(event, { rootEventId, authorProfileId, peerProfileId }) {
   const { id, parents, actorProfileId, type } = event ?? {};
   if ((!pollTypes.has(type) && !checklistTypes.has(type)) ||
       (actorProfileId !== authorProfileId && actorProfileId !== peerProfileId)) throw invalid();
@@ -212,7 +212,7 @@ function projectFriendsCausalObject({ rootEventId, authorProfileId, peerProfileI
   if (authorProfileId === peerProfileId || !Array.isArray(input)) throw invalid();
   const events = new Map();
   for (const raw of input) {
-    const event = normalize(raw, { rootEventId, authorProfileId, peerProfileId });
+    const event = normalizeFriendsCausalEvent(raw, { rootEventId, authorProfileId, peerProfileId });
     const previous = events.get(event.id);
     if (previous && JSON.stringify(previous) !== JSON.stringify(event)) return { status: 'history-conflict', reason: 'event-id' };
     events.set(event.id, event);
@@ -227,4 +227,4 @@ function projectFriendsCausalObject({ rootEventId, authorProfileId, peerProfileI
   return { ...projection, ...coverage };
 }
 
-module.exports = { projectFriendsCausalObject };
+module.exports = { projectFriendsCausalObject, normalizeFriendsCausalEvent };
