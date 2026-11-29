@@ -1,10 +1,13 @@
 const { createPrivateKey, createPublicKey, generateKeyPairSync, sign } = require('node:crypto');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { preparePrivateContactCard, readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
+const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
+const { friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
+const initializingByCredentials = new WeakMap();
 
 function storedRootKey(encoded) {
   const invalid = () => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID' });
@@ -29,6 +32,28 @@ function rootPublicIdentity(key) {
   return Object.freeze({ profileId, profileKey });
 }
 
+function encodeRootCredential(encoded, genesis) {
+  return JSON.stringify({ version: 2, privateKey: encoded, genesis });
+}
+
+function readRootCredential(saved) {
+  if (typeof saved !== 'string' || !saved.startsWith('{')) return { privateKey: storedRootKey(saved), legacy: true };
+  const invalid = () => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID' });
+  if (Buffer.byteLength(saved) > 4096) throw invalid();
+  let parsed;
+  try { parsed = JSON.parse(saved); } catch { throw invalid(); }
+  if (parsed?.version !== 2 || encodeRootCredential(parsed.privateKey, parsed.genesis) !== saved ||
+      (parsed.genesis !== null && (!parsed.genesis || parsed.genesis.record?.revision !== 1))) throw invalid();
+  const privateKey = storedRootKey(parsed.privateKey);
+  if (parsed.genesis) {
+    const { profileKey } = rootPublicIdentity(privateKey);
+    const { root, approval, record } = parsed.genesis;
+    if (parsed.genesis.version !== 2 || root !== profileKey || record.devices?.length !== 1 || !readSignedRosterDevice({ pinnedRoot: profileKey,
+      proof: parsed.genesis, deviceId: approval?.writerDevice, nowMs: 1 })) throw invalid();
+  }
+  return { privateKey, encoded: parsed.privateKey, genesis: parsed.genesis, legacy: false };
+}
+
 // Instantiate once per Client main process. Only explicit onboarding calls
 // create a root; reads never import or infer trust from Community credentials.
 class FriendsIdentity {
@@ -42,7 +67,73 @@ class FriendsIdentity {
   async get() {
     if (this.#creating) return this.#creating;
     const saved = await this.#credentials.load(rootCredential, { required: true });
-    return saved === null ? null : rootPublicIdentity(storedRootKey(saved));
+    return saved === null ? null : rootPublicIdentity(readRootCredential(saved).privateKey);
+  }
+
+  // An enrollment policy explicitly supplies deadlines. Store the exact
+  // signed genesis alongside the fresh root before publishing its checkpoint.
+  // Older or recovered root-only credentials cannot sign a new genesis here.
+  async initializeLocalRoster({ expectedProfileId, devices, rosters, expiresAtMs, writerValidUntilMs,
+    requireCurrent, clock = Date.now }) {
+    if (typeof requireCurrent !== 'function' || typeof clock !== 'function' || typeof devices?.create !== 'function' ||
+        typeof devices?.get !== 'function' || typeof devices?.signInitialRoster !== 'function' ||
+        typeof rosters?.readCheckpoint !== 'function' || typeof rosters?.observe !== 'function') {
+      throw new TypeError('Invalid Friends roster enrollment context');
+    }
+    const previous = initializingByCredentials.get(this.#credentials) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(() => this.#initializeRoster({ expectedProfileId, devices, rosters,
+      expiresAtMs, writerValidUntilMs, requireCurrent, clock }));
+    initializingByCredentials.set(this.#credentials, current);
+    try {
+      return await current;
+    } finally {
+      if (initializingByCredentials.get(this.#credentials) === current) initializingByCredentials.delete(this.#credentials);
+    }
+  }
+
+  async #initializeRoster({ expectedProfileId, devices, rosters, expiresAtMs, writerValidUntilMs, requireCurrent, clock }) {
+    const live = () => requireCurrent() === true;
+    if (!live()) return { status: 'locked' };
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (!live()) return { status: 'locked' };
+    if (root.status) return root;
+    if (root.legacy) return { status: 'existing-profile' };
+    const at = clock();
+    if (!Number.isSafeInteger(at) || at <= 0) return { status: 'invalid-roster-window' };
+    const scope = { localProfileId: root.profileId, pinnedRoot: root.profileKey };
+    const checkpoint = await rosters.readCheckpoint(scope);
+    if (!live()) return { status: 'locked' };
+    let proof = root.genesis;
+    if (!proof) {
+      if (checkpoint) return { status: 'existing-roster' };
+      if (!Number.isSafeInteger(expiresAtMs) || !Number.isSafeInteger(writerValidUntilMs) ||
+          expiresAtMs <= at || writerValidUntilMs < expiresAtMs) return { status: 'invalid-roster-window' };
+      const device = await devices.create(root.profileId);
+      if (!live()) return { status: 'locked' };
+      const approval = { writerDevice: device.deviceId, writerKey: device.deviceKey, afterRevision: 0,
+        afterDigest: null, formerAuthority: null, validUntilMs: writerValidUntilMs };
+      approval.signature = sign(null, friendsRosterWriterFrame(root.profileKey, approval), root.privateKey).toString('base64url');
+      proof = await devices.signInitialRoster({ profileId: root.profileId, approval, expiresAtMs, clock, requireCurrent });
+      if (!proof || !live()) return { status: 'locked' };
+      if (await rosters.readCheckpoint(scope)) return live() ? { status: 'existing-roster' } : { status: 'locked' };
+      const latest = await this.#credentials.load(rootCredential, { required: true });
+      if (!live()) return { status: 'locked' };
+      if (latest !== encodeRootCredential(root.encoded, null)) return { status: 'identity-mismatch' };
+      await this.#credentials.save(rootCredential, encodeRootCredential(root.encoded, proof));
+    }
+    if (!live()) return { status: 'locked' };
+    const device = await devices.get(root.profileId);
+    if (!live()) return { status: 'locked' };
+    if (device?.deviceId !== proof.approval.writerDevice || device.deviceKey !== proof.approval.writerKey) {
+      return { status: 'device-required' };
+    }
+    if (checkpoint?.head.revision > 1) return { status: 'existing-roster' };
+    const nowMs = clock();
+    if (!Number.isSafeInteger(nowMs) || nowMs < at || nowMs >= proof.record.expiresAtMs) return { status: 'roster-expired' };
+    const observed = await rosters.observe({ ...scope, proof, headProof: proof, nowMs });
+    if (!live()) return { status: 'locked' };
+    if (!['accepted', 'unchanged'].includes(observed.decision)) return { status: 'roster-unavailable' };
+    return { status: 'ready', deviceId: device.deviceId, rosterHead: observed.head.digest };
   }
 
   async create() {
@@ -99,22 +190,23 @@ class FriendsIdentity {
     if (this.#creating) await this.#creating;
     const saved = await this.#credentials.load(rootCredential, { required: true });
     if (saved === null) return { status: 'identity-required' };
-    const privateKey = storedRootKey(saved);
+    const stored = readRootCredential(saved);
+    const { privateKey } = stored;
     const { profileId, profileKey } = rootPublicIdentity(privateKey);
     if (profileId !== expectedProfileId) return { status: 'identity-mismatch' };
-    return { privateKey, profileId, profileKey };
+    return { ...stored, profileId, profileKey };
   }
 
   async #loadOrCreate() {
     const saved = await this.#credentials.load(rootCredential, { required: true });
-    if (saved !== null) return rootPublicIdentity(storedRootKey(saved));
+    if (saved !== null) return rootPublicIdentity(readRootCredential(saved).privateKey);
 
     const { privateKey } = generateKeyPairSync('ed25519');
     const der = privateKey.export({ format: 'der', type: 'pkcs8' });
     try {
       const encoded = der.toString('base64url');
       const identity = rootPublicIdentity(privateKey);
-      await this.#credentials.save(rootCredential, encoded);
+      await this.#credentials.save(rootCredential, encodeRootCredential(encoded, null));
       return identity;
     } finally {
       der.fill(0);

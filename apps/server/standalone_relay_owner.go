@@ -10,17 +10,18 @@ import (
 // The verified launcher supplies the qualified policies and broker. Proving
 // the current host authority does not grant mailbox use.
 type standaloneRelayPolicy struct {
-	sessions      relaySessionLimits
-	authorize     authorizeRelaySession
-	directRoute   authorizeRelayDirectRoute
-	broker        relayDeviceBroker
-	queue         relaypolicy.FriendRequestQueueLimits
-	maxTTL        time.Duration
-	maxInFlight   int
-	friendRequest *relayFriendRequestPolicy
-	signalPreKeys *relaySignalPreKeyPolicy
-	attachments   *standaloneRelayAttachmentPolicy
-	directConsent *standaloneRelayDirectConsentPolicy
+	sessions          relaySessionLimits
+	authorize         authorizeRelaySession
+	directRoute       authorizeRelayDirectRoute
+	broker            relayDeviceBroker
+	queue             relaypolicy.FriendRequestQueueLimits
+	maxTTL            time.Duration
+	maxInFlight       int
+	friendRequest     *relayFriendRequestPolicy
+	signalPreKeys     *relaySignalPreKeyPolicy
+	attachments       *standaloneRelayAttachmentPolicy
+	directConsent     *standaloneRelayDirectConsentPolicy
+	rosterPublication *relayRosterPublicationPolicy
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -71,6 +72,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
 		return nil, nil, errRelayHostObservationDenied
 	}
+	if policy.rosterPublication != nil && !policy.rosterPublication.valid(relayStartupMaxAuthorityRows) {
+		return nil, nil, errRelayHostObservationDenied
+	}
 	consent, err := policy.consentMailboxPolicy()
 	if err != nil {
 		return nil, nil, err
@@ -98,6 +102,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys, directConsent: consent,
+	}
+	if policy.rosterPublication != nil {
+		mailbox.rosterPublisher = &relayRosterPublisher{gate: gate, policy: *policy.rosterPublication}
 	}
 	stop := sessions.stop
 	if policy.attachments != nil {

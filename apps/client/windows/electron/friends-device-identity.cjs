@@ -1,6 +1,7 @@
 'use strict';
 
-const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } = require('node:crypto');
+const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto');
+const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { signRelayDeviceChallenge } = require('./dm-relay-session.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
@@ -95,6 +96,34 @@ class FriendsDeviceIdentity {
         socket, expected: selected, challenge: received, deviceKey: key, maxChallengeMs, maxClockSkewMs, clock,
       });
       return withCurrent ? withCurrent(signCurrent) : signCurrent();
+    });
+  }
+
+  // Initial enrollment signs only the existing v2 genesis transcript and
+  // only under an approval for this exact protected device key.
+  async signInitialRoster({ profileId, approval: input, expiresAtMs, clock, requireCurrent }) {
+    const { writerDevice, writerKey, afterRevision, afterDigest, formerAuthority, validUntilMs, signature } = input ?? {};
+    if (afterRevision !== 0 || afterDigest !== null || formerAuthority !== null ||
+        !Number.isSafeInteger(validUntilMs) || !Number.isSafeInteger(expiresAtMs) || expiresAtMs > validUntilMs ||
+        typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature) ||
+        typeof clock !== 'function' || typeof requireCurrent !== 'function') return null;
+    const approval = Object.freeze({ writerDevice, writerKey, afterRevision, afterDigest, formerAuthority, validUntilMs, signature });
+    return this.#use(profileId, async (_slot, key) => {
+      if (key === null || requireCurrent() !== true) return null;
+      const device = publicIdentity(profileId, key);
+      if (device.deviceId !== writerDevice || device.deviceKey !== writerKey) return null;
+      const root = await this.#friendsIdentity.get();
+      const at = clock();
+      if (root?.profileId !== profileId || !Number.isSafeInteger(at) || at <= 0 || at >= expiresAtMs ||
+          requireCurrent() !== true) return null;
+      const frame = friendsRosterWriterFrame(root.profileKey, approval);
+      const rootKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: root.profileKey }, format: 'jwk' });
+      const bytes = Buffer.from(signature, 'base64url');
+      if (bytes.toString('base64url') !== signature || !verify(null, frame, rootKey, bytes)) return null;
+      const authorityId = createHash('sha256').update(frame).update(bytes).digest('hex');
+      const record = { revision: 1, predecessor: null, expiresAtMs, devices: [{ deviceId: writerDevice, deviceKey: writerKey }] };
+      record.signature = sign(null, friendsRosterRecordFrame(root.profileKey, authorityId, record), key).toString('base64url');
+      return { version: 2, root: root.profileKey, approval, record };
     });
   }
 

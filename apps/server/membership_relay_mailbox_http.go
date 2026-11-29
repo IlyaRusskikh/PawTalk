@@ -71,6 +71,8 @@ type relayMailboxHTTPRequest struct {
 	preKeyProof                          json.RawMessage
 	requestID, friendCode, codeID        string
 	requesterID                          string
+	grantID                              string
+	rosterPublicationProof               json.RawMessage
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -84,7 +86,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requesterId": &request.requesterID,
-		"objectId":    &request.objectID, "attachmentIds": &request.attachmentIDs,
+		"grantId":     &request.grantID, "roster": &request.rosterPublicationProof,
+		"objectId": &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
 	decoder := json.NewDecoder(body)
@@ -116,6 +119,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"profileId", "deviceId", "rosterHead", "scopes"}
 	case "finish":
 		expected = []string{"nonce", "signature"}
+	case "publishRoster":
+		expected = []string{"grantId", "roster", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitWithAttachments":
@@ -255,6 +260,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	if request.op != "submitWithAttachments" && r.ContentLength > relayMailboxRequestLimit {
 		parseErr = errRelaySessionDenied
 	}
+	if request.op == "publishRoster" && r.ContentLength > relayRosterProofLimit+512 {
+		parseErr = errRelaySessionDenied
+	}
 	headers := r.Header.Values("Authorization")
 	binding, bindErr := relayTLSStateBinding(*r.TLS)
 	written := false
@@ -327,6 +335,19 @@ func relayMailboxBearer(authorization []string) (string, error) {
 func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, authorization []string, binding [32]byte, reply func(any) error) error {
 	mailbox := handler.mailbox
+	if request.op == "publishRoster" {
+		if len(authorization) != 0 || mailbox.rosterPublisher == nil {
+			return errRelayRosterDenied
+		}
+		proof, err := readRelayRosterPublicationProof(request.rosterPublicationProof)
+		if err != nil {
+			return err
+		}
+		return mailbox.rosterPublisher.publish(ctx, binding, request.grantID, proof, request.signature,
+			func(handoff context.Context, result relayRosterPublicationResult) error {
+				return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
+			})
+	}
 	if request.op == "begin" || request.op == "finish" {
 		if len(authorization) != 0 {
 			return errRelaySessionDenied

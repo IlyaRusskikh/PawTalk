@@ -204,7 +204,11 @@ The private Electron signer checks the expected relay generation, device, roster
 
 The private roster v2 signs ordered device ID/key pairs. Each 64-character device ID is derived from the exact Ed25519 public key. The roster writer remains separately root-authorized, with a transfer signed against the current checkpoint. Go and Electron use the same framed fields. Electron retains v1 inspection and refuses to downgrade a v2 checkpoint to a roster that carries only IDs.
 
+The internal Client enrollment operation can sign the first v2 roster for an explicitly created Friends root and its first protected device. The policy supplies both deadlines. The Client saves the exact proof with the protected root before committing its local checkpoint, so an interrupted write can resume with the same proof. Older root-only credentials require a separate enrollment or recovery decision. The installed enrollment flow and lifetime policy remain open.
+
 Relay verifies a signed v2 genesis or consecutive successor in a single authorized writer transaction. Authenticated conflicts in the comparable history quarantine its committed head, even if the conflicting record expired for use. Session authority requires the independently verified current head for the live generation and the device's exact key in the stored roster. Receiving requires the exact live grant, and the session expires no later than its policy, grant and roster deadlines. The host and current-directory providers and network provisioning remain separate gates. This bootstrap accepts v2 genesis through the authenticated observation path and requires explicit continuity for existing histories.
+
+An explicitly enabled standalone Relay policy allows the authorized writer to publish the roster before opening a mailbox session. The writer signs the exact grant and roster head for the Relay generation and current TLS connection. The Relay checks the grant and commits changes under Host authority. An identical publication can be retried. Installed activation still requires a Client publisher, a trusted source for the grant, and a configured policy.
 
 ### Manager observation of the Relay authority checkpoint
 
