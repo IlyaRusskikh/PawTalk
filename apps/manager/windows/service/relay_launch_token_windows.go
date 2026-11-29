@@ -14,6 +14,45 @@ type windowsTokenDefaultDACL struct {
 	acl *windows.ACL
 }
 
+func isWindowsRelayServiceSID(sid *windows.SID) bool {
+	// An individual NT SERVICE SID has RID 80 plus five account-specific RIDs.
+	const serviceSIDBaseRID = 80
+	return sid != nil && sid.IsValid() && sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY &&
+		sid.SubAuthorityCount() == 6 && sid.SubAuthority(0) == serviceSIDBaseRID
+}
+
+// Prepare a private primary token for the suspended child. The SCM service's
+// own token keeps its original defaults for Community and ordinary operations.
+func prepareWindowsRelayPrimaryToken(source windows.Token, service, system *windows.SID) (windows.Token, error) {
+	if source == 0 || !isWindowsRelayServiceSID(service) || system == nil || !system.IsWellKnown(windows.WinLocalSystemSid) {
+		return 0, errWindowsRelayThreadIsolation
+	}
+	protected, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;" + system.String() + ")(A;;GA;;;" + service.String() + ")(A;;RC;;;OW)")
+	if err != nil {
+		return 0, errWindowsRelayThreadIsolation
+	}
+	acl, _, err := protected.DACL()
+	if err != nil || acl == nil {
+		return 0, errWindowsRelayThreadIsolation
+	}
+	var child windows.Token
+	const childRights = windows.TOKEN_ASSIGN_PRIMARY | windows.TOKEN_DUPLICATE | windows.TOKEN_QUERY | windows.TOKEN_ADJUST_DEFAULT
+	if err := windows.DuplicateTokenEx(source, childRights, nil, windows.SecurityImpersonation, windows.TokenPrimary, &child); err != nil {
+		return 0, err
+	}
+	defaults := windowsTokenDefaultDACL{acl: acl}
+	err = windows.SetTokenInformation(child, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&defaults)), uint32(unsafe.Sizeof(defaults)))
+	runtime.KeepAlive(protected)
+	if err == nil {
+		err = verifyWindowsRelayThreadDefaults(child, service, system)
+	}
+	if err != nil {
+		child.Close()
+		return 0, err
+	}
+	return child, nil
+}
+
 // Later threads can inherit the token's default DACL. Its Owner Rights ACE
 // removes the implicit WRITE_DAC of the owner, which can otherwise be the
 // shared LocalService account even when its SID is absent from the DACL.

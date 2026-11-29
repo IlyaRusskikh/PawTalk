@@ -175,7 +175,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		t.Fatalf("live reservation was eligible for cleanup: %v", err)
 	}
 	start := relaypolicy.AttachmentCleanupCursor{}
-	if next, count, err := mailbox.reconcile(ctx, start, 1); err != nil || count != 0 || next != start {
+	if next, count, err := mailbox.reconcile(ctx, start, 1, fixture.now); err != nil || count != 0 || next != start {
 		t.Fatalf("expired scan included a live object: %v, %d, %v", next, count, err)
 	}
 
@@ -222,11 +222,11 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		t.Fatalf("exact publication recovery: %+v, %v", published, err)
 	}
 	fixture.now = input.ExpiresAt.Add(time.Millisecond)
-	next, count, err := mailbox.reconcile(ctx, start, 1)
+	next, count, err := mailbox.reconcile(ctx, start, 1, fixture.now)
 	if err != nil || count != 1 || next.ID != reserved.ID {
 		t.Fatalf("expired scan did not reconcile reserved file: %v, %d, %v", next, count, err)
 	}
-	if end, count, err := mailbox.reconcile(ctx, next, 1); err != nil || count != 0 || end != start {
+	if end, count, err := mailbox.reconcile(ctx, next, 1, fixture.now); err != nil || count != 0 || end != start {
 		t.Fatalf("completed scan did not reset its cursor: %v, %d, %v", end, count, err)
 	}
 	if err := mailbox.expire(ctx, reserved.ID); err != nil {
@@ -255,8 +255,17 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	if err := os.WriteFile(freshPath, []byte("torn ciphertext"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	fixture.now = second.ExpiresAt
+	cutoff := fixture.now
+	page, count, err := mailbox.reconcile(ctx, start, 1, cutoff)
+	if !errors.Is(err, errRelayAttachmentCiphertext) || count != 0 || page.ID != fresh.ID {
+		t.Fatalf("bad file did not advance the current sweep: %v, %d, %v", page, count, err)
+	}
 	fixture.now = third.ExpiresAt
-	end, count, err := mailbox.reconcile(ctx, start, 3)
+	if end, count, err := mailbox.reconcile(ctx, page, 1, cutoff); err != nil || count != 0 || end != start {
+		t.Fatalf("a newly expired reservation extended an existing sweep: %v, %d, %v", end, count, err)
+	}
+	end, count, err := mailbox.reconcile(ctx, start, 3, fixture.now)
 	if !errors.Is(err, errRelayAttachmentCiphertext) || count != 1 || end != start {
 		t.Fatalf("bad file prevented later cleanup: %v, %d, %v", end, count, err)
 	}
@@ -273,7 +282,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	if err := os.WriteFile(freshPath, payload, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, count, err := mailbox.reconcile(ctx, start, 3); err != nil || count != 1 {
+	if _, count, err := mailbox.reconcile(ctx, start, 3, fixture.now); err != nil || count != 1 {
 		t.Fatalf("next pass did not retry charged removal: %d, %v", count, err)
 	}
 	if _, err := os.Stat(freshPath); !errors.Is(err, os.ErrNotExist) {

@@ -68,58 +68,44 @@ type windowsRelaySuspendedChild struct {
 	resumed               bool
 }
 
-// createWindowsRelaySuspendedChild is a launch primitive, not a qualification
-// gate. The caller must verify the artifact, real LocalService token and its
-// subsequent-thread policy before use, and authorize durable authority before
-// supplying bootstrap material and resuming. token == 0 permits a same-account
-// native fixture and does not satisfy the privileged broker's own checks.
+// Same-account native fixtures do not satisfy the privileged broker's checks.
 func createWindowsRelaySuspendedChild(exe string, command func(readHandle windows.Handle) []string,
-	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR) (*windowsRelaySuspendedChild, error) {
-	return createWindowsRelaySuspendedChildWithPayload(exe, command, workDir, environment, token, descriptor, 0, nil)
+	workDir string, environment *uint16, descriptor *windows.SECURITY_DESCRIPTOR) (*windowsRelaySuspendedChild, error) {
+	return createWindowsRelaySuspendedChildWithPayload(exe, command, workDir, environment, 0, descriptor, 0, nil)
 }
 
-// The qualified launch owner selects and locks the generation directory under
-// its filesystem policy before calling this entry. The native launch only
-// transfers that already opened capability, never a path or a handle supplied
-// by configuration, and keeps the ordinary bootstrap format when absent.
+// The qualified launch owner verifies the Server artifact, selects the exact
+// registered service SID and opens any generation directory. This primitive
+// prepares the child token and transfers only the already opened capability.
+// The caller still authorizes durable authority before resuming the child.
 func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHandle windows.Handle) []string,
 	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
 	payload windows.Handle, service *windows.SID) (*windowsRelaySuspendedChild, error) {
 	if !filepath.IsAbs(exe) || !filepath.IsAbs(workDir) || command == nil || descriptor == nil {
 		return nil, errWindowsRelayBootstrap
 	}
-	if payload != 0 {
-		if (token != 0) != (service != nil) || !windowsRelayLaunchPayloadMatches(payload, descriptor, service) {
-			return nil, errWindowsRelayBootstrap
-		}
-		if service != nil {
-			groups, err := token.GetTokenGroups()
-			if err != nil {
-				return nil, errWindowsRelayPeer
-			}
-			pinned := false
-			for _, group := range groups.AllGroups() {
-				if group.Sid.Equals(service) && group.Attributes&(windows.SE_GROUP_ENABLED|windows.SE_GROUP_USE_FOR_DENY_ONLY) == windows.SE_GROUP_ENABLED {
-					pinned = true
-				}
-			}
-			if !pinned {
-				return nil, errWindowsRelayPeer
-			}
-		}
+	if (token != 0) != (service != nil) || (payload != 0 && !windowsRelayLaunchPayloadMatches(payload, descriptor, service)) {
+		return nil, errWindowsRelayBootstrap
 	}
+	var primary windows.Token
 	if token != 0 {
 		system, systemErr := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 		localService, serviceErr := windows.CreateWellKnownSid(windows.WinLocalServiceSid)
 		hostUser, hostErr := windows.GetCurrentProcessToken().GetTokenUser()
 		serverUser, serverErr := token.GetTokenUser()
 		if systemErr != nil || serviceErr != nil || hostErr != nil || serverErr != nil ||
-			!hostUser.User.Sid.Equals(system) || !serverUser.User.Sid.Equals(localService) {
+			!hostUser.User.Sid.Equals(system) || !serverUser.User.Sid.Equals(localService) || !windowsRelayTokenHasServiceSID(token, service) {
 			return nil, errWindowsRelayPeer
 		}
 		if !windowsRelayProcessSecurityMatches(descriptor, system) {
 			return nil, errWindowsRelayProcessIsolation
 		}
+		var err error
+		primary, err = prepareWindowsRelayPrimaryToken(token, service, system)
+		if err != nil {
+			return nil, err
+		}
+		defer primary.Close()
 	}
 	holder := &windowsRelaySuspendedChild{}
 	var read windows.Handle
@@ -182,11 +168,11 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 		return nil, err
 	}
 	flags := uint32(windows.CREATE_SUSPENDED | windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW)
-	if token == 0 {
+	if primary == 0 {
 		err = windows.CreateProcess(application, line, &security, &security, true, flags,
 			environment, directory, &startup.StartupInfo, &holder.process)
 	} else {
-		err = windows.CreateProcessAsUser(token, application, line, &security, &security, true, flags,
+		err = windows.CreateProcessAsUser(primary, application, line, &security, &security, true, flags,
 			environment, directory, &startup.StartupInfo, &holder.process)
 	}
 	if err != nil {

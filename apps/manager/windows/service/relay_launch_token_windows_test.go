@@ -89,6 +89,63 @@ func TestWindowsRelayThreadDefaultsRequireRestrictedOwnerRights(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayPrimaryTokenPreparationLeavesSourceDefaultsUnchanged(t *testing.T) {
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := windows.StringToSid(windowsRelayFixtureServiceSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var processToken windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE, &processToken); err != nil {
+		t.Fatal(err)
+	}
+	defer processToken.Close()
+	var source windows.Token
+	const sourceRights = windows.TOKEN_DUPLICATE | windows.TOKEN_QUERY | windows.TOKEN_ADJUST_DEFAULT
+	if err := windows.DuplicateTokenEx(processToken, sourceRights, nil, windows.SecurityImpersonation, windows.TokenPrimary, &source); err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	setWindowsRelayFixtureDefaultDACL(t, source, "D:(A;;GA;;;SY)")
+	allServices, err := windows.StringToSid("S-1-5-80-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err := prepareWindowsRelayPrimaryToken(source, allServices, system); !errors.Is(err, errWindowsRelayThreadIsolation) {
+		if token != 0 {
+			token.Close()
+		}
+		t.Fatalf("the launch token accepted a shared service SID: %v", err)
+	}
+	child, err := prepareWindowsRelayPrimaryToken(source, service, system)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if windowsRelayFixtureTokenID(t, child) == windowsRelayFixtureTokenID(t, source) {
+		t.Fatal("the launcher must use a private token for the child")
+	}
+	if err := verifyWindowsRelayThreadDefaults(child, service, system); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyWindowsRelayThreadDefaults(source, service, system); !errors.Is(err, errWindowsRelayThreadIsolation) {
+		t.Fatalf("the source token's original defaults were unexpectedly qualified: %v", err)
+	}
+	tokenType, err := windowsRelayFixtureTokenType(child)
+	if err != nil || tokenType != windows.TokenPrimary {
+		t.Fatalf("child token type = %d, %v", tokenType, err)
+	}
+}
+
+func windowsRelayFixtureTokenType(token windows.Token) (uint32, error) {
+	var value, size uint32
+	err := windows.GetTokenInformation(token, windows.TokenType, (*byte)(unsafe.Pointer(&value)), uint32(unsafe.Sizeof(value)), &size)
+	return value, err
+}
+
 func windowsRelayFixtureTokenID(t *testing.T, token windows.Token) string {
 	t.Helper()
 	// TOKEN_STATISTICS starts with the kernel's per-token LUID.

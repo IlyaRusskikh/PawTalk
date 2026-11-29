@@ -111,20 +111,27 @@ func verifyWindowsRelayServiceToken(process windows.Handle, account, service, sy
 	}
 	defer token.Close()
 	user, err := token.GetTokenUser()
-	if err != nil || !user.User.Sid.Equals(account) {
+	if err != nil || !user.User.Sid.Equals(account) || !windowsRelayTokenHasServiceSID(token, service) {
 		return errWindowsRelayPeer
+	}
+	return verifyWindowsRelayThreadDefaults(token, service, system)
+}
+
+func windowsRelayTokenHasServiceSID(token windows.Token, service *windows.SID) bool {
+	if !isWindowsRelayServiceSID(service) {
+		return false
 	}
 	groups, err := token.GetTokenGroups()
 	if err != nil {
-		return errWindowsRelayPeer
+		return false
 	}
 	for _, group := range groups.AllGroups() {
 		if group.Sid.Equals(service) &&
 			group.Attributes&(windows.SE_GROUP_ENABLED|windows.SE_GROUP_USE_FOR_DENY_ONLY) == windows.SE_GROUP_ENABLED {
-			return verifyWindowsRelayThreadDefaults(token, service, system)
+			return true
 		}
 	}
-	return errWindowsRelayPeer
+	return false
 }
 
 func bindWindowsRelayHostPipe(serverProcess windows.Handle, descriptor *windows.SECURITY_DESCRIPTOR) (*windowsRelayHostPipe, error) {

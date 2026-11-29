@@ -7,6 +7,8 @@ const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanc
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
 
+const previewHistoryLimit = 8;
+
 const activeStore = new AsyncLocalStorage();
 const ownedConnections = new WeakSet();
 const maxTextBytes = 64 * 1024;
@@ -503,6 +505,23 @@ function openTransaction(connection, profileId) {
         return { items, coverage, nextCursor };
       });
     },
+    async readConversationPreview({ profileId: owner, peerId, nowMs, mayRead }) {
+      unreadKeys(owner, peerId);
+      let cursor = null;
+      // Tombstones can leave empty pages. Bound directory work and omit a
+      // preview if the last live message is deeper or stored without an index.
+      for (let checked = 0; checked < previewHistoryLimit && mayRead(); checked++) {
+        const input = { profileId: owner, peerId, cursor, limit: 1, includeReceivedAt: true };
+        const page = hasTimeline && (cursor === null || cursor.phase === 'timeline')
+          ? await operations.readConversationTimeline({ ...input, nowMs }) : null;
+        const history = page ?? await operations.readIncomingHistory(input);
+        const item = history.items[0];
+        if (item) return item.direction === 'outgoing' || item.sequence !== null ? item : null;
+        cursor = history.nextCursor;
+        if (cursor === null || cursor.phase === 'legacy') break;
+      }
+      return null;
+    },
     readConversationTimelineHead({ profileId: owner, peerId }) {
       const timeline = timelineKeys(owner, peerId);
       return run(async () => {
@@ -923,6 +942,7 @@ function openTransaction(connection, profileId) {
       return run(() => connection.remove(record));
     },
   };
+  if (!hasInboxHistory) delete operations.readConversationPreview;
   if (!hasTimeline) {
     delete operations.readConversationTimeline;
     delete operations.readConversationTimelineHead;

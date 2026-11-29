@@ -225,7 +225,7 @@ class FriendsPairStore {
     return { favorite, activity, peerId };
   }
 
-  async #listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly }) {
+  async #listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly, projectPreview }) {
     const local = this.#localProfileId;
     const ranked = [];
     let before = '';
@@ -267,6 +267,13 @@ class FriendsPairStore {
           if (hiddenOnly) row.hidden = true;
           if (alias !== null) row.alias = alias;
           if (unread > 0) row.unread = unread;
+          if (projectPreview && typeof tx.readConversationPreview === 'function') {
+            if (!readAllowed(mayRead)) break;
+            const item = await tx.readConversationPreview({ profileId: local, peerId, nowMs, mayRead });
+            if (!readAllowed(mayRead)) break;
+            const preview = projectPreview(item);
+            if (preview !== null) row.preview = preview;
+          }
           rows.push(row);
         }
       });
@@ -276,7 +283,8 @@ class FriendsPairStore {
     return { rows, nextCursor: ranked.length > limit ? ranked[limit - 1] : null };
   }
 
-  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false, includeRequestScope = false }) {
+  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false, includeRequestScope = false,
+    projectPreview }) {
     const validCursor = cursor === null || (kind === 'friends' ? validRank(cursor) : isID(cursor));
     if ((kind !== 'friends' && kind !== 'requests' && kind !== 'blocked') || !validCursor ||
         !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0 ||
@@ -284,7 +292,7 @@ class FriendsPairStore {
         typeof includeRequestScope !== 'boolean' || (includeRequestScope && kind !== 'requests')) {
       throw invalidPair();
     }
-    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly });
+    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly, projectPreview });
     const local = this.#localProfileId;
     return this.#storage.transaction(async tx => {
       if (!readAllowed(mayRead)) return null;

@@ -98,7 +98,7 @@
 }
 .friends-directory-rows .friends-directory-conversation {
   display: grid;
-  grid-template-columns: 2.25em minmax(0, 1fr) 3.7ch;
+  grid-template-columns: 2.25em minmax(0, 1fr) 1em 6ch;
   grid-template-rows: repeat(2, minmax(1lh, auto));
   column-gap: .65em;
   row-gap: 0;
@@ -122,8 +122,11 @@
 }
 .friends-directory-name { grid-area: 1 / 2; font-weight: 600; }
 .friends-directory-profile { grid-area: 2 / 2; color: var(--muted); font-size: .86em; }
+.friends-directory-preview { grid-area: 2 / 2; display: flex; align-items: center; gap: .3em; min-width: 0; color: var(--muted); font-size: .86em; }
+.friends-directory-preview-status { display: inline-flex; flex: none; }
+.friends-directory-time { grid-area: 1 / 4; justify-self: end; color: var(--muted); font-size: .86em; white-space: nowrap; }
 .friends-directory-conversation .friends-directory-favorite { grid-area: 1 / 3; justify-self: end; }
-.friends-directory-conversation .friends-directory-unread { grid-area: 2 / 3; justify-self: end; }
+.friends-directory-conversation .friends-directory-unread { grid-area: 2 / 4; justify-self: end; }
 .friends-conversations { margin-top: 16px; }
 .friends-conversations-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .friends-conversations-peers, .friends-conversations-messages { display: grid; gap: 8px; }

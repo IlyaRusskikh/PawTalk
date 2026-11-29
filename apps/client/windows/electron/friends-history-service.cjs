@@ -13,6 +13,7 @@ const { resolveFriendsNotificationPreferences } = require('./friends-notificatio
 const { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt } =
   require('./friends-history-search.cjs');
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
+const { messagePreview } = require('../../../../shared/chat-format.mjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
@@ -28,6 +29,7 @@ const maxUpdateCursors = 128;
 const maxRelationshipTokens = 128;
 const maxRequestTokens = 128;
 const maxClipboardTextBytes = 64 * 1024; // Same bound as stored protected message text.
+const maxDirectoryPreviewPoints = 160;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
@@ -292,6 +294,24 @@ function coverUnread(snapshot, coverage) {
     nextSequence--;
   }
   return { snapshot: { ...snapshot, nextSequence }, markThrough: null };
+}
+
+function projectDirectoryPreview(item) {
+  if (item === null) return null;
+  if (typeof item?.text !== 'string' || !item.text.length || Buffer.byteLength(item.text) > maxClipboardTextBytes) {
+    throw new Error('Invalid Friends directory preview');
+  }
+  const points = Array.from(messagePreview(item.text).replace(/[\s\p{Bidi_Control}]+/gu, ' ').trim());
+  const text = points.length > maxDirectoryPreviewPoints ? points.slice(0, maxDirectoryPreviewPoints).join('') + '…' : points.join('');
+  const atMs = item.direction === 'outgoing' ? item.sentAtMs : item.receivedAtMs;
+  const preview = { text, ...(validReceivedAt(atMs) && { atMs }) };
+  if (item.direction === 'outgoing') {
+    if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(item.deliveryStatus)) {
+      throw new Error('Invalid outgoing Friends directory preview');
+    }
+    preview.deliveryStatus = item.deliveryStatus;
+  }
+  return preview;
 }
 
 function projectConversations(page) {
@@ -1374,6 +1394,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         page = await pairs.listDirectory({
           ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch), hiddenOnly: request.hiddenOnly,
           includeRequestScope: operation === 'requests' && Boolean(messaging?.requestActions),
+          projectPreview: operation === 'friends' ? projectDirectoryPreview : undefined,
         });
       } else if (operation === 'list') {
         const store = current.store;

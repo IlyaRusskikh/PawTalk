@@ -406,28 +406,33 @@ async function run() {
   };
 
   const wideAlias = 'Очень длинный псевдоним '.repeat(5).trim();
+  const preview = { text: 'Длинное сообщение '.repeat(15).trim(), atMs: Date.now(), deliveryStatus:'device-delivered' };
   await enterFriends([{ peerId, alias:originalAlias, unread:3 }, { peerId:secondPeer, unread:0 },
-    { peerId:'9'.repeat(64), alias:wideAlias, favorite:true, unread:103 }]);
+    { peerId:'9'.repeat(64), alias:wideAlias, favorite:true, unread:103, preview }]);
   const badge = await until(unreadBadge, 'Confirmed Friends unread count was not visible');
   check(badge.textContent.trim() === '3' && badge.getAttribute('aria-label') === 'Непрочитанных сообщений: 3'
     && profile().querySelectorAll('.friends-directory-unread').length === 2 && button(secondPeer) &&
     !button(secondPeer)?.querySelector('.friends-directory-unread'), 'Unread badge was missing, inaccessible, or shown for zero');
   const wideRow = button(wideAlias);
   const name = wideRow.querySelector('.friends-directory-name');
-  const publicId = wideRow.querySelector('.friends-directory-profile');
+  const body = wideRow.querySelector('.friends-directory-preview');
+  const fragment = body.querySelector('bdi');
+  const timestamp = wideRow.querySelector('time');
   const unread = wideRow.querySelector('.friends-directory-unread');
   const favorite = wideRow.querySelector('.friends-directory-favorite');
   check(wideRow.getAttribute('aria-labelledby') === name.id &&
-    wideRow.getAttribute('aria-describedby').split(' ').join(',') === [publicId.id, favorite.id, unread.id].join(',') &&
+    wideRow.getAttribute('aria-describedby').split(' ').join(',') === [body.id, timestamp.id, favorite.id, unread.id].join(',') &&
     unread.getAttribute('aria-label') === 'Непрочитанных сообщений: 103' && unread.textContent.trim() === '99+' &&
-    wideRow.querySelector('.avatar[aria-hidden=true]'), 'Compact list row lost accessible identity, favorite, or the full unread count');
+    wideRow.querySelector('.avatar[aria-hidden=true]') && fragment.textContent === preview.text &&
+    timestamp.dateTime === new Date(preview.atMs).toISOString() && body.querySelector('[aria-label="Доставлено"]'),
+    'Compact list row lost the real preview, timestamp, accessible identity, favorite or unread count');
   const narrowList = wideRow.closest('ul');
   narrowList.style.inlineSize = '180px';
-  check(name.scrollWidth > name.clientWidth && publicId.scrollWidth > publicId.clientWidth &&
-    getComputedStyle(name).textOverflow === 'ellipsis' && getComputedStyle(publicId).textOverflow === 'ellipsis' &&
+  check(name.scrollWidth > name.clientWidth && fragment.scrollWidth > fragment.clientWidth &&
+    getComputedStyle(name).textOverflow === 'ellipsis' && getComputedStyle(fragment).textOverflow === 'ellipsis' &&
     name.getBoundingClientRect().right <= unread.getBoundingClientRect().left &&
     name.getBoundingClientRect().width === button(secondPeer).querySelector('.friends-directory-name').getBoundingClientRect().width &&
-    favorite.getBoundingClientRect().right === unread.getBoundingClientRect().right,
+    timestamp.getBoundingClientRect().right === unread.getBoundingClientRect().right,
     'Narrow conversation rows did not reserve a right column and truncate both labels');
   narrowList.style.removeProperty('inline-size');
   await click('Только непрочитанные');
@@ -1162,9 +1167,11 @@ async function run() {
   try {
     window.dispatchEvent(new Event('blur'));
     publishDirectoryChange();
-    staleHidden.resolve(favoritePage([hiddenTarget]));
+    const privatePreview = 'Private preview after backgrounding';
+    staleHidden.resolve(favoritePage([{ ...hiddenTarget, preview: { ...preview, text:privatePreview } }]));
     await delay(70);
-    check(!button(originalAlias) && !shown(originalAlias) && !draftEditor() && contacts.length === pendingHidden + 1,
+    check(!button(originalAlias) && !shown(originalAlias) && !shown(privatePreview) && !draftEditor() &&
+      contacts.length === pendingHidden + 1,
       'Background directory signal or late hidden read exposed private rows');
   } finally {
     document.hasFocus = restoreFocusMethod;

@@ -233,11 +233,11 @@ func (mailbox *relayAttachmentMailbox) upload(ctx context.Context, binding [32]b
 // Reconcile progresses past failed objects so one failed removal cannot
 // starve later reservations. The next pass retries objects still charged.
 func (mailbox *relayAttachmentMailbox) reconcile(ctx context.Context, after relaypolicy.AttachmentCleanupCursor,
-	batch int) (relaypolicy.AttachmentCleanupCursor, int, error) {
+	batch int, through time.Time) (relaypolicy.AttachmentCleanupCursor, int, error) {
 	var candidates []relaypolicy.AttachmentCleanupCursor
 	if err := mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		candidates, err = relaypolicy.ExpiredAttachments(ctx, tx, mailbox.gate.authority.scope, mailbox.gate.clock(), after, batch)
+		candidates, err = relaypolicy.ExpiredAttachments(ctx, tx, mailbox.gate.authority.scope, through, after, batch)
 		return err
 	}); err != nil {
 		return after, 0, err

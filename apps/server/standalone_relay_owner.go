@@ -81,5 +81,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 			return nil, nil, err
 		}
 	}
-	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), stop, nil
+	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
+	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), func() {
+		stopMaintenance()
+		stop()
+	}, nil
 }

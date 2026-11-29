@@ -129,7 +129,7 @@ func TestWindowsRelayBootstrapUsesOnlyExplicitHandlesAndSuspendedStart(t *testin
 	child, err := createWindowsRelaySuspendedChild(image, func(inherited windows.Handle) []string {
 		return []string{"-test.run=^TestWindowsRelayBootstrapNativeChild$", "--",
 			fmt.Sprint(inherited), fmt.Sprint(decoy), strconv.Itoa(os.Getpid()), report}
-	}, temporary, nil, 0, descriptor)
+	}, temporary, nil, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}

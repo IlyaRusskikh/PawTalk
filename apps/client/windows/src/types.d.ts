@@ -99,7 +99,8 @@ type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsO
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true }
+type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true;
+  preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus'] } }
   | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string };
 type FriendsRequestResolution = { status: 'queued' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Avatar } from './Avatar';
 import { Icon } from './Controls';
-import { t } from './i18n';
+import { FriendsDeliveryIcon } from './FriendsMessageDelivery';
+import { t, useLanguage } from './i18n';
 import { Button } from './ui/Button';
 
 export type FriendsDirectoryAccess = {
@@ -51,6 +52,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const refreshBlocked = useRef(refreshPaused);
   const refreshForeground = useRef(false);
   const id = useId();
+  const language = useLanguage();
   const foreground = () => !document.hidden && document.hasFocus();
 
   const load = useCallback(async function load(previous?: DirectoryPage, refresh = false): Promise<void> {
@@ -226,8 +228,12 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>;
         if (kind === 'friends' && onOpen) {
           const nameId = id + '-name-' + row.peerId;
-          const profileId = alias ? id + '-profile-' + row.peerId : undefined;
-          const description = [profileId, favoriteId, countId].filter(Boolean).join(' ') || undefined;
+          const preview = 'preview' in row ? row.preview : undefined;
+          const date = preview?.atMs === undefined ? undefined : new Date(preview.atMs);
+          const timestamp = date && !Number.isNaN(date.getTime()) ? date : undefined;
+          const timeId = timestamp ? id + '-time-' + row.peerId : undefined;
+          const bodyId = preview || alias ? id + '-body-' + row.peerId : undefined;
+          const description = [bodyId, timeId, favoriteId, countId].filter(Boolean).join(' ') || undefined;
           return <li key={row.peerId}>
             <Button type="button" className="friends-directory-conversation" disabled={loadingMore}
               aria-labelledby={nameId} aria-describedby={description} data-friends-conversation
@@ -235,8 +241,15 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
               <Avatar name={alias || row.peerId}/>
               <bdi id={nameId} dir={alias ? 'auto' : 'ltr'} title={alias || row.peerId}
                 className={alias ? 'friends-directory-name friends-directory-alias' : 'friends-directory-name'}>{alias || row.peerId}</bdi>
-              {alias && <bdi id={profileId} dir="ltr" title={row.peerId} className="friends-directory-profile">{row.peerId}</bdi>}
+              {preview ? <span id={bodyId} className="friends-directory-preview">
+                {preview.deliveryStatus && <FriendsDeliveryIcon status={preview.deliveryStatus}/>}
+                <bdi dir="auto">{preview.text || t('Сообщение')}</bdi>
+              </span> : alias && <bdi id={bodyId} dir="ltr" title={row.peerId} className="friends-directory-profile">{row.peerId}</bdi>}
               {favoriteBadge}
+              {timestamp && <time id={timeId} className="friends-directory-time" dateTime={timestamp.toISOString()}
+                title={timestamp.toLocaleString(language)}>{timestamp.toDateString() === new Date(now).toDateString()
+                  ? timestamp.toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+                  : timestamp.toLocaleDateString(language, { day: 'numeric', month: 'numeric' })}</time>}
               {unreadBadge}
             </Button>
           </li>;

@@ -25,6 +25,13 @@ export function FriendsDeliveryButton({ status, onClick }: {
   </button>;
 }
 
+export function FriendsDeliveryIcon({ status }: { status: FriendsOutgoingMessage['deliveryStatus'] }) {
+  const [icon, label] = messages[status];
+  return <span className="friends-directory-preview-status" role="img" title={t(label)} aria-label={t(label)}>
+    <Icon name={icon} size={14}/>
+  </span>;
+}
+
 export function FriendsDeliveryDialog({ message, peer, onClose }: {
   message: FriendsOutgoingMessage;
   peer: string;

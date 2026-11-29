@@ -2250,6 +2250,38 @@ test('a hide staged before foreground revocation rolls back', { timeout: 3000 },
   assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id }]);
 });
 
+test('Friends directory projects only bounded current contact previews and discards a late read after privacy revocation', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let delay = false;
+  const readConversationPreview = t.mock.fn(async ({ mayRead }) => {
+    assert.equal(mayRead(), true);
+    if (delay) { entered.resolve(); await release.promise; }
+    return { ...item, direction: 'outgoing', sentAtMs: 500,
+      text: 'hello\n**world** ||private spoiler|| \u202e' + '🐾'.repeat(165), deliveryStatus: 'relay-accepted', receiptDigest: id('1') };
+  });
+  const setup = conversationFixture(t, undefined, undefined, { readConversationPreview });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  assert.deepEqual(await service.friends({}), { status: 'ready', rows: [{ peerId: contact.id, preview: {
+    text: 'hello world ••• ' + '🐾'.repeat(144) + '…', atMs: 500, deliveryStatus: 'relay-accepted',
+  } }], nextCursor: null });
+  assert.equal(readConversationPreview.mock.callCount(), 1);
+  await service.requests({});
+  await service.blocked({ cursor: null });
+  assert.equal(readConversationPreview.mock.callCount(), 1);
+
+  delay = true;
+  const pending = service.friends({});
+  await entered.promise;
+  setup.setForeground(false);
+  const revocation = service.invalidate();
+  release.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await revocation;
+});
+
 test('a local deletion invalidates stale cursors and mark tokens while preserving drafts and private unread coverage', async t => {
   const refresh = t.mock.fn();
   const setup = conversationFixture(t, refresh);

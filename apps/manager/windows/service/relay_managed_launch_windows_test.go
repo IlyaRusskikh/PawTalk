@@ -96,7 +96,7 @@ func TestWindowsRelayManagedLaunchUsesDurableAuthorityAndServerVerifier(t *testi
 			}
 			child, err := createWindowsRelaySuspendedChild(exe, func(inherited windows.Handle) []string {
 				return []string{helper, "--", "verify", strconv.FormatUint(uint64(inherited), 10), string(raw), launch.genesis, serverDir}
-			}, serverDir, nil, 0, descriptor)
+			}, serverDir, nil, descriptor)
 			if err != nil {
 				t.Fatal(err)
 			}

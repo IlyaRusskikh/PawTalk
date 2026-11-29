@@ -274,6 +274,33 @@ test('an authenticated v2 reply commits once, binds its author role and rejects 
   ]);
 });
 
+test('directory preview uses latest local chronology and the same durable delivery facts as the timeline', async t => {
+  const f = await fixture(t, { history: true });
+  const preview = (store = f.raw, mayRead = () => true) => store.transaction(tx =>
+    tx.readConversationPreview({ ...historyScope, nowMs: now, mayRead }));
+  assert.equal(await preview(), null);
+  await f.stage();
+  const outgoing = { messageId, text: f.options.text, sequence: null, direction: 'outgoing', sentAtMs: now };
+  assert.deepEqual(await preview(), { ...outgoing, deliveryStatus: 'queued' });
+  await f.raw.transaction(tx => tx.markDelivered(address, id('8')));
+  assert.deepEqual(await preview(), { ...outgoing, deliveryStatus: 'device-delivered' });
+
+  const incomingId = id('6');
+  await f.raw.transaction(tx => tx.saveIncoming(incoming(id('3')), {
+    messageId: incomingId, text: 'Latest incoming text', digest: id('9'), receipt: Buffer.of(1),
+  }));
+  const latest = await preview();
+  assert.equal(latest.text, 'Latest incoming text');
+  assert.ok(Number.isSafeInteger(latest.receivedAtMs) && latest.receivedAtMs > 0);
+  assert.equal(Object.hasOwn(latest, 'deliveryStatus'), false);
+  await f.raw.transaction(tx => tx.removeIncomingHistory({ ...historyScope, messageId: incomingId }));
+  assert.equal(await preview(f.raw, () => false), null);
+  const reopened = await f.reopen();
+  assert.deepEqual(await preview(reopened), { ...outgoing, deliveryStatus: 'device-delivered' });
+  await reopened.transaction(tx => tx.clearConversationHistory({ ...historyScope, mayContinue: () => true }));
+  assert.equal(await preview(reopened), null);
+});
+
 test('local outgoing removal preserves the matching incoming ID, queued packet and late authenticated receipt', async t => {
   const f = await fixture(t, { history: true });
   await f.stage();
