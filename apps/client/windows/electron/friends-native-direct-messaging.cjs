@@ -5,6 +5,7 @@ const { listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFrie
   retireFriendsDirectRouteFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
+const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -14,7 +15,7 @@ const routeKey = ({ origin, relayId, generationId, tlsFingerprint }) =>
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, clock = Date.now }) {
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, clock = Date.now }) {
   const entries = new Map();
   const subscribers = new Set();
   const boundSignals = new WeakSet();
@@ -94,7 +95,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, cl
       const expiresAtMs = Math.min(snapshot.expiresAtMs, observed.active.expiresAtMs, authority.expiresAtMs);
       const current = () => live() && clock() < expiresAtMs && authority.requireCurrent() === true;
       transferred = true;
-      return { context, mailbox: authority.mailbox, pin: record.direct.pin, routeBinding, expiresAtMs, requireCurrent: current,
+      return { context, mailbox: authority.mailbox, transferOptions: authority.transferOptions,
+        pin: record.direct.pin, routeBinding, expiresAtMs, requireCurrent: current,
         withCurrent: work => authority.withCurrent(async () => {
           if (!current()) return null;
           const stored = await storage.transaction(tx => readExact(tx, record));
@@ -228,9 +230,11 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, cl
     return { activeSnapshots, retry: remaining.some(record => !state.verified.has(record.digest)) };
   }
 
+  const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock }),
-    inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock }) });
+    ...(files && { fileOutbox: files.fileOutbox }),
+    inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock, attachments: files?.incoming }) });
 }
 
 module.exports = { createNativeFriendsDirectMessaging };

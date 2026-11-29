@@ -28,10 +28,10 @@ function readPinnedSignalKey(api, pin) {
 
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
-function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock = Date.now }) {
+function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
-      typeof subscribeRoutes !== 'function' || typeof clock !== 'function') {
+      typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
 
@@ -109,8 +109,11 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
           return binding.decryptMessage(target, packet);
         } });
       });
+      const attachment = attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
+        requireCurrent: current });
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
+        ...(attachment && { attachment }),
         requireCurrent: current, withCurrent, release,
         beforeCommit() { if (!current()) throw stale(); } });
     } finally {

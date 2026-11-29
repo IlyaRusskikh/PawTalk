@@ -63,11 +63,12 @@ function decodeDMFileEnvelope(address, bytes, expected) {
 
 // A candidate is only usable to ask the already pinned Relay whether this
 // exact envelope references the object. Its object/revision are still claims.
-function readDMFileEnvelopeCandidate(address, bytes, { originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs }) {
+function readDMFileEnvelopeCandidate(address, bytes, { originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs, routeRevision }) {
   if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > maxBodyBytes) throw invalid();
   let reference;
   try { reference = readReference(JSON.parse(bytes.toString('utf8'))?.reference); } catch { throw invalid(); }
-  if (reference.relayId !== relayId || reference.generationId !== generationId || reference.expiresAtMs !== expiresAtMs) throw invalid();
+  if (reference.relayId !== relayId || reference.generationId !== generationId || reference.expiresAtMs !== expiresAtMs ||
+      (routeRevision !== undefined && reference.routeRevision !== routeRevision)) throw invalid();
   return decodeDMFileEnvelope(address, bytes, { originAuthorization, recipientAuthorization, reference });
 }
 

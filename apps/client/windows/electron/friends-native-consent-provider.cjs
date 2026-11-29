@@ -129,6 +129,21 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     // An offline stage receives only the guarded local authority. The
     // authenticated positive Relay observation belongs to its caller.
     if (localOnly) return withCurrent(() => Object.freeze(scoped));
+    const transferOptions = Object.freeze({ origin: route.origin, signal, ...(openTLS && { openTLS }),
+      withHandshakeSend: start => withCurrent(() => storage.transaction(async tx => {
+        if (pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId))) start();
+      })),
+      expected: Object.freeze({ fingerprint: route.tlsFingerprint, relayId: route.relayId, generationId: route.generationId,
+        profileId: localProfileId, deviceId: localDeviceId, rosterHead: localRoster.rosterHead, scopes: directScopes }),
+      async signChallenge(challenge) {
+        // The signer already holds the device credential gate. The begin
+        // and finish writes take the outer selection and peer gates.
+        const proof = await devices.signRelayChallenge({ ...challenge, clock: now,
+          withCurrent: work => withLocalAuthority(currentLocal => currentLocal() ? work() : null) });
+        if (!proof || !current()) throw new Error('Friends Relay authority expired before challenge');
+        return proof;
+      },
+    });
     let pool = sessionPools.get(signal);
     if (!pool) {
       pool = new Map();
@@ -143,28 +158,14 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       mailbox = undefined;
     }
     if (!mailbox) {
-      mailbox = await openRelayMailbox({ origin: route.origin, signal, ...(openTLS && { openTLS }),
-        withHandshakeSend: start => withCurrent(() => storage.transaction(async tx => {
-          if (pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId))) start();
-        })),
-        expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId, generationId: route.generationId,
-          profileId: localProfileId, deviceId: localDeviceId, rosterHead: localRoster.rosterHead, scopes: directScopes },
-        async signChallenge(challenge) {
-          // The signer already holds the device credential gate. The begin
-          // and finish writes take the outer selection and peer gates.
-          const proof = await devices.signRelayChallenge({ ...challenge, clock: now,
-            withCurrent: work => withLocalAuthority(currentLocal => currentLocal() ? work() : null) });
-          if (!proof || !current()) throw new Error('Friends Relay authority expired before challenge');
-          return proof;
-        },
-      });
+      mailbox = await openRelayMailbox(transferOptions);
       if (!current() || !mailboxMatches(mailbox, local, route)) {
         mailbox.close();
         return null;
       }
       pool.set(key, mailbox);
     }
-    return current() ? Object.freeze({ ...scoped, mailbox }) : null;
+    return current() ? Object.freeze({ ...scoped, mailbox, transferOptions }) : null;
   }
 
   async function revoke({ context, storage, signal, requireCurrent }) {

@@ -3,7 +3,7 @@
 // Opt-in native Windows Electron qualification driven by disposable Go TLS.
 const assert = require('node:assert/strict');
 const { createHash, randomBytes } = require('node:crypto');
-const { existsSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const { app, safeStorage } = require('electron');
@@ -13,6 +13,7 @@ const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-st
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
+const { queueFriendsFileIntent } = require('../electron/dm-outgoing-file-intent.cjs');
 const { listFriendsConsentRevocations } = require('../electron/friends-consent-revocations.cjs');
 const { contactCardLifetimeMs, serializeContactCard } = require('../electron/friends-contact-exchange.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
@@ -31,6 +32,7 @@ const { createNativeFriendsTargetLookup } = require('../electron/friends-native-
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
+const { saveReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
@@ -139,7 +141,7 @@ async function directNativeExchange({ api, sender, recipient, route, signal, ope
   }
 }
 
-function openNativeHistory(party, messaging) {
+function openNativeHistory(party, messaging, attachmentFiles) {
   return createFriendsHistoryService({
     readIdentity: () => party.identity.get(),
     openStore: async profileId => {
@@ -149,6 +151,7 @@ function openNativeHistory(party, messaging) {
     mayRead: requireCurrent,
     now: clock,
     messaging,
+    attachmentFiles,
   });
 }
 
@@ -208,8 +211,90 @@ async function sendThroughHistory({ sender, recipient, senderHistory, recipientH
   return { messageId: queued.messageId, text };
 }
 
+function historyAttachments(sender, recipient, route, observations) {
+  const source = path.join(temporary, 'native-transfer.bin');
+  const destination = path.join(temporary, 'saved-transfer.bin');
+  const protectedRoot = path.join(temporary, 'protected-media');
+  const directory = profileId => path.join(protectedRoot, profileId, 'media');
+  const bytes = randomBytes(1024 * 1024 + 257);
+  writeFileSync(source, bytes, { flag: 'wx' });
+  for (const party of [sender, recipient]) mkdirSync(directory(party.local.profileId), { recursive: true });
+  const metadata = { name: path.basename(source), bytes: bytes.length, mediaType: 'application/octet-stream', kind: 'file' };
+  return {
+    metadata,
+    onFileRead() {
+      const saved = readFileSync(destination);
+      assert.equal(saved.equals(bytes), true, 'Save As must return the exact bytes selected in the original file');
+    },
+    files: {
+      directory, pickSource: async () => source,
+      async pick(name) {
+        assert.equal(name, metadata.name);
+        return destination;
+      },
+      save: options => saveReceivedFriendsFile({ ...options, protectedRoot }),
+      queue: queueFriendsFileIntent,
+    },
+    transport(party) {
+      const peer = party === sender ? recipient : sender;
+      return { fileTTL: 30_000, directory,
+        supportsPeer({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, route: actual, consentDigest }) {
+          const snapshot = observations.get(party);
+          return !!snapshot && snapshot.digest === consentDigest && localProfileId === party.local.profileId &&
+            localDeviceId === party.local.deviceId && peerProfileId === peer.local.profileId && peerDeviceId === peer.local.deviceId &&
+            actual.origin === route.origin && actual.relayId === route.relayId && actual.generationId === route.generationId &&
+            actual.tlsFingerprint === route.tlsFingerprint;
+        },
+      };
+    },
+  };
+}
+
+async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, attachment }) {
+  const to = { peerId: recipient.local.profileId };
+  const from = { peerId: sender.local.profileId };
+  const empty = await recipientHistory.conversation(from);
+  assert.equal(empty.status, 'ready');
+  assert.deepEqual(empty.items, []);
+  const before = await senderHistory.conversation(to);
+  assert.equal(before.status, 'ready');
+  assert.match(before.attachmentToken ?? '', /^[0-9a-f]{32}$/);
+  assert.deepEqual(await senderHistory.queueAttachment({ ...to, token: before.attachmentToken }, requireCurrent), { status: 'queued' });
+  const after = await senderHistory.conversation(to);
+  assert.equal(after.status, 'ready');
+  assert.equal(after.items.length, 1);
+  const outgoing = after.items[0];
+  assert.equal(outgoing.direction, 'outgoing');
+  assert.deepEqual(outgoing.attachment, attachment.metadata);
+  assert.match(after.deliveryToken ?? '', /^[a-f0-9]{32}$/);
+  const { messageId } = outgoing;
+  const query = { ...to, token: after.deliveryToken, messageIds: [messageId] };
+  let delivered;
+  let incoming;
+  try {
+    while (delivered !== 'device-delivered' || !incoming) {
+      const result = await senderHistory.deliveryStatuses(query);
+      assert.equal(result.status, 'ready');
+      assert.equal(result.items.length, 1);
+      assert.equal(result.items[0].messageId, messageId);
+      delivered = result.items[0].deliveryStatus;
+      const page = await recipientHistory.conversation(from);
+      assert.equal(page.status, 'ready');
+      incoming = page.items.find(item => item.messageId === messageId);
+      if (delivered !== 'device-delivered' || !incoming) await delay(100, undefined, { signal });
+    }
+  } catch (error) {
+    throw new Error(`Native attachment did not settle (delivery=${delivered}, incoming=${!!incoming})`, { cause: error });
+  }
+  assert.equal(incoming.direction, undefined);
+  assert.deepEqual(incoming.attachment, attachment.metadata);
+  assert.deepEqual(await recipientHistory.saveAttachment({ ...from, messageId }, requireCurrent), { status: 'saved' });
+  attachment.onFileRead();
+  return { messageId, text: attachment.metadata.name };
+}
+
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
-  selectionRevocation, historyDirect, historyRecovery, clockAdvanceMs }) {
+  selectionRevocation, historyDirect, historyRecovery, historyFiles, clockAdvanceMs }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
   let allowRecipientConsent = false;
@@ -217,6 +302,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let revocationSettled = false;
   let revocationError = '';
   const observations = new Map();
+  const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations) : undefined;
   const createConsent = party => {
     const provider = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: revokeConsent || historyDirect });
@@ -243,12 +329,12 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     if (!historyDirect) return openNativeHistory(party, { requestActions, ...(consent && { acceptedConsent: consent }) });
     const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent,
-      textTTL: historyRecovery ? 30_000 : 15_000, clock });
+      textTTL: historyRecovery ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
       consent.onActiveSnapshot(input);
     } };
-    return openNativeHistory(party, { requestActions, ...messaging, acceptedConsent });
+    return openNativeHistory(party, { requestActions, ...messaging, acceptedConsent }, attachment?.files);
   }
   const senderActions = createActions(sender);
   let received;
@@ -369,7 +455,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             }
           };
         }
-        historyMessage = await sendThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, restoreOnline });
+        historyMessage = attachment ? await sendAttachmentThroughHistory({ sender, recipient, senderHistory, recipientHistory,
+          signal, attachment }) : await sendThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, restoreOnline });
       } else {
         directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, revoke, activate });
       }
@@ -403,17 +490,18 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         assert.equal(page.status, 'ready');
         assert.equal(page.items.length, 1);
         assert.deepEqual({ messageId: page.items[0].messageId, text: page.items[0].text }, historyMessage);
+        if (attachment) assert.deepEqual(page.items[0].attachment, attachment.metadata);
         if (party === sender) assert.equal(page.items[0].deliveryStatus, 'device-delivered');
       } finally {
         await history.close();
       }
     }
   }
-  return { resolutionDigest: receipt.digest, directDigest };
+  return { resolutionDigest: receipt.digest, directDigest, ...(attachment && { attachmentBytes: attachment.metadata.bytes }) };
 }
 
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout(fixture.historyRecovery ? 30_000 : 20_000);
+  const signal = AbortSignal.timeout(fixture.historyFiles ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
   const parties = [];
   let mailbox;
   let receiver;
@@ -521,7 +609,8 @@ async function exercise(fixture, api, native) {
     mailbox = undefined;
     const exchange = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS,
       bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent, historyDirect: fixture.historyDirect,
-      selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, clockAdvanceMs: fixture.clockAdvanceMs });
+      selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
+      clockAdvanceMs: fixture.clockAdvanceMs });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();

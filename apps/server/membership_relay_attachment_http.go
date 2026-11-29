@@ -117,7 +117,7 @@ func (handler *relayMailboxHTTPHandler) reserveAttachmentHTTP(ctx context.Contex
 	record, err := handler.mailbox.attachments.reserve(ctx, binding, credential, relayAttachmentSubmission{
 		RequestID: id, RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID,
 		EnvelopeID: request.envelopeID, ExpiresAt: time.UnixMilli(request.expiresAtMS),
-		CiphertextBytes: request.ciphertextBytes, CiphertextDigest: digest,
+		CiphertextBytes: request.ciphertextBytes, CiphertextDigest: digest, RouteRevision: request.routeRevision,
 	})
 	if err != nil {
 		return err

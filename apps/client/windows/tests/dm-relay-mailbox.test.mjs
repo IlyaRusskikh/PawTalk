@@ -457,7 +457,8 @@ test('attachment reference operations are separately negotiated and use the auth
   const reference = { objectId, routeRevision: 11, expiresAtMs: destination.expiresAtMs };
   const relay = await fixture(t, (input, response, reply) => {
     if (input.op === 'reserveAttachmentV2') {
-      assert.deepEqual(input, { op: input.op, ...attachmentReservation });
+      assert.deepEqual(input, { op: input.op, ...attachmentReservation,
+        ...(Object.hasOwn(input, 'routeRevision') && { routeRevision: input.routeRevision }) });
       reply(response, 200, { objectId, state: 'reserved', routeRevision: 11 });
     } else {
       assert.deepEqual(input, { op: 'fetchAttachmentReference', ...address, objectId });
@@ -468,8 +469,14 @@ test('attachment reference operations are separately negotiated and use the auth
   const mailbox = await relay.open();
   assert.equal(mailbox.supportsAttachmentReferences, true);
   assert.deepEqual(await mailbox.reserveAttachmentV2(attachmentReservation), { objectId, state: 'reserved', routeRevision: 11 });
+  assert.deepEqual(await mailbox.reserveAttachmentV2({ ...attachmentReservation, routeRevision: 11 }),
+    { objectId, state: 'reserved', routeRevision: 11 });
+  await assert.rejects(mailbox.reserveAttachment({ ...attachmentReservation, routeRevision: 11 }),
+    { code: 'DM_RELAY_MAILBOX_INVALID' });
   assert.deepEqual(await mailbox.fetchAttachmentReference({ ...address, objectId }), { ...reference,
     relayId: relay.expected.relayId, generationId: relay.expected.generationId });
+  await assert.rejects(mailbox.reserveAttachmentV2({ ...attachmentReservation, routeRevision: 12 }),
+    { code: 'DM_RELAY_MAILBOX_PROTOCOL' });
   for (const referenceHeader of [undefined, ['1', '1']]) {
     const legacy = await fixture(t, undefined, undefined, {}, true, false, '1', undefined, '1', referenceHeader);
     const old = await legacy.open();
@@ -2070,12 +2077,13 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
     return bytes;
   } });
   let authorized = true;
+  let selectedRevision = routeRevision;
   let clock = nowMs;
   const dispatch = () => processFriendsFileOutboxPage({ storage: raw, local, directory, now: () => clock, mayProceed: () => true,
     resolveTargets: scope => {
       assert.equal(scope.originAuthorization, originAuthorization);
       assert.equal(scope.messageId, messageId);
-      return [{ deviceId: peer.deviceId, recipientAuthorization, expiresAtMs, relay: relay.options(), bindCrypto,
+      return [{ deviceId: peer.deviceId, recipientAuthorization, expiresAtMs, relay: relay.options(), routeRevision: selectedRevision, bindCrypto,
         withCurrent: callback => callback(), requireCurrent: () => authorized, supportsRecipient: () => true }];
     } });
   assert.equal((await dispatch()).deferred, 1);
@@ -2094,7 +2102,7 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
   const { envelopeId } = reservations[0];
   assert.deepEqual(reservations, Array(2).fill({ op: 'reserveAttachmentV2', requestId: envelopeId,
     recipientId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId, expiresAtMs,
-    ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest }));
+    ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest, routeRevision }));
   assert.deepEqual(submissions, Array(2).fill({ op: 'submitWithAttachments', recipientId: peer.profileId,
     recipientDeviceId: peer.deviceId, envelopeId, expiresAtMs,
     ciphertext: bytes.toString('base64'), attachmentIds: [objectId] }));
@@ -2105,6 +2113,10 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
   assert.equal((await dispatch()).deferred, 1);
   assert.equal(relay.seen.length, afterAccept);
   clock += 30_000;
+  selectedRevision++;
+  assert.equal((await dispatch()).deferred, 1);
+  assert.equal(relay.seen.length, afterAccept);
+  selectedRevision = routeRevision;
   assert.equal((await dispatch()).accepted, 1);
   assert.deepEqual(submissions, Array(3).fill(submissions[0]));
   assert.equal(encryptions, 1);

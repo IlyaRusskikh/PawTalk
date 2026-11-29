@@ -18,11 +18,13 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 // The callback fences every state-changing network handoff and must release
 // its lock before awaiting the Relay response, like the text outbox.
 async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
-  expiresAtMs, relay, withCurrent, requireCurrent, supportsRecipient, trackHistory = false, signal, now = Date.now }) {
+  expiresAtMs, relay, routeRevision: expectedRouteRevision, withCurrent, requireCurrent, supportsRecipient,
+  trackHistory = false, signal, now = Date.now }) {
   const address = copyDMAddress(input);
   const expected = Object.freeze({ ...relay?.expected });
   const { relayId, generationId } = expected;
   if (![fileId, originAuthorization, recipientAuthorization, relayId, generationId, address.envelopeId].every(isId) || !positive(expiresAtMs) ||
+      (expectedRouteRevision !== undefined && !positive(expectedRouteRevision)) ||
       expected.profileId !== address.senderProfileId || expected.deviceId !== address.senderDeviceId ||
       address.senderProfileId === address.recipientProfileId ||
       [withCurrent, requireCurrent, supportsRecipient, relay?.signChallenge, now].some(fn => typeof fn !== 'function')) {
@@ -59,6 +61,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         descriptor.ciphertextDigest !== manifest.ciphertextDigest || descriptor.ciphertextBytes !== manifest.ciphertextBytes ||
         descriptor.originAuthorization !== manifest.file.originAuthorization || descriptor.recipientAuthorization !== recipientAuthorization ||
         ref.relayId !== relayId || ref.generationId !== generationId || ref.expiresAtMs !== expiresAtMs ||
+        (expectedRouteRevision !== undefined && ref.routeRevision !== expectedRouteRevision) ||
         (objectId !== undefined && ref.objectId !== objectId)) throw new FileSendUnavailable();
     if (receiptDigest !== null) throw new FileAlreadyDelivered();
     return packet;
@@ -102,7 +105,8 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
       if (!packet) {
         await openFileMailbox();
         const { objectId, routeRevision } = await mailbox.reserveAttachmentV2({ ...target, requestId: address.envelopeId,
-          ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest }, sendGuard(async tx => {
+          ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest,
+          ...(expectedRouteRevision !== undefined && { routeRevision: expectedRouteRevision }) }, sendGuard(async tx => {
           await requirePair(tx);
           if (await tx.getOutgoing(address)) throw new FileSendUnavailable();
         }));

@@ -70,6 +70,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	revokeConsent := revocationMode != ""
 	historyDirect := nativeHistoryMode != ""
 	historyRecovery := nativeHistoryMode == "recover"
+	historyFiles := nativeHistoryMode == "attachments"
 	var node string
 	if electron == "" {
 		var err error
@@ -81,6 +82,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	timeout := 30 * time.Second
 	if historyRecovery {
 		timeout = 40 * time.Second
+	}
+	if historyFiles {
+		timeout = 55 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -292,17 +296,28 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		mailbox.friendRequests.maxTTL = 15 * time.Second
 		mailbox.directConsent.limits.maxLease = 2 * time.Minute
 	}
+	if historyFiles {
+		if newNativeRelayAttachmentMailbox == nil {
+			t.Fatal("native Windows attachment lease fixture is unavailable")
+		}
+		mailbox.attachments = newNativeRelayAttachmentMailbox(t, gate)
+	}
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pin := sha256.Sum256(certificate.Certificate[0])
 	fingerprint := hex.EncodeToString(pin[:])
-	handler := newRelayMailboxHTTPHandler(mailbox, 2)
+	maxInFlight := 2
+	if historyFiles {
+		maxInFlight = 8
+	}
+	handler := newRelayMailboxHTTPHandler(mailbox, maxInFlight)
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
-			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery, directory: directory}
+			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
+			historyFiles: historyFiles, directory: directory}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -353,6 +368,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"selectionRevocation": revocationMode == "selection",
 			"historyDirect":       historyDirect,
 			"historyRecovery":     historyRecovery,
+			"historyFiles":        historyFiles,
 			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})
 		wantTransitions, wantRoutes := 10, 0

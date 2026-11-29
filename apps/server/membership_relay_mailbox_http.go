@@ -141,12 +141,6 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"grantId", "roster", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
-		if seen["routeRevision"] {
-			if request.routeRevision <= 0 || request.routeRevision > relayHostSafeInteger {
-				return request, errRelaySessionDenied
-			}
-			expected = append(expected, "routeRevision")
-		}
 	case "submitWithAttachments":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
 	case "reserveAttachment", "reserveAttachmentV2":
@@ -207,6 +201,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"digest", "requestId"}
 	default:
 		return request, errRelaySessionDenied
+	}
+	if seen["routeRevision"] && (request.op == "submit" || request.op == "reserveAttachmentV2") {
+		if request.routeRevision <= 0 || request.routeRevision > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
+		expected = append(expected, "routeRevision")
 	}
 	if len(seen) != len(expected)+1 {
 		return request, errRelaySessionDenied

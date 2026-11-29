@@ -48,6 +48,7 @@ type relayAttachmentSubmission struct {
 	ExpiresAt                      time.Time
 	CiphertextBytes                int64
 	CiphertextDigest               [32]byte
+	RouteRevision                  int64
 }
 
 func newRelayAttachmentMailbox(gate *relayAuthorityGate, files relayAttachmentStore, authorize authorizeRelayDirectRoute,
@@ -121,6 +122,9 @@ func (mailbox *relayAttachmentMailbox) reserve(ctx context.Context, binding [32]
 		route, err := mailbox.senderRoute(ctx, tx, session, address, now)
 		if err != nil {
 			return err
+		}
+		if input.RouteRevision != 0 && input.RouteRevision != route.Revision {
+			return errRelayDirectRouteDenied
 		}
 		record, err = relaypolicy.ReserveAttachment(ctx, tx, mailbox.gate.authority.scope, now, mailbox.limits, candidate,
 			relaypolicy.AttachmentRequest{RequestID: input.RequestID, Address: address,

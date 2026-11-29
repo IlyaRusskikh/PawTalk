@@ -34,6 +34,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
           await pairState(tx) !== 'current') throw stale();
       check();
     }
+    let targets;
     try {
       if (await storage.transaction(deleted)) {
         await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async tx => {
@@ -56,7 +57,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         continue;
       }
       check();
-      const targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal });
+      targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal });
       check();
       if (targets == null || (Array.isArray(targets) && targets.length === 0)) {
         summary.deferred++;
@@ -64,6 +65,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
       }
       if (!Array.isArray(targets) || targets.length > 10 || targets.some(target => !isId(target?.deviceId) ||
           target.relay?.expected?.profileId !== profileId || target.relay.expected.deviceId !== deviceId ||
+          (target.routeRevision !== undefined && (!Number.isSafeInteger(target.routeRevision) || target.routeRevision <= 0)) ||
           [target.bindCrypto, target.withCurrent, target.requireCurrent,
             target.supportsRecipient].some(fn => typeof fn !== 'function')) ||
           new Set(targets.map(target => target.deviceId)).size !== targets.length) throw stale();
@@ -108,6 +110,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         }) };
         const result = await deliver({ storage: protectedStorage, address, directory, fileId, originAuthorization,
           recipientAuthorization: attempt.recipientAuthorization, expiresAtMs: attempt.expiresAtMs, relay,
+          ...(target.routeRevision !== undefined && { routeRevision: target.routeRevision }),
           withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now });
         check();
         if (result.status === 'delivered') deliveredAddresses.push(address);
@@ -134,6 +137,8 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
     } catch {
       check();
       summary.failed++;
+    } finally {
+      if (Array.isArray(targets)) await Promise.allSettled(targets.map(async target => target?.release?.()));
     }
   }
   return summary;

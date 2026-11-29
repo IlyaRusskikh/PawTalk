@@ -59,7 +59,7 @@ async function fixture(t, native) {
     await store.close();
     if (native) { await fs.unlink(database); await fs.rmdir(root); }
   });
-  function operations(target = address, file = manifest, bytes = packet, ref = reference) {
+  function operations(target = address, file = manifest, bytes = packet, ref = reference, routeRevision) {
     const storage = store.delivery(tx => ({
       async decryptMessage() {
         await tx.putState('test-ratchet', 'decrypt', Buffer.of(++decryptions));
@@ -74,7 +74,7 @@ async function fixture(t, native) {
     }));
     const attachment = createDMIncomingFileReceiver({ storage, address: target, originAuthorization: context.originAuthorization,
       recipientAuthorization: binding.recipientAuthorization, relayId: ref.relayId, generationId: ref.generationId,
-      expiresAtMs: ref.expiresAtMs, requireCurrent: () => true, now: () => 100,
+      expiresAtMs: ref.expiresAtMs, routeRevision, requireCurrent: () => true, now: () => 100,
       resolveReference: objectId => { assert.equal(objectId, ref.objectId); return ref; },
       async persist(selected) {
         assert.equal(selected.requireCurrent(), true);
@@ -158,6 +158,17 @@ test('the incoming attachment and text or reverse receipt cannot claim the same 
   await assert.rejects(beforeReverse.operations().accept(), /no matching message/);
   assert.equal(await beforeReverse.tx(tx => tx.getState('test-ratchet', 'decrypt')), null);
   assert.equal(await beforeReverse.tx(tx => tx.getIncomingFile(address)), null);
+});
+
+test('a file claiming a different route revision rolls back the receive ratchet', async t => {
+  const f = await fixture(t);
+  const bound = f.operations(address, manifest, packet, reference, reference.routeRevision + 1);
+  await assert.rejects(bound.accept(), { code: 'DM_FILE_ENVELOPE_INVALID' });
+  assert.equal(await f.tx(tx => tx.getState('test-ratchet', 'decrypt')), null);
+  assert.equal(await f.tx(tx => tx.getIncomingFile(address)), null);
+  const current = f.operations(address, manifest, packet, reference, reference.routeRevision);
+  assert.deepEqual(await current.accept(), { kind: 'attachment', duplicate: false });
+  assert.deepEqual(await current.finish(), { receipt, duplicate: false });
 });
 
 test('addressed copies can repeat the logical file core and a changed core rolls back ratchet writes', async t => {

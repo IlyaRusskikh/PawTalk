@@ -68,12 +68,13 @@ async function readStoredDMIncomingFile(tx, { profileId, peerId, messageId }) {
 // Session decrypt and candidate storage share a transaction. Transport and
 // file publication run after commit, outside the shared ratchet writer.
 function createDMIncomingFileReceiver({ storage, address: input, originAuthorization, recipientAuthorization,
-  relayId, generationId, expiresAtMs, requireCurrent, resolveReference, persist, now = Date.now, signal }) {
+  relayId, generationId, expiresAtMs, routeRevision, requireCurrent, resolveReference, persist, now = Date.now, signal }) {
   const address = copyDMAddress(input);
   if (![originAuthorization, recipientAuthorization, relayId, generationId].every(value => typeof value === 'string' && id.test(value)) ||
       !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || address.senderProfileId === address.recipientProfileId ||
+      (routeRevision !== undefined && (!Number.isSafeInteger(routeRevision) || routeRevision <= 0)) ||
       [requireCurrent, resolveReference, persist, now].some(fn => typeof fn !== 'function')) throw invalid();
-  const scope = Object.freeze({ originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs });
+  const scope = Object.freeze({ originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs, routeRevision });
   const addressJSON = JSON.stringify(address);
   let observedAt = 0;
   function ensureCurrent(target = address) {

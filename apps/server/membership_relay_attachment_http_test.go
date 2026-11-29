@@ -476,6 +476,54 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	reserve["op"] = "reserveAttachment"
 	fixture.gate.runtime.discardCredential(unavailable.credential)
 	sender, receiver := dialSender(), dialReceiver()
+	for _, test := range []struct {
+		name, operation string
+		revision        any
+	}{
+		{"null revision", "reserveAttachmentV2", nil},
+		{"zero revision", "reserveAttachmentV2", 0},
+		{"fractional revision", "reserveAttachmentV2", 1.5},
+		{"unsafe revision", "reserveAttachmentV2", relayHostSafeInteger + 1},
+		{"revision on legacy reserve", "reserveAttachment", permission.Revision},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			peer := dialSender()
+			defer fixture.gate.runtime.discardCredential(peer.credential)
+			reserve["op"], reserve["routeRevision"] = test.operation, test.revision
+			response := peer.post(t, ctx, reserve)
+			if !response.Close {
+				t.Fatal("malformed reservation did not close the HTTP session")
+			}
+			readRelayAttachmentHTTPTestResponse(t, response, http.StatusForbidden, nil)
+		})
+	}
+	checkReservations := func(wantCount, wantBytes int64) {
+		t.Helper()
+		var count, reservedBytes int64
+		if err := fixture.store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(ciphertext_bytes), 0)
+			FROM main.relay_attachments WHERE relay_id = ? AND generation_id = ?`,
+			fixture.scope.RelayID, fixture.scope.GenerationID).Scan(&count, &reservedBytes); err != nil {
+			t.Fatal(err)
+		}
+		if count != wantCount || reservedBytes != wantBytes {
+			t.Fatalf("attachment quota after reservation: got %d/%d, want %d/%d", count, reservedBytes, wantCount, wantBytes)
+		}
+	}
+	reserve["op"], reserve["routeRevision"] = "reserveAttachmentV2", permission.Revision+1
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusForbidden, nil)
+	checkReservations(0, 0)
+	reserve["routeRevision"] = permission.Revision
+	var exact, replay relayAttachmentV2HTTPReply
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusOK, &exact)
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusOK, &replay)
+	if exact != replay || exact.State != "reserved" || exact.RouteRevision != permission.Revision || !validHexID(exact.ObjectID, 64) {
+		t.Fatalf("exact reservation did not return the same authorized object on replay: %+v, %+v", exact, replay)
+	}
+	reserve["routeRevision"] = permission.Revision + 1
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusForbidden, nil)
+	checkReservations(1, length)
+	delete(reserve, "routeRevision")
+	reserve["op"] = "reserveAttachment"
 	type wireAttachment struct {
 		ObjectID string `json:"objectId"`
 		State    string `json:"state"`
@@ -485,7 +533,7 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, reserve), http.StatusOK, &legacy)
 	if len(legacy) != 2 || json.Unmarshal(legacy["objectId"], &reservation.ObjectID) != nil ||
 		json.Unmarshal(legacy["state"], &reservation.State) != nil ||
-		!validHexID(reservation.ObjectID, 64) || reservation.State != "reserved" {
+		reservation.ObjectID != exact.ObjectID || reservation.State != exact.State {
 		t.Fatal("mailbox did not return the reserved attachment")
 	}
 	reserve["op"] = "reserveAttachmentV2"

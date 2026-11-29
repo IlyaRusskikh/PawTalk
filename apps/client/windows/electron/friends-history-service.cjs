@@ -639,7 +639,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           async resolveTargets(request) {
             await requireIdentity();
             request.signal?.throwIfAborted();
-            const targets = await provider.resolveTargets(request);
+            const targets = await provider.resolveTargets({ ...request, storage, requireCurrent: mayProceed });
             request.signal?.throwIfAborted();
             await requireIdentity();
             return targets;
@@ -767,6 +767,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             directory: file.directory,
             originAuthorization: file.originAuthorization,
             recipientAuthorization: file.recipientAuthorization,
+            routeRevision: file.routeRevision,
             mayReceive: () => requireCurrent() && file.mayReceive() === true,
           }) : undefined;
           const events = peer.interactive;
@@ -1103,6 +1104,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const retry = selection.messageId !== undefined;
     const audienceIsCurrent = () => documentIsCurrent() && attachmentAudience === attachment && (!retry || attachmentSlot === slot);
     let controller;
+    let local;
     async function withinPair(lease, mayProceed, use) {
       const { store } = lease;
       const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
@@ -1150,14 +1152,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const { signal } = controller;
       const mayProceed = () => !signal.aborted && current === lease && allowed(epoch) && audienceIsCurrent();
       await withinPair(lease, mayProceed, () => undefined);
-      const local = await messaging.fileOutbox.authorizeLocal({ profileId, peerId, signal, requireCurrent: mayProceed });
+      local = await messaging.fileOutbox.authorizeLocal({ profileId, peerId, friendSinceMs, expectedPairRevision: pairRevision,
+        storage: lease.store, signal, requireCurrent: mayProceed });
       if (!mayProceed()) return { status: 'locked' };
       if (!local || ![local.deviceId, local.originAuthorization].every(id => typeof id === 'string' && profilePattern.test(id)) ||
           typeof local.requireCurrent !== 'function' || local.requireCurrent() !== true) return { status: 'unavailable' };
       const requireCurrent = () => mayProceed() && local.requireCurrent() === true;
       const work = retry ? attachmentFiles.retry ?? retryFriendsFileIntent : attachmentFiles.queue;
       const result = await work({
-        storage: { transaction: work => withinPair(lease, requireCurrent, work) },
+        storage: { transaction: work => {
+          const write = () => withinPair(lease, requireCurrent, work);
+          return typeof local.withCurrent === 'function' ? local.withCurrent(write) : write();
+        } },
         directory: attachmentFiles.directory(profileId), ...source, profileId, peerId, deviceId: local.deviceId,
         originAuthorization: local.originAuthorization, expectedPairRevision: pairRevision, requireCurrent, signal, now,
       });
@@ -1168,7 +1174,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (error instanceof AttachmentActionStopped) return { status: error.status };
       return { status: controller?.signal.aborted || !audienceIsCurrent() ? 'locked' : 'unavailable' };
     } finally {
-      if (attachmentTransfer === controller) attachmentTransfer = undefined;
+      try { await local?.release?.(); } finally {
+        if (attachmentTransfer === controller) attachmentTransfer = undefined;
+      }
     }
   }
 

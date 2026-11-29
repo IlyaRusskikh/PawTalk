@@ -126,10 +126,13 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const firstContact = messaging?.firstContactRequests;
   const nativeSignal = firstContact?.nativeSignal;
+  const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
+  const attachmentDirectory = profileId => path.join(messengerRoot, profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
+    ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory } }),
   });
   const protectedMessaging = nativeSignal ? {
     ...direct,
@@ -201,7 +204,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onTimelineChanged: publishFriendsActivity,
     messaging: protectedMessaging,
     attachmentFiles: {
-      directory: profileId => path.join(messengerRoot, profileId, 'media'),
+      directory: attachmentDirectory,
       async pick(originalName) {
         const name = originalName.replace(/[<>:"/\\|?*\x00-\x1f\x7f\p{Bidi_Control}]/gu, '_').replace(/[. ]+$/, '').trimStart();
         const reserved = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)(?:[. ]|$)/iu;
@@ -654,6 +657,7 @@ module.exports = Object.freeze({
     const nativeSignal = firstContactRequests?.nativeSignal;
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
     const directTextTTL = nativeSignal?.directTextTTL;
+    const attachments = nativeSignal?.attachments;
     const openFirstContactWorker = firstContactRequests?.openWorker;
     const openFirstContactReceiver = firstContactRequests?.openReceiver;
     const validNativeSignal = nativeSignal && typeof nativeSignal.api?.PrivateKey?.deserialize === 'function' &&
@@ -664,6 +668,8 @@ module.exports = Object.freeze({
       (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function') &&
       (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function') &&
       (directTextTTL === undefined || (Number.isSafeInteger(directTextTTL) && directTextTTL > 0)) &&
+      (attachments === undefined || (directTextTTL !== undefined && Number.isSafeInteger(attachments?.fileTTL) &&
+        attachments.fileTTL > 0 && typeof attachments.supportsPeer === 'function')) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
         Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16));
     if (firstContactRequests !== undefined &&
@@ -726,6 +732,8 @@ module.exports = Object.freeze({
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
           maximumRequests: nativeSignal.maximumRequests, directTextTTL, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
+          attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
+            supportsPeer: attachments.supportsPeer.bind(attachments) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),
             openReceiver: openFirstContactReceiver?.bind(firstContactRequests) }) }) }),

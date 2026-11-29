@@ -265,7 +265,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       // The trusted peer owner opts in only with current authorization for
       // both devices and an already protected local media directory.
       if (peer.attachment && inbox.supportsAttachmentReferences) {
-        const { directory, originAuthorization, recipientAuthorization, mayReceive } = peer.attachment;
+        const { directory, originAuthorization, recipientAuthorization, routeRevision, mayReceive } = peer.attachment;
         const { relayId, generationId } = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
         attachmentGuard = guardDeadline(reference.expiresAtMs, async () => {
           if (mayReceive() !== true) throw new Error('Friends file authorization expired');
@@ -276,7 +276,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
           start();
         })));
         attachment = createDMIncomingFileReceiver({ storage, address: target, originAuthorization, recipientAuthorization,
-          relayId, generationId, expiresAtMs: reference.expiresAtMs, signal,
+          relayId, generationId, expiresAtMs: reference.expiresAtMs, routeRevision, signal,
           requireCurrent: () => { requireCurrent(); return mayReceive() === true; },
           resolveReference: objectId => inbox.fetchAttachmentReference({ ...referenceAddress, objectId }, attachmentGuard),
           persist: context => persistReceivedFriendsFile({ directory, ...context,

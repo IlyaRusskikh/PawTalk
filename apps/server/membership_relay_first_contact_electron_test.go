@@ -36,6 +36,7 @@ type relayFirstContactLostReply struct {
 	selectionRevocation bool
 	historyDirect       bool
 	historyRecovery     bool
+	historyFiles        bool
 	directory           string
 	mu                  sync.Mutex
 	attempts            []relayNativeFirstContactAttempt
@@ -52,6 +53,10 @@ type relayFirstContactLostReply struct {
 	offlineRequests     int
 	directSubmits       []int
 	historyPackets      []relayNativeHistoryPacket
+	reservation         relayAttachmentV2HTTPReply
+	attachmentBytes     int64
+	attachmentUploads   int
+	attachmentDownloads int
 	invalidations       []relayNativeFirstContactAttempt
 	invalidateStatus    []int
 }
@@ -65,6 +70,17 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		}
 		fixture.mu.Unlock()
 		_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		if fixture.historyFiles && (r.Method == http.MethodPut || r.Method == http.MethodPatch) {
+			fixture.mu.Lock()
+			fixture.attachmentUploads++
+			fixture.mu.Unlock()
+		}
+		// The raw upload is owned entirely by the real handler, including
+		// Expect/Continue, the request body and its protected file handoff.
+		fixture.next.ServeHTTP(w, r)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, relayMailboxRequestLimit+1))
@@ -91,11 +107,34 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 			fixture.observeInvalidation(w, r, request)
 			return
 		}
-	case "confirmDirectConsent", "submit":
+	case "confirmDirectConsent", "submit", "submitWithAttachments":
 		if fixture.bilateralConsent {
 			fixture.observeConsentTraffic(w, r, request)
 			return
 		}
+	case "reserveAttachmentV2":
+		if fixture.historyFiles {
+			reply := &relayFirstContactFixtureResponse{ResponseWriter: w}
+			fixture.next.ServeHTTP(reply, r)
+			var result relayAttachmentV2HTTPReply
+			if reply.status == http.StatusOK && json.Unmarshal(reply.body.Bytes(), &result) == nil && result.RouteRevision == request.routeRevision {
+				fixture.mu.Lock()
+				fixture.reservation = result
+				fixture.attachmentBytes = request.ciphertextBytes
+				fixture.mu.Unlock()
+			}
+			return
+		}
+	case "fetchAttachment":
+		if fixture.historyFiles {
+			fixture.mu.Lock()
+			fixture.attachmentDownloads++
+			fixture.mu.Unlock()
+		}
+		// The control message was JSON; its successful response streams raw
+		// verified ciphertext. Pass it through without a reply interceptor.
+		fixture.next.ServeHTTP(w, r)
+		return
 	case "acknowledgeFriendResolution":
 		fixture.mu.Lock()
 		fixture.resolutionACKs = append(fixture.resolutionACKs, relayNativeFirstContactAttempt{request.requestID, request.digest})
@@ -185,7 +224,7 @@ func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.Response
 		}
 		return
 	}
-	if request.op == "submit" {
+	if request.op == "submit" || request.op == "submitWithAttachments" {
 		fixture.directSubmits = append(fixture.directSubmits, reply.status)
 		if fixture.historyDirect && reply.status == http.StatusOK {
 			packet, err := decodeRelayMailboxCiphertext(request.ciphertext)
@@ -287,6 +326,7 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		ReceiptDigest    string `json:"receiptDigest"`
 		ResolutionDigest string `json:"resolutionDigest"`
 		DirectDigest     string `json:"directDigest"`
+		AttachmentBytes  int64  `json:"attachmentBytes"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.RequestID, 64) ||
 		!validHexID(result.ReceiptDigest, 64) || !validHexID(result.ResolutionDigest, 64) ||
@@ -302,6 +342,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	consentReplies := append([]bool(nil), lost.consentReplies...)
 	directSubmits := append([]int(nil), lost.directSubmits...)
 	historyPackets := append([]relayNativeHistoryPacket(nil), lost.historyPackets...)
+	reservation, attachmentBytes := lost.reservation, lost.attachmentBytes
+	uploads, downloads := lost.attachmentUploads, lost.attachmentDownloads
 	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
 	invalidateStatus := append([]int(nil), lost.invalidateStatus...)
 	confirmedDigest := lost.confirmedDigest
@@ -356,7 +398,17 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			t.Fatalf("restored message and receipt did not carry the first confirmed route revision: message=%d, receipt=%d",
 				message.routeRevision, receipt.routeRevision)
 		}
-		t.Log("native Friends conversation sent text, recipient history saved it, and sender history verified the device-delivered receipt")
+		if lost.historyFiles {
+			if result.AttachmentBytes <= 1024*1024 || attachmentBytes != result.AttachmentBytes+16 ||
+				reservation.RouteRevision != 1 || reservation.State != "reserved" || !validHexID(reservation.ObjectID, 64) ||
+				uploads < 2 || downloads == 0 || receipt.routeRevision != 1 {
+				t.Fatalf("attachment did not exercise the fenced large transfer and receipt: plaintext=%d ciphertext=%d revision=%d uploads=%d downloads=%d receipt revision=%d",
+					result.AttachmentBytes, attachmentBytes, reservation.RouteRevision, uploads, downloads, receipt.routeRevision)
+			}
+			t.Log("native Friends queued and transferred an attachment over 1 MiB, saved identical bytes, reopened both protected histories, and verified delivery")
+		} else {
+			t.Log("native Friends conversation sent text, recipient history saved it, and sender history verified the device-delivered receipt")
+		}
 	} else if lost.bilateralConsent {
 		wantPackets++
 		wantSubmits := 2

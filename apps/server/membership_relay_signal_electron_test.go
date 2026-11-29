@@ -55,6 +55,13 @@ func TestRelayFriendsHistoryRecoveryElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "recover")
 }
 
+func TestRelayFriendsAttachmentElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "attachments")
+}
+
+// Installed by the Windows fixture alongside the real attachment directory lease.
+var newNativeRelayAttachmentMailbox func(*testing.T, *relayAuthorityGate) *relayAttachmentMailbox
+
 func nativeRelayElectron(t *testing.T) string {
 	t.Helper()
 	electron := os.Getenv("PAWTALK_TEST_SIGNAL_RELAY_ELECTRON")

@@ -821,14 +821,20 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
 
   function reserveAttachment(op, input, guard, parse) {
     if (!supportsAttachments || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
-    if (!isShape(input, ['requestId', 'recipientId', 'recipientDeviceId', 'envelopeId', 'expiresAtMs', 'ciphertextBytes', 'digest'])) {
+    const fields = ['requestId', 'recipientId', 'recipientDeviceId', 'envelopeId', 'expiresAtMs', 'ciphertextBytes', 'digest'];
+    const bound = op === 'reserveAttachmentV2' && input != null && Object.hasOwn(input, 'routeRevision');
+    if (!isShape(input, bound ? [...fields, 'routeRevision'] : fields)) {
       throw mailboxError('INVALID');
     }
-    const { requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertextBytes, digest } = input;
+    const { requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertextBytes, digest, routeRevision } = input;
     if (!attachmentId(requestId) || ![recipientId, recipientDeviceId, envelopeId, digest].every(value => hex(value))
-        || !timestamp(expiresAtMs) || !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0) throw mailboxError('INVALID');
+        || !timestamp(expiresAtMs) || !timestamp(ciphertextBytes) || (bound && !timestamp(routeRevision))) throw mailboxError('INVALID');
     return serial(() => ({ op, requestId, recipientId, recipientDeviceId, envelopeId, expiresAtMs,
-      ciphertextBytes, digest }), parse, maxControlBytes, ...sendGuard(guard));
+      ciphertextBytes, digest, ...(bound && { routeRevision }) }), reply => {
+      const reservation = parse(reply);
+      if (bound && reservation.routeRevision !== routeRevision) throw mailboxError('PROTOCOL');
+      return reservation;
+    }, maxControlBytes, ...sendGuard(guard));
   }
 
   function directConsentControl(op, input, fields, guard, parse, includeRouteExpiry = false) {

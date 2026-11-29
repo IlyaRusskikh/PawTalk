@@ -1571,23 +1571,28 @@ test('attachment selection fails closed after a profile, document, audience or p
 });
 
 test('the attachment writer checks the latest pair and device lease before staging bytes', async t => {
-  for (const [scenario, status] of [['pair', 'none'], ['device', 'locked']]) {
+  for (const [scenario, status] of [['pair', 'none'], ['device', 'locked'], ['route', 'unavailable']]) {
     const setup = conversationFixture(t);
     const contact = setup.peer();
     await setup.setFriend(contact, 40);
     let current = true;
+    let routeCurrent = true;
+    const release = t.mock.fn();
     const service = setup.start({ fileOutbox: {
-      async authorizeLocal() { return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => current }; },
+      async authorizeLocal() { return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => current,
+        withCurrent: work => routeCurrent ? work() : null, release }; },
     } }, { async pickSource() { return 'native file selection'; }, directory: () => 'media',
       async queue(options) {
         assert.equal(options.requireCurrent(), true);
         if (scenario === 'pair') await setup.setFriend(contact, null, true);
+        else if (scenario === 'route') routeCurrent = false;
         else current = false;
         return options.storage.transaction(async () => assert.fail('stale writer must not touch storage'));
       } });
     const open = await service.conversation({ peerId: contact.id });
     assert.deepEqual(await service.queueAttachment({ peerId: contact.id, token: open.attachmentToken },
       () => true), { status }, scenario);
+    assert.equal(release.mock.callCount(), 1, scenario);
   }
 });
 
