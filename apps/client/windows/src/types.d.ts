@@ -9,6 +9,7 @@ type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing
 type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview: string; attachment?: true } | { status: 'unavailable' });
 type FriendsAttachment = { name: string; bytes: number; mediaType: string; kind: 'file' | 'image' | 'video' | 'voice' };
 type FriendsAttachmentSaveResult = { status: 'saved' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
+type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsOutgoingMessage = {
   messageId: string;
   text: string;
@@ -16,7 +17,7 @@ type FriendsOutgoingMessage = {
   direction: 'outgoing';
   sentAtMs: number;
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
-  attachment?: never;
+  attachment?: FriendsAttachment;
   replyTo?: FriendsReplyPreview;
 };
 type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus'> & { deliveryStatus?: never };
@@ -73,6 +74,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  attachmentToken?: string;
   canReply?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -123,6 +125,7 @@ interface Window {
     copyFriendsProfileId?(profileId: string): Promise<void>;
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
+    queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;
     changeFriendsRelationship?(peerId: string, action: FriendsRelationshipAction, token: string): Promise<FriendsRelationshipChangeResult>;
     listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;

@@ -9,13 +9,16 @@ import { Button } from './ui/Button';
 const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
-export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, reply, onCancelReply, onClear, onUnavailable }: {
+export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, queueAttachment, attachmentToken,
+  reply, onCancelReply, onClear, onUnavailable }: {
   peerId: string;
   token: string;
   initialText: string;
   save: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   sendToken?: string;
+  queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
+  attachmentToken?: string;
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
   onClear(callback: () => void): () => void;
@@ -24,6 +27,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(initialText ? 'saved' : 'idle');
   const [sendStatus, setSendStatus] = useState<'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'error'>('idle');
+  const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
   const [showPreview, setShowPreview] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const previewButton = useRef<HTMLButtonElement>(null);
@@ -32,11 +36,14 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const active = useRef(false);
   const generation = useRef(0);
   const scope = useRef(0);
+  const attachmentScope = useRef(0);
   const draft = useRef({ text: initialText, revision: 0 });
   const sendPending = useRef(false);
+  const attachmentPending = useRef(false);
   const previousToken = useRef(token);
   const id = useId();
   const canSend = Boolean(send && sendToken);
+  const canAttach = Boolean(queueAttachment && attachmentToken);
 
   useLayoutEffect(() => {
     const changed = previousReply.current !== reply?.target;
@@ -56,6 +63,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       active.current = false;
       generation.current++;
       scope.current++;
+      attachmentScope.current++;
     }
     function visibilityChanged() {
       if (document.hidden) invalidate();
@@ -100,7 +108,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
 
   async function submit() {
     const submitted = draft.current;
-    if (!send || !sendToken || sendPending.current || !submitted.text.trim() ||
+    if (!send || !sendToken || sendPending.current || attachmentPending.current || !submitted.text.trim() ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = scope.current;
     const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
@@ -124,6 +132,25 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     }
   }
 
+  async function pickAttachment() {
+    if (!queueAttachment || !attachmentToken || attachmentPending.current || sendPending.current ||
+        !active.current || document.hidden || !document.hasFocus()) return;
+    const current = attachmentScope.current;
+    const mayDisplay = () => active.current && current === attachmentScope.current && !document.hidden && document.hasFocus();
+    attachmentPending.current = true;
+    setAttachmentStatus('selecting');
+    try {
+      const result = await queueAttachment({ peerId, token: attachmentToken });
+      if (!mayDisplay()) return;
+      if (result.status === 'locked') onUnavailable();
+      else setAttachmentStatus(result.status === 'queued' ? 'queued' : result.status === 'cancelled' ? 'idle' : 'error');
+    } catch {
+      if (mayDisplay()) setAttachmentStatus('error');
+    } finally {
+      attachmentPending.current = false;
+    }
+  }
+
   function cancelReply() {
     if (sendPending.current || !active.current || document.hidden || !document.hasFocus()) return;
     onCancelReply?.();
@@ -136,7 +163,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     setShowPreview(false);
   }
 
-  return <form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || undefined}
+  return <form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || undefined}
     onSubmit={event => { event.preventDefault(); void submit(); }}>
     {canSend && reply && <div className="member-compose-context chat-reply-draft">
       <Icon name="reply" size={16}/>
@@ -148,13 +175,18 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     </div>}
     <div className="friends-draft-field">
       <label htmlFor={id + '-input'}>{t(canSend ? 'Сообщение' : 'Черновик сообщения')}</label>
-      <div className="chat-input-shell friends-draft-input" data-preview={showPreview} onKeyDown={event => {
+      <div className="chat-input-shell friends-draft-input" data-preview={showPreview} data-attachment={canAttach} onKeyDown={event => {
         if (showPreview && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
           event.preventDefault();
           event.stopPropagation();
           closePreview();
         }
       }}>
+        {canAttach && <div className="chat-attachment-control">
+          <button type="button" className="chat-attach" aria-label={t('Прикрепить файл')} title={t('Прикрепить файл')}
+            aria-disabled={attachmentStatus === 'selecting' || sendStatus === 'sending' || undefined}
+            onClick={() => void pickAttachment()}><Icon name="plus" size={22}/></button>
+        </div>}
         <button ref={previewButton} type="button" className="chat-preview-toggle icon-button"
           title={t(showPreview ? 'Отключить предпросмотр' : 'Предпросмотр')}
           aria-label={t(showPreview ? 'Отключить предпросмотр' : 'Предпросмотр')} aria-pressed={showPreview}
@@ -185,13 +217,15 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       </div>
     </div>
     {canSend
-      ? <div><Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending'}>{t('Отправить')}</Button></div>
+      ? <div><Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button></div>
       : <p id={id}>{t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.')}</p>}
     {sendStatus === 'sending' && <p role="status">{t('Сохраняем сообщение в очереди…')}</p>}
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
     {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}
     {sendStatus === 'retry-ready' && <p role="status">{t('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.')}</p>}
     {sendStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить сообщение в очередь.')}</p>}
+    {attachmentStatus === 'queued' && <p role="status">{t('Файл добавлен в очередь.')}</p>}
+    {attachmentStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить файл в очередь.')}</p>}
     {status === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
     {status === 'saved' && <p role="status">{t('Черновик сохранён.')}</p>}
     {status === 'error' && <>

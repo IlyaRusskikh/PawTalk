@@ -18,7 +18,7 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 // The callback fences every state-changing network handoff and must release
 // its lock before awaiting the Relay response, like the text outbox.
 async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
-  expiresAtMs, relay, withCurrent, requireCurrent, supportsRecipient, signal, now = Date.now }) {
+  expiresAtMs, relay, withCurrent, requireCurrent, supportsRecipient, trackHistory = false, signal, now = Date.now }) {
   const address = copyDMAddress(input);
   const expected = Object.freeze({ ...relay?.expected });
   const { relayId, generationId } = expected;
@@ -111,7 +111,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         const reference = { relayId, generationId, objectId, routeRevision, expiresAtMs };
         const staged = await withCurrent(() => stageOutgoingDMFile({ storage, address, manifest,
           binding: { recipientAuthorization, reference }, requireCurrent: () => !!liveTime(),
-          supportsRecipient: () => supportsRecipient(scope), now,
+          supportsRecipient: () => supportsRecipient(scope), trackHistory, now,
           verifySealed: (_scope, tx) => verifyFriendsSealedFile({ directory, tx, manifest, signal: lifetime }) }));
         if (staged?.status !== 'staged' && staged?.status !== 'already-staged') throw new FileSendUnavailable();
         packet = checkPacket(await withCurrent(() => storage.transaction(readPacket)), manifest, objectId);

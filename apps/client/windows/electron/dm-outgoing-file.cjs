@@ -129,7 +129,7 @@ async function includePending(tx, storage, address, nowMs) {
 // recipient support. The read-only sealed verifier checks the persisted file
 // in this writer transaction. Callers independently verify bytes at egress.
 async function stageOutgoingDMFile({ storage, address: input, manifest: rawManifest, binding: rawBinding,
-  requireCurrent, supportsRecipient, verifySealed, now = Date.now }) {
+  requireCurrent, supportsRecipient, verifySealed, trackHistory = false, now = Date.now }) {
   if ([requireCurrent, supportsRecipient, verifySealed, now].some(callback => typeof callback !== 'function')) {
     throw new Error('Invalid outgoing Friends attachment authorization');
   }
@@ -181,6 +181,8 @@ async function stageOutgoingDMFile({ storage, address: input, manifest: rawManif
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
       authorizedTime();
       await tx.saveOutgoing(address, ciphertext);
+      if (trackHistory) await tx.linkOutgoingFileHistoryTransfer(address, { messageId: manifest.file.messageId,
+        expiresAtMs: binding.reference.expiresAtMs });
       if (storedCore === null) await tx.insertState(fileNamespace, fileKey, coreDigest);
       await tx.insertState(markerNamespace, key, Buffer.from(JSON.stringify({ version: recordVersion,
         revision, intentDigest, packetDigest: digest(ciphertext), descriptor })));

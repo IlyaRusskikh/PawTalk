@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
+import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
+import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
+import { queueFriendsFileIntent, listFriendsFileIntents } from '../electron/dm-outgoing-file-intent.cjs';
+import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
+
+const id = digit => digit.repeat(64);
+const profileId = id('a');
+const deviceId = id('b');
+const peerRoot = Buffer.alloc(32, 15).toString('base64url');
+const peerId = friendsProfileIdForRoot(peerRoot);
+const local = { profileId, deviceId };
+const now = () => 100;
+const payload = Buffer.from('synthetic offline attachment');
+const peerDevices = [id('1'), id('2')];
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+
+async function fixture(t, native) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-file-intent-'));
+  const directory = path.join(root, 'media');
+  const sourcePath = path.join(root, '[name] fixture.txt');
+  await fs.writeFile(sourcePath, payload);
+  const database = path.join(root, 'intent.db');
+  let saved = new Map();
+  let working;
+  const open = (mode = 'open') => new DMTransactionalState(native ? native.open(database, Buffer.alloc(32, 22), mode) : {
+    begin() { working = new Map(saved); },
+    commit() { saved = working; working = undefined; },
+    rollback() { working = undefined; },
+    get(key) { return working.has(key) ? Buffer.from(working.get(key)) : null; },
+    put(key, bytes, unique) {
+      if (unique && working.has(key)) throw new Error('fixture duplicate');
+      working.set(key, Buffer.from(bytes));
+    },
+    remove(key) { working.delete(key); },
+    listInbox() { return []; },
+    listConversationTimeline() { return []; },
+    close() {},
+  }, profileId);
+  let storage = open('initialize');
+  t.after(async () => {
+    await storage.close();
+    for (const name of await fs.readdir(root)) {
+      const file = path.join(root, name);
+      if (name === 'media') {
+        for (const media of await fs.readdir(file)) await fs.unlink(path.join(file, media));
+        await fs.rmdir(file);
+      } else await fs.unlink(file);
+    }
+    await fs.rmdir(root);
+  });
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
+    revision: 1, changedAtMs: 60, friendSinceMs: 60,
+    requests: [{ requestId: id('3'), requestDigest: id('4'), senderProfileId: profileId, recipientProfileId: peerId,
+      issuedAtMs: 40, expiresAtMs: 500, status: 'accepted' }] };
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair }), true);
+  const getPage = overrides => listFriendsFileIntents({ storage, ...local, ...overrides });
+  return { directory, sourcePath, getPage, tx: use => storage.transaction(use),
+    queue: opts => queueFriendsFileIntent({ storage, directory, sourcePath, ...local, peerId, now,
+      originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
+    dispatch: opts => processFriendsFileOutboxPage({ storage, local, directory, now, mayProceed: () => true, ...opts }),
+    async reopen() { await storage.close(); storage = open(); },
+  };
+}
+
+async function queueAndDeliver(t, native) {
+  const f = await fixture(t, native);
+  const { messageId, status } = await f.queue();
+  assert.equal(status, 'queued');
+  const readStatus = async () => (await f.tx(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: now() }))).deliveryStatus;
+  assert.equal(await readStatus(), 'queued');
+  const { items: [queued] } = await f.getPage();
+  assert.equal(queued.messageId, messageId);
+  const file = await fs.readFile(path.join(f.directory, `${queued.fileId}.sealed`));
+  assert.equal(file.includes(payload), false);
+  assert.equal(file.length, payload.length + 16);
+  await fs.unlink(f.sourcePath);
+  assert.equal((await f.dispatch({ now: () => 1, resolveTargets: () => assert.fail('stale clock must not resolve') })).deferred, 1);
+  assert.equal((await f.dispatch({ resolveTargets: () => null })).deferred, 1);
+
+  const routes = peerDevices.map(deviceId => ({ deviceId, recipientAuthorization: id('6'), expiresAtMs: 300,
+    relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
+    withCurrent: callback => callback(), requireCurrent: () => true, supportsRecipient: () => true }));
+  const attempted = [];
+  let loseReply = true;
+  const accepted = [];
+  const options = { resolveTargets: () => routes,
+    async deliver({ storage, address, fileId, originAuthorization, trackHistory, expiresAtMs }) {
+      assert.equal(fileId, queued.fileId);
+      assert.equal(originAuthorization, id('5'));
+      assert.equal(trackHistory, true);
+      attempted.push(address);
+      if (loseReply) return { status: 'retry' };
+      await storage.transaction(async tx => {
+        await tx.saveOutgoing(address, Buffer.of(41));
+        await tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs });
+      });
+      accepted.push(address);
+      return { status: 'relay-accepted' };
+    },
+  };
+  assert.equal((await f.dispatch(options)).deferred, 1);
+  assert.equal(attempted.length, 2);
+  await f.reopen();
+  loseReply = false;
+  assert.equal((await f.dispatch(options)).accepted, 2);
+  assert.deepEqual(attempted.slice(2), attempted.slice(0, 2));
+  assert.equal(await readStatus(), 'relay-accepted');
+  await f.tx(tx => tx.markDelivered(accepted[0], id('9')));
+  assert.equal(await readStatus(), 'device-delivered');
+  assert.equal((await f.dispatch(options)).deferred, 1);
+  assert.equal(attempted.length, 4);
+  assert.equal((await f.getPage()).items.length, 1);
+  await f.tx(tx => tx.markDelivered(accepted[1], id('a')));
+  assert.equal((await f.dispatch(options)).delivered, 1);
+  assert.equal((await f.getPage()).items.length, 0);
+  assert.equal(await readStatus(), 'device-delivered');
+}
+
+test('outgoing files survive offline queueing and reopen, keeping exact per-device attempts until receipt', t => queueAndDeliver(t));
+test('native SQLCipher preserves offline file history and durable per-device attempts', { skip: !nativePath }, t =>
+  queueAndDeliver(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('source and pair validation fail closed before queuing; deletion prevents a new network attempt', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.queue({ sourcePath: path.dirname(f.sourcePath) }), { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
+  await assert.rejects(f.queue({ expectedPairRevision: 2 }), { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
+  await assert.rejects(f.queue({ requireCurrent: () => false }), { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
+  assert.equal((await f.getPage()).items.length, 0);
+  const { messageId } = await f.queue();
+  assert.equal(await f.tx(tx => tx.removeOutgoingHistory({ profileId, peerId, messageId })), true);
+  const result = await f.dispatch({ resolveTargets: () => assert.fail('must not resolve deleted item') });
+  assert.equal(result.failed, 0);
+  assert.equal((await f.getPage()).items.length, 0);
+});
+
+test('conclusively expired recipients release their queue slot even before a packet was staged', async t => {
+  const f = await fixture(t);
+  const { messageId } = await f.queue();
+  let at = 100;
+  const target = { deviceId: peerDevices[0], recipientAuthorization: id('6'), expiresAtMs: 300,
+    relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
+    withCurrent: work => work(), requireCurrent: () => true, supportsRecipient: () => true };
+  let attempts = 0;
+  const options = { now: () => at, resolveTargets: () => [target],
+    deliver: async () => { attempts++; return { status: 'retry' }; } };
+  assert.equal((await f.dispatch(options)).deferred, 1);
+  at = 300;
+  assert.equal((await f.dispatch({ ...options, resolveTargets: () => null })).deferred, 1);
+  assert.equal((await f.getPage()).items.length, 1);
+  assert.equal((await f.dispatch(options)).deferred, 0);
+  assert.equal(attempts, 1);
+  assert.equal((await f.getPage()).items.length, 0);
+  const history = { profileId, peerId, messageId, nowMs: at };
+  assert.equal((await f.tx(tx => tx.readOutgoingHistory(history))).deliveryStatus, 'expired');
+  assert.equal((await f.tx(tx => tx.readOutgoingHistoryDelivery(history))).deliveryStatus, 'expired');
+});

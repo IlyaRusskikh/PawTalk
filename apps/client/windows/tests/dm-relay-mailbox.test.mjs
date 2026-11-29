@@ -20,8 +20,9 @@ const { acceptDMReceipt, encodeDMReceipt, encodeDMText } = require('../electron/
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
-const { deliverRelayDMFile } = require('../electron/dm-relay-file-delivery.cjs');
-const { persistFriendsSealedFile } = require('../electron/friends-sealed-file-store.cjs');
+const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction } = require('../electron/friends-sealed-file-store.cjs');
+const { queueFriendsFileIntent, listFriendsFileIntents } = require('../electron/dm-outgoing-file-intent.cjs');
+const { processFriendsFileOutboxPage } = require('../electron/dm-relay-file-intent-worker.cjs');
 const { decodeDMFileEnvelope, encodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
@@ -1171,34 +1172,33 @@ test('inbox verifies an independent attachment reference and saves the file befo
 test('sealed outbox reserves, resumes and submits exact bytes through authenticated TLS across lost replies', async t => {
   const local = resolutionProfile(hexId('1'));
   const peer = resolutionProfile(hexId('2'));
-  const outgoing = { senderProfileId: local.profileId, senderDeviceId: local.deviceId, recipientProfileId: peer.profileId,
-    recipientDeviceId: peer.deviceId, envelopeId: hexId('a') };
   const nowMs = 1_800_000_000_000;
   const expiresAtMs = nowMs + 60_000;
-  const fileId = hexId('b');
   const originAuthorization = hexId('c');
   const recipientAuthorization = hexId('d');
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-relay-file-'));
   const payload = Buffer.alloc(1024 * 1024 + 39, 7);
   const input = path.join(directory, 'fixture');
   await fs.writeFile(input, payload);
-  const source = await fs.open(input, 'r');
   t.after(async () => {
-    await source.close();
     for (const name of await fs.readdir(directory)) await fs.unlink(path.join(directory, name));
     await fs.rmdir(directory);
   });
-  const raw = resolutionStorage(t, local.profileId);
+  const disk = new Map();
+  let raw = resolutionStorage(t, local.profileId, true, disk);
   const pairs = new FriendsPairStore({ storage: raw, localProfileId: local.profileId });
   const pair = { localProfileId: local.profileId, peerProfileId: peer.profileId, blocked: false,
     closedThroughMs: 0, revision: 1, changedAtMs: nowMs - 2000, friendSinceMs: nowMs - 2000,
     requests: [{ requestId: hexId('4'), requestDigest: hexId('5'), senderProfileId: local.profileId,
       recipientProfileId: peer.profileId, issuedAtMs: nowMs - 3000, expiresAtMs, status: 'accepted' }] };
   assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, null, { peerRoot: peer.root, peerTrust: 'tofu', pair }), true);
-  const manifest = await persistFriendsSealedFile({ directory, storage: raw, ownerProfileId: local.profileId, source,
-    requireCurrent: () => true, context: { fileId, messageId: hexId('e'), originProfileId: local.profileId,
-      originDeviceId: local.deviceId, originAuthorization, peerProfileId: peer.profileId, plaintextBytes: payload.length,
-      kind: 'file', mediaType: 'application/octet-stream', originalName: 'fixture.bin' } });
+  const { messageId, status } = await queueFriendsFileIntent({ directory, storage: raw, profileId: local.profileId,
+    deviceId: local.deviceId, sourcePath: input, peerId: peer.profileId, originAuthorization, expectedPairRevision: 1,
+    requireCurrent: () => true, now: () => nowMs });
+  assert.equal(status, 'queued');
+  await fs.unlink(input);
+  const { items: [{ fileId }] } = await listFriendsFileIntents({ storage: raw, ...local });
+  const manifest = await raw.transaction(tx => readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: local.profileId, fileId }));
   const sealedBytes = await fs.readFile(path.join(directory, `${fileId}.sealed`));
   const reservations = [];
   const submissions = [];
@@ -1246,35 +1246,51 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
     else reply(response, 200, progress());
   }, '1', '1');
   let encryptions = 0;
-  const storage = raw.delivery(tx => ({ async encryptMessage(address, plain) {
+  const bindCrypto = tx => ({ async encryptMessage(address, plain) {
     assert.deepEqual(decodeDMFileEnvelope(address, plain, { originAuthorization, recipientAuthorization,
       reference: { relayId: relay.expected.relayId, generationId: relay.expected.generationId,
         objectId, routeRevision, expiresAtMs } }).manifest, manifest);
     await tx.putState('fixture-ratchet', 'advance', Buffer.of(++encryptions));
     return bytes;
-  } }));
+  } });
   let authorized = true;
-  const options = { storage, directory, address: outgoing, fileId, originAuthorization, recipientAuthorization,
-    expiresAtMs, relay: relay.options(), now: () => nowMs, withCurrent: callback => callback(),
-    requireCurrent: scope => authorized && scope.recipientAuthorization === recipientAuthorization &&
-      scope.originAuthorization === originAuthorization, supportsRecipient: () => true };
-  assert.deepEqual(await deliverRelayDMFile(options), { status: 'retry' });
+  let clock = nowMs;
+  const dispatch = () => processFriendsFileOutboxPage({ storage: raw, local, directory, now: () => clock, mayProceed: () => true,
+    resolveTargets: scope => {
+      assert.equal(scope.originAuthorization, originAuthorization);
+      assert.equal(scope.messageId, messageId);
+      return [{ deviceId: peer.deviceId, recipientAuthorization, expiresAtMs, relay: relay.options(), bindCrypto,
+        withCurrent: callback => callback(), requireCurrent: () => authorized, supportsRecipient: () => true }];
+    } });
+  assert.equal((await dispatch()).deferred, 1);
   assert.equal(encryptions, 0);
-  assert.deepEqual(await deliverRelayDMFile(options), { status: 'retry' });
+  await raw.close();
+  raw = resolutionStorage(t, local.profileId, true, disk);
+  assert.equal((await dispatch()).deferred, 1);
   assert.equal(encryptions, 1);
   assert.equal(offset, sealedBytes.length);
   authorized = false;
   const requests = relay.seen.length;
-  assert.deepEqual(await deliverRelayDMFile(options), { status: 'unavailable' });
+  assert.equal((await dispatch()).deferred, 1);
   assert.equal(relay.seen.length, requests);
   authorized = true;
-  assert.deepEqual(await deliverRelayDMFile(options), { status: 'relay-accepted', sequence: '53' });
-  assert.deepEqual(reservations, Array(2).fill({ op: 'reserveAttachmentV2', requestId: outgoing.envelopeId,
-    recipientId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId: outgoing.envelopeId, expiresAtMs,
+  assert.equal((await dispatch()).accepted, 1);
+  const { envelopeId } = reservations[0];
+  assert.deepEqual(reservations, Array(2).fill({ op: 'reserveAttachmentV2', requestId: envelopeId,
+    recipientId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId, expiresAtMs,
     ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest }));
   assert.deepEqual(submissions, Array(2).fill({ op: 'submitWithAttachments', recipientId: peer.profileId,
-    recipientDeviceId: peer.deviceId, envelopeId: outgoing.envelopeId, expiresAtMs,
+    recipientDeviceId: peer.deviceId, envelopeId, expiresAtMs,
     ciphertext: bytes.toString('base64'), attachmentIds: [objectId] }));
+  assert.equal(encryptions, 1);
+  assert.equal((await raw.transaction(tx => tx.readOutgoingHistory({ profileId: local.profileId, peerId: peer.profileId,
+    messageId, nowMs }))).deliveryStatus, 'relay-accepted');
+  const afterAccept = relay.seen.length;
+  assert.equal((await dispatch()).deferred, 1);
+  assert.equal(relay.seen.length, afterAccept);
+  clock += 30_000;
+  assert.equal((await dispatch()).accepted, 1);
+  assert.deepEqual(submissions, Array(3).fill(submissions[0]));
   assert.equal(encryptions, 1);
 });
 

@@ -170,6 +170,8 @@
   border-radius: calc(var(--ui-radius) * 0.6667);
   background: var(--surface);
 }
+.friends-draft-input[data-attachment="true"] textarea,
+.friends-draft-editor .friends-draft-input[data-attachment="true"] .chat-compose-preview { padding-left: 48px; }
 .friends-draft-input .chat-compose-preview .chat-spoiler { interactivity: inert; user-select: none; }
 .friends-draft-editor p { margin: 0; }
 .friends-global-search { margin-inline-start: 8px; }

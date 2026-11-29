@@ -22,6 +22,7 @@ const { FriendsIdentity } = require('./friends-identity.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { saveReceivedFriendsFile } = require('./friends-received-file-store.cjs');
+const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
@@ -172,7 +173,15 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         await new Promise(resolve => setImmediate(resolve));
         return result.filePath;
       },
+      async pickSource() {
+        const result = await dialog.showOpenDialog(win, { title: t('Добавить вложение'), properties: ['openFile'] });
+        if (result.canceled) return null;
+        if (result.filePaths.length !== 1 || !path.isAbsolute(result.filePaths[0])) throw new Error('Invalid Friends source file');
+        await new Promise(resolve => setImmediate(resolve));
+        return result.filePaths[0];
+      },
       save: saveReceivedFriendsFile,
+      queue: queueFriendsFileIntent,
     },
   });
   function revokeHistory() {
@@ -222,8 +231,15 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
           return false;
         }
       };
-      return { confirm, notify(status) {
+      return { confirm, notify(status, method) {
         if (foregroundRevision === originalForeground || !confirm() || !mayRead()) return;
+        if (method === 'queueAttachment') {
+          const queued = status === 'queued';
+          void dialog.showMessageBox(win, { type: queued ? 'info' : 'error',
+            message: queued ? t('Зашифрованное сообщение сохранено на этом устройстве и ждёт отправки.') :
+              t('Не удалось сохранить файл.') }).catch(() => {});
+          return;
+        }
         const saved = status === 'saved';
         void dialog.showMessageBox(win, { type: saved ? 'info' : 'error',
           message: saved ? t('Файл сохранён.') : t('Не удалось сохранить файл.') }).catch(() => {});
@@ -439,10 +455,10 @@ module.exports = Object.freeze({
   // provider before Paw starts. The packaged entry and renderer cannot enable it.
   configureDevelopmentFriendsMessaging(messaging) {
     if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging ||
-        (!messaging?.requestActions && !messaging?.inbox && typeof messaging?.stage !== 'function')) {
+        (!messaging?.requestActions && !messaging?.inbox && !messaging?.fileOutbox && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    const { outbox, requestActions, inbox, authorizeReply } = messaging;
+    const { outbox, fileOutbox, requestActions, inbox, authorizeReply } = messaging;
     if (authorizeReply !== undefined && (typeof messaging.stage !== 'function' || typeof authorizeReply !== 'function')) {
       throw new Error('Development Friends reply authorization cannot be configured');
     }
@@ -458,6 +474,12 @@ module.exports = Object.freeze({
         (typeof outbox?.getDeviceId !== 'function' || typeof outbox.resolveRoute !== 'function')) {
       throw new Error('Development Friends outbox cannot be configured');
     }
+    if (fileOutbox !== undefined &&
+        (typeof fileOutbox?.authorizeLocal !== 'function' ||
+          ((fileOutbox.getDeviceId !== undefined || fileOutbox.resolveTargets !== undefined) &&
+            (typeof fileOutbox.getDeviceId !== 'function' || typeof fileOutbox.resolveTargets !== 'function')))) {
+      throw new Error('Development Friends file outbox cannot be configured');
+    }
     developmentFriendsMessaging = Object.freeze({
       ...(typeof messaging.stage === 'function' && { stage: messaging.stage.bind(messaging) }),
       ...(authorizeReply && { authorizeReply: authorizeReply.bind(messaging) }),
@@ -470,6 +492,10 @@ module.exports = Object.freeze({
         subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),
       ...(outbox && { outbox: Object.freeze({
         getDeviceId: outbox.getDeviceId.bind(outbox), resolveRoute: outbox.resolveRoute.bind(outbox),
+      }) }),
+      ...(fileOutbox && { fileOutbox: Object.freeze({ authorizeLocal: fileOutbox.authorizeLocal.bind(fileOutbox),
+        ...(fileOutbox.resolveTargets && { getDeviceId: fileOutbox.getDeviceId.bind(fileOutbox),
+          resolveTargets: fileOutbox.resolveTargets.bind(fileOutbox) }),
       }) }),
     });
   },

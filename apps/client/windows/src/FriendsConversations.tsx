@@ -34,6 +34,7 @@ export type FriendsHistoryAccess = {
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
   copyText?: NonNullable<Window['desktop']>['copyFriendsMessageText'];
   saveAttachment?: NonNullable<Window['desktop']>['saveFriendsAttachment'];
+  queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -53,6 +54,7 @@ type HistoryView = Page & {
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  attachmentToken?: string;
   canReply?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
@@ -115,6 +117,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
+    attachmentToken: firstPage ? confirmed?.attachmentToken : previous.attachmentToken,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
@@ -131,7 +134,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
   readUpdates, onActivity, search,
-  removeMessage, clearHistory, copyText, saveAttachment, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
+  removeMessage, clearHistory, copyText, saveAttachment, queueAttachment, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
@@ -287,7 +290,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               ...(peerId && { acceptanceQueued: true }),
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, canReply: page.canReply, deliveryToken: page.deliveryToken,
+              sendToken: page.sendToken, attachmentToken: page.attachmentToken, canReply: page.canReply, deliveryToken: page.deliveryToken,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -948,6 +951,48 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
+  async function queueCurrentAttachment({ peerId, token }: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult> {
+    if (!queueAttachment || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        view.peerId !== peerId || view.attachmentToken !== token) return { status: 'unavailable' };
+    const selected = view;
+    const epoch = liveEpoch.current;
+    const result = await runHistoryOperation(async (): Promise<FriendsAttachmentQueueResult & { page?: FriendsOpenConversationPage }> => {
+      const queued = await queueAttachment({ peerId, token });
+      if (queued.status !== 'queued' || epoch !== liveEpoch.current || document.hidden || !document.hasFocus()) return queued;
+      try {
+        return { ...queued, page: await open(peerId, null) };
+      } catch {
+        return queued;
+      }
+    }, outcome => {
+      if (outcome.status !== 'queued') return;
+      const page = outcome.page;
+      if (page && (page.status !== 'ready' || page.peerId !== peerId)) {
+        close();
+        return;
+      }
+      const draftToken = page?.draftToken;
+      if (draftToken) {
+        setReplyDraft(previous => previous?.peerId === peerId && previous.draftToken === selected.draftToken ?
+          { ...previous, draftToken } : previous);
+      }
+      setView(previous => {
+        if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.attachmentToken !== token) return previous;
+        if (!page) return { ...previous, attachmentToken: undefined };
+        const refreshed = updatedHistory({ ...previous, cursor: null }, page, page);
+        const boundary = page.items.at(-1);
+        if (page.nextCursor === null || !boundary) return refreshed;
+        const boundaryKey = historyKey(boundary);
+        const overlap = previous.items.findIndex(item => historyKey(item) === boundaryKey);
+        if (overlap < 0) return refreshed;
+        const freshKeys = new Set(refreshed.items.map(historyKey));
+        return { ...refreshed, items: [...refreshed.items, ...previous.items.slice(overlap + 1)
+          .filter(item => !freshKeys.has(historyKey(item)))] };
+      });
+    });
+    return { status: result.status === 'busy' ? 'unavailable' : result.status };
+  }
+
   function sendMessage(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult> {
     if (!send || view?.kind !== 'conversation' || view.status !== 'ready' ||
         view.peerId !== peerId || view.sendToken !== token) return Promise.resolve({ status: 'unavailable' });
@@ -1194,7 +1239,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
               const key = historyKey(item);
               const rowId = `${id}-${key}`;
-              const canSaveAttachment = !!(item.attachment && saveAttachment && view.status === 'ready');
+              const canSaveAttachment = !!(item.direction !== 'outgoing' && item.attachment && saveAttachment && view.status === 'ready');
               const rowHasActions = item.direction === 'outgoing' ?
                 view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item)) :
                 canSaveAttachment || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
@@ -1223,10 +1268,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 onClick={() => selectReply({ messageId: item.messageId, direction: item.direction ?? 'incoming' })}>
                 <Icon name="reply" size={16}/>
               </button>;
+              const fileStatus = item.direction !== 'outgoing' && attachmentFeedback?.peerId === view.peerId &&
+                attachmentFeedback.messageId === item.messageId ? attachmentFeedback.status : undefined;
+              const body = item.attachment ? <div className="chat-file friends-attachment">
+                <div className="member-message-text"><bdi>{item.attachment.name}</bdi>{' · '}
+                  <small>{Math.ceil(item.attachment.bytes / 1024)} {t('КБ')}</small></div>
+                {canSaveAttachment && <div><Button type="button" aria-disabled={writingConversation || searching || undefined}
+                  onClick={() => saveCurrentAttachment(item.messageId)}>{t('Сохранить файл')}</Button></div>}
+                {fileStatus === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
+                {fileStatus === 'saved' && <p role="status">{t('Файл сохранён.')}</p>}
+                {fileStatus === 'failed' && <p role="alert" className="text-error">{t('Не удалось сохранить файл.')}</p>}
+              </div> : <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {quote}
-                <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
+                {body}
                 {view.kind === 'conversation' && <div className="friends-outgoing-actions">
                   {replyAction}
                   {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
@@ -1243,20 +1299,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 </div>}
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
-              const fileStatus = attachmentFeedback?.peerId === view.peerId && attachmentFeedback.messageId === item.messageId
-                ? attachmentFeedback.status : undefined;
               return <li key={key} id={rowId} {...contextHandlers} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 {quote}
-                {item.attachment ? <div className="chat-file friends-attachment">
-                  <div className="member-message-text"><bdi>{item.attachment.name}</bdi>{' · '}
-                    <small>{Math.ceil(item.attachment.bytes / 1024)} {t('КБ')}</small></div>
-                  {canSaveAttachment && <div><Button type="button" aria-disabled={writingConversation || searching || undefined}
-                    onClick={() => saveCurrentAttachment(item.messageId)}>{t('Сохранить файл')}</Button></div>}
-                  {fileStatus === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
-                  {fileStatus === 'saved' && <p role="status">{t('Файл сохранён.')}</p>}
-                  {fileStatus === 'failed' && <p role="alert" className="text-error">{t('Не удалось сохранить файл.')}</p>}
-                </div> : <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>}
+                {body}
                 {replyAction}
                 {setBookmark && view.status === 'ready' && <button type="button"
                   className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}
@@ -1293,6 +1339,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
+            queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
               ...(replyItem.attachment && { attachment: true }) } : undefined}
             onCancelReply={() => setReplyDraft(null)}

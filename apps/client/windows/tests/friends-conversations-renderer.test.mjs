@@ -2117,6 +2117,56 @@ async function run() {
   await until(fileCard, 'An attachment without an export capability was hidden');
   check(!exportButton(), 'A save action was offered with no protected export capability');
 
+  const fileQueues = [];
+  window.desktop.queueFriendsAttachment = (...args) => deferred(fileQueues, args);
+  await enterFriends([{ peerId }]);
+  const queueOpen = opens.length;
+  await click(peerId);
+  const composerDraft = 'Unsent text beside the file picker';
+  const queuePage = { status:'ready', nextCursor:null, peerId, canReply:true, draft:composerDraft,
+    draftToken:'draft-with-file-picker', sendToken:'send-with-file-picker', items:[fileItem] };
+  (await request(opens, queueOpen, [peerId, null])).resolve(queuePage);
+  const attachButton = () => profile()?.querySelector('.friends-draft-editor [aria-label="Прикрепить файл"]');
+  await until(() => exactDraft(composerDraft), 'The protected draft was not shown');
+  check(!attachButton(), 'The picker was exposed without a scoped grant');
+
+  await enterFriends([{ peerId }]);
+  const grantedOpen = opens.length;
+  await click(peerId);
+  (await request(opens, grantedOpen, [peerId, null])).resolve({ ...queuePage, attachmentToken:'pick-one-file' });
+  await until(attachButton, 'The trusted attachment grant did not show the picker');
+  fileCard().closest('li').querySelector('[aria-label="Ответить"]').click();
+  await until(() => replyContext()?.textContent.includes(fileName), 'File picker fixture did not open the quoted reply');
+  const draftWritesBeforePicker = draftSaves.length;
+  attachButton().click();
+  const cancelledPicker = await request(fileQueues, 0, [{ peerId, token:'pick-one-file' }]);
+  attachButton().click();
+  check(fileQueues.length === 1, 'Concurrent picker requests bypassed the foreground grant guard');
+  cancelledPicker.resolve({ status:'cancelled' });
+  await until(() => attachButton()?.getAttribute('aria-disabled') !== 'true', 'A cancelled picker did not become available');
+  check(!shown('Не удалось добавить файл в очередь.') && exactDraft(composerDraft) && replyContext()?.textContent.includes(fileName) &&
+    opens.length === grantedOpen + 1, 'Cancelling a pick changed the draft, reply, or protected history');
+
+  attachButton().click();
+  (await request(fileQueues, 1, [{ peerId, token:'pick-one-file' }])).resolve({ status:'queued' });
+  const queuedFile = { ...fileItem, messageId:'6'.repeat(64), sequence:null, direction:'outgoing', sentAtMs:Date.now(), deliveryStatus:'queued' };
+  (await request(opens, grantedOpen + 1, [peerId, null])).resolve({ ...queuePage, draftToken:'refreshed-draft',
+    sendToken:'refreshed-send', attachmentToken:'new-file-picker-grant', items:[queuedFile, fileItem] });
+  const sentFileRow = () => profile()?.querySelector('.friends-outgoing-message:has(.friends-attachment)');
+  await until(() => sentFileRow() && shown('Файл добавлен в очередь.'), 'A queued file did not refresh the addressed conversation');
+  check(sentFileRow().querySelector('bdi')?.textContent === fileName && !sentFileRow().querySelector('a, img, [src], [href]') &&
+    !sentFileRow().querySelector('.friends-attachment button') && sentFileRow().querySelector('[aria-label="В очереди"]') &&
+    exactDraft(composerDraft) && replyContext()?.textContent.includes(fileName) && draftSaves.length === draftWritesBeforePicker,
+    'Queueing parsed the filename, exposed export, changed the status, or rewrote the original draft or reply');
+
+  attachButton().click();
+  const stalePicker = await request(fileQueues, 2, [{ peerId, token:'new-file-picker-grant' }]);
+  for (const clear of listeners) clear();
+  stalePicker.resolve({ status:'queued' });
+  await until(() => !attachButton() && !sentFileRow(), 'Privacy clear retained the file picker or protected outgoing history');
+  await delay(30);
+  check(opens.length === grantedOpen + 2 && !shown('Файл добавлен в очередь.'), 'A stale queue result reopened protected history');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

@@ -783,7 +783,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start(messaging) {
+  function start(messaging, attachmentFiles) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -791,6 +791,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       now: () => now,
       onBadgeChanged,
       messaging,
+      attachmentFiles,
     });
     t.after(() => service.close());
     return service;
@@ -1105,6 +1106,163 @@ test('attachment output rechecks exact stored manifest and foreground inside the
     assert.equal(setup.save.mock.callCount(), 1, 'only the final writer handoff blocks this race');
   }
   assert.equal(writes, 0);
+});
+
+test('an attachment token queues the native file after modal refocus without touching draft or text authority', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const authorizeLocal = t.mock.fn(async options => {
+    assert.equal(options.profileId, profileId);
+    assert.equal(options.peerId, contact.id);
+    assert.equal(options.requireCurrent(), true);
+    return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => true };
+  });
+  const queued = t.mock.fn(async options => {
+    assert.equal(options.profileId, profileId);
+    assert.equal(options.peerId, contact.id);
+    assert.equal(options.expectedPairRevision, 1);
+    assert.equal(options.deviceId, id('8'));
+    assert.equal(options.originAuthorization, id('f'));
+    assert.equal(options.directory, 'media for ' + profileId);
+    assert.equal(options.sourcePath, 'native file selection');
+    assert.equal(options.signal.aborted, false);
+    assert.equal(options.requireCurrent(), true);
+    return options.storage.transaction(async () => ({ status: 'queued', messageId: id('b') }));
+  });
+  const stage = t.mock.fn(async () => assert.fail('file queue must not stage a text message'));
+  let resumed;
+  const pick = t.mock.fn(async () => {
+    setup.setForeground(false);
+    await service.invalidate();
+    setup.setForeground(true);
+    resumed = await service.conversation({ peerId: contact.id });
+    return 'native file selection';
+  });
+  const service = setup.start({ stage, fileOutbox: { authorizeLocal } },
+    { directory: scope => 'media for ' + scope, pickSource: pick, queue: queued });
+  const open = await service.conversation({ peerId: contact.id });
+  assert.match(open.attachmentToken, /^[a-f0-9]{32}$/);
+  assert.notEqual(open.attachmentToken, open.draftToken);
+  assert.notEqual(open.attachmentToken, open.sendToken);
+  assert.deepEqual(await service.saveConversationDraft({ peerId: contact.id, text: 'keep this draft', token: open.draftToken }),
+    { status: 'saved' });
+  assert.deepEqual(await service.queueAttachment({ peerId: contact.id, token: open.sendToken }, () => true),
+    { status: 'unavailable' });
+  assert.deepEqual(await service.queueAttachment({ peerId: contact.id, token: open.attachmentToken }, () => true),
+    { status: 'queued' });
+  assert.equal(resumed.draft, 'keep this draft');
+  assert.notEqual(resumed.attachmentToken, open.attachmentToken);
+  assert.equal(typeof resumed.sendToken, 'string');
+  assert.deepEqual(await service.queueAttachment({ peerId: contact.id, token: open.attachmentToken }, () => true),
+    { status: 'unavailable' });
+  assert.equal(pick.mock.callCount(), 1);
+  assert.equal(authorizeLocal.mock.callCount(), 1);
+  assert.equal(queued.mock.callCount(), 1);
+  assert.equal(stage.mock.callCount(), 0);
+});
+
+test('attachment selection fails closed after a profile, document, audience or pair change', async t => {
+  for (const [scenario, status, picked] of [
+    ['cancelled', 'cancelled', true], ['profile', 'locked', true], ['document', 'locked', true], ['other conversation', 'locked', true],
+    ['relationship', 'none', true], ['before chooser blocked', 'none', false],
+  ]) {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    const other = setup.peer();
+    await setup.setFriend(contact, 40);
+    await setup.setFriend(other, 50);
+    let documentCurrent = true;
+    const authorizeLocal = t.mock.fn(async () => assert.fail('invalid selection must not reach author authority'));
+    const pickSource = t.mock.fn(async () => {
+      if (scenario === 'cancelled') return null;
+      setup.setForeground(false);
+      await service.invalidate();
+      setup.setForeground(true);
+      if (scenario === 'profile') setup.switchProfile();
+      if (scenario === 'document') documentCurrent = false;
+      if (scenario === 'relationship') await setup.setFriend(contact, null, true);
+      if (scenario === 'other conversation') await service.conversation({ peerId: other.id });
+      return 'native file selection';
+    });
+    const service = setup.start({ fileOutbox: { authorizeLocal } }, { pickSource, directory: () => 'media',
+      async queue() { assert.fail('invalid selection must not reach storage'); } });
+    const open = await service.conversation({ peerId: contact.id });
+    if (scenario === 'before chooser blocked') await setup.setFriend(contact, null, true);
+    assert.deepEqual(await service.queueAttachment({ peerId: contact.id, token: open.attachmentToken },
+      () => documentCurrent), { status }, scenario);
+    assert.equal(pickSource.mock.callCount(), picked ? 1 : 0, scenario);
+    assert.equal(authorizeLocal.mock.callCount(), 0, scenario);
+  }
+});
+
+test('the attachment writer checks the latest pair and device lease before staging bytes', async t => {
+  for (const [scenario, status] of [['pair', 'none'], ['device', 'locked']]) {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 40);
+    let current = true;
+    const service = setup.start({ fileOutbox: {
+      async authorizeLocal() { return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => current }; },
+    } }, { async pickSource() { return 'native file selection'; }, directory: () => 'media',
+      async queue(options) {
+        assert.equal(options.requireCurrent(), true);
+        if (scenario === 'pair') await setup.setFriend(contact, null, true);
+        else current = false;
+        return options.storage.transaction(async () => assert.fail('stale writer must not touch storage'));
+      } });
+    const open = await service.conversation({ peerId: contact.id });
+    assert.deepEqual(await service.queueAttachment({ peerId: contact.id, token: open.attachmentToken },
+      () => true), { status }, scenario);
+  }
+});
+
+test('the optional file worker starts only with both provider methods and rereads on resume', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const getDeviceId = t.mock.fn(async () => id('8'));
+  const missingRoute = setup.start({ fileOutbox: { getDeviceId } }, { directory: () => 'protected media' });
+  const open = await missingRoute.conversation({ peerId: contact.id });
+  assert.equal(open.attachmentToken, undefined, 'background provider alone does not enable the chooser');
+  await missingRoute.resumeOutbox();
+  assert.equal(getDeviceId.mock.callCount(), 0);
+  await missingRoute.close();
+
+  const resolveTargets = t.mock.fn(async () => assert.fail('empty protected queue has no network routes'));
+  const originalTransaction = setup.store.transaction.bind(setup.store);
+  let scan = Promise.withResolvers();
+  setup.store.transaction = work => originalTransaction(tx => {
+    const getState = tx.getState.bind(tx);
+    tx.getState = async (namespace, key) => {
+      if (namespace === 'dm-outgoing-file-intent' && key === profileId) scan.resolve();
+      return getState(namespace, key);
+    };
+    return work(tx);
+  });
+  const service = setup.start({ fileOutbox: { getDeviceId, resolveTargets } }, { directory: () => 'protected media' });
+  await service.resumeOutbox();
+  await scan.promise;
+  assert.equal(getDeviceId.mock.callCount(), 1);
+  scan = Promise.withResolvers();
+  await service.resumeOutbox();
+  await scan.promise;
+  assert.equal(getDeviceId.mock.callCount(), 1, 'resume wakes the original scoped device worker');
+  assert.equal(resolveTargets.mock.callCount(), 0);
+  await service.close();
+
+  const started = Promise.withResolvers();
+  const delayed = setup.start({ fileOutbox: {
+    getDeviceId({ signal }) {
+      started.resolve(signal);
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve(id('8')), { once: true }));
+    },
+    resolveTargets,
+  } }, { directory: () => 'protected media' });
+  await delayed.resumeOutbox();
+  const duringOpen = await started.promise;
+  await delayed.invalidate();
+  assert.equal(duringOpen.aborted, true, 'retiring the foreground store aborts and joins file worker startup');
 });
 
 test('delivery status reads are bounded and scoped without rotating the conversation credentials', async t => {

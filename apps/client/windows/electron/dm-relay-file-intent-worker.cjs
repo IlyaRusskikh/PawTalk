@@ -1,0 +1,140 @@
+'use strict';
+
+const { deliverRelayDMFile } = require('./dm-relay-file-delivery.cjs');
+const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
+  readFileIntentPairState } = require('./dm-outgoing-file-intent.cjs');
+
+const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const stale = () => new Error('Friends file outbox authorization expired');
+const acceptedRetryDelayMs = 30_000;
+
+// The trusted route resolver supplies the complete, currently verified target
+// device set, or null when it cannot establish that set or its capabilities.
+// Each target owns the proof, pinned Relay and exact crypto binding. The
+// protected intent remains viable across process exits and offline periods.
+async function processFriendsFileOutboxPage({ storage, local, directory, cursor = null, resolveTargets,
+  signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
+  const { profileId, deviceId } = local;
+  function check() {
+    signal?.throwIfAborted();
+    if (mayProceed() !== true) throw stale();
+  }
+  check();
+  const page = await listFriendsFileIntents({ storage, profileId, deviceId, cursor });
+  const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor: page.nextCursor };
+  for (const intent of page.items) {
+    const { peerId, messageId, fileId, pairRevision, originAuthorization } = intent;
+    const logical = { profileId, peerId, messageId };
+    const deleted = tx => tx.isOutgoingFileHistoryDeleted(logical);
+    const pairState = tx => readFileIntentPairState(tx, storage, profileId, peerId, pairRevision, now());
+    async function checkPair(tx) {
+      check();
+      if (await deleted(tx) || await pairState(tx) !== 'current') throw stale();
+      check();
+    }
+    try {
+      if (await storage.transaction(deleted)) {
+        await retireFriendsFileIntent(storage, profileId, fileId, async tx => {
+          check();
+          if (!await deleted(tx)) throw stale();
+        });
+        continue;
+      }
+      const current = await storage.transaction(pairState);
+      if (current === 'unavailable') {
+        summary.deferred++;
+        continue;
+      }
+      if (current === 'changed') {
+        await retireFriendsFileIntent(storage, profileId, fileId, async tx => {
+          check();
+          if (await pairState(tx) !== 'changed') throw stale();
+          if (!await deleted(tx)) await tx.markOutgoingFileHistoryExpired(logical);
+        });
+        continue;
+      }
+      check();
+      const targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal });
+      check();
+      if (targets == null || (Array.isArray(targets) && targets.length === 0)) {
+        summary.deferred++;
+        continue;
+      }
+      if (!Array.isArray(targets) || targets.length > 10 || targets.some(target => !isId(target?.deviceId) ||
+          target.relay?.expected?.profileId !== profileId || target.relay.expected.deviceId !== deviceId ||
+          [target.bindCrypto, target.withCurrent, target.requireCurrent,
+            target.supportsRecipient].some(fn => typeof fn !== 'function')) ||
+          new Set(targets.map(target => target.deviceId)).size !== targets.length) throw stale();
+
+      const deliveredAddresses = [];
+      let expired = 0;
+      for (const target of targets) {
+        const { relay } = target;
+        const isCurrent = () => mayProceed() === true && !signal?.aborted && target.requireCurrent() === true;
+        const supportsRecipient = () => target.supportsRecipient() === true;
+        const binding = { deviceId: target.deviceId, recipientAuthorization: target.recipientAuthorization,
+          relayId: relay.expected.relayId, generationId: relay.expected.generationId, expiresAtMs: target.expiresAtMs };
+        const selection = await reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, target: binding, now,
+          requireCurrent: () => isCurrent() && supportsRecipient() });
+        check();
+        if (!selection) continue;
+        if (selection.expired) {
+          expired++;
+          continue;
+        }
+        const { address, attempt } = selection;
+        if (selection.delivered) {
+          deliveredAddresses.push(address);
+          continue;
+        }
+        const marker = outgoingAcceptanceKey(address);
+        const retryAt = await storage.transaction(async tx => {
+          const record = await tx.getState('dm-outgoing-file-retry', marker);
+          if (record === null) return 0;
+          const value = record.length === 8 ? Number(record.readBigUInt64BE()) : NaN;
+          if (!Number.isSafeInteger(value) || value <= 0) throw stale();
+          return value;
+        });
+        if (now() < retryAt) continue;
+        const raw = storage.delivery(tx => target.bindCrypto(tx, address));
+        const protectedStorage = { transaction: work => raw.transaction(async tx => {
+          await checkPair(tx);
+          const result = await work(tx);
+          await checkPair(tx);
+          return result;
+        }) };
+        const result = await deliver({ storage: protectedStorage, address, directory, fileId, originAuthorization,
+          recipientAuthorization: attempt.recipientAuthorization, expiresAtMs: attempt.expiresAtMs, relay,
+          withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now });
+        check();
+        if (result.status === 'delivered') deliveredAddresses.push(address);
+        else if (result.status === 'relay-accepted') {
+          await storage.transaction(async tx => {
+            await checkPair(tx);
+            await tx.putState('dm-outgoing-relay-accepted', marker, Buffer.of(1));
+            const next = Math.min(attempt.expiresAtMs, now() + acceptedRetryDelayMs);
+            const retry = Buffer.alloc(8);
+            retry.writeBigUInt64BE(BigInt(next));
+            await tx.putState('dm-outgoing-file-retry', marker, retry);
+          });
+          summary.accepted++;
+        }
+      }
+      if (deliveredAddresses.length + expired === targets.length) {
+        await retireFriendsFileIntent(storage, profileId, fileId, async tx => {
+          await checkPair(tx);
+          for (const address of deliveredAddresses) if (!(await tx.getOutgoing(address))?.receiptDigest) throw stale();
+          if (expired) await tx.markOutgoingFileHistoryExpired(logical);
+        });
+        if (!expired) summary.delivered++;
+      } else summary.deferred++;
+    } catch {
+      check();
+      summary.failed++;
+    }
+  }
+  return summary;
+}
+
+module.exports = { processFriendsFileOutboxPage };

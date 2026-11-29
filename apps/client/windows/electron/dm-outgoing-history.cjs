@@ -1,7 +1,10 @@
 'use strict';
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 
+const textVersion = 1;
+const attachmentVersion = 2;
 const maxTextBytes = 64 * 1024;
 const maxTransfers = 10;
 const headerBytes = 10;
@@ -23,25 +26,37 @@ function markKey(address) {
 }
 
 function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, includeText = true) {
-  if (!Buffer.isBuffer(record) || record.length > maxRecordBytes || record.length < headerBytes || record[0] !== 1) {
+  if (!Buffer.isBuffer(record) || record.length > maxRecordBytes || record.length < headerBytes ||
+      (record[0] !== textVersion && record[0] !== attachmentVersion)) {
     throw invalidHistory();
   }
   const count = record[1];
   const sentAtMs = Number(record.readBigUInt64BE(2));
   const bodyOffset = headerBytes + count * transferBytes;
-  if (!count || count > maxTransfers || !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
+  const isAttachment = record[0] === attachmentVersion;
+  if ((!count && !isAttachment) || count > maxTransfers || !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
   const transfers = [];
   let previous = '';
   for (let offset = headerBytes; offset < bodyOffset; offset += transferBytes) {
     const key = record.toString('hex', offset, offset + 96);
     const expiresAtMs = Number(record.readBigUInt64BE(offset + 96));
-    if (key <= previous || !validTime(expiresAtMs)) throw invalidHistory();
+    if (key <= previous || !validTime(expiresAtMs) || (isAttachment && expiresAtMs <= sentAtMs)) throw invalidHistory();
     transfers.push({ address: copyDMAddress({ senderProfileId, recipientProfileId, senderDeviceId: key.slice(0, 64),
       recipientDeviceId: key.slice(64, 128), envelopeId: key.slice(128) }), expiresAtMs });
     previous = key;
   }
   const body = record.subarray(bodyOffset);
   if (body.length > maxTextBytes) throw invalidHistory();
+  if (isAttachment) {
+    let attachment;
+    try {
+      attachment = projectHistoryAttachment(JSON.parse(body.toString('utf8'))?.attachment);
+    } catch {
+      throw invalidHistory();
+    }
+    if (!body.equals(attachmentBody(attachment))) throw invalidHistory();
+    return includeText ? { sentAtMs, text: attachment.name, attachment, transfers } : { sentAtMs, transfers, isAttachment: true };
+  }
   if (!includeText) return { sentAtMs, transfers };
   let text;
   try {
@@ -53,12 +68,7 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
   return { sentAtMs, text, transfers };
 }
 
-function addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresAtMs }) {
-  if (typeof text !== 'string' || !text || !validTime(sentAtMs) || !validTime(expiresAtMs) || expiresAtMs <= sentAtMs) {
-    throw invalidHistory();
-  }
-  if (current && current.text !== text) throw invalidHistory();
-  const previous = current?.transfers ?? [];
+function withTransfer(previous, address, expiresAtMs) {
   const key = transferKey(address);
   const existing = previous.find(item => transferKey(item.address) === key);
   if (existing) {
@@ -66,18 +76,20 @@ function addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresA
     return null;
   }
   if (previous.length >= maxTransfers) throw invalidHistory();
-  const transfers = [...previous, { address, expiresAtMs }].sort((left, right) => {
+  return [...previous, { address, expiresAtMs }].sort((left, right) => {
     const leftKey = transferKey(left.address);
     const rightKey = transferKey(right.address);
     return (leftKey > rightKey) - (leftKey < rightKey);
   });
-  const body = Buffer.from(JSON.stringify(text));
+}
+
+function writeRecord(version, sentAtMs, transfers, body) {
   if (body.length > maxTextBytes) throw invalidHistory();
   const bodyOffset = headerBytes + transfers.length * transferBytes;
   const record = Buffer.alloc(bodyOffset + body.length);
-  record[0] = 1;
+  record[0] = version;
   record[1] = transfers.length;
-  record.writeBigUInt64BE(BigInt(current?.sentAtMs ?? sentAtMs), 2);
+  record.writeBigUInt64BE(BigInt(sentAtMs), 2);
   for (const [index, item] of transfers.entries()) {
     const offset = headerBytes + index * transferBytes;
     record.write(transferKey(item.address), offset, 96, 'hex');
@@ -87,7 +99,36 @@ function addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresA
   return record;
 }
 
+function addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresAtMs }) {
+  if (typeof text !== 'string' || !text || !validTime(sentAtMs) || !validTime(expiresAtMs) || expiresAtMs <= sentAtMs) {
+    throw invalidHistory();
+  }
+  if (current && (current.attachment || current.text !== text)) throw invalidHistory();
+  const transfers = withTransfer(current?.transfers ?? [], address, expiresAtMs);
+  return transfers && writeRecord(textVersion, current?.sentAtMs ?? sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
+}
+
+function attachmentBody(metadata) {
+  return Buffer.from(JSON.stringify({ attachment: projectHistoryAttachment(metadata) }));
+}
+
+function createOutgoingFileHistoryRecord({ metadata, sentAtMs }) {
+  if (!validTime(sentAtMs)) throw invalidHistory();
+  return writeRecord(attachmentVersion, sentAtMs, [], attachmentBody(metadata));
+}
+
+function addOutgoingFileHistoryTransfer(current, address, expiresAtMs) {
+  if (!current?.attachment || !validTime(expiresAtMs) || expiresAtMs <= current.sentAtMs) throw invalidHistory();
+  const transfers = withTransfer(current.transfers, address, expiresAtMs);
+  return transfers && writeRecord(attachmentVersion, current.sentAtMs, transfers, attachmentBody(current.attachment));
+}
+
+function outgoingHistoryBody({ text, attachment }) {
+  return attachment ? attachmentBody(attachment) : Buffer.from(JSON.stringify(text));
+}
+
 function projectOutgoingDelivery(transfers, nowMs) {
+  if (transfers.length === 0) return 'queued';
   if (transfers.some(item => item.delivered)) return 'device-delivered';
   const live = transfers.filter(item => nowMs < item.expiresAtMs);
   if (live.some(item => item.accepted)) return 'relay-accepted';
@@ -95,4 +136,5 @@ function projectOutgoingDelivery(transfers, nowMs) {
 }
 
 module.exports = { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey: markKey,
-  projectOutgoingDelivery, maxOutgoingHistoryRecordBytes: maxRecordBytes };
+  createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingHistoryBody, projectOutgoingDelivery,
+  maxOutgoingHistoryRecordBytes: maxRecordBytes };

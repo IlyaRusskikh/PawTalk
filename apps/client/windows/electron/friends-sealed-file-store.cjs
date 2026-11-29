@@ -43,7 +43,7 @@ async function syncPublication(directory) {
 // The caller owns the immutable source snapshot. Publication has two phases:
 // a complete file with an exclusive final name, then a protected manifest.
 // If the latter fails, keep the ciphertext isolated for later reconciliation.
-async function persistFriendsSealedFile({ directory, storage, ownerProfileId, source, context, requireCurrent, signal }) {
+async function persistFriendsSealedFile({ directory, storage, ownerProfileId, source, context, requireCurrent, commit, signal }) {
   checkCurrent(requireCurrent, signal);
   const file = { ...context };
   const aad = friendsFileAAD(file);
@@ -68,6 +68,10 @@ async function persistFriendsSealedFile({ directory, storage, ownerProfileId, so
           existing.fill(0);
           throw Object.assign(new Error('Friends file already exists'), { code: 'DM_FILE_ALREADY_EXISTS' });
         }
+        checkCurrent(requireCurrent, signal);
+        // Any dependent outbox/history row is staged before publishing the
+        // file and commits in the same writer as its private manifest.
+        await commit?.(tx, manifest);
         checkCurrent(requireCurrent, signal);
         await fs.link(stagingPath, finalPath);
         await syncPublication(directory);

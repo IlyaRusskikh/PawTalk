@@ -7,12 +7,14 @@ import storage from '../electron/dm-transactional-state.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import dmDelivery from '../electron/dm-message-delivery.cjs';
+import historyCodec from '../electron/dm-outgoing-history.cjs';
 
 const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText } = outgoing;
 const { DMTransactionalState } = storage;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, copyDMAddress, encodeDMReceipt, encodeDMText } = dmDelivery;
+const { addOutgoingHistoryTransfer, readOutgoingHistoryRecord, outgoingAcceptanceKey } = historyCodec;
 const id = digit => digit.repeat(64);
 const peerRoot = Buffer.alloc(32, 7).toString('base64url');
 const address = { senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: friendsProfileIdForRoot(peerRoot),
@@ -23,6 +25,83 @@ const now = 100;
 const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
 const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
+
+test('keeps the v1 text history representation byte-for-byte compatible', () => {
+  const text = 'existing outgoing text';
+  const header = Buffer.alloc(10);
+  header[0] = 1;
+  header[1] = 1;
+  header.writeBigUInt64BE(BigInt(now), 2);
+  const expiry = Buffer.alloc(8);
+  expiry.writeBigUInt64BE(BigInt(expiresAtMs));
+  const expected = Buffer.concat([header, Buffer.from(address.senderDeviceId + address.recipientDeviceId + address.envelopeId, 'hex'),
+    expiry, Buffer.from(JSON.stringify(text))]);
+  assert.deepEqual(addOutgoingHistoryTransfer(null, { address, text, sentAtMs: now, expiresAtMs }), expected);
+  assert.deepEqual(readOutgoingHistoryRecord(expected, address.senderProfileId, address.recipientProfileId),
+    { text, sentAtMs: now, transfers: [{ address, expiresAtMs }] });
+});
+
+test('outgoing file appears offline, then links exact packet and projects existing delivery facts', async t => {
+  const f = await fixture(t, { history: true });
+  const attachment = { name: 'fixture.md', bytes: 17, mediaType: 'text/markdown', kind: 'file' };
+  const input = { ...historyScope, messageId, sentAtMs: now, metadata: { ...attachment, privateFixture: 'not a projection field' } };
+  await f.raw.transaction(tx => tx.saveOutgoingFileHistory(input));
+  await f.raw.transaction(tx => tx.saveOutgoingFileHistory(input));
+  const raw = await f.reopen();
+  const read = (nowMs = now) => raw.transaction(tx => tx.readOutgoingHistory({ ...historyScope, messageId, nowMs }));
+  const row = { messageId, attachment, text: attachment.name, sequence: null, direction: 'outgoing', sentAtMs: now };
+  assert.deepEqual(await read(), { ...row, deliveryStatus: 'queued' });
+  const timeline = await raw.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now }));
+  assert.deepEqual(timeline.items, [{ ...row, deliveryStatus: 'queued' }]);
+
+  await assert.rejects(raw.transaction(tx => tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs })),
+    /Missing outgoing DM file history or packet/);
+  await raw.transaction(async tx => {
+    await tx.saveOutgoing(address, ciphertext);
+    await tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs });
+  });
+  await raw.transaction(tx => tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs }));
+  await raw.transaction(tx => tx.saveOutgoingFileHistory(input));
+  assert.deepEqual(await read(), { ...row, deliveryStatus: 'queued' });
+  assert.equal((await read(expiresAtMs)).deliveryStatus, 'expired');
+  await raw.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address), Buffer.of(1)));
+  assert.equal((await read()).deliveryStatus, 'relay-accepted');
+  assert.deepEqual(await raw.transaction(tx => tx.readOutgoingHistoryDelivery({ ...historyScope, messageId, nowMs: now })),
+    { messageId, deliveryStatus: 'relay-accepted' });
+  await raw.transaction(tx => tx.markDelivered(address, id('2')));
+  assert.equal((await read(expiresAtMs)).deliveryStatus, 'device-delivered');
+});
+
+test('outgoing file metadata and delete tombstones cannot be replaced by text or late links', async t => {
+  const f = await fixture(t, { history: true });
+  const attachment = { name: 'same as text', bytes: 8, mediaType: 'application/octet-stream', kind: 'file' };
+  const input = { ...historyScope, messageId, sentAtMs: now, metadata: attachment };
+  await f.raw.transaction(tx => tx.saveOutgoingFileHistory(input));
+  assert.equal(await f.raw.transaction(tx => tx.isOutgoingFileHistoryDeleted(input)), false);
+  await assert.rejects(f.raw.transaction(tx => tx.saveOutgoingFileHistory({
+    ...input, metadata: { ...attachment, bytes: 9 },
+  })), /Conflicting outgoing DM file history/);
+  const text = { messageId, text: attachment.name, sentAtMs: now, expiresAtMs };
+  const proof = { ...historyScope, messageId, textDigest: createHash('sha256').update(JSON.stringify(text.text)).digest() };
+  await assert.rejects(f.raw.transaction(tx => tx.hasCommittedOutgoingIntent(proof)), /Conflicting committed DM intent/);
+  await assert.rejects(f.raw.transaction(async tx => {
+    await tx.saveOutgoing(address, ciphertext);
+    await tx.saveOutgoingHistory(address, text);
+  }), /Invalid outgoing DM history record/);
+  assert.equal(await f.raw.transaction(tx => tx.getOutgoing(address)), null, 'cross-kind conflict rolls back the packet');
+
+  assert.equal(await f.raw.transaction(tx => tx.removeOutgoingHistory(input)), true);
+  assert.equal(await f.raw.transaction(tx => tx.isOutgoingFileHistoryDeleted(input)), true);
+  assert.equal(await f.raw.transaction(tx => tx.isOutgoingFileHistoryDeleted({ ...input, peerId: id('8') })), false);
+  assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistory({ ...input, nowMs: now })), null);
+  await assert.rejects(f.raw.transaction(tx => tx.saveOutgoingFileHistory(input)), /Outgoing DM file history has been deleted/);
+  await assert.rejects(f.raw.transaction(tx => tx.hasCommittedOutgoingIntent(proof)), /Conflicting committed DM intent/);
+  await assert.rejects(f.raw.transaction(async tx => {
+    await tx.saveOutgoing(address, ciphertext);
+    await tx.linkOutgoingFileHistoryTransfer(address, { messageId, expiresAtMs });
+  }), /Outgoing DM file history has been deleted/);
+  assert.equal(await f.raw.transaction(tx => tx.getOutgoing(address)), null, 'a late addressed write is rolled back');
+});
 
 function list(storage, changes) {
   return listStagedOutgoingDMText({ storage, senderProfileId: address.senderProfileId,
