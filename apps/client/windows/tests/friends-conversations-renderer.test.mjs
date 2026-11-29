@@ -1332,6 +1332,53 @@ async function run() {
   check(!notificationDialog() && !draftEditor() && notificationWrites.length === 3,
     'Late notification preferences reopened a protected view');
 
+  const relationshipReads = [];
+  const relationshipChanges = [];
+  const blockedPages = [];
+  window.desktop.getFriendsRelationship = (...args) => deferred(relationshipReads, args);
+  window.desktop.changeFriendsRelationship = (...args) => deferred(relationshipChanges, args);
+  window.desktop.listFriendsBlocked = (...args) => deferred(blockedPages, args);
+  const relationshipDialog = () => profile()?.querySelector('dialog.friends-relationship-dialog[open]');
+  const relationshipButton = label => [...(relationshipDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === label && !control.disabled);
+  const blockLabel = 'Заблокировать контакт';
+  const unblockLabel = 'Разблокировать контакт';
+
+  await enterFriends([{ peerId }, { peerId:secondPeer }]);
+  const relationshipOpen = opens.length;
+  await click(peerId);
+  (await request(opens, relationshipOpen, [peerId, null])).resolve({
+    ...history('a', 'Synthetic history before block'), peerId,
+  });
+  await click(blockLabel);
+  (await request(relationshipReads, 0, [peerId])).resolve({ status:'ready', relationship:'friends', token:'cancel-fixture' });
+  (await until(() => relationshipButton('Отмена'), 'Block confirmation had no cancel')).click();
+  await until(() => !relationshipDialog() && button(blockLabel) === document.activeElement, 'Cancel did not restore block focus');
+  check(relationshipChanges.length === 0, 'Cancel attempted to mutate the relationship');
+  await click(blockLabel);
+  (await request(relationshipReads, 1, [peerId])).resolve({ status:'ready', relationship:'friends', token:'block-fixture' });
+  const afterBlockContacts = contacts.length;
+  (await until(() => relationshipButton('Подтвердить'), 'Block confirmation did not authorize the action')).click();
+  (await request(relationshipChanges, 0, [peerId, 'block', 'block-fixture'])).resolve({ status:'updated' });
+  (await request(contacts, afterBlockContacts, [null])).resolve({ status:'ready', rows:[{ peerId:secondPeer }], nextCursor:null });
+  await until(() => !relationshipDialog() && button(secondPeer) && !shown('Synthetic history before block'),
+    'Blocking did not close the confirmed conversation and refresh contacts');
+  await click(secondPeer);
+  (await request(opens, relationshipOpen + 1, [secondPeer, null])).resolve({
+    ...history('c', 'Synthetic second relationship'), peerId:secondPeer,
+  });
+  await until(() => shown('Synthetic second relationship'), 'The unrelated conversation did not open');
+  check(!relationshipDialog() && relationshipReads.length === 2, 'Previous confirmation reopened on the next peer');
+
+  showPage('blocked');
+  (await request(blockedPages, 0, [null])).resolve({ status:'ready', rows:[{ peerId }], nextCursor:null });
+  await click(unblockLabel);
+  (await request(relationshipReads, 2, [peerId])).resolve({ status:'ready', relationship:'blocked', token:'unblock-fixture' });
+  (await until(() => relationshipButton('Подтвердить'), 'Unblock action lacked confirmation')).click();
+  (await request(relationshipChanges, 1, [peerId, 'unblock', 'unblock-fixture'])).resolve({ status:'updated' });
+  (await request(blockedPages, 1, [null])).resolve({ status:'ready', rows:[], nextCursor:null });
+  await until(() => !relationshipDialog() && shown('Нет заблокированных контактов.'), 'Unblock did not refresh the blocked list');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');

@@ -17,6 +17,10 @@ type FriendsHistorySearchPage = {
 } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistoryRemoveResult = { status: 'removed' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistoryClearResult = { status: 'cleared' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsRelationshipAction = 'remove' | 'block' | 'unblock';
+type FriendsRelationshipUnavailable = { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsRelationshipResult = { status: 'ready'; relationship: 'friends' | 'blocked'; token: string } | FriendsRelationshipUnavailable;
+type FriendsRelationshipChangeResult = { status: 'updated' } | FriendsRelationshipUnavailable;
 type FriendsMessageBookmarkResult = { status: 'updated'; bookmarked: boolean }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsNotificationMode = 'all' | 'silent' | 'off';
@@ -77,6 +81,9 @@ interface Window {
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     copyFriendsProfileId?(profileId: string): Promise<void>;
+    getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;
+    changeFriendsRelationship?(peerId: string, action: FriendsRelationshipAction, token: string): Promise<FriendsRelationshipChangeResult>;
+    listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;

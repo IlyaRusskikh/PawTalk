@@ -1568,6 +1568,10 @@ export function ServerApp() {
           {requestsBadge ? <span id={friendsBadgeId + '-requests'} className="friends-navigation-badge" role="img"
             aria-label={t('Входящих запросов: {0}', requestsBadge)}>{requestsBadge}</span> : null}
         </button>}
+        {showFriends.blocked && <button type="button" className="member-channel friends-nav-blocked"
+          aria-current={friendsPage === 'blocked' ? 'page' : undefined} onClick={() => openFriendsPage('blocked')}>
+          <Icon name="lock"/><span>{t('Заблокированные')}</span>
+        </button>}
         <button type="button" className="member-channel friends-nav-profile" aria-current={friendsPage === 'profile' ? 'page' : undefined}
           onClick={() => openFriendsPage('profile')}><Icon name="invite"/><span>{t('Моя карточка профиля')}</span></button>
       </nav> : pawRestricted ? friendsSystemAccess !== 'loading' && <p className="member-empty">

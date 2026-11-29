@@ -4,6 +4,7 @@ import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConver
 import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardDialog } from './FriendsContactCardDialog';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
+import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -25,6 +26,10 @@ type FriendsProfileAccess = {
     onClear(callback: () => void): () => void;
     onChanged?(callback: () => void): () => void;
   };
+  blocked?: FriendsRelationshipAccess & {
+    list: NonNullable<NonNullable<Window['desktop']>['listFriendsBlocked']>;
+    onClear(callback: () => void): () => void;
+  };
   create(): Promise<PublicFriendsIdentity>;
   copy?(profileId: string): Promise<void>;
   copyContactCard?(profileId: string): Promise<void>;
@@ -38,7 +43,10 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
+    getFriendsRelationship, changeFriendsRelationship, listFriendsBlocked,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
+  const relationship = getFriendsRelationship && changeFriendsRelationship
+    ? { get: getFriendsRelationship, change: changeFriendsRelationship } : undefined;
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity,
@@ -47,6 +55,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, onClear: onFriendsHistoryCleared,
           onChanged: onFriendsDirectoryChanged } : undefined,
+      blocked: relationship && listFriendsBlocked && onFriendsHistoryCleared
+        ? { ...relationship, list: listFriendsBlocked, onClear: onFriendsHistoryCleared } : undefined,
       history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
         ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage,
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
@@ -56,6 +66,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences
             ? { get: getFriendsNotificationPreferences, set: setFriendsNotificationPreferences } : undefined,
+          relationship,
           onClear: onFriendsHistoryCleared } : undefined,
     }
     : null;
@@ -64,9 +75,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
 type CopyTarget = 'id' | 'card';
 type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
 
-export type FriendsPage = 'friends' | 'requests' | 'profile';
+export type FriendsPage = 'friends' | 'requests' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, directory, page, headingRef, onCreated }: FriendsProfileAccess & {
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, directory, blocked, page, headingRef, onCreated }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   onCreated(): void;
@@ -188,8 +199,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     }
   }
 
-  const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' : 'Друзья';
-  const waitForConversation = (page === 'requests' && conversationOperation !== 'idle') ||
+  const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' :
+    page === 'blocked' ? 'Заблокированные' : 'Друзья';
+  const waitForConversation = ((page === 'requests' || page === 'blocked') && conversationOperation !== 'idle') ||
     (page === 'friends' && conversationOperation === 'awaiting-navigation');
 
   return <section className="home-friends-profile" aria-labelledby="home-friends-title">
@@ -263,6 +275,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
       key={state.profileId + ':' + page} kind={page}
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}
       onChanged={page === 'friends' ? directory.onChanged : undefined}/>}
+    {state.status === 'ready' && !waitForConversation && page === 'blocked' && blocked &&
+      <FriendsBlocked key={state.profileId} {...blocked}/>}
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
@@ -271,4 +285,39 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         contacts={directory && { list: directory.contacts, onClear: directory.onClear, onChanged: directory.onChanged }}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;
+}
+
+function FriendsBlocked({ list, onClear, get, change }: NonNullable<FriendsProfileAccess['blocked']>) {
+  const [revision, setRevision] = useState(0);
+  const [peer, setPeer] = useState<string | null>(null);
+  const region = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const restoreFocus = useRef<'trigger' | 'region' | null>(null);
+
+  useEffect(() => {
+    if (peer) return;
+    if (restoreFocus.current === 'trigger') trigger.current?.focus();
+    if (restoreFocus.current === 'region') region.current?.focus();
+    restoreFocus.current = null;
+    trigger.current = null;
+  }, [peer]);
+
+  return <div ref={region} tabIndex={-1} role="group" aria-label={t('Заблокированные')}>
+    <FriendsDirectory key={revision} kind="blocked" list={list} onClear={onClear} onUnblock={(peerId, button) => {
+      if (document.hidden || !document.hasFocus()) return;
+      trigger.current = button;
+      setPeer(peerId);
+    }}/>
+    {peer && <FriendsRelationshipDialog peerId={peer} action="unblock" get={get} change={change} onClear={onClear}
+      onDismiss={restore => {
+        restoreFocus.current = restore ? 'trigger' : null;
+        setPeer(null);
+      }}
+      onSuccess={() => {
+        // The successful action removes its trigger from the refreshed list.
+        restoreFocus.current = 'region';
+        setPeer(null);
+        setRevision(value => value + 1);
+      }}/>}
+  </div>;
 }

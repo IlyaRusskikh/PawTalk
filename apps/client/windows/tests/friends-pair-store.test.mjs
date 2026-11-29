@@ -264,6 +264,14 @@ test('directory scans only canonical pairs and pages past closed or expired stat
   });
   assert.deepEqual(await setup.store.listDirectory({ ...options, kind: 'friends', limit: 5 }),
     { rows: [{ peerId: accepted.id }], nextCursor: null });
+  const blockedScope = { ...options, kind: 'blocked' };
+  assert.deepEqual(await setup.store.listDirectory(blockedScope),
+    { rows: [{ peerId: blocked.id }], nextCursor: expired.id });
+  assert.deepEqual(await setup.store.listDirectory({ ...blockedScope, cursor: expired.id }),
+    { rows: [], nextCursor: incoming.id });
+  assert.equal(await setup.store.listDirectory({ ...blockedScope, mayRead: () => false }), null);
+  assert.deepEqual(await setup.store.listDirectory({ ...blockedScope, nowMs: now }),
+    { rows: [], nextCursor: expired.id });
   assert.deepEqual(await setup.store.listDirectory({ ...options, limit: 5, nowMs: expiry }), { rows: [], nextCursor: null });
   assert.deepEqual(await setup.store.listDirectory({ ...options, kind: 'friends', limit: 5, nowMs: now - 1 }),
     { rows: [], nextCursor: null });

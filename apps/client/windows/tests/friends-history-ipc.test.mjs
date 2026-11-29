@@ -21,6 +21,9 @@ const aliasChannel = 'friends-contact-alias-set';
 const favoriteChannel = 'friends-contact-favorite-set';
 const hiddenChannel = 'friends-contact-hidden-set';
 const requestsChannel = 'friends-requests-list';
+const blockedChannel = 'friends-blocked-list';
+const relationshipGetChannel = 'friends-relationship-get';
+const relationshipChangeChannel = 'friends-relationship-change';
 const initializeChannel = 'friends-storage-initialize';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
@@ -44,6 +47,7 @@ function fixture(read = async () => page, mayReply = () => true) {
   const favoriteRequests = [];
   const hiddenRequests = [];
   const notificationRequests = [];
+  const relationships = [];
   const starts = [];
   const checks = [];
   const denied = new Error('Unauthorized IPC');
@@ -104,6 +108,18 @@ function fixture(read = async () => page, mayReply = () => true) {
         directories.push(['requests', ...args]);
         return { status: 'ready', rows: [], nextCursor: null };
       },
+      async blocked(...args) {
+        directories.push(['blocked', ...args]);
+        return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
+      },
+      async getRelationship(...args) {
+        relationships.push(['get', ...args]);
+        return { status: 'ready', relationship: 'friends', token: 'a'.repeat(32) };
+      },
+      async changeRelationship(...args) {
+        relationships.push(['change', ...args]);
+        return { status: 'updated' };
+      },
       read(...args) {
         reads.push(args);
         return read(...args);
@@ -141,11 +157,11 @@ function fixture(read = async () => page, mayReply = () => true) {
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
-    requestsChannel, initializeChannel]);
+    requestsChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel, initializeChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
-    aliasRequests, favoriteRequests, hiddenRequests, notificationRequests,
+    aliasRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships,
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
@@ -162,11 +178,33 @@ function fixture(read = async () => page, mayReply = () => true) {
     saveDraft: (...args) => Promise.resolve().then(() => handlers.get(draftChannel)(event, ...args)),
     contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
     requests: (...args) => Promise.resolve().then(() => handlers.get(requestsChannel)(event, ...args)),
+    blocked: (...args) => Promise.resolve().then(() => handlers.get(blockedChannel)(event, ...args)),
+    getRelationship: (...args) => Promise.resolve().then(() => handlers.get(relationshipGetChannel)(event, ...args)),
+    changeRelationship: (...args) => Promise.resolve().then(() => handlers.get(relationshipChangeChannel)(event, ...args)),
     initialize: (...args) => Promise.resolve().then(() => handlers.get(initializeChannel)(event, ...args)),
     invokeList: (...args) => Promise.resolve().then(() => handlers.get(listChannel)(event, ...args)),
     invoke: (...args) => Promise.resolve().then(() => handler(event, ...args)),
   };
 }
+
+test('blocked directory and relationship IPC authorize one argument and fence replies after revocation', async () => {
+  let allowed = true;
+  const setup = fixture(async () => page, () => allowed);
+  const scope = { peerId: request.peerId };
+  const change = { ...scope, action: 'block', token: 'a'.repeat(32) };
+  assert.deepEqual(await setup.getRelationship(), { status: 'invalid-request' });
+  assert.deepEqual(await setup.changeRelationship(change, null), { status: 'invalid-request' });
+  assert.deepEqual(await setup.blocked({ cursor: null }),
+    { status: 'ready', rows: [scope], nextCursor: null });
+  assert.deepEqual(await setup.getRelationship(scope), { status: 'ready', relationship: 'friends', token: change.token });
+  allowed = false;
+  assert.deepEqual(await setup.changeRelationship(change), { status: 'locked' });
+  assert.deepEqual(await setup.getRelationship(scope), { status: 'locked' });
+  assert.deepEqual(await setup.blocked({ cursor: null }), { status: 'locked' });
+  assert.deepEqual(setup.relationships, [['get', scope], ['change', change], ['get', scope]]);
+  setup.event.allowed = false;
+  await assert.rejects(setup.changeRelationship(change), setup.denied);
+});
 
 test('the history handler forwards only its single request after authorizing the invoker', async () => {
   const { invoke, reads, checks } = fixture();

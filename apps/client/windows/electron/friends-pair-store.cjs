@@ -278,7 +278,7 @@ class FriendsPairStore {
 
   async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false }) {
     const validCursor = cursor === null || (kind === 'friends' ? validRank(cursor) : isID(cursor));
-    if ((kind !== 'friends' && kind !== 'requests') || !validCursor ||
+    if ((kind !== 'friends' && kind !== 'requests' && kind !== 'blocked') || !validCursor ||
         !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0 ||
         typeof hiddenOnly !== 'boolean' || (hiddenOnly && kind !== 'friends')) {
       throw invalidPair();
@@ -286,18 +286,25 @@ class FriendsPairStore {
     if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly });
     const local = this.#localProfileId;
     return this.#storage.transaction(async tx => {
+      if (!readAllowed(mayRead)) return null;
       const peers = await tx.listFriendsPairPeers(local, cursor ?? '', limit + 1);
       const rows = [];
       for (const peerId of peers.slice(0, limit)) {
+        if (!readAllowed(mayRead)) return null;
         const snapshot = await this.readPairFromTransaction(tx, local, peerId);
         if (!snapshot) throw invalidPair();
         const { pair } = snapshot;
-        if (pair.blocked || pair.changedAtMs > nowMs) continue;
+        if (pair.changedAtMs > nowMs) continue;
+        if (kind === 'blocked') {
+          if (pair.blocked) rows.push({ peerId });
+          continue;
+        }
+        if (pair.blocked) continue;
         const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
         if (request) rows.push({ peerId, direction: request.senderProfileId === local ? 'outgoing' : 'incoming',
           expiresAtMs: request.expiresAtMs });
       }
-      return { rows, nextCursor: peers.length > limit ? peers[limit - 1] : null };
+      return readAllowed(mayRead) ? { rows, nextCursor: peers.length > limit ? peers[limit - 1] : null } : null;
     });
   }
 

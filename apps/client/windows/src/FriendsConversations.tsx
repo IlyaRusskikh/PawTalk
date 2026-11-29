@@ -5,6 +5,7 @@ import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirector
 import { FriendsDraftEditor } from './FriendsDraftEditor';
 import { FriendsHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
+import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { t } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
@@ -25,6 +26,7 @@ export type FriendsHistoryAccess = {
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
+  relationship?: FriendsRelationshipAccess;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
 };
@@ -73,7 +75,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 }
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, search,
-  removeMessage, clearHistory, setBookmark, listBookmarks, notifications, initialize, onClear, contacts,
+  removeMessage, clearHistory, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
   runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
@@ -89,6 +91,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [removal, setRemoval] = useState<Removal | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [relationshipAction, setRelationshipAction] = useState<RelationshipAction | null>(null);
   const [bookmarkError, setBookmarkError] = useState(false);
   const [searching, setSearching] = useState(false);
   const [readingContacts, setReadingContacts] = useState(false);
@@ -106,6 +109,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const restoreBookmarksFocus = useRef(false);
   const notificationsTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreNotificationsFocus = useRef(false);
+  const relationshipTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreRelationshipFocus = useRef(false);
   const request = useRef(0);
   const pending = useRef(false);
   const writeInFlight = useRef(false);
@@ -148,6 +153,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       bookmarksTrigger.current = null;
       restoreNotificationsFocus.current = false;
       notificationsTrigger.current = null;
+      restoreRelationshipFocus.current = false;
+      relationshipTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
       setPreferenceError(null);
@@ -155,6 +162,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setRemoval(null);
       setBookmarksOpen(false);
       setNotificationsOpen(false);
+      setRelationshipAction(null);
       setBookmarkError(false);
       setView(null);
     }
@@ -242,6 +250,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     notificationsTrigger.current = null;
   }, [notificationsOpen]);
 
+  useEffect(() => {
+    if (relationshipAction) return;
+    if (restoreRelationshipFocus.current) relationshipTrigger.current?.focus();
+    restoreRelationshipFocus.current = false;
+    relationshipTrigger.current = null;
+  }, [relationshipAction]);
+
   const dismissNotifications = useCallback(() => {
     restoreNotificationsFocus.current = false;
     notificationsTrigger.current = null;
@@ -257,18 +272,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreRemovalFocus.current = false;
     restoreBookmarksFocus.current = false;
     restoreNotificationsFocus.current = false;
+    restoreRelationshipFocus.current = false;
     setAliasEditor(null);
     setPreferenceError(null);
     setSearchDialog(null);
     setRemoval(null);
     setBookmarksOpen(false);
     setNotificationsOpen(false);
+    setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
   }, []);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || notificationsOpen ||
+    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || notificationsOpen || relationshipAction ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const token = view.readToken;
@@ -295,7 +312,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [bookmarksOpen, close, editingAlias, markRead, notificationsOpen, removalOpen, searchOpen, searching, view, writingConversation]);
+  }, [bookmarksOpen, close, editingAlias, markRead, notificationsOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -547,6 +564,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  function openRelationship(action: RelationshipAction, trigger: HTMLButtonElement) {
+    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    relationshipTrigger.current = trigger;
+    setRelationshipAction(action);
+  }
+
   function openBookmarks(trigger: HTMLButtonElement) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     bookmarksTrigger.current = trigger;
@@ -649,6 +672,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               aliasTrigger.current = event.currentTarget;
               setAliasEditor({ draft: view.alias ?? '', status: 'editing' });
             }}>{t('Изменить псевдоним')}</Button>}
+          {view.kind === 'conversation' && view.status === 'ready' && relationship && <>
+            <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openRelationship('remove', event.currentTarget)}>{t('Удалить из друзей')}</Button>
+            <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openRelationship('block', event.currentTarget)}>{t('Заблокировать контакт')}</Button>
+          </>}
         </div>
         {view.kind === 'conversation' && preferenceError &&
           <p className="text-error" role="alert">{t(preferenceError === 'favorite'
@@ -743,6 +772,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
         remove={setBookmark && (messageId => changeBookmark(messageId, false, true))}
         onClear={onClear} onClose={closeBookmarks}/>}
+      {relationshipAction && relationship && view?.kind === 'conversation' && <FriendsRelationshipDialog
+        key={view.peerId + ':' + relationshipAction} peerId={view.peerId} action={relationshipAction} onClear={onClear}
+        get={peerId => runHistoryOperation(() => relationship.get(peerId))}
+        change={(...args) => runHistoryOperation(() => relationship.change(...args))}
+        onDismiss={restore => {
+          restoreRelationshipFocus.current = restore;
+          setRelationshipAction(null);
+        }}
+        onSuccess={close}/>}
       {notificationsOpen && notifications && view?.kind === 'conversation' && <FriendsNotificationDialog peerId={view.peerId}
         get={peerId => runHistoryOperation(() => notifications.get(peerId))}
         set={(...args) => runHistoryOperation(() => notifications.set(...args))}

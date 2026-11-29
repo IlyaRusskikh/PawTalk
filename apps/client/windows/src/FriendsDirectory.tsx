@@ -13,9 +13,10 @@ type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
 
 export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unreadOnly, onUnreadOnlyChange,
-  hiddenOnly, refreshPaused = false }: FriendsDirectoryAccess & {
-  kind: 'friends' | 'requests';
+  hiddenOnly, refreshPaused = false, onUnblock }: FriendsDirectoryAccess & {
+  kind: 'friends' | 'requests' | 'blocked';
   onOpen?(peerId: string): void;
+  onUnblock?(peerId: string, trigger: HTMLButtonElement): void;
   unreadOnly?: boolean;
   onUnreadOnlyChange?(value: boolean): void;
   hiddenOnly?: boolean;
@@ -155,7 +156,8 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         const countId = unread > 0 ? id + '-unread-' + row.peerId : undefined;
         const favoriteId = kind === 'friends' && 'favorite' in row && row.favorite ? id + '-favorite-' + row.peerId : undefined;
         const description = [favoriteId, countId].filter(Boolean).join(' ') || undefined;
-        const publicId = <bdi dir="ltr">{row.peerId}</bdi>;
+        const blockedId = kind === 'blocked' ? id + '-blocked-' + row.peerId : undefined;
+        const publicId = <bdi dir="ltr" id={blockedId}>{row.peerId}</bdi>;
         const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
         return <li key={row.peerId}>
           {kind === 'friends' && onOpen
@@ -169,13 +171,17 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           {countId && <span id={countId} className="friends-directory-unread" role="img"
             aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>}
           {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
+          {kind === 'blocked' && onUnblock && <Button type="button" disabled={loadingMore}
+            aria-haspopup="dialog" aria-describedby={blockedId} onClick={event => onUnblock(row.peerId, event.currentTarget)}>
+            {t('Разблокировать контакт')}
+          </Button>}
         </li>;
       })}</ul>}
       {!visibleRows.length && unreadOnly && <p role="status">
         {t(view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
       </p>}
       {!rows.length && !unreadOnly && view.nextCursor === null && <p role="status">
-        {t(kind === 'requests' ? 'Активных запросов пока нет.' :
+        {t(kind === 'blocked' ? 'Нет заблокированных контактов.' : kind === 'requests' ? 'Активных запросов пока нет.' :
           hiddenOnly ? 'Скрытых диалогов пока нет.' : 'Подтверждённых друзей пока нет.')}
       </p>}
       {view.nextCursor !== null && <Button type="button" disabled={loadingMore} onClick={() => void load(view)}>

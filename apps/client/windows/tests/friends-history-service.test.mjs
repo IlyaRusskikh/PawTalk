@@ -649,6 +649,7 @@ function conversationFixture(t, onBadgeChanged) {
   const removalWrite = t.mock.fn(async () => {});
   const clearWrite = t.mock.fn(async () => {});
   const preferencesWrite = t.mock.fn(async () => {});
+  const pairWrite = t.mock.fn(async () => {});
   const scanPairs = t.mock.fn(async () => {});
   const activityRead = t.mock.fn(async ({ profileId }) => {
     return [...mailboxes].filter(([key]) => key.startsWith(profileId + '.')).reduce((total, [, value]) => total + value.head, 0);
@@ -757,6 +758,7 @@ function conversationFixture(t, onBadgeChanged) {
           if (namespace === 'friends-conversation-draft') await draftWrite(value);
           if (namespace === 'friends-contact-hidden') await hiddenWrite(value);
           if (namespace === 'friends-notification-preferences') await preferencesWrite(key, value);
+          if (namespace === 'friends-pair') await pairWrite(key, value);
         },
         async removeState(namespace, key) { rows.delete(namespace + ':' + key); },
         async listFriendsPairPeers(local, before, limit) {
@@ -812,7 +814,7 @@ function conversationFixture(t, onBadgeChanged) {
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite, preferencesWrite,
+    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite, preferencesWrite, pairWrite,
     scanPairs, activityRead, openStore, store, indexedMessageId,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
@@ -827,6 +829,93 @@ function conversationFixture(t, onBadgeChanged) {
     },
   };
 }
+
+test('local relationship actions close authorization while preserving archived incoming history', async t => {
+  const onBadgeChanged = t.mock.fn();
+  const setup = conversationFixture(t, onBadgeChanged);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 10);
+  await setup.setFriend(other, 20);
+  setup.setMailbox(contact.id, 26);
+  const service = setup.start();
+  const address = { peerId: contact.id };
+  const conversation = await service.conversation(address);
+  assert.equal(conversation.status, 'ready');
+  assert.ok(conversation.nextCursor && conversation.draftToken);
+  assert.deepEqual(await service.blocked({ cursor: null }), { status: 'ready', rows: [], nextCursor: null });
+  const inspected = await service.getRelationship(address);
+  assert.deepEqual(inspected, { status: 'ready', relationship: 'friends', token: inspected.token });
+  assert.match(inspected.token, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.changeRelationship({ peerId: other.id, action: 'block', token: inspected.token }), { status: 'none' });
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'unblock', token: inspected.token }), { status: 'none' });
+  const block = { ...address, action: 'block', token: inspected.token };
+  assert.deepEqual(await service.changeRelationship(block), { status: 'updated' });
+  assert.deepEqual(await service.changeRelationship(block), { status: 'none' });
+  assert.deepEqual(await service.resumeConversation(), { status: 'none' });
+  assert.deepEqual(await service.conversation({ ...address, cursor: conversation.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.saveConversationDraft({ ...address, token: conversation.draftToken, text: 'still private' }),
+    { status: 'invalid-request' });
+  assert.deepEqual((await service.friends({ cursor: null })).rows, [{ peerId: other.id }]);
+  assert.deepEqual((await service.blocked({ cursor: null })).rows, [address]);
+  assert.equal((await service.read(address)).items.length, 25);
+  const snapshot = await service.readBadgeSnapshot(() => true);
+  assert.equal(snapshot.unreadMessages, 0);
+  const blocked = await service.getRelationship(address);
+  assert.equal(blocked.relationship, 'blocked');
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'unblock', token: blocked.token }), { status: 'updated' });
+  assert.deepEqual(await service.getRelationship(address), { status: 'none' });
+  assert.deepEqual(await service.blocked({ cursor: null }), { status: 'ready', rows: [], nextCursor: null });
+  assert.equal((await service.read(address)).items.length, 25);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(onBadgeChanged.mock.callCount(), 2);
+});
+
+test('relationship confirmations follow the exact pair revision and foreground generation', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const address = { peerId: contact.id };
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  assert.deepEqual(await service.getRelationship({ ...address, cursor: null }), { status: 'invalid-request' });
+  assert.deepEqual(await service.getRelationship({ peerId: profileId }), { status: 'invalid-request' });
+  assert.deepEqual(await service.blocked({}), { status: 'invalid-request' });
+  const obsolete = await service.getRelationship(address);
+  await setup.setFriend(contact, null);
+  await setup.setFriend(contact, 20);
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'remove', token: obsolete.token }), { status: 'none' });
+  assert.equal((await service.conversation(address)).status, 'ready');
+  const beforeLock = await service.getRelationship(address);
+  await service.invalidate();
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'remove', token: beforeLock.token }), { status: 'none' });
+  const valid = await service.getRelationship(address);
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'remove', token: valid.token }), { status: 'updated' });
+  assert.deepEqual(await service.conversation(address), { status: 'none' });
+  assert.deepEqual((await service.blocked({ cursor: null })).rows, []);
+});
+
+test('a locally staged relationship change rolls back when its foreground lease is revoked', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const address = { peerId: contact.id };
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const { token } = await service.getRelationship(address);
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  setup.pairWrite.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  const pending = service.changeRelationship({ ...address, action: 'block', token });
+  await entered.promise;
+  const invalidated = service.invalidate();
+  released.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await invalidated;
+  assert.equal((await service.getRelationship(address)).relationship, 'friends');
+  assert.deepEqual((await service.blocked({ cursor: null })).rows, []);
+});
 
 test('badge scanning reuses a live store and leaves the active slot available to history',
   { timeout: 3000 }, async t => {
