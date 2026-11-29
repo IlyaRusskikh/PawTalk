@@ -19,7 +19,7 @@ function scopedRequest(input) {
 // Main supplies a verified local device and a current reverse route lease. The
 // protected return record only selects that route. It cannot authorize use.
 function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, acquireRoute, policy, maximumRequests,
-  now = Date.now }) {
+  requireSelectedConsentRoute = false, now = Date.now }) {
   if (!api || ![getLocalIdentity, issueResolution, acquireRoute, now].every(callback => typeof callback === 'function')) {
     throw new TypeError('Invalid Friends request action provider');
   }
@@ -73,7 +73,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
         request.recipientProfileId === recipientId && request.expiresAtMs > now();
       return await action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
         now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
-        directConsentRoute: route.directConsentRoute,
+        directConsentRoute: route.directConsentRoute, requireSelectedConsentRoute,
         peerProfileId: peerId, requestId, signal });
     } finally {
       route?.release?.();

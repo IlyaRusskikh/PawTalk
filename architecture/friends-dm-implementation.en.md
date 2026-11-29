@@ -386,6 +386,8 @@ With trusted request actions provisioned, the Requests page receives an opaque a
 
 The native Signal development provider sends the response through the exact protected return route. The requester polls a bounded page of eligible outgoing requests and retries outstanding acknowledgements using the saved receipt. A pending or unacknowledged response remains eligible on the next foreground session. Once the Relay acknowledges settlement, the requester records that result locally. Friendship and ordinary message delivery still require their respective checks, including bilateral consent on the selected Relay.
 
+On each participating device, the native acceptance transaction can stage transport consent when its protected choice for this peer matches the exact return route. The job records the choice revision. The foreground worker rechecks that revision, the local admission, the two device rosters and the friendship before sending to the pinned Relay. Changing or revoking the choice prevents the old job from sending, including after selecting the same route again. The Relay activates both directions after two device confirmations. Choosing a Relay for issuing a personal invitation does not establish a per-peer choice for its future recipient.
+
 For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
 
 ### Linux Manager DM Relay overview

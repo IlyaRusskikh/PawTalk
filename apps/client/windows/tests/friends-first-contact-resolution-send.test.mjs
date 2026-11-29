@@ -6,6 +6,7 @@ import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import responseSend from '../electron/friends-first-contact-resolution-send.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
+import relaySelections from '../electron/friends-relay-selections.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -14,6 +15,7 @@ const { stageFirstContactResolution, readStagedFirstContactResolution } = respon
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnState;
 const { listPendingAcceptedConsentsFromTransaction, stageAcceptedConsentFromTransaction } = acceptedConsent;
 const { FriendsPairStore } = pairStore;
+const { FriendsRelaySelections } = relaySelections;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProtocol;
 const { friendsProfileIdForRoot } = identity;
 const { DMTransactionalState } = transactional;
@@ -216,6 +218,31 @@ test('local signed acceptance stages restart-safe consent for the independently 
           previous, { ...previous, pair: nextState }));
       });
       assert.deepEqual(await readJobs(now + 1), []);
+    });
+  }
+});
+
+test('local acceptance snapshots the exact selection at staging or skips consent after its revocation', async t => {
+  for (const [label, renew, expected] of [['revoked', false, []], ['reselected before acceptance', true, [3]]]) {
+    await t.test(label, async subtest => {
+      const f = await fixture(subtest);
+      const { localProfileId, localDeviceId, peerProfileId, route } = f.locator;
+      const selections = new FriendsRelaySelections({ storage: f.storage, localProfileId });
+      const choose = { localDeviceId, peerProfileId, route, requireCurrent: () => true };
+      assert.equal((await selections.select({ ...choose, expectedRevision: 0 })).status, 'selected');
+      const result = await stageFirstContactResolution({ ...f.args, kind: 'accept', requireSelectedConsentRoute: true,
+        directConsentRoute: route,
+        async issueResolution(input) {
+          const signed = f.args.issueResolution(input);
+          assert.equal((await selections.revoke({ ...choose, expectedRevision: 1 })).status, 'revoked');
+          if (renew) assert.equal((await selections.select({ ...choose, expectedRevision: 2 })).status, 'selected');
+          return signed;
+        } });
+      assert.deepEqual(result, { status: 'staged', envelopeId: f.locator.requestId });
+      assert.equal((await f.readPair()).pair.revision, 2);
+      const jobs = await f.storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+        { storage: f.storage, localProfileId, nowMs: now }));
+      assert.deepEqual(jobs.map(job => job.selectionRevision), expected);
     });
   }
 });

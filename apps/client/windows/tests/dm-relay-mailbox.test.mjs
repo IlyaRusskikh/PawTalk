@@ -46,6 +46,7 @@ const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
@@ -1413,7 +1414,7 @@ test('foreground consent obtains the durable offer before confirmation and activ
   }
 });
 
-test('native consent provider opens TLS with a stored device and signed rosters only for the explicit current Relay', async t => {
+test('native consent provider opens TLS only for the exact selected Relay revision and live admission', async t => {
   const at = 1_800_000_000_001;
   function participant() {
     const root = generateKeyPairSync('ed25519');
@@ -1476,21 +1477,69 @@ test('native consent provider opens TLS with a stored device and signed rosters 
   t.after(() => controller.abort());
   const requireCurrent = () => !controller.signal.aborted;
   const input = { context: { localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId,
-    peerDeviceId: peer.deviceId, pairRevision: 1, friendSinceMs, expiresAtMs: at + 60_000, route },
+    peerDeviceId: peer.deviceId, pairRevision: 1, selectionRevision: 1, friendSinceMs, expiresAtMs: at + 60_000, route },
   binding: hexId('6'), storage, signal: controller.signal, requireCurrent };
   assert.equal(await provider.authorize(input), null);
   assert.equal(relay.counts().connects, 0);
   const store = new FriendsRelaySelections({ storage, localProfileId: local.profileId });
   const selection = { localDeviceId: local.deviceId, peerProfileId: peer.profileId };
   await store.select({ ...selection, route, expectedRevision: 0, requireCurrent });
+  assert.equal(await provider.authorize(input), null, 'a selected Relay still requires an authenticated local admission');
+  const admissions = new FriendsRelayAdmissions({ storage, profileId: local.profileId, clock: () => at });
+  const grant = { origin: route.origin, relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
+    grantId: hexId('8'), profileId: local.profileId, deviceId: local.deviceId, expiresAtMs: at + 25_000 };
+  assert.equal((await admissions.save({ result: grant, expectedRevision: 0, requireCurrent })).status, 'saved');
+  const { selectionRevision: _ignored, ...legacy } = input.context;
+  assert.equal(await provider.authorize({ ...input, context: legacy }), null);
+  assert.equal(await provider.authorize({ ...input, context: { ...input.context, selectionRevision: 2 } }), null);
+  assert.equal(relay.counts().connects, 0);
   const lease = await provider.authorize(input);
-  assert.equal(lease.expiresAtMs, at + 30_000);
+  assert.equal(lease.expiresAtMs, at + 25_000);
   assert.equal((await provider.authorize(input)).mailbox, lease.mailbox);
   assert.deepEqual(await lease.mailbox.lookupDirectConsent({ digest }, { withSend: lease.withCurrent }), { active: false });
-  await store.revoke({ ...selection, expectedRevision: 1, requireCurrent });
-  assert.equal(await lease.withCurrent(() => assert.fail('revoked route reached handoff')), null);
+  assert.equal((await admissions.retire({ result: grant, expectedRevision: 1, requireCurrent })).status, 'retired');
+  assert.equal(await lease.withCurrent(() => assert.fail('retired admission reached handoff')), null);
   assert.equal(await provider.authorize(input), null);
-  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupDirectConsent']);
+  assert.equal((await admissions.save({ result: { ...grant, grantId: hexId('9') }, expectedRevision: 2, requireCurrent })).status, 'saved');
+  const renewed = await provider.authorize(input);
+  assert.notEqual(renewed.mailbox, lease.mailbox, 'a replacement grant must authenticate a new mailbox');
+  assert.equal((await store.revoke({ ...selection, expectedRevision: 1, requireCurrent })).status, 'revoked');
+  assert.equal((await store.select({ ...selection, route, expectedRevision: 2, requireCurrent })).status, 'selected');
+  assert.equal(await renewed.withCurrent(() => assert.fail('reselecting the same route revived a stale handoff')), null);
+  assert.equal(await provider.authorize(input), null);
+  assert.equal((await provider.authorize({ ...input, context: { ...input.context, selectionRevision: 3 } })).mailbox, renewed.mailbox);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupDirectConsent', 'begin', 'finish']);
+});
+
+test('accepted consent reauthorizes selection after the Relay offers or reports an active route', async t => {
+  for (const scenario of ['issue', 'lookup']) {
+    await t.test(scenario, async subtest => {
+      let selected = true;
+      const f = await acceptedConsentWorkerFixture(subtest, (input, response, reply) => {
+        if (input.op === 'confirmDirectConsent') reply(response, 200, { committed: true });
+        else if (input.op === 'lookupDirectConsent') {
+          assert.equal(scenario, 'lookup');
+          selected = false;
+          reply(response, 200, { active: true, sendRevision: 1, receiveRevision: 2, expiresAtMs: f.nowMs + 1000 });
+        } else {
+          assert.equal(scenario, 'issue');
+          assert.equal(input.op, 'issueDirectConsent');
+          selected = false;
+          reply(response, 200, { digest: f.consentDigest, peerProfileId: f.peer.profileId,
+            peerDeviceId: f.peer.deviceId, challengeExpiresAtMs: f.nowMs + 1000 });
+        }
+        return true;
+      });
+      const authorize = scope => ({ ...f.authorized(scope), withCurrent: work => selected ? work() : null });
+      if (scenario === 'issue') assert.equal(await f.issue({ authorize }), null);
+      else {
+        const result = await f.process({ authorize });
+        assert.deepEqual(result.activeSnapshots, []);
+        assert.equal(result.awaitingActiveLookup.length, 1, 'an earlier confirmation remains historical');
+      }
+      assert.equal(selected, false, 'the stale reply must be observed after the synchronized selection change');
+    });
+  }
 });
 
 test('accepted consent offers reject a replaced peer or selected route and a revoked local binding', async t => {

@@ -10,7 +10,7 @@ const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs'
 const emptyPage = () => ({ items: [], nextCursor: null });
 
 function createNativeFriendsRequestActions({ identity, devices, rosters, api, policy, maximumRequests,
-  clock = Date.now, openTLS, openMailbox = openRelayMailbox }) {
+  requireSelectedConsentRoute = true, clock = Date.now, openTLS, openMailbox = openRelayMailbox }) {
   async function readLocal(input) {
     const { store, profileId, signal, requireCurrent } = input;
     const live = () => !signal?.aborted && requireCurrent() === true;
@@ -83,7 +83,7 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
   }
 
   function actions(input) {
-    return createFriendsRequestActions({ api, policy, maximumRequests, now: clock,
+    return createFriendsRequestActions({ api, policy, maximumRequests, requireSelectedConsentRoute, now: clock,
       getLocalIdentity: () => readLocal(input),
       issueResolution: request => identity.issuePrivateFriendResolution(request),
       acquireRoute: (locator, signal, operation) => acquire(input, locator, signal, operation),

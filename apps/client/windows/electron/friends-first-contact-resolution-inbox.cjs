@@ -139,9 +139,11 @@ function createFirstContactResolutionOpener({ api, local }) {
 async function commitFirstContactResolutionPacket({
   storage, localProfileId, localRoot, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId,
   expiresAtMs, route, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending, directConsentRoute,
+  requireSelectedConsentRoute = false,
 }) {
   const routeDigest = exactRouteDigest(route);
-  const selectedConsentRoute = readDirectConsentRoute(directConsentRoute);
+  if (typeof requireSelectedConsentRoute !== 'boolean') throw new TypeError('Invalid Friends consent selection policy');
+  const selectedConsentRoute = requireSelectedConsentRoute ? null : readDirectConsentRoute(directConsentRoute);
   const scope = { localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId, expiresAtMs, routeDigest };
   if (!routeDigest || !validScope(scope) || !isTime(expiresAtMs) || friendsProfileIdForRoot(localRoot) !== localProfileId || !Buffer.isBuffer(ciphertext) ||
       ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes || typeof openPacket !== 'function' ||
@@ -206,8 +208,8 @@ async function commitFirstContactResolutionPacket({
         throw new RejectedResolutionPacket({ status: 'storage-conflict' });
       }
       await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest }));
-      if (status === 'friends' && selectedConsentRoute) {
-        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, locator, proof,
+      if (status === 'friends' && (requireSelectedConsentRoute || selectedConsentRoute)) {
+        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, requireSelectedConsentRoute, locator, proof,
           pair: transition.next.pair, nowMs: requireLive(), expiresAtMs });
       }
       requireLive();

@@ -5,9 +5,11 @@ const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 
 const directScopes = 4 | 8;
+const isRevision = value => Number.isSafeInteger(value) && value > 0;
 
 function sameRoute(left, right) {
   return left.relayId === right.relayId && left.generationId === right.generationId &&
@@ -33,7 +35,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
   const sessionPools = new WeakMap();
 
   async function authorize({ context, binding, storage, signal, requireCurrent }) {
-    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, route } = context;
+    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
+    if (!isRevision(selectionRevision) || localProfileId === peerProfileId) return null;
     let observedAt = 0;
     function readTime() {
       const time = now();
@@ -49,7 +52,14 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
     if (!live() || local?.deviceId !== localDeviceId) return null;
     const picks = new FriendsRelaySelections({ storage, localProfileId });
     const picked = await picks.acquire({ localDeviceId, peerProfileId, route, requireCurrent: live });
-    if (!picked) return null;
+    if (!picked || picked.selection.revision !== selectionRevision) return null;
+    const admissions = new FriendsRelayAdmissions({ storage, profileId: localProfileId, clock: now });
+    const { result: saved } = await admissions.read({ relayId: route.relayId, deviceId: localDeviceId });
+    if (!saved || !live()) return null;
+    const grant = { origin: route.origin, relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
+      grantId: saved.grantId, profileId: localProfileId, deviceId: localDeviceId };
+    const admission = await admissions.acquire({ scope: grant, requireCurrent: live, signal });
+    if (!admission) return null;
     const pairs = new FriendsPairStore({ storage, localProfileId });
     const peer = await pairs.readPair(localProfileId, peerProfileId);
     const at = readTime();
@@ -63,7 +73,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
     const [localScope, peerScope] = [localInput, peerInput].map((input, index) => ({ ...input, proof: proofs[index] }));
     const [localRoster, peerRoster] = await Promise.all([localScope, peerScope].map(input => rosters.readCurrentDevice({ ...input, nowMs: at })));
     if (!localRoster || !peerRoster || localRoster.deviceKey !== local.deviceKey || !live()) return null;
-    const expiresAtMs = Math.min(localRoster.expiresAtMs, peerRoster.expiresAtMs, context.expiresAtMs);
+    const expiresAtMs = Math.min(admission.admission.result.expiresAtMs, localRoster.expiresAtMs,
+      peerRoster.expiresAtMs, context.expiresAtMs);
     function current() {
       const time = readTime();
       return time !== null && time < expiresAtMs && live();
@@ -74,21 +85,30 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
         latest.pair.friendSinceMs === friendSinceMs && current();
     }
 
-    async function withCurrent(work) {
-      if (!current()) return null;
-      return picked.withCurrent(async () => {
+    function withLocalAuthority(work) {
+      return admission.withCurrentGrant(grant, requireGrant => {
         const checkedAt = readTime();
-        if (checkedAt === null || !current()) return null;
+        if (checkedAt === null || !current() || !requireGrant()) return null;
         return rosters.useCurrentDevice({ ...localScope, nowMs: checkedAt }, left => {
-          if (left.rosterHead !== localRoster.rosterHead || !current()) return null;
-          return rosters.useCurrentDevice({ ...peerScope, nowMs: checkedAt }, async right => {
-            if (right.rosterHead !== peerRoster.rosterHead || !current()) return null;
-            const latest = await pairs.readPair(localProfileId, peerProfileId);
-            if (!pairCurrent(latest)) return null;
-            return work();
-          });
+          const localCurrent = () => current() && requireGrant();
+          if (left.rosterHead !== localRoster.rosterHead || left.deviceKey !== localRoster.deviceKey || !localCurrent()) return null;
+          return work(localCurrent);
         });
       });
+    }
+
+    function withCurrent(work) {
+      if (!current()) return null;
+      return picked.withCurrent(() => withLocalAuthority(requireLocal => {
+        const checkedAt = readTime();
+        if (checkedAt === null || !requireLocal()) return null;
+        return rosters.useCurrentDevice({ ...peerScope, nowMs: checkedAt }, async right => {
+          if (right.rosterHead !== peerRoster.rosterHead || right.deviceKey !== peerRoster.deviceKey || !requireLocal()) return null;
+          const latest = await pairs.readPair(localProfileId, peerProfileId);
+          if (!pairCurrent(latest) || !requireLocal()) return null;
+          return work();
+        });
+      }));
     }
 
     if (!current()) return null;
@@ -98,7 +118,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
       sessionPools.set(signal, pool);
     }
     const key = JSON.stringify([route.origin, route.tlsFingerprint, route.relayId, route.generationId,
-      localProfileId, localDeviceId, localRoster.rosterHead]);
+      localProfileId, localDeviceId, localRoster.rosterHead, grant.grantId, admission.admission.revision]);
     let mailbox = pool.get(key);
     if (mailbox && !mailboxMatches(mailbox, local, route)) {
       mailbox.close();
@@ -113,7 +133,10 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now 
         expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId, generationId: route.generationId,
           profileId: localProfileId, deviceId: localDeviceId, rosterHead: localRoster.rosterHead, scopes: directScopes },
         async signChallenge(challenge) {
-          const proof = await devices.signRelayChallenge({ ...challenge, clock: now, withCurrent });
+          // The signer already holds the device credential gate. The begin
+          // and finish writes take the outer selection and peer gates.
+          const proof = await devices.signRelayChallenge({ ...challenge, clock: now,
+            withCurrent: work => withLocalAuthority(currentLocal => currentLocal() ? work() : null) });
           if (!proof || !current()) throw new Error('Friends Relay authority expired before challenge');
           return proof;
         },

@@ -71,14 +71,17 @@ async function issueAcceptedConsentOffer({ storage, localProfileId, peerProfileI
       },
     });
     if (offer.peerProfileId !== job.peerProfileId || offer.peerDeviceId !== job.peerDeviceId) return null;
-    const bound = await storage.transaction(async tx => {
-      if (!mayProceed() || !await stillStored(tx) || !mayProceed()) return null;
-      requireSelectedMailbox(mailbox, localProfileId, job);
-      // A persisted offer can identify an already active pair after its
-      // original challenge expired. Only the local authority bounds this use.
-      return Object.freeze({ digest: offer.digest, binding, expiresAtMs: deadline });
+    let bound;
+    await authority.withCurrent(async () => {
+      bound = await storage.transaction(async tx => {
+        if (!mayProceed() || !await stillStored(tx) || !mayProceed()) return null;
+        requireSelectedMailbox(mailbox, localProfileId, job);
+        // A persisted offer can identify an already active pair after its
+        // original challenge expired. Only the local authority bounds this use.
+        return Object.freeze({ digest: offer.digest, binding, expiresAtMs: deadline });
+      });
     });
-    return live() ? bound : null;
+    return live() ? bound ?? null : null;
   } catch (error) {
     if (!live() || error instanceof OfferUnavailable || unavailable.has(error?.code)) return null;
     throw error;

@@ -65,6 +65,11 @@ function withSelectionGate(scope, operation) {
   });
 }
 
+function readFriendsRelaySelectionFromTransaction(tx, { localProfileId, localDeviceId, peerProfileId }) {
+  if (!isId(localProfileId)) throw new Error('Invalid Relay selection scope');
+  return readSelection(tx, scopeFor(localProfileId, { localDeviceId, peerProfileId }));
+}
+
 // This is a user preference, kept in the protected profile. Neither a signed
 // contact card nor a discovered/available Relay may create it. Main calls select
 // only for a current explicit selection independently of any card import.
@@ -156,4 +161,4 @@ class FriendsRelaySelections {
   }
 }
 
-module.exports = { FriendsRelaySelections };
+module.exports = { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction };

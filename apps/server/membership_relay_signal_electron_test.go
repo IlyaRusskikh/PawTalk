@@ -35,6 +35,10 @@ func TestRelayFirstContactElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPS(t, true, "", nativeRelayElectron(t))
 }
 
+func TestRelayBilateralConsentElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true)
+}
+
 func nativeRelayElectron(t *testing.T) string {
 	t.Helper()
 	electron := os.Getenv("PAWTALK_TEST_SIGNAL_RELAY_ELECTRON")

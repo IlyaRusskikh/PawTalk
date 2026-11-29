@@ -78,7 +78,7 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
         if (!started) throw new ConsentHandoffLost();
       },
     });
-    return { reply, digest, deadline, maySend };
+    return { reply, digest, deadline, maySend, mailbox, withCurrent: work => authority.withCurrent(work) };
   }
   async function confirmThenLookup(job) {
     const context = Object.freeze({ localProfileId, ...job });
@@ -96,18 +96,28 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
     } catch (error) {
       if (!retryable(error)) throw error;
     }
-    const observation = await storage.transaction(async tx => {
-      if (!live() || !await stillStored(tx) || !live()) return null;
-      if (lookup?.reply.active && lookup.maySend()) {
-        const { sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs } = lookup.reply;
-        const expiresAtMs = Math.min(lookup.deadline, relayExpiresAtMs);
-        const observedAtMs = readTime();
-        if (observedAtMs < expiresAtMs) {
-          // Timestamp the exact protected read. The result is an observation.
-          return Object.freeze({ status: 'active-snapshot', context, binding,
-            sendRevision, receiveRevision, observedAtMs, expiresAtMs });
-        }
+    let observation;
+    if (lookup?.reply.active) {
+      try {
+        await lookup.withCurrent(async () => {
+          observation = await storage.transaction(async tx => {
+            if (!lookup.maySend() || !await stillStored(tx) || !lookup.maySend()) return null;
+            requireExactMailbox(lookup.mailbox, localProfileId, job);
+            const { sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs } = lookup.reply;
+            const expiresAtMs = Math.min(lookup.deadline, relayExpiresAtMs);
+            const observedAtMs = readTime();
+            // Timestamp the exact protected read. The result is an observation.
+            return observedAtMs < expiresAtMs ? Object.freeze({ status: 'active-snapshot', context, binding,
+              sendRevision, receiveRevision, observedAtMs, expiresAtMs }) : null;
+          });
+        });
+      } catch (error) {
+        if (!retryable(error)) throw error;
+        observation = undefined;
       }
+    }
+    observation ??= await storage.transaction(async tx => {
+      if (!live() || !await stillStored(tx) || !live()) return null;
       // Confirmation alone is historical, including when the lookup fails.
       return Object.freeze({ status: 'awaiting-active-lookup', context, binding });
     });

@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 
 const namespace = 'friends-accepted-consent';
 const maxPending = 64;
@@ -18,15 +19,16 @@ function readDirectConsentRoute(input) {
 
 function readJob(input, localProfileId) {
   const { peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest, returnBinding,
-    pairRevision, friendSinceMs, expiresAtMs, direction } = input ?? {};
+    pairRevision, friendSinceMs, expiresAtMs, direction, selectionRevision } = input ?? {};
   const route = readDirectConsentRoute(input?.route);
   if (![peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest, returnBinding].every(isId) ||
       localProfileId === peerProfileId || ![pairRevision, friendSinceMs, expiresAtMs].every(isTime) ||
+      (selectionRevision !== undefined && !isTime(selectionRevision)) ||
       expiresAtMs <= friendSinceMs || !route || !['incoming', 'outgoing'].includes(direction)) {
     throw new Error('Invalid protected Friends consent job');
   }
   return Object.freeze({ peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest, returnBinding,
-    pairRevision, friendSinceMs, expiresAtMs, direction, route });
+    pairRevision, friendSinceMs, expiresAtMs, direction, route, ...(selectionRevision !== undefined && { selectionRevision }) });
 }
 
 function encode(jobs) {
@@ -60,10 +62,10 @@ async function readJobs(tx, localProfileId) {
 
 // Call only inside the authenticated acceptance transaction. A return locator
 // records a usable path, and the trusted opt-in must independently select it.
-async function stageAcceptedConsentFromTransaction(tx, { selectedRoute, locator, proof, pair, nowMs, expiresAtMs }) {
-  if (!selectedRoute || !locator || selectedRoute.relayId !== locator.route.relayId ||
-      selectedRoute.generationId !== locator.route.generationId || selectedRoute.origin !== locator.route.origin ||
-      selectedRoute.tlsFingerprint !== locator.route.tlsFingerprint ||
+async function stageAcceptedConsentFromTransaction(tx, {
+  selectedRoute, requireSelectedConsentRoute = false, locator, proof, pair, nowMs, expiresAtMs,
+}) {
+  if (!locator ||
       proof.kind !== 'accept' || proof.requestId !== locator.requestId || proof.requestDigest !== locator.requestDigest ||
       proof.actorProfileId !== (locator.direction === 'incoming' ? locator.localProfileId : locator.peerProfileId) ||
       pair.blocked || pair.friendSinceMs === null || pair.localProfileId !== locator.localProfileId ||
@@ -73,9 +75,14 @@ async function stageAcceptedConsentFromTransaction(tx, { selectedRoute, locator,
   if (!accepted) return;
   const deadline = Math.min(expiresAtMs, locator.expiresAtMs, accepted.expiresAtMs);
   if (!isTime(nowMs) || !isTime(deadline) || nowMs < pair.friendSinceMs || nowMs >= deadline) return;
+  const selection = requireSelectedConsentRoute ? await readFriendsRelaySelectionFromTransaction(tx, locator) : null;
+  const route = requireSelectedConsentRoute ? selection?.route : selectedRoute;
+  if (!route || route.relayId !== locator.route.relayId || route.generationId !== locator.route.generationId ||
+      route.origin !== locator.route.origin || route.tlsFingerprint !== locator.route.tlsFingerprint ||
+      (requireSelectedConsentRoute && !isTime(selection.revision))) return;
   const job = readJob({ ...locator, acceptanceDigest: createHash('sha256').update(JSON.stringify(proof)).digest('hex'),
     returnBinding: firstContactReturnBinding(locator), pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs,
-    expiresAtMs: deadline }, locator.localProfileId);
+    expiresAtMs: deadline, ...(selection && { selectionRevision: selection.revision }) }, locator.localProfileId);
   const jobs = (await readJobs(tx, locator.localProfileId)).filter(previous => previous.expiresAtMs > nowMs);
   const existing = jobs.findIndex(previous => previous.peerProfileId === job.peerProfileId);
   if (existing !== -1) {

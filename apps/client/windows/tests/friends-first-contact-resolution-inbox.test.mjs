@@ -12,6 +12,7 @@ import resolutionInbox from '../electron/friends-first-contact-resolution-inbox.
 import resolutionScanner from '../electron/friends-resolution-inbox-worker.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
+import relaySelections from '../electron/friends-relay-selections.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import proofProtocol from '../electron/friends-request-proof.cjs';
 
@@ -23,6 +24,7 @@ const { listIncomingFriendResolutions } = resolutionScanner;
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnStore;
 const { listPendingAcceptedConsentsFromTransaction } = acceptedConsent;
 const { FriendsPairStore } = pairs;
+const { FriendsRelaySelections } = relaySelections;
 const { friendsProfileIdForRoot } = identity;
 const { preparePrivateFriendResolution } = proofProtocol;
 const nowMs = 1_700_000_000_000;
@@ -261,6 +263,36 @@ test('accepting a signed reverse resolution does not select the authenticated Re
     assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
       { storage, localProfileId: input.localProfileId, nowMs })), []);
   }
+});
+
+test('native reverse acceptance requires protected exact selection and does not backfill on replay', async t => {
+  for (const [label, choose, expected] of [
+    ['exact route', route => route, [1]],
+    ['different route despite an injected match', route => ({ ...route, tlsFingerprint: id(21) }), []],
+    ['missing selection', () => null, []],
+  ]) await t.test(label, async subtest => {
+    const data = setup();
+    const { input, proof } = data;
+    const { storage } = openStore(subtest, input.localProfileId);
+    await seed(storage, data);
+    const selections = new FriendsRelaySelections({ storage, localProfileId: input.localProfileId });
+    const scope = { localDeviceId: input.localDeviceId, peerProfileId: input.peerProfileId, requireCurrent: input.requireCurrent };
+    const picked = choose(input.route);
+    if (picked) assert.equal((await selections.select({ ...scope, route: picked, expectedRevision: 0 })).status, 'selected');
+    const opened = openPacketFixture(data, encodeFirstContactResolutionPacket(proof));
+    const operation = { ...input, storage, requireSelectedConsentRoute: true, directConsentRoute: input.route };
+    assert.deepEqual(await commitFirstContactResolutionPacket({ ...operation, openPacket: opened.openPacket }),
+      { status: 'committed', decision: 'friends' });
+    const revisions = async () => (await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+      { storage, localProfileId: input.localProfileId, nowMs }))).map(job => job.selectionRevision);
+    assert.deepEqual(await revisions(), expected);
+    if (!expected.length) {
+      assert.equal((await selections.select({ ...scope, route: input.route, expectedRevision: picked ? 1 : 0 })).status, 'selected');
+      assert.deepEqual(await commitFirstContactResolutionPacket({ ...operation,
+        openPacket: () => assert.fail('accepted ciphertext was reopened') }), { status: 'duplicate' });
+      assert.deepEqual(await revisions(), []);
+    }
+  });
 });
 
 test('invalid signed responses, revocation and receipt failure roll back the protected pair and ratchet', async t => {

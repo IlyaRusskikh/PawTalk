@@ -30,7 +30,7 @@ function sameLocator(current, expected) {
 // The main caller supplies a current, profile-bound lease and holds both
 // roster authorizations during withCurrent. There is no IPC entry point.
 function createFirstContactResolutionTransport({ storage, mailbox, local, localRoot, api, policy, maximumRequests,
-  authorizePending, requireCurrent, withCurrent, directConsentRoute, now = Date.now, openPacket }) {
+  authorizePending, requireCurrent, withCurrent, directConsentRoute, requireSelectedConsentRoute, now = Date.now, openPacket }) {
   if (!isId(local?.profileId) || !isId(local.deviceId) || typeof requireCurrent !== 'function' ||
       typeof withCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid first-contact response transport');
   const identity = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
@@ -162,7 +162,8 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
       }) });
       const result = await fenced(() => commitFirstContactResolutionPacket({ ...exactScope, localRoot,
         expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext, policy, maximumRequests, authorizePending,
-        directConsentRoute, requireCurrent: live, openPacket: openPacket ?? createFirstContactResolutionOpener({ api, local: identity }),
+        directConsentRoute, requireSelectedConsentRoute, requireCurrent: live,
+        openPacket: openPacket ?? createFirstContactResolutionOpener({ api, local: identity }),
       }));
       if (result.status !== 'committed' && result.status !== 'duplicate') return result;
       return settle(result);

@@ -59,6 +59,11 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 
 func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, electron string) {
 	t.Helper()
+	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false)
+}
+
+func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string, bilateralConsent bool) {
+	t.Helper()
 	var node string
 	if electron == "" {
 		var err error
@@ -141,6 +146,10 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	}
 	if friendRequest {
 		senderScopes, recipientScopes = relayRequestSubmit|relayRequestReceive, relayRequestReceive
+	}
+	if bilateralConsent {
+		senderScopes |= relayDirectConsentSessionScopes
+		recipientScopes |= relayDirectConsentSessionScopes
 	}
 	rosterAuthority := relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,
 		askedScope relaypolicy.FriendCodeScope, claim relaySessionClaim, _ relayRequestScope, at time.Time) (relayRosterSessionWindow, error) {
@@ -245,6 +254,11 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 			return nil
 		}
 	}
+	if bilateralConsent {
+		mailbox.directConsent = &relayDirectConsentHTTPPolicy{maxOffers: 2, limits: relayDirectConsentLimits{
+			maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: time.Minute, policy: strings.Repeat("a", 64),
+		}}
+	}
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +268,7 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	handler := newRelayMailboxHTTPHandler(mailbox, 2)
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
-		lostFirstContact = &relayFirstContactLostReply{next: handler}
+		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -300,8 +314,13 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
 			},
 			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
+			"bilateralConsent": bilateralConsent,
 		})
-		if len(transitions) != 10 || runtime.authorityUncertain {
+		wantTransitions, wantRoutes := 10, 0
+		if bilateralConsent {
+			wantTransitions, wantRoutes = 16, 2
+		}
+		if len(transitions) != wantTransitions || runtime.authorityUncertain {
 			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
 				len(transitions), runtime.authorityUncertain)
 		}
@@ -318,7 +337,7 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 			recipientRoster.profileID, recipientProof.Approval.WriterDevice, recipientGrantID).
 			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled, &acceptedResponses, &directRoutes)
 		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != 1 || claims != 1 || settled != 1 ||
-			acceptedResponses != 1 || directRoutes != 0 {
+			acceptedResponses != 1 || directRoutes != wantRoutes {
 			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d, %v",
 				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, err)
 		}
