@@ -12,12 +12,16 @@ import (
 )
 
 const relayWindowsBootstrapMagic = "PTRLYW01"
+const relayWindowsAttachmentBootstrapMagic = "PTRLYW02"
+const relayWindowsPayloadAccess = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
+const relayWindowsFileAccessInformation = 8
 
 var relayWindowsGetHandleInformation = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetHandleInformation")
 
 type relayWindowsBootstrap struct {
 	pipe    string
 	manager windows.Handle
+	payload windows.Handle
 	secret  [32]byte
 }
 
@@ -40,6 +44,9 @@ func verifyInheritedWindowsRelayStartup(ctx context.Context, store *membershipSt
 		return err
 	}
 	defer windows.CloseHandle(bootstrap.manager)
+	if bootstrap.payload != 0 {
+		defer windows.CloseHandle(bootstrap.payload)
+	}
 	defer clear(bootstrap.secret[:])
 	return verifyPinnedWindowsRelayStartup(ctx, store, binding, operation, bootstrap.pipe, bootstrap.manager, bootstrap.secret)
 }
@@ -65,10 +72,11 @@ func readWindowsRelayBootstrap(inherited windows.Handle, owner *windows.SID) (re
 	}
 	source := os.NewFile(uintptr(inherited), "Relay launch bootstrap")
 	defer source.Close()
-	var wire [65]byte
+	var wire [73]byte
 	defer clear(wire[:])
-	if n, err := io.ReadFull(source, wire[:]); n != 64 || err != io.ErrUnexpectedEOF ||
-		string(wire[:8]) != relayWindowsBootstrapMagic {
+	n, err := io.ReadFull(source, wire[:])
+	if err != io.ErrUnexpectedEOF || (n != 64 || string(wire[:8]) != relayWindowsBootstrapMagic) &&
+		(n != 72 || string(wire[:8]) != relayWindowsAttachmentBootstrapMagic) {
 		return denied, errRelayHostObservationDenied
 	}
 	handle := binary.BigEndian.Uint64(wire[8:16])
@@ -85,5 +93,42 @@ func readWindowsRelayBootstrap(inherited windows.Handle, owner *windows.SID) (re
 		windows.SetHandleInformation(bootstrap.manager, windows.HANDLE_FLAG_INHERIT, 0) != nil {
 		return denied, errRelayHostObservationDenied
 	}
+	if n == 72 {
+		value := binary.BigEndian.Uint64(wire[64:72])
+		bootstrap.payload = windows.Handle(value)
+		if uint64(bootstrap.payload) != value || bootstrap.payload == inherited ||
+			bootstrap.payload == bootstrap.manager || !takeWindowsRelayPayload(bootstrap.payload, owner) {
+			windows.CloseHandle(bootstrap.manager)
+			return denied, errRelayHostObservationDenied
+		}
+	}
 	return bootstrap, nil
+}
+
+func takeWindowsRelayPayload(payload windows.Handle, owner *windows.SID) bool {
+	if payload == 0 || payload == windows.InvalidHandle || !relayWindowsHandleInherited(payload) {
+		return false
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(payload, &info); err != nil ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
+		return false
+	}
+	descriptor, err := windows.GetSecurityInfo(payload, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	actual, _, err := descriptor.Owner()
+	if err != nil || actual == nil || !actual.Equals(owner) {
+		return false
+	}
+	// FileAccessInformation reports the actual handle's granted mask, which
+	// can be wider than the directory DACL would grant to a newly opened handle.
+	var granted uint32
+	if err := windows.NtQueryInformationFile(payload, &windows.IO_STATUS_BLOCK{},
+		(*byte)(unsafe.Pointer(&granted)), uint32(unsafe.Sizeof(granted)), relayWindowsFileAccessInformation); err != nil ||
+		granted != relayWindowsPayloadAccess {
+		return false
+	}
+	return windows.SetHandleInformation(payload, windows.HANDLE_FLAG_INHERIT, 0) == nil
 }

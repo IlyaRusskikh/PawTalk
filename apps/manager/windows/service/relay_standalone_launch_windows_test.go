@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,6 +84,32 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	payloadPath := filepath.Join(dir, "relay-payload-"+binding.RelayID+"-"+binding.Generation)
+	payloadSD, err := windows.SecurityDescriptorFromString("O:" + user + "D:P(A;OICI;FA;;;" + user + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadSecurity := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: payloadSD}
+	if err := windows.CreateDirectory(wide(payloadPath), &payloadSecurity); err != nil {
+		t.Fatal(err)
+	}
+	openPayload := func() (windows.Handle, error) {
+		// Give the Manager wider owner access; the Server independently
+		// rejects a payload handle with this un-narrowed granted mask.
+		return windows.CreateFile(wide(payloadPath), windows.GENERIC_READ|windows.GENERIC_WRITE|
+			windows.DELETE|windows.WRITE_DAC|windows.WRITE_OWNER|windowsRelayDirectoryDeleteChild, 0, nil,
+			windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	}
+	payload, err := openPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if payload != 0 {
+			windows.CloseHandle(payload)
+		}
+	}()
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -89,13 +122,17 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 		t.Fatal(err)
 	}
 	port := reserveWindowsRelayFixturePort(t)
-	child, err := createWindowsRelaySuspendedChild(exe, func(inherited windows.Handle) []string {
+	child, err := createWindowsRelaySuspendedChildWithPayload(exe, func(inherited windows.Handle) []string {
 		return []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
 			genesis, dir, strconv.Itoa(port), livekit}
-	}, dir, nil, 0, descriptor)
+	}, dir, nil, 0, descriptor, payload, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := windows.CloseHandle(payload); err != nil {
+		t.Fatal(err)
+	}
+	payload = 0
 	defer child.close()
 	if err := windows.AssignProcessToJobObject(job, child.process.Process); err != nil {
 		t.Fatal(err)
@@ -144,8 +181,12 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	request := func(method, path, body string, expected int, output any) {
+	var connection *tls.Conn
+	request := func(method, path, body string, expected int, output any) http.Header {
 		t.Helper()
+		ctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			connection, _ = info.Conn.(*tls.Conn)
+		}})
 		req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
@@ -166,6 +207,10 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 				t.Fatal(err)
 			}
 		}
+		if _, err := io.Copy(io.Discard, result.Body); err != nil {
+			t.Fatal(err)
+		}
+		return result.Header
 	}
 	var community struct {
 		Protocol int `json:"apiProtocolVersion"`
@@ -182,12 +227,49 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 			RuntimeID    string `json:"runtimeId"`
 			RelayID      string `json:"relayId"`
 			GenerationID string `json:"generationId"`
+			Nonce        string `json:"nonce"`
+			IssuedMS     int64  `json:"issuedMs"`
+			ExpiresMS    int64  `json:"expiresMs"`
 		} `json:"challenge"`
 	}
 	request(http.MethodPost, mailbox, challenge, http.StatusOK, &relay)
 	if relay.Challenge.RuntimeID != binding.RuntimeID || relay.Challenge.RelayID != binding.RelayID ||
 		relay.Challenge.GenerationID != binding.Generation {
 		t.Fatalf("mailbox challenge did not bind the managed launch: %+v", relay)
+	}
+	beginConnection := connection
+	if beginConnection == nil {
+		t.Fatal("challenge did not use the expected pinned TLS connection")
+	}
+	tlsState := beginConnection.ConnectionState()
+	exported, err := tlsState.ExportKeyingMaterial("EXPORTER-PawTalk-Relay-Session-v1", nil, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := []string{"pawtalk-relay-device-session-prototype-v1", binding.RelayID, binding.Generation, binding.RuntimeID,
+		strings.Repeat("4", 64), strings.Repeat("5", 64), strings.Repeat("6", 64),
+		"8", relay.Challenge.Nonce, strconv.FormatInt(relay.Challenge.IssuedMS, 10),
+		strconv.FormatInt(relay.Challenge.ExpiresMS, 10), hex.EncodeToString(exported)}
+	var frame []byte
+	for _, field := range fields {
+		frame = binary.BigEndian.AppendUint32(frame, uint32(len(field)))
+		frame = append(frame, field...)
+	}
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{101}, ed25519.SeedSize))
+	proof := base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, frame))
+	finish := fmt.Sprintf(`{"op":"finish","nonce":"%s","signature":"%s"}`, relay.Challenge.Nonce, proof)
+	var signedIn struct {
+		Credential string `json:"credential"`
+	}
+	headers := request(http.MethodPost, mailbox, finish, http.StatusOK, &signedIn)
+	if beginConnection != connection || signedIn.Credential == "" || headers.Get("PawTalk-Attachments") != "1" {
+		t.Fatal("native attachment lease was not composed into the authenticated managed mailbox")
+	}
+	if reopened, err := openPayload(); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		if err == nil {
+			windows.CloseHandle(reopened)
+		}
+		t.Fatalf("child did not hold the generation directory exclusively: %v", err)
 	}
 	request(http.MethodPost, mailbox, strings.Replace(challenge, strings.Repeat("4", 64), strings.Repeat("a", 64), 1),
 		http.StatusForbidden, nil)
@@ -213,6 +295,11 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	if err := windows.GetExitCodeProcess(child.process.Process, &exit); err != nil || exit != 0 {
 		t.Fatalf("standalone Server exit: %d, %v", exit, err)
 	}
+	reopened, err := openPayload()
+	if err != nil {
+		t.Fatalf("stopped child did not release the generation directory: %v", err)
+	}
+	windows.CloseHandle(reopened)
 }
 
 func windowsRelayFixtureClient(t *testing.T, ctx context.Context, process windows.Handle, dir string) *http.Client {

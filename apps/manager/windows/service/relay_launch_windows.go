@@ -14,6 +14,10 @@ import (
 )
 
 const windowsRelayBootstrapMagic = "PTRLYW01"
+const windowsRelayAttachmentBootstrapMagic = "PTRLYW02"
+const windowsRelayFileAllAccess = windows.DELETE | windows.READ_CONTROL | windows.WRITE_DAC | windows.WRITE_OWNER | windows.SYNCHRONIZE | 0x1ff
+const windowsRelayDirectoryDeleteChild = 0x0040
+const windowsRelayPayloadAccess = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
 
 var (
 	errWindowsRelayServiceConfiguration = errors.New("Windows Relay requires the installed LocalService Server with its service SID enabled")
@@ -60,6 +64,7 @@ type windowsRelaySuspendedChild struct {
 	process               windows.ProcessInformation
 	provision             windows.Handle
 	inheritedManagerValue uint64
+	inheritedPayloadValue uint64
 	resumed               bool
 }
 
@@ -70,8 +75,38 @@ type windowsRelaySuspendedChild struct {
 // native fixture and does not satisfy the privileged broker's own checks.
 func createWindowsRelaySuspendedChild(exe string, command func(readHandle windows.Handle) []string,
 	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR) (*windowsRelaySuspendedChild, error) {
+	return createWindowsRelaySuspendedChildWithPayload(exe, command, workDir, environment, token, descriptor, 0, nil)
+}
+
+// The qualified launch owner selects and locks the generation directory under
+// its filesystem policy before calling this entry. The native launch only
+// transfers that already opened capability, never a path or a handle supplied
+// by configuration, and keeps the ordinary bootstrap format when absent.
+func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHandle windows.Handle) []string,
+	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
+	payload windows.Handle, service *windows.SID) (*windowsRelaySuspendedChild, error) {
 	if !filepath.IsAbs(exe) || !filepath.IsAbs(workDir) || command == nil || descriptor == nil {
 		return nil, errWindowsRelayBootstrap
+	}
+	if payload != 0 {
+		if (token != 0) != (service != nil) || !windowsRelayLaunchPayloadMatches(payload, descriptor, service) {
+			return nil, errWindowsRelayBootstrap
+		}
+		if service != nil {
+			groups, err := token.GetTokenGroups()
+			if err != nil {
+				return nil, errWindowsRelayPeer
+			}
+			pinned := false
+			for _, group := range groups.AllGroups() {
+				if group.Sid.Equals(service) && group.Attributes&(windows.SE_GROUP_ENABLED|windows.SE_GROUP_USE_FOR_DENY_ONLY) == windows.SE_GROUP_ENABLED {
+					pinned = true
+				}
+			}
+			if !pinned {
+				return nil, errWindowsRelayPeer
+			}
+		}
 	}
 	if token != 0 {
 		system, systemErr := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
@@ -115,9 +150,18 @@ func createWindowsRelaySuspendedChild(exe string, command func(readHandle window
 		return nil, err
 	}
 	defer attributes.Delete()
-	handles := [...]windows.Handle{read, managerHandle}
+	handles := []windows.Handle{read, managerHandle}
+	if payload != 0 {
+		var payloadHandle windows.Handle
+		if err := windows.DuplicateHandle(current, payload, current, &payloadHandle, windowsRelayPayloadAccess, true, 0); err != nil {
+			return nil, err
+		}
+		defer windows.CloseHandle(payloadHandle)
+		handles = append(handles, payloadHandle)
+		holder.inheritedPayloadValue = uint64(payloadHandle)
+	}
 	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-		unsafe.Pointer(&handles[0]), unsafe.Sizeof(handles)); err != nil {
+		unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
 		return nil, err
 	}
 	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
@@ -153,6 +197,74 @@ func createWindowsRelaySuspendedChild(exe string, command func(readHandle window
 	return holder, nil
 }
 
+func windowsRelayLaunchPayloadMatches(payload windows.Handle, bootstrap *windows.SECURITY_DESCRIPTOR, service *windows.SID) bool {
+	kind, err := windows.GetFileType(payload)
+	if err != nil || kind != windows.FILE_TYPE_DISK {
+		return false
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(payload, &info); err != nil ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
+		return false
+	}
+	var filesystem [16]uint16
+	if err := windows.GetVolumeInformationByHandle(payload, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))); err != nil ||
+		windows.UTF16ToString(filesystem[:]) != "NTFS" {
+		return false
+	}
+	var path [32768]uint16
+	size, err := windows.GetFinalPathNameByHandle(payload, &path[0], uint32(len(path)), 0)
+	if err != nil || size < 7 || size >= uint32(len(path)) || path[5] != ':' || path[6] != '\\' ||
+		!strings.HasPrefix(windows.UTF16ToString(path[:size]), `\\?\`) {
+		return false
+	}
+	drive := [4]uint16{path[4], ':', '\\', 0}
+	if windows.GetDriveType(&drive[0]) != windows.DRIVE_FIXED {
+		return false
+	}
+	security, err := windows.GetSecurityInfo(payload, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	want, _, err := bootstrap.Owner()
+	if err != nil || want == nil {
+		return false
+	}
+	owner, _, err := security.Owner()
+	if err != nil || owner == nil || !owner.Equals(want) {
+		return false
+	}
+	flags, _, err := security.Control()
+	dacl, _, daclErr := security.DACL()
+	if err != nil || flags&windows.SE_DACL_PROTECTED == 0 || daclErr != nil || dacl == nil ||
+		dacl.AceCount == 0 || dacl.AceCount > 4 || (service != nil && !strings.HasPrefix(service.String(), "S-1-5-80-")) {
+		return false
+	}
+	var ownerAccess, serviceAccess bool
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if windows.GetAce(dacl, i, &ace) != nil || ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return false
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		switch {
+		case sid.Equals(owner):
+			ownerAccess = ownerAccess || ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+		case service != nil && sid.Equals(service):
+			if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
+				if ace.Mask&(windows.DELETE|windows.WRITE_DAC|windows.WRITE_OWNER|windows.GENERIC_ALL|windowsRelayDirectoryDeleteChild) != 0 {
+					return false
+				}
+				serviceAccess = true
+			}
+		default:
+			return false
+		}
+	}
+	return ownerAccess && (service == nil || serviceAccess)
+}
+
 // Bootstrap is a one-shot private capability. The parent transmits the session
 // secret only through the inherited read handle, and makes it readable before
 // the suspended child runs.
@@ -164,20 +276,25 @@ func (child *windowsRelaySuspendedChild) resume(pipe string, secret [32]byte) er
 	if err != nil || len(nonce) != 16 || pipe != windowsRelayPipePrefix+hex.EncodeToString(nonce) {
 		return errWindowsRelayBootstrap
 	}
-	var frame [64]byte
-	copy(frame[:8], windowsRelayBootstrapMagic)
+	var frame [72]byte
+	magic, end := windowsRelayBootstrapMagic, 64
+	if child.inheritedPayloadValue != 0 {
+		magic, end = windowsRelayAttachmentBootstrapMagic, len(frame)
+		binary.BigEndian.PutUint64(frame[64:72], child.inheritedPayloadValue)
+	}
+	copy(frame[:8], magic)
 	binary.BigEndian.PutUint64(frame[8:16], child.inheritedManagerValue)
 	copy(frame[16:32], nonce)
 	copy(frame[32:], secret[:])
 	defer clear(frame[:])
 	var written uint32
-	err = windows.WriteFile(child.provision, frame[:], &written, nil)
+	err = windows.WriteFile(child.provision, frame[:end], &written, nil)
 	windows.CloseHandle(child.provision)
 	child.provision = 0
 	if err != nil {
 		return err
 	}
-	if int(written) != len(frame) {
+	if int(written) != end {
 		return fmt.Errorf("%w: short write", errWindowsRelayBootstrap)
 	}
 	if count, err := windows.ResumeThread(child.process.Thread); err != nil || count != 1 {

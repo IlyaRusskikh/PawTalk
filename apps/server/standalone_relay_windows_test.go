@@ -93,6 +93,10 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 		broker: &relayFriendRequestTestBroker{},
 		queue:  relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		maxTTL: time.Minute, maxInFlight: 2,
+		attachments: &standaloneRelayAttachmentPolicy{limits: relaypolicy.AttachmentLimits{
+			MaxAttachmentBytes: 64, MaxReservedBytes: 128, MaxReservations: 2, MaxRetainedReservations: 4,
+			MaxSenderReservedBytes: 64, MaxSenderReservations: 1, MaxSenderRetained: 2, MaxTTL: time.Minute,
+		}},
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
