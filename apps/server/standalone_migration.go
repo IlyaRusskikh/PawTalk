@@ -129,10 +129,22 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 		// Membership and Relay must observe the same database writer and authority fence.
 		return community
 	}
+	var enrollment *protectedRelayEnrollmentHTTP
+	if relay.enrollment != nil {
+		enrollment, _ = newProtectedRelayEnrollmentHTTP(runtime, gate, *relay.enrollment)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Pass the request unchanged before the Community mux can clean the path.
 		if r.URL.Path == relayMailboxHTTPPath {
 			relay.ServeHTTP(w, r)
+			return
+		}
+		if relayEnrollmentHTTPNamespace(r.URL.Path) {
+			if enrollment == nil {
+				http.NotFound(w, r)
+			} else {
+				enrollment.ServeHTTP(w, r)
+			}
 			return
 		}
 		community.ServeHTTP(w, r)

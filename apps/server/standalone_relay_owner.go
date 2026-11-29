@@ -22,6 +22,7 @@ type standaloneRelayPolicy struct {
 	attachments       *standaloneRelayAttachmentPolicy
 	directConsent     *standaloneRelayDirectConsentPolicy
 	rosterPublication *relayRosterPublicationPolicy
+	enrollment        *relayEnrollmentHTTPPolicy
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -73,6 +74,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		return nil, nil, errRelayHostObservationDenied
 	}
 	if policy.rosterPublication != nil && !policy.rosterPublication.valid(relayStartupMaxAuthorityRows) {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	if policy.enrollment != nil && !policy.enrollment.valid(relayStartupMaxAuthorityRows) {
 		return nil, nil, errRelayHostObservationDenied
 	}
 	consent, err := policy.consentMailboxPolicy()
@@ -128,7 +132,12 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		}
 	}
 	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
-	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), func() {
+	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
+	if policy.enrollment != nil {
+		enrollment := *policy.enrollment
+		handler.enrollment = &enrollment
+	}
+	return handler, func() {
 		stopMaintenance()
 		stop()
 	}, nil

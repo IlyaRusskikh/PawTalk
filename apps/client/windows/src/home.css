@@ -139,6 +139,16 @@
 .friends-outgoing-actions { display: flex; align-items: center; justify-self: end; }
 .friends-attachment-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .friends-attachment-preview { display: block; max-inline-size: 100%; max-block-size: min(45vh, 360px); object-fit: contain; }
+.friends-interactive-card { min-width: 0; max-inline-size: min(100%, 500px); }
+.friends-interactive-card.chat-checklist { border: 1px solid var(--line); border-radius: var(--ui-radius); padding: 12px; }
+.friends-interactive-card .poll-answer { cursor: default; text-align: start; }
+.friends-interactive-list { list-style: none; margin: 0; padding: 0; }
+.friends-interactive-card.chat-checklist .friends-interactive-list { display: grid; gap: 8px; }
+.friends-interactive-label, .friends-interactive-status { color: var(--muted); font-size: 12px; }
+.friends-interactive-card .friends-interactive-status { margin: 0 0 8px; }
+.friends-interactive-card p, .friends-interactive-card strong { overflow-wrap: anywhere; }
+.friends-checklist-alternative { display: block; }
+.friends-interactive-card .checklist-item input:indeterminate::after { content: ''; width: 8px; border-top: 2px solid var(--text); }
 .friends-delivery-indicator { justify-self: end; color: var(--muted); }
 .friends-delivery-meta { overflow-wrap: anywhere; color: var(--muted); }
 .friends-delivery-steps { display: grid; gap: 4px; list-style: none; padding: 0; }

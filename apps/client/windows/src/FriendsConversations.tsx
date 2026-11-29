@@ -7,6 +7,7 @@ import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
+import { FriendsInteractiveCard } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
@@ -1423,7 +1424,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {fileStatus === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
                 {fileStatus === 'saved' && <p role="status">{t('Файл сохранён.')}</p>}
                 {fileStatus === 'failed' && <p role="alert" className="text-error">{t('Не удалось сохранить файл.')}</p>}
-              </div> : <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>;
+              </div> : item.interactive ? <FriendsInteractiveCard title={item.text} snapshot={item.interactive}/> :
+                <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {quote}

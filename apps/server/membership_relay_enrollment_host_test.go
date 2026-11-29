@@ -17,7 +17,22 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *testing.T) {
+type protectedRelayEnrollmentTestFixture struct {
+	runtime              *protectedRuntime
+	gate                 *relayAuthorityGate
+	host                 *standaloneConsentFixtureHost
+	communityKey         testMemberSigner
+	member               protectedSessionReceipt
+	scope                relaypolicy.FriendCodeScope
+	initial              relayHostAuthorityHead
+	clock                time.Time
+	advance              time.Duration
+	transitions          int
+	openCommunitySession func() protectedSessionReceipt
+}
+
+func newProtectedRelayEnrollmentTestFixture(t *testing.T) *protectedRelayEnrollmentTestFixture {
+	t.Helper()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "standalone.sqlite")
 	if err := initializeProtectedStandalone(path); err != nil {
@@ -27,7 +42,7 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	store := &membershipStore{db: db, now: time.Now}
 	communityKey := newTestMemberSigner(1)
 	_, fingerprint, err := roomCertificate(nil)
@@ -60,8 +75,9 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	store.protectedBinding = ready.Binding
 	runtime := &protectedRuntime{store: store, serverID: ready.ServerID, cutoverDigest: ready.CutoverDigest,
 		anchorDigest: ready.AnchorDigest, challenges: make(map[string]int64)}
-	clock := runtime.store.now().Truncate(time.Millisecond)
-	runtime.store.now = func() time.Time { return clock }
+	fixture := &protectedRelayEnrollmentTestFixture{runtime: runtime, communityKey: communityKey,
+		clock: runtime.store.now().Truncate(time.Millisecond), advance: time.Millisecond}
+	runtime.store.now = func() time.Time { return fixture.clock }
 	openCommunitySession := func() protectedSessionReceipt {
 		t.Helper()
 		challenge, err := runtime.issueSessionChallenge()
@@ -85,8 +101,8 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	member := openCommunitySession()
 	binding, _, secret, _ := relayHostObservationFixture()
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-	fixture := &relaySessionTestFixture{store: runtime.store, scope: scope}
-	tx := fixture.tx(t)
+	base := &relaySessionTestFixture{store: runtime.store, scope: scope}
+	tx := base.tx(t)
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		_ = tx.Rollback()
 		t.Fatal(err)
@@ -95,9 +111,9 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 		t.Fatal(err)
 	}
 	authority := startupRelayAuthority(runtime.store, binding)
-	initial := testRelayAuthorityGenesis(t, fixture, authority)
+	initial := testRelayAuthorityGenesis(t, base, authority)
 	host := &standaloneConsentFixtureHost{t: t, secret: secret, confirmed: initial}
-	clockSource := func() time.Time { return clock }
+	clockSource := func() time.Time { return fixture.clock }
 	sessions, err := newManagedRelaySessionRuntime(runtime.store, binding,
 		relaySessionLimits{MaxPending: 2, MaxActive: 2, ChallengeTTL: time.Second, SessionTTL: 10 * time.Second}, clockSource,
 		func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
@@ -106,25 +122,33 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sessions.stop()
-	transitions := 0
-	advance := time.Millisecond
+	t.Cleanup(sessions.stop)
 	gate := &relayAuthorityGate{authority: authority, runtime: sessions, project: binding.Project, secret: secret,
 		clock: clockSource, observe: host.observe,
 		transition: func(ctx context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
 			reply, err := host.transition(ctx, request)
 			if err == nil {
-				transitions++
-				if request.Action == relayHostPrepare {
-					clock = clock.Add(advance)
+				fixture.transitions++
+				if request.Action == relayHostPrepare && fixture.advance != 0 {
+					fixture.clock = fixture.clock.Add(fixture.advance)
 				}
 			}
 			return reply, err
 		},
 	}
+	fixture.gate, fixture.host, fixture.member, fixture.scope, fixture.initial = gate, host, member, scope, initial
+	fixture.openCommunitySession = openCommunitySession
+	return fixture
+}
+
+func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *testing.T) {
+	ctx := t.Context()
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	runtime, gate, host := fixture.runtime, fixture.gate, fixture.host
+	communityKey, member, scope := fixture.communityKey, fixture.member, fixture.scope
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
 	friends := newTestMemberSigner(65)
-	genesis := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, clock)
+	genesis := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, fixture.clock)
 	first := verifiedTestRelayRoster(t, genesis)
 	makeIntent := func(proof relayRosterProof, nonce string) relayEnrollmentIntent {
 		t.Helper()
@@ -133,7 +157,7 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 			CommunityProfileID: member.ProfileID, CommunityDeviceID: member.DeviceID, CommunitySessionID: member.SessionID,
 			RelayAudience: scope.RelayID, RelayGeneration: scope.GenerationID, FriendsProfileID: pinned.profileID,
 			FriendsDeviceID: proof.Approval.WriterDevice, FriendsRosterHead: pinned.head, Nonce: strings.Repeat(nonce, 64),
-			ExpiresAt: clock.Add(time.Minute).UnixMilli(), GrantExpiresAt: clock.Add(time.Hour).UnixMilli()}
+			ExpiresAt: fixture.clock.Add(time.Minute).UnixMilli(), GrantExpiresAt: fixture.clock.Add(time.Hour).UnixMilli()}
 	}
 	enroll := func(intent, issuedIntent relayEnrollmentIntent, token string, proof relayRosterProof, friendsKey ed25519.PrivateKey) (relayProtectedEnrollmentGrant, error) {
 		t.Helper()
@@ -167,48 +191,48 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	wrongRelay := intent
 	wrongRelay.RelayGeneration = strings.Repeat("7", 64)
 	deny(wrongRelay, wrongRelay, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
-	otherSession := openCommunitySession()
+	otherSession := fixture.openCommunitySession()
 	deny(intent, intent, otherSession.Token, genesis, friends.device, errRelayEnrollmentDenied)
-	successor := signTestRelayRoster(t, friends.root, friends.device, first, clock)
+	successor := signTestRelayRoster(t, friends.root, friends.device, first, fixture.clock)
 	newIntent := makeIntent(successor, "3")
 	deny(newIntent, newIntent, member.Token, successor, friends.device, errRelayEnrollmentDenied)
-	if transitions != 0 {
+	if fixture.transitions != 0 {
 		t.Fatal("denied enrollment reached Manager prepare")
 	}
 	grant, err := enroll(intent, intent, member.Token, genesis, friends.device)
-	if err != nil || grant.GrantID != "member-enrollment-"+intent.Nonce || grant.ExpiresAtMS != intent.GrantExpiresAt || grant.Reused || transitions != 2 {
-		t.Fatalf("accepted genesis enrollment: grant=%+v transitions=%d error=%v", grant, transitions, err)
+	if err != nil || grant.GrantID != "member-enrollment-"+intent.Nonce || grant.ExpiresAtMS != intent.GrantExpiresAt || grant.Reused || fixture.transitions != 2 {
+		t.Fatalf("accepted genesis enrollment: grant=%+v transitions=%d error=%v", grant, fixture.transitions, err)
 	}
 	if _, err := loadRelayRoster(ctx, runtime.store.db, scope, first.profileID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("grant admission published a roster outside the separate writer protocol: %v", err)
 	}
 	wantRecovered := grant
 	wantRecovered.Reused = true
-	if recovered, err := enroll(intent, intent, member.Token, genesis, friends.device); recovered != wantRecovered || err != nil || transitions != 2 {
+	if recovered, err := enroll(intent, intent, member.Token, genesis, friends.device); recovered != wantRecovered || err != nil || fixture.transitions != 2 {
 		t.Fatalf("exact retry did not recover the committed grant: %+v, %v", recovered, err)
 	}
-	clock = time.UnixMilli(intent.ExpiresAt)
+	fixture.clock = time.UnixMilli(intent.ExpiresAt)
 	deny(intent, intent, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
 	fresh := makeIntent(genesis, "9")
 	fresh.CommunitySessionID = otherSession.SessionID
-	if recovered, err := enroll(fresh, fresh, otherSession.Token, genesis, friends.device); recovered != wantRecovered || err != nil || transitions != 2 {
+	if recovered, err := enroll(fresh, fresh, otherSession.Token, genesis, friends.device); recovered != wantRecovered || err != nil || fixture.transitions != 2 {
 		t.Fatalf("fresh intent after lost response issued a new grant or lost the existing one: %+v, %v", recovered, err)
 	}
 	shorter := makeIntent(genesis, "d")
-	shorter.GrantExpiresAt = clock.Add(time.Minute).UnixMilli()
+	shorter.GrantExpiresAt = fixture.clock.Add(time.Minute).UnixMilli()
 	deny(shorter, shorter, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
 	otherFriends := newTestMemberSigner(66)
-	otherProof := signTestRelayRoster(t, otherFriends.root, otherFriends.device, verifiedRelayRoster{}, clock)
+	otherProof := signTestRelayRoster(t, otherFriends.root, otherFriends.device, verifiedRelayRoster{}, fixture.clock)
 	otherIntent := makeIntent(otherProof, "4")
 	deny(otherIntent, otherIntent, member.Token, otherProof, otherFriends.device, relaypolicy.ErrCommunityProfileBound)
 	confirmed := host.confirmed
-	host.confirmed = initial
+	host.confirmed = fixture.initial
 	deny(fresh, fresh, otherSession.Token, genesis, friends.device, errRelayHostObservationDenied)
 	host.confirmed = confirmed
 	observe := func(proof relayRosterProof, operation string, want relayRosterDecision) {
 		t.Helper()
 		_, err := gate.change(ctx, strings.Repeat(operation, 64), func(ctx context.Context, tx *sql.Tx) error {
-			decision, err := observeRelayRoster(ctx, tx, scope, first.profileID, clock, 15*time.Minute, 4, proof,
+			decision, err := observeRelayRoster(ctx, tx, scope, first.profileID, fixture.clock, 15*time.Minute, 4, proof,
 				func(ctx context.Context, query membershipIdentityQuery, _ relaypolicy.FriendCodeScope, profile string, at time.Time) error {
 					_, err := relaypolicy.ActiveGrantExpiry(ctx, query, at.UnixMilli(), profile, grant.GrantID)
 					return err
@@ -242,17 +266,17 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	}); !errors.Is(err, errRelayEnrollmentDenied) {
 		t.Fatalf("older signed genesis was admitted with surviving history and a missing current head: %v", err)
 	}
-	revokedAt := clock
+	revokedAt := fixture.clock
 	if _, err := gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
 		return relaypolicy.Revoke(ctx, tx, revokedAt, relaypolicy.Revocation{GrantID: grant.GrantID})
 	}); err != nil {
 		t.Fatal(err)
 	}
 	late := makeIntent(successor, "8")
-	late.ExpiresAt = clock.Add(time.Second).UnixMilli()
-	advance = time.Second
+	late.ExpiresAt = fixture.clock.Add(time.Second).UnixMilli()
+	fixture.advance = time.Second
 	deny(late, late, member.Token, successor, friends.device, errRelayEnrollmentDenied)
-	if !sessions.authorityUncertain {
+	if !gate.runtime.authorityUncertain {
 		t.Fatal("failed commit after durable Manager preparation did not close Relay")
 	}
 	var records int

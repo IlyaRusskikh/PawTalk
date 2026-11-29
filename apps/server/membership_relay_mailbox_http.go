@@ -25,6 +25,7 @@ const (
 
 type relayMailboxHTTPHandler struct {
 	mailbox       relayDeviceMailbox
+	enrollment    *relayEnrollmentHTTPPolicy
 	slots         chan struct{}
 	transferSlots chan struct{}
 	inboxCursors  relayInboxCursors[relaypolicy.DeviceEnvelopeKey]

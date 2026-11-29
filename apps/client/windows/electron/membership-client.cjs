@@ -7,6 +7,10 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { serverURL, invitation } = require('./address.cjs');
 const { readBoundedResponse, readProtectedProofResponse } = require('./protected-proof-response.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
+const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
+const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
 const { ProtectedPolicyCheckpoint, runtimePolicyPreviewFrame, verifyPolicyTextProjection, protectedPolicySignatureFrame,
   validateScopedChannelOrderPreview } =
@@ -79,6 +83,11 @@ const cryptoV2 = require('../../../../shared/server-crypto.mjs');
 const {inspectImage}=require('../../../../shared/image.mjs');
 const seedHeader = Buffer.from('302e020100300506032b657004220420', 'hex');
 const hexID = (value, size) => typeof value === 'string' && new RegExp(`^[a-f0-9]{${size}}$`).test(value);
+const relayEnrollmentFields = ['relayAudience', 'relayGeneration', 'friendsProfileId', 'friendsDeviceId', 'friendsRosterHead'];
+const exactRelayFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const relayTime = value => Number.isSafeInteger(value) && value > 0;
+const relayID = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const hash = value => createHash('sha256').update(value).digest('hex');
 
 async function readHistoryBatches(items, read) {
@@ -311,6 +320,7 @@ class MembershipClient {
   #roleRosterPreviews = new WeakMap();
   #protectedRateLimits = new Map();
   #relayEnrollmentSessions = new WeakMap();
+  #relayEnrollmentIntents = new WeakMap();
   constructor({ credentials, fetcher, verify, trust, allowLoopback = false, protectedOnly = false, diagnostics }) {
     this.credentials = credentials; this.fetcher = fetcher; this.verify = verify; this.trust = trust;
     this.allowLoopback = allowLoopback; this.connections = new Map(); this.pendingIdentity = undefined;
@@ -428,7 +438,7 @@ class MembershipClient {
   #measure(stage, operation) {
     return this.diagnostics ? this.diagnostics.stage(stage, operation) : operation();
   }
-  async #fetchJSON(base, path, { method = 'GET', body, headers = {}, fingerprint, proofResponse } = {}) {
+  async #fetchJSON(base, path, { method = 'GET', body, headers = {}, fingerprint, proofResponse, operationSignal } = {}) {
     if (!path.startsWith('/api/') || path.includes('#') || path.includes('\\')) throw failure('INVALID_API_PATH');
     const protectedRequest = path.startsWith('/api/v3/');
     const authorization = headers.Authorization;
@@ -441,7 +451,8 @@ class MembershipClient {
       this.#protectedRateLimits.delete(rateKey);
     }
     const attachmentBlock = path.startsWith('/api/v3/history/live-attachments/');
-    const signal = AbortSignal.timeout(path.includes('/attachments/') ? 120000 : 10000);
+    const deadline = AbortSignal.timeout(path.includes('/attachments/') ? 120000 : 10000);
+    const signal = operationSignal ? AbortSignal.any([deadline, operationSignal]) : deadline;
     const request = extraHeaders => this.fetcher(base + path, {
       method, redirect: 'error', signal, pawtalkTLSFingerprint: fingerprint,
       headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers, ...extraHeaders }, body,
@@ -449,7 +460,9 @@ class MembershipClient {
     const { response, result: proof } = proofResponse ? await readProtectedProofResponse(request, proofResponse === 'claim') :
       { response: await request() };
     if (proof !== undefined) return proof;
-    const data = await readBoundedResponse(response, (attachmentBlock ? 2 : path.includes('/attachments/') ? 70 : 16) * 1024 * 1024);
+    const enrollment = path === '/api/v3/relay/enrollment/prepare' || path === '/api/v3/relay/enrollment/commit';
+    const data = await readBoundedResponse(response, enrollment ? 4096 : (attachmentBlock ? 2 : path.includes('/attachments/') ? 70 : 16) * 1024 * 1024);
+    if (enrollment && response.ok && response.status !== 200) throw failure('INVALID_API_RESPONSE');
     let result;
     try { result = JSON.parse(data.toString('utf8')); }
     catch { throw Object.assign(failure('INVALID_API_RESPONSE'), { status: response.status }); }
@@ -930,6 +943,114 @@ class MembershipClient {
   async openProtectedRuntimeSession(serverId, cutoverDigest) {
     if (!hexID(serverId, 32) || !hexID(cutoverDigest, 64)) throw failure('INVALID_PROTECTED_CUTOVER');
     return this.#openRuntimeSession(serverId, cutoverDigest, await this.pinnedMembershipTransport(serverId));
+  }
+
+  #enrollmentConnection(connection, route, nowMs) {
+    const authenticated = this.#relayEnrollmentSessions.get(connection);
+    if (!authenticated || !relayTime(nowMs) || nowMs >= authenticated.expiresAt || connection.pendingInvite ||
+        !Object.entries(authenticated).every(([field, value]) => connection[field] === value) ||
+        !exactRelayFields(route, ['origin', 'relayId', 'generationId', 'tlsFingerprint']) ||
+        ![route.relayId, route.generationId, route.tlsFingerprint].every(relayID) || route.origin !== authenticated.base ||
+        route.tlsFingerprint !== authenticated.fingerprint) return null;
+    try {
+      return parseAutomaticRelayOrigin(route.origin).origin === route.origin ? authenticated : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async #sendRelayEnrollment({ connection, route, authenticated, operation, body, requireCurrent, withSend, clock, signal }) {
+    let response;
+    let open = true;
+    try {
+      await withSend(() => {
+        if (!open || response) throw failure('INVALID_RELAY_ENROLLMENT_HANDOFF');
+        signal?.throwIfAborted();
+        if (requireCurrent() !== true || this.#enrollmentConnection(connection, route, clock()) !== authenticated) return;
+        response = this.fetchJSON(authenticated.base, '/api/v3/relay/enrollment/' + operation, {
+          method: 'POST', body, fingerprint: authenticated.fingerprint, operationSignal: signal,
+          headers: { Authorization: 'Bearer ' + authenticated.token },
+        });
+        response.catch(() => {});
+      });
+    } catch (error) {
+      open = false;
+      if (response) await response.catch(() => {});
+      throw error;
+    } finally {
+      open = false;
+    }
+    if (!response) return null;
+    const reply = await response;
+    signal?.throwIfAborted();
+    return requireCurrent() === true && this.#enrollmentConnection(connection, route, clock()) === authenticated ? { reply } : null;
+  }
+
+  async prepareFriendsRelayEnrollment({ connection, route, request, maxIntentMs, maxGrantMs,
+    requireCurrent, withSend, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    if (typeof requireCurrent !== 'function' || typeof withSend !== 'function' || requireCurrent() !== true ||
+        ![maxIntentMs, maxGrantMs].every(relayTime) || !exactRelayFields(request, relayEnrollmentFields) ||
+        !relayEnrollmentFields.every(field => relayID(request[field]))) return null;
+    const at = clock();
+    const authenticated = this.#enrollmentConnection(connection, route, at);
+    if (!authenticated || request.relayAudience !== route.relayId || request.relayGeneration !== route.generationId) return null;
+    const routeSnapshot = Object.freeze({ ...route });
+    const scope = Object.fromEntries(relayEnrollmentFields.map(field => [field, request[field]]));
+    const expected = Object.freeze({ communityApi: 3, serverId: authenticated.serverId, cutoverDigest: authenticated.cutoverDigest,
+      communityProfileId: authenticated.profileId, communityDeviceId: authenticated.deviceId,
+      communitySessionId: authenticated.sessionId, ...scope });
+    const live = () => {
+      const time = clock();
+      return relayTime(time) && time >= at && requireCurrent() === true;
+    };
+    const received = await this.#sendRelayEnrollment({ connection, route: routeSnapshot, authenticated, operation: 'prepare',
+      body: JSON.stringify(scope), requireCurrent: live, withSend, clock, signal });
+    if (!received) return null;
+    const { reply } = received;
+    const nowMs = clock();
+    if (!relayTime(nowMs) || nowMs < at || requireCurrent() !== true) return null;
+    const prepared = exactRelayFields(reply, ['intent']) && prepareCommunityRelayEnrollment({
+      expected, intent: reply.intent, nowMs, maxIntentMs, maxGrantMs,
+    });
+    if (!prepared || prepared.intent.expiresAt > authenticated.expiresAt) throw failure('INVALID_API_RESPONSE');
+    this.#relayEnrollmentIntents.set(prepared.intent, { authenticated, expected });
+    return prepared.intent;
+  }
+
+  async commitFriendsRelayEnrollment({ connection, route, intent, communitySignature, friendsSignature, roster,
+    maxIntentMs, maxGrantMs, requireCurrent, withSend, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    if (typeof requireCurrent !== 'function' || typeof withSend !== 'function' || requireCurrent() !== true ||
+        ![communitySignature, friendsSignature].every(signature => typeof signature === 'string' && signature.length === 86 &&
+          Buffer.from(signature, 'base64url').toString('base64url') === signature)) return null;
+    const at = clock();
+    const issued = this.#relayEnrollmentIntents.get(intent);
+    const authenticated = this.#enrollmentConnection(connection, route, at);
+    if (!issued || !authenticated || issued.authenticated !== authenticated || intent.relayAudience !== route.relayId ||
+        intent.relayGeneration !== route.generationId) return null;
+    const prepared = prepareCommunityRelayEnrollment({ expected: issued.expected, intent, nowMs: at, maxIntentMs, maxGrantMs });
+    const proof = rosterPublicationWire(roster);
+    const active = proof && readSignedRosterDevice({ pinnedRoot: proof.root, proof, deviceId: intent.friendsDeviceId, nowMs: at });
+    if (!prepared || !active || active.rosterHead !== intent.friendsRosterHead ||
+        friendsProfileIdForRoot(proof.root) !== intent.friendsProfileId) return null;
+    const live = () => {
+      const time = clock();
+      return requireCurrent() === true && relayTime(time) && time >= at && time < intent.expiresAt && time < active.expiresAtMs;
+    };
+    const received = await this.#sendRelayEnrollment({ connection, route: Object.freeze({ ...route }), authenticated, operation: 'commit',
+      body: JSON.stringify({ intent: prepared.intent, communitySignature, friendsSignature, roster: proof }),
+      requireCurrent: live, withSend, clock, signal });
+    if (!received || !live()) return null;
+    const { reply } = received;
+    const nowMs = clock();
+    if (!relayTime(nowMs) || nowMs < at || nowMs >= intent.expiresAt || nowMs >= active.expiresAtMs) return null;
+    if (!exactRelayFields(reply, ['grantId', 'expiresAtMs', 'reused']) || !validRelayPublicationGrant(reply.grantId) ||
+        !relayTime(reply.expiresAtMs) || reply.expiresAtMs <= nowMs || typeof reply.reused !== 'boolean' ||
+        (reply.reused ? reply.expiresAtMs > intent.grantExpiresAt : reply.expiresAtMs !== intent.grantExpiresAt)) {
+      throw failure('INVALID_API_RESPONSE');
+    }
+    return Object.freeze({ grantId: reply.grantId, expiresAtMs: reply.expiresAtMs, reused: reply.reused });
   }
 
   async signFriendsRelayEnrollment({ connection, expected, intent, maxIntentMs, maxGrantMs,

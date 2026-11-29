@@ -2344,6 +2344,59 @@ async function run() {
   check(blobUrls === 0, 'A protected preview used Chromium Blob storage');
   URL.createObjectURL = originalCreateObjectURL;
 
+  const literalTitle = 'When? **Literal title**';
+  const literalOption = '[Tuesday](https://private-options.invalid/tuesday)';
+  const checklistLabel = '<img src="https://private-list.invalid/mixed">';
+  const pollOptions = [{ id:'opaque-choice-a', label:literalOption }, { id:'opaque-choice-b', label:'Thursday' }];
+  const interactiveRow = (name, text, interactive, metadata = {}) => ({
+    messageId:name.repeat(64), sequence:5, text, interactive, ...metadata,
+  });
+  const hiddenPoll = interactiveRow('a', literalTitle, { kind:'poll', status:'open', options:pollOptions,
+    own:{ status:'choice', choiceId:'opaque-choice-a' }, partial:true });
+  const closedPoll = interactiveRow('b', 'Closed root', { kind:'poll', status:'closed', options:pollOptions,
+    own:{ status:'conflict' }, tally:{ options:[{ choiceId:'opaque-choice-a', votes:0 }, { choiceId:'opaque-choice-b', votes:1 }],
+      votingProfiles:1, conflictingProfiles:1 } }, { direction:'outgoing', sequence:null, deliveryStatus:'queued', sentAtMs:Date.now() });
+  const cutoff = interactiveRow('c', 'Closure awaiting dependencies', { kind:'poll', status:'closing-pending' });
+  const fork = interactiveRow('d', 'Checklist with conflicting history', { kind:'checklist', status:'history-conflict' });
+  const checklist = interactiveRow('e', 'Private checklist title', { kind:'checklist', status:'ready', partial:true, items:[
+    { id:'locally-displayed-item-1', label:{ status:'value', text:'Packed' }, mark:'checked' },
+    { id:'locally-displayed-item-2', label:{ status:'conflict', texts:[checklistLabel, 'Alternate label'] }, mark:'conflict' },
+  ] });
+  const budget = interactiveRow('f', 'Local limit reached', { kind:'checklist', status:'capacity-incomplete' });
+  const regular = history('1', '**Ordinary Markdown still works**').items[0];
+  const displayCard = row => [...(messages()?.querySelectorAll('li') ?? [])]
+    .find(item => item.id.endsWith(':' + row.messageId))?.querySelector('.friends-interactive-card');
+  await enterFriends([{ peerId }]);
+  const interactiveOpen = opens.length;
+  await click(peerId);
+  (await request(opens, interactiveOpen, [peerId, null])).resolve({ ...queuePage, outgoingHistory:true,
+    items:[closedPoll, hiddenPoll, cutoff, fork, checklist, budget, fileItem, regular] });
+  await until(() => displayCard(hiddenPoll) && displayCard(checklist) && displayCard(budget), 'Protected interactive rows did not render');
+  const hiddenCard = displayCard(hiddenPoll);
+  check(hiddenCard.querySelector('.poll-question').textContent === literalTitle &&
+    hiddenCard.querySelector('.poll-answer-label').textContent === literalOption &&
+    hiddenCard.querySelector('[aria-label="Ваш голос"]') && hiddenCard.textContent.includes('Часть событий ещё не получена.') &&
+    !hiddenCard.querySelector('button, a, img, .poll-count, .poll-progress, .poll-footer'),
+    'An open private poll changed literal text, revealed hidden results, or offered an unimplemented action');
+  const closedCard = displayCard(closedPoll);
+  check(closedCard.textContent.includes('Ваши голоса с разных устройств расходятся.') &&
+    closedCard.textContent.includes('Участников с конфликтом голосов: 1') &&
+    closedCard.querySelector('.poll-answer.winner .poll-count')?.textContent === '1 · 100%' &&
+    closedCard.closest('li').querySelector('[aria-label="В очереди"]'), 'Closed poll lost its verified tally, conflict or row delivery status');
+  check(displayCard(cutoff).querySelector('[role="status"]')?.textContent.includes('Не хватает событий для итога') &&
+    !displayCard(cutoff).querySelector('.poll-count') && displayCard(fork).textContent.includes('противоречивые события') &&
+    displayCard(budget).textContent.includes('лимит хранения'), 'Pending, conflicted and incomplete objects lost explicit status');
+  const list = displayCard(checklist);
+  const checks = [...list.querySelectorAll('input[type="checkbox"]')];
+  check(checks.length === 2 && checks[0].checked && checks[0].disabled && checks[1].indeterminate && checks[1].disabled &&
+    list.textContent.includes(checklistLabel) && list.textContent.includes('Названия пункта расходятся.') &&
+    list.textContent.includes('Отметки пункта расходятся.') && !list.querySelector('a, img') &&
+    messages().querySelector('.member-message-text strong')?.textContent === 'Ordinary Markdown still works' &&
+    attachmentRow(fileItem)?.querySelector('.friends-attachment bdi').textContent === fileName,
+    'Checklist states, literal labels, or existing text and attachment rendering changed');
+  for (const clear of listeners) clear();
+  await until(() => !profile()?.querySelector('.friends-interactive-card'), 'Lock left protected interactive content visible');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

@@ -12,6 +12,7 @@ const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-st
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { publishCurrentFriendsRoster } = require('../electron/friends-native-roster-publication.cjs');
+const { assertRelayTLSPin } = require('../electron/dm-relay-connection.cjs');
 
 // Real disk CredentialStore with an isolated fixture protector; no Electron
 // or platform credential provider is assumed when the Go test invokes Node.
@@ -29,6 +30,48 @@ function fixtureProtector(key) {
       decipher.setAuthTag(bytes.subarray(12, 28));
       return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8');
     },
+  };
+}
+
+// Single-row protected fixture adapter. The isolated test protector keeps
+// the grant record encrypted across Node process restarts.
+function fixtureAdmissionStorage(credentials) {
+  return { async transaction(work) {
+    const writes = new Map();
+    const keyFor = (space, id) => 'fixture:' + space + ':' + id;
+    const result = await work({
+      async getState(space, id) {
+        const key = keyFor(space, id);
+        const encoded = writes.get(key) ?? await credentials.load(key, { required: true });
+        return encoded === null ? null : Buffer.from(encoded, 'base64');
+      },
+      async putState(space, id, value) { writes.set(keyFor(space, id), value.toString('base64')); },
+    });
+    for (const [key, value] of writes) await credentials.save(key, value);
+    return result;
+  } };
+}
+
+function fixtureTLS({ origin: dialOrigin, certPem }, approvedOrigin, pin, { pinOnly = false } = {}) {
+  const endpoint = new URL(dialOrigin);
+  return async function openTLS(origin, fingerprint, { signal }) {
+    assert.equal(origin, approvedOrigin);
+    assert.equal(fingerprint, pin);
+    const socket = connect({
+      host: endpoint.hostname, port: Number(endpoint.port), ca: certPem, rejectUnauthorized: !pinOnly,
+      minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ALPNProtocols: ['http/1.1'], signal,
+    });
+    try {
+      await once(socket, 'secureConnect', { signal });
+      if (!pinOnly) assert.equal(socket.authorized, true);
+      assertRelayTLSPin(socket, pin);
+      assert.equal(socket.getProtocol(), 'TLSv1.3');
+      assert.equal(socket.alpnProtocol, 'http/1.1');
+      return { socket, origin };
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
   };
 }
 
@@ -53,45 +96,12 @@ async function main() {
       return;
     }
 
-    const endpoint = new URL(input.origin);
     const approvedOrigin = 'https://relay.pawtalk.net';
     const signal = AbortSignal.timeout(8000);
-    async function openTLS(origin, fingerprint, { signal }) {
-      assert.equal(origin, approvedOrigin);
-      assert.equal(fingerprint, input.expected.fingerprint);
-      const socket = connect({
-        host: endpoint.hostname, port: Number(endpoint.port), ca: input.certPem, rejectUnauthorized: true,
-        minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ALPNProtocols: ['http/1.1'], signal,
-      });
-      try {
-        await once(socket, 'secureConnect', { signal });
-        assert.equal(socket.authorized, true);
-        assert.equal(socket.getProtocol(), 'TLSv1.3');
-        assert.equal(socket.alpnProtocol, 'http/1.1');
-        return { socket, origin };
-      } catch (error) {
-        socket.destroy();
-        throw error;
-      }
-    }
+    const openTLS = fixtureTLS(input, approvedOrigin, input.expected.fingerprint);
     const { profileId, relayId, generationId, fingerprint, deviceId, rosterHead } = input.expected;
     const route = { origin: approvedOrigin, relayId, generationId, tlsFingerprint: fingerprint };
-    // Single-row protected fixture adapter. The isolated test protector keeps
-    // the grant record encrypted across Node process restarts.
-    const storage = { async transaction(work) {
-      const writes = new Map();
-      const keyFor = (space, id) => 'fixture:' + space + ':' + id;
-      const result = await work({
-        async getState(space, id) {
-          const key = keyFor(space, id);
-          const encoded = writes.get(key) ?? await credentials.load(key, { required: true });
-          return encoded === null ? null : Buffer.from(encoded, 'base64');
-        },
-        async putState(space, id, value) { writes.set(keyFor(space, id), value.toString('base64')); },
-      });
-      for (const [key, value] of writes) await credentials.save(key, value);
-      return result;
-    } };
+    const storage = fixtureAdmissionStorage(credentials);
     const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
     const result = { origin: approvedOrigin, relayId, generationId, fingerprint, grantId: input.grantId,
       profileId, deviceId, expiresAtMs: input.grantExpiresAtMs };
@@ -128,7 +138,9 @@ async function main() {
   }
 }
 
-main().catch(error => {
+if (require.main === module) main().catch(error => {
   console.error(error);
   process.exitCode = 1;
 });
+
+module.exports = { fixtureProtector, fixtureAdmissionStorage, fixtureTLS };

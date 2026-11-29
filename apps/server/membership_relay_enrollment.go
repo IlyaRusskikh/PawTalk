@@ -17,20 +17,20 @@ var errRelayEnrollmentDenied = errors.New("relay enrollment denied")
 // identities. It is an internal contract pending qualification of the Friends
 // device verifier and of the public challenge exchange.
 type relayEnrollmentIntent struct {
-	CommunityAPI       int
-	ServerID           string
-	CutoverDigest      string
-	CommunityProfileID string
-	CommunityDeviceID  string
-	CommunitySessionID string
-	RelayAudience      string
-	RelayGeneration    string
-	FriendsProfileID   string
-	FriendsDeviceID    string
-	FriendsRosterHead  string
-	Nonce              string
-	ExpiresAt          int64
-	GrantExpiresAt     int64
+	CommunityAPI       int    `json:"communityApi"`
+	ServerID           string `json:"serverId"`
+	CutoverDigest      string `json:"cutoverDigest"`
+	CommunityProfileID string `json:"communityProfileId"`
+	CommunityDeviceID  string `json:"communityDeviceId"`
+	CommunitySessionID string `json:"communitySessionId"`
+	RelayAudience      string `json:"relayAudience"`
+	RelayGeneration    string `json:"relayGeneration"`
+	FriendsProfileID   string `json:"friendsProfileId"`
+	FriendsDeviceID    string `json:"friendsDeviceId"`
+	FriendsRosterHead  string `json:"friendsRosterHead"`
+	Nonce              string `json:"nonce"`
+	ExpiresAt          int64  `json:"expiresAt"`
+	GrantExpiresAt     int64  `json:"grantExpiresAt"`
 }
 
 func (intent relayEnrollmentIntent) frame() ([]byte, error) {

@@ -18,21 +18,24 @@ type FriendsAttachmentPreviewResult = {
 } | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };
+type FriendsHistoryContent = {
+  text: string;
+  attachment?: FriendsAttachment;
+  interactive?: import('./FriendsInteractiveCard').FriendsInteractiveSnapshot;
+};
 type FriendsOutgoingMessage = {
   messageId: string;
-  text: string;
   sequence: null;
   direction: 'outgoing';
   sentAtMs: number;
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
-  attachment?: FriendsAttachment;
   replyTo?: FriendsReplyPreview;
-};
+} & FriendsHistoryContent;
 type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus'> & { deliveryStatus?: never };
 type FriendsHistoryPage = {
   status: 'ready';
-  items: ({ messageId: string; text: string; sequence: number | null; bookmarked?: true; direction?: never;
-    replyTo?: FriendsReplyPreview; attachment?: FriendsAttachment }
+  items: (({ messageId: string; sequence: number | null; bookmarked?: true; direction?: never;
+    replyTo?: FriendsReplyPreview } & FriendsHistoryContent)
     | FriendsOutgoingMessage | FriendsArchivedOutgoingMessage)[];
   nextCursor: string | null;
   outgoingHistory?: true;

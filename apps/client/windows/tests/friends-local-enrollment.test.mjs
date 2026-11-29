@@ -7,12 +7,18 @@ import deviceModule from '../electron/friends-device-identity.cjs';
 import readerModule from '../electron/dm-roster-reader.cjs';
 import storeModule from '../electron/dm-roster-checkpoint-store.cjs';
 import membershipModule from '../electron/membership-client.cjs';
+import admissionsModule from '../electron/friends-relay-admissions.cjs';
+import enrollmentModule from '../electron/friends-native-enrollment.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
 
 const { FriendsIdentity } = identityModule;
 const { FriendsDeviceIdentity } = deviceModule;
 const { DMRosterReader } = readerModule;
 const { DMRosterCheckpointStore } = storeModule;
 const { MembershipClient } = membershipModule;
+const { FriendsRelayAdmissions } = admissionsModule;
+const { enrollCurrentFriendsDevice } = enrollmentModule;
+const { DMTransactionalState } = transactional;
 const rootSlot = 'pawtalk:friends:root:v1';
 const now = 1_800_000_000_000;
 
@@ -83,11 +89,41 @@ test('lost foreground or invalid lifetime cannot bootstrap an otherwise fresh pr
   assert.equal(JSON.parse(initial.records.get(rootSlot)).genesis, null);
 });
 
-async function enrollmentFixture() {
+async function enrollmentFixture(onEnrollment) {
   const local = open();
   const { profileId } = await local.identity.create();
   const { deviceId, rosterHead } = await local.initialize(profileId);
-  const membership = new MembershipClient({ credentials: local.credentials });
+  const base = 'https://community.pawtalk.net';
+  const fingerprint = '1'.repeat(64);
+  const binding = '2'.repeat(64);
+  const token = Buffer.alloc(32, 2).toString('base64url');
+  const visited = [];
+  const membership = new MembershipClient({ credentials: local.credentials, async fetcher(url, request) {
+    assert.ok(url.startsWith(base + '/api/v3/'));
+    assert.equal(request.pawtalkTLSFingerprint, fingerprint);
+    assert.equal(request.redirect, 'error');
+    const path = new URL(url).pathname;
+    if (path === '/api/v3/session/challenge') return Response.json({
+      serverId: expected.serverId, cutoverDigest: expected.cutoverDigest, binding, apiProtocolVersion: 3,
+      nonce: '3'.repeat(64), expiresAt: now + 5000,
+    });
+    if (path === '/api/v3/session/open') {
+      assert.equal(JSON.parse(request.body).deviceId, community.deviceId);
+      return Response.json({ token, profileId: community.profileId,
+        deviceId: community.deviceId, sessionId: expected.communitySessionId, expiresAt: now + 5000 });
+    }
+    assert.ok(['/api/v3/relay/enrollment/prepare', '/api/v3/relay/enrollment/commit'].includes(path));
+    assert.equal(request.method, 'POST');
+    assert.equal(request.headers.Authorization, 'Bearer ' + token);
+    assert.equal(request.signal.aborted, false);
+    const input = JSON.parse(request.body);
+    visited.push({ path, input });
+    const response = await onEnrollment?.({ path, input, intent, request });
+    if (response instanceof Response) return response;
+    return Response.json(response ?? (path.endsWith('/prepare') ? { intent } : {
+      grantId: 'fixture-admission', expiresAtMs: intent.grantExpiresAt, reused: false,
+    }));
+  } });
   const community = await membership.identity();
   const friends = await local.devices.get(profileId);
   const expected = {
@@ -97,26 +133,12 @@ async function enrollmentFixture() {
     friendsProfileId: profileId, friendsDeviceId: deviceId, friendsRosterHead: rosterHead,
   };
   const intent = { ...expected, nonce: 'f'.repeat(64), expiresAt: now + 1000, grantExpiresAt: now + 60_000 };
-  const base = 'https://community.pawtalk.net';
-  const fingerprint = '1'.repeat(64);
-  const binding = '2'.repeat(64);
   membership.pinnedMembershipTransport = async () => ({ base, fingerprint });
-  membership.fetchJSON = async (origin, path, request) => {
-    assert.equal(origin, base);
-    assert.equal(request.fingerprint, fingerprint);
-    if (path === '/api/v3/session/challenge') return {
-      serverId: expected.serverId, cutoverDigest: expected.cutoverDigest, binding, apiProtocolVersion: 3,
-      nonce: '3'.repeat(64), expiresAt: now + 5000,
-    };
-    assert.equal(path, '/api/v3/session/open');
-    assert.equal(JSON.parse(request.body).deviceId, community.deviceId);
-    return { token: Buffer.alloc(32, 2).toString('base64url'), profileId: community.profileId,
-      deviceId: community.deviceId, sessionId: expected.communitySessionId, expiresAt: now + 5000 };
-  };
   const connection = await membership.openProtectedRuntimeSession(expected.serverId, expected.cutoverDigest);
   const input = { expected, intent, maxIntentMs: 1000, maxGrantMs: 60_000,
     requireCurrent: () => true, clock: () => now };
-  return { ...local, membership, community, friends, expected, intent, connection, input };
+  const route = { origin: base, relayId: expected.relayAudience, generationId: expected.relayGeneration, tlsFingerprint: fingerprint };
+  return { ...local, membership, community, friends, expected, intent, connection, input, visited, route };
 }
 
 test('independent Community and Friends signers approve exactly the same existing Go enrollment transcript', async () => {
@@ -168,4 +190,129 @@ test('both enrollment signers reject changed scope, unapproved lifetimes and sup
   records.delete(identitySlot);
   assert.equal(await membership.signFriendsRelayEnrollment({ ...input, connection }), null);
   assert.equal(records.has(identitySlot), false);
+});
+
+function admissionFixture(t, profileId, clock = () => now) {
+  let committed = new Map();
+  let rows;
+  const storage = new DMTransactionalState({
+    begin() { rows = new Map(committed); },
+    commit() { committed = rows; },
+    rollback() { rows = undefined; },
+    get(key) { return rows.has(key) ? Buffer.from(rows.get(key)) : null; },
+    put(key, value) { rows.set(key, Buffer.from(value)); },
+    remove(key) { rows.delete(key); },
+    close() {},
+  }, profileId);
+  t.after(() => storage.close());
+  return new FriendsRelayAdmissions({ storage, profileId, clock });
+}
+
+function enrollmentScope(f) {
+  const { relayAudience, relayGeneration, friendsProfileId, friendsDeviceId, friendsRosterHead } = f.expected;
+  return { relayAudience, relayGeneration, friendsProfileId, friendsDeviceId, friendsRosterHead };
+}
+
+function enroll(f, admissions, overrides = {}) {
+  return enrollCurrentFriendsDevice({ membership: f.membership, connection: f.connection, identity: f.identity,
+    devices: f.devices, rosters: f.rosters, route: f.route, profileId: f.expected.friendsProfileId, admissions,
+    ...f.input, ...overrides });
+}
+
+test('two-phase enrollment sends the branded same-origin session and persists only the exact signed roster admission', async t => {
+  const f = await enrollmentFixture();
+  const { profileId, deviceId } = f.friends;
+  const admissions = admissionFixture(t, profileId);
+  const receipt = await enroll(f, admissions);
+  assert.deepEqual(receipt, { grantId: 'fixture-admission', expiresAtMs: f.intent.grantExpiresAt, reused: false });
+  assert.deepEqual(f.visited.map(request => request.path), ['/api/v3/relay/enrollment/prepare', '/api/v3/relay/enrollment/commit']);
+  assert.deepEqual(f.visited[0].input, enrollmentScope(f));
+  const payload = f.visited[1].input;
+  assert.deepEqual(Object.keys(payload), ['intent', 'communitySignature', 'friendsSignature', 'roster']);
+  assert.deepEqual(payload.intent, f.intent);
+  assert.equal(payload.roster.record.predecessor, '');
+  assert.equal(payload.roster.approval.writerDevice, deviceId);
+  assert.deepEqual(payload.roster.record.devices, [{ deviceId, deviceKey: f.friends.deviceKey }]);
+  const frame = signatureFrame('pawtalk-community-relay-enrollment-prototype-v1', ...Object.values(f.intent).map(String));
+  const confirm = (signature, key) => verify(null, frame,
+    createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: key }, format: 'jwk' }), Buffer.from(signature, 'base64url'));
+  assert.equal(confirm(payload.communitySignature, f.community.deviceKey), true);
+  assert.equal(confirm(payload.friendsSignature, f.friends.deviceKey), true);
+  assert.deepEqual(await admissions.read({ relayId: f.route.relayId, deviceId }), { revision: 1, retired: false, result: {
+    origin: f.route.origin, relayId: f.route.relayId, generationId: f.route.generationId, fingerprint: f.route.tlsFingerprint,
+    grantId: receipt.grantId, expiresAtMs: receipt.expiresAtMs, profileId, deviceId,
+  } });
+});
+
+test('enrollment transport never sends to a substituted session, pin or host and rejects a cloned intent', async t => {
+  const f = await enrollmentFixture();
+  const admissions = admissionFixture(t, f.friends.profileId);
+  for (const changed of [{ connection: { ...f.connection } }, { route: { ...f.route, tlsFingerprint: '7'.repeat(64) } },
+    { route: { ...f.route, origin: 'https://another.pawtalk.net' } }, { requireCurrent: () => false }]) {
+    assert.equal(await enroll(f, admissions, changed), null);
+  }
+  const shared = { ...f.input, connection: f.connection, route: f.route, withSend: callback => callback() };
+  assert.equal(await f.membership.prepareFriendsRelayEnrollment({ ...shared, request: { ...enrollmentScope(f), extra: true } }), null);
+  assert.deepEqual(f.visited, []);
+  const intent = await f.membership.prepareFriendsRelayEnrollment({ ...shared, request: enrollmentScope(f) });
+  const signature = Buffer.alloc(64, 6).toString('base64url');
+  assert.ok(intent);
+  assert.equal(await f.membership.commitFriendsRelayEnrollment({ ...shared, intent: { ...intent },
+    communitySignature: signature, friendsSignature: signature, roster: {} }), null);
+  assert.equal(f.visited.length, 1);
+});
+
+test('bounded enrollment replies reject faulty prepare, grant scope and expiry while allowing shorter reused grants', async t => {
+  for (const scenario of ['oversized', 'null', 'different-session', 'overlong-grant', 'new-shorter-grant',
+    'accepted-without-commit', 'expired-reuse', 'extra', 'reused']) {
+    await t.test(scenario, async subtest => {
+      const f = await enrollmentFixture(({ path, intent }) => {
+        if (path.endsWith('/prepare')) {
+          if (scenario === 'oversized') return new Response(' '.repeat(4097));
+          if (scenario === 'null') return Response.json(null);
+          if (scenario === 'different-session') return { intent: { ...intent, communitySessionId: '9'.repeat(32) } };
+          return { intent };
+        }
+        if (scenario === 'accepted-without-commit') return Response.json({ grantId: 'fixture-admission',
+          expiresAtMs: intent.grantExpiresAt, reused: false }, { status: 202 });
+        return { grantId: 'fixture-admission', reused: scenario === 'reused' || scenario === 'expired-reuse',
+          expiresAtMs: scenario === 'overlong-grant' ? intent.grantExpiresAt + 1 : scenario === 'expired-reuse' ? now : intent.grantExpiresAt - 1000,
+          ...(scenario === 'extra' && { rosterHead: intent.friendsRosterHead }) };
+      });
+      const admissions = admissionFixture(subtest, f.friends.profileId);
+      if (scenario === 'reused') {
+        assert.deepEqual(await enroll(f, admissions), { grantId: 'fixture-admission', reused: true, expiresAtMs: f.intent.grantExpiresAt - 1000 });
+      } else {
+        await assert.rejects(enroll(f, admissions), { code: scenario === 'oversized' ? 'RESPONSE_TOO_LARGE' : 'INVALID_API_RESPONSE' });
+        assert.equal((await admissions.read({ relayId: f.route.relayId, deviceId: f.friends.deviceId })).revision, 0);
+      }
+    });
+  }
+});
+
+test('enrollment withholds stale replies and cannot supersede a local revision that changed during the request', async t => {
+  for (const emergency of ['expiry', 'foreground', 'revision']) {
+    await t.test(emergency, async subtest => {
+      let clock = now;
+      let current = true;
+      let admissions;
+      const f = await enrollmentFixture(async ({ path, intent }) => {
+        if (path.endsWith('/prepare')) return { intent };
+        if (emergency === 'expiry') clock = intent.expiresAt;
+        if (emergency === 'foreground') current = false;
+        if (emergency === 'revision') {
+          const result = { origin: f.route.origin, relayId: f.route.relayId, generationId: f.route.generationId,
+            fingerprint: f.route.tlsFingerprint, grantId: 'concurrent-admission', profileId: f.friends.profileId,
+            deviceId: f.friends.deviceId, expiresAtMs: intent.grantExpiresAt };
+          assert.equal((await admissions.save({ result, expectedRevision: 0, requireCurrent: () => true })).status, 'saved');
+        }
+        return { grantId: 'fixture-admission', reused: false, expiresAtMs: intent.grantExpiresAt };
+      });
+      admissions = admissionFixture(subtest, f.friends.profileId, () => clock);
+      assert.equal(await enroll(f, admissions, { clock: () => clock, requireCurrent: () => current }), null);
+      const stored = await admissions.read({ relayId: f.route.relayId, deviceId: f.friends.deviceId });
+      assert.equal(stored.result?.grantId ?? null, emergency === 'revision' ? 'concurrent-admission' : null);
+      assert.equal(f.visited.length, 2);
+    });
+  }
 });
