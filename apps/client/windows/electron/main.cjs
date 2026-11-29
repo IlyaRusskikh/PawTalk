@@ -112,7 +112,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       } catch {
         // Navigation and shutdown can replace the bound renderer.
       }
-      if (state === 'available') queueMicrotask(badges.refresh);
+      if (state === 'available') queueMicrotask(() => {
+        badges.refresh();
+        void history.resumeOutbox();
+      });
     },
   });
   const openStore = (profileId, initialize) => {
@@ -162,6 +165,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   }
   for (const event of ['blur', 'hide', 'minimize', 'close']) win.on(event, revokeHistory);
   win.on('focus', access.refresh);
+  for (const event of ['show', 'restore']) win.on(event, () => { void history.resumeOutbox(); });
   contents.on('did-start-navigation', details => {
     if (details.isMainFrame && !details.isSameDocument) revokeDocument();
   });
@@ -388,7 +392,16 @@ module.exports = Object.freeze({
     if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging || typeof messaging?.stage !== 'function') {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    developmentFriendsMessaging = Object.freeze({ stage: messaging.stage.bind(messaging) });
+    const { outbox } = messaging;
+    if (outbox !== undefined &&
+        (typeof outbox?.getDeviceId !== 'function' || typeof outbox.resolveRoute !== 'function')) {
+      throw new Error('Development Friends outbox cannot be configured');
+    }
+    developmentFriendsMessaging = Object.freeze({ stage: messaging.stage.bind(messaging),
+      ...(outbox && { outbox: Object.freeze({
+        getDeviceId: outbox.getDeviceId.bind(outbox), resolveRoute: outbox.resolveRoute.bind(outbox),
+      }) }),
+    });
   },
 });
 

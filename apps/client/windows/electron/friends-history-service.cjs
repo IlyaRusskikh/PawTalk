@@ -1,5 +1,8 @@
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
+
 const { createHash, randomBytes } = require('node:crypto');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
@@ -268,12 +271,71 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   let closure = Promise.resolve();
   let ended = false;
   let failed = false;
+  const runOutsideWriter = AsyncLocalStorage.snapshot();
 
   function closeStore(store) {
     if (store) {
-      closure = closure.then(() => store.close()).catch(() => { failed = true; });
+      closure = closure.then(() => runOutsideWriter(() => store.close())).catch(() => { failed = true; });
     }
     return closure;
+  }
+
+  function retireCurrentStore() {
+    const lease = current;
+    current = undefined;
+    if (lease?.outbox) {
+      const { controller, ready, worker } = lease.outbox;
+      controller.abort();
+      const stopped = worker?.stop();
+      closure = closure.then(async () => {
+        await ready;
+        await stopped;
+      }).catch(() => { failed = true; });
+    }
+    return closeStore(lease?.store);
+  }
+
+  function startOutbox(lease, epoch) {
+    const provider = messaging?.outbox;
+    if (!provider || lease.outbox) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const lifecycle = { controller };
+    lease.outbox = lifecycle;
+    const { profileId, store } = lease;
+    const mayProceed = () => !signal.aborted && current === lease && allowed(epoch);
+
+    async function requireIdentity() {
+      if (!mayProceed()) throw new Error('Friends delivery lease ended');
+      const identity = await readIdentity();
+      if (!mayProceed() || identity?.profileId !== profileId) {
+        controller.abort();
+        throw new Error('Friends delivery lease ended');
+      }
+    }
+
+    lifecycle.ready = (async () => {
+      await requireIdentity();
+      const deviceId = await provider.getDeviceId({ profileId, signal });
+      if (!mayProceed() || typeof deviceId !== 'string' || !profilePattern.test(deviceId)) return;
+      await requireIdentity();
+      lifecycle.worker = createRelayOutboxWorker({ local: { profileId, deviceId }, mayProceed, now,
+        storage: { transaction: callback => store.transaction(async tx => {
+          await requireIdentity();
+          const result = await callback(tx);
+          await requireIdentity();
+          return result;
+        }) },
+        async resolveRoute(address, operationSignal) {
+          await requireIdentity();
+          const route = await provider.resolveRoute(address, operationSignal);
+          await requireIdentity();
+          return route;
+        },
+      });
+    })().catch(() => {}).finally(() => {
+      if (!lifecycle.worker && lease.outbox === lifecycle) lease.outbox = undefined;
+    });
   }
 
   function discardPendingDraft() {
@@ -300,9 +362,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     discardPendingDraft();
     revokeSend();
     deliverySlot = undefined;
-    const store = current?.store;
-    current = undefined;
-    return closeStore(store);
+    return retireCurrentStore();
   }
 
   async function invalidate() {
@@ -487,7 +547,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
           signal: controller.signal, requireCurrent,
         });
-        if (result?.status === 'staged' || result?.status === 'already-staged') intent.queued = true;
+        if (result?.status === 'staged' || result?.status === 'already-staged') {
+          intent.queued = true;
+          if (current?.store === store) current.outbox?.worker?.wake();
+        }
         await checkIdentity();
         if (!intent.queued) {
           if (result?.status === 'unavailable' && previousDigest === undefined) {
@@ -695,9 +758,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         discardPendingDraft();
         revokeSend();
         deliverySlot = undefined;
-        const store = current.store;
-        current = undefined;
-        await closeStore(store);
+        await retireCurrentStore();
         if (!allowed(epoch)) return revokedStatus(epoch);
       }
       let scopedCursors = cursors;
@@ -740,6 +801,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
       }
+      startOutbox(current, epoch);
+      if (operation === 'outbox-resume') return { status: 'ready' };
       if (operation === 'badge-store') {
         return request.canRead() ? { status: 'badge-store', lease: current } : { status: 'locked' };
       }
@@ -946,6 +1009,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return startRead(request, epoch, operation);
   }
 
+  async function resumeOutbox() {
+    if (!messaging?.outbox) return;
+    const epoch = revision;
+    while (active && allowed(epoch)) await active.task;
+    if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');
+  }
+
   function queueDraft(request, epoch) {
     if (!allowed(epoch)) return Promise.resolve(revokedStatus(epoch));
     if (draftTokens.get(request.token)?.peerId !== request.peerId) {
@@ -962,7 +1032,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function waitsForActive(operation) {
-    return (active?.operation === 'badge-store' && operation !== 'badge-store') ||
+    return ((active?.operation === 'badge-store' || active?.operation === 'outbox-resume') &&
+      operation !== 'badge-store' && operation !== 'outbox-resume') ||
       (active?.operation === 'friends' && operation === 'requests') ||
       (active?.operation === 'search' && operation !== 'search') ||
       (active?.operation === 'bookmarks' && operation !== 'bookmarks') ||
@@ -1054,6 +1125,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     changeRelationship: input => read(input, 'relationship-change'),
     initialize: () => read(undefined, 'initialize'),
     readBadgeSnapshot,
+    resumeOutbox,
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);

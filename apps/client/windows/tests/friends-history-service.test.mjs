@@ -4,6 +4,7 @@ import test from 'node:test';
 import history from '../electron/friends-history-service.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
+import outgoing from '../electron/dm-outgoing-text.cjs';
 
 const { createFriendsHistoryService } = history;
 const { FriendsPairStore } = pairs;
@@ -963,6 +964,84 @@ test('queueing text requires the current conversation and returns only a durable
   assert.equal(recovered.draft, 'draft text');
   assert.equal((await service.sendConversation({ ...intent, token: recovered.sendToken })).messageId, queued.messageId);
   assert.equal(stage.mock.callCount(), 2);
+});
+
+test('foreground outbox resumes the same writer, wakes after staging, and drains before profile close', { timeout: 5000 }, async t => {
+  const packets = new Map();
+  const setup = conversationFixture(t, undefined, undefined, {
+    async encryptMessage() { return Buffer.from('fixture ciphertext'); },
+    async saveOutgoing(address, ciphertext) { packets.set(address.envelopeId, { ciphertext, receiptDigest: null }); },
+    async getOutgoing(address) { return packets.get(address.envelopeId) ?? null; },
+  });
+  const peer = setup.peer();
+  await setup.setFriend(peer, 40);
+  const address = { senderProfileId: profileId, senderDeviceId: id('3'), recipientProfileId: peer.id,
+    recipientDeviceId: id('4'), envelopeId: id('5') };
+  const initialScan = Promise.withResolvers();
+  const transaction = setup.store.transaction.bind(setup.store);
+  setup.store.transaction = async callback => {
+    let scanned = false;
+    const result = await transaction(tx => callback({
+      ...tx,
+      async getState(namespace, key) {
+        if (namespace === 'dm-outgoing-text-queue') scanned = true;
+        return tx.getState(namespace, key);
+      },
+    }));
+    if (scanned) initialScan.resolve();
+    return result;
+  };
+  const routed = Promise.withResolvers();
+  const allowRouteToReturn = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  t.after(() => allowRouteToReturn.resolve());
+  const events = [];
+  setup.store.close = async () => { events.push('closed'); };
+  const getDeviceId = t.mock.fn(async ({ profileId: owner }) => {
+    assert.equal(owner, profileId);
+    return address.senderDeviceId;
+  });
+  const service = setup.start({
+    async stage({ store, messageId, text, requireCurrent }) {
+      return outgoing.stageOutgoingDMText({ storage: store, address, messageId, text,
+        expiresAtMs: 110_000, requireCurrent, now: () => 100_000 });
+    },
+    outbox: {
+      getDeviceId,
+      async resolveRoute(candidate, signal) {
+        routed.resolve({ candidate, signal });
+        await allowRouteToReturn.promise;
+        events.push('route stopped');
+        stopped.resolve();
+        return null;
+      },
+    },
+  });
+  setup.setForeground(false);
+  await service.resumeOutbox();
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  setup.setForeground(true);
+  await service.resumeOutbox();
+  await initialScan.promise;
+  const { sendToken } = await service.conversation({ peerId: peer.id });
+  assert.equal((await service.sendConversation({ peerId: peer.id, token: sendToken, text: 'protected message' })).status, 'queued');
+  const { candidate, signal } = await routed.promise;
+  assert.deepEqual(candidate, address);
+  assert.equal(setup.openStore.mock.callCount(), 1);
+  assert.equal(getDeviceId.mock.callCount(), 1);
+  assert.equal(signal.aborted, false);
+  // Starting another conversation may withdraw the old renderer capability,
+  // while this independently authorized profile lease stays live.
+  await service.conversation({ peerId: peer.id });
+  assert.equal(signal.aborted, false);
+  setup.setForeground(false);
+  const invalidated = service.invalidate();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(events, []);
+  allowRouteToReturn.resolve();
+  await stopped.promise;
+  await invalidated;
+  assert.deepEqual(events, ['route stopped', 'closed']);
 });
 
 test('send lease rejects changed pairs and rolls a staged operation back on foreground revocation', async t => {
