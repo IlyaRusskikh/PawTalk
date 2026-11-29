@@ -276,11 +276,12 @@ class FriendsPairStore {
     return { rows, nextCursor: ranked.length > limit ? ranked[limit - 1] : null };
   }
 
-  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false }) {
+  async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false, includeRequestScope = false }) {
     const validCursor = cursor === null || (kind === 'friends' ? validRank(cursor) : isID(cursor));
     if ((kind !== 'friends' && kind !== 'requests' && kind !== 'blocked') || !validCursor ||
         !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0 ||
-        typeof hiddenOnly !== 'boolean' || (hiddenOnly && kind !== 'friends')) {
+        typeof hiddenOnly !== 'boolean' || (hiddenOnly && kind !== 'friends') ||
+        typeof includeRequestScope !== 'boolean' || (includeRequestScope && kind !== 'requests')) {
       throw invalidPair();
     }
     if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly });
@@ -301,8 +302,13 @@ class FriendsPairStore {
         }
         if (pair.blocked) continue;
         const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
-        if (request) rows.push({ peerId, direction: request.senderProfileId === local ? 'outgoing' : 'incoming',
-          expiresAtMs: request.expiresAtMs });
+        if (!request) continue;
+        const direction = request.senderProfileId === local ? 'outgoing' : 'incoming';
+        const row = { peerId, direction, expiresAtMs: request.expiresAtMs };
+        if (includeRequestScope && direction === 'incoming') {
+          row.requestScope = { requestId: request.requestId, requestDigest: request.requestDigest, pairRevision: pair.revision };
+        }
+        rows.push(row);
       }
       return readAllowed(mayRead) ? { rows, nextCursor: peers.length > limit ? peers[limit - 1] : null } : null;
     });

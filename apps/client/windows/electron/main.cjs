@@ -389,15 +389,25 @@ module.exports = Object.freeze({
   // A trusted development runner can supply its already-authorized test route
   // provider before Paw starts. The packaged entry and renderer cannot enable it.
   configureDevelopmentFriendsMessaging(messaging) {
-    if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging || typeof messaging?.stage !== 'function') {
+    if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging ||
+        (!messaging?.requestActions && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    const { outbox } = messaging;
+    const { outbox, requestActions } = messaging;
+    if (requestActions !== undefined &&
+        (typeof requestActions?.resolveRequest !== 'function' || typeof requestActions.submitResolution !== 'function')) {
+      throw new Error('Development Friends request actions cannot be configured');
+    }
     if (outbox !== undefined &&
         (typeof outbox?.getDeviceId !== 'function' || typeof outbox.resolveRoute !== 'function')) {
       throw new Error('Development Friends outbox cannot be configured');
     }
-    developmentFriendsMessaging = Object.freeze({ stage: messaging.stage.bind(messaging),
+    developmentFriendsMessaging = Object.freeze({
+      ...(typeof messaging.stage === 'function' && { stage: messaging.stage.bind(messaging) }),
+      ...(requestActions && { requestActions: Object.freeze({
+        resolveRequest: requestActions.resolveRequest.bind(requestActions),
+        submitResolution: requestActions.submitResolution.bind(requestActions),
+      }) }),
       ...(outbox && { outbox: Object.freeze({
         getDeviceId: outbox.getDeviceId.bind(outbox), resolveRoute: outbox.resolveRoute.bind(outbox),
       }) }),

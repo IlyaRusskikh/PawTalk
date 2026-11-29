@@ -1070,6 +1070,144 @@ test('queueing text requires the current conversation and returns only a durable
   assert.equal(stage.mock.callCount(), 2);
 });
 
+async function setPendingFixtureRequest(setup, peer, { incoming = true, changedAtMs = 60 } = {}) {
+  const pairs = new FriendsPairStore({ storage: setup.store, localProfileId: profileId });
+  const previous = await pairs.readPair(profileId, peer.id);
+  const request = {
+    requestId: id(incoming ? 'a' : 'b'), requestDigest: id('c'),
+    senderProfileId: incoming ? peer.id : profileId, recipientProfileId: incoming ? profileId : peer.id,
+    status: 'pending', issuedAtMs: 20, expiresAtMs: 110_000,
+  };
+  assert(await pairs.compareAndSetPair(profileId, peer.id, previous, {
+    peerRoot: peer.root, peerTrust: 'tofu',
+    pair: { localProfileId: profileId, peerProfileId: peer.id, changedAtMs, friendSinceMs: null, blocked: false,
+      closedThroughMs: 0, revision: (previous?.pair.revision ?? 0) + 1, requests: [request] },
+  }));
+  return request;
+}
+
+test('incoming request token binds exact pair revision and queues before a separate profile submission', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const sender = setup.peer();
+  const other = setup.peer();
+  const request = await setPendingFixtureRequest(setup, sender);
+  await setPendingFixtureRequest(setup, other, { incoming: false });
+  const ordinary = setup.start();
+  const defaultPage = await ordinary.requests({ cursor: null });
+  assert.equal(defaultPage.rows.length, 2);
+  assert(defaultPage.rows.every(row => row.actionToken === undefined));
+  assert.deepEqual(await ordinary.resolveRequest({ peerId: sender.id, token: '0'.repeat(32), kind: 'accept' }),
+    { status: 'unavailable' });
+  await ordinary.close();
+
+  const enteredSubmit = Promise.withResolvers();
+  const releaseSubmit = Promise.withResolvers();
+  const submitReturned = Promise.withResolvers();
+  t.after(() => releaseSubmit.resolve());
+  let stageInput;
+  const closeEvents = [];
+  setup.store.close = async () => { closeEvents.push('close'); };
+  const service = setup.start({ requestActions: {
+    async resolveRequest(input) {
+      stageInput = input;
+      const { store, peerId, expectedPairRevision, kind } = input;
+      assert.equal(kind, 'decline');
+      assert.equal(peerId, sender.id);
+      assert.equal(expectedPairRevision, 2);
+      assert.equal(input.requestId, request.requestId);
+      await store.transaction(async tx => {
+        const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+        const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
+        const settled = { ...snapshot.pair, revision: snapshot.pair.revision + 1, changedAtMs: 100_000,
+          requests: snapshot.pair.requests.map(row => ({ ...row, status: 'declined' })) };
+        assert(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot, { ...snapshot, pair: settled }));
+        await tx.putState('fixture-request-resolution', input.requestId, Buffer.from('durable'));
+      });
+      return { status: 'queued' };
+    },
+    async submitResolution(input) {
+      assert.notEqual(input.signal, stageInput.signal);
+      assert.equal(input.expectedPairRevision, undefined);
+      assert.equal(input.kind, undefined);
+      assert.equal(input.token, undefined);
+      assert.equal(input.peerId, sender.id);
+      assert.equal(input.requestId, request.requestId);
+      assert.deepEqual(await input.store.transaction(tx => tx.getState('fixture-request-resolution', request.requestId)),
+        Buffer.from('durable'));
+      enteredSubmit.resolve(input.signal);
+      await releaseSubmit.promise;
+      closeEvents.push('submit ended');
+      submitReturned.resolve();
+    },
+  } });
+  const page = await service.requests({ cursor: null });
+  const incoming = page.rows.find(row => row.peerId === sender.id);
+  assert.deepEqual(incoming, { peerId: sender.id, direction: 'incoming', expiresAtMs: request.expiresAtMs,
+    actionToken: incoming.actionToken });
+  assert.match(incoming.actionToken, /^[a-f0-9]{32}$/);
+  assert.deepEqual(page.rows.find(row => row.peerId === other.id),
+    { peerId: other.id, direction: 'outgoing', expiresAtMs: request.expiresAtMs });
+  const press = (token, peerId = sender.id) => service.resolveRequest({ peerId, token, kind: 'decline' });
+  assert.deepEqual(await press(incoming.actionToken, other.id), { status: 'invalid-request' });
+  await setPendingFixtureRequest(setup, sender, { changedAtMs: 80 });
+  assert.deepEqual(await press(incoming.actionToken), { status: 'none' });
+  assert.equal(stageInput, undefined);
+  const refreshed = (await service.requests({ cursor: null })).rows.find(row => row.peerId === sender.id);
+  assert.notEqual(refreshed.actionToken, incoming.actionToken);
+  assert.deepEqual(await press(refreshed.actionToken), { status: 'queued' });
+  assert.deepEqual(await press(refreshed.actionToken), { status: 'invalid-request' });
+  const signal = await enteredSubmit.promise;
+  setup.setForeground(false);
+  const closed = service.invalidate();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(closeEvents, []);
+  releaseSubmit.resolve();
+  await submitReturned.promise;
+  await closed;
+  assert.deepEqual(closeEvents, ['submit ended', 'close']);
+});
+
+test('request staging rolls back when foreground is withdrawn before commit', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const sender = setup.peer();
+  const request = await setPendingFixtureRequest(setup, sender);
+  const wrote = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const closeEvents = [];
+  t.after(() => release.resolve());
+  setup.store.close = async () => { closeEvents.push('close'); };
+  const service = setup.start({ requestActions: {
+    async resolveRequest({ store, signal }) {
+      try {
+        return await store.transaction(async tx => {
+          await tx.putState('fixture-request-resolution', request.requestId, Buffer.of(1));
+          wrote.resolve(signal);
+          await release.promise;
+          return { status: 'queued' };
+        });
+      } finally {
+        closeEvents.push('stage ended');
+      }
+    },
+    async submitResolution() { assert.fail('revoked request cannot submit'); },
+  } });
+  const { rows: [row] } = await service.requests({ cursor: null });
+  const resolving = service.resolveRequest({ peerId: sender.id, token: row.actionToken, kind: 'accept' });
+  const signal = await wrote.promise;
+  setup.setForeground(false);
+  const closed = service.invalidate();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(closeEvents, []);
+  release.resolve();
+  assert.deepEqual(await resolving, { status: 'locked' });
+  await closed;
+  assert.deepEqual(closeEvents, ['stage ended', 'close']);
+  assert.equal(await setup.store.transaction(tx => tx.getState('fixture-request-resolution', request.requestId)), null);
+  setup.setForeground(true);
+  assert.deepEqual(await service.resolveRequest({ peerId: sender.id, token: row.actionToken, kind: 'accept' }),
+    { status: 'invalid-request' });
+});
+
 test('foreground outbox resumes the same writer, wakes after staging, and drains before profile close', { timeout: 5000 }, async t => {
   const packets = new Map();
   const setup = conversationFixture(t, undefined, undefined, {

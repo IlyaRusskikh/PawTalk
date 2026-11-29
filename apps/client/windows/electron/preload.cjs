@@ -48,6 +48,7 @@ contextBridge.exposeInMainWorld('desktop', {
   listFriendsContacts: (cursor = null, hiddenOnly) => ipcRenderer.invoke('friends-contacts-list',
     { cursor, ...(hiddenOnly === undefined ? {} : { hiddenOnly }) }),
   listFriendsRequests: (cursor = null) => ipcRenderer.invoke('friends-requests-list', { cursor }),
+  resolveFriendsRequest: (peerId, token, kind) => ipcRenderer.invoke('friends-request-resolve', { peerId, token, kind }),
   initializeFriendsStorage: () => ipcRenderer.invoke('friends-storage-initialize'),
   onFriendsHistoryCleared: callback => listen('friends-history-cleared', callback),
   onFriendsDirectoryChanged: callback => listen('friends-directory-changed', callback),

@@ -23,6 +23,7 @@ const maxDraftTokens = 128;
 const maxSendIntents = 128;
 const maxDeliveryStatusIds = 20;
 const maxRelationshipTokens = 128;
+const maxRequestTokens = 128;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
@@ -33,6 +34,22 @@ class ConversationSendRevoked extends Error {
     super('Friends conversation cannot queue outgoing text');
     this.status = status;
   }
+}
+
+class RequestActionRevoked extends Error {
+  constructor(status) {
+    super('Friends request action lost its authorization');
+    this.status = status;
+  }
+}
+
+function readRequestAction(input) {
+  if (!input || typeof input !== 'object' || Reflect.ownKeys(input).length !== 3 ||
+      !['peerId', 'token', 'kind'].every(field => Object.hasOwn(input, field))) return null;
+  const { peerId, token, kind } = input;
+  if (typeof peerId !== 'string' || !profilePattern.test(peerId) ||
+      typeof token !== 'string' || !cursorPattern.test(token) || (kind !== 'accept' && kind !== 'decline')) return null;
+  return { peerId, token, kind, cursor: null };
 }
 
 function readRequest(request, operation) {
@@ -271,6 +288,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   const readTokens = new Map();
   const draftTokens = new Map();
   const relationshipTokens = new Map();
+  const requestTokens = new Map();
   const sendIntents = new Map();
   let revision = 0;
   let current;
@@ -302,6 +320,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         await ready;
         await stopped;
       }).catch(() => { failed = true; });
+    }
+    if (lease?.requestJobs?.size) {
+      const jobs = [...lease.requestJobs];
+      for (const job of jobs) job.controller.abort();
+      closure = closure.then(() => Promise.allSettled(jobs.map(job => job.task)));
     }
     return closeStore(lease?.store);
   }
@@ -370,6 +393,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     readTokens.clear();
     draftTokens.clear();
     relationshipTokens.clear();
+    requestTokens.clear();
     discardPendingDraft();
     revokeSend();
     deliverySlot = undefined;
@@ -471,7 +495,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     for (const [token, binding] of cursors) {
       if (binding.peerId === peerId || ['friends', 'requests', 'blocked'].includes(binding.operation)) cursors.delete(token);
     }
-    for (const tokens of [readTokens, draftTokens, relationshipTokens]) {
+    for (const tokens of [readTokens, draftTokens, relationshipTokens, requestTokens]) {
       for (const [token, binding] of tokens) {
         if (binding.peerId === peerId) tokens.delete(token);
       }
@@ -483,6 +507,96 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     if (sendSlot?.peerId === peerId) revokeSend();
     if (deliverySlot?.peerId === peerId) deliverySlot = undefined;
+  }
+
+  function runRequestJob(lease, epoch, run) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { profileId, store } = lease;
+    const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch);
+
+    async function requireIdentity() {
+      if (!requireCurrent()) throw new RequestActionRevoked('locked');
+      const identity = await readIdentity();
+      if (!requireCurrent() || identity?.profileId !== profileId) throw new RequestActionRevoked('locked');
+    }
+
+    const scopedStore = Object.freeze({
+      transaction(work) {
+        if (!requireCurrent()) throw new RequestActionRevoked('locked');
+        return store.transaction(async tx => {
+          await requireIdentity();
+          const result = await work(tx);
+          await requireIdentity();
+          return result;
+        });
+      },
+    });
+    const jobs = lease.requestJobs ??= new Set();
+    const job = { controller };
+    job.task = Promise.resolve().then(async () => {
+      await requireIdentity();
+      return run({ store: scopedStore, profileId, signal, requireCurrent });
+    }).finally(() => jobs.delete(job));
+    jobs.add(job);
+    return job.task;
+  }
+
+  function submitRequestResolution(lease, epoch, peerId, requestId) {
+    // The staged response leaves the renderer's action scope. Its transport
+    // uses the current profile and compares the sealed packet in the writer.
+    void runRequestJob(lease, epoch, async scope => {
+      await new Promise(resolve => setImmediate(resolve));
+      if (scope.requireCurrent()) await messaging.requestActions.submitResolution({ ...scope, peerId, requestId });
+    }).catch(() => {});
+  }
+
+  async function resolveRequest(lease, request, epoch) {
+    if (!messaging?.requestActions) return { status: 'unavailable' };
+    const binding = requestTokens.get(request.token);
+    if (!binding || binding.peerId !== request.peerId || binding.profileId !== lease.profileId) {
+      return { status: 'invalid-request' };
+    }
+    const { profileId, peerId, requestId, requestDigest, pairRevision } = binding;
+    const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: profileId });
+    try {
+      const result = await runRequestJob(lease, epoch, async scope => {
+        const currentAction = () => scope.requireCurrent() && requestTokens.get(request.token) === binding;
+        const store = Object.freeze({
+          transaction: work => scope.store.transaction(async tx => {
+            if (!currentAction()) throw new RequestActionRevoked('locked');
+            const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
+            const at = now();
+            if (!Number.isSafeInteger(at) || at <= 0) throw new RequestActionRevoked('unavailable');
+            const pair = snapshot?.pair;
+            if (!pair || pair.blocked || pair.revision !== pairRevision || pair.changedAtMs > at ||
+                !pair.requests.some(row => row.requestId === requestId && row.requestDigest === requestDigest &&
+                  row.senderProfileId === peerId && row.recipientProfileId === profileId &&
+                  row.status === 'pending' && row.expiresAtMs === binding.expiresAtMs && row.expiresAtMs > at)) {
+              throw new RequestActionRevoked('none');
+            }
+            return work(tx);
+          }),
+        });
+        await store.transaction(() => {});
+        return messaging.requestActions.resolveRequest({ ...scope, store, peerId, requestId,
+          expectedPairRevision: pairRevision, kind: request.kind, requireCurrent: currentAction });
+      });
+      if (result?.status === 'queued') {
+        invalidateRelationship(peerId);
+        if (allowed(epoch) && current === lease) submitRequestResolution(lease, epoch, peerId, requestId);
+        return { status: 'queued' };
+      }
+      if (result?.status === 'none') {
+        requestTokens.delete(request.token);
+        return { status: 'none' };
+      }
+      if (result?.status === 'locked') return { status: 'locked' };
+      return { status: 'unavailable' };
+    } catch (error) {
+      if (error instanceof RequestActionRevoked && error.status === 'none') requestTokens.delete(request.token);
+      return { status: !allowed(epoch) ? 'locked' : error instanceof RequestActionRevoked ? error.status : 'unavailable' };
+    }
   }
 
   function newSendIntent(peerId, friendSinceMs, pairRevision) {
@@ -820,6 +934,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         readTokens.clear();
         draftTokens.clear();
         relationshipTokens.clear();
+        requestTokens.clear();
         sendIntents.clear();
         discardPendingDraft();
         revokeSend();
@@ -905,6 +1020,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           ? await readRelationship(current.store, profileId, request.peerId, epoch)
           : await changeRelationship(current.store, profileId, request, epoch);
         if (page.status === 'updated') invalidateRelationship(request.peerId);
+      } else if (operation === 'request-resolve') {
+        page = await resolveRequest(current, request, epoch);
       } else if (operation === 'send') {
         page = await sendConversation(current.store, profileId, request, epoch);
       } else if (operation === 'delivery-status') {
@@ -952,6 +1069,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
         page = await pairs.listDirectory({
           ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch), hiddenOnly: request.hiddenOnly,
+          includeRequestScope: operation === 'requests' && Boolean(messaging?.requestActions),
         });
       } else if (operation === 'list') {
         const store = current.store;
@@ -981,14 +1099,24 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         return { status: 'ready', relationship: page.relationship, token };
       }
       if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || conversation || relationship ||
-          operation === 'send' || operation === 'delivery-status') && page.status) {
+          operation === 'send' || operation === 'delivery-status' || operation === 'request-resolve') && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
       if (directory && (!Number.isSafeInteger(replyAt) || replyAt < readAt)) return { status: 'unavailable' };
       let projection = page;
       if (directory) {
-        const rows = operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt) : page.rows;
+        const rows = operation === 'requests' ? page.rows.filter(row => row.expiresAtMs > replyAt)
+          .map(({ requestScope, ...row }) => {
+            if (!requestScope) return row;
+            for (const [token, binding] of requestTokens) {
+              if (binding.peerId === row.peerId) requestTokens.delete(token);
+            }
+            const actionToken = randomBytes(16).toString('hex');
+            requestTokens.set(actionToken, { ...requestScope, profileId, peerId: row.peerId, expiresAtMs: row.expiresAtMs });
+            if (requestTokens.size > maxRequestTokens) requestTokens.delete(requestTokens.keys().next().value);
+            return { ...row, actionToken };
+          }) : page.rows;
         projection = { payload: { rows }, cursor: page.nextCursor };
       } else if (bookmarkList) {
         projection = projectBookmarkPage(page);
@@ -1054,6 +1182,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'alias' || operation === 'favorite' || operation === 'hidden') request = readContactUpdate(input, operation);
     else if (operation === 'draft') request = readDraftRequest(input);
     else if (operation === 'delivery-status') request = readDeliveryStatusRequest(input);
+    else if (operation === 'request-resolve') request = readRequestAction(input);
     else if (operation === 'send') {
       request = readDraftRequest(input);
       if (!request?.text.trim()) return Promise.resolve({ status: 'invalid-request' });
@@ -1135,7 +1264,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (active) return Promise.resolve({ status: 'busy' });
     const task = readPage(request, epoch, operation).then(result => {
       if (onBadgeChanged && (['marked', 'initialized', 'removed', 'cleared'].includes(result.status) ||
-          (operation === 'relationship-change' && result.status === 'updated'))) {
+          (operation === 'relationship-change' && result.status === 'updated') ||
+          (operation === 'request-resolve' && result.status === 'queued'))) {
         void Promise.resolve().then(() => onBadgeChanged()).catch(() => {});
       }
       return result;
@@ -1192,6 +1322,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     sendConversation: input => read(input, 'send'),
     deliveryStatuses: input => read(input, 'delivery-status'),
     requests: input => read(input, 'requests'),
+    resolveRequest: input => read(input, 'request-resolve'),
     blocked: input => read(input, 'blocked'),
     getRelationship: input => read(input, 'relationship-get'),
     changeRelationship: input => read(input, 'relationship-change'),
@@ -1233,6 +1364,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-contact-favorite-set', 'setContactFavorite', 1],
     ['friends-contact-hidden-set', 'setContactHidden', 1],
     ['friends-requests-list', 'requests', 1],
+    ['friends-request-resolve', 'resolveRequest', 1],
     ['friends-blocked-list', 'blocked', 1],
     ['friends-relationship-get', 'getRelationship', 1],
     ['friends-relationship-change', 'changeRelationship', 1],
