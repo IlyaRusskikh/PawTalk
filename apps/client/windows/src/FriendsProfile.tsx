@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardVerifier } from './FriendsContactCardDialog';
+import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -86,9 +87,10 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
 export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, onPrivacyClear,
-  history, directory, blocked, page, headingRef, onCreated }: FriendsProfileAccess & {
+  history, directory, blocked, page, headingRef, onCreated, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
+  railSearchHost?: HTMLElement | null;
   onCreated(): void;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
@@ -285,6 +287,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     </div>
     {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&
       <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} onClear={onPrivacyClear}/>}
+    {state.status === 'ready' && page !== 'friends' && railSearchHost && history?.search &&
+      <FriendsRailHistorySearch key={state.profileId + ':' + page} host={railSearchHost} search={history.search} onClear={history.onClear}/>}
     {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}
     {state.status === 'ready' && !waitForConversation && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
       key={state.profileId + ':' + page} kind={page}
@@ -296,6 +300,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
+        railSearchHost={railSearchHost}
         search={searchHistory ? search : undefined}
         runConversationOperation={runConversationOperation}
         contacts={directory && { list: directory.contacts, onClear: directory.onClear, onChanged: directory.onChanged }}/>

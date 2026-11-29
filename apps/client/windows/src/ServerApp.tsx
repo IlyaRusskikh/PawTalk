@@ -132,6 +132,7 @@ export function ServerApp() {
   const [voiceDropChannel, setVoiceDropChannel] = useState<string>();
   const [servers, setServers] = useState<ServerRecord[]>([]), [states, setStates] = useState<Record<string, ServerState>>({}), [selected, setSelected] = useState(''), [chatIDs, setChatIDs] = useState<Record<string, string>>(()=>storedJSON('pawtalk.v2.channels',{}));
   const [friendsPage, setFriendsPage] = useState<FriendsPage>('friends');
+  const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
   const friendsSystemAccess = useFriendsSystemAccess();
   const friendsAvailable = friendsSystemAccess === 'available';
   const friendsBadges = useFriendsBadges(friendsAvailable);
@@ -1578,6 +1579,7 @@ export function ServerApp() {
         </button>}
         <button type="button" className="member-channel friends-nav-profile" aria-current={friendsPage === 'profile' ? 'page' : undefined}
           onClick={() => openFriendsPage('profile')}><Icon name="invite"/><span>{t('Моя карточка профиля')}</span></button>
+        {showFriends.history?.search && <div ref={setFriendsRailSearchHost} style={{ display: 'contents' }}/>}
       </nav> : pawRestricted ? friendsSystemAccess !== 'loading' && <p className="member-empty">
         {t(friendsSystemAccess === 'locked' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
       </p> : <div className="member-home-navigation">
@@ -1685,7 +1687,8 @@ export function ServerApp() {
         <Button variant="primary" onClick={() => setMigrationDialog(selected)}>{t('Перенос сервера на API 3')}</Button>
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
     </div> : showFriends ? <div className="friends-workspace">
-      <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} onCreated={() => setFriendsPage('profile')}/>
+      <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} railSearchHost={friendsRailSearchHost}
+        onCreated={() => setFriendsPage('profile')}/>
     </div> : pawRestricted ? <div className="member-welcome friends-access-gate" role="status">
       <Icon name="lock" size={48}/>
       <h1>{t(friendsSystemAccess === 'locked' ? 'Личное пространство заблокировано' :

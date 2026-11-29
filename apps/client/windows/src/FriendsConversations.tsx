@@ -6,7 +6,7 @@ import { Icon } from './Controls';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
-import { FriendsHistorySearch } from './FriendsHistorySearch';
+import { FriendsHistorySearch, FriendsRailSearchButton } from './FriendsHistorySearch';
 import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
@@ -124,8 +124,9 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
   readUpdates, onActivity, search,
   removeMessage, clearHistory, copyText, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
-  runConversationOperation }: FriendsHistoryAccess & {
+  runConversationOperation, railSearchHost }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
+  railSearchHost?: HTMLElement | null;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
   const [view, setView] = useState<View | null>(null);
@@ -659,7 +660,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }
 
   function openSearch(button: HTMLButtonElement, peerId: string | null) {
-    if (pending.current || writeInFlight.current || searchInFlight.current || directoryReads.current ||
+    if (checkingResume || pending.current || writeInFlight.current || searchInFlight.current || directoryReads.current ||
         document.hidden || !document.hasFocus()) return;
     searchTrigger.current = button;
     setSearchDialog({ peerId });
@@ -984,6 +985,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }
 
   return <>
+    {search && railSearchHost && <FriendsRailSearchButton host={railSearchHost}
+      busy={checkingResume || writingConversation || searching || readingContacts || view?.status === 'loading'}
+      onOpen={button => openSearch(button, null)}/>}
     {!view && contacts && setHidden && <Button type="button" className="friends-hidden-toggle" aria-pressed={hiddenOnly}
       aria-disabled={writingConversation || searching || readingContacts || undefined}
       onClick={() => {

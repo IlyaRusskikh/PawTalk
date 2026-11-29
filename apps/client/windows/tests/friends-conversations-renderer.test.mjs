@@ -11,7 +11,7 @@ const appDirectory = fileURLToPath(new URL('../', import.meta.url));
 const fixturePath = '/friends-conversation-test.html';
 
 const fixture = `<!doctype html><html lang="ru"><head><meta charset="UTF-8"></head>
-<body><div id="root"></div><output id="test-result"></output>
+<body><nav id="paw-search-rail"></nav><div id="root"></div><output id="test-result"></output>
 <script type="module">
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -228,7 +228,8 @@ async function run() {
   window.desktop.resumeFriendsConversation = (...args) => deferred(resumes, args);
   function showPage(page) {
     root.render(createElement(FriendsProfile, {
-      ...getFriendsProfileAccess(), page, onCreated() { throw new Error('Unexpected profile creation'); },
+      ...getFriendsProfileAccess(), page, railSearchHost: document.getElementById('paw-search-rail'),
+      onCreated() { throw new Error('Unexpected profile creation'); },
     }));
   }
   const directoryPage = peer => ({ status:'ready', rows:[{ peerId:peer }], nextCursor:null });
@@ -807,6 +808,27 @@ async function run() {
   check(exactDraft(retryText) && draftSaves.length === previousDraftSaves && button(removeFavorite) &&
     button(editorLabel) && shown(originalAlias), 'Search changed protected draft, alias or favorite controls');
 
+  const railButton = () => document.querySelector('#paw-search-rail .friends-nav-search');
+  async function showRailSearch() {
+    const opener = await until(() => railButton()?.getAttribute('aria-disabled') !== 'true' && railButton(),
+      'Missing available Paw rail search');
+    opener.focus();
+    opener.click();
+    await until(() => searchInput() && document.activeElement === searchInput(), 'Paw rail search did not focus the query');
+    check(searchDialog().getAttribute('aria-label') === archiveSearchLabel, 'Rail search did not open in global scope');
+    return opener;
+  }
+  const conversationBeforeRailSearch = opens.length;
+  const conversationRailSearch = await showRailSearch();
+  (await requestSearch('synthetic global query from a conversation', null)).resolve(searchPage([
+    searchHit(secondPeer, 'b', 'Synthetic rail hit from another dialog'),
+  ]));
+  await until(() => searchShows('Synthetic rail hit from another dialog'), 'Rail search was narrowed to the current dialog');
+  searchDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !searchDialog() && document.activeElement === conversationRailSearch, 'Escape did not restore Paw rail focus');
+  check(exactDraft(retryText) && draftSaves.length === previousDraftSaves && opens.length === conversationBeforeRailSearch,
+    'Rail search remounted or saved the active conversation');
+
   const searchArchiveList = lists.length;
   const searchArchiveContacts = contacts.length;
   await click('Друзья');
@@ -935,6 +957,23 @@ async function run() {
     await delay(70);
     check(!searchDialog() && !shown('Synthetic late private search result'), 'Privacy revoke allowed a late search result to reappear');
   }
+
+  showPage('add-contact');
+  await until(() => profile()?.querySelector('h1')?.textContent === 'Добавить контакт', 'Add Contact page did not open before the rail search');
+  const addContactRailSearch = await showRailSearch();
+  (await requestSearch('synthetic search from add contact', null)).resolve(searchPage([
+    searchHit(secondPeer, 'c', 'Synthetic rail hit while adding a contact'),
+  ]));
+  await until(() => searchShows('Synthetic rail hit while adding a contact'), 'Global rail search failed on another Paw page');
+  await closeSearch(addContactRailSearch);
+  check(profile()?.querySelector('h1')?.textContent === 'Добавить контакт', 'Rail search changed the active Paw page');
+  await showRailSearch();
+  const revokedRailSearch = await requestSearch('revoked synthetic rail query', null);
+  for (const listener of listeners) listener();
+  await until(() => !searchDialog(), 'Privacy clear left the standalone Paw rail modal visible');
+  revokedRailSearch.resolve(searchPage([searchHit(secondPeer, 'd', 'Synthetic revoked rail result')]));
+  await delay(50);
+  check(!searchDialog() && !shown('Synthetic revoked rail result'), 'A revoked rail response reopened the protected search');
 
   window.desktop.setFriendsContactHidden = (...args) => deferred(hiddenActions, args);
   window.desktop.onFriendsDirectoryChanged = callback => {

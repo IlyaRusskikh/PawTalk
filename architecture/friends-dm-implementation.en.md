@@ -274,6 +274,8 @@ The message context menu reuses Community keyboard navigation, confirmation and 
 
 The Paw navigation opens the existing signed contact-card verifier on its own page. Locking or leaving the foreground clears both the input and the preview. The page verifies the card and shows its profile ID for confirmation through a separate channel. Sending an outgoing request from this page is still pending. In the confirmed conversation list, Up, Down, Home and End move focus among available rows without opening a conversation.
 
+Paw also opens global protected history search from its navigation while keeping the current page and conversation draft. The search uses the existing history filters and closes when the protected window loses foreground access. Closing it normally returns focus to the search button.
+
 An open confirmed conversation reads newly saved messages through a separate opaque update cursor. The Client checks the current foreground profile and relationship on every page. It adds the new records in storage order while keeping the older-history cursor, draft, and editor focus. The Client marks messages read only after it has read the complete unread range through the requested point. A live update keeps its unread state while the user is browsing older rows.
 
 Personal history uses the same Markdown display as channel messages. Web links require deliberate activation. Merely opening a conversation never fetches linked GIFs or other remote previews.

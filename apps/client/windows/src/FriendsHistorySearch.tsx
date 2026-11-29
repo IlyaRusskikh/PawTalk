@@ -1,4 +1,6 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Icon } from './Controls';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
 import { t, useLanguage } from './i18n';
@@ -21,12 +23,52 @@ function localDateStart(value: string, nextDay = false): number | null {
   return date.getTime();
 }
 
-export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnavailable }: {
+export function FriendsRailSearchButton({ host, busy, onOpen }: {
+  host: HTMLElement;
+  busy?: boolean;
+  onOpen(button: HTMLButtonElement): void;
+}) {
+  return createPortal(<button type="button" className="member-channel friends-nav-search"
+    aria-haspopup="dialog" aria-disabled={busy || undefined} onClick={event => onOpen(event.currentTarget)}>
+    <Icon name="search"/><span>{t('Поиск по истории')}</span>
+  </button>, host);
+}
+
+export function FriendsRailHistorySearch({ host, search, onClear }: {
+  host: HTMLElement;
+  search: SearchHistory;
+  onClear(callback: () => void): () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dismiss = useCallback(() => {
+    trigger.current = null;
+    setOpen(false);
+  }, []);
+  useEffect(() => {
+    if (open) return;
+    trigger.current?.focus();
+    trigger.current = null;
+  }, [open]);
+
+  return <>
+    <FriendsRailSearchButton host={host} onOpen={button => {
+      if (document.hidden || !document.hasFocus()) return;
+      trigger.current = button;
+      setOpen(true);
+    }}/>
+    {open && <FriendsHistorySearch peerId={null} search={search} onClear={onClear}
+      onClose={() => setOpen(false)} onUnavailable={dismiss} onPrivacyDismiss={dismiss}/>}
+  </>;
+}
+
+export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnavailable, onPrivacyDismiss }: {
   peerId: string | null;
   search: SearchHistory;
   onClear(callback: () => void): () => void;
   onClose(): void;
   onUnavailable(): void;
+  onPrivacyDismiss?(): void;
 }) {
   const [query, setQuery] = useState('');
   const [sender, setSender] = useState('');
@@ -64,19 +106,23 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
       active.current = false;
       generation.current++;
     }
-    function visibilityChanged() {
-      if (document.hidden) invalidate();
+    function dismiss() {
+      invalidate();
+      onPrivacyDismiss?.();
     }
-    const unsubscribe = onClear(invalidate);
-    window.addEventListener('blur', invalidate);
+    function visibilityChanged() {
+      if (document.hidden) dismiss();
+    }
+    const unsubscribe = onClear(dismiss);
+    window.addEventListener('blur', dismiss);
     document.addEventListener('visibilitychange', visibilityChanged);
     return () => {
       invalidate();
       unsubscribe();
-      window.removeEventListener('blur', invalidate);
+      window.removeEventListener('blur', dismiss);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [onClear]);
+  }, [onClear, onPrivacyDismiss]);
 
   function resetResults() {
     generation.current++;
