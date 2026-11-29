@@ -26,13 +26,14 @@ var (
 // Stop both users before releasing it. Retirement needs the same exclusive
 // lease. Callers still need current authority for the exact logical scope.
 type relayPayloadLease struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	data *os.Root
 	root *os.Root
 	// Lock the mounted room directory, not a replaceable payload entry.
 	lock                *os.File
 	liveScope           string
 	broker, attachments *os.File
+	attachmentEffects   [64]sync.Mutex
 }
 
 type relayPayloadDirectories struct {
