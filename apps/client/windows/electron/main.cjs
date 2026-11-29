@@ -101,6 +101,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
   const contents = win.webContents;
   let documentReady = false;
+  let foregroundRevision = 0;
   function isBound() {
     return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
   }
@@ -124,6 +125,14 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   };
   function mayRead() {
     return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';
+  }
+  function captureForeground() {
+    const revision = foregroundRevision;
+    const confirm = () => {
+      if (revision !== foregroundRevision || !mayRead()) throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
+    };
+    confirm();
+    return confirm;
   }
   const badges = createFriendsBadgeMonitor({
     mayRead,
@@ -150,6 +159,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     messaging,
   });
   function revokeHistory() {
+    foregroundRevision++;
     badges.clear();
     void history.invalidate();
     try {
@@ -178,7 +188,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     revokeDocument();
     access.dispose();
   });
-  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard });
+  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard });
   return history;

@@ -2209,6 +2209,8 @@ async function runNavigationBadges() {
     (await request(cardChecks, 2, ['fixture valid contact card'])).resolve({ status:'verified-card', profileId:secondPeer });
     await until(() => profile()?.querySelector('input[readonly]')?.value === secondPeer && cardField.value === '',
       'Verified card did not display the authenticated ID and clear the input');
+    check(shown('Для отправки запроса в друзья нужен отдельный код приглашения.'),
+      'Authenticated contact card did not explain the independent request code');
     publishSystemAccess('locked');
     await until(() => !addContactTab() && !cardField.isConnected && !shown(secondPeer), 'Windows lock retained the Add contact page');
     publishSystemAccess('available');
@@ -2217,6 +2219,10 @@ async function runNavigationBadges() {
     check(profile()?.querySelector('.friends-contact-card-verification textarea')?.value === '' &&
       !profile()?.querySelector('input[readonly]'), 'Unlock restored a private card or verification result');
 
+    const shownCards = [];
+    const copiedShownCards = [];
+    window.desktop.showFriendsContactCard = (...args) => deferred(shownCards, args);
+    window.desktop.copyShownFriendsContactCard = (...args) => deferred(copiedShownCards, args);
     document.querySelector('.friends-nav-profile').click();
     const verifyFromProfile = await until(() => button('Проверить карточку контакта'),
       'The existing profile no longer opens the contact-card verifier');
@@ -2227,6 +2233,34 @@ async function runNavigationBadges() {
     verifierDialog.dispatchEvent(new Event('cancel', { cancelable:true }));
     await until(() => !profile()?.querySelector('dialog[open]') && document.activeElement === verifyFromProfile,
       'Closing the existing modal did not return focus to the profile trigger');
+
+    const myCard = await until(() => button('Моя карточка профиля'), 'Profile did not offer its real contact card');
+    myCard.click();
+    const ownDialog = () => profile()?.querySelector('dialog.friends-own-card[open]');
+    const signedText = 'pawtalk-friends:v1:fixture-visible-signed-own-card';
+    const response = { text:signedText, expiresAtMs:Date.now() + 60_000 };
+    (await request(shownCards, 0, [profileId])).resolve(response);
+    await until(() => ownDialog()?.querySelector('textarea[readonly]')?.value === signedText,
+      'Own-card viewer did not display the exact returned signed card');
+    const ownCopy = () => [...(ownDialog()?.querySelectorAll('button') ?? [])]
+      .find(control => control.textContent.trim() === 'Скопировать карточку');
+    ownCopy().click();
+    (await request(copiedShownCards, 0, [profileId, signedText])).resolve();
+    await until(() => ownDialog()?.textContent.includes('Скопировано в буфер обмена.'), 'Copying the shown card was not confirmed');
+    ownDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+    await until(() => !ownDialog() && document.activeElement === myCard, 'Closing My card did not restore its trigger focus');
+    myCard.click();
+    (await request(shownCards, 1, [profileId])).resolve({ ...response, expiresAtMs:Date.now() - 1 });
+    await until(() => ownDialog()?.textContent.includes('Срок действия карточки контакта истёк.'), 'An expired own card was still displayed');
+    check(!ownDialog().querySelector('textarea') && !ownCopy(), 'The expired card was selectable or copyable');
+    [...ownDialog().querySelectorAll('button')].find(control => control.textContent === 'Обновить карточку').click();
+    const staleOwnCard = await request(shownCards, 2, [profileId]);
+    for (const clear of listeners) clear();
+    staleOwnCard.resolve(response);
+    await until(() => !ownDialog(), 'A privacy clear left My card open');
+    await delay(25);
+    check(!profile()?.querySelector('textarea[value="' + signedText + '"]') && !ownDialog(),
+      'A late own-card read reopened the dialog after privacy clearance');
   } finally {
     rail.unmount();
     document.hasFocus = savedHasFocus;

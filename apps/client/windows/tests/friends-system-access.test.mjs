@@ -3,14 +3,18 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import systemAccess from '../electron/friends-system-access.cjs';
 import account from '../electron/friends-identity.cjs';
+import contactExchange from '../electron/friends-contact-exchange.cjs';
 
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = systemAccess;
 const { FriendsIdentity } = account;
+const { serializeContactCard } = contactExchange;
 const profileId = 'a'.repeat(64);
 
 function fixture(t, { platform = 'win32', identity = {} } = {}) {
   let idleState = 'active';
   let isBound = true;
+  let foreground = true;
+  let foregroundRevision = 0;
   let blocked = 0;
   const powerMonitor = new EventEmitter();
   const probe = t.mock.fn(seconds => {
@@ -32,11 +36,20 @@ function fixture(t, { platform = 'win32', identity = {} } = {}) {
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
     authorized(event) { if (event !== invoker) throw new Error('Unauthorized IPC'); },
     access, identity, clipboard: { writeText: text => copies.push(text) },
+    captureForeground() {
+      const revision = foregroundRevision;
+      const confirm = () => {
+        if (!foreground || revision !== foregroundRevision) throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
+      };
+      confirm();
+      return confirm;
+    },
   });
   return {
     access, powerMonitor, published, copies, probe, handlers, blocked: () => blocked,
     setIdle(value) { idleState = value; },
     setBound(value) { isBound = value; },
+    setForeground(value) { foreground = value; foregroundRevision++; },
     invoke: (channel, ...args) => Promise.resolve().then(() => handlers.get(channel)(invoker, ...args)),
   };
 }
@@ -208,3 +221,58 @@ test('contact cards cannot be inspected on lock or copied by an operation starte
       status: 'verified-card', profileId,
     });
   });
+
+test('the own-card viewer returns and copies exactly the authenticated identity-only card in the current foreground scope', async t => {
+  async function makeIdentity() {
+    const records = new Map();
+    const identity = new FriendsIdentity({
+      async load(key) { return records.get(key) ?? null; },
+      async save(key, value) { records.set(key, value); },
+    });
+    return { identity, profileId: (await identity.create()).profileId };
+  }
+  const local = await makeIdentity();
+  const other = await makeIdentity();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let delay = false;
+  const setup = fixture(t, { identity: {
+    issuePrivateContactCard: input => local.identity.issuePrivateContactCard(input),
+    async get() {
+      if (delay) { entered.resolve(); await release.promise; }
+      return local.identity.get();
+    },
+  } });
+  const foreign = fixture(t, { identity: other.identity });
+  const show = () => setup.invoke('friends-contact-card-show', local.profileId);
+  const copy = text => setup.invoke('friends-contact-card-copy-shown', local.profileId, text);
+  const shown = await show();
+  const decoded = JSON.parse(Buffer.from(shown.text.split(':').at(-1), 'base64url'));
+  assert.equal(decoded.profileId, local.profileId);
+  assert.equal(decoded.expiresAtMs, shown.expiresAtMs);
+  assert.equal(decoded.purpose, 'identity-only');
+  assert.deepEqual(decoded.routes, []);
+  assert.deepEqual(setup.copies, []);
+  const otherCard = await foreign.invoke('friends-contact-card-show', other.profileId);
+  await assert.rejects(copy(otherCard.text), /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  await assert.rejects(copy(shown.text + ' '), /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  const past = Date.now() - 10_000;
+  const issued = expiry => ({ expectedProfileId: local.profileId, selectedRoutes: [],
+    purpose: 'identity-only', expiresAtMs: expiry, maxLifetimeMs: 60_000, clock: () => past });
+  const expiredCard = await local.identity.issuePrivateContactCard(issued(past + 1000));
+  const requestCard = await local.identity.issuePrivateContactCard({ ...issued(past + 60_000), purpose: 'friend-request' });
+  await assert.rejects(copy(serializeContactCard(expiredCard.card)), /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  await assert.rejects(copy(serializeContactCard(requestCard.card)), /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  await assert.rejects(setup.invoke('friends-contact-card-show', other.profileId), /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  await copy(shown.text);
+  assert.deepEqual(setup.copies, [shown.text]);
+  delay = true;
+  const pending = copy(shown.text);
+  await entered.promise;
+  setup.setForeground(false);
+  await assert.rejects(show(), /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  setup.setForeground(true);
+  release.resolve();
+  await assert.rejects(pending, /FRIENDS_CONTACT_CARD_UNAVAILABLE/);
+  assert.deepEqual(setup.copies, [shown.text]);
+});

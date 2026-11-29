@@ -62,7 +62,7 @@ client.then(async window => {
   try {
     await other.loadURL(renderer);
     for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
-      'copyFriendsContactCard', 'inspectFriendsContactCard']) {
+      'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
       assert.equal(rejected, true, `an unrelated webContents cannot call ${method}`);
@@ -118,6 +118,17 @@ client.then(async window => {
   const message = '🐾'.repeat(16384);
   const copy = value => `window.desktop.copyFriendsMessageText(${JSON.stringify(value)})`;
   const rejected = (expression, code) => expression + `.then(() => false, error => error.message.includes('${code}'))`;
+  const showOwn = `window.desktop.showFriendsContactCard('${created.profileId}')`;
+  copiedCard = undefined;
+  const shown = await run(showOwn);
+  assert.deepEqual(Object.keys(shown), ['text', 'expiresAtMs']);
+  assert.ok(shown.expiresAtMs > Date.now());
+  assert.equal(copiedCard, undefined, 'previewing does not modify the clipboard');
+  assert.deepEqual(await run(`window.desktop.inspectFriendsContactCard(${JSON.stringify(shown.text)})`),
+    { status: 'verified-card', profileId: created.profileId });
+  const copyShown = `window.desktop.copyShownFriendsContactCard('${created.profileId}',${JSON.stringify(shown.text)})`;
+  assert.equal(await run(copyShown), undefined);
+  assert.equal(copiedCard, shown.text, 'the clipboard receives the exact shown identity-only card');
   assert.equal(await run(copy(message)), undefined);
   assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
   assert.equal(await run(rejected(copy(message + 'x'), 'FRIENDS_MESSAGE_COPY_INVALID_INPUT')), true);
@@ -125,6 +136,8 @@ client.then(async window => {
   focused = false;
   window.emit('blur');
   assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
+  assert.equal(await run(rejected(showOwn, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
+  assert.equal(await run(rejected(copyShown, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   focused = true;
   powerMonitor.emit('lock-screen');
   assert.equal(await run(rejected(copy('synthetic locked clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);

@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('desktop', {
   listFriendsBlocked: (cursor = null) => ipcRenderer.invoke('friends-blocked-list', { cursor }),
   createFriendsIdentity: () => ipcRenderer.invoke('friends-identity-create'),
   copyFriendsContactCard: profileId => ipcRenderer.invoke('friends-contact-card-copy', profileId),
+  showFriendsContactCard: profileId => ipcRenderer.invoke('friends-contact-card-show', profileId),
+  copyShownFriendsContactCard: (profileId, text) => ipcRenderer.invoke('friends-contact-card-copy-shown', profileId, text),
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   copyFriendsMessageText: text => ipcRenderer.invoke('friends-message-text-copy', text),

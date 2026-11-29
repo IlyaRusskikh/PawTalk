@@ -103,7 +103,7 @@ function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked,
   });
 }
 
-function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard }) {
+function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground }) {
   ipcMain.handle('friends-system-access-get', (event, ...args) => {
     authorized(event);
     if (args.length) throw new Error('FRIENDS_SYSTEM_ACCESS_INVALID_INPUT');
@@ -151,28 +151,54 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
     clipboard.writeText(profileId);
   });
 
-  ipcMain.handle('friends-contact-card-copy', async (event, profileId, ...extra) => {
+  async function issueOwnCard(event, profileId, extra, copy = false) {
     authorized(event);
     if (extra.length || typeof profileId !== 'string' || !profilePattern.test(profileId)) {
       throw new Error('FRIENDS_CONTACT_CARD_INVALID_INPUT');
     }
     const confirm = access.capture();
+    const confirmForeground = copy ? null : captureForeground();
     const nowMs = Date.now();
-    let text;
+    let shown;
     try {
       const result = await identity.issuePrivateContactCard({
         expectedProfileId: profileId, selectedRoutes: [], purpose: 'identity-only',
         expiresAtMs: nowMs + contactCardLifetimeMs, maxLifetimeMs: contactCardLifetimeMs, clock: Date.now,
       });
       if (result.status !== 'issued-card') throw new Error('Card issuance unavailable');
-      text = serializeContactCard(result.card);
+      shown = { text: serializeContactCard(result.card), expiresAtMs: result.card.expiresAtMs };
     } catch {
       authorized(event);
       confirm();
+      confirmForeground?.();
       throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
     }
     authorized(event);
     confirm();
+    confirmForeground?.();
+    if (copy) {
+      clipboard.writeText(shown.text);
+      return;
+    }
+    return shown;
+  }
+
+  ipcMain.handle('friends-contact-card-show', (event, profileId, ...extra) => issueOwnCard(event, profileId, extra));
+  ipcMain.handle('friends-contact-card-copy', (event, profileId, ...extra) => issueOwnCard(event, profileId, extra, true));
+  ipcMain.handle('friends-contact-card-copy-shown', async (event, profileId, text, ...extra) => {
+    authorized(event);
+    if (extra.length || typeof profileId !== 'string' || !profilePattern.test(profileId)) {
+      throw new Error('FRIENDS_CONTACT_CARD_INVALID_INPUT');
+    }
+    const confirm = access.capture();
+    const confirmForeground = captureForeground();
+    const profile = await identity.get().catch(() => null);
+    authorized(event);
+    confirm();
+    confirmForeground();
+    if (profile?.profileId !== profileId || inspectContactCard(text, Date.now(), profileId).status !== 'verified-card') {
+      throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
+    }
     clipboard.writeText(text);
   });
 

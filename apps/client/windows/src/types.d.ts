@@ -124,6 +124,8 @@ interface Window {
     listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
+    showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number }>;
+    copyShownFriendsContactCard?(profileId: string, text: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;

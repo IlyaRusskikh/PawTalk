@@ -123,6 +123,20 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"direct-route-consent", `
+			SELECT json_array(first_profile,first_device,second_profile,second_device,
+				fence,terms_digest,challenge,challenge_expires_at_ms,confirmations,revocation_digest)
+			FROM main.relay_direct_route_consent WHERE relay_id=? AND generation_id=?
+			ORDER BY first_profile,first_device,second_profile,second_device`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.SignalPreKeyPublicationTable)
 	if err != nil {
 		return "", err

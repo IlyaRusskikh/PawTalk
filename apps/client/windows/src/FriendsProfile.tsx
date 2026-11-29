@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } f
 import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
-import { FriendsContactCardVerifier } from './FriendsContactCardDialog';
+import { FriendsContactCardVerifier, FriendsOwnContactCard } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
@@ -35,12 +35,15 @@ type FriendsProfileAccess = {
   create(): Promise<PublicFriendsIdentity>;
   copy?(profileId: string): Promise<void>;
   copyContactCard?(profileId: string): Promise<void>;
+  showContactCard?: NonNullable<NonNullable<Window['desktop']>['showFriendsContactCard']>;
+  copyShownContactCard?: NonNullable<NonNullable<Window['desktop']>['copyShownFriendsContactCard']>;
   inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
   onPrivacyClear?(callback: () => void): () => void;
 };
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
+    showFriendsContactCard, copyShownFriendsContactCard,
     copyFriendsMessageText,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
@@ -58,6 +61,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       load: getFriendsIdentity, create: createFriendsIdentity,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
+      showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
@@ -86,7 +90,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, onPrivacyClear,
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear,
   history, directory, blocked, page, headingRef, onCreated, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -97,6 +101,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const [attempt, setAttempt] = useState(0);
   const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
   const [inspectingContactCard, setInspectingContactCard] = useState(false);
+  const [showingOwnCard, setShowingOwnCard] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [conversationOperation, setConversationOperation] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
   const createPending = useRef(false);
@@ -104,6 +109,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const profileInput = useRef<HTMLInputElement>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
   const restoreInspectFocus = useRef(false);
+  const ownCardTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreOwnCardFocus = useRef(false);
   const notificationsTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreNotificationsFocus = useRef(false);
   const persistReadMark = history?.markRead;
@@ -137,14 +144,26 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     notificationsTrigger.current = null;
     setNotificationsOpen(false);
   }, []);
+  const dismissOwnCard = useCallback(() => {
+    restoreOwnCardFocus.current = false;
+    ownCardTrigger.current = null;
+    setShowingOwnCard(false);
+  }, []);
 
   useLayoutEffect(() => {
     if (page !== 'profile') {
       dismissNotifications();
+      dismissOwnCard();
       restoreInspectFocus.current = false;
       setInspectingContactCard(false);
     }
-  }, [dismissNotifications, page]);
+  }, [dismissNotifications, dismissOwnCard, page]);
+  useLayoutEffect(() => {
+    if (showingOwnCard) return;
+    if (restoreOwnCardFocus.current) ownCardTrigger.current?.focus();
+    restoreOwnCardFocus.current = false;
+    ownCardTrigger.current = null;
+  }, [showingOwnCard]);
   useEffect(() => {
     if (notificationsOpen) return;
     if (restoreNotificationsFocus.current) notificationsTrigger.current?.focus();
@@ -249,6 +268,15 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           onClick={() => void copyProfile(state.profileId, 'card')}>
           {t('Скопировать карточку контакта')}
         </Button>}
+        {showContactCard && copyShownContactCard && <>
+          <Button type="button" aria-haspopup="dialog" onClick={event => {
+            ownCardTrigger.current = event.currentTarget;
+            setShowingOwnCard(true);
+          }}>{t('Моя карточка профиля')}</Button>
+          {showingOwnCard && <FriendsOwnContactCard key={state.profileId} profileId={state.profileId}
+            load={showContactCard} copy={copyShownContactCard} onClear={onPrivacyClear} onPrivacyDismiss={dismissOwnCard}
+            onClose={() => { restoreOwnCardFocus.current = true; setShowingOwnCard(false); }}/>}
+        </>}
         {copyStatus.status === 'copying' && copyStatus.target === 'card' &&
           <p role="status">{t('Копируем карточку контакта…')}</p>}
         {copyStatus.status === 'copied' && <p role="status">{t('Скопировано в буфер обмена.')}</p>}

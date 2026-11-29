@@ -21,7 +21,7 @@ function serializeContactCard(card) {
 
 // Preview authentication of the card payload only. This introduces no local
 // contact pin, fetches no relay, and returns just the public ID for comparison.
-function inspectContactCard(text, nowMs) {
+function inspectContactCard(text, nowMs, ownProfileId) {
   const invalid = { status: 'invalid-card' };
   if (typeof text !== 'string' || text.length > maxTextLength + 32) return invalid;
   const value = text.trim();
@@ -34,12 +34,13 @@ function inspectContactCard(text, nowMs) {
     if (bytes.length > maxPayloadBytes || bytes.toString('base64url') !== encoded) return invalid;
     const card = JSON.parse(decoder.decode(bytes));
     const result = verifyPrivateContactCard({
-      card, expectedProfileId: card?.profileId, pinnedRoot: null, nowMs, maxLifetimeMs: contactCardLifetimeMs,
+      card, expectedProfileId: ownProfileId ?? card?.profileId, pinnedRoot: null, nowMs, maxLifetimeMs: contactCardLifetimeMs,
     });
     if (result.status !== 'verified-card' && result.status !== 'card-expired') return invalid;
     // A stable ordered encoding also rejects duplicate keys and ambiguous
     // representations that JSON.parse would otherwise normalize silently.
     if (serializeContactCard(card) !== value) return invalid;
+    if (ownProfileId !== undefined && (card.purpose !== 'identity-only' || card.routes.length !== 0 || text !== value)) return invalid;
     return result.status === 'verified-card'
       ? { status: 'verified-card', profileId: result.identity.profileId }
       : { status: 'card-expired' };
