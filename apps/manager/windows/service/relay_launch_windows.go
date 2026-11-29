@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -15,6 +16,10 @@ import (
 
 const windowsRelayBootstrapMagic = "PTRLYW01"
 const windowsRelayAttachmentBootstrapMagic = "PTRLYW02"
+const windowsRelayScopedBootstrapMagic = "PTRLYW03"
+const windowsRelayBootstrapPrefixSize = 72
+const windowsRelayBootstrapScopeLimit = 2048
+const windowsRelayBootstrapBufferSize = windowsRelayBootstrapPrefixSize + 2 + windowsRelayBootstrapScopeLimit
 const windowsRelayFileAllAccess = windows.DELETE | windows.READ_CONTROL | windows.WRITE_DAC | windows.WRITE_OWNER | windows.SYNCHRONIZE | 0x1ff
 const windowsRelayDirectoryDeleteChild = 0x0040
 const windowsRelayPayloadAccess = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
@@ -62,7 +67,7 @@ func verifyWindowsRelayServiceConfig(config mgr.Config, launcher, root string) e
 
 type windowsRelaySuspendedChild struct {
 	process               windows.ProcessInformation
-	provision             windows.Handle
+	provision, job        windows.Handle
 	inheritedManagerValue uint64
 	inheritedPayloadValue uint64
 	resumed               bool
@@ -111,7 +116,7 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 	var read windows.Handle
 	inherit := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		InheritHandle: 1, SecurityDescriptor: descriptor}
-	if err := windows.CreatePipe(&read, &holder.provision, &inherit, 256); err != nil {
+	if err := windows.CreatePipe(&read, &holder.provision, &inherit, windowsRelayBootstrapBufferSize); err != nil {
 		return nil, err
 	}
 	defer windows.CloseHandle(read)
@@ -121,6 +126,12 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 			holder.close()
 		}
 	}()
+	// CreatePipe treats the requested size as advisory. The writer sends the
+	// complete frame before resuming the only reader, so verify the capacity.
+	var capacity uint32
+	if err := windows.GetNamedPipeInfo(read, nil, nil, &capacity, nil); err != nil || capacity < windowsRelayBootstrapBufferSize {
+		return nil, errWindowsRelayBootstrap
+	}
 	if err := windows.SetHandleInformation(holder.provision, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
 		return nil, err
 	}
@@ -131,7 +142,18 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 		return nil, err
 	}
 	defer windows.CloseHandle(managerHandle)
-	attributes, err := windows.NewProcThreadAttributeList(1)
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	holder.job = job
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(holder.job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		return nil, err
+	}
+	attributes, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +170,11 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 	}
 	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
 		unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
+		return nil, err
+	}
+	// Attach the Job at creation, before a later handoff can duplicate the
+	// existing exclusive fence into this child.
+	if err := attributes.Update(windowsServerJobListAttribute, unsafe.Pointer(&holder.job), unsafe.Sizeof(holder.job)); err != nil {
 		return nil, err
 	}
 	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
@@ -175,6 +202,7 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 		err = windows.CreateProcessAsUser(primary, application, line, &security, &security, true, flags,
 			environment, directory, &startup.StartupInfo, &holder.process)
 	}
+	runtime.KeepAlive(handles)
 	if err != nil {
 		return nil, err
 	}
@@ -255,6 +283,10 @@ func windowsRelayLaunchPayloadMatches(payload windows.Handle, bootstrap *windows
 // secret only through the inherited read handle, and makes it readable before
 // the suspended child runs.
 func (child *windowsRelaySuspendedChild) resume(pipe string, secret [32]byte) error {
+	return child.resumeWithScope(pipe, secret, nil)
+}
+
+func (child *windowsRelaySuspendedChild) resumeWithScope(pipe string, secret [32]byte, scope []byte) error {
 	if child.resumed || child.provision == 0 || !strings.HasPrefix(pipe, windowsRelayPipePrefix) || secret == ([32]byte{}) {
 		return errWindowsRelayBootstrap
 	}
@@ -262,11 +294,19 @@ func (child *windowsRelaySuspendedChild) resume(pipe string, secret [32]byte) er
 	if err != nil || len(nonce) != 16 || pipe != windowsRelayPipePrefix+hex.EncodeToString(nonce) {
 		return errWindowsRelayBootstrap
 	}
-	var frame [72]byte
+	if scope != nil && (len(scope) == 0 || len(scope) > windowsRelayBootstrapScopeLimit) {
+		return errWindowsRelayBootstrap
+	}
+	var frame [windowsRelayBootstrapBufferSize]byte
 	magic, end := windowsRelayBootstrapMagic, 64
 	if child.inheritedPayloadValue != 0 {
-		magic, end = windowsRelayAttachmentBootstrapMagic, len(frame)
+		magic, end = windowsRelayAttachmentBootstrapMagic, windowsRelayBootstrapPrefixSize
 		binary.BigEndian.PutUint64(frame[64:72], child.inheritedPayloadValue)
+	}
+	if scope != nil {
+		magic, end = windowsRelayScopedBootstrapMagic, windowsRelayBootstrapPrefixSize+2+len(scope)
+		binary.BigEndian.PutUint16(frame[72:74], uint16(len(scope)))
+		copy(frame[74:end], scope)
 	}
 	copy(frame[:8], magic)
 	binary.BigEndian.PutUint64(frame[8:16], child.inheritedManagerValue)
@@ -294,6 +334,10 @@ func (child *windowsRelaySuspendedChild) close() {
 	if child.provision != 0 {
 		windows.CloseHandle(child.provision)
 		child.provision = 0
+	}
+	if child.job != 0 {
+		windows.CloseHandle(child.job)
+		child.job = 0
 	}
 	if child.process.Thread != 0 {
 		windows.CloseHandle(child.process.Thread)

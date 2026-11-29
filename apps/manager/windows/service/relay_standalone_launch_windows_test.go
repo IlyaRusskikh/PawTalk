@@ -110,17 +110,6 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 			windows.CloseHandle(payload)
 		}
 	}()
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer windows.CloseHandle(job)
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		t.Fatal(err)
-	}
 	port := reserveWindowsRelayFixturePort(t)
 	child, err := createWindowsRelaySuspendedChildWithPayload(exe, func(inherited windows.Handle) []string {
 		return []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
@@ -134,9 +123,6 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	}
 	payload = 0
 	defer child.close()
-	if err := windows.AssignProcessToJobObject(job, child.process.Process); err != nil {
-		t.Fatal(err)
-	}
 	host, err := bindWindowsRelayHostPipe(child.process.Process, descriptor)
 	if err != nil {
 		t.Fatal(err)

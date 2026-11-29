@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,40 +19,37 @@ import (
 )
 
 type fixtureRelayParkSCM struct {
-	config   mgr.Config
-	status   svc.Status
-	changes  []string
-	args     []string
-	startErr error
-	onStart  func()
-	onEnable func()
+	config      mgr.Config
+	status      svc.Status
+	configReads int
+	queryReads  int
+	args        []string
+	startCalls  int
+	startErr    error
+	onConfig    func()
+	onQuery     func()
 }
 
-func (service *fixtureRelayParkSCM) Config() (mgr.Config, error) { return service.config, nil }
-func (service *fixtureRelayParkSCM) Query() (svc.Status, error)  { return service.status, nil }
+func (service *fixtureRelayParkSCM) Config() (mgr.Config, error) {
+	service.configReads++
+	if service.onConfig != nil {
+		service.onConfig()
+	}
+	return service.config, nil
+}
+
+func (service *fixtureRelayParkSCM) Query() (svc.Status, error) {
+	service.queryReads++
+	if service.onQuery != nil {
+		service.onQuery()
+	}
+	return service.status, nil
+}
 
 func (service *fixtureRelayParkSCM) Start(args ...string) error {
+	service.startCalls++
 	service.args = slices.Clone(args)
-	service.changes = append(service.changes, "start")
-	if service.onStart != nil {
-		service.onStart()
-	}
 	return service.startErr
-}
-
-func (service *fixtureRelayParkSCM) setSIDType(value uint32) error {
-	service.changes = append(service.changes, fmt.Sprintf("sid:%d", value))
-	service.config.SidType = value
-	return nil
-}
-
-func (service *fixtureRelayParkSCM) setStartType(value uint32) error {
-	service.changes = append(service.changes, fmt.Sprintf("type:%d", value))
-	service.config.StartType = value
-	if value == windows.SERVICE_DEMAND_START && service.onEnable != nil {
-		service.onEnable()
-	}
-	return nil
 }
 
 func fixtureStoppedRelaySCM(t *testing.T) (*fixtureRelayParkSCM, string, string) {
@@ -61,55 +57,76 @@ func fixtureStoppedRelaySCM(t *testing.T) (*fixtureRelayParkSCM, string, string)
 	root := filepath.Join(t.TempDir(), "PawTalk Test")
 	launcher := filepath.Join(t.TempDir(), "PawTalk Manager.exe")
 	return &fixtureRelayParkSCM{config: mgr.Config{
-		ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: windows.SERVICE_DISABLED,
+		ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: windows.SERVICE_DEMAND_START,
 		ServiceStartName: "NT AUTHORITY\\LocalService", BinaryPathName: windows.ComposeCommandLine([]string{launcher, "--service", "server", root}),
+		SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED,
 	}, status: svc.Status{State: svc.Stopped}}, launcher, root
 }
 
-func TestWindowsRelaySCMHandoffTemporarilyEnablesOnlyExactStoppedServer(t *testing.T) {
-	for _, scenario := range []string{"disabled", "enabled", "cancelled", "concurrent-start", "competing-reconfigure", "wrong-image", "running", "exiting"} {
+func TestWindowsRelaySCMHandoffStartsOnlyExactProvisionedServer(t *testing.T) {
+	for _, scenario := range []string{"unrestricted", "restricted", "disabled", "automatic", "no-sid", "cancelled",
+		"concurrent-start", "startup-type-changed", "sid-type-changed", "wrong-account", "wrong-image", "running", "exiting"} {
 		t.Run(scenario, func(t *testing.T) {
 			service, launcher, root := fixtureStoppedRelaySCM(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var want []string
-			ok := false
+			startCalls := 0
+			wantError := errWindowsRelayPark
 			switch scenario {
-			case "disabled":
-				want, ok = []string{"sid:1", "type:3", "start", "type:4"}, true
-			case "enabled":
-				service.config.StartType = windows.SERVICE_AUTO_START
+			case "unrestricted":
+				startCalls, wantError = 1, nil
+			case "restricted":
 				service.config.SidType = windows.SERVICE_SID_TYPE_RESTRICTED
-				want, ok = []string{"start"}, true
+				startCalls, wantError = 1, nil
+			case "disabled":
+				service.config.StartType = windows.SERVICE_DISABLED
+			case "automatic":
+				service.config.StartType = windows.SERVICE_AUTO_START
+			case "no-sid":
+				service.config.SidType = windows.SERVICE_SID_TYPE_NONE
+				wantError = errWindowsRelayServiceConfiguration
 			case "cancelled":
-				service.onEnable = cancel
-				want = []string{"sid:1", "type:3", "type:4"}
+				service.onQuery = func() {
+					if service.queryReads == 2 {
+						cancel()
+					}
+				}
 			case "concurrent-start":
 				service.startErr = windows.ERROR_SERVICE_ALREADY_RUNNING
-				want = []string{"sid:1", "type:3", "start", "type:4"}
-			case "competing-reconfigure":
-				service.onStart = func() { service.config.StartType = windows.SERVICE_AUTO_START }
-				want = []string{"sid:1", "type:3", "start"}
+				startCalls, wantError = 1, service.startErr
+			case "startup-type-changed":
+				service.onConfig = func() {
+					if service.configReads == 2 {
+						service.config.StartType = windows.SERVICE_AUTO_START
+					}
+				}
+			case "sid-type-changed":
+				service.onConfig = func() {
+					if service.configReads == 2 {
+						service.config.SidType = windows.SERVICE_SID_TYPE_RESTRICTED
+					}
+				}
+			case "wrong-account":
+				service.config.ServiceStartName = "LocalSystem"
+				wantError = errWindowsRelayServiceConfiguration
 			case "wrong-image":
 				service.config.BinaryPathName = windows.ComposeCommandLine([]string{launcher + ".other", "--service", "server", root})
+				wantError = errWindowsRelayServiceConfiguration
 			case "running":
 				service.status = svc.Status{State: svc.Running, ProcessId: 500}
 			case "exiting":
 				service.status = svc.Status{State: svc.Stopped, ProcessId: 500}
 			}
-			started, err := startWindowsRelayParkedService(ctx, service, launcher, root, fixtureRelayParkName)
-			if (err == nil) != ok || started != (ok || scenario == "competing-reconfigure") || !slices.Equal(service.changes, want) {
-				t.Fatalf("start=%t, err=%v, changes=%v, want %v", started, err, service.changes, want)
+			config, err := startWindowsRelayParkedService(ctx, service, launcher, root, fixtureRelayParkName)
+			if !errors.Is(err, wantError) || service.startCalls != startCalls {
+				t.Fatalf("Start calls = %d, err = %v; want %d, %v", service.startCalls, err, startCalls, wantError)
 			}
-			if slices.Contains(want, "start") && !slices.Equal(service.args, []string{windowsRelayParkArgument, fixtureRelayParkName}) {
+			if startCalls != 0 && !slices.Equal(service.args, []string{windowsRelayParkArgument, fixtureRelayParkName}) {
 				t.Fatalf("SCM start arguments drifted: %v", service.args)
 			}
-			wantType := uint32(windows.SERVICE_DISABLED)
-			if scenario == "enabled" || scenario == "competing-reconfigure" {
-				wantType = windows.SERVICE_AUTO_START
-			}
-			if service.config.StartType != wantType {
-				t.Fatalf("startup type changed: %d", service.config.StartType)
+			if err == nil && (service.configReads != 2 || service.queryReads != 2 ||
+				config.SidType != service.config.SidType || config.StartType != windows.SERVICE_DEMAND_START) {
+				t.Fatalf("start did not return the rechecked registration: %+v", config)
 			}
 		})
 	}

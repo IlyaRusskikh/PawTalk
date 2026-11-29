@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"io"
 	"os"
@@ -216,7 +217,7 @@ func TestWindowsRelayQualifiedLaunchOwnsChildLifetime(t *testing.T) {
 			source.Store(true)
 			done := make(chan error, 1)
 			go func() {
-				done <- runWindowsRelayChild(ctx, child, binding, source.Load, func() (*windowsRelayHostPipe, error) {
+				done <- runWindowsRelayChild(ctx, child, binding, nil, source.Load, func() (*windowsRelayHostPipe, error) {
 					return bindWindowsRelayHostPipe(child.process.Process, descriptor)
 				}, func(ctx context.Context, handles []string) *exec.Cmd {
 					return exec.CommandContext(ctx, executable(), append([]string{helper, "--", test.worker}, handles...)...)
@@ -254,6 +255,65 @@ func TestWindowsRelayQualifiedLaunchOwnsChildLifetime(t *testing.T) {
 				if _, err := os.Stat(report); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("worker denial let the child resume: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestWindowsRelayQualifiedLaunchScopedBootstrapInterop(t *testing.T) {
+	exe := os.Getenv("PAWTALK_TEST_RELAY_SERVER_BOOTSTRAP_EXE")
+	if exe == "" {
+		t.Skip("requires a disposable compiled Server test executable")
+	}
+	if !filepath.IsAbs(exe) || filepath.Base(exe) != "pawtalk-relay-bootstrap-server.exe" {
+		t.Fatal("invalid isolated Server test executable")
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := user.User.Sid.String()
+	descriptor, err := windows.SecurityDescriptorFromString("O:" + sid + "D:P(A;;GA;;;" + sid + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := windowsRelayVerifiedLaunchPlan{
+		binding: windowsRelayWorkerBinding{Project: "pawtalk-012345abcdef", RelayID: strings.Repeat("a", 64),
+			Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("1", 32)},
+		genesis: strings.Repeat("c", 64), stateBinding: strings.Repeat("d", 64),
+	}
+	metadata, err := plan.scopedBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const helper = "-test.run=^TestWindowsRelayScopedBootstrapNativeChild$"
+	for _, test := range []struct {
+		name        string
+		wire        []byte
+		wantSuccess bool
+	}{
+		{"authorized scope", metadata, true},
+		{"surplus field", append([]byte(`{"unexpected":false,`), metadata[1:]...), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			child, err := createWindowsRelaySuspendedChild(exe, func(handle windows.Handle) []string {
+				return []string{helper, "--", strconv.FormatUint(uint64(handle), 10), strconv.Itoa(os.Getpid()),
+					base64.RawURLEncoding.EncodeToString(metadata)}
+			}, windowsRelayQualifiedTestDirectory(t), nil, descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer child.close()
+			defer windows.TerminateProcess(child.process.Process, 1)
+			if err := child.resumeWithScope(windowsRelayPipePrefix+strings.Repeat("1", 32), [32]byte{1}, test.wire); err != nil {
+				t.Fatal(err)
+			}
+			if err := (&serviceProcess{handle: child.process.Process}).wait(6 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			var code uint32
+			if err := windows.GetExitCodeProcess(child.process.Process, &code); err != nil || (code == 0) != test.wantSuccess {
+				t.Fatalf("Server child exited with code %d, success required %t: %v", code, test.wantSuccess, err)
 			}
 		})
 	}

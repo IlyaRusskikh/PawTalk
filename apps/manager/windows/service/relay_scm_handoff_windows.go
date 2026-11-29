@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,8 +17,6 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
-
-var errWindowsRelayRestoreStartType = errors.New("restore Relay Server startup type")
 
 type windowsRelayParkedSource struct {
 	root       string
@@ -100,37 +97,26 @@ type windowsRelayParkSCM interface {
 	Config() (mgr.Config, error)
 	Query() (svc.Status, error)
 	Start(...string) error
-	setSIDType(uint32) error
-	setStartType(uint32) error
 }
 
-type windowsRelayParkService struct{ *mgr.Service }
-
-func (service windowsRelayParkService) setSIDType(kind uint32) error {
-	return windows.ChangeServiceConfig2(service.Handle, windows.SERVICE_CONFIG_SERVICE_SID_INFO, (*byte)(unsafe.Pointer(&kind)))
-}
-
-func (service windowsRelayParkService) setStartType(kind uint32) error {
-	return windows.ChangeServiceConfig(service.Handle, windows.SERVICE_NO_CHANGE, kind, windows.SERVICE_NO_CHANGE,
-		nil, nil, nil, nil, nil, nil, nil)
-}
-
-func stoppedWindowsRelayParkConfig(service windowsRelayParkSCM, launcher, root string) (mgr.Config, error) {
+func qualifiedWindowsRelayParkConfig(service windowsRelayParkSCM, launcher, root string) (mgr.Config, error) {
 	config, err := service.Config()
 	if err != nil {
 		return config, err
 	}
-	qualified := config
-	if qualified.SidType == windows.SERVICE_SID_TYPE_NONE {
-		qualified.SidType = windows.SERVICE_SID_TYPE_UNRESTRICTED
-	}
-	if err := verifyWindowsRelayServiceConfig(qualified, launcher, root); err != nil {
+	if err := verifyWindowsRelayServiceConfig(config, launcher, root); err != nil {
 		return config, err
 	}
-	switch config.StartType {
-	case windows.SERVICE_DISABLED, windows.SERVICE_DEMAND_START, windows.SERVICE_AUTO_START:
-	default:
+	if config.StartType != windows.SERVICE_DEMAND_START {
 		return config, errWindowsRelayPark
+	}
+	return config, nil
+}
+
+func stoppedWindowsRelayParkConfig(service windowsRelayParkSCM, launcher, root string) (mgr.Config, error) {
+	config, err := qualifiedWindowsRelayParkConfig(service, launcher, root)
+	if err != nil {
+		return config, err
 	}
 	state, err := service.Query()
 	if err != nil {
@@ -142,81 +128,24 @@ func stoppedWindowsRelayParkConfig(service windowsRelayParkSCM, launcher, root s
 	return config, nil
 }
 
-// Only a disabled registration needs a temporary startup-type change.
-// Restore it immediately after Start, before proceeding to use the parked
-// process, and on every earlier exit. No ImagePath or recovery settings change.
-func startWindowsRelayParkedService(ctx context.Context, service windowsRelayParkSCM, launcher, root, address string) (started bool, result error) {
+// Enrollment provisions the demand-start registration and service SID. Parking
+// only starts that registration and does not need SCM change-config access.
+func startWindowsRelayParkedService(ctx context.Context, service windowsRelayParkSCM, launcher, root, address string) (mgr.Config, error) {
 	if !windowsRelayParkName(address) || ctx.Err() != nil {
-		return false, errWindowsRelayPark
+		return mgr.Config{}, errWindowsRelayPark
 	}
 	config, err := stoppedWindowsRelayParkConfig(service, launcher, root)
 	if err != nil {
-		return false, err
-	}
-	originalStartType := config.StartType
-	if config.SidType == windows.SERVICE_SID_TYPE_NONE {
-		if err := service.setSIDType(windows.SERVICE_SID_TYPE_UNRESTRICTED); err != nil {
-			return false, err
-		}
-		config, err = stoppedWindowsRelayParkConfig(service, launcher, root)
-		if err != nil {
-			return false, err
-		}
-		if config.SidType != windows.SERVICE_SID_TYPE_UNRESTRICTED || config.StartType != originalStartType {
-			return false, errWindowsRelayPark
-		}
-	}
-	expectedStartType := originalStartType
-	if originalStartType == windows.SERVICE_DISABLED {
-		expectedStartType = windows.SERVICE_DEMAND_START
-		defer func() {
-			if err := restoreWindowsRelayDisabledStart(service, launcher, root); err != nil {
-				result = errors.Join(result, fmt.Errorf("%w: %w", errWindowsRelayRestoreStartType, err))
-			}
-		}()
-		if err := service.setStartType(expectedStartType); err != nil {
-			return false, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
+		return mgr.Config{}, err
 	}
 	latest, err := stoppedWindowsRelayParkConfig(service, launcher, root)
 	if err != nil {
-		return false, err
+		return mgr.Config{}, err
 	}
-	if latest.SidType != config.SidType || latest.StartType != expectedStartType || ctx.Err() != nil {
-		return false, errWindowsRelayPark
+	if latest.SidType != config.SidType || ctx.Err() != nil {
+		return mgr.Config{}, errWindowsRelayPark
 	}
-	err = service.Start(windowsRelayParkArgument, address)
-	return err == nil, err
-}
-
-func restoreWindowsRelayDisabledStart(service windowsRelayParkSCM, launcher, root string) error {
-	config, err := service.Config()
-	if err != nil {
-		return err
-	}
-	if err := verifyWindowsRelayServiceConfig(config, launcher, root); err != nil {
-		return err
-	}
-	if config.StartType == windows.SERVICE_DISABLED {
-		return nil
-	}
-	if config.StartType != windows.SERVICE_DEMAND_START {
-		return errWindowsRelayPark
-	}
-	if err := service.setStartType(windows.SERVICE_DISABLED); err != nil {
-		return err
-	}
-	config, err = service.Config()
-	if err != nil {
-		return err
-	}
-	if config.StartType != windows.SERVICE_DISABLED {
-		return errWindowsRelayPark
-	}
-	return verifyWindowsRelayServiceConfig(config, launcher, root)
+	return latest, service.Start(windowsRelayParkArgument, address)
 }
 
 func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *windowsRelayParkedSource, result error) {
@@ -241,9 +170,6 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 	launcher := executable()
 	defer func() {
 		if parked == nil {
-			if registered != nil && errors.Is(result, errWindowsRelayRestoreStartType) {
-				result = errors.Join(result, restoreWindowsRelayDisabledStart(windowsRelayParkService{registered}, launcher, root))
-			}
 			result = errors.Join(result, finishWindowsRelayPark(registered, process, pipe, fence))
 		}
 	}()
@@ -253,7 +179,7 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 	}
 	defer windows.CloseServiceHandle(scm)
 	name := serviceName("server", root)
-	handle, err := windows.OpenService(scm, wide(name), windows.SERVICE_QUERY_CONFIG|windows.SERVICE_CHANGE_CONFIG|
+	handle, err := windows.OpenService(scm, wide(name), windows.SERVICE_QUERY_CONFIG|
 		windows.SERVICE_QUERY_STATUS|windows.SERVICE_START|windows.SERVICE_STOP)
 	if err != nil {
 		return nil, err
@@ -264,20 +190,22 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 		return nil, err
 	}
 	pipe = channel
-	started, startErr := startWindowsRelayParkedService(ctx, windowsRelayParkService{registered}, launcher, root, address)
-	if !started {
-		return nil, startErr
+	config, err := startWindowsRelayParkedService(ctx, registered, launcher, root, address)
+	if err != nil {
+		return nil, err
 	}
 	startup, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
 	process, err = pinWindowsRelayParkedProcess(startup, registered, launcher, service)
-	if startErr != nil {
-		// The start itself succeeded. Keep the fence and exact handle
-		// through cleanup even if restoring the startup type failed.
-		return nil, errors.Join(startErr, err)
-	}
 	if err != nil {
 		return nil, err
+	}
+	latest, err := qualifiedWindowsRelayParkConfig(registered, launcher, root)
+	if err != nil {
+		return nil, err
+	}
+	if latest.SidType != config.SidType {
+		return nil, errWindowsRelayPark
 	}
 	parked, err = acceptWindowsRelayPark(startup, ctx, root, process, pipe, fence)
 	if err != nil {

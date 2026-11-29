@@ -53,24 +53,10 @@ func verifyInheritedWindowsRelayStartup(ctx context.Context, store *membershipSt
 
 func readWindowsRelayBootstrap(inherited windows.Handle, owner *windows.SID) (relayWindowsBootstrap, error) {
 	denied := relayWindowsBootstrap{}
-	if inherited == 0 || inherited == windows.InvalidHandle || owner == nil {
-		return denied, errRelayHostObservationDenied
-	}
-	sourceType, err := windows.GetFileType(inherited)
-	if err != nil || sourceType != windows.FILE_TYPE_PIPE ||
-		!relayWindowsHandleInherited(inherited) {
-		return denied, errRelayHostObservationDenied
-	}
-	descriptor, err := windows.GetSecurityInfo(inherited, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	source, err := openWindowsRelayBootstrapSource(inherited, owner, false)
 	if err != nil {
-		return denied, errRelayHostObservationDenied
+		return denied, err
 	}
-	actual, _, err := descriptor.Owner()
-	if err != nil || actual == nil || !actual.Equals(owner) ||
-		windows.SetHandleInformation(inherited, windows.HANDLE_FLAG_INHERIT, 0) != nil {
-		return denied, errRelayHostObservationDenied
-	}
-	source := os.NewFile(uintptr(inherited), "Relay launch bootstrap")
 	defer source.Close()
 	var wire [73]byte
 	defer clear(wire[:])
@@ -79,11 +65,42 @@ func readWindowsRelayBootstrap(inherited windows.Handle, owner *windows.SID) (re
 		(n != 72 || string(wire[:8]) != relayWindowsAttachmentBootstrapMagic) {
 		return denied, errRelayHostObservationDenied
 	}
+	return takeWindowsRelayBootstrapHandles(inherited, owner, wire[:n], false)
+}
+
+func openWindowsRelayBootstrapSource(inherited windows.Handle, owner *windows.SID, scoped bool) (*os.File, error) {
+	if inherited == 0 || inherited == windows.InvalidHandle || owner == nil || !owner.IsValid() {
+		return nil, errRelayHostObservationDenied
+	}
+	sourceType, err := windows.GetFileType(inherited)
+	if err != nil || sourceType != windows.FILE_TYPE_PIPE || !relayWindowsHandleInherited(inherited) {
+		return nil, errRelayHostObservationDenied
+	}
+	security := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION)
+	if scoped {
+		security |= windows.DACL_SECURITY_INFORMATION
+	}
+	descriptor, err := windows.GetSecurityInfo(inherited, windows.SE_KERNEL_OBJECT, security)
+	if err != nil {
+		return nil, errRelayHostObservationDenied
+	}
+	actual, _, err := descriptor.Owner()
+	if err != nil || actual == nil || !actual.Equals(owner) || (scoped && !windowsRelayScopedBootstrapDACL(descriptor, owner)) ||
+		windows.SetHandleInformation(inherited, windows.HANDLE_FLAG_INHERIT, 0) != nil {
+		return nil, errRelayHostObservationDenied
+	}
+	return os.NewFile(uintptr(inherited), "Relay launch bootstrap"), nil
+}
+
+func takeWindowsRelayBootstrapHandles(inherited windows.Handle, owner *windows.SID, wire []byte,
+	optionalPayload bool) (relayWindowsBootstrap, error) {
+	denied := relayWindowsBootstrap{}
 	handle := binary.BigEndian.Uint64(wire[8:16])
 	bootstrap := relayWindowsBootstrap{
 		pipe: relayWindowsPipePrefix + hex.EncodeToString(wire[16:32]), manager: windows.Handle(handle),
 		secret: [32]byte(wire[32:64]),
 	}
+	defer clear(bootstrap.secret[:])
 	if uint64(bootstrap.manager) != handle || bootstrap.manager == 0 || bootstrap.manager == windows.InvalidHandle ||
 		bootstrap.manager == inherited || bootstrap.secret == ([32]byte{}) {
 		return denied, errRelayHostObservationDenied
@@ -93,8 +110,11 @@ func readWindowsRelayBootstrap(inherited windows.Handle, owner *windows.SID) (re
 		windows.SetHandleInformation(bootstrap.manager, windows.HANDLE_FLAG_INHERIT, 0) != nil {
 		return denied, errRelayHostObservationDenied
 	}
-	if n == 72 {
+	if len(wire) == 72 {
 		value := binary.BigEndian.Uint64(wire[64:72])
+		if optionalPayload && value == 0 {
+			return bootstrap, nil
+		}
 		bootstrap.payload = windows.Handle(value)
 		if uint64(bootstrap.payload) != value || bootstrap.payload == inherited ||
 			bootstrap.payload == bootstrap.manager || !takeWindowsRelayPayload(bootstrap.payload, owner) {

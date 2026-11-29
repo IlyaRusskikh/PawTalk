@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -32,23 +32,26 @@ type windowsRelayVerifiedLaunchPlan struct {
 	serverArgs                 func(windows.Handle) []string
 	environment                *uint16
 	binding                    windowsRelayWorkerBinding
+	genesis, stateBinding      string
 	payload                    windows.Handle
 }
 
-func (plan windowsRelayVerifiedLaunchPlan) validInputs() bool {
-	canonicalHex := func(value string, size int) bool {
-		if len(value) != size {
-			return false
-		}
-		bytes, err := hex.DecodeString(value)
-		return err == nil && hex.EncodeToString(bytes) == value
+func windowsRelayLaunchHex(value string, size int) bool {
+	if len(value) != size {
+		return false
 	}
+	bytes, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(bytes) == value
+}
+
+func (plan windowsRelayVerifiedLaunchPlan) validInputs() bool {
 	return filepath.IsAbs(plan.root) && filepath.IsAbs(plan.serverImage) && filepath.IsAbs(plan.workDir) &&
 		plan.imageSHA256 != ([sha256.Size]byte{}) &&
 		plan.serverArgs != nil && plan.environment != nil && strings.HasPrefix(plan.binding.Project, "pawtalk-") &&
-		canonicalHex(strings.TrimPrefix(plan.binding.Project, "pawtalk-"), 12) &&
-		canonicalHex(plan.binding.RelayID, 64) && canonicalHex(plan.binding.Generation, 64) &&
-		canonicalHex(plan.binding.RuntimeID, 32)
+		windowsRelayLaunchHex(strings.TrimPrefix(plan.binding.Project, "pawtalk-"), 12) &&
+		windowsRelayLaunchHex(plan.binding.RelayID, 64) && windowsRelayLaunchHex(plan.binding.Generation, 64) &&
+		windowsRelayLaunchHex(plan.binding.RuntimeID, 32) && windowsRelayLaunchHex(plan.stateBinding, 64) &&
+		(plan.genesis == "" || windowsRelayLaunchHex(plan.genesis, 64))
 }
 
 func (plan windowsRelayVerifiedLaunchPlan) valid() bool {
@@ -56,9 +59,22 @@ func (plan windowsRelayVerifiedLaunchPlan) valid() bool {
 		strings.EqualFold(filepath.Clean(plan.root), plan.parked.root)
 }
 
+func (plan windowsRelayVerifiedLaunchPlan) scopedBootstrap() ([]byte, error) {
+	return json.Marshal(struct {
+		windowsRelayWorkerBinding
+		Genesis      string `json:"genesis"`
+		Policy       string `json:"policy"`
+		StateBinding string `json:"stateBinding"`
+	}{plan.binding, plan.genesis, "pawtalk-relay-v1", plan.stateBinding})
+}
+
 func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifiedLaunchPlan) (result error) {
 	if !plan.validInputs() || ctx.Err() != nil {
 		return errWindowsRelayLaunchPlan
+	}
+	scope, err := plan.scopedBootstrap()
+	if err != nil {
+		return err
 	}
 	if _, err := localWindowsRelaySystem(); err != nil {
 		return errWindowsRelayPeer
@@ -119,11 +135,7 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	}
 	registered := &mgr.Service{Name: serviceName, Handle: handle}
 	defer registered.Close()
-	config, err := registered.Config()
-	if err != nil {
-		return err
-	}
-	if err := verifyWindowsRelayServiceConfig(config, executable(), root); err != nil {
+	if _, err := qualifiedWindowsRelayParkConfig(registered, executable(), root); err != nil {
 		return err
 	}
 	sourceMatches := func() bool {
@@ -167,7 +179,7 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	if err := duplicateWindowsRelayParkFence(plan.parked.fence, child.process.Process); err != nil {
 		return err
 	}
-	return runWindowsRelayChild(ctx, child, plan.binding, live, func() (*windowsRelayHostPipe, error) {
+	return runWindowsRelayChild(ctx, child, plan.binding, scope, live, func() (*windowsRelayHostPipe, error) {
 		return newWindowsRelayHostPipe(root, child.process.Process)
 	}, func(ctx context.Context, handles []string) *exec.Cmd {
 		return python(ctx, script, append([]string{root}, handles...)...)
@@ -341,31 +353,18 @@ func openWindowsRelayVerifiedImage(path string, expected [sha256.Size]byte) (*wi
 
 // This lifecycle also runs with the existing same-account native fixtures.
 // Production uses only its registered, token-verified constructors above.
-func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding,
-	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) error {
+func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding, scope []byte,
+	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) (result error) {
 	if ctx.Err() != nil || !sourceLive() {
 		return errWindowsRelayPeer
 	}
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(job)
-	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
-		return err
-	}
-	if err := windows.AssignProcessToJobObject(job, child.process.Process); err != nil {
-		return err
-	}
-	// Stop the job before releasing the pinned process handle. Cancellation
-	// can end the broker while a child is still blocked in startup.
+	// The child may have exited before its media processes. Drain its Job
+	// before the caller releases the exclusive launch fence.
 	defer func() {
-		if windowsRelayProcessAlive(child.process.Process) {
-			_ = windows.TerminateJobObject(job, 1)
-			_, _ = windows.WaitForSingleObject(child.process.Process, 5000)
+		drainErr := drainWindowsServerJob(child.job, 9*time.Second)
+		processErr := (&serviceProcess{handle: child.process.Process}).wait(5 * time.Second)
+		if drainErr != nil || processErr != nil {
+			result = errors.Join(result, drainErr, processErr)
 		}
 	}()
 	host, err := bind()
@@ -404,7 +403,7 @@ func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild
 			<-done
 		}
 	}()
-	if err := child.resume(host.name, secret); err != nil {
+	if err := child.resumeWithScope(host.name, secret, scope); err != nil {
 		return err
 	}
 	clear(secret[:])
