@@ -2404,6 +2404,45 @@ test('friend code revocation closes the mailbox on a false or ambiguous acknowle
   }
 });
 
+test('friend code issue and revoke require each supplied send fence to authorize exactly one handoff', async t => {
+  const codeId = hexId('9');
+  const issued = { friendCode: friendRequest.friendCode, expiresAtMs: friendRequest.expiresAtMs };
+  for (const operation of ['issueFriendCode', 'revokeFriendCode']) {
+    await t.test(operation, { timeout: 3000 }, async subtest => {
+      const observed = Promise.withResolvers();
+      const relay = await fixture(subtest, (input, response, reply) => {
+        assert.deepEqual(input, { op: operation, codeId });
+        observed.resolve();
+        reply(response, 200, operation === 'issueFriendCode' ? issued : { ok: true });
+        return true;
+      }, undefined, { scopes: 2 });
+      const mailbox = await relay.open();
+      const run = guard => mailbox[operation](codeId, guard);
+      await assert.rejects(run({ beforeSend() {}, withSend() {} }), invalid);
+      let retired;
+      await assert.rejects(run({ withSend(start) { retired = start; } }), invalid);
+      assert.throws(() => retired(), invalid);
+      const scope = new AbortController();
+      await assert.rejects(run({ signal: scope.signal, withSend(start) { scope.abort(); start(); } }), closed);
+      assert.deepEqual(relay.seen.slice(2), []);
+
+      const released = Promise.withResolvers();
+      const pending = run({ async withSend(start) {
+        start();
+        assert.throws(() => start(), invalid);
+        await released.promise;
+      } });
+      try {
+        await Promise.race([observed.promise, pending.then(() => assert.fail('response escaped the handoff fence'))]);
+        assert.deepEqual(relay.seen.slice(2), [{ op: operation, codeId }]);
+      } finally {
+        released.resolve();
+      }
+      assert.deepEqual(await pending, operation === 'issueFriendCode' ? issued : undefined);
+    });
+  }
+});
+
 function ordinaryPreKeyProof() {
   const ecPublic = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]).toString('base64url');
   const pqPublic = Buffer.concat([Buffer.of(8), Buffer.alloc(1568, 7)]).toString('base64url');

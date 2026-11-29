@@ -9,11 +9,71 @@ const { connect } = require('node:tls');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { uploadResumableRelayAttachment } = require('../electron/dm-relay-attachment-upload.cjs');
 const { signRelayDeviceChallenge } = require('../electron/dm-relay-session.cjs');
+const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
+const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { changeCurrentFriendsCode } = require('../electron/friends-native-friend-code.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
+const { fixtureAdmissionStorage, fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
 const deny = error => error.code === 'DM_RELAY_MAILBOX_DENIED';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function prepareFriendCodeAdapter(fixture, deviceKey, signal) {
+  const { profileId, deviceId, relayId, generationId, fingerprint, rosterHead } = fixture.recipient.expected;
+  const { grantId, grantExpiresAtMs, roster } = fixture.friendCodeAuthority;
+  const origin = 'https://relay.pawtalk.net';
+  const route = { origin, relayId, generationId, tlsFingerprint: fingerprint };
+  const pinnedRoot = roster.root;
+  const publicDeviceKey = roster.approval.writerKey;
+  assert.equal(roster.approval.writerDevice, deviceId);
+  const clock = Date.now;
+  const records = new Map();
+  // Signed Go fixture input, real roster/admission policy, disposable Node
+  // storage and injected identity readers. TLS signs with the Go device key.
+  const credentials = {
+    async load(key) { return records.get(key) ?? null; },
+    async save(key, value) { records.set(key, value); },
+  };
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+  const observed = await rosters.observe({ localProfileId: profileId, pinnedRoot, proof: roster, nowMs: clock() });
+  assert.equal(observed.decision, 'accepted');
+  assert.equal(observed.head.digest, rosterHead);
+  const admissions = new FriendsRelayAdmissions({ storage: fixtureAdmissionStorage(credentials), profileId, clock });
+  const admission = await admissions.save({ expectedRevision: 0, requireCurrent: () => true,
+    result: { origin, relayId, generationId, fingerprint, grantId, profileId, deviceId, expiresAtMs: grantExpiresAtMs } });
+  assert.equal(admission.status, 'saved');
+  const identity = { async get() { return { profileId, profileKey: pinnedRoot }; } };
+  const devices = {
+    async get(requested) {
+      assert.equal(requested, profileId);
+      return { profileId, deviceId, deviceKey: publicDeviceKey };
+    },
+    signRelayChallenge({ withCurrent, ...challenge }) {
+      return withCurrent(() => signRelayDeviceChallenge({ ...challenge, deviceKey, clock }));
+    },
+  };
+  const openTLS = fixtureTLS(fixture, origin, fingerprint);
+  return async (operation, codeId, retireAt) => {
+    let current = true;
+    let gates = 0;
+    const checkedRosters = {
+      readStoredProof: rosters.readStoredProof.bind(rosters),
+      readCurrentDevice: rosters.readCurrentDevice.bind(rosters),
+      useCurrentDevice(input, work) {
+        return rosters.useCurrentDevice(input, device => {
+          if (++gates === retireAt) current = false;
+          return work(device);
+        });
+      },
+    };
+    const result = await changeCurrentFriendsCode({ identity, devices, rosters: checkedRosters, admissions, profileId, route,
+      codeId, operation, requireCurrent: () => current, clock, signal, openTLS });
+    assert.equal(gates, retireAt ?? 5, 'check begin, signature, finish, operation, and reply at protected handoffs');
+    return result;
+  };
+}
 
 async function exerciseDirectConsent({ sender, recipient, submission, key, termsDigest, routeExpiresAtMs }) {
   assert.equal(sender.supportsDirectConsent, true);
@@ -242,8 +302,15 @@ async function main() {
     const sibling = await open(fixture.sibling);
     if (fixture.foreign) {
       const foreign = await open(fixture.foreign);
+      const changeCode = await prepareFriendCodeAdapter(fixture, decodeKey(fixture.recipient), signal);
       const codeId = 'f'.repeat(64);
-      const issued = await recipient.issueFriendCode(codeId);
+      const stopped = await changeCode('issue', codeId, 4);
+      assert.equal(stopped.status, 'unavailable');
+      assert.equal(Object.hasOwn(stopped, 'friendCode'), false);
+      const issued = await changeCode('issue', codeId);
+      assert.equal(issued.status, 'issued');
+      assert.equal(issued.codeId, codeId);
+      assert.equal(/^[A-Za-z0-9_-]{43}$/.test(issued.friendCode), true);
       assert(issued.expiresAtMs > expiresAtMs);
       await assert.rejects(sibling.issueFriendCode(codeId), deny);
       const senderProof = signFriendsSignalIdentityProof({
@@ -308,7 +375,7 @@ async function main() {
       await assert.rejects(recipient.revokeFriendCode('2'.repeat(64)), deny);
       assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
       if (!fixture.finishClean) {
-        await recipient.revokeFriendCode(codeId);
+        assert.deepEqual(await changeCode('revoke', codeId), { status: 'revoked', codeId });
         await sibling.revokeFriendCode(codeId);
         await assert.rejects(sender.submitDeviceFriendRequest(first), deny);
       }
@@ -336,6 +403,12 @@ async function main() {
       await assert.rejects(recipient.fetchFriendRequestSender(target), deny);
       if (fixture.finishClean) {
         assert.deepEqual(await sender.submitDeviceFriendRequest(first), accepted);
+        const hiddenCodeId = '1'.repeat(64);
+        const hidden = await changeCode('issue', hiddenCodeId, 5);
+        assert.equal(hidden.status, 'indeterminate');
+        assert.equal(hidden.codeId, hiddenCodeId);
+        assert.equal(Object.hasOwn(hidden, 'friendCode'), false);
+        assert.deepEqual(await changeCode('revoke', hiddenCodeId), { status: 'revoked', codeId: hiddenCodeId });
         return;
       }
       if (fixture.failClaim) {

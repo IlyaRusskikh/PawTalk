@@ -28,6 +28,12 @@ type relayMailboxHTTPClientDevice struct {
 	DeviceKey []byte                        `json:"deviceKey"`
 }
 
+type relayFriendCodeClientAuthority struct {
+	GrantID          string           `json:"grantId"`
+	GrantExpiresAtMS int64            `json:"grantExpiresAtMs"`
+	Roster           relayRosterProof `json:"roster"`
+}
+
 func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 	testRelayMailboxNodeClientHTTPS(t, false, "")
 }
@@ -150,8 +156,9 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 		return window, nil
 	})
 	fixture.limits.ChallengeTTL = 10 * time.Second
-	if electron != "" || (friendRequest && failFinal == "") {
-		// This fixture also opens direct sessions after the request clients exit.
+	if electron != "" || friendRequest {
+		// Code changes use separate signed sessions. The clean request fixture
+		// also opens direct sessions after request traffic has finished.
 		fixture.limits.MaxActive = 16
 	}
 	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, time.Now, rosterAuthority)
@@ -276,25 +283,30 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	}
 	ciphertext := []byte("synthetic opaque mailbox packet\x00\xff")
 	var foreignDevice *relayMailboxHTTPClientDevice
+	var codeAuthority *relayFriendCodeClientAuthority
 	if friendRequest {
 		x := device(foreignRoster, foreign.device, relayRequestReceive)
 		foreignDevice = &x
+		codeAuthority = &relayFriendCodeClientAuthority{
+			GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof,
+		}
 	}
 	input, err := json.Marshal(struct {
-		Foreign     *relayMailboxHTTPClientDevice `json:"foreign,omitempty"`
-		FailClaim   bool                          `json:"failClaim,omitempty"`
-		FinishClean bool                          `json:"finishClean,omitempty"`
-		Origin      string                        `json:"origin"`
-		CertPEM     string                        `json:"certPem"`
-		Sender      relayMailboxHTTPClientDevice  `json:"sender"`
-		Recipient   relayMailboxHTTPClientDevice  `json:"recipient"`
-		Sibling     relayMailboxHTTPClientDevice  `json:"sibling"`
-		EnvelopeID  string                        `json:"envelopeId"`
-		ExpiresAtMS int64                         `json:"expiresAtMs"`
-		Ciphertext  []byte                        `json:"ciphertext"`
+		Foreign             *relayMailboxHTTPClientDevice   `json:"foreign,omitempty"`
+		FriendCodeAuthority *relayFriendCodeClientAuthority `json:"friendCodeAuthority,omitempty"`
+		FailClaim           bool                            `json:"failClaim,omitempty"`
+		FinishClean         bool                            `json:"finishClean,omitempty"`
+		Origin              string                          `json:"origin"`
+		CertPEM             string                          `json:"certPem"`
+		Sender              relayMailboxHTTPClientDevice    `json:"sender"`
+		Recipient           relayMailboxHTTPClientDevice    `json:"recipient"`
+		Sibling             relayMailboxHTTPClientDevice    `json:"sibling"`
+		EnvelopeID          string                          `json:"envelopeId"`
+		ExpiresAtMS         int64                           `json:"expiresAtMs"`
+		Ciphertext          []byte                          `json:"ciphertext"`
 	}{
 		Origin: testServer.URL, CertPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
-		Foreign: foreignDevice, FailClaim: failFinal == "claim", FinishClean: failFinal == "",
+		Foreign: foreignDevice, FriendCodeAuthority: codeAuthority, FailClaim: failFinal == "claim", FinishClean: failFinal == "",
 		Sender: device(senderRoster, sender.device, senderScopes), Recipient: device(recipientRoster, recipient.device, recipientScopes),
 		Sibling: device(recipientRoster, sibling, recipientScopes), EnvelopeID: envelopeID,
 		ExpiresAtMS: expires.UnixMilli(), Ciphertext: ciphertext,
@@ -315,7 +327,9 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 		t.Fatalf("unexpected broker publication: record=%t", broker.record != nil)
 	}
 	if friendRequest {
-		wantPairs := 4
+		// The clean path also issues a code whose local reply is withdrawn
+		// and revokes it by its original code ID.
+		wantPairs := 6
 		if failureStep != 0 {
 			wantPairs = failureStep / 2
 		}
@@ -345,11 +359,7 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 			recipientGrantID, recipientProof.Approval.WriterDevice, senderGrantID, envelopeID,
 			senderGrantID, recipientProof.Approval.WriterDevice).
 			Scan(&codes, &revoked, &uses, &reserved, &published, &direct, &preKeys, &claims, &addresses, &acknowledged)
-		wantCodes, wantRevoked := 1, 0
-		if failureStep != 0 {
-			wantCodes, wantRevoked = 2, 1
-		}
-		if err != nil || codes != wantCodes || revoked != wantRevoked || acknowledged != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
+		if err != nil || codes != 2 || revoked != 1 || acknowledged != 1 || uses != 1 || reserved != 1 || published != 1 || direct != 0 || preKeys != 1 || claims != 1 || addresses != 1 || broker.gets != 1 {
 			t.Fatalf("unexpected request state: codes=%d revoked=%d uses=%d reserved=%d published=%d direct=%d prekeys=%d claims=%d addresses=%d acknowledged=%d reads=%d err=%v",
 				codes, revoked, uses, reserved, published, direct, preKeys, claims, addresses, acknowledged, broker.gets, err)
 		}

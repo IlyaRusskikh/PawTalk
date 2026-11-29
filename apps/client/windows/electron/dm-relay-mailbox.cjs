@@ -906,17 +906,15 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     async fetch(input, guard) {
       return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, ...sendGuard(guard));
     },
-    async issueFriendCode(codeId, { signal: operationSignal, beforeSend } = {}) {
+    async issueFriendCode(codeId, guard) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
-      if (!hex(codeId) || (beforeSend !== undefined && typeof beforeSend !== 'function')) throw mailboxError('INVALID');
-      return serial(() => ({ op: 'issueFriendCode', codeId }), friendCodeIssueFrom,
-        maxControlBytes, beforeSend, operationSignal);
+      if (!hex(codeId)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'issueFriendCode', codeId }), friendCodeIssueFrom, maxControlBytes, ...sendGuard(guard));
     },
-    async revokeFriendCode(codeId, { signal: operationSignal, beforeSend } = {}) {
+    async revokeFriendCode(codeId, guard) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
-      if (!hex(codeId) || (beforeSend !== undefined && typeof beforeSend !== 'function')) throw mailboxError('INVALID');
-      await serial(() => ({ op: 'revokeFriendCode', codeId }), acknowledgementFrom,
-        maxControlBytes, beforeSend, operationSignal);
+      if (!hex(codeId)) throw mailboxError('INVALID');
+      await serial(() => ({ op: 'revokeFriendCode', codeId }), acknowledgementFrom, maxControlBytes, ...sendGuard(guard));
     },
     async submitFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
