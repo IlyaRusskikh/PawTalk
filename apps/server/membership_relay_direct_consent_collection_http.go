@@ -124,19 +124,26 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 	scope := mailbox.gate.authority.scope
 	sibling := relayDirectRoutePairDevice{ProfileID: opposite.Device.ProfileID, DeviceID: request.siblingDeviceID}
 	stored, err := loadRelaySiblingCollection(ctx, tx, scope, request.attemptID)
-	if err == nil && stored.ExpiresAtMS > now.UnixMilli() {
+	if err == nil && (stored.ExpiresAtMS > now.UnixMilli() || stored.OfferDigest != "") {
 		if stored.Retained != retained || stored.Sibling != sibling || stored.SiblingRoster != opposite.RosterHead ||
 			stored.AnchorDigest != request.anchorDigest || stored.ReplacesDigest != request.replacesDigest {
 			return denied, time.Time{}, errRelayDirectRouteDenied
 		}
 		if stored.OfferDigest != "" {
-			return mailbox.siblingCollectionReady(ctx, tx, now, stored, retained)
+			reply, deadline, err := mailbox.siblingCollectionReady(ctx, tx, now, stored, retained)
+			if !errors.Is(err, errRelaySiblingOfferChallengeExpired) {
+				return reply, deadline, err
+			}
+			if err := mailbox.retireUnconfirmedSiblingCollection(ctx, tx, now, stored); err != nil {
+				return denied, time.Time{}, err
+			}
+		} else {
+			if err := checkPendingSiblingCollection(ctx, tx, scope, now, stored); err != nil {
+				return denied, time.Time{}, err
+			}
+			deadline := earlierRelayDeadline(anchorExpires, time.UnixMilli(stored.ExpiresAtMS))
+			return relaySiblingCollectionReply{State: "pending", ExpiresAtMS: deadline.UnixMilli()}, deadline, errRelayDirectConsentUnchanged
 		}
-		if err := checkPendingSiblingCollection(ctx, tx, scope, now, stored); err != nil {
-			return denied, time.Time{}, err
-		}
-		deadline := earlierRelayDeadline(anchorExpires, time.UnixMilli(stored.ExpiresAtMS))
-		return relaySiblingCollectionReply{State: "pending", ExpiresAtMS: deadline.UnixMilli()}, deadline, errRelayDirectConsentUnchanged
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return denied, time.Time{}, err
@@ -169,7 +176,11 @@ func (mailbox relayDeviceMailbox) acceptSiblingCollection(ctx context.Context, t
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	if row.OfferDigest != "" {
-		return mailbox.siblingCollectionReady(ctx, tx, now, row, sibling)
+		reply, deadline, err := mailbox.siblingCollectionReady(ctx, tx, now, row, sibling)
+		if errors.Is(err, errRelaySiblingOfferChallengeExpired) {
+			err = errRelayDirectRouteDenied
+		}
+		return reply, deadline, err
 	}
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
 	window := relayDirectConsentIssueWindow{challenge: challenge, challengeEnds: issued.Add(publisher.limits.challengeTTL),
@@ -205,12 +216,35 @@ func (mailbox relayDeviceMailbox) siblingCollectionReady(ctx context.Context, tx
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	deadline, err := mailbox.reusableConsentOffer(ctx, tx, now, actor, offer)
-	if err != nil || deadline.IsZero() {
+	if err != nil {
 		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	if deadline.IsZero() {
+		return denied, time.Time{}, errRelaySiblingOfferChallengeExpired
 	}
 	value := directConsentOfferReply(offer.Terms, offer.Digest, actor)
 	return relaySiblingCollectionReply{State: "ready", relayDirectConsentIssueReply: &value},
 		deadline, errRelayDirectConsentUnchanged
+}
+
+var errRelaySiblingOfferChallengeExpired = errors.New("sibling consent challenge expired before completion")
+
+func (mailbox relayDeviceMailbox) retireUnconfirmedSiblingCollection(ctx context.Context, tx *sql.Tx, now time.Time, row relaySiblingCollection) error {
+	scope := mailbox.gate.authority.scope
+	if row.ReplacesDigest != "" || checkPendingSiblingCollection(ctx, tx, scope, now, row) != nil {
+		return errRelayDirectRouteDenied
+	}
+	// pending validation requires a zero consent record. A confirmed half
+	// must still use the explicit exact-digest replacement path.
+	result, err := tx.ExecContext(ctx, `DELETE FROM main.relay_direct_consent_offers
+		WHERE relay_id=? AND generation_id=? AND terms_digest=? AND challenge_expires_at_ms<=?`,
+		scope.RelayID, scope.GenerationID, row.OfferDigest, now.UnixMilli())
+	if err := relaySiblingCollectionWrite(result, err); err != nil {
+		return err
+	}
+	result, err = tx.ExecContext(ctx, `DELETE FROM main.relay_sibling_consent_collections
+		WHERE relay_id=? AND generation_id=? AND attempt_id=?`, scope.RelayID, scope.GenerationID, row.AttemptID)
+	return relaySiblingCollectionWrite(result, err)
 }
 
 func (mailbox relayDeviceMailbox) listSiblingInvitations(ctx context.Context, tx *sql.Tx, now time.Time,

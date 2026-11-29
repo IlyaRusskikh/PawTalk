@@ -132,6 +132,26 @@ func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 	if retainedReady.State != "ready" || retainedReady.Digest != ready.Digest || retainedReady.PeerDeviceID != sibling.DeviceID {
 		t.Fatal("retained actor did not recover the same exact offer")
 	}
+	oldDigest := ready.Digest
+	fence.Lock()
+	fixture.now = time.UnixMilli(ready.ChallengeExpiresAtMS)
+	fence.Unlock()
+	send(siblingPeer, accept, http.StatusForbidden, nil)
+	send(retainedPeer, request, http.StatusOK, &pending)
+	if pending.State != "pending" {
+		t.Fatal("expired unconfirmed offer did not return to pending")
+	}
+	renewed := expectList(siblingPeer, 1)[0]
+	if renewed.Ticket == refreshed.Ticket {
+		t.Fatal("reissued collection reused the previous ticket")
+	}
+	send(siblingPeer, accept, http.StatusForbidden, nil)
+	send(retainedPeer, map[string]any{"op": "confirmDirectConsent", "digest": oldDigest}, http.StatusForbidden, nil)
+	accept["ticket"] = renewed.Ticket
+	send(siblingPeer, accept, http.StatusOK, &ready)
+	if ready.State != "ready" || ready.Digest == oldDigest {
+		t.Fatal("reissued collection did not produce a distinct offer")
+	}
 	digest := map[string]any{"op": "lookupDirectConsent", "digest": ready.Digest}
 	var status relayDirectConsentHTTPStatus
 	send(siblingPeer, digest, http.StatusOK, &status)
