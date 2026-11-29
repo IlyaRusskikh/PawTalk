@@ -19,7 +19,7 @@ function serializeContactCard(card) {
   return prefix + bytes.toString('base64url');
 }
 
-function readVerifiedContactCard(text, nowMs, ownProfileId) {
+function readContactCard(text, nowMs, ownProfileId, includeSignedCard) {
   const invalid = { status: 'invalid-card' };
   if (typeof text !== 'string' || text.length > maxTextLength + 32) return invalid;
   const value = text.trim();
@@ -40,11 +40,19 @@ function readVerifiedContactCard(text, nowMs, ownProfileId) {
     if (serializeContactCard(card) !== value) return invalid;
     if (ownProfileId !== undefined && (card.purpose !== 'identity-only' || card.routes.length !== 0 || text !== value)) return invalid;
     return result.status === 'verified-card'
-      ? { status: 'verified-card', identity: result.identity, expiresAtMs: card.expiresAtMs }
+      ? { status: 'verified-card', identity: result.identity, expiresAtMs: card.expiresAtMs, ...(includeSignedCard && { card }) }
       : { status: 'card-expired' };
   } catch {
     return invalid;
   }
+}
+
+function readVerifiedContactCard(text, nowMs, ownProfileId) {
+  return readContactCard(text, nowMs, ownProfileId, false);
+}
+
+function readVerifiedSignedContactCard(text, nowMs) {
+  return readContactCard(text, nowMs, undefined, true);
 }
 
 // This introduces no local contact pin, fetches no relay, and returns just
@@ -54,4 +62,4 @@ function inspectContactCard(text, nowMs, ownProfileId) {
   return result.status === 'verified-card' ? { status: result.status, profileId: result.identity.profileId } : result;
 }
 
-module.exports = { contactCardLifetimeMs, inspectContactCard, readVerifiedContactCard, serializeContactCard };
+module.exports = { contactCardLifetimeMs, inspectContactCard, readVerifiedContactCard, readVerifiedSignedContactCard, serializeContactCard };

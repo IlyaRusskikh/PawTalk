@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('desktop', {
   showFriendsContactCard: profileId => ipcRenderer.invoke('friends-contact-card-show', profileId),
   copyShownFriendsContactCard: (profileId, text) => ipcRenderer.invoke('friends-contact-card-copy-shown', profileId, text),
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
+  previewFriendsFirstContact: (text, friendCode) => ipcRenderer.invoke('friends-first-contact-preview', text, friendCode),
+  queueFriendsFirstContact: token => ipcRenderer.invoke('friends-first-contact-queue', token),
   previewFriendsRelayChoices: text => ipcRenderer.invoke('friends-relay-choice-preview', text),
   previewFriendsRelayRevocation: peerId => ipcRenderer.invoke('friends-relay-revoke-preview', peerId),
   applyFriendsRelayChoice: token => ipcRenderer.invoke('friends-relay-choice-apply', token),

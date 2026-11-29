@@ -17,6 +17,7 @@ import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { FriendsInteractiveCard } from '/src/FriendsInteractiveCard.tsx';
+import { FriendsContactCardVerifier } from '/src/FriendsContactCardDialog.tsx';
 import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
@@ -2974,8 +2975,128 @@ async function runInteractiveCreationForms() {
   }
 }
 
+async function runFirstContactActions() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const originalHasFocus = document.hasFocus;
+  document.hasFocus = () => true;
+  const signedCard = 'signed synthetic contact card';
+  const code = 'A'.repeat(43);
+  const route = { origin:'https://relay.example', relayId:'1'.repeat(64), generationId:'2'.repeat(64), tlsFingerprint:'3'.repeat(64) };
+  const codePreviews = [], submissions = [];
+  let clear;
+  const firstContact = { preview:(...args) => deferred(codePreviews, args), queue:(...args) => deferred(submissions, args) };
+  const relayChoices = { preview:async () => ({ status:'ready', peerProfileId:peerId, choices:[{ token:'route', route }] }),
+    revoke:async () => ({ status:'none' }), apply:async () => ({ status:'selected' }) };
+  const show = (access, choices = relayChoices, enabled = true) => flushSync(() => renderer.render(createElement(FriendsContactCardVerifier, {
+    inspect:async text => ({ status:text === signedCard ? 'verified-card' : 'invalid-card', profileId:peerId,
+      ...(enabled && { canQueueFirstContact:true }) }),
+    relayChoices:choices, firstContact:access, onClear:callback => { clear = callback; return () => {}; },
+  })));
+  const button = label => [...host.querySelectorAll('button')].find(item => item.textContent.trim() === label);
+  const password = () => host.querySelector('input[type=password]');
+  const confirmation = () => button('Подтвердить отправку запроса');
+  const queued = () => host.textContent.includes('Запрос в друзья добавлен в очередь.');
+  const reset = () => flushSync(() => clear());
+  function verify() {
+    flushSync(() => {
+      const card = host.querySelector('textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(card, signedCard);
+      card.dispatchEvent(new Event('input', { bubbles:true }));
+    });
+    flushSync(() => button('Проверить').click());
+    return until(() => host.textContent.includes('Подпись карточки действительна.'), 'Missing signed card preview');
+  }
+  function review() {
+    flushSync(() => setInteractiveField(password(), code));
+    flushSync(() => button('Проверить код приглашения').click());
+  }
+  const ready = (token, selected = route) => ({ status:'ready', peerProfileId:peerId, route:selected, token });
+  try {
+    show(undefined);
+    await verify();
+    check(!password(), 'Without a qualified bridge, contact cards stay read-only');
+    reset();
+    show(firstContact, relayChoices, false);
+    await verify();
+    check(!password(), 'The packaged bridge alone must not offer an invitation code field');
+    reset();
+    show(firstContact, { ...relayChoices, preview:async () => ({ status:'none' }) });
+    await verify();
+    check(!password(), 'An unrouted card must not accept a friend code');
+    reset();
+    show(firstContact);
+    await verify();
+    await until(password, 'Verified routed card omitted the friend code');
+    check(!password().name && password().autocomplete === 'off' && codePreviews.length === 0,
+      'Code must be transient and never sent without action');
+    flushSync(() => setInteractiveField(password(), code + 'A'));
+    check(password().value === '' && button('Проверить код приглашения').disabled, 'An oversized code must not be truncated for review');
+
+    review();
+    const mismatched = await request(codePreviews, 0, [signedCard, code]);
+    check(password().value === '' && !confirmation() && submissions.length === 0, 'Code must be cleared before native intent resolves');
+    mismatched.resolve(ready('foreign', { ...route, generationId:'4'.repeat(64) }));
+    await until(() => host.querySelector('[role=alert]'), 'Route mismatch must show a retryable error');
+    check(!confirmation(), 'A different route cannot be confirmed');
+
+    review();
+    (await request(codePreviews, 1, [signedCard, code])).resolve(ready('q1'));
+    await until(confirmation, 'Missing native-confirmation step');
+    check(submissions.length === 0 && !queued(), 'A ready intent must not be queued or reported as sent');
+    flushSync(() => { const control = confirmation(); control.click(); control.click(); });
+    const expired = await request(submissions, 0, ['q1']);
+    check(submissions.length === 1 && !queued(), 'Queue confirmation must be single-flight');
+    expired.resolve({ status:'expired' });
+    await until(() => host.textContent.includes('Срок действия запроса истёк.'), 'Expired intent must allow another preview');
+    check(password()?.value === '' && !confirmation(), 'A spent intent cannot be retried directly');
+
+    review();
+    (await request(codePreviews, 2, [signedCard, code])).resolve(ready('q2'));
+    await until(confirmation, 'Missing retried confirmation');
+    flushSync(() => confirmation().click());
+    (await request(submissions, 1, ['q2'])).resolve({ status:'queued' });
+    await until(queued, 'Success must follow the durable native queue result');
+    check(!password() && !confirmation(), 'A queued request must discard its code and token controls');
+
+    reset();
+    await verify();
+    review();
+    const late = await request(codePreviews, 3, [signedCard, code]);
+    flushSync(() => window.dispatchEvent(new Event('blur')));
+    late.resolve(ready('late'));
+    await delay(25);
+    check(!password() && !confirmation() && !queued() && !host.textContent.includes(route.origin),
+      'Window blur must clear card, code and a late native intent');
+
+    await verify();
+    review();
+    (await request(codePreviews, 4, [signedCard, code])).resolve(ready('q3'));
+    await until(confirmation, 'Missing confirmation before locking');
+    flushSync(() => confirmation().click());
+    const lateQueue = await request(submissions, 2, ['q3']);
+    reset();
+    lateQueue.resolve({ status:'queued' });
+    await delay(25);
+    check(!queued() && !confirmation() && !password() && !host.textContent.includes(route.origin),
+      'A durable queue reply must not restore protected results after lock');
+
+    await verify();
+    review();
+    (await request(codePreviews, 5, [signedCard, code])).resolve({ status:'none' });
+    await until(() => !password(), 'A provider without release capability must return to the read-only card');
+    check(!confirmation() && !queued() && host.textContent.includes('Подпись карточки действительна.'), 'Read-only card preview must remain visible');
+  } finally {
+    document.hasFocus = originalHasFocus;
+    renderer.unmount();
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(() => { result.textContent = 'FRIENDS_RENDERER_PASS'; }, error => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(() => {
+  result.textContent = 'FRIENDS_RENDERER_PASS';
+}, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
 });
 </script></body></html>`;

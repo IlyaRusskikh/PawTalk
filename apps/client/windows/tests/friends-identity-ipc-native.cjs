@@ -86,6 +86,7 @@ client.then(async window => {
       'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
       'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
+      'previewFriendsFirstContact', 'queueFriendsFirstContact',
       'actOnFriendsInteractiveMessage', 'createFriendsInteractiveMessage',
       'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
@@ -161,6 +162,8 @@ client.then(async window => {
   assert.deepEqual(await run(`window.desktop.applyFriendsRelayChoice('${'f'.repeat(32)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.friendsRelayEnrollmentPreview('${'a'.repeat(64)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.friendsRelayEnrollmentApply('${'b'.repeat(32)}')`), { status: 'unavailable' });
+  assert.deepEqual(await run(`window.desktop.previewFriendsFirstContact(${JSON.stringify(shown.text)}, '${'A'.repeat(43)}')`), { status: 'none' });
+  assert.deepEqual(await run(`window.desktop.queueFriendsFirstContact('${'e'.repeat(32)}')`), { status: 'unavailable' });
   assert.deepEqual(await run(`window.desktop.actOnFriendsInteractiveMessage(${JSON.stringify({ peerId: attachment.peerId,
     token: queueTarget.token, messageId: attachment.messageId, direction: 'incoming', action: { kind: 'vote', choiceId: null },
   })})`), { status: 'unavailable' });

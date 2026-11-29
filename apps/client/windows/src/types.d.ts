@@ -6,7 +6,7 @@ interface PublicFriendsIdentity { profileId: string; }
 type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
 type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
-type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
+type FriendsContactCardPreview = { status: 'verified-card'; profileId: string; canQueueFirstContact?: true }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsRelayChoice = { token: string; route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string } };
 type FriendsRelayChoicePreview = { status: 'ready'; peerProfileId: string; choices: FriendsRelayChoice[] }
@@ -161,6 +161,10 @@ interface Window {
     showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number }>;
     copyShownFriendsContactCard?(profileId: string, text: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
+    previewFriendsFirstContact?(text: string, friendCode: string): Promise<
+      { status: 'ready'; peerProfileId: string; route: FriendsRelayChoice['route']; token: string } |
+      { status: 'unavailable' | 'selection-required' | 'invalid-card' | 'card-expired' | 'invalid-code' | 'none' }>;
+    queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     previewFriendsRelayRevocation?(peerId: string): Promise<FriendsRelayChoicePreview>;
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;

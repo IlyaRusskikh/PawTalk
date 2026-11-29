@@ -9,6 +9,7 @@ const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
 const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
+const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
 const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
@@ -520,6 +521,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       for (const job of jobs) job.controller.abort();
       closure = closure.then(() => Promise.allSettled(jobs.map(job => job.task)));
     }
+    lease?.firstContactOutbox?.stop();
     if (lease?.acceptedConsent) {
       const stopped = lease.acceptedConsent.stop();
       closure = closure.then(() => stopped);
@@ -1220,14 +1222,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
 
     const scopedStore = Object.freeze({
-      transaction(work) {
+      transaction(work, beforeCommit) {
         if (!requireCurrent()) throw new RequestActionRevoked('locked');
+        const guard = () => {
+          if (!requireCurrent()) throw new RequestActionRevoked('locked');
+          beforeCommit?.();
+        };
         return store.transaction(async tx => {
           await requireIdentity();
           const result = await work(tx);
           await requireIdentity();
+          guard();
           return result;
-        });
+        }, guard);
       },
     });
     const jobs = lease.requestJobs ??= new Set();
@@ -1262,6 +1269,72 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       lifecycle.running = undefined;
       if (lifecycle.pending) wakeRequestOutbox(lease, epoch);
     });
+  }
+
+  function startFirstContactOutbox(lease, epoch) {
+    const provider = messaging?.firstContactRequests;
+    if (typeof provider?.openWorker !== 'function' || lease.firstContactOutbox) return;
+    const live = () => allowed(epoch) && current === lease;
+    let timer;
+    let running = false;
+    let pending = false;
+    let failures = 0;
+
+    async function drain({ store, profileId, signal, requireCurrent }) {
+      const intents = (await listFirstContactIntents({ storage: store, localProfileId: profileId }))
+        .filter(intent => intent.expiresAtMs > now());
+      if (!requireCurrent() || !intents.length) return false;
+      const worker = await provider.openWorker({ storage: store, profileId, signal, requireCurrent });
+      if (!requireCurrent()) return false;
+      if (typeof worker?.resume !== 'function') return true;
+      let retry = false;
+      for (const intent of intents) {
+        if (!requireCurrent()) return false;
+        if (now() >= intent.expiresAtMs) continue;
+        try {
+          const result = await worker.resume({ requestId: intent.requestId, signal });
+          if (result?.status === 'relay-accepted' && requireCurrent() && onTimelineChanged) {
+            void Promise.resolve().then(() => { if (requireCurrent()) return onTimelineChanged(); }).catch(() => {});
+          }
+          if (!['relay-accepted', 'intent-unavailable', 'intent-expired', 'device-mismatch', 'pair-unavailable'].includes(result?.status)) retry = true;
+        } catch { retry = true; }
+      }
+      return retry;
+    }
+
+    function schedule(delay) {
+      if (!live()) return;
+      timer = setTimeout(async () => {
+        timer = undefined;
+        if (!live()) return;
+        running = true;
+        pending = false;
+        const retry = await runOutsideWriter(() => runRequestJob(lease, epoch, drain)).catch(() => true);
+        running = false;
+        if (!live()) return;
+        if (pending || !retry) {
+          failures = 0;
+          if (pending) schedule(0);
+          return;
+        }
+        const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5, baseDelayMs: 5000,
+          maxDelayMs: 30000, nowMs: 0, expiresAtMs: 30001, random: randomInt(1_000_000) / 1_000_000, retryable: true });
+        failures = Math.min(4, failures + 1);
+        schedule(plan.state === 'scheduled' ? plan.delayMs : 30000);
+      }, delay);
+      timer.unref();
+    }
+
+    function wake() {
+      if (!live()) return;
+      pending = true;
+      if (running) return;
+      clearTimeout(timer);
+      schedule(0);
+    }
+
+    lease.firstContactOutbox = { wake, stop() { clearTimeout(timer); } };
+    wake();
   }
 
   function acceptedConsentProvider() {
@@ -1998,11 +2071,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       startOutbox(current, epoch, 'interactiveOutbox');
       startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
+      startFirstContactOutbox(current, epoch);
       startAcceptedConsent(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
         current.fileOutbox?.worker?.wake();
         current.interactiveOutbox?.worker?.wake();
+        current.firstContactOutbox?.wake();
         current.acceptedConsent?.wake();
         return { status: 'ready' };
       }
@@ -2265,7 +2340,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function resumeOutbox() {
-    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox && !attachmentWorkerEnabled() && !interactiveOutboxProvider() &&
+    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.firstContactRequests && !messaging?.inbox &&
+        !attachmentWorkerEnabled() && !interactiveOutboxProvider() &&
         !acceptedConsentProvider() && (!current || !mediaCleanupEnabled(current))) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;

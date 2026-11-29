@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } f
 import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
-import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
+import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstContactAccess, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
@@ -43,6 +43,7 @@ type FriendsProfileAccess = {
   copyShownContactCard?: NonNullable<NonNullable<Window['desktop']>['copyShownFriendsContactCard']>;
   inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
   relayChoices?: FriendsRelayChoiceAccess;
+  firstContact?: FriendsFirstContactAccess;
   onPrivacyClear?(callback: () => void): () => void;
 };
 
@@ -50,6 +51,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply,
     showFriendsContactCard, copyShownFriendsContactCard,
+    previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
@@ -73,6 +75,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
+      firstContact: previewFriendsFirstContact && queueFriendsFirstContact
+        ? { preview: previewFriendsFirstContact, queue: queueFriendsFirstContact } : undefined,
       relayChoices: previewFriendsRelayChoices && previewFriendsRelayRevocation && applyFriendsRelayChoice
         ? { preview: previewFriendsRelayChoices, revoke: previewFriendsRelayRevocation, apply: applyFriendsRelayChoice,
           enrollment: friendsRelayEnrollmentPreview && friendsRelayEnrollmentApply
@@ -108,7 +112,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear, relayChoices, firstDevice,
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear, relayChoices, firstContact, firstDevice,
   history, directory, blocked, page, headingRef, onCreated, onOpenFriends, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -316,7 +320,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           }}>
             {t('Проверить карточку контакта')}
           </Button>
-          {inspectingContactCard && <FriendsContactCardVerifier inspect={inspectContactCard} relayChoices={relayChoices} onClear={onPrivacyClear} onClose={() => {
+          {inspectingContactCard && <FriendsContactCardVerifier inspect={inspectContactCard} relayChoices={relayChoices} firstContact={firstContact} onClear={onPrivacyClear} onClose={() => {
             restoreInspectFocus.current = true;
             setInspectingContactCard(false);
           }}/>}
@@ -339,7 +343,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
       </>}
     </div>
     {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&
-      <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} relayChoices={relayChoices} onClear={onPrivacyClear}/>}
+      <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} relayChoices={relayChoices} firstContact={firstContact} onClear={onPrivacyClear}/>}
     {state.status === 'ready' && page !== 'friends' && railSearchHost && history?.search &&
       <FriendsRailHistorySearch key={state.profileId + ':' + page} host={railSearchHost} search={history.search} onClear={history.onClear}/>}
     {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}

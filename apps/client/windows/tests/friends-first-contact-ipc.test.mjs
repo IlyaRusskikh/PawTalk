@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import binder from '../electron/friends-first-contact-ipc.cjs';
+
+const { registerFriendsFirstContactIPC } = binder;
+const peerProfileId = '2'.repeat(64);
+const route = { origin: 'https://relay.example', relayId: '3'.repeat(64), generationId: '4'.repeat(64), tlsFingerprint: '5'.repeat(64) };
+const draft = Object.freeze({ privateProof: 'only available inside main' });
+const code = 'A'.repeat(43);
+
+function fixture(t, hooks = {}) {
+  const event = {};
+  const handlers = new Map();
+  const scope = { signal: new AbortController().signal };
+  let documentRevision = 0;
+  let foregroundRevision = 0;
+  const preview = t.mock.fn(hooks.preview ?? (async () => ({ status: 'ready', peerProfileId, route, draft })));
+  const queue = t.mock.fn(hooks.queue ?? (async () => ({ status: 'already-queued', requestId: '6'.repeat(64) })));
+  const confirm = t.mock.fn(hooks.confirm ?? (async () => true));
+  const wake = t.mock.fn();
+  const clear = registerFriendsFirstContactIPC({ ipcMain: { handle(name, handler) { handlers.set(name, handler); } },
+    authorized(sender) { if (sender !== event) throw new Error('Unauthorized IPC'); },
+    captureDocument() { const revision = documentRevision; return () => assert.equal(documentRevision, revision); },
+    captureForeground() { const revision = foregroundRevision; return () => assert.equal(foregroundRevision, revision); },
+    withSelectionAccess: work => work(scope), dispatch: hooks.disabled ? undefined : { preview, queue },
+    confirmRequest: confirm, onQueued: wake });
+  return { preview, queue, confirm, wake, scope,
+    ask: (...args) => handlers.get('friends-first-contact-preview')(event, ...args),
+    apply: (...args) => handlers.get('friends-first-contact-queue')(event, ...args),
+    foreign: () => handlers.get('friends-first-contact-preview')({}, 'card', code),
+    blur() { foregroundRevision++; clear(); },
+    navigate() { documentRevision++; clear(); },
+  };
+}
+
+test('first-contact IPC returns only a public route and one-use token, then wakes the confirmed durable queue', async t => {
+  let broker;
+  broker = fixture(t, { confirm: async () => { broker.blur(); return true; } });
+  await assert.rejects(broker.foreign(), /Unauthorized IPC/);
+  assert.deepEqual(await broker.ask('card', code, true), { status: 'unavailable' });
+  const result = await broker.ask('card', code);
+  assert.match(result.token, /^[a-f0-9]{32}$/);
+  assert.deepEqual(result, { status: 'ready', peerProfileId, route, token: result.token });
+  assert.equal(broker.preview.mock.calls[0].arguments[0].friendCode, code);
+  assert.equal(broker.queue.mock.callCount(), 0);
+  assert.deepEqual(await broker.apply(result.token), { status: 'queued' });
+  assert.deepEqual(broker.confirm.mock.calls[0].arguments, [{ peerProfileId, route }]);
+  const forwarded = broker.queue.mock.calls[0].arguments[0];
+  assert.equal(forwarded.draft, draft);
+  assert.equal(forwarded.signal, broker.scope.signal);
+  assert.equal(broker.wake.mock.callCount(), 1);
+  assert.deepEqual(await broker.apply(result.token), { status: 'unavailable' });
+  assert.equal(broker.queue.mock.callCount(), 1);
+});
+
+test('disabled, declined, cleared or replaced contact previews cannot reach dispatch', async t => {
+  const disabled = fixture(t, { disabled: true });
+  assert.deepEqual(await disabled.ask('card', code), { status: 'none' });
+  assert.equal(disabled.preview.mock.callCount(), 0);
+  const declined = fixture(t, { confirm: async () => false });
+  const old = await declined.ask('card', code);
+  const next = await declined.ask('new card', code);
+  assert.deepEqual(await declined.apply(old.token), { status: 'unavailable' });
+  assert.deepEqual(await declined.apply(next.token), { status: 'cancelled' });
+  assert.equal(declined.queue.mock.callCount(), 0);
+  const cleared = await declined.ask('card', code);
+  declined.blur();
+  assert.deepEqual(await declined.apply(cleared.token), { status: 'unavailable' });
+  let navigated;
+  navigated = fixture(t, { confirm: async () => { navigated.navigate(); return true; } });
+  const pending = await navigated.ask('card', code);
+  assert.deepEqual(await navigated.apply(pending.token), { status: 'locked' });
+  assert.equal(navigated.queue.mock.callCount(), 0);
+});

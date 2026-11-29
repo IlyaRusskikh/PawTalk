@@ -103,7 +103,7 @@ function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked,
   });
 }
 
-function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground }) {
+function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground, canQueueFirstContact }) {
   ipcMain.handle('friends-system-access-get', (event, ...args) => {
     authorized(event);
     if (args.length) throw new Error('FRIENDS_SYSTEM_ACCESS_INVALID_INPUT');
@@ -209,6 +209,7 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
     const result = inspectContactCard(text, Date.now());
     authorized(event);
     confirm();
+    if (canQueueFirstContact && result.status === 'verified-card') return { ...result, canQueueFirstContact: true };
     return result;
   });
 }

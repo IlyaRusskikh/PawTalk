@@ -42,7 +42,7 @@ async function queueFirstContactRequest({ storage, intent, now = Date.now }) {
   const snapshot = structuredClone(intent);
   const checked = await verifyIntent(snapshot, now());
   if (checked.status !== 'valid') return { status: checked.status };
-  return saveFirstContactIntent({ storage, intent: snapshot });
+  return saveFirstContactIntent({ storage, intent: snapshot, now });
 }
 
 function bindRoute(intent, route, localRosterHead, device) {

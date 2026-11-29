@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import firstContactIntents from '../electron/friends-first-contact-intent.cjs';
 import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
@@ -840,6 +841,59 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     },
   };
 }
+
+test('the first-contact outbox resumes the saved intent and aborts before closing storage', async t => {
+  const setup = conversationFixture(t);
+  const owner = setup.peer();
+  const peer = setup.peer();
+  setup.switchProfile(owner.id);
+  const requestId = id('b');
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('c'), generationId: id('d'), tlsFingerprint: id('e') };
+  const signature = Buffer.alloc(64, 1).toString('base64url');
+  const intent = { localProfileId: owner.id, localDeviceId: id('1'), peerProfileId: peer.id, peerDeviceId: id('2'),
+    relayId: route.relayId, generationId: route.generationId, friendCode: Buffer.alloc(32, 2).toString('base64url'),
+    proof: { requestId, senderProfileId: owner.id, senderRoot: owner.root, recipientProfileId: peer.id,
+      issuedAtMs: 99_999, expiresAtMs: 110_000, signature },
+    peerCard: { version: 1, profileId: peer.id, profileRoot: peer.root, purpose: 'friend-request',
+      issuedAtMs: 99_900, expiresAtMs: 110_000, routes: [route], signature },
+    expectedPairRevision: 0, admissionExpiresAtMs: 110_000, issuedNotBeforeMs: 99_900 };
+  await firstContactIntents.saveFirstContactIntent({ storage: setup.store, intent });
+
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const events = [];
+  const watchdog = setTimeout(() => entered.reject(new Error('First-contact worker did not start')), 2500);
+  t.after(() => { clearTimeout(watchdog); release.resolve(); });
+  setup.store.close = async () => { events.push('closed'); };
+  const service = setup.start({ firstContactRequests: {
+    async openWorker({ profileId, signal, requireCurrent }) {
+      assert.equal(profileId, owner.id);
+      assert(requireCurrent());
+      return { async resume(input) {
+        entered.resolve(input);
+        assert.equal(input.signal, signal);
+        await release.promise;
+        assert.equal(requireCurrent(), false);
+        events.push('worker stopped');
+        return { status: 'waiting-for-prekeys' };
+      } };
+    },
+  } });
+  await service.resumeOutbox();
+  const input = await entered.promise;
+  clearTimeout(watchdog);
+  assert.equal(input.requestId, requestId);
+  setup.setForeground(false);
+  const closed = service.invalidate();
+  try {
+    assert(input.signal.aborted);
+    assert.deepEqual(events, []);
+  } finally {
+    release.resolve();
+  }
+  await closed;
+  assert.deepEqual(events, ['worker stopped', 'closed']);
+});
 
 test('explicit outgoing removal and mixed clear preserve the legacy incoming request scope', async t => {
   const outgoingRemove = t.mock.fn(async () => true);

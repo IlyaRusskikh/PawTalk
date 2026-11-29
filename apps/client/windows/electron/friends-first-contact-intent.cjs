@@ -133,11 +133,20 @@ function sameIntent(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-async function saveFirstContactIntent({ storage, intent: input }) {
+function expiration(intent) {
+  return Math.min(intent.proof.expiresAtMs, intent.peerCard.expiresAtMs, intent.admissionExpiresAtMs);
+}
+
+async function saveFirstContactIntent({ storage, intent: input, now }) {
   const intent = readIntent(input);
   const requestId = intent.proof.requestId;
   return storage.transaction(async tx => {
-    const intents = await readProfile(tx, intent.localProfileId);
+    let intents = await readProfile(tx, intent.localProfileId);
+    if (now) {
+      const current = now();
+      if (!isTime(current) || expiration(intent) <= current) return { status: 'intent-expired' };
+      intents = intents.filter(record => expiration(record) > current);
+    }
     const existing = intents.find(record => record.proof.requestId === requestId);
     if (existing) return { status: sameIntent(existing, intent) ? 'already-saved' : 'intent-conflict', requestId };
     if (intents.length >= maxIntents) return { status: 'intent-capacity', requestId };
@@ -161,7 +170,7 @@ async function listFirstContactIntents({ storage, localProfileId }) {
   if (!isId(localProfileId)) throw invalidIntent();
   return storage.transaction(async tx => (await readProfile(tx, localProfileId)).map(intent => Object.freeze({
     requestId: intent.proof.requestId, peerProfileId: intent.peerProfileId, peerDeviceId: intent.peerDeviceId,
-    expiresAtMs: Math.min(intent.proof.expiresAtMs, intent.peerCard.expiresAtMs, intent.admissionExpiresAtMs),
+    expiresAtMs: expiration(intent),
   })));
 }
 

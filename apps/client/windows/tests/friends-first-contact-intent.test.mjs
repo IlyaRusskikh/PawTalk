@@ -103,6 +103,24 @@ test('a pending intent survives close and reopen with only redacted list entries
   }
 });
 
+test('a new verified request reclaims expired slots but retains a live request', async t => {
+  const intent = intentFixture();
+  const { localProfileId } = intent;
+  const { storage } = fixture(t, localProfileId);
+  const deadline = intent.peerCard.expiresAtMs;
+  for (let index = 1; index <= 32; index++) {
+    const record = structuredClone(intent);
+    record.proof.requestId = id(index);
+    if (index === 32) record.peerCard.expiresAtMs += 1000;
+    assert.equal((await saveFirstContactIntent({ storage, intent: record })).status, 'saved');
+  }
+  intent.proof.requestId = id(33);
+  intent.peerCard.expiresAtMs += 1000;
+  assert.equal((await saveFirstContactIntent({ storage, intent, now: () => deadline - 1 })).status, 'intent-capacity');
+  assert.equal((await saveFirstContactIntent({ storage, intent, now: () => deadline })).status, 'saved');
+  assert.deepEqual((await listFirstContactIntents({ storage, localProfileId })).map(row => row.requestId), [id(32), id(33)]);
+});
+
 test('concurrent exact repeats converge and a conflict cannot clear a saved request', async t => {
   const intent = intentFixture();
   const { localProfileId, proof: { requestId } } = intent;

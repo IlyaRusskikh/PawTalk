@@ -24,6 +24,8 @@ const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
 const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
+const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
+const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
@@ -196,8 +198,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       queue: queueFriendsFileIntent,
     },
   });
+  let clearFirstContactPreview;
   function revokeHistory() {
     foregroundRevision++;
+    clearFirstContactPreview?.();
     badges.clear();
     void history.invalidate();
     try {
@@ -226,7 +230,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     revokeDocument();
     access.dispose();
   });
-  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground });
+  const firstContact = messaging?.firstContactRequests;
+  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
+    canQueueFirstContact: Boolean(firstContact) });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   const relayDevice = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
   const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
@@ -261,6 +267,30 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
+  let firstContactForeground;
+  clearFirstContactPreview = registerFriendsFirstContactIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
+    withSelectionAccess: withRelaySelection,
+    dispatch: firstContact && createFriendsFirstContactDispatch({ identity, resolveAdmission: firstContact.resolveAdmission,
+      readOwnDevice: profileId => relayDevice.get(profileId) }),
+    async confirmRequest({ peerProfileId, route }) {
+      firstContactForeground = foregroundRevision;
+      const action = t('Отправить запрос в друзья');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
+        detail: [t('ID профиля') + ' ' + peerProfileId, t('Адрес Relay') + ' ' + route.origin,
+          t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
+          t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onQueued() { void history.resumeOutbox(); },
+    onCompleted(status) {
+      if (firstContactForeground === foregroundRevision || !mayRead()) return;
+      const message = status === 'queued' ? 'Запрос в друзья добавлен в очередь.'
+        : status === 'expired' ? 'Срок действия запроса истёк. Проверьте карточку и код.' : 'Не удалось добавить запрос в очередь.';
+      void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
+    },
+  });
   registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
     async confirmChoice({ operation, peerProfileId, route }) {
@@ -548,11 +578,14 @@ module.exports = Object.freeze({
   // provider before Paw starts. The packaged entry and renderer cannot enable it.
   configureDevelopmentFriendsMessaging(messaging) {
     if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging ||
-        (!messaging?.requestActions && !messaging?.inbox && !messaging?.fileOutbox && !messaging?.interactiveHistoryLimits &&
+        (!messaging?.requestActions && !messaging?.firstContactRequests && !messaging?.inbox && !messaging?.fileOutbox && !messaging?.interactiveHistoryLimits &&
           typeof messaging?.readFirstDeviceRosterPolicy !== 'function' && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    const { outbox, fileOutbox, requestActions, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
+    const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
+    if (firstContactRequests !== undefined && ['resolveAdmission', 'openWorker'].some(method => typeof firstContactRequests?.[method] !== 'function')) {
+      throw new Error('Development Friends first-contact requests cannot be configured');
+    }
     if (readFirstDeviceRosterPolicy !== undefined && typeof readFirstDeviceRosterPolicy !== 'function') {
       throw new Error('Development Friends first-device policy cannot be configured');
     }
@@ -594,6 +627,8 @@ module.exports = Object.freeze({
         submitResolution: requestActions.submitResolution.bind(requestActions),
         listPendingResolutions: requestActions.listPendingResolutions.bind(requestActions),
       }) }),
+      ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission.bind(firstContactRequests),
+        openWorker: firstContactRequests.openWorker.bind(firstContactRequests) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),
         subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),
       ...(outbox && { outbox: Object.freeze({

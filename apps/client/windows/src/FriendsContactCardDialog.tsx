@@ -15,6 +15,26 @@ export type FriendsRelayChoiceAccess = {
   };
 };
 
+type Desktop = NonNullable<Window['desktop']>;
+export type FriendsFirstContactAccess = {
+  preview: NonNullable<Desktop['previewFriendsFirstContact']>;
+  queue: NonNullable<Desktop['queueFriendsFirstContact']>;
+};
+
+const friendCodePattern = /^[A-Za-z0-9_-]{43}$/;
+type FirstContactCandidate = Extract<Awaited<ReturnType<FriendsFirstContactAccess['preview']>>, { status: 'ready' }>;
+type FirstContactSource = { text: string; peerProfileId: string; routes: FriendsRelayChoice['route'][] };
+const firstContactMessages = {
+  'selection-required': 'Выберите Relay для контакта и повторите проверку кода.',
+  'invalid-card': 'Карточка контакта недействительна.',
+  'card-expired': 'Срок действия карточки контакта истёк. Попросите новую карточку.',
+  'invalid-code': 'Недействительный код приглашения в друзья.',
+  unavailable: 'Не удалось подготовить или поставить запрос в очередь. Попробуйте ещё раз.',
+  expired: 'Срок действия запроса истёк. Проверьте карточку и код.',
+  cancelled: 'Запрос в друзья отменён.',
+  queued: 'Запрос в друзья добавлен в очередь.',
+} as const;
+
 function sameRelayRoute(left: FriendsRelayChoice['route'], right: FriendsRelayChoice['route']) {
   return left.origin === right.origin && left.relayId === right.relayId && left.generationId === right.generationId &&
     left.tlsFingerprint === right.tlsFingerprint;
@@ -28,9 +48,10 @@ const enrollmentMessages = {
   unavailable: 'Не удалось получить допуск к Relay.',
 } as const;
 
-export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onClose }: {
+export function FriendsContactCardVerifier({ inspect, relayChoices, firstContact, onClear, onClose }: {
   inspect(text: string): Promise<FriendsContactCardPreview>;
   relayChoices?: FriendsRelayChoiceAccess;
+  firstContact?: FriendsFirstContactAccess;
   onClear?(callback: () => void): () => void;
   onClose?(): void;
 }) {
@@ -44,26 +65,47 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
   const [enrollment, setEnrollment] = useState<FriendsRelayChoice>();
   const [enrollmentResult, setEnrollmentResult] = useState<FriendsRelayEnrollmentResult>();
   const [enrolling, setEnrolling] = useState(false);
+  const [requestSource, setRequestSource] = useState<FirstContactSource>();
+  const [requestCandidate, setRequestCandidate] = useState<FirstContactCandidate>();
+  const [requestStatus, setRequestStatus] = useState<keyof typeof firstContactMessages>();
+  const [requestBusy, setRequestBusy] = useState<'preview' | 'queue'>();
+  const [codeReady, setCodeReady] = useState(false);
   const generation = useRef(0);
   const pending = useRef(false);
   const field = useRef<HTMLTextAreaElement>(null);
+  const codeField = useRef<HTMLInputElement>(null);
   const modal = Boolean(onClose);
 
+  function clearCode() {
+    if (codeField.current) codeField.current.value = '';
+    setCodeReady(false);
+  }
+
+  function clearRequestDraft() {
+    clearCode();
+    setRequestCandidate(undefined);
+    setRequestStatus(undefined);
+    setRequestBusy(undefined);
+  }
+
+  function clear() {
+    generation.current++;
+    pending.current = false;
+    setChecking(false);
+    setRelayBusy(false);
+    setText('');
+    setPreview(undefined);
+    setRelayPeerId('');
+    setRelayPreview(undefined);
+    setRelayResult(undefined);
+    setEnrollment(undefined);
+    setEnrollmentResult(undefined);
+    setEnrolling(false);
+    setRequestSource(undefined);
+    clearRequestDraft();
+  }
+
   useLayoutEffect(() => {
-    function clear() {
-      generation.current++;
-      pending.current = false;
-      setChecking(false);
-      setRelayBusy(false);
-      setText('');
-      setPreview(undefined);
-      setRelayPeerId('');
-      setRelayPreview(undefined);
-      setRelayResult(undefined);
-      setEnrollment(undefined);
-      setEnrollmentResult(undefined);
-      setEnrolling(false);
-    }
     function visibilityChanged() {
       if (document.hidden) clear();
     }
@@ -72,6 +114,7 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     document.addEventListener('visibilitychange', visibilityChanged);
     return () => {
       generation.current++;
+      if (codeField.current) codeField.current.value = '';
       unsubscribe?.();
       window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', visibilityChanged);
@@ -94,6 +137,8 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     setRelayResult(undefined);
     setEnrollment(undefined);
     setEnrollmentResult(undefined);
+    setRequestSource(undefined);
+    clearRequestDraft();
     try {
       const result = await inspect(text);
       if (!isCurrent()) return;
@@ -103,7 +148,13 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
         setRelayPeerId(result.profileId);
         if (relayChoices) {
           const routes = await relayChoices.preview(text).catch(() => ({ status: 'unavailable' as const }));
-          if (isCurrent()) setRelayPreview({ action: 'select', result: routes });
+          if (isCurrent()) {
+            setRelayPreview({ action: 'select', result: routes });
+            if (firstContact && result.canQueueFirstContact && routes.status === 'ready' &&
+                routes.peerProfileId === result.profileId && routes.choices.length > 0) {
+              setRequestSource({ text, peerProfileId: result.profileId, routes: routes.choices.map(choice => choice.route) });
+            }
+          }
         }
       }
     } catch {
@@ -133,6 +184,7 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     pending.current = true;
     setChecking(true);
     setRelayBusy(true);
+    clearRequestDraft();
     const candidate = relayPreview?.result.status === 'ready' ? relayPreview.result : undefined;
     setRelayPreview(undefined);
     setRelayResult(undefined);
@@ -191,6 +243,46 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     }
   }
 
+  async function requestAction(action: 'preview' | 'queue') {
+    if (!firstContact || !requestSource || pending.current || document.hidden || !document.hasFocus()) return;
+    const current = generation.current;
+    const isCurrent = () => generation.current === current && !document.hidden && document.hasFocus();
+    const friendCode = action === 'preview' ? codeField.current?.value : undefined;
+    const token = action === 'queue' ? requestCandidate?.token : undefined;
+    if (action === 'preview' ? !friendCode || !friendCodePattern.test(friendCode) || requestCandidate : !token) return;
+    pending.current = true;
+    setChecking(true);
+    setRequestBusy(action);
+    setRequestStatus(undefined);
+    setRequestCandidate(undefined);
+    clearCode();
+    try {
+      if (action === 'preview' && friendCode) {
+        const result = await firstContact.preview(requestSource.text, friendCode);
+        if (!isCurrent()) return;
+        if (result.status === 'ready') {
+          if (result.peerProfileId === requestSource.peerProfileId &&
+              requestSource.routes.some(route => sameRelayRoute(route, result.route))) setRequestCandidate(result);
+          else setRequestStatus('unavailable');
+        } else if (result.status === 'none') setRequestSource(undefined);
+        else setRequestStatus(result.status);
+      } else if (token) {
+        const result = await firstContact.queue(token);
+        if (!isCurrent()) return;
+        if (result.status === 'locked') clear();
+        else setRequestStatus(result.status);
+      }
+    } catch {
+      if (isCurrent()) setRequestStatus('unavailable');
+    } finally {
+      if (generation.current === current) {
+        pending.current = false;
+        setChecking(false);
+        setRequestBusy(undefined);
+      }
+    }
+  }
+
   const error = preview?.status === 'invalid-card' ? t('Карточка контакта недействительна.') :
     preview?.status === 'card-expired' ? t('Срок действия карточки контакта истёк. Попросите новую карточку.') :
     preview?.status === 'too-long' ? t('Карточка контакта слишком длинная.') :
@@ -213,9 +305,11 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
             setRelayResult(undefined);
             setEnrollment(undefined);
             setEnrollmentResult(undefined);
+            setRequestSource(undefined);
+            clearRequestDraft();
           }}/>
       </label>
-      {checking && !relayBusy && <p role="status">{t('Проверяем подпись карточки…')}</p>}
+      {checking && !relayBusy && !requestBusy && <p role="status">{t('Проверяем подпись карточки…')}</p>}
       {preview?.status === 'verified-card' && <>
         <p role="status">{t('Подпись карточки действительна. Сверьте ID профиля с владельцем по другому каналу связи.')}</p>
         <p>{t('Для отправки запроса в друзья нужен отдельный код приглашения.')}</p>
@@ -252,6 +346,35 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
         role={enrollmentResult.status === 'unavailable' ? 'alert' : 'status'}>{t(enrollmentMessages[enrollmentResult.status])}</p>}
       {(relayResult?.status === 'unavailable' || relayPreview?.result.status === 'unavailable') &&
         <p className="text-error" role="alert">{t('Не удалось открыть или изменить выбор Relay.')}</p>}
+      {firstContact && requestSource && preview?.status === 'verified-card' && <fieldset aria-busy={!!requestBusy}>
+        <legend>{t('Запрос в друзья')}</legend>
+        <div className="form-fields">
+          {requestCandidate ? <>
+            <p>{t('Relay для запроса')} <bdi>{requestCandidate.route.origin}</bdi></p>
+            <Button type="button" disabled={checking} onClick={() => void requestAction('queue')}>
+              {t('Подтвердить отправку запроса')}
+            </Button>
+            <Button type="button" disabled={checking} onClick={clearRequestDraft}>{t('Отмена')}</Button>
+          </> : !['queued', 'invalid-card', 'card-expired'].includes(requestStatus ?? '') && <>
+            <label>{t('Код приглашения в друзья')}
+              <input ref={codeField} type="password" autoComplete="off" spellCheck={false} readOnly={checking}
+                onChange={event => {
+                  if (event.currentTarget.value.length > 43) event.currentTarget.value = '';
+                  setCodeReady(friendCodePattern.test(event.currentTarget.value));
+                  setRequestStatus(undefined);
+                }} onKeyDown={event => {
+                  if (event.key === 'Enter') { event.preventDefault(); void requestAction('preview'); }
+                }}/>
+            </label>
+            <Button type="button" disabled={checking || !codeReady} onClick={() => void requestAction('preview')}>
+              {t('Проверить код приглашения')}
+            </Button>
+          </>}
+          {requestBusy && <p role="status">{t(requestBusy === 'preview' ? 'Проверяем код приглашения…' : 'Подтверждаем запрос в друзья…')}</p>}
+          {requestStatus && <p role={['queued', 'cancelled'].includes(requestStatus) ? 'status' : 'alert'}
+            className={['queued', 'cancelled'].includes(requestStatus) ? undefined : 'text-error'}>{t(firstContactMessages[requestStatus])}</p>}
+        </div>
+      </fieldset>}
       {!modal && verifyButton}
       {relayChoices && <details>
         <summary>{t('Управление выбранным Relay')}</summary>
