@@ -16,7 +16,7 @@ const at = 1_800_000_000_000;
 const rootSlot = 'pawtalk:friends:root:v1';
 const policy = { rosterLifetimeMs: 30_000, writerLifetimeMs: 60_000 };
 
-function open({ records = new Map(), failCheckpoint = false, start = at, initialPolicy = policy } = {}) {
+function open({ records = new Map(), failCheckpoint = false, start = at, initialPolicy = policy, signalSetup } = {}) {
   let clock = start;
   let currentPolicy = initialPolicy;
   let live = true;
@@ -32,7 +32,7 @@ function open({ records = new Map(), failCheckpoint = false, start = at, initial
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const setup = createFriendsFirstDeviceSetup({ identity, devices, rosters,
-    readPolicy: () => currentPolicy, clock: () => clock });
+    readPolicy: () => currentPolicy, clock: () => clock, ...signalSetup });
   const requireCurrent = () => live;
   const documentCurrent = () => document;
   return { identity, devices, rosters, records,
@@ -121,4 +121,60 @@ test('legacy and recovered root-only identities are directed to recovery', async
   assert.deepEqual(await f.preview(profileId), { status: 'recovery-required' });
   assert.deepEqual(await f.apply(profileId, 'a'.repeat(32)), { status: 'unavailable' });
   assert.deepEqual([...f.records], [[rootSlot, legacy]]);
+});
+
+test('a confirmed Signal setup resumes a committed roster without renewing or replacing it', async () => {
+  let failure = true;
+  let state = 'missing';
+  const prepares = [];
+  const f = open({ signalSetup: {
+    async readSignalStatus({ requireCurrent }) { assert(requireCurrent()); return state; },
+    async prepareSignal({ profileId, rosterHead, requireCurrent }) {
+      assert(requireCurrent());
+      prepares.push({ profileId, rosterHead });
+      if (failure) return { status: 'unavailable' };
+      state = 'ready';
+      return { status: 'ready' };
+    },
+  } });
+  const { profileId } = await f.identity.create();
+  const initial = await f.preview(profileId);
+  assert.equal(prepares.length, 0);
+  assert.deepEqual(await f.apply(profileId, initial.token), { status: 'unavailable' });
+  const stored = [...f.records];
+  f.setPolicy(null);
+  failure = false;
+  const retry = await f.preview(profileId);
+  assert.equal(retry.status, 'setup-required');
+  assert.equal(retry.expiresAtMs, initial.expiresAtMs);
+  assert.equal(prepares.length, 1);
+  assert.deepEqual(await f.apply(profileId, retry.token), { status: 'ready' });
+  assert.deepEqual(prepares, [prepares[0], prepares[0]]);
+  assert.deepEqual([...f.records], stored);
+  assert.deepEqual(await f.preview(profileId), { status: 'ready' });
+});
+
+test('a legacy Signal confirmation can register existing keys only', async () => {
+  const original = open();
+  const { profileId } = await original.identity.create();
+  assert.deepEqual(await original.apply(profileId, (await original.preview(profileId)).token), { status: 'ready' });
+  let status = 'legacy';
+  let writes = 0;
+  const f = open({ records: original.records, initialPolicy: null, signalSetup: {
+    readSignalStatus: async () => status,
+    async prepareSignal({ allowCreate }) {
+      assert.equal(allowCreate, false);
+      writes++;
+      status = 'ready';
+      return { status };
+    },
+  } });
+  const originalPrompt = await f.preview(profileId);
+  assert.equal(originalPrompt.status, 'setup-required');
+  status = 'missing';
+  assert.deepEqual(await f.apply(profileId, originalPrompt.token), { status: 'unavailable' });
+  assert.equal(writes, 0);
+  status = 'legacy';
+  assert.deepEqual(await f.apply(profileId, (await f.preview(profileId)).token), { status: 'ready' });
+  assert.equal(writes, 1);
 });

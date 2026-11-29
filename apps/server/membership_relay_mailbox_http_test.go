@@ -305,17 +305,19 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
 				len(transitions), runtime.authorityUncertain)
 		}
-		var uses, reservations, addresses, claims, settled int
+		var uses, reservations, addresses, preKeys, claims, settled int
 		err = fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_code_uses),
 			(SELECT count(*) FROM relay_friend_request_reservations),
 			(SELECT count(*) FROM relay_friend_request_addresses),
+			(SELECT count(*) FROM relay_signal_prekey_publications WHERE profile_id=? AND device_id=? AND grant_id=?),
 			(SELECT count(*) FROM relay_signal_prekey_claims),
-			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1)`).
-			Scan(&uses, &reservations, &addresses, &claims, &settled)
-		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || claims != 1 || settled != 1 {
-			t.Fatalf("first-contact restart left unexpected Relay journals: %d/%d/%d/%d/%d, %v",
-				uses, reservations, addresses, claims, settled, err)
+			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1)`,
+			recipientRoster.profileID, recipientProof.Approval.WriterDevice, recipientGrantID).
+			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled)
+		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != 1 || claims != 1 || settled != 1 {
+			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d, %v",
+				uses, reservations, addresses, preKeys, claims, settled, err)
 		}
 		return
 	}

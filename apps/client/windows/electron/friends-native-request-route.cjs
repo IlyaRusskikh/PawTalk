@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 
@@ -43,6 +44,9 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
   const roster = await rosters.readCurrentDevice({ ...input, nowMs: at });
   if (!roster || roster.deviceKey !== local.deviceKey) return null;
   const expiresAtMs = Math.min(admission.admission.result.expiresAtMs, roster.expiresAtMs);
+  const authorityId = createHash('sha256').update(JSON.stringify([
+    'pawtalk-friends-local-relay-admission-v1', grant.grantId, admission.admission.revision,
+  ])).digest('hex');
   const requireLive = () => {
     const nowMs = readTime();
     return nowMs !== null && nowMs < expiresAtMs;
@@ -63,6 +67,7 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
 
   return Object.freeze({
     rosterHead: roster.rosterHead,
+    authorityId,
     expiresAtMs,
     requireCurrent: requireLive,
     readTime,

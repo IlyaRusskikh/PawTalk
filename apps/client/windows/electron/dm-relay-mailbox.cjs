@@ -1097,13 +1097,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return proof;
       }, maxControlBytes, beforeSend, operationSignal, withSend);
     },
-    async publishSignalPreKey(input, { signal: operationSignal, beforeSend } = {}) {
+    async publishSignalPreKey(input, guard) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       const proof = parseFriendsSignalPreKeyProof(input);
-      if (!proof || !claimFields.every(field => proof[field] === selected[field])
-        || (beforeSend !== undefined && typeof beforeSend !== 'function')) throw mailboxError('INVALID');
+      if (!proof || !claimFields.every(field => proof[field] === selected[field])) throw mailboxError('INVALID');
       await serial(() => ({ op: 'publishPreKey', proof }), acknowledgementFrom,
-        maxControlBytes, beforeSend, operationSignal);
+        maxControlBytes, ...sendGuard(guard));
     },
     async fetchSignalIdentity(input, guard) {
       if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');

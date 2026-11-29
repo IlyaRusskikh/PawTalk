@@ -6,6 +6,7 @@ const { signRelayDeviceChallenge, signRelayRosterPublication } = require('./dm-r
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 
 const runningByCredentials = new WeakMap();
@@ -176,6 +177,15 @@ class FriendsDeviceIdentity {
             requireCurrent() !== true) return null;
         return sign(null, prepared.frame, key).toString('base64url');
       });
+    });
+  }
+
+  signSignalPreKeyPublication(fields, withCurrent) {
+    const snapshot = Object.freeze({ ...fields });
+    if (typeof withCurrent !== 'function') throw new Error('Friends prekey publication requires current authority');
+    return this.#use(snapshot.profileId, (_slot, key) => {
+      if (!key || publicIdentity(snapshot.profileId, key).deviceId !== snapshot.deviceId) return null;
+      return withCurrent(current => current() ? signFriendsSignalPreKeyProof({ ...snapshot, devicePrivateKey: key }) : null);
     });
   }
 

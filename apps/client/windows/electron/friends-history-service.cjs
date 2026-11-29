@@ -2138,8 +2138,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current = { profileId, store };
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
-        wakeMediaCleanup(current, epoch);
+        if (operation !== 'signal-setup-store') wakeMediaCleanup(current, epoch);
       }
+      if (operation === 'signal-setup-store') return { status: 'signal-setup-store', lease: current };
       startOutbox(current, epoch);
       startOutbox(current, epoch, 'fileOutbox');
       startOutbox(current, epoch, 'interactiveOutbox');
@@ -2370,6 +2371,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (epoch !== revision || !foreground() ||
           error?.code === 'FRIENDS_UPDATE_REVOKED' || error?.code === 'DM_HISTORY_CLEAR_REVOKED') return revokedStatus(epoch);
       if (operation === 'badge-store') return { status: 'unavailable' };
+      if (operation === 'signal-setup-store') {
+        return { status: error?.code === 'DM_STORAGE_UNINITIALIZED' ? 'storage-uninitialized' : 'unavailable' };
+      }
       if (error?.code === 'DM_FRIENDS_DIRECTORY_UNAVAILABLE' || error?.code === 'DM_HISTORY_REMOVE_UNAVAILABLE' ||
           error?.code === 'DM_BOOKMARKS_UNAVAILABLE') {
         return { status: 'unavailable' };
@@ -2436,6 +2440,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           !profilePattern.test(device.deviceId)) return null;
       return work({ storage: store, profileId, localDeviceId: device.deviceId, requireCurrent, signal });
     });
+  }
+
+  async function inspectSignalSetup(profileId, inspect) {
+    const epoch = revision;
+    while (active && allowed(epoch)) await active.task;
+    if (!allowed(epoch)) return revokedStatus(epoch);
+    const result = await startRead({ cursor: null, expectedProfileId: profileId }, epoch, 'signal-setup-store');
+    if (result.status !== 'signal-setup-store') return result;
+    return await runRequestJob(result.lease, epoch, async ({ store, requireCurrent }) => {
+      if (!requireCurrent()) return { status: 'locked' };
+      return inspect(store, requireCurrent);
+    }) ?? revokedStatus(epoch);
   }
 
   function queueDraft(request, epoch) {
@@ -2558,6 +2574,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     retryAttachment,
     resumeOutbox,
     withRelaySelectionAccess,
+    inspectSignalSetup,
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);

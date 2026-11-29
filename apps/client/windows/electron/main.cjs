@@ -29,6 +29,7 @@ const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
 const { createNativeFriendsFirstContactWorker } = require('./friends-native-first-contact-worker.cjs');
 const { createNativeFriendsFirstContactReceiver } = require('./friends-native-first-contact-receiver.cjs');
+const { ensureFriendsSignalIdentity, inspectFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
 const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
@@ -257,9 +258,47 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     return () => { authorized(event); verifyAccess(); };
   }
   let setupForeground;
+  const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
+  const signalSetup = nativeSignal && {
+    async readSignalStatus({ profileId, deviceId, requireCurrent }) {
+      try {
+        const result = await history.inspectSignalSetup(profileId, async (store, storeCurrent) => {
+          if (!requireCurrent() || !storeCurrent()) return { status: 'locked' };
+          const status = await store.transaction(tx => inspectFriendsSignalIdentity(nativeSignal.api, tx, { profileId, deviceId }));
+          return { status: requireCurrent() && storeCurrent() ? status : 'locked' };
+        });
+        return result.status === 'storage-uninitialized' ? 'missing' : result.status;
+      } catch {
+        return 'recovery-required';
+      }
+    },
+    async prepareSignal({ profileId, rosterHead, allowCreate, requireCurrent }) {
+      if (!requireCurrent()) return { status: 'locked' };
+      if (allowCreate) {
+        const initialized = await history.initialize();
+        if (initialized.status !== 'initialized') return { status: initialized.status === 'locked' ? 'locked' : 'unavailable' };
+      }
+      return await withRelaySelection(async scope => {
+        const current = () => requireCurrent() && scope.requireCurrent();
+        if (scope.profileId !== profileId || !current()) return null;
+        const root = await identity.get();
+        const local = await relayDevice.get(profileId);
+        if (!current() || root?.profileId !== profileId || local?.deviceId !== scope.localDeviceId) return null;
+        const input = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: local.deviceId, nowMs: Date.now() };
+        const proof = await rosterReader.readStoredProof(input);
+        if (!proof || !current()) return null;
+        return rosterReader.useCurrentDevice({ ...input, proof, nowMs: Date.now() }, device => {
+          const authorized = () => current() && Date.now() < device.expiresAtMs;
+          if (device.rosterHead !== rosterHead || device.deviceKey !== local.deviceKey || !authorized()) return null;
+          return ensureFriendsSignalIdentity({ api: nativeSignal.api, storage: scope.storage, profileId, deviceId: local.deviceId,
+            allowCreate, requireCurrent: authorized });
+        });
+      }) ?? { status: requireCurrent() ? 'unavailable' : 'locked' };
+    },
+  };
   registerFriendsFirstDeviceSetupIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     setup: createFriendsFirstDeviceSetup({ identity, devices: relayDevice, rosters: rosterReader,
-      readPolicy: messaging?.readFirstDeviceRosterPolicy }),
+      readPolicy: messaging?.readFirstDeviceRosterPolicy, ...signalSetup }),
     async confirmSetup({ profileId, expiresAtMs, writerValidUntilMs }) {
       setupForeground = foregroundRevision;
       const action = t('Подготовить это устройство');
@@ -281,7 +320,6 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
     },
   });
-  const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   clearOwnInvitePreview = registerFriendsOwnInviteIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
     service: ownInviteCodes ? createFriendsOwnInvites({ identity, devices: relayDevice, rosters: rosterReader }) : null });
@@ -603,14 +641,18 @@ module.exports = Object.freeze({
     }
     const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
     const nativeSignal = firstContactRequests?.nativeSignal;
+    const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
     const openFirstContactWorker = firstContactRequests?.openWorker;
     const openFirstContactReceiver = firstContactRequests?.openReceiver;
     const validNativeSignal = nativeSignal && typeof nativeSignal.api?.PrivateKey?.deserialize === 'function' &&
+      typeof nativeSignal.api.PrivateKey.generate === 'function' &&
       typeof nativeSignal.api.signalEncrypt === 'function' && typeof nativeSignal.api.signalDecryptPreKey === 'function' &&
       ['community-members', 'codes-only'].includes(nativeSignal.policy) &&
       Number.isSafeInteger(nativeSignal.maximumRequests) && nativeSignal.maximumRequests > 0 &&
       (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function') &&
-      (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function');
+      (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function') &&
+      (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
+        Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16));
     if (firstContactRequests !== undefined &&
         (nativeSignal === undefined ? typeof openFirstContactWorker !== 'function' : !validNativeSignal || openFirstContactWorker !== undefined)) {
       throw new Error('Development Friends first-contact requests cannot be configured');
@@ -666,7 +708,8 @@ module.exports = Object.freeze({
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
           maximumRequests: nativeSignal.maximumRequests, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
-          authorizePending: nativeSignal.authorizePending?.bind(nativeSignal) }) }
+          authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
+          ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),
             openReceiver: openFirstContactReceiver?.bind(firstContactRequests) }) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),

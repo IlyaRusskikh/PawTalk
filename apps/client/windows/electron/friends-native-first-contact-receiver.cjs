@@ -5,12 +5,13 @@ const { readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { processFirstContactInboxPage } = require('./friends-first-contact-receive.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
+const { publishNativeFriendsPreKey } = require('./friends-native-prekey-publication.cjs');
 
 const requestReceiveScope = 2;
 const pagesBeforeRotation = 4;
 
 async function createNativeFriendsFirstContactReceiver({ identity, devices, rosters, api, storage, profileId, signal,
-  requireCurrent, policy, maximumRequests, authorizePending, clock = Date.now, openTLS,
+  requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
   openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage }) {
   let closed = false;
   const live = () => !closed && !signal?.aborted && requireCurrent() === true;
@@ -53,7 +54,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         lease.release();
         return null;
       }
-      return { mailbox, lease, cursor: null, pages: 0 };
+      return { mailbox, lease, cursor: null, pages: 0, route };
     } catch (error) {
       mailbox?.close();
       lease.release();
@@ -80,7 +81,16 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         return { committed, more: false };
       }
       if (!active) return { committed, more: hasMore() };
-      const { mailbox, lease, cursor } = active;
+      const { mailbox, lease, cursor, route } = active;
+      if (ordinaryPreKeys && cursor === null) {
+        for (let slot = 0; slot < ordinaryPreKeys.pairsPerRelay && live(); slot++) {
+          // A publication failure leaves the local pair staged for retry
+          // and still allows the receiver to try its already queued packets.
+          const published = await publishNativeFriendsPreKey({ api, devices, storage, local, route, mailbox, lease, signal,
+            lifetimeMs: ordinaryPreKeys.lifetimeMs, slot, clock }).catch(() => false);
+          if (!published) break;
+        }
+      }
       const result = await processPage({ mailbox, local, localRoot: root.profileKey, storage, rosters, api,
         cursor, signal, leaseExpiresAtMs: lease.expiresAtMs, requireCurrent: lease.requireCurrent, withLocal: lease.withCurrent,
         policy, maximumRequests, authorizePending, now: clock, onCommitted() { committed++; } });

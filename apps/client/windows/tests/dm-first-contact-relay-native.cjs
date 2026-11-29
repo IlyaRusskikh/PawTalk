@@ -2,7 +2,7 @@
 
 // Opt-in native Windows Electron qualification driven by disposable Go TLS.
 const assert = require('node:assert/strict');
-const { createPrivateKey, randomBytes } = require('node:crypto');
+const { randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { app, safeStorage } = require('electron');
@@ -10,7 +10,6 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
-const { provisionDMSignalIdentity, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { contactCardLifetimeMs, serializeContactCard } = require('../electron/friends-contact-exchange.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
@@ -25,7 +24,7 @@ const { createNativeFriendsTargetLookup } = require('../electron/friends-native-
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
-const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
+const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
 const temporary = path.resolve(process.env.PAWTALK_TEST_SIGNAL_RELAY_DIRECTORY);
@@ -39,20 +38,18 @@ const policy = 'community-members';
 const maximumRequests = 8;
 const publicOrigin = 'https://relay.pawtalk.net';
 
-async function firstContactParty(fixture, name, registrationId, native) {
+async function firstContactParty(fixture, name, api, native) {
   const source = fixture[name];
   const authority = fixture[`${name}Authority`];
   const { profileId, deviceId, relayId, generationId, fingerprint, rosterHead } = source.expected;
   const credentials = new CredentialStore(path.join(temporary, `${name}-credentials`), safeStorage);
   const rootBytes = Buffer.from(authority.rootKey, 'base64');
   const deviceBytes = Buffer.from(source.deviceKey, 'base64');
-  let devicePrivateKey;
   try {
     await credentials.save('pawtalk:friends:root:v1', rootBytes.toString('base64url'));
     await credentials.save(`pawtalk:friends:device:v1:${profileId}`, JSON.stringify({
       version: 1, profileId, privateKey: deviceBytes.toString('base64url'),
     }));
-    devicePrivateKey = createPrivateKey({ key: deviceBytes, type: 'pkcs8', format: 'der' });
   } finally {
     rootBytes.fill(0);
     deviceBytes.fill(0);
@@ -77,7 +74,14 @@ async function firstContactParty(fixture, name, registrationId, native) {
     const grant = { origin: publicOrigin, relayId, generationId, fingerprint, grantId: authority.grantId,
       profileId, deviceId, expiresAtMs: authority.grantExpiresAtMs };
     assert.equal((await admissions.save({ result: grant, expectedRevision: 0, requireCurrent })).status, 'saved');
-    return { identity, devices, rosters, root, devicePrivateKey, storage, open, storageKey, local: { profileId, deviceId, registrationId } };
+    const signal = await ensureFriendsSignalIdentity({ api, storage, profileId, deviceId, requireCurrent, allowCreate: true });
+    assert.equal(signal.status, 'ready');
+    assert.ok(Number.isInteger(signal.registrationId) && signal.registrationId >= 0 && signal.registrationId <= 0x3fff);
+    assert.equal(/^[A-Za-z0-9_-]{44}$/.test(signal.signalPublicKey), true);
+    const party = { identity, devices, rosters, root, storage, open, storageKey,
+      signal, local: { profileId, deviceId, registrationId: signal.registrationId } };
+    await assertProtectedSignalIdentity(api, party);
+    return party;
   } catch (error) {
     await storage.close();
     storageKey.fill(0);
@@ -85,30 +89,10 @@ async function firstContactParty(fixture, name, registrationId, native) {
   }
 }
 
-async function publishNativeOrdinaryPreKeys({ api, recipient, mailbox, route, rosterHead, expiresAtMs }) {
-  const signalIdentity = api.PrivateKey.generate();
-  const ecKey = api.PrivateKey.generate();
-  const signedKey = api.PrivateKey.generate();
-  const kyberKey = api.KEMKeyPair.generate();
-  const signedPublic = signedKey.getPublicKey();
-  const pqPublic = kyberKey.getPublicKey();
-  const signedSignature = signalIdentity.sign(signedPublic.serialize());
-  const pqSignature = signalIdentity.sign(pqPublic.serialize());
-  const now = clock();
-  const ec = api.PreKeyRecord.new(21, ecKey.getPublicKey(), ecKey);
-  const signed = api.SignedPreKeyRecord.new(22, now, signedPublic, signedKey, signedSignature);
-  const kyber = api.KyberPreKeyRecord.new(23, now, kyberKey, pqSignature);
-  await recipient.storage.transaction(async tx => {
-    await provisionDMSignalIdentity(tx, recipient.local, signalIdentity);
-    await provisionDMSignalPreKeys(tx, recipient.local, { ec, signed, kyber });
-  });
-  const encoded = bytes => Buffer.from(bytes).toString('base64url');
-  await mailbox.publishSignalPreKey(signFriendsSignalPreKeyProof({ relayId: route.relayId, generationId: route.generationId,
-    ...recipient.local, rosterHead, expiresAtMs, signalPublicKey: encoded(signalIdentity.getPublicKey().serialize()),
-    signedPreKeyId: signed.id(), signedPreKeyPublic: encoded(signedPublic.serialize()), signedPreKeySignature: encoded(signedSignature),
-    ecPreKeyId: ec.id(), ecPreKeyPublic: encoded(ecKey.getPublicKey().serialize()),
-    pqPreKeyId: kyber.id(), pqPreKeyPublic: encoded(pqPublic.serialize()), pqPreKeySignature: encoded(pqSignature),
-    classification: 'ordinary', devicePrivateKey: recipient.devicePrivateKey }));
+async function assertProtectedSignalIdentity(api, party) {
+  const { profileId, deviceId } = party.local;
+  const current = await ensureFriendsSignalIdentity({ api, storage: party.storage, profileId, deviceId, requireCurrent, allowCreate: false });
+  assert.deepEqual(current, party.signal);
 }
 
 async function exercise(fixture, api, native) {
@@ -117,17 +101,25 @@ async function exercise(fixture, api, native) {
   let mailbox;
   let receiver;
   try {
-    const sender = await firstContactParty(fixture, 'sender', 42, native);
+    const sender = await firstContactParty(fixture, 'sender', api, native);
     parties.push(sender);
-    const recipient = await firstContactParty(fixture, 'recipient', 43, native);
+    const recipient = await firstContactParty(fixture, 'recipient', api, native);
     parties.push(recipient);
-    const { relayId, generationId, fingerprint, rosterHead } = fixture.recipient.expected;
+    const { relayId, generationId, fingerprint } = fixture.recipient.expected;
     const route = { origin: publicOrigin, relayId, generationId, tlsFingerprint: fingerprint };
     const openTLS = fixtureTLS(fixture, publicOrigin, fingerprint, { pinOnly: true });
-    await sender.storage.transaction(tx => provisionDMSignalIdentity(tx, sender.local, api.PrivateKey.generate()));
+    const createReceiver = ordinaryPreKeys => createNativeFriendsFirstContactReceiver({
+      identity: recipient.identity, devices: recipient.devices, rosters: recipient.rosters,
+      storage: recipient.storage, profileId: recipient.local.profileId, api, signal, requireCurrent, policy, maximumRequests,
+      authorizePending: () => true, clock, openTLS, ordinaryPreKeys,
+    });
+    receiver = await createReceiver({ lifetimeMs: 120_000, pairsPerRelay: 1 });
+    assert.ok(receiver);
+    assert.equal((await receiver.poll()).committed, 0);
+    await receiver.close();
+    receiver = undefined;
     mailbox = await openRelayMailbox({ origin: publicOrigin, expected: fixture.recipient.expected, signal, openTLS,
       signChallenge: challenge => recipient.devices.signRelayChallenge({ ...challenge, clock }) });
-    await publishNativeOrdinaryPreKeys({ api, recipient, mailbox, route, rosterHead, expiresAtMs: fixture.expiresAtMs });
     const issued = await mailbox.issueFriendCode(randomBytes(32).toString('hex'));
     const expiresAtMs = Math.min(clock() + 5 * 60_000, issued.expiresAtMs);
     assert.ok(expiresAtMs > clock() + fixture.requestTTLMillis, 'the card must outlive the Relay request TTL');
@@ -168,6 +160,7 @@ async function exercise(fixture, api, native) {
     assert.ok(prepared, 'sender needs the protected return context committed before the lost response');
     await sender.storage.close();
     sender.storage = sender.open('open');
+    await assertProtectedSignalIdentity(api, sender);
     assert.deepEqual(await loadFirstContactReturn({ storage: sender.storage, nowMs: clock(), ...locator }), prepared);
     const resend = await (await worker()).resume({ requestId, signal });
     assert.equal(resend.status, 'relay-accepted');
@@ -175,11 +168,6 @@ async function exercise(fixture, api, native) {
     const address = { senderId: sender.local.profileId, requestId };
     const pending = { items: [{ ...address, expiresAtMs: resend.expiresAtMs }], nextCursor: null };
     assert.deepEqual(await mailbox.pendingFriendRequests(), pending);
-    const createReceiver = () => createNativeFriendsFirstContactReceiver({
-      identity: recipient.identity, devices: recipient.devices, rosters: recipient.rosters,
-      storage: recipient.storage, profileId: recipient.local.profileId, api, signal, requireCurrent, policy, maximumRequests,
-      authorizePending: () => true, clock, openTLS,
-    });
     receiver = await createReceiver();
     assert.ok(receiver);
     assert.equal((await receiver.poll()).committed, 1);
@@ -193,6 +181,7 @@ async function exercise(fixture, api, native) {
     receiver = undefined;
     await recipient.storage.close();
     recipient.storage = recipient.open('open');
+    await assertProtectedSignalIdentity(api, recipient);
     assert.deepEqual(await readReceipt(), receipt);
     receiver = await createReceiver();
     assert.ok(receiver);

@@ -127,13 +127,44 @@ async function readDMLocalSignalPublicKey(api, tx, local) {
   return Buffer.from(privateKey.getPublicKey().serialize()).toString('base64url');
 }
 
+function parseStoredRegistration(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length !== 4) throw new Error('Invalid Signal registration record');
+  return registrationId({ registrationId: bytes.readUInt32BE() });
+}
+
 async function readStoredRegistration(tx, name) {
   const bytes = await requireState(tx, 'identity-registration', name);
   try {
-    if (!Buffer.isBuffer(bytes) || bytes.length !== 4) throw new Error('Invalid Signal registration record');
-    return registrationId({ registrationId: bytes.readUInt32BE() });
+    return parseStoredRegistration(bytes);
   } finally {
     if (Buffer.isBuffer(bytes)) bytes.fill(0);
+  }
+}
+
+async function readDMLocalSignalIdentity(api, tx, local) {
+  const name = deviceName(local);
+  const storedKey = await tx.getState('identity-local', name);
+  let storedRegistration;
+  let canonical;
+  let publicKey;
+  try {
+    storedRegistration = await tx.getState('identity-registration', name);
+    if (storedKey === null && storedRegistration === null) return null;
+    if (!Buffer.isBuffer(storedKey) || storedKey.length !== 32) throw new Error('Invalid local Signal identity record');
+    const registrationId = parseStoredRegistration(storedRegistration);
+    const privateKey = api.PrivateKey.deserialize(storedKey);
+    canonical = privateKey.serialize();
+    publicKey = privateKey.getPublicKey().serialize();
+    if (!storedKey.equals(canonical) || publicKey.length !== 33 || publicKey[0] !== 5) {
+      throw new Error('Invalid local Signal identity record');
+    }
+    return { privateKey, registrationId, signalPublicKey: Buffer.from(publicKey.buffer, publicKey.byteOffset,
+      publicKey.byteLength).toString('base64url') };
+  } finally {
+    if (Buffer.isBuffer(storedKey)) storedKey.fill(0);
+    if (Buffer.isBuffer(storedRegistration)) storedRegistration.fill(0);
+    canonical?.fill(0);
+    publicKey?.fill(0);
   }
 }
 
@@ -154,7 +185,12 @@ async function provisionDMSignalIdentity(tx, local, privateKey) {
   await requireMissing(tx, 'identity-local', name);
   await requireMissing(tx, 'identity-registration', name);
   await saveRecord(tx, 'identity-local', name, privateKey, true);
-  await tx.insertState('identity-registration', name, idBytes(registration));
+  const bytes = idBytes(registration);
+  try {
+    await tx.insertState('identity-registration', name, bytes);
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 // Signed prekeys may be reused unchanged when publishing a fresh pool. Once
@@ -388,4 +424,5 @@ async function createVerifiedFriendsSignalDelivery({ api, local, storage, device
 }
 
 module.exports = { DMSignalPacketRejected, createDMSignalBinding, createVerifiedFriendsSignalDelivery,
-  provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey, readDMLocalSignalRegistration };
+  provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey, readDMLocalSignalRegistration,
+  readDMLocalSignalIdentity };

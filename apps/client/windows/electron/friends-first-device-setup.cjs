@@ -18,6 +18,8 @@ function sameWindow(left, right) {
   return left?.rosterLifetimeMs === right.rosterLifetimeMs && left?.writerLifetimeMs === right.writerLifetimeMs;
 }
 
+const signalOnly = mode => mode === 'signal' || mode === 'signal-adopt';
+
 function openScope({ requireCurrent, documentCurrent, signal, clock, start = 0 }) {
   let observedAt = start;
   function live() {
@@ -34,11 +36,13 @@ function openScope({ requireCurrent, documentCurrent, signal, clock, start = 0 }
 
 // The main caller invokes apply only after explicit approval. A preview never
 // initializes a device, signs a roster or queries a Relay. Policy belongs to main.
-function createFriendsFirstDeviceSetup({ identity, devices, rosters, readPolicy, clock = Date.now }) {
+function createFriendsFirstDeviceSetup({ identity, devices, rosters, readPolicy, readSignalStatus, prepareSignal, clock = Date.now }) {
   if (typeof identity?.readLocalRosterSetup !== 'function' || typeof identity.initializeLocalRoster !== 'function' ||
       typeof devices?.get !== 'function' || typeof rosters?.readCheckpoint !== 'function' ||
       typeof rosters.readStoredProof !== 'function' || typeof rosters.readCurrentDevice !== 'function' || typeof clock !== 'function' ||
-      (readPolicy !== undefined && typeof readPolicy !== 'function')) throw new Error('Invalid Friends first-device setup');
+      (readPolicy !== undefined && typeof readPolicy !== 'function') ||
+      ((readSignalStatus !== undefined || prepareSignal !== undefined) &&
+        (typeof readSignalStatus !== 'function' || typeof prepareSignal !== 'function'))) throw new Error('Invalid Friends first-device setup');
   let proposal;
   let generation = 0;
   let applying = false;
@@ -69,7 +73,14 @@ function createFriendsFirstDeviceSetup({ identity, devices, rosters, readPolicy,
       const confirmedAt = scope.readTime();
       if (!confirmedAt) return { status: 'unavailable' };
       if (confirmedAt >= proof.record.expiresAtMs) return { status: 'roster-expired' };
-      return { status: active && active.deviceKey === device.deviceKey ? 'ready' : 'recovery-required' };
+      if (!active || active.deviceKey !== device.deviceKey) return { status: 'recovery-required' };
+      if (!readSignalStatus) return { status: 'ready' };
+      const status = await readSignalStatus({ profileId, deviceId: device.deviceId, requireCurrent: scope.live });
+      if (!scope.live()) return { status: 'locked' };
+      if (status !== 'missing' && status !== 'legacy') return { status };
+      return { status: 'candidate', mode: status === 'legacy' ? 'signal-adopt' : 'signal',
+        head: active.rosterHead, expiresAtMs: active.expiresAtMs,
+        writerValidUntilMs: proof.approval.validUntilMs };
     }
 
     const { genesis } = root;
@@ -100,15 +111,15 @@ function createFriendsFirstDeviceSetup({ identity, devices, rosters, readPolicy,
     try {
       const state = await inspect(profileId, scope);
       if (state.status !== 'candidate') return state;
-      const policy = readWindow(await readPolicy?.({ profileId, signal }));
+      const policy = signalOnly(state.mode) ? null : readWindow(await readPolicy?.({ profileId, signal }));
       if (!scope.live()) return { status: 'locked' };
-      if (!policy) return { status: 'policy-required' };
+      if (!policy && !signalOnly(state.mode)) return { status: 'policy-required' };
       const previewedAtMs = scope.readTime();
       const expiresAtMs = state.expiresAtMs ?? previewedAtMs + policy.rosterLifetimeMs;
       const writerValidUntilMs = state.writerValidUntilMs ?? previewedAtMs + policy.writerLifetimeMs;
       if (!previewedAtMs || ![expiresAtMs, writerValidUntilMs].every(isTime)) return { status: 'unavailable' };
       if (expiresAtMs <= previewedAtMs) return { status: 'roster-expired' };
-      if (expiresAtMs - previewedAtMs > policy.rosterLifetimeMs || writerValidUntilMs - previewedAtMs > policy.writerLifetimeMs) {
+      if (policy && (expiresAtMs - previewedAtMs > policy.rosterLifetimeMs || writerValidUntilMs - previewedAtMs > policy.writerLifetimeMs)) {
         return { status: 'policy-required' };
       }
       if (at !== generation || applying) return { status: 'unavailable' };
@@ -132,17 +143,25 @@ function createFriendsFirstDeviceSetup({ identity, devices, rosters, readPolicy,
       const state = await inspect(profileId, scope);
       if (state.status !== 'candidate') return state;
       if (state.mode !== prepared.mode || state.head !== prepared.head) return { status: 'unavailable' };
-      const latestPolicy = readWindow(await readPolicy?.({ profileId, signal }));
-      if (!scope.live()) return { status: 'locked' };
-      if (!sameWindow(latestPolicy, policy)) return { status: 'policy-required' };
+      if (!signalOnly(prepared.mode)) {
+        const latestPolicy = readWindow(await readPolicy?.({ profileId, signal }));
+        if (!scope.live()) return { status: 'locked' };
+        if (!sameWindow(latestPolicy, policy)) return { status: 'policy-required' };
+      }
       const nowMs = scope.readTime();
       if (!nowMs) return { status: 'unavailable' };
       if (nowMs >= expiresAtMs) return { status: 'roster-expired' };
-      const result = await identity.initializeLocalRoster({ expectedProfileId: profileId, devices, rosters,
-        expiresAtMs, writerValidUntilMs, clock: scope.readTime, requireCurrent() {
-          const at = scope.readTime();
-          return scope.live() && at > 0 && at < expiresAtMs;
-        } });
+      const current = () => {
+        const at = scope.readTime();
+        return scope.live() && at > 0 && at < expiresAtMs;
+      };
+      let result = signalOnly(prepared.mode) ? { status: 'ready', rosterHead: prepared.head }
+        : await identity.initializeLocalRoster({ expectedProfileId: profileId, devices, rosters,
+          expiresAtMs, writerValidUntilMs, clock: scope.readTime, requireCurrent: current });
+      if (result.status === 'ready' && prepareSignal && current()) {
+        result = await prepareSignal({ profileId, rosterHead: result.rosterHead,
+          allowCreate: prepared.mode !== 'signal-adopt', requireCurrent: current });
+      }
       if (!scope.live()) return { status: 'locked' };
       const completedAt = scope.readTime();
       if (!completedAt) return { status: 'unavailable' };
