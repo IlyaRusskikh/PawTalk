@@ -773,21 +773,29 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
       },
     } });
   const openHistory = () => history.conversation({ peerId: peer.profileId });
+  const activity = () => storage.transaction(tx => tx.readConversationActivity({ profileId: local.profileId, peerId: peer.profileId }));
   const initialHistory = await openHistory();
+  assert.equal(await activity(), 0);
   const sent = await history.sendConversation({ peerId: peer.profileId, text: stage.text, token: initialHistory.sendToken });
   assert.equal(sent.status, 'queued');
   const outgoingItem = { messageId: sent.messageId, text: stage.text, sequence: null, direction: 'outgoing', sentAtMs: nowMs };
   assert.deepEqual(sent.item, { ...outgoingItem, deliveryStatus: 'queued' });
+  assert.equal(await activity(), 1);
   assert.equal((await stageOutgoingDMText({ ...stage, messageId: sent.messageId })).status, 'already-staged');
+  assert.equal(await activity(), 1);
   assert.equal((await stageOutgoingDMText({ ...stage, address: otherOutgoing, messageId: hexId('f') })).status, 'staged');
+  assert.equal(await activity(), 2);
   await storage.transaction(tx => tx.saveIncoming({ senderProfileId: peer.profileId, senderDeviceId: peer.deviceId,
     recipientProfileId: local.profileId, recipientDeviceId: local.deviceId, envelopeId: hexId('a') },
   { messageId: sent.messageId, text: 'Incoming body with the same logical ID', digest, receipt: bytes }));
   const mixed = await openHistory();
+  assert.equal(await activity(), 3);
   assert.equal(mixed.unreadFrom, 1);
   assert.deepEqual(mixed.items.map(item => [item.direction, item.sequence, item.deliveryStatus]),
     [[undefined, 1, undefined], ['outgoing', null, 'queued'], ['outgoing', null, 'queued']]);
   assert.equal(typeof mixed.readToken, 'string');
+  const deliveryStatuses = (...messageIds) => history.deliveryStatuses({ peerId: peer.profileId,
+    token: mixed.deliveryToken, messageIds });
   const payload = { recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
     envelopeId: outgoing.envelopeId, expiresAtMs, ciphertext: bytes };
   for (const guard of ['invalid', [], { beforeSend() {}, unrecognized: true }, { beforeSend() {}, withSend() {} }]) {
@@ -815,11 +823,12 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   };
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(mailbox) }),
     { accepted: 0, delivered: 0, deferred: 2, failed: 0, nextCursor: null });
-  assert.deepEqual((await openHistory()).items[2], { ...outgoingItem, deliveryStatus: 'queued' });
+  assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'queued' }] });
   const reconnected = await relay.open({ origin: route.origin });
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
     { accepted: 1, delivered: 0, deferred: 1, failed: 0, nextCursor: null });
-  assert.deepEqual((await openHistory()).items[2], { ...outgoingItem, deliveryStatus: 'relay-accepted' });
+  assert.equal(await activity(), 3);
+  assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'relay-accepted' }] });
   assert.deepEqual(observed.sort(), [outgoing.envelopeId, outgoing.envelopeId, otherOutgoing.envelopeId,
     otherOutgoing.envelopeId].sort());
   let active = true;
@@ -834,7 +843,7 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
     return callback();
   }, otherOutgoing), { status: 'delivered' });
   assert.equal(receiptChecks, 2);
-  assert.equal((await openHistory()).items[1].deliveryStatus, 'device-delivered');
+  assert.deepEqual(await deliveryStatuses(hexId('f')), { status: 'ready', items: [{ messageId: hexId('f'), deliveryStatus: 'device-delivered' }] });
   let inspections = 0;
   assert.deepEqual(await submit(reconnected, async callback => {
     if (++inspections === 2) {

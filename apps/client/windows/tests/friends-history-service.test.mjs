@@ -637,7 +637,7 @@ test('an older native module without directory enumeration leaves history cursor
   assert.equal(setup.store.close.mock.callCount(), 0);
 });
 
-function conversationFixture(t, onBadgeChanged) {
+function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery) {
   let storageRows = new Map();
   const mailboxes = new Map();
   let owner = profileId;
@@ -682,6 +682,7 @@ function conversationFixture(t, onBadgeChanged) {
       const rows = new Map(storageRows);
       const tx = {
         readIncomingHistory: page,
+        ...(readOutgoingHistoryDelivery && { readConversationTimeline: async () => null, readOutgoingHistoryDelivery }),
         async readConversationActivity() { return 0; },
         readInboxActivityHead: activityRead,
         async listIncomingConversations({ profileId, cursor, limit }) {
@@ -830,6 +831,56 @@ function conversationFixture(t, onBadgeChanged) {
     },
   };
 }
+
+test('delivery status reads are bounded and scoped without rotating the conversation credentials', async t => {
+  const existing = id('9');
+  const delay = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let wait = false;
+  const statusRead = t.mock.fn(async ({ messageId }) => {
+    if (wait) { entered.resolve(); await delay.promise; }
+    return messageId === existing ? { messageId, deliveryStatus: 'relay-accepted', text: 'private storage-only value' } : null;
+  });
+  const setup = conversationFixture(t, undefined, statusRead);
+  const peer = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(peer, 40);
+  await setup.setFriend(other, 50);
+  const service = setup.start({ stage: async () => ({ status: 'staged' }) });
+  const first = await service.conversation({ peerId: peer.id });
+  const args = { peerId: peer.id, token: first.deliveryToken, messageIds: [id('8'), existing] };
+  assert.match(first.deliveryToken, /^[a-f0-9]{32}$/);
+  for (const invalid of [{ ...args, messageIds: [] }, { ...args, messageIds: [existing, existing] },
+    { ...args, messageIds: Array(21).fill(existing) }, { ...args, messageIds: new Array(1) },
+    { ...args, profileId }, { ...args, token: first.draftToken }, { ...args, peerId: other.id }]) {
+    assert.deepEqual(await service.deliveryStatuses(invalid), { status: 'invalid-request' });
+  }
+  assert.equal(statusRead.mock.callCount(), 0);
+  assert.deepEqual(await service.deliveryStatuses(args), { status: 'ready', items: [{ messageId: existing, deliveryStatus: 'relay-accepted' }] });
+  assert.deepEqual(statusRead.mock.calls[1].arguments, [{ profileId, peerId: peer.id, messageId: existing, nowMs: 100_000 }]);
+  assert.equal(setup.page.mock.callCount(), 1);
+  assert.deepEqual(await service.saveConversationDraft({ peerId: peer.id, token: first.draftToken, text: 'preserved editor' }), { status: 'saved' });
+  assert.equal((await service.sendConversation({ peerId: peer.id, token: first.sendToken, text: 'preserved sender' })).status, 'queued');
+
+  await service.conversation({ peerId: other.id });
+  assert.deepEqual(await service.deliveryStatuses(args), { status: 'invalid-request' });
+  const open = await service.conversation({ peerId: peer.id });
+  await setup.setFriend(peer, null, true);
+  assert.deepEqual(await service.deliveryStatuses({ ...args, token: open.deliveryToken }), { status: 'none' });
+  await setup.setFriend(peer, 70);
+  const reopened = await service.conversation({ peerId: peer.id });
+  wait = true;
+  const pending = service.deliveryStatuses({ ...args, token: reopened.deliveryToken, messageIds: [existing] });
+  await entered.promise;
+  setup.setForeground(false);
+  // The app invalidates on the same event. The read also checks its own lease.
+  const closing = service.invalidate();
+  delay.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await closing;
+  setup.setForeground(true);
+  assert.deepEqual(await service.deliveryStatuses({ ...args, token: reopened.deliveryToken }), { status: 'invalid-request' });
+});
 
 test('queueing text requires the current conversation and returns only a durable staged intent', async t => {
   const setup = conversationFixture(t);

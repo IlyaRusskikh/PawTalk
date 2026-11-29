@@ -22,6 +22,7 @@ export type FriendsHistoryAccess = {
   setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
+  readDelivery?: NonNullable<NonNullable<Window['desktop']>['readFriendsDeliveryStatuses']>;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
@@ -44,12 +45,15 @@ type HistoryView = Page & {
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  deliveryToken?: string;
   outgoingHistory?: true;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   unreadFrom?: number;
   readToken?: string;
 };
 type View = ListView | HistoryView;
+const deliveryPollDelayMs = 3000;
+const deliveryPollLimit = 20;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
 type Removal = {
@@ -75,6 +79,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
+    deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     outgoingHistory: confirmed?.outgoingHistory ?? previous.outgoingHistory,
     draft: firstPage ? (confirmed?.draftToken ? confirmed.draft : undefined) : previous.draft,
     unreadFrom: firstPage ? confirmed?.unreadFrom : previous.unreadFrom ?? confirmed?.unreadFrom,
@@ -84,7 +89,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, search,
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery, search,
   removeMessage, clearHistory, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
   runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -128,6 +133,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const writeInFlight = useRef(false);
   const searchInFlight = useRef(false);
   const directoryReads = useRef(0);
+  const deliveryInFlight = useRef(false);
   const mounted = useRef(false);
   const id = useId();
   const screen = view?.kind;
@@ -138,6 +144,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const deliveryMessage = view?.kind === 'conversation' && view.items.find(
     (item): item is FriendsOutgoingMessage => item.direction === 'outgoing' && item.messageId === deliveryId,
   );
+  const deliveryPeer = view?.kind === 'conversation' && view.status === 'ready' ? view.peerId : undefined;
+  const deliveryToken = deliveryPeer && view?.kind === 'conversation' ? view.deliveryToken : undefined;
+  const pendingDeliveryIds = deliveryToken && view?.kind === 'conversation'
+    ? view.items.filter(item => item.direction === 'outgoing' &&
+        (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
   const clearHistoryLabel = view?.kind === 'conversation' && (view.outgoingHistory || view.items.some(item => item.direction === 'outgoing'))
     ? 'Очистить входящие сообщения' : 'Очистить историю';
 
@@ -201,7 +212,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, outgoingHistory: page.outgoingHistory,
+              sendToken: page.sendToken, deliveryToken: page.deliveryToken, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -282,6 +293,56 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     deliveryTrigger.current?.focus();
     deliveryTrigger.current = null;
   }, [deliveryId]);
+
+  useEffect(() => {
+    if (!readDelivery || !deliveryPeer || !deliveryToken || !pendingDeliveryIds) return;
+    const query = (batch: string[]) => readDelivery(deliveryPeer, deliveryToken, batch);
+    const ids = pendingDeliveryIds.split(',');
+    const foreground = () => !document.hidden && document.hasFocus();
+    let active = true;
+    let next = 0;
+    let timer: number;
+    async function refresh() {
+      if (!active || !foreground()) return;
+      if (!deliveryInFlight.current && !pending.current && !writeInFlight.current && !searchInFlight.current) {
+        const count = Math.min(deliveryPollLimit, ids.length);
+        const batch = Array.from({ length: count }, (_, offset) => ids[(next + offset) % ids.length]);
+        const epoch = request.current;
+        deliveryInFlight.current = true;
+        try {
+          const reply = await query(batch);
+          if (!active || !foreground()) return;
+          if (reply.status === 'locked' || reply.status === 'identity-required' ||
+              reply.status === 'invalid-request' || reply.status === 'none') return;
+          if (reply.status === 'ready' && epoch === request.current) {
+            next = (next + count) % ids.length;
+            const requested = new Set(batch);
+            const statuses = new Map(reply.items.filter(item => requested.has(item.messageId))
+              .map(item => [item.messageId, item.deliveryStatus]));
+            setView(previous => {
+              if (!active || !foreground() || previous?.kind !== 'conversation' ||
+                  previous.peerId !== deliveryPeer || previous.deliveryToken !== deliveryToken) return previous;
+              let changed = false;
+              const items = previous.items.map(item => {
+                const status = statuses.get(item.messageId);
+                if (item.direction !== 'outgoing' || !status || item.deliveryStatus === status) return item;
+                changed = true;
+                return { ...item, deliveryStatus: status };
+              });
+              return changed ? { ...previous, items } : previous;
+            });
+          }
+        } catch {
+          // A brief IPC failure leaves the last confirmed status visible.
+        } finally {
+          deliveryInFlight.current = false;
+        }
+      }
+      if (active && foreground()) timer = window.setTimeout(refresh, deliveryPollDelayMs);
+    }
+    timer = window.setTimeout(refresh, deliveryPollDelayMs);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [deliveryPeer, deliveryToken, pendingDeliveryIds, readDelivery]);
 
   const dismissNotifications = useCallback(() => {
     restoreNotificationsFocus.current = false;

@@ -1380,7 +1380,11 @@ async function run() {
   await until(() => !relationshipDialog() && shown('Нет заблокированных контактов.'), 'Unblock did not refresh the blocked list');
 
   const conversationSends = [];
+  const deliveryReads = [];
   window.desktop.sendFriendsConversation = (...args) => deferred(conversationSends, args);
+  window.desktop.readFriendsDeliveryStatuses = (...args) => deferred(deliveryReads, args);
+  const originalTimeout = window.setTimeout;
+  window.setTimeout = (callback, ms, ...args) => originalTimeout(callback, ms === 3000 ? 35 : ms, ...args);
   const queuedNotice = 'Сообщение добавлено в очередь.';
   const c2DraftToken = 'c2-durable-draft';
   const c2Original = 'Первый **текст**';
@@ -1388,6 +1392,8 @@ async function run() {
   const c2SendToken = 'c2-send-first';
   const c2NextToken = 'c2-send-second';
   const c2ThirdToken = 'c2-send-third';
+  const deliveryToken = 'c2-delivery-token';
+  const oldPendingId = '7'.repeat(64);
   const queueRejection = 'Не удалось добавить сообщение в очередь.';
   function sendEnter(options = {}) {
     const event = new KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true, ...options });
@@ -1401,15 +1407,16 @@ async function run() {
   const firstMessage = history('c', 'Incoming message with send available');
   const confirmedOutgoing = { messageId: firstMessage.items[0].messageId, text: 'Previously delivered text', direction:'outgoing',
     deliveryStatus:'device-delivered', sequence:null, sentAtMs: Date.now() - 5000 };
+  const pendingOutgoing = { ...confirmedOutgoing, messageId: oldPendingId, text: 'Waiting for a device', deliveryStatus:'queued' };
   (await request(opens, sendOpen, [peerId, null])).resolve({
-    ...firstMessage, items: [confirmedOutgoing, ...firstMessage.items], peerId,
-    draft:c2Original, draftToken:c2DraftToken, sendToken:c2SendToken,
+    ...firstMessage, items: [pendingOutgoing, confirmedOutgoing, ...firstMessage.items], peerId,
+    draft:c2Original, draftToken:c2DraftToken, sendToken:c2SendToken, deliveryToken,
   });
   await until(() => exactDraft(c2Original) && button('Отправить'), 'Confirmed send capability did not expose the real composer');
   const messages = () => profile().querySelector('.friends-conversations-messages');
   const deliveredButton = messages().querySelector('[aria-label="Доставлено"]');
   check(deliveredButton && messages().textContent.includes(firstMessage.items[0].text) &&
-    messages().querySelectorAll('.friends-outgoing-message').length === 1 &&
+    messages().querySelectorAll('.friends-outgoing-message').length === 2 &&
     !deliveredButton.closest('li').querySelector('.friends-message-remove'),
     'The mixed timeline conflated message IDs or exposed incoming-only actions on an outgoing row');
   deliveredButton.focus();
@@ -1421,6 +1428,24 @@ async function run() {
     'Transport delivery was mistaken for a read receipt');
   statusDialog().querySelector('button[aria-label="Закрыть"]').click();
   await until(() => !statusDialog() && document.activeElement === deliveredButton, 'Closing status did not restore indicator focus');
+  const pendingButton = messages().querySelector('[aria-label="В очереди"]');
+  pendingButton.focus();
+  pendingButton.click();
+  const poll = await request(deliveryReads, 0, [peerId, deliveryToken, [oldPendingId]]);
+  poll.resolve({ status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'relay-accepted' }] });
+  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Принято узлом'),
+    'An open status dialog did not update from the Relay confirmation');
+  (await request(deliveryReads, 1, [peerId, deliveryToken, [oldPendingId]])).resolve({
+    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'device-delivered' }],
+  });
+  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставлено'),
+    'An open status dialog did not update from the authenticated receipt');
+  statusDialog().querySelector('button[aria-label="Закрыть"]').click();
+  await until(() => !statusDialog() && document.activeElement === pendingButton,
+    'Live status changes replaced the button or lost focus');
+  await delay(90);
+  check(opens.length === sendOpen + 1 && deliveryReads.length === 2 && exactDraft(c2Original),
+    'Updating delivery reopened the conversation, reset the draft, or kept polling terminal rows');
   check(!sendEnter({ shiftKey:true }) && !sendEnter({ isComposing:true }) && conversationSends.length === 0,
     'Shift+Enter or the IME sent an unfinished draft');
 
@@ -1453,17 +1478,20 @@ async function run() {
     messages().textContent.includes(c2Replacement), 'A confirmed durable row did not appear with the queued status');
 
   const hiddenText = 'Черновик перед блокировкой Windows';
+  const staleDelivery = await request(deliveryReads, 2, [peerId, deliveryToken, ['f'.repeat(64)]]);
   (await saveDraft(hiddenText, c2DraftToken)).resolve({ status:'saved' });
   check(sendEnter(), 'Composer did not send after clearing an acknowledged draft');
   const staleSend = await request(conversationSends, 3, [peerId, hiddenText, c2ThirdToken]);
   for (const listener of listeners) listener();
   await until(() => !draftEditor(), 'Revocation left the active composer visible');
   staleSend.resolve({ status:'queued', messageId:'b'.repeat(64), sendToken:'stale-c2-token' });
+  staleDelivery.resolve({ status:'ready', items:[{ messageId:'f'.repeat(64), deliveryStatus:'device-delivered' }] });
   await delay(70);
-  check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3,
+  check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3 && deliveryReads.length === 3,
     'A stale queue result after revocation exposed data or mutated a later draft');
 
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
+  window.setTimeout = originalTimeout;
   root.unmount();
   check(directoryListeners.size === 0, 'Directory change listener leaked after unmount');
   await runNavigationBadges();

@@ -40,7 +40,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
-    setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, searchFriendsHistory, removeFriendsHistoryMessage,
+    setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses,
+    searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
     getFriendsRelationship, changeFriendsRelationship, listFriendsBlocked,
@@ -61,7 +62,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage,
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
           markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite, setHidden: setFriendsContactHidden,
-          saveDraft: saveFriendsDraft, send: sendFriendsConversation,
+          saveDraft: saveFriendsDraft, send: sendFriendsConversation, readDelivery: readFriendsDeliveryStatuses,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences

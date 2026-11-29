@@ -90,7 +90,7 @@
 .friends-conversation-alias { overflow-wrap: anywhere; }
 .friends-conversations-peers button { max-width: 100%; white-space: normal; }
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
-.friends-conversations-messages .friends-outgoing-message { display: grid; justify-self: end; gap: 4px; max-width: 90%; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); }
+.friends-conversations-messages .friends-outgoing-message { display: grid; gap: 4px; }
 .friends-delivery-indicator { justify-self: end; color: var(--muted); }
 .friends-delivery-meta { overflow-wrap: anywhere; color: var(--muted); }
 .friends-delivery-steps { display: grid; gap: 4px; list-style: none; padding: 0; }

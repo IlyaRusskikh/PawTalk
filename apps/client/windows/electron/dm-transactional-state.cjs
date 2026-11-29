@@ -163,21 +163,22 @@ function openTransaction(connection, profileId) {
     return record !== null && record.readBigUInt64BE() === BigInt(expected);
   }
 
-  async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs) {
+  async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true) {
     const record = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
     if (record === null) return null;
-    const outgoing = readOutgoingHistoryRecord(record, owner, peerId);
+    const outgoing = readOutgoingHistoryRecord(record, owner, peerId, includeText);
     const transfers = [];
     for (const { address, expiresAtMs } of outgoing.transfers) {
       const key = addressKey(address);
-      if (await read('out.' + key, maxEnvelopeBytes) === null) throw new Error('Missing outgoing DM history packet');
+      if (includeText && await read('out.' + key, maxEnvelopeBytes) === null) throw new Error('Missing outgoing DM history packet');
       const receipt = await read('delivered.' + key, 32, 32);
       const accepted = await read(stateKey('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address)), 1, 1);
       if (accepted !== null && !accepted.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM acceptance');
       transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null });
     }
-    return { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
-      deliveryStatus: projectOutgoingDelivery(transfers, nowMs) };
+    const deliveryStatus = projectOutgoingDelivery(transfers, nowMs);
+    return includeText ? { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
+      deliveryStatus } : { messageId, deliveryStatus };
   }
 
   async function readInboxProgress(history) {
@@ -380,6 +381,12 @@ function openTransaction(connection, profileId) {
       identifier(messageId);
       return run(() => readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs));
     },
+    readOutgoingHistoryDelivery({ profileId: owner, peerId, messageId, nowMs }) {
+      if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid DM timeline clock');
+      const timeline = timelineKeys(owner, peerId);
+      identifier(messageId);
+      return run(() => readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, false));
+    },
     saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs }) {
       const owner = address.senderProfileId;
       const peerId = address.recipientProfileId;
@@ -393,7 +400,10 @@ function openTransaction(connection, profileId) {
         const record = addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresAtMs });
         if (record !== null) {
           await connection.put(key, record, current === null);
-          if (current === null) await appendTimeline(timeline, 1, messageId, await readSequence(timeline.incoming.head));
+          if (current === null) {
+            await appendTimeline(timeline, 1, messageId, await readSequence(timeline.incoming.head));
+            await advanceActivity(timeline.incoming);
+          }
         }
       });
     },
@@ -693,6 +703,7 @@ function openTransaction(connection, profileId) {
   if (!hasTimeline) {
     delete operations.readConversationTimeline;
     delete operations.readOutgoingHistory;
+    delete operations.readOutgoingHistoryDelivery;
     delete operations.saveOutgoingHistory;
   }
   const api = Object.fromEntries(Object.entries(operations).map(([name, operation]) => [name, (...args) => {

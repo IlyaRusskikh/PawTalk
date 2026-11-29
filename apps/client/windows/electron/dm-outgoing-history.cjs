@@ -22,7 +22,7 @@ function markKey(address) {
     address.recipientDeviceId, address.envelopeId].join('.');
 }
 
-function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId) {
+function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, includeText = true) {
   if (!Buffer.isBuffer(record) || record.length > maxRecordBytes || record.length < headerBytes || record[0] !== 1) {
     throw invalidHistory();
   }
@@ -42,6 +42,7 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId) 
   }
   const body = record.subarray(bodyOffset);
   if (body.length > maxTextBytes) throw invalidHistory();
+  if (!includeText) return { sentAtMs, transfers };
   let text;
   try {
     text = JSON.parse(body.toString('utf8'));
