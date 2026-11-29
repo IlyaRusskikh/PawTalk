@@ -265,6 +265,11 @@ function requireDirectMailbox(mailbox, profileId, deviceId, operation) {
       !scope || (session.scopes & scope) !== scope) throw mailboxError('DENIED');
 }
 
+function readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, operation) {
+  requireDirectMailbox(mailbox, profileId, deviceId, operation);
+  return authenticated.get(mailbox).route;
+}
+
 // A live receive session can identify the exact verified return route without
 // exposing the bearer, signing material or other routes on the profile.
 function readAuthenticatedFriendRequestRoute(mailbox, { profileId, deviceId }) {
@@ -979,5 +984,5 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   return mailbox;
 }
 
-module.exports = { openRelayMailbox, requireDirectMailbox, readAuthenticatedFriendRequestRoute,
+module.exports = { openRelayMailbox, requireDirectMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute,
   readAuthenticatedFriendResolutionRoute };

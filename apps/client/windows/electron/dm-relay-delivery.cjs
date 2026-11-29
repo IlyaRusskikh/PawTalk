@@ -1,10 +1,12 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
+const { readAuthenticatedDirectMailboxRoute, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
 const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
+const { persistReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 
 const activeInboxPages = new WeakSet();
 
@@ -248,16 +250,46 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent);
       const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs, guard);
       requireCurrent();
-      const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, signal, requireCurrent });
+      let attachment;
+      let attachmentGuard;
+      // The trusted peer owner opts in only with current authorization for
+      // both devices and an already protected local media directory.
+      if (peer.attachment && inbox.supportsAttachmentReferences) {
+        const { directory, originAuthorization, recipientAuthorization, mayReceive } = peer.attachment;
+        const { relayId, generationId } = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
+        attachmentGuard = guardDeadline(reference.expiresAtMs, async () => {
+          if (mayReceive() !== true) throw new Error('Friends file authorization expired');
+          await requirePeerCurrent?.();
+          if (mayReceive() !== true) throw new Error('Friends file authorization expired');
+        }, withPeerCurrent && (start => withPeerCurrent(() => {
+          if (mayReceive() !== true) throw new Error('Friends file authorization expired');
+          start();
+        })));
+        attachment = createDMIncomingFileReceiver({ storage, address: target, originAuthorization, recipientAuthorization,
+          relayId, generationId, expiresAtMs: reference.expiresAtMs, signal,
+          requireCurrent: () => { requireCurrent(); return mayReceive() === true; },
+          resolveReference: objectId => inbox.fetchAttachmentReference({ ...referenceAddress, objectId }, attachmentGuard),
+          persist: context => persistReceivedFriendsFile({ directory, ...context,
+            download: ({ offset, ciphertextBytes, consume }) => inbox.downloadAttachment({ ...referenceAddress,
+              objectId: context.reference.objectId, offset, ciphertextBytes, consume }, attachmentGuard) }),
+        });
+      }
+      const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, signal, requireCurrent });
       committed = true;
       requireCurrent();
+      const packetDigest = createHash('sha256').update(ciphertext).digest('hex');
 
       if (result.kind === 'text') {
         if (!result.duplicate) onTextCommitted?.();
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard);
         await publish(target, result.receipt);
       }
-      await inbox.acknowledge(referenceAddress, createHash('sha256').update(ciphertext).digest('hex'), guard);
+      if (result.kind === 'attachment') {
+        const { receipt } = await attachment.finish(packetDigest);
+        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard);
+        await publish(target, receipt);
+      }
+      await inbox.acknowledge(referenceAddress, packetDigest, result.kind === 'attachment' ? attachmentGuard : guard);
       summary.processed++;
     } catch {
       requireCurrent();

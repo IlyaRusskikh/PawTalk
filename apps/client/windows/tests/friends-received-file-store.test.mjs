@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import crypto from '../electron/friends-file-crypto.cjs';
+import manifests from '../electron/friends-file-manifest.cjs';
+import store from '../electron/friends-received-file-store.cjs';
+
+const { sealFriendsFile } = crypto;
+const { buildFriendsFileManifest, friendsFileAAD } = manifests;
+const { persistReceivedFriendsFile } = store;
+const id = char => char.repeat(64);
+const address = Object.freeze({ senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
+  recipientDeviceId: id('d'), envelopeId: id('e') });
+const plaintext = Buffer.from('Synthetic protected Friends attachment');
+
+async function fixture(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-received-file-'));
+  const directory = path.join(root, 'media');
+  await fs.mkdir(directory);
+  t.after(async () => {
+    for (const name of await fs.readdir(directory)) await fs.unlink(path.join(directory, name));
+    await fs.rmdir(directory);
+    for (const name of await fs.readdir(root)) await fs.unlink(path.join(root, name));
+    await fs.rmdir(root);
+  });
+  let fixtureNumber = 0;
+  async function seal(payload = plaintext) {
+    const context = { fileId: id('f'), messageId: id('1'), originProfileId: address.senderProfileId,
+      originDeviceId: address.senderDeviceId, originAuthorization: id('2'), peerProfileId: address.recipientProfileId,
+      plaintextBytes: payload.length, kind: 'file', mediaType: 'text/plain', originalName: 'synthetic.txt' };
+    const name = String(++fixtureNumber);
+    const origin = path.join(root, name + '.input');
+    const encrypted = path.join(root, name + '.encrypted');
+    await fs.writeFile(origin, payload);
+    const source = await fs.open(origin, 'r');
+    const staging = await fs.open(encrypted, 'wx+', 0o600);
+    try {
+      const sealed = await sealFriendsFile(source, staging, { plaintextBytes: payload.length, aad: friendsFileAAD(context) });
+      try {
+        return { manifest: buildFriendsFileManifest(context, sealed), blob: await fs.readFile(encrypted) };
+      } finally {
+        sealed.key.fill(0);
+      }
+    } finally {
+      await staging.close();
+      await source.close();
+    }
+  }
+  const { manifest, blob } = await seal();
+  const persist = (changes = {}) => persistReceivedFriendsFile({
+    directory, address, manifest, requireCurrent: () => true,
+    async download({ offset, ciphertextBytes, consume }) {
+      assert.equal(offset, 0);
+      assert.equal(ciphertextBytes, blob.length);
+      await consume(blob.subarray(0, 11));
+      await consume(blob.subarray(11));
+    },
+    ...changes,
+  });
+  return { directory, manifest, blob, persist, seal };
+}
+
+test('publish authenticated ciphertext exclusively and reuse it across physical retries', async t => {
+  const f = await fixture(t);
+  await f.persist();
+  const names = await fs.readdir(f.directory);
+  assert.equal(names.length, 1);
+  assert.match(names[0], /^received-[a-f0-9]{64}\.sealed$/);
+  const final = path.join(f.directory, names[0]);
+  assert.deepEqual(await fs.readFile(final), f.blob);
+  assert.equal((await fs.readFile(final)).includes(plaintext), false);
+
+  await f.persist({ address: { ...address, envelopeId: id('3') },
+    download() { assert.fail('an authenticated physical retry should use the settled file'); } });
+  assert.deepEqual(await fs.readdir(f.directory), names);
+
+  await assert.rejects(f.persist({ address: { ...address, senderDeviceId: id('3') },
+    download() { assert.fail('a manifest for another origin device should never request bytes'); } }),
+  { code: 'DM_FILE_RECEIVED_INTEGRITY' });
+  await f.persist({ address: { ...address, recipientDeviceId: id('3') } });
+  assert.equal((await fs.readdir(f.directory)).length, 2, 'the receiving device is part of the storage scope');
+});
+
+test('interruption, revocation, incorrect length and bad GCM never publish a file', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.persist({ async download({ consume }) {
+    await consume(f.blob.subarray(0, 11));
+    throw new Error('Fixture transfer stopped');
+  } }), /Fixture transfer stopped/);
+  await assert.rejects(f.persist({ async download({ consume }) {
+    await consume(f.blob.subarray(0, -1));
+  } }), { code: 'DM_FILE_RECEIVED_INTEGRITY' });
+  await assert.rejects(f.persist({ async download({ consume }) {
+    await consume(Buffer.concat([f.blob, Buffer.of(42)]));
+  } }), { code: 'DM_FILE_RECEIVED_INTEGRITY' });
+
+  const changed = Buffer.from(f.blob);
+  changed[0] ^= 1;
+  const manifest = { ...f.manifest, ciphertextDigest: createHash('sha256').update(changed).digest('hex') };
+  await assert.rejects(f.persist({ manifest,
+    async download({ consume }) { await consume(changed); } }), { code: 'FRIENDS_FILE_INTEGRITY' });
+  await assert.rejects(f.persist({ manifest: { ...f.manifest, ciphertextDigest: id('0') } }),
+    { code: 'FRIENDS_FILE_INTEGRITY' });
+
+  let authorized = true;
+  await assert.rejects(f.persist({ requireCurrent: () => authorized,
+    async download({ consume }) {
+      await consume(f.blob);
+      authorized = false;
+    } }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+  const controller = new AbortController();
+  await assert.rejects(f.persist({ signal: controller.signal, async download({ consume }) {
+    await consume(f.blob.subarray(0, 11));
+    controller.abort();
+    await consume(f.blob.subarray(11));
+  } }), { name: 'AbortError' });
+  assert.deepEqual(await fs.readdir(f.directory), []);
+  await f.persist();
+  assert.equal((await fs.readdir(f.directory)).length, 1);
+});
+
+test('a concurrent publication cannot overwrite a different settled ciphertext', async t => {
+  const f = await fixture(t);
+  const other = await f.seal(Buffer.from('Conflicting authenticated metadata and bytes'));
+  let entered;
+  let resume;
+  const began = new Promise(resolve => { entered = resolve; });
+  const resumeDownload = new Promise(resolve => { resume = resolve; });
+  const late = f.persist({ manifest: other.manifest, async download({ consume }) {
+    entered();
+    await resumeDownload;
+    await consume(other.blob);
+  } });
+  try {
+    await began;
+    await f.persist();
+  } finally {
+    resume();
+  }
+  await assert.rejects(late, { code: 'FRIENDS_FILE_INTEGRITY' });
+  const [published] = await fs.readdir(f.directory);
+  assert.deepEqual(await fs.readFile(path.join(f.directory, published)), f.blob);
+  assert.deepEqual(await fs.readdir(f.directory), [published]);
+  await assert.rejects(f.persist({ manifest: other.manifest,
+    download() { assert.fail('a conflicting existing file should fail before downloading'); } }),
+  { code: 'FRIENDS_FILE_INTEGRITY' });
+});

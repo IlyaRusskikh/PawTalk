@@ -131,7 +131,8 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal, requireCurrent = () => signal?.throwIfAborted() }) {
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, signal,
+  requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
   const original = reverseAddress(target);
   const packet = Buffer.from(checkBytes(ciphertext));
@@ -140,6 +141,17 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal
     requireCurrent();
     const previous = await tx.getIncoming(target);
     const pending = await tx.getOutgoing(original);
+    const file = await tx.getIncomingFile?.(target) ?? null;
+    if (file !== null) {
+      try {
+        if (previous || pending || !attachment) throw new Error('Conflicting incoming DM file envelope');
+        const result = attachment.retry(target, file, packetDigest);
+        requireCurrent();
+        return result;
+      } finally {
+        file.fill(0);
+      }
+    }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
         throw new Error('DM envelope ciphertext conflict');
@@ -152,19 +164,28 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal
     }
     requireCurrent();
     const plaintext = checkBytes(await tx.decryptMessage(target, packet), maxPlaintextBytes);
-    requireCurrent();
-    const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
-    if (kind === 'text' && pending === null) {
-      const receipt = await saveDMText(tx, target, plaintext, packetDigest);
+    try {
       requireCurrent();
-      return { kind, duplicate: false, receipt };
+      const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
+      if (kind === 'text' && pending === null) {
+        const receipt = await saveDMText(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return { kind, duplicate: false, receipt };
+      }
+      if (kind === 'saved' && pending) {
+        await saveDMReceipt(tx, original, plaintext, packetDigest, pending);
+        requireCurrent();
+        return { kind: 'receipt', duplicate: false };
+      }
+      if (kind === 'attachment' && pending === null && attachment) {
+        const result = await attachment.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      throw new Error('DM envelope has no matching message or outgoing receipt');
+    } finally {
+      plaintext.fill(0);
     }
-    if (kind === 'saved' && pending) {
-      await saveDMReceipt(tx, original, plaintext, packetDigest, pending);
-      requireCurrent();
-      return { kind: 'receipt', duplicate: false };
-    }
-    throw new Error('DM envelope has no matching message or outgoing receipt');
   });
 }
 

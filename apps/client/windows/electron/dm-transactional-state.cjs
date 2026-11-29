@@ -130,6 +130,13 @@ function openTransaction(connection, profileId) {
     return value === null ? null : Buffer.from(blob(value, maximum, minimum));
   }
 
+  async function hasIncomingFile(key) {
+    const value = await connection.get('in-file.' + key);
+    if (value === null) return false;
+    blob(value, maxStateBytes).fill(0);
+    return true;
+  }
+
   function unreadKeys(owner, peerId) {
     if (profileId === null || identifier(owner) !== profileId || peerId === owner) {
       throw new Error('Wrong DM unread profile or peer');
@@ -407,6 +414,47 @@ function openTransaction(connection, profileId) {
   }
 
   const operations = {
+    getIncomingFile(address) {
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const key = 'in-file.' + addressKey(address);
+      return run(async () => {
+        const value = await connection.get(key);
+        return value === null ? null : blob(value, maxStateBytes);
+      });
+    },
+    reserveIncomingFile(address, { messageId, manifestDigest, record }) {
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const key = addressKey(address);
+      const reverse = reverseAddressKey(address);
+      const logical = logicalMessageKey(address, messageId);
+      const manifest = Buffer.from(identifier(manifestDigest), 'hex');
+      const bytes = Buffer.from(blob(record, maxStateBytes));
+      return run(async () => {
+        if (await connection.get('in.' + key) !== null || await connection.get('out.' + reverse) !== null ||
+            await connection.get(logical) !== null || await connection.get(inboxKeys(address).deleted + messageId) !== null) {
+          throw new Error('Conflicting incoming DM file');
+        }
+        const prior = await read('file.' + logical, 32, 32);
+        if (prior === null) await connection.put('file.' + logical, manifest, true);
+        else if (!prior.equals(manifest)) throw new Error('Conflicting incoming DM file manifest');
+        await connection.put('in-file.' + key, bytes, true);
+      }, () => bytes.fill(0));
+    },
+    updateIncomingFile(address, expected, record) {
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const key = 'in-file.' + addressKey(address);
+      const previous = Buffer.from(blob(expected, maxStateBytes));
+      const bytes = Buffer.from(blob(record, maxStateBytes));
+      return run(async () => {
+        const current = await connection.get(key);
+        try {
+          if (current === null || !blob(current, maxStateBytes).equals(previous)) throw new Error('Incoming DM file state changed');
+          await connection.put(key, bytes, false);
+        } finally {
+          current?.fill(0);
+        }
+      }, () => { previous.fill(0); bytes.fill(0); });
+    },
     getIncoming(address) {
       const key = 'in.' + addressKey(address);
       const scope = { senderProfileId: address.senderProfileId, recipientProfileId: address.recipientProfileId };
@@ -425,7 +473,8 @@ function openTransaction(connection, profileId) {
       });
     },
     saveIncoming(address, { messageId, text, digest, receipt, replyTo }) {
-      const key = 'in.' + addressKey(address);
+      const physical = addressKey(address);
+      const key = 'in.' + physical;
       const logical = logicalMessageKey(address, messageId);
       const reverse = reverseAddressKey(address);
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
@@ -439,6 +488,9 @@ function openTransaction(connection, profileId) {
         Buffer.from(identifier(digest), 'hex'), blob(receipt, maxEnvelopeBytes)]);
       return run(async () => {
         if (await connection.get('out.' + reverse) !== null) throw new Error('DM incoming envelope reserved for a receipt');
+        if (await hasIncomingFile(physical) || await connection.get('file.' + logical) !== null) {
+          throw new Error('DM incoming envelope reserved for a file');
+        }
         const existing = await read(logical, maxTextBytes);
         const deleted = await read(history.deleted + messageId, 32, 32);
         await retainReplyReference(address, messageId, reply, existing !== null || deleted !== null);
@@ -883,7 +935,9 @@ function openTransaction(connection, profileId) {
       const reverse = reverseAddressKey(address);
       const packet = Buffer.from(blob(ciphertext, maxEnvelopeBytes));
       return run(async () => {
-        if (await connection.get('in.' + reverse) !== null) throw new Error('DM outgoing envelope already used by peer');
+        if (await connection.get('in.' + reverse) !== null || await hasIncomingFile(reverse)) {
+          throw new Error('DM outgoing envelope already used by peer');
+        }
         await connection.put(key, packet, true);
       });
     },

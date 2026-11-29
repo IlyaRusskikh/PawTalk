@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import incomingFile from '../electron/dm-incoming-file.cjs';
+import delivery from '../electron/dm-message-delivery.cjs';
+import outboxEnvelope from '../electron/dm-file-envelope.cjs';
+import fileManifest from '../electron/friends-file-manifest.cjs';
+import state from '../electron/dm-transactional-state.cjs';
+
+const { createDMIncomingFileReceiver } = incomingFile;
+const { acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = delivery;
+const { encodeDMFileEnvelope } = outboxEnvelope;
+const { buildFriendsFileManifest } = fileManifest;
+const { DMTransactionalState } = state;
+const id = digit => digit.repeat(64);
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const address = { senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
+  recipientDeviceId: id('d'), envelopeId: id('e') };
+const reverse = { senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
+  recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId, envelopeId: address.envelopeId };
+const context = { fileId: id('f'), messageId: id('1'), originProfileId: address.senderProfileId, originDeviceId: address.senderDeviceId,
+  originAuthorization: id('2'), peerProfileId: address.recipientProfileId, plaintextBytes: 3,
+  kind: 'file', mediaType: 'application/octet-stream', originalName: 'fixture.bin' };
+const sealed = { plaintextBytes: 3, ciphertextBytes: 19, key: Buffer.alloc(32, 7), nonce: Buffer.alloc(12, 9), blobDigest: Buffer.alloc(32, 11) };
+const manifest = buildFriendsFileManifest(context, sealed);
+const reference = { relayId: id('3'), generationId: id('4'), objectId: id('5'), routeRevision: 7, expiresAtMs: 300 };
+const binding = { recipientAuthorization: id('6'), reference };
+const packet = Buffer.from('opaque attachment fixture');
+const receipt = Buffer.from('opaque durable receipt');
+
+async function fixture(t, native) {
+  let committed = new Map();
+  let pending;
+  let beforePersist;
+  let decryptions = 0;
+  let receipts = 0;
+  let persists = 0;
+  const root = native && await fs.mkdtemp(path.join(tmpdir(), 'pawtalk-incoming-file-'));
+  const database = root && path.join(root, 'messenger.db');
+  const open = (mode = 'open') => new DMTransactionalState(native ? native.open(database, Buffer.alloc(32, 23), mode) : {
+    begin() { pending = new Map(committed); },
+    commit() { committed = pending; pending = undefined; },
+    rollback() { pending = undefined; },
+    close() {},
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, value, insertOnly) {
+      if (insertOnly && pending.has(key)) throw new Error('fixture duplicate');
+      pending.set(key, Buffer.from(value));
+    },
+    remove(key) { pending.delete(key); },
+  }, address.recipientProfileId);
+  let store = open('initialize');
+  t.after(async () => {
+    await store.close();
+    if (native) { await fs.unlink(database); await fs.rmdir(root); }
+  });
+  function operations(target = address, file = manifest, bytes = packet, ref = reference) {
+    const storage = store.delivery(tx => ({
+      async decryptMessage() {
+        await tx.putState('test-ratchet', 'decrypt', Buffer.of(++decryptions));
+        return encodeDMFileEnvelope(target, file, { ...binding, reference: ref });
+      },
+      async encryptReceipt(selected, plaintext) {
+        assert.deepEqual(plaintext, encodeDMReceipt(selected, digest(bytes)));
+        assert.deepEqual(await tx.getState('test-local-file', selected.envelopeId), Buffer.of(1));
+        await tx.putState('test-ratchet', 'receipt', Buffer.of(++receipts));
+        return receipt;
+      },
+    }));
+    const attachment = createDMIncomingFileReceiver({ storage, address: target, originAuthorization: context.originAuthorization,
+      recipientAuthorization: binding.recipientAuthorization, relayId: ref.relayId, generationId: ref.generationId,
+      expiresAtMs: ref.expiresAtMs, requireCurrent: () => true, now: () => 100,
+      resolveReference: objectId => { assert.equal(objectId, ref.objectId); return ref; },
+      async persist(selected) {
+        assert.equal(selected.requireCurrent(), true);
+        assert.deepEqual(selected.manifest, file);
+        await beforePersist?.();
+        await store.transaction(tx => tx.putState('test-local-file', target.envelopeId, Buffer.of(1)));
+        persists++;
+      },
+    });
+    return { accept: (ciphertext = bytes) => acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment }),
+      finish: () => attachment.finish(digest(bytes)) };
+  }
+  return { operations, tx: work => store.transaction(work), counts: () => ({ decryptions, receipts, persists }),
+    setBeforePersist(fn) { beforePersist = fn; }, async reopen() { await store.close(); store = open(); } };
+}
+
+async function pendingAndReopen(t, native) {
+  const f = await fixture(t, native);
+  const current = f.operations();
+  assert.deepEqual(await current.accept(), { kind: 'attachment', duplicate: false });
+  const before = await f.tx(tx => tx.getIncomingFile(address));
+  assert.equal(JSON.parse(before).receipt, null);
+  const error = new Error('file persistence denied');
+  f.setBeforePersist(() => { throw error; });
+  await assert.rejects(current.finish(), value => value === error);
+  assert.deepEqual(await f.tx(tx => tx.getIncomingFile(address)), before);
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 0, persists: 0 });
+  await f.reopen();
+  f.setBeforePersist(undefined);
+  const resumed = f.operations();
+  assert.deepEqual(await resumed.accept(), { kind: 'attachment', duplicate: true });
+  assert.deepEqual(await resumed.finish(), { receipt, duplicate: false });
+  await f.reopen();
+  const completed = f.operations();
+  f.setBeforePersist(() => { throw error; });
+  await assert.rejects(completed.finish(), value => value === error);
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 1 });
+  f.setBeforePersist(undefined);
+  assert.deepEqual(await completed.finish(), { receipt, duplicate: true });
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 2 });
+}
+
+test('a pending attachment survives reopening and yields a receipt only after persistence', t => pendingAndReopen(t));
+
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('native SQLCipher reopens the attachment and exact receipt without re-decrypting', { skip: !nativePath }, t =>
+  pendingAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('the incoming attachment and text or reverse receipt cannot claim the same physical envelope', async t => {
+  const f = await fixture(t);
+  await f.operations().accept();
+  const text = { messageId: id('9'), text: 'fixture', digest: digest(Buffer.from('distinct text packet')), receipt };
+  await assert.rejects(f.tx(tx => tx.saveIncoming(address, text)), /reserved for a file/);
+  await assert.rejects(f.tx(tx => tx.saveOutgoing(reverse, packet)), /already used by peer/);
+  await assert.rejects(f.operations().accept(Buffer.from('different physical packet')), { code: 'DM_INCOMING_FILE_INVALID' });
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 0, persists: 0 });
+
+  const beforeText = await fixture(t);
+  await beforeText.tx(tx => tx.saveIncoming(address, text));
+  await assert.rejects(beforeText.operations().accept(), /ciphertext conflict/);
+  assert.equal(beforeText.counts().decryptions, 0);
+
+  const beforeReverse = await fixture(t);
+  await beforeReverse.tx(tx => tx.saveOutgoing(reverse, packet));
+  await assert.rejects(beforeReverse.operations().accept(), /no matching message/);
+  assert.equal(await beforeReverse.tx(tx => tx.getState('test-ratchet', 'decrypt')), null);
+  assert.equal(await beforeReverse.tx(tx => tx.getIncomingFile(address)), null);
+});
+
+test('addressed copies can repeat the logical file core and a changed core rolls back ratchet writes', async t => {
+  const f = await fixture(t);
+  await f.operations().accept();
+  const alternate = { ...address, envelopeId: id('7') };
+  const alternateRef = { ...reference, objectId: id('8'), routeRevision: reference.routeRevision + 1 };
+  assert.deepEqual(await f.operations(alternate, manifest, Buffer.of(7), alternateRef).accept(), { kind: 'attachment', duplicate: false });
+  const conflict = { ...address, envelopeId: id('9') };
+  const changed = buildFriendsFileManifest({ ...context, originalName: 'different.bin' }, sealed);
+  await assert.rejects(f.operations(conflict, changed, Buffer.of(9)).accept(), /Conflicting incoming DM file manifest/);
+  assert.equal(await f.tx(tx => tx.getIncomingFile(conflict)), null);
+  assert.deepEqual(await f.tx(tx => tx.getState('test-ratchet', 'decrypt')), Buffer.of(2));
+  const text = encodeDMText(conflict, context.messageId, 'colliding logical text');
+  await assert.rejects(f.tx(tx => tx.saveIncoming(conflict,
+    { messageId: context.messageId, text: 'colliding logical text', digest: digest(text), receipt })), /reserved for a file/);
+});

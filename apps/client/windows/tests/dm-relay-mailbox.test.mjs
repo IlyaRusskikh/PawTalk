@@ -22,7 +22,7 @@ const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, rec
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { deliverRelayDMFile } = require('../electron/dm-relay-file-delivery.cjs');
 const { persistFriendsSealedFile } = require('../electron/friends-sealed-file-store.cjs');
-const { decodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
+const { decodeDMFileEnvelope, encodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
 const { stageFirstContactResolution } = require('../electron/friends-first-contact-resolution-send.cjs');
@@ -1005,8 +1005,7 @@ function resolutionProfile(deviceId) {
   return { root, privateKey, profileId: friendsProfileIdForRoot(root), deviceId, registrationId: 15 };
 }
 
-function resolutionStorage(t, localProfileId, timeline = false) {
-  const persisted = new Map();
+function resolutionStorage(t, localProfileId, timeline = false, persisted = new Map()) {
   let working;
   const list = (prefix, before, limit) => [...working]
     .filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
@@ -1033,6 +1032,141 @@ function resolutionStorage(t, localProfileId, timeline = false) {
   t.after(() => storage.close());
   return storage;
 }
+
+test('inbox verifies an independent attachment reference and saves the file before issuing a durable receipt', async t => {
+  const sender = resolutionProfile(hexId('1'));
+  const recipient = resolutionProfile(hexId('2'));
+  const envelopeId = hexId('3');
+  const fileId = hexId('4');
+  const originAuthorization = hexId('5');
+  const recipientAuthorization = hexId('6');
+  const expiresAtMs = Date.now() + 60_000;
+  const incoming = { senderProfileId: sender.profileId, senderDeviceId: sender.deviceId, recipientProfileId: recipient.profileId,
+    recipientDeviceId: recipient.deviceId, envelopeId };
+  const wireAddress = { senderId: sender.profileId, senderDeviceId: sender.deviceId, envelopeId };
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-incoming-relay-file-'));
+  const outgoingDirectory = path.join(directory, 'outgoing');
+  const incomingDirectory = path.join(directory, 'incoming');
+  await fs.mkdir(outgoingDirectory);
+  await fs.mkdir(incomingDirectory);
+  const input = path.join(directory, 'fixture');
+  const payload = Buffer.from('Synthetic incoming file for Relay receipt testing');
+  await fs.writeFile(input, payload);
+  const source = await fs.open(input, 'r');
+  t.after(async () => {
+    await source.close();
+    for (const media of [outgoingDirectory, incomingDirectory]) {
+      for (const name of await fs.readdir(media)) await fs.unlink(path.join(media, name));
+      await fs.rmdir(media);
+    }
+    await fs.unlink(input);
+    await fs.rmdir(directory);
+  });
+  const manifest = await persistFriendsSealedFile({ directory: outgoingDirectory, storage: resolutionStorage(t, sender.profileId),
+    ownerProfileId: sender.profileId, source, requireCurrent: () => true,
+    context: { fileId, messageId: hexId('7'), originProfileId: sender.profileId, originDeviceId: sender.deviceId, originAuthorization,
+      peerProfileId: recipient.profileId, plaintextBytes: payload.length, kind: 'file', mediaType: 'text/plain', originalName: 'fixture.txt' } });
+  const sealed = await fs.readFile(path.join(outgoingDirectory, `${fileId}.sealed`));
+  const corrupt = Buffer.from(sealed);
+  corrupt[0] ^= 1;
+  let referenceReads = 0;
+  let downloads = 0;
+  let acknowledgements = 0;
+  let receipts = 0;
+  let decrypted = 0;
+  let encryptedReceipts = 0;
+  let failReceipt = true;
+  const routeRevision = 17;
+  const server = await fixture(t, (request, response, reply) => {
+    switch (request.op) {
+      case 'pending':
+        reply(response, 200, { items: [{ ...wireAddress, expiresAtMs }], nextCursor: null });
+        break;
+      case 'fetch':
+        reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+        break;
+      case 'fetchAttachmentReference':
+        assert.deepEqual(request, { op: request.op, ...wireAddress, objectId });
+        reply(response, 200, { objectId, routeRevision: ++referenceReads === 1 ? routeRevision + 1 : routeRevision, expiresAtMs });
+        break;
+      case 'fetchAttachment':
+        assert.deepEqual(request, { op: request.op, ...wireAddress, objectId, offset: 0 });
+        response.writeHead(200, attachmentReplyHeaders(sealed.length, 0));
+        response.end(++downloads === 1 ? corrupt : sealed);
+        break;
+      case 'acknowledge':
+        assert.equal(request.digest, digest);
+        assert.equal(receipts, 2);
+        acknowledgements++;
+        reply(response, 200, { ok: true });
+        break;
+      default: assert.fail(request.op);
+    }
+    return true;
+  }, undefined, { profileId: recipient.profileId, deviceId: recipient.deviceId, scopes: 8 }, true, false, '1', undefined, '1', '1');
+
+  const reference = { objectId, routeRevision, expiresAtMs, relayId: server.expected.relayId, generationId: server.expected.generationId };
+  const persisted = new Map();
+  const openStorage = () => resolutionStorage(t, recipient.profileId, false, persisted);
+  let raw = openStorage();
+  const delivery = () => raw.delivery(tx => ({
+    async decryptMessage(address, packet) {
+      assert.deepEqual(packet, bytes);
+      await tx.putState('fixture-ratchet', 'receive', Buffer.of(++decrypted));
+      return encodeDMFileEnvelope(address, manifest, { recipientAuthorization, reference });
+    },
+    async encryptReceipt(address, plaintext) {
+      assert.deepEqual(plaintext, encodeDMReceipt(address, digest));
+      assert.equal((await fs.readdir(incomingDirectory)).filter(name => name.endsWith('.sealed')).length, 1);
+      await tx.putState('fixture-ratchet', 'receipt', Buffer.of(++encryptedReceipts));
+      return receiptPacket;
+    },
+  }));
+  const reverse = await fixture(t, async (request, response, reply) => {
+    assert.deepEqual(request, { op: 'submit', recipientId: sender.profileId, recipientDeviceId: sender.deviceId,
+      envelopeId, expiresAtMs, ciphertext: receiptPacket.toString('base64') });
+    const names = await fs.readdir(incomingDirectory);
+    assert.equal(names.length, 1);
+    assert.deepEqual(await fs.readFile(path.join(incomingDirectory, names[0])), sealed);
+    receipts++;
+    if (failReceipt) response.destroy();
+    else reply(response, 200, { sequence: '9' });
+    return true;
+  }, undefined, { profileId: recipient.profileId, deviceId: recipient.deviceId, scopes: 4, relayId: hexId('9') });
+  const inbox = await server.open();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt === 1) {
+      await raw.close();
+      raw = openStorage();
+    }
+    if (attempt === 3) {
+      failReceipt = false;
+      // Simulate a lost local publication before the first receipt could be
+      // acknowledged. An exact receipt retry must restore the file first.
+      const names = await fs.readdir(incomingDirectory);
+      assert.equal(names.length, 1);
+      await fs.unlink(path.join(incomingDirectory, names[0]));
+    }
+    const receiptRoute = await reverse.open();
+    try {
+      const outcome = await processRelayInboxPage({ inbox, local: recipient,
+        resolvePeer: () => ({ storage: delivery(), receiptRoute: receiptRoute,
+          attachment: { directory: incomingDirectory, originAuthorization, recipientAuthorization, mayReceive: () => true } }) });
+      assert.deepEqual(outcome, { processed: attempt === 3 ? 1 : 0, deferred: attempt === 3 ? 0 : 1,
+        failed: 0, skipped: 0, nextCursor: null });
+    } finally {
+      receiptRoute.close();
+    }
+    assert.equal(decrypted, 1);
+    assert.equal(encryptedReceipts, attempt > 1 ? 1 : 0);
+    assert.equal(acknowledgements, attempt === 3 ? 1 : 0);
+    if (attempt < 2) assert.deepEqual(await fs.readdir(incomingDirectory), []);
+  }
+  inbox.close();
+  assert.equal(referenceReads, 4);
+  assert.equal(downloads, 3);
+  assert.equal(receipts, 2);
+});
 
 test('sealed outbox reserves, resumes and submits exact bytes through authenticated TLS across lost replies', async t => {
   const local = resolutionProfile(hexId('1'));

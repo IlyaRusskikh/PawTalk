@@ -517,7 +517,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           // The trusted provider checks its in-memory route/roster lease. It
           // must not reenter the protected writer or perform a network call.
           verifyPeer = peer.requireCurrent.bind(peer);
+          const file = peer.attachment;
+          const attachment = file && typeof file.mayReceive === 'function' ? Object.freeze({
+            directory: file.directory,
+            originAuthorization: file.originAuthorization,
+            recipientAuthorization: file.recipientAuthorization,
+            mayReceive: () => requireCurrent() && file.mayReceive() === true,
+          }) : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute,
+            ...(attachment && { attachment }),
             withCurrent: work => lookup.transaction(async () => {
               await checkPeer();
               work();
