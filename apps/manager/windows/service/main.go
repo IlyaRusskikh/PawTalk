@@ -168,8 +168,34 @@ func launch(ctx context.Context, root string, args []string, job windows.Handle,
 
 type service struct{ kind, root string }
 
-func (s *service) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+func (s *service) Execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+	return s.execute(args, requests, status, func(ctx context.Context, root string, job windows.Handle) error {
+		return launch(ctx, root, []string{"run-server"}, job, false)
+	}, runWindowsRelayParkWrapper)
+}
+
+func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
+	runServer func(context.Context, string, windows.Handle) error,
+	park func(context.Context, string, string, func()) error,
+) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
+	if s.kind == "server" {
+		name, err := windowsRelayRequestedPark(s.root, args)
+		if err != nil {
+			return false, 1
+		}
+		if name != "" {
+			return executeWindowsRelayPark(s.root, name, requests, status, park)
+		}
+		fence, err := openWindowsRelayCommunityFence(s.root)
+		if err != nil {
+			return false, 1
+		}
+		if fence != 0 {
+			// Keep the shared launch fence until after the Job has closed.
+			defer windows.CloseHandle(fence)
+		}
+	}
 	job, e := windows.CreateJobObject(nil, nil)
 	if e != nil {
 		return false, 1
@@ -189,7 +215,7 @@ func (s *service) Execute(_ []string, requests <-chan svc.ChangeRequest, status 
 	done := make(chan error, 1)
 	go func() {
 		if s.kind == "server" {
-			done <- launch(ctx, s.root, []string{"run-server"}, job, false)
+			done <- runServer(ctx, s.root, job)
 			return
 		}
 		updates := time.NewTicker(10 * time.Minute)
