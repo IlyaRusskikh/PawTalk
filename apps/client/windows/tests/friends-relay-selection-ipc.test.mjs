@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import test from 'node:test';
+import cardModule from '../electron/friends-contact-card.cjs';
+import contactExchange from '../electron/friends-contact-exchange.cjs';
+import identities from '../electron/friends-root-public.cjs';
+import selectionIPC from '../electron/friends-relay-selection-ipc.cjs';
+import selections from '../electron/friends-relay-selections.cjs';
+import pairs from '../electron/friends-pair-store.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+
+const { preparePrivateContactCard } = cardModule;
+const { inspectContactCard, serializeContactCard } = contactExchange;
+const { friendsProfileIdForRoot } = identities;
+const { registerFriendsRelaySelectionIPC } = selectionIPC;
+const { FriendsRelaySelections } = selections;
+const { FriendsPairStore } = pairs;
+const { DMTransactionalState } = transactional;
+const id = character => character.repeat(64);
+const localProfileId = id('a');
+const originalDevice = id('b');
+const firstRoute = { relayId: id('1'), generationId: id('2'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('3') };
+const secondRoute = { relayId: id('4'), generationId: id('5'), origin: 'https://alternate.pawtalk.net', tlsFingerprint: id('6') };
+const at = 1_800_000_000_000;
+
+function card(issuer, routes, purpose = 'friend-request') {
+  const expiresAtMs = at + 5000;
+  const prepared = preparePrivateContactCard({ profileId: issuer.profileId, profileRoot: issuer.root, routes, purpose,
+    expiresAtMs, maxLifetimeMs: 5000, clock: () => at, readRouteDisclosure: () => ({
+      profileId: issuer.profileId, observedAtMs: at, routes: routes.map(route => ({ route, disclose: true, use: true, validUntilMs: expiresAtMs })),
+    }) });
+  assert.equal(prepared.status, 'prepared-card');
+  return serializeContactCard({ ...prepared.card, signature: sign(null, prepared.frame, issuer.privateKey).toString('base64url') });
+}
+
+function fixture(t) {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const root = publicKey.export({ format: 'jwk' }).x;
+  const issuer = { root, privateKey, profileId: friendsProfileIdForRoot(root) };
+  let persisted = new Map();
+  let working;
+  const storage = new DMTransactionalState({
+    begin() { working = new Map(persisted); },
+    commit() { persisted = working; },
+    rollback() { working = undefined; },
+    get(key) { return working.has(key) ? Buffer.from(working.get(key)) : null; },
+    put(key, value) { working.set(key, Buffer.from(value)); },
+    remove(key) { working.delete(key); },
+    close() {},
+  }, localProfileId);
+  t.after(() => storage.close());
+  const choices = new FriendsRelaySelections({ storage, localProfileId });
+  const pairStore = new FriendsPairStore({ storage, localProfileId });
+  const handlers = new Map();
+  const event = { authorized: true };
+  let epoch = 0;
+  let windowRevision = 0;
+  let currentDevice = originalDevice;
+  let currentProfile = localProfileId;
+  let currentTime = at;
+  let confirm = () => true;
+  let changes = 0;
+  const show = t.mock.fn(async choice => confirm(choice));
+  const scope = { localDeviceId: originalDevice, peerProfileId: issuer.profileId };
+  const withSelectionAccess = t.mock.fn(async work => {
+    const captured = windowRevision;
+    return work({ storage, profileId: currentProfile, localDeviceId: currentDevice, requireCurrent: () => captured === windowRevision });
+  });
+  registerFriendsRelaySelectionIPC({
+    ipcMain: { handle(name, handler) { handlers.set(name, handler); } },
+    authorized(input) { if (!input.authorized) throw new Error('Unauthorized IPC'); },
+    captureForeground() {
+      const captured = windowRevision;
+      return () => { if (captured !== windowRevision) throw new Error('Foreground changed'); };
+    },
+    captureDocument() {
+      const captured = epoch;
+      return () => { if (captured !== epoch) throw new Error('Document changed'); };
+    },
+    withSelectionAccess, confirmChoice: show, onChanged: () => { changes++; }, now: () => currentTime,
+  });
+  return { issuer, show, event, scope, choices, withSelectionAccess, changes: () => changes,
+    preview: (...args) => handlers.get('friends-relay-choice-preview')(event, ...args),
+    reviewRevoke: (...args) => handlers.get('friends-relay-revoke-preview')(event, ...args),
+    apply: (...args) => handlers.get('friends-relay-choice-apply')(event, ...args),
+    confirmWith(value) { confirm = value; },
+    blockIssuer() {
+      return pairStore.compareAndSetPair(localProfileId, issuer.profileId, null, {
+        peerRoot: issuer.root, peerTrust: 'tofu', pair: {
+          localProfileId, peerProfileId: issuer.profileId, blocked: true, revision: 1,
+          changedAtMs: at, closedThroughMs: at, friendSinceMs: null, requests: [],
+        },
+      });
+    },
+    expireCard() { currentTime = at + 5000; }, changeDevice() { currentDevice = id('d'); },
+    changeProfile() { currentProfile = id('e'); }, blur() { windowRevision++; }, navigate() { epoch++; },
+  };
+}
+
+test('signed DNS routes are proposals until the exact selected candidate is explicitly confirmed', async t => {
+  const f = fixture(t);
+  const text = card(f.issuer, [firstRoute, secondRoute]);
+  assert.deepEqual(inspectContactCard(text, at), { status: 'verified-card', profileId: f.issuer.profileId });
+  const preview = await f.preview(text);
+  assert.equal(preview.status, 'ready');
+  assert.equal(preview.peerProfileId, f.issuer.profileId);
+  assert.deepEqual(preview.choices.map(choice => choice.route), [firstRoute, secondRoute]);
+  assert.equal((await f.choices.read(f.scope)).route, null);
+  assert.equal(f.show.mock.callCount(), 0);
+  assert.deepEqual(await f.apply({ ...secondRoute }), { status: 'unavailable' });
+  assert.deepEqual(await f.apply(preview.choices[1].token, { route: firstRoute }), { status: 'unavailable' });
+  f.confirmWith(() => { f.blur(); return true; });
+  assert.deepEqual(await f.apply(preview.choices[1].token), { status: 'selected' });
+  assert.deepEqual(f.show.mock.calls[0].arguments, [{ operation: 'select', peerProfileId: f.issuer.profileId, route: secondRoute }]);
+  assert.deepEqual((await f.choices.read(f.scope)).route, secondRoute);
+  assert.deepEqual(await f.apply(preview.choices[0].token), { status: 'unavailable' });
+  assert.equal(f.changes(), 1);
+
+  f.expireCard();
+  const revoke = await f.reviewRevoke(f.issuer.profileId);
+  assert.equal(revoke.status, 'ready');
+  assert.deepEqual(revoke.choices[0].route, secondRoute);
+  assert.deepEqual(await f.apply(revoke.choices[0].token), { status: 'revoked' });
+  assert.equal((await f.choices.read(f.scope)).route, null);
+  assert.equal(f.changes(), 2);
+});
+
+test('identity-only cards, raw endpoints, literal IP routes and unauthorized frames cannot stage a route choice', async t => {
+  const f = fixture(t);
+  for (const text of [card(f.issuer, [], 'identity-only'), card(f.issuer, [firstRoute], 'identity-only'),
+    card(f.issuer, [{ ...firstRoute, origin: 'https://8.8.8.8' }])]) {
+    assert.deepEqual(await f.preview(text), { status: 'none' });
+  }
+  for (const text of [firstRoute.origin, '{"route":"https://relay.pawtalk.net"}', firstRoute]) {
+    assert.deepEqual(await f.preview(text), { status: 'invalid-card' });
+  }
+  assert.equal(f.withSelectionAccess.mock.callCount(), 0);
+  f.event.authorized = false;
+  await assert.rejects(f.preview(card(f.issuer, [firstRoute])), /Unauthorized IPC/);
+  await assert.rejects(f.reviewRevoke(f.issuer.profileId), /Unauthorized IPC/);
+});
+
+test('cancelled or stale confirmations never write the protected Relay preference', async t => {
+  for (const reason of ['cancelled', 'device', 'profile', 'document', 'expired', 'newer-selection', 'blocked', 'blur-before-confirm']) {
+    await t.test(reason, async subtest => {
+      const f = fixture(subtest);
+      const preview = await f.preview(card(f.issuer, [firstRoute]));
+      const token = preview.choices[0].token;
+      if (reason === 'blur-before-confirm') f.blur();
+      f.confirmWith(async () => {
+        if (reason === 'device') f.changeDevice();
+        if (reason === 'profile') f.changeProfile();
+        if (reason === 'document') f.navigate();
+        if (reason === 'expired') f.expireCard();
+        if (reason === 'blocked') assert.equal(await f.blockIssuer(), true);
+        if (reason === 'newer-selection') await f.choices.select({ ...f.scope, route: secondRoute, expectedRevision: 0, requireCurrent: () => true });
+        return reason !== 'cancelled';
+      });
+      assert.deepEqual(await f.apply(token), { status: reason === 'cancelled' ? 'cancelled' : 'unavailable' });
+      assert.equal(f.show.mock.callCount(), reason === 'blur-before-confirm' ? 0 : 1);
+      assert.deepEqual((await f.choices.read(f.scope)).route, reason === 'newer-selection' ? secondRoute : null);
+      assert.equal(f.changes(), 0);
+    });
+  }
+});

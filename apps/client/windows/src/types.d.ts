@@ -5,6 +5,10 @@ interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?:
 interface PublicFriendsIdentity { profileId: string; }
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
+type FriendsRelayChoice = { token: string; route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string } };
+type FriendsRelayChoicePreview = { status: 'ready'; peerProfileId: string; choices: FriendsRelayChoice[] }
+  | { status: 'none' | 'unavailable' | 'invalid-card' | 'card-expired' };
+type FriendsRelayChoiceResult = { status: 'selected' | 'revoked' | 'unchanged' | 'cancelled' | 'unavailable' };
 type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview: string; attachment?: true } | { status: 'unavailable' });
 type FriendsAttachment = { name: string; bytes: number; mediaType: string; kind: 'file' | 'image' | 'video' | 'voice' };
@@ -140,6 +144,9 @@ interface Window {
     showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number }>;
     copyShownFriendsContactCard?(profileId: string, text: string): Promise<void>;
     inspectFriendsContactCard?(text: string): Promise<FriendsContactCardPreview>;
+    previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
+    previewFriendsRelayRevocation?(peerId: string): Promise<FriendsRelayChoicePreview>;
+    applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;
     clearFriendsHistory?(peerId: string, scope?: 'conversation'): Promise<FriendsHistoryClearResult>;

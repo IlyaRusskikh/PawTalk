@@ -2,7 +2,8 @@
 
 const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto');
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
-const { signRelayDeviceChallenge } = require('./dm-relay-session.cjs');
+const { signRelayDeviceChallenge, signRelayRosterPublication } = require('./dm-relay-session.cjs');
+const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 
@@ -124,6 +125,29 @@ class FriendsDeviceIdentity {
       const record = { revision: 1, predecessor: null, expiresAtMs, devices: [{ deviceId: writerDevice, deviceKey: writerKey }] };
       record.signature = sign(null, friendsRosterRecordFrame(root.profileKey, authorityId, record), key).toString('base64url');
       return { version: 2, root: root.profileKey, approval, record };
+    });
+  }
+
+  async signRosterPublication({ socket, expected, grantId, roster, rosters, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    const selected = { ...expected };
+    const proof = rosterPublicationWire(roster);
+    const { profileId, deviceId, rosterHead } = selected;
+    if (!proof || proof.approval.writerDevice !== deviceId) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      const root = await this.#friendsIdentity.get();
+      if (!key || root?.profileKey !== proof.root || root.profileId !== profileId) return null;
+      const device = publicIdentity(profileId, key);
+      if (device.deviceId !== deviceId || device.deviceKey !== proof.approval.writerKey) return null;
+      const checkedAt = clock();
+      return rosters.useCurrentDevice({ localProfileId: profileId, pinnedRoot: root.profileKey, proof,
+        deviceId, nowMs: checkedAt }, current => {
+        signal?.throwIfAborted();
+        const at = clock();
+        if (current.rosterHead !== rosterHead || current.deviceKey !== device.deviceKey ||
+            !Number.isSafeInteger(at) || at < checkedAt || at >= current.expiresAtMs) return null;
+        return signRelayRosterPublication({ ...selected, socket, grantId, deviceKey: key });
+      });
     });
   }
 

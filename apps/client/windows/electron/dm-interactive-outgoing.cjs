@@ -1,0 +1,276 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope } = require('./dm-interactive-envelope.cjs');
+const { checkDMInteractiveObject, hasDMInteractiveWriterFork } = require('./dm-interactive-receive.cjs');
+const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+
+const envelopes = 'dm-interactive-out-envelope';
+const targets = 'dm-interactive-out-target';
+const authored = 'dm-interactive-out-authored';
+const writers = 'dm-interactive-out-writer';
+const queue = 'dm-interactive-out-queue';
+const stateCeiling = 1024 * 1024;
+const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.test(value);
+const isQueueEntry = value => typeof value === 'string' && /^[0-9a-f]{192}(?![\s\S])/.test(value);
+const positive = number => Number.isSafeInteger(number) && number > 0;
+const invalid = () => Object.assign(new Error('Invalid protected Friends interactive outbox'), { code: 'DM_INTERACTIVE_OUTBOX_INVALID' });
+const digest = value => createHash('sha256').update(value).digest('hex');
+const queueEntry = address => address.recipientProfileId + address.recipientDeviceId + address.envelopeId;
+
+class OutgoingUnavailable extends Error {}
+
+async function readRecord(tx, namespace, key) {
+  const record = await tx.getState(namespace, key);
+  if (record === null) return null;
+  try {
+    if (!Buffer.isBuffer(record) || record.length > stateCeiling) throw invalid();
+    const value = JSON.parse(record.toString('utf8'));
+    if (!value || value.version !== 1 || !record.equals(Buffer.from(JSON.stringify(value), 'utf8'))) throw invalid();
+    return value;
+  } catch {
+    throw invalid();
+  } finally {
+    if (Buffer.isBuffer(record)) record.fill(0);
+  }
+}
+
+async function writeRecord(tx, namespace, key, value, insert = false) {
+  const record = Buffer.from(JSON.stringify({ version: 1, ...value }), 'utf8');
+  try {
+    if (record.length > stateCeiling) throw invalid();
+    if (insert) await tx.insertState(namespace, key, record);
+    else await tx.putState(namespace, key, record);
+  } finally {
+    record.fill(0);
+  }
+}
+
+function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requireCurrent, authorizePeer, resolveObject, now = Date.now }) {
+  const { maxPayloadBytes, maxPendingEnvelopes, journal: journalLimits } = limits ?? {};
+  if (![profileId, deviceId].every(isId) || typeof storage?.transaction !== 'function' ||
+      [requireCurrent, authorizePeer, resolveObject, now].some(fn => typeof fn !== 'function') ||
+      !positive(maxPayloadBytes) || maxPayloadBytes > 64 * 1024 ||
+      !positive(maxPendingEnvelopes) || maxPendingEnvelopes > Math.floor((stateCeiling - 64) / 195)) throw invalid();
+  const owner = { senderProfileId: profileId, senderDeviceId: deviceId };
+  const ownerKey = `${profileId}.${deviceId}`;
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const verifiedEvents = new WeakMap();
+  const journal = createFriendsInteractiveJournal({ profileId, limits: journalLimits, requireCurrent: () => requireCurrent(),
+    verifyEvent: ({ tx, evidence }) => {
+      const proof = verifiedEvents.get(evidence);
+      return proof?.tx === tx ? proof.content : null;
+    } });
+
+  function addressFrom(input) {
+    const address = copyDMAddress(input);
+    if (!Object.values(address).every(isId) || address.senderProfileId !== profileId ||
+        address.senderDeviceId !== deviceId || address.recipientProfileId === profileId) throw invalid();
+    return address;
+  }
+
+  function clock() {
+    let observed = 0;
+    return (deadline = Infinity) => {
+      const time = now();
+      if (!positive(time) || time < observed || time >= deadline || requireCurrent() !== true) throw new OutgoingUnavailable();
+      observed = time;
+      return time;
+    };
+  }
+
+  async function pairRevision(tx, address, time) {
+    const pair = (await pairs.readPairFromTransaction(tx, profileId, address.recipientProfileId))?.pair;
+    return pair && !pair.blocked && pair.friendSinceMs !== null && pair.changedAtMs <= time ? pair.revision : null;
+  }
+
+  async function verifyTarget(tx, address, check) {
+    check();
+    const authorization = await authorizePeer({ tx, address });
+    check();
+    if (!isId(authorization?.originAuthorization) || !isId(authorization?.recipientAuthorization)) throw new OutgoingUnavailable();
+    return { originAuthorization: authorization.originAuthorization, recipientAuthorization: authorization.recipientAuthorization };
+  }
+
+  async function findPrepared(tx, address) {
+    const marker = await readRecord(tx, envelopes, `${ownerKey}.${queueEntry(address)}`);
+    if (!marker) return null;
+    if (!isId(marker.packetDigest) || !isId(marker.plaintextDigest) || !positive(marker.expiresAtMs) || !positive(marker.pairRevision) ||
+        ![marker.definitionDigest, marker.originAuthorization, marker.recipientAuthorization].every(isId)) throw invalid();
+    const packet = await tx.getOutgoing(address);
+    if (!Buffer.isBuffer(packet?.ciphertext) || digest(packet.ciphertext) !== marker.packetDigest) throw invalid();
+    return { marker, packet };
+  }
+
+  async function readQueue(tx) {
+    const stored = await readRecord(tx, queue, ownerKey);
+    const entries = stored ? stored.entries : [];
+    if (!Array.isArray(entries) || entries.length > maxPendingEnvelopes || entries.some((entry, index) => !isQueueEntry(entry) ||
+        entry.startsWith(profileId) || (index > 0 && entry <= entries[index - 1]))) throw invalid();
+    return entries;
+  }
+
+  function entryAddress(entry) {
+    return { ...owner, recipientProfileId: entry.slice(0, 64), recipientDeviceId: entry.slice(64, 128), envelopeId: entry.slice(128) };
+  }
+
+  async function queueEnvelope(tx, address, time) {
+    let entries = await readQueue(tx);
+    const entry = queueEntry(address);
+    if (entries.includes(entry)) throw invalid();
+    if (entries.length === maxPendingEnvelopes) {
+      const retained = [];
+      for (const item of entries) {
+        const prepared = await findPrepared(tx, entryAddress(item));
+        if (!prepared) throw invalid();
+        if (prepared.marker.expiresAtMs > time && prepared.packet.receiptDigest === null) retained.push(item);
+      }
+      entries = retained;
+      if (entries.length === maxPendingEnvelopes) throw new OutgoingUnavailable();
+    }
+    await writeRecord(tx, queue, ownerKey, { entries: [...entries, entry].sort() });
+  }
+
+  async function recordEvent(tx, scope, body, authorization, definitionDigest) {
+    const object = `${profileId}.${scope.peerId}.${scope.objectId}`;
+    const writerKey = `${object}.${deviceId}.${authorization.originAuthorization}`;
+    const eventKey = `${object}.${body.event.id}`;
+    const eventDigest = digest(JSON.stringify(body));
+    const known = await readRecord(tx, authored, eventKey);
+    const author = { eventDigest, deviceId, originAuthorization: authorization.originAuthorization, definitionDigest };
+    if (known && Object.entries(author).some(([key, value]) => known[key] !== value)) throw new OutgoingUnavailable();
+    if (!known) {
+      const before = await journal.read(tx, scope);
+      if (before?.status === 'history-conflict' || before?.status === 'capacity-incomplete' ||
+          before?.status === 'closed' || before?.status === 'closing-pending') throw new OutgoingUnavailable();
+      const head = await readRecord(tx, writers, writerKey);
+      if (body.writerSequence !== (head?.sequence ?? 0) + 1 || body.previousWriterEventId !== (head?.eventId ?? null)) {
+        throw new OutgoingUnavailable();
+      }
+    }
+    const proof = {};
+    verifiedEvents.set(proof, { tx, content: { scope, event: body.event } });
+    let result;
+    try {
+      result = await journal.append(tx, scope, proof);
+    } finally {
+      verifiedEvents.delete(proof);
+    }
+    if (result.status !== (known ? 'replayed' : 'appended') ||
+        result.projection.status === 'history-conflict' || result.projection.status === 'capacity-incomplete' ||
+        result.projection.pendingIds?.includes(body.event.id)) throw new OutgoingUnavailable();
+    if (!known) {
+      await writeRecord(tx, authored, eventKey, author, true);
+      await writeRecord(tx, writers, writerKey, { sequence: body.writerSequence, eventId: body.event.id });
+    }
+  }
+
+  async function stage({ address: input, body: inputBody, expiresAtMs }) {
+    if (!positive(expiresAtMs)) throw invalid();
+    const address = addressFrom(input);
+    const check = clock();
+    // The main caller supplies decoded event data. Snapshot across the writer
+    // wait so no callback can replace fields after authorization begins.
+    const bodyInput = structuredClone(inputBody);
+    try {
+      return await storage.transaction(async tx => {
+        check(expiresAtMs);
+        await tx.readInboxActivityHead({ profileId });
+        const revision = await pairRevision(tx, address, check(expiresAtMs));
+        if (revision === null) throw new OutgoingUnavailable();
+        const authorization = await verifyTarget(tx, address, () => check(expiresAtMs));
+        const bindings = { ...authorization, maxPayloadBytes };
+        const plaintext = encodeDMInteractiveEnvelope(address, bodyInput, bindings);
+        try {
+          const body = decodeDMInteractiveEnvelope(address, plaintext, bindings);
+          const scope = { profileId, peerId: address.recipientProfileId, objectId: body.objectId,
+            rootMessageId: body.rootMessageId, rootEventId: body.rootEventId, authorProfileId: body.authorProfileId };
+          const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event, resolveObject, check: () => check(expiresAtMs) });
+          if (await hasDMInteractiveWriterFork(tx, scope, definitionDigest)) throw new OutgoingUnavailable();
+          const marker = { scope, plaintextDigest: digest(plaintext), definitionDigest, expiresAtMs, pairRevision: revision, ...authorization };
+          const physicalKey = `${ownerKey}.${queueEntry(address)}`;
+          const targetKey = `${ownerKey}.${scope.peerId}.${address.recipientDeviceId}.${scope.objectId}.${body.event.id}`;
+          const prior = await findPrepared(tx, address);
+          const bound = await readRecord(tx, targets, targetKey);
+          if (prior || bound || await tx.getOutgoing(address)) {
+            if (!prior || bound?.envelopeId !== address.envelopeId || Object.entries(marker).some(([key, value]) =>
+              JSON.stringify(prior.marker[key]) !== JSON.stringify(value))) throw new OutgoingUnavailable();
+            check(expiresAtMs);
+            return { status: 'already-staged' };
+          }
+          if (typeof tx.encryptMessage !== 'function') throw new OutgoingUnavailable();
+          await recordEvent(tx, scope, body, authorization, definitionDigest);
+          await queueEnvelope(tx, address, check(expiresAtMs));
+          const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
+          await tx.saveOutgoing(address, ciphertext);
+          await writeRecord(tx, envelopes, physicalKey, { ...marker, packetDigest: digest(ciphertext) }, true);
+          await writeRecord(tx, targets, targetKey, { envelopeId: address.envelopeId }, true);
+          check(expiresAtMs);
+          return { status: 'staged' };
+        } finally {
+          plaintext.fill(0);
+        }
+      });
+    } catch (error) {
+      if (error instanceof OutgoingUnavailable) return { status: 'unavailable' };
+      throw error;
+    }
+  }
+
+  // This uses a supplied transaction so the current protected route can
+  // recheck authorization and ciphertext at the actual HTTPS handoff.
+  async function readPrepared(tx, input) {
+    const address = addressFrom(input);
+    const check = clock();
+    try {
+      check();
+      await tx.readInboxActivityHead({ profileId });
+      const prepared = await findPrepared(tx, address);
+      if (!prepared) return null;
+      const { marker, packet } = prepared;
+      const expiresAtMs = marker.expiresAtMs;
+      const revision = await pairRevision(tx, address, check(expiresAtMs));
+      if (revision !== marker.pairRevision || marker.scope?.profileId !== profileId ||
+          marker.scope.peerId !== address.recipientProfileId) return null;
+      const authorization = await verifyTarget(tx, address, () => check(expiresAtMs));
+      if (Object.entries(authorization).some(([key, value]) => marker[key] !== value)) return null;
+      if (await checkDMInteractiveObject({ tx, scope: marker.scope, resolveObject, check: () => check(expiresAtMs) }) !== marker.definitionDigest ||
+          await hasDMInteractiveWriterFork(tx, marker.scope, marker.definitionDigest)) return null;
+      check(expiresAtMs);
+      return { ...packet, expiresAtMs };
+    } catch (error) {
+      if (error instanceof OutgoingUnavailable || error?.code === 'DM_INTERACTIVE_ADMISSION_INVALID') return null;
+      throw error;
+    }
+  }
+
+  async function list({ limit, cursor = null }) {
+    if (!positive(limit) || limit > maxPendingEnvelopes || (cursor !== null && !isQueueEntry(cursor))) throw invalid();
+    return storage.transaction(async tx => {
+      const check = clock();
+      check();
+      await tx.readInboxActivityHead({ profileId });
+      const remaining = (await readQueue(tx)).filter(entry => cursor === null || entry > cursor);
+      const page = remaining.slice(0, limit);
+      const items = [];
+      for (const entry of page) {
+        const address = entryAddress(entry);
+        const prepared = await findPrepared(tx, address);
+        if (!prepared) throw invalid();
+        // Discovery carries no send authority. readPrepared verifies the
+        // currently authorized device, pair and object before handing off.
+        if (prepared.packet.receiptDigest === null && prepared.marker.expiresAtMs > check()) {
+          items.push({ address, expiresAtMs: prepared.marker.expiresAtMs });
+        }
+      }
+      check();
+      return { items, nextCursor: remaining.length > limit ? page.at(-1) : null };
+    });
+  }
+
+  return Object.freeze({ stage, readPrepared, list });
+}
+
+module.exports = { createDMInteractiveOutbox };

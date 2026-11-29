@@ -2079,6 +2079,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');
   }
 
+  async function withRelaySelectionAccess(readDevice, work) {
+    const epoch = revision;
+    if (!allowed(epoch)) return null;
+    const lease = await acquireAttachmentStore(epoch);
+    return runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent }) => {
+      const device = await readDevice(profileId);
+      if (!requireCurrent() || device?.profileId !== profileId || typeof device.deviceId !== 'string' ||
+          !profilePattern.test(device.deviceId)) return null;
+      return work({ storage: store, profileId, localDeviceId: device.deviceId, requireCurrent });
+    });
+  }
+
   function queueDraft(request, epoch) {
     if (!allowed(epoch)) return Promise.resolve(revokedStatus(epoch));
     if (draftTokens.get(request.token)?.peerId !== request.peerId) {
@@ -2196,6 +2208,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     queueAttachment,
     retryAttachment,
     resumeOutbox,
+    withRelaySelectionAccess,
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);

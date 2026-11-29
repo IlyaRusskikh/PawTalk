@@ -7,6 +7,7 @@ const { assertRelayTLSPin } = require('./dm-relay-connection.cjs');
 
 const exporterLabel = 'EXPORTER-PawTalk-Relay-Session-v1';
 const challengeDomain = 'pawtalk-relay-device-session-prototype-v1';
+const rosterPublicationDomain = 'pawtalk-relay-roster-publication-v1';
 const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'rosterHead'];
 const maxKnownScope = 15; // Friend request submit/receive and direct message send/receive.
 
@@ -65,4 +66,25 @@ function signRelayDeviceChallenge({
   }
 }
 
-module.exports = { signRelayDeviceChallenge };
+function validRelayPublicationGrant(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[^A-Za-z0-9_-]/.test(value);
+}
+
+function signRelayRosterPublication({ socket, relayId, generationId, fingerprint, grantId, rosterHead, deviceKey }) {
+  if (![relayId, generationId, rosterHead].every(value => hexId(value)) || !validRelayPublicationGrant(grantId) ||
+      !(socket instanceof TLSSocket) || socket.getProtocol() !== 'TLSv1.3' ||
+      !(deviceKey instanceof KeyObject) || deviceKey.type !== 'private' || deviceKey.asymmetricKeyType !== 'ed25519') {
+    throw denied();
+  }
+  assertRelayTLSPin(socket, fingerprint);
+  const binding = socket.exportKeyingMaterial(32, exporterLabel);
+  try {
+    if (binding.length !== 32 || !binding.some(byte => byte !== 0)) throw denied();
+    const frame = signatureFrame(rosterPublicationDomain, relayId, generationId, grantId, rosterHead, binding.toString('hex'));
+    return sign(null, frame, deviceKey).toString('base64url');
+  } finally {
+    binding.fill(0);
+  }
+}
+
+module.exports = { signRelayDeviceChallenge, signRelayRosterPublication, validRelayPublicationGrant };

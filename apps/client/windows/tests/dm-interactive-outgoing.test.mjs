@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
+import outgoing from '../electron/dm-interactive-outgoing.cjs';
+import textOutgoing from '../electron/dm-outgoing-text.cjs';
+import envelope from '../electron/dm-interactive-envelope.cjs';
+import storage from '../electron/dm-transactional-state.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import identity from '../electron/friends-root-public.cjs';
+
+const { createDMInteractiveOutbox } = outgoing;
+const { DMTransactionalState } = storage;
+const { FriendsPairStore } = pairStore;
+const { decodeDMInteractiveEnvelope, interactiveDeviceRef } = envelope;
+const id = value => value.toString(16).padStart(64, '0');
+const profileId = id(1);
+const deviceId = id(2);
+const peerRoot = Buffer.alloc(32, 7).toString('base64url');
+const peerId = identity.friendsProfileIdForRoot(peerRoot);
+const address = { senderProfileId: profileId, senderDeviceId: deviceId, recipientProfileId: peerId,
+  recipientDeviceId: id(3), envelopeId: id(4) };
+const scope = { profileId, peerId, objectId: id(5), rootMessageId: id(6), rootEventId: id(7), authorProfileId: profileId };
+const originAuthorization = id(8);
+const recipientAuthorization = id(9);
+const closeDeviceRef = interactiveDeviceRef(deviceId, originAuthorization);
+const options = ['x', 'y'];
+const root = { id: scope.rootEventId, parents: [], actorProfileId: profileId, type: 'poll.create', options, closeDeviceRef };
+const limits = { maxPayloadBytes: 4096, maxPendingEnvelopes: 4, journal: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } };
+const body = (event = root, writerSequence = 1, previousWriterEventId = null) => ({ objectId: scope.objectId,
+  rootMessageId: scope.rootMessageId, rootEventId: scope.rootEventId, authorProfileId: scope.authorProfileId,
+  writerSequence, previousWriterEventId, event });
+const vote = (eventId, choiceId, parents) => ({ id: eventId, type: 'poll.vote', actorProfileId: profileId, choiceId, parents });
+const reverse = target => ({ envelopeId: target.envelopeId, recipientProfileId: target.senderProfileId, recipientDeviceId: target.senderDeviceId,
+  senderProfileId: target.recipientProfileId, senderDeviceId: target.recipientDeviceId });
+const unavailable = { status: 'unavailable' };
+
+function memoryConnection(rows) {
+  let pending;
+  return {
+    begin() { pending = new Map(rows); },
+    commit() { rows.clear(); for (const entry of pending) rows.set(...entry); },
+    rollback() { pending = undefined; },
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, bytes, insertOnly) {
+      if (insertOnly && pending.has(key)) throw new Error('duplicate fixture record');
+      pending.set(key, Buffer.from(bytes));
+    },
+    remove(key) { pending.delete(key); },
+    close() {},
+  };
+}
+
+async function fixture(t, { native, caps = limits } = {}) {
+  const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-interactive-outbox-'));
+  const database = directory && path.join(directory, 'outbox.db');
+  const key = Buffer.alloc(32, 53);
+  const rows = new Map();
+  const open = mode => new DMTransactionalState(native ? native.open(database, key, mode) : memoryConnection(rows), profileId);
+  let raw = open('initialize');
+  const storage = { transaction: work => raw.delivery(tx => ({
+    async encryptMessage(target, plaintext, sealing) {
+      assert.deepEqual(sealing, { requireWhisper: true });
+      const authorization = authorizedDevice(target);
+      if (!authorization) throw new Error('fixture could not seal to an unauthorized recipient');
+      lastBody = decodeDMInteractiveEnvelope(target, plaintext, { ...authorization, maxPayloadBytes: caps.maxPayloadBytes });
+      borrowedPlaintext = plaintext;
+      encryptions++;
+      await tx.putState('test-ratchet', 'last', Buffer.of(encryptions));
+      await afterEncrypt?.();
+      lastCiphertext = Buffer.from([2, encryptions, 0x82]);
+      return lastCiphertext;
+    },
+  })).transaction(work) };
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
+    revision: 1, changedAtMs: 60, friendSinceMs: 60,
+    requests: [{ requestId: id(12), requestDigest: id(13), senderProfileId: profileId, recipientProfileId: peerId,
+      issuedAtMs: 40, expiresAtMs: 500, status: 'accepted' }] };
+  const initial = { peerRoot, peerTrust: 'tofu', pair };
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, initial), true);
+  let current = true;
+  let time = 100;
+  let encryptions = 0;
+  let lastBody;
+  let lastCiphertext;
+  let borrowedPlaintext;
+  let afterEncrypt;
+  const devices = new Map([[address.recipientDeviceId, recipientAuthorization]]);
+  function authorizedDevice(target) {
+    const recipient = target.recipientProfileId === peerId && devices.get(target.recipientDeviceId);
+    return recipient ? { originAuthorization, recipientAuthorization: recipient } : null;
+  }
+  const outbox = createDMInteractiveOutbox({ storage, profileId, deviceId, limits: caps, now: () => time,
+    requireCurrent: () => current, authorizePeer: ({ address: target }) => authorizedDevice(target),
+    resolveObject: ({ objectId }) => objectId === scope.objectId ? { scope, kind: 'poll', options, closeDeviceRef } : null });
+  t.after(async () => {
+    await raw.close();
+    key.fill(0);
+    if (directory) await fs.rm(directory, { recursive: true, force: true });
+  });
+  return { outbox, storage, raw: work => raw.transaction(work),
+    stage: (input = body(), target = address, expiresAtMs = 200) => outbox.stage({ address: target, body: input, expiresAtMs }),
+    prepared: (target = address) => raw.transaction(tx => outbox.readPrepared(tx, target)),
+    setDevice: (id, authorization) => devices.set(id, authorization), setCurrent: value => { current = value; },
+    setTime: value => { time = value; }, onEncrypt: callback => { afterEncrypt = callback; },
+    stats: () => ({ encryptions, lastBody, lastCiphertext, wiped: borrowedPlaintext?.every(byte => byte === 0) }),
+    async reopen() { await raw.close(); raw = open('open'); },
+    async block() {
+      const { nextState } = applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peerId, previous: pair,
+        nowMs: time, maximumRequests: 1, event: { kind: 'block', actorProfileId: profileId, expectedRevision: pair.revision } });
+      assert.equal(await pairs.compareAndSetPair(profileId, peerId, initial, { ...initial, pair: nextState }), true);
+    },
+  };
+}
+
+async function verifyExactReplay(t, native) {
+  const f = await fixture(t, { native });
+  assert.deepEqual(await Promise.all([f.stage(), f.stage()]), [{ status: 'staged' }, { status: 'already-staged' }]);
+  const { lastCiphertext, lastBody } = f.stats();
+  assert.deepEqual(lastBody, body());
+  assert.equal(f.stats().wiped, true);
+  assert.deepEqual(await f.prepared(), { ciphertext: lastCiphertext, receiptDigest: null, expiresAtMs: 200 });
+  await f.reopen();
+  assert.deepEqual(await f.stage(), { status: 'already-staged' });
+  assert.deepEqual(await f.prepared(), { ciphertext: lastCiphertext, receiptDigest: null, expiresAtMs: 200 });
+  assert.deepEqual(await f.outbox.list({ limit: 1 }), { items: [{ address, expiresAtMs: 200 }], nextCursor: null });
+  assert.deepEqual(await f.stage(body(), { ...address, envelopeId: id(20) }), unavailable);
+  assert.deepEqual(await f.stage(body(), address, 300), unavailable);
+  assert.equal(f.stats().encryptions, 1);
+  assert.deepEqual(await textOutgoing.stageOutgoingDMText({ storage: f.storage, address, messageId: id(21),
+    text: 'wrong envelope kind', expiresAtMs: 200, now: () => 100, requireCurrent: () => true }), unavailable);
+  await assert.rejects(f.raw(tx => tx.reserveIncomingInteractive(reverse(address), Buffer.of(1))), /Conflicting incoming DM interactive envelope/);
+  assert.equal(f.stats().encryptions, 1);
+  await f.block();
+  assert.equal(await f.prepared(), null);
+  assert.deepEqual(await f.stage(), unavailable);
+}
+
+test('exact staging and retries share one packet and reserve the address against other kinds', t => verifyExactReplay(t));
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('SQLCipher reopens the exact interactive packet, index and deduplication', { skip: !nativePath },
+  t => verifyExactReplay(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function verifyAuthorizationRollback(t, native) {
+  const f = await fixture(t, { native });
+  const unknown = { ...address, recipientDeviceId: id(22) };
+  assert.deepEqual(await f.stage(body(), unknown), unavailable);
+  assert.equal(f.stats().encryptions, 0);
+  f.onEncrypt(() => f.setCurrent(false));
+  assert.deepEqual(await f.stage(), unavailable);
+  assert.equal(await f.raw(tx => tx.getOutgoing(address)), null);
+  assert.equal(await f.raw(tx => tx.getState('test-ratchet', 'last')), null);
+  assert.equal(await f.raw(tx => tx.getState('friends-interactive-journal', `${profileId}.${peerId}.${scope.objectId}`)), null);
+  assert.equal(f.stats().wiped, true);
+  f.setCurrent(true);
+  f.onEncrypt(undefined);
+  assert.deepEqual(await f.outbox.list({ limit: 1 }), { items: [], nextCursor: null });
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  f.setDevice(address.recipientDeviceId, id(23));
+  assert.equal(await f.prepared(), null);
+  assert.deepEqual(await f.stage(), unavailable);
+}
+
+test('target authorization, durable packet and journal all roll back on late loss', t => verifyAuthorizationRollback(t));
+test('native SQLCipher rolls back interactive projection and ratchet after a late authorization loss', { skip: !nativePath },
+  t => verifyAuthorizationRollback(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('one authenticated logical event may target separate authorized devices exactly once', async t => {
+  const f = await fixture(t);
+  await f.stage();
+  const second = { ...address, recipientDeviceId: id(27), envelopeId: id(28) };
+  f.setDevice(second.recipientDeviceId, id(29));
+  assert.deepEqual(await f.stage(body(), second), { status: 'staged' });
+  assert.deepEqual(await f.stage(body(), second), { status: 'already-staged' });
+  assert.notDeepEqual((await f.prepared()).ciphertext, (await f.prepared(second)).ciphertext);
+  const firstPage = await f.outbox.list({ limit: 1 });
+  assert.deepEqual(firstPage.items, [{ address, expiresAtMs: 200 }]);
+  assert.ok(firstPage.nextCursor);
+  assert.deepEqual(await f.outbox.list({ limit: 1, cursor: firstPage.nextCursor }),
+    { items: [{ address: second, expiresAtMs: 200 }], nextCursor: null });
+  assert.equal(f.stats().encryptions, 2);
+});
+
+test('the local writer cannot skip ancestry, close against missing dependencies, or vote after close', async t => {
+  const f = await fixture(t);
+  await f.stage();
+  const close = { id: id(30), type: 'poll.close', actorProfileId: profileId, deviceRef: closeDeviceRef, parents: [root.id, id(31)] };
+  const next = { ...address, envelopeId: id(32) };
+  assert.deepEqual(await f.stage(body(close, 2, root.id), next), unavailable);
+  assert.deepEqual(await f.stage(body(vote(id(33), 'x', [root.id]), 3, root.id), next), unavailable);
+  assert.equal(await f.raw(tx => tx.getOutgoing(next)), null);
+  assert.equal(f.stats().encryptions, 1);
+  assert.deepEqual(await f.stage(body({ ...close, parents: [root.id] }, 2, root.id), next), { status: 'staged' });
+  const late = { ...address, envelopeId: id(34) };
+  assert.deepEqual(await f.stage(body(vote(id(35), 'x', [close.id]), 3, close.id), late), unavailable);
+  assert.equal(await f.raw(tx => tx.getOutgoing(late)), null);
+  assert.equal(f.stats().encryptions, 2);
+});
+
+test('pending-index limits and exact expiration preserve the ratchet and the prior ciphertext', async t => {
+  const f = await fixture(t, { caps: { ...limits, maxPendingEnvelopes: 1 } });
+  await f.stage();
+  const next = { ...address, envelopeId: id(36) };
+  const action = body(vote(id(37), 'x', [root.id]), 2, root.id);
+  assert.deepEqual(await f.stage(action, next, 300), unavailable);
+  assert.equal(f.stats().encryptions, 1);
+  f.setTime(200);
+  assert.equal(await f.prepared(), null);
+  assert.deepEqual(await f.outbox.list({ limit: 1 }), { items: [], nextCursor: null });
+  assert.deepEqual(await f.stage(action, next, 300), { status: 'staged' });
+  assert.equal(f.stats().encryptions, 2);
+  assert.ok((await f.raw(tx => tx.getOutgoing(address))).ciphertext);
+  assert.deepEqual(await f.outbox.list({ limit: 1 }), { items: [{ address: next, expiresAtMs: 300 }], nextCursor: null });
+});
+
+test('a committed remote writer fork withdraws an existing interactive handoff', async t => {
+  const f = await fixture(t);
+  await f.stage();
+  const definitionDigest = createHash('sha256').update(JSON.stringify({ kind: 'poll', options, closeDeviceRef })).digest('hex');
+  await f.raw(tx => tx.putState('friends-interactive-admission', `${profileId}.${peerId}.${scope.objectId}`,
+    Buffer.from(JSON.stringify({ version: 1, scope, definitionDigest, fault: 1 }))));
+  assert.equal(await f.prepared(), null);
+  assert.deepEqual(await f.stage(), unavailable);
+  assert.equal(f.stats().encryptions, 1);
+});

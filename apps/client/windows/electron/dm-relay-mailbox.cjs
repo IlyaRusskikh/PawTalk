@@ -5,6 +5,8 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { addAbortSignal, Readable } = require('node:stream');
 const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
+const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 
 const endpoint = '/api/dm/v1/mailbox';
@@ -434,21 +436,20 @@ async function writeAttachmentBytes(request, { source, ciphertextBytes }, transf
   request.end(Buffer.of(lastByte));
 }
 
-// Trusted main-process callers choose the verified route, exact local device
-// and roster. The credential is private to this socket and lives in memory.
-async function openRelayMailbox({ origin, expected, signChallenge, signal, openTLS = openAutomaticRelayTLS, withHandshakeSend }) {
-  const selected = Object.freeze({ ...expected });
-  let target;
+function mailboxTarget(origin, selected) {
   try {
-    target = new URL(origin);
+    const target = new URL(origin);
     if (typeof origin !== 'string' || target.protocol !== 'https:' || target.username || target.password || target.pathname !== '/'
-      || target.search || target.hash || !hex(selected.fingerprint) || !claimFields.every(field => hex(selected[field]))
-      || !Number.isInteger(selected.scopes) || selected.scopes < 1 || selected.scopes > 15
-      || typeof signChallenge !== 'function' || typeof openTLS !== 'function' ||
-      (withHandshakeSend !== undefined && typeof withHandshakeSend !== 'function')) throw mailboxError('INVALID');
+        || target.search || target.hash || !hex(selected.fingerprint) || !claimFields.every(field => hex(selected[field]))) {
+      throw mailboxError('INVALID');
+    }
+    return target;
   } catch {
     throw mailboxError('INVALID');
   }
+}
+
+async function openPinnedMailboxSocket(origin, target, selected, signal, openTLS) {
   if (signal?.aborted) throw mailboxError('CLOSED');
   let socket;
   try {
@@ -457,11 +458,101 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     assertRelayTLSPin(socket, selected.fingerprint);
     if (signal?.aborted || opened.origin !== target.origin || socket.getProtocol() !== 'TLSv1.3'
       || (socket.alpnProtocol && socket.alpnProtocol !== 'http/1.1')) throw mailboxError('CLOSED');
+    return socket;
   } catch {
     socket?.destroy?.();
     throw mailboxError('CLOSED');
   }
+}
 
+async function guardedSend(run, beforeSend, withSend, requireLive) {
+  requireLive();
+  if (!withSend) {
+    if (beforeSend) await beforeSend();
+    requireLive();
+    return run();
+  }
+  // Release local read fences after handoff and before awaiting remote I/O.
+  let response;
+  let handoffOpen = true;
+  try {
+    await withSend(() => {
+      if (!handoffOpen || response) throw mailboxError('INVALID');
+      requireLive();
+      response = run();
+      response.catch(() => {});
+    });
+  } catch (error) {
+    handoffOpen = false;
+    if (response) await response.catch(() => {});
+    throw error;
+  } finally {
+    handoffOpen = false;
+  }
+  if (!response) throw mailboxError('INVALID');
+  return response;
+}
+
+// Publication uses a dedicated pinned socket and needs no mailbox credential.
+// The protected caller must supply the grant and recheck local authority at handoff.
+async function publishRelayRoster({ origin, expected, grantId, roster, signPublication, withSend, signal,
+  openTLS = openAutomaticRelayTLS, clock = Date.now }) {
+  const selected = Object.freeze({ ...expected });
+  const target = mailboxTarget(origin, selected);
+  const proof = rosterPublicationWire(roster);
+  if (!proof || proof.approval.writerDevice !== selected.deviceId || !validRelayPublicationGrant(grantId) ||
+      typeof signPublication !== 'function' || typeof withSend !== 'function' || typeof openTLS !== 'function' ||
+      typeof clock !== 'function' || (signal !== undefined && !(signal instanceof AbortSignal))) throw mailboxError('INVALID');
+
+  const timeout = AbortSignal.timeout(requestTimeoutMs);
+  const operation = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  function requireLive() {
+    if (operation.aborted) throw mailboxError('CLOSED');
+    const now = clock();
+    if (!timestamp(now) || now >= proof.record.expiresAtMs) throw mailboxError('DENIED');
+  }
+  requireLive();
+  const socket = await openPinnedMailboxSocket(origin, target, selected, operation, openTLS);
+  const agent = new MailboxAgent(socket);
+  // Own any socket error that occurs before Node HTTP attaches its listener.
+  socket.on('error', () => socket.destroy());
+  try {
+    const signature = await signPublication({ socket, expected: selected, grantId, roster: proof, signal: operation });
+    if (!base64url(signature, 64)) throw mailboxError('DENIED');
+    const body = Buffer.from(JSON.stringify({ op: 'publishRoster', grantId, roster: proof, signature }));
+    if (body.length > maxRosterProofBytes + 512) throw mailboxError('INVALID');
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
+    const reply = await guardedSend(() => new Promise((resolve, reject) => {
+      const request = https.request(new URL(endpoint, target), {
+        method: 'POST', agent, headers, maxHeaderSize: 8192, signal: operation,
+      }, response => readMailboxResponse(response, socket, maxControlBytes, resolve, reject, true));
+      request.once('socket', actual => {
+        if (actual !== socket) request.destroy(mailboxError('CLOSED'));
+      });
+      request.once('upgrade', () => reject(mailboxError('PROTOCOL')));
+      request.once('error', error => reject(mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED')));
+      request.end(body);
+    }), undefined, withSend, requireLive);
+    requireLive();
+    if (isShape(reply, ['decision']) && reply.decision === 'quarantined') return Object.freeze(reply);
+    if (!isShape(reply, ['decision', 'rosterHead']) || !['accepted', 'unchanged'].includes(reply.decision) ||
+        reply.rosterHead !== selected.rosterHead) throw mailboxError('PROTOCOL');
+    return Object.freeze(reply);
+  } finally {
+    agent.destroy();
+    socket.destroy();
+  }
+}
+
+// Trusted main-process callers choose the verified route, exact local device
+// and roster. The credential is private to this socket and lives in memory.
+async function openRelayMailbox({ origin, expected, signChallenge, signal, openTLS = openAutomaticRelayTLS, withHandshakeSend }) {
+  const selected = Object.freeze({ ...expected });
+  const target = mailboxTarget(origin, selected);
+  if (!Number.isInteger(selected.scopes) || selected.scopes < 1 || selected.scopes > 15
+      || typeof signChallenge !== 'function' || typeof openTLS !== 'function'
+      || (withHandshakeSend !== undefined && typeof withHandshakeSend !== 'function')) throw mailboxError('INVALID');
+  const socket = await openPinnedMailboxSocket(origin, target, selected, signal, openTLS);
   const agent = new MailboxAgent(socket);
   const lifetime = new AbortController();
   const url = new URL(endpoint, target);
@@ -635,34 +726,6 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const payload = build();
       return operationSignal => exchange(payload, parse, maxBytes, true, operationSignal);
     }, ...guard);
-  }
-
-  async function guardedSend(run, beforeSend, withSend, requireLive) {
-    requireLive();
-    if (!withSend) {
-      if (beforeSend) await beforeSend();
-      requireLive();
-      return run();
-    }
-    // Release local read fences after handoff and before awaiting remote I/O.
-    let response;
-    let handoffOpen = true;
-    try {
-      await withSend(() => {
-        if (!handoffOpen || response) throw mailboxError('INVALID');
-        requireLive();
-        response = run();
-        response.catch(() => {});
-      });
-    } catch (error) {
-      handoffOpen = false;
-      if (response) await response.catch(() => {});
-      throw error;
-    } finally {
-      handoffOpen = false;
-    }
-    if (!response) throw mailboxError('INVALID');
-    return response;
   }
 
   function queueOperation(prepare, beforeSend, operationSignal, withSend) {
@@ -1037,5 +1100,5 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   return mailbox;
 }
 
-module.exports = { openRelayMailbox, requireDirectMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute,
+module.exports = { openRelayMailbox, publishRelayRoster, requireDirectMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute,
   readAuthenticatedFriendResolutionRoute };

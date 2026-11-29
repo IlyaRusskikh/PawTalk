@@ -19,6 +19,8 @@ const { HostCheck } = require('./host-check.cjs');
 const { HostError, hostResult } = require('./host-errors.cjs');
 const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
+const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
+const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
@@ -218,16 +220,45 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
+  const relayDevice = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
+  let relayPromptForeground;
+  function captureCurrentDocument(event) {
+    const verifyAccess = access.capture();
+    return () => { authorized(event); verifyAccess(); };
+  }
+  registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
+    withSelectionAccess: work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work),
+    async confirmChoice({ operation, peerProfileId, route }) {
+      relayPromptForeground = foregroundRevision;
+      const remove = operation === 'revoke';
+      const action = remove ? t('Отозвать выбор Relay') : t('Выбрать Relay');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
+        detail: [t('ID профиля') + ' ' + peerProfileId, t('Адрес Relay') + ' ' + route.origin,
+          t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
+          t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      // Native confirmation may blur the parent. Its fresh foreground is
+      // checked when the protected lease is reacquired, as with Save As.
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onChanged(status) {
+      void history.resumeOutbox();
+      if (relayPromptForeground === foregroundRevision || !mayRead()) return;
+      // A blur clears the renderer's preview, so report only generic success.
+      void dialog.showMessageBox(win, { type: 'info',
+        message: t(status === 'selected' ? 'Выбор Relay сохранён.' : 'Выбор Relay отозван.') }).catch(() => {});
+    },
+  });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
     captureAttachmentDocument(event) {
       // System access tracks lock/suspend and document replacement, while
       // ordinary modal blur retires only the history foreground lease.
-      const verifyAccess = access.capture();
+      const verifyDocument = captureCurrentDocument(event);
       const originalForeground = foregroundRevision;
       const confirm = () => {
         try {
-          authorized(event);
-          verifyAccess();
+          verifyDocument();
           return true;
         } catch {
           return false;

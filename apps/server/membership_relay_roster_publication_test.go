@@ -3,11 +3,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -127,4 +134,90 @@ func TestRelayRosterPublicationAuthorizesBeforeSessionOnExactTLSConnection(t *te
 	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, claim), http.StatusForbidden, nil)
 	fixture.now = fixture.now.Add(30 * time.Minute)
 	post(peer, publication, http.StatusForbidden, noReply)
+}
+
+func TestRelayRosterPublicationFromProtectedNodeIdentity(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is required for the cross-runtime protected roster publication fixture")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	consent, _, host, fixture := newDirectConsentPublisherFixture(t)
+	gate := consent.gate
+	publisher := &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{
+		maxWindow: 5 * time.Minute, maxStoredProfiles: 4,
+	}}
+	handler := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate, rosterPublisher: publisher}, 4)
+	server, certificate := newRelayAttachmentHTTPTestServer(t, handler)
+	certDER := certificate.Certificate[0]
+	pin := sha256.Sum256(certDER)
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		t.Fatal(err)
+	}
+	defer clear(secret)
+	const grantID = "protected-node-roster-grant"
+	input := map[string]any{"directory": t.TempDir(), "fixtureKey": secret, "nowMs": fixture.now.UnixMilli(),
+		"origin": server.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})),
+		"grantId": grantID}
+	run := func(mode string) []byte {
+		t.Helper()
+		input["mode"] = mode
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(body)
+		command := exec.CommandContext(ctx, node, filepath.Join("..", "client", "windows", "tests", "dm-relay-roster-publication-client.cjs"))
+		hideWindow(command)
+		command.Stdin = bytes.NewReader(body)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Node roster publication %s: %v\n%s", mode, err, output)
+		}
+		return output
+	}
+	var enrolled struct {
+		ProfileID  string `json:"profileId"`
+		DeviceID   string `json:"deviceId"`
+		RosterHead string `json:"rosterHead"`
+	}
+	if err := json.Unmarshal(run("enroll"), &enrolled); err != nil || !validHexID(enrolled.ProfileID, 64) ||
+		!validHexID(enrolled.DeviceID, 64) || !validHexID(enrolled.RosterHead, 64) {
+		t.Fatalf("Node enrollment did not return the three public identifiers: %v", err)
+	}
+	input["expected"] = map[string]string{"relayId": fixture.scope.RelayID, "generationId": fixture.scope.GenerationID,
+		"fingerprint": hex.EncodeToString(pin[:]), "profileId": enrolled.ProfileID, "deviceId": enrolled.DeviceID,
+		"rosterHead": enrolled.RosterHead}
+	assertPublication := func(mode string) {
+		t.Helper()
+		if output := run(mode); !bytes.Equal(output, []byte("PASS "+mode+" Relay roster through protected Node publication")) {
+			t.Fatalf("unexpected Node publication result: %s", output)
+		}
+	}
+	assertPublication("denied")
+	if host.transitions != 0 {
+		t.Fatal("publication without a grant changed Manager authority")
+	}
+	if _, err := gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, fixture.now, testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4}),
+			relaypolicy.GrantRequest{ID: grantID, ProfileID: enrolled.ProfileID, Source: relaypolicy.OperatorGrant,
+				ExpiresAt: fixture.now.Add(30 * time.Minute)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertPublication("fence-denied")
+	if host.transitions != 2 {
+		t.Fatal("publication reached Manager after the local grant fence denied handoff")
+	}
+	assertPublication("accepted")
+	assertPublication("unchanged")
+	if host.transitions != 4 {
+		t.Fatalf("expected one grant commit and one roster commit; got %d Manager transitions", host.transitions)
+	}
+	stored, err := loadRelayRoster(ctx, fixture.store.db, fixture.scope, enrolled.ProfileID)
+	if err != nil || stored.head != enrolled.RosterHead || stored.quarantined || stored.proof.Approval.WriterDevice != enrolled.DeviceID {
+		t.Fatalf("published Node roster did not match stored signed authority: %v", err)
+	}
 }

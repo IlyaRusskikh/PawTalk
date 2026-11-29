@@ -73,6 +73,7 @@ client.then(async window => {
     await other.loadURL(renderer);
     for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
       'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard',
+      'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
       'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
@@ -142,6 +143,9 @@ client.then(async window => {
   assert.equal(copiedCard, undefined, 'previewing does not modify the clipboard');
   assert.deepEqual(await run(`window.desktop.inspectFriendsContactCard(${JSON.stringify(shown.text)})`),
     { status: 'verified-card', profileId: created.profileId });
+  assert.deepEqual(await run(`window.desktop.previewFriendsRelayChoices(${JSON.stringify(shown.text)})`), { status: 'none' });
+  assert.deepEqual(await run("window.desktop.previewFriendsRelayChoices('https://relay.pawtalk.net')"), { status: 'invalid-card' });
+  assert.deepEqual(await run(`window.desktop.applyFriendsRelayChoice('${'f'.repeat(32)}')`), { status: 'unavailable' });
   const copyShown = `window.desktop.copyShownFriendsContactCard('${created.profileId}',${JSON.stringify(shown.text)})`;
   assert.equal(await run(copyShown), undefined);
   assert.equal(copiedCard, shown.text, 'the clipboard receives the exact shown identity-only card');

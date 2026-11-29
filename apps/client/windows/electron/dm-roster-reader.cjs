@@ -153,6 +153,18 @@ function snapshotV2Proof(pinnedRoot, proof) {
   });
 }
 
+// Go's fixed-size publication record uses empty strings for the first
+// authority and predecessor references. Both spellings sign the same frame.
+function rosterPublicationWire(proof) {
+  const snapshot = snapshotV2Proof(proof?.root, proof);
+  if (!snapshot || !verifiedV2Proof(snapshot.root, snapshot)) return null;
+  const { approval, record } = snapshot;
+  return Object.freeze({ ...snapshot,
+    approval: Object.freeze({ ...approval, afterDigest: approval.afterDigest ?? '', formerAuthority: approval.formerAuthority ?? '' }),
+    record: Object.freeze({ ...record, predecessor: record.predecessor ?? '' }),
+  });
+}
+
 function observation(candidate, previous, result) {
   if (result.decision !== 'accepted' && result.decision !== 'unchanged') return { decision: result.decision };
   // v1 IDs remain available for inspection; only v2 binds device keys.
@@ -298,4 +310,4 @@ class DMRosterReader {
   }
 }
 
-module.exports = { DMRosterReader, readSignedRosterDevice };
+module.exports = { DMRosterReader, readSignedRosterDevice, rosterPublicationWire };

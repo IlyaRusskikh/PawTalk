@@ -19,9 +19,7 @@ function serializeContactCard(card) {
   return prefix + bytes.toString('base64url');
 }
 
-// Preview authentication of the card payload only. This introduces no local
-// contact pin, fetches no relay, and returns just the public ID for comparison.
-function inspectContactCard(text, nowMs, ownProfileId) {
+function readVerifiedContactCard(text, nowMs, ownProfileId) {
   const invalid = { status: 'invalid-card' };
   if (typeof text !== 'string' || text.length > maxTextLength + 32) return invalid;
   const value = text.trim();
@@ -42,11 +40,18 @@ function inspectContactCard(text, nowMs, ownProfileId) {
     if (serializeContactCard(card) !== value) return invalid;
     if (ownProfileId !== undefined && (card.purpose !== 'identity-only' || card.routes.length !== 0 || text !== value)) return invalid;
     return result.status === 'verified-card'
-      ? { status: 'verified-card', profileId: result.identity.profileId }
+      ? { status: 'verified-card', identity: result.identity, expiresAtMs: card.expiresAtMs }
       : { status: 'card-expired' };
   } catch {
     return invalid;
   }
 }
 
-module.exports = { contactCardLifetimeMs, inspectContactCard, serializeContactCard };
+// This introduces no local contact pin, fetches no relay, and returns just
+// the public ID for comparison. Route choice uses a separate trusted action.
+function inspectContactCard(text, nowMs, ownProfileId) {
+  const result = readVerifiedContactCard(text, nowMs, ownProfileId);
+  return result.status === 'verified-card' ? { status: result.status, profileId: result.identity.profileId } : result;
+}
+
+module.exports = { contactCardLifetimeMs, inspectContactCard, readVerifiedContactCard, serializeContactCard };

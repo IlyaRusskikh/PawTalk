@@ -90,29 +90,7 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
     if (requireCurrent(scope) !== true) throw invalid();
   }
 
-  async function checkedObject(tx, scope, event) {
-    check(scope);
-    const definition = await resolveObject({ tx, profileId, peerId: scope.peerId, objectId: scope.objectId, itemId: event?.itemId });
-    check(scope);
-    if (!sameScope(scope, definition?.scope) || (definition.kind !== 'poll' && definition.kind !== 'checklist') ||
-        (event && !event.type.startsWith(`${definition.kind}.`))) throw invalid();
-    if (definition.kind === 'poll') {
-      if (!Array.isArray(definition.options) || !definition.options.every(option => typeof option === 'string') ||
-          typeof definition.closeDeviceRef !== 'string' ||
-          (event?.type === 'poll.create' && (JSON.stringify(event.options) !== JSON.stringify(definition.options) ||
-            event.closeDeviceRef !== definition.closeDeviceRef)) ||
-          (event?.type === 'poll.close' && event.deviceRef !== definition.closeDeviceRef) ||
-          (event?.type === 'poll.vote' && event.choiceId !== null && !definition.options.includes(event.choiceId))) throw invalid();
-      return digest(JSON.stringify({ kind: definition.kind, options: definition.options, closeDeviceRef: definition.closeDeviceRef }));
-    }
-    if (!Array.isArray(definition.items) || definition.items.some(item => typeof item?.itemId !== 'string' ||
-        typeof item?.text !== 'string')) throw invalid();
-    const items = definition.items.map(({ itemId, text }) => ({ itemId, text }));
-    if (event?.type === 'checklist.create' && JSON.stringify(event.items) !== JSON.stringify(items)) throw invalid();
-    if (event?.itemId && event.type !== 'checklist.add' && !items.some(item => item.itemId === event.itemId) &&
-        (!isId(definition.itemBirthEventId) || !event.parents.includes(definition.itemBirthEventId))) throw invalid();
-    return digest(JSON.stringify({ kind: definition.kind, items }));
-  }
+  const checkedObject = (tx, scope, event) => checkDMInteractiveObject({ tx, scope, event, resolveObject, check });
 
   async function state(tx, scope, definitionDigest) {
     const previous = await getRecord(tx, admissionNamespace, objectKey(scope), maxAdmissionBytes);
@@ -206,4 +184,37 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
   return Object.freeze({ stage, retry, read });
 }
 
-module.exports = { createDMInteractiveReceiver };
+// The receiver and outbox check the same protected root and item definition.
+async function checkDMInteractiveObject({ tx, scope, event, resolveObject, check }) {
+  check(scope);
+  const { profileId, peerId, objectId } = scope;
+  const definition = await resolveObject({ tx, profileId, peerId, objectId, itemId: event?.itemId });
+  check(scope);
+  if (!sameScope(scope, definition?.scope) || (definition.kind !== 'poll' && definition.kind !== 'checklist') ||
+      (event && !event.type.startsWith(`${definition.kind}.`))) throw invalid();
+  if (definition.kind === 'poll') {
+    if (!Array.isArray(definition.options) || !definition.options.every(option => typeof option === 'string') ||
+        typeof definition.closeDeviceRef !== 'string' ||
+        (event?.type === 'poll.create' && (JSON.stringify(event.options) !== JSON.stringify(definition.options) ||
+          event.closeDeviceRef !== definition.closeDeviceRef)) ||
+        (event?.type === 'poll.close' && event.deviceRef !== definition.closeDeviceRef) ||
+        (event?.type === 'poll.vote' && event.choiceId !== null && !definition.options.includes(event.choiceId))) throw invalid();
+    return digest(JSON.stringify({ kind: definition.kind, options: definition.options, closeDeviceRef: definition.closeDeviceRef }));
+  }
+  if (!Array.isArray(definition.items) || definition.items.some(item => typeof item?.itemId !== 'string' ||
+      typeof item?.text !== 'string')) throw invalid();
+  const items = definition.items.map(({ itemId, text }) => ({ itemId, text }));
+  if (event?.type === 'checklist.create' && JSON.stringify(event.items) !== JSON.stringify(items)) throw invalid();
+  if (event?.itemId && event.type !== 'checklist.add' && !items.some(item => item.itemId === event.itemId) &&
+      (!isId(definition.itemBirthEventId) || !event.parents.includes(definition.itemBirthEventId))) throw invalid();
+  return digest(JSON.stringify({ kind: definition.kind, items }));
+}
+
+async function hasDMInteractiveWriterFork(tx, scope, definitionDigest) {
+  const saved = await getRecord(tx, admissionNamespace, objectKey(scope), maxStateBytes);
+  if (saved === null) return false;
+  if (!sameScope(scope, saved.scope) || saved.definitionDigest !== definitionDigest || ![0, 1].includes(saved.fault)) throw invalid();
+  return saved.fault === 1;
+}
+
+module.exports = { createDMInteractiveReceiver, checkDMInteractiveObject, hasDMInteractiveWriterFork };

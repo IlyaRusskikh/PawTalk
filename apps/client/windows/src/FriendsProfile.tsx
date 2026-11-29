@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } f
 import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
-import { FriendsContactCardVerifier, FriendsOwnContactCard } from './FriendsContactCardDialog';
+import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
@@ -38,12 +38,14 @@ type FriendsProfileAccess = {
   showContactCard?: NonNullable<NonNullable<Window['desktop']>['showFriendsContactCard']>;
   copyShownContactCard?: NonNullable<NonNullable<Window['desktop']>['copyShownFriendsContactCard']>;
   inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
+  relayChoices?: FriendsRelayChoiceAccess;
   onPrivacyClear?(callback: () => void): () => void;
 };
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     showFriendsContactCard, copyShownFriendsContactCard,
+    previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
@@ -62,6 +64,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
+      relayChoices: previewFriendsRelayChoices && previewFriendsRelayRevocation && applyFriendsRelayChoice
+        ? { preview: previewFriendsRelayChoices, revoke: previewFriendsRelayRevocation, apply: applyFriendsRelayChoice } : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
@@ -91,7 +95,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear,
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear, relayChoices,
   history, directory, blocked, page, headingRef, onCreated, onOpenFriends, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -297,7 +301,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           }}>
             {t('Проверить карточку контакта')}
           </Button>
-          {inspectingContactCard && <FriendsContactCardVerifier inspect={inspectContactCard} onClear={onPrivacyClear} onClose={() => {
+          {inspectingContactCard && <FriendsContactCardVerifier inspect={inspectContactCard} relayChoices={relayChoices} onClear={onPrivacyClear} onClose={() => {
             restoreInspectFocus.current = true;
             setInspectingContactCard(false);
           }}/>}
@@ -320,7 +324,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
       </>}
     </div>
     {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&
-      <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} onClear={onPrivacyClear}/>}
+      <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} relayChoices={relayChoices} onClear={onPrivacyClear}/>}
     {state.status === 'ready' && page !== 'friends' && railSearchHost && history?.search &&
       <FriendsRailHistorySearch key={state.profileId + ':' + page} host={railSearchHost} search={history.search} onClear={history.onClear}/>}
     {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}

@@ -5,14 +5,25 @@ import { Button } from './ui/Button';
 
 const cardTextLimit = 'pawtalk-friends:v1:'.length + Math.ceil(8192 * 4 / 3) + 32;
 
-export function FriendsContactCardVerifier({ inspect, onClear, onClose }: {
+export type FriendsRelayChoiceAccess = {
+  preview(text: string): Promise<FriendsRelayChoicePreview>;
+  revoke(peerId: string): Promise<FriendsRelayChoicePreview>;
+  apply(token: string): Promise<FriendsRelayChoiceResult>;
+};
+
+export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onClose }: {
   inspect(text: string): Promise<FriendsContactCardPreview>;
+  relayChoices?: FriendsRelayChoiceAccess;
   onClear?(callback: () => void): () => void;
   onClose?(): void;
 }) {
   const [text, setText] = useState('');
   const [checking, setChecking] = useState(false);
+  const [relayBusy, setRelayBusy] = useState(false);
   const [preview, setPreview] = useState<FriendsContactCardPreview | { status: 'unavailable' | 'too-long' }>();
+  const [relayPeerId, setRelayPeerId] = useState('');
+  const [relayPreview, setRelayPreview] = useState<{ action: 'select' | 'revoke'; result: FriendsRelayChoicePreview }>();
+  const [relayResult, setRelayResult] = useState<FriendsRelayChoiceResult>();
   const generation = useRef(0);
   const pending = useRef(false);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -23,8 +34,12 @@ export function FriendsContactCardVerifier({ inspect, onClear, onClose }: {
       generation.current++;
       pending.current = false;
       setChecking(false);
+      setRelayBusy(false);
       setText('');
       setPreview(undefined);
+      setRelayPeerId('');
+      setRelayPreview(undefined);
+      setRelayResult(undefined);
     }
     function visibilityChanged() {
       if (document.hidden) clear();
@@ -52,11 +67,20 @@ export function FriendsContactCardVerifier({ inspect, onClear, onClose }: {
     pending.current = true;
     setChecking(true);
     setPreview(undefined);
+    setRelayPreview(undefined);
+    setRelayResult(undefined);
     try {
       const result = await inspect(text);
       if (!isCurrent()) return;
       setPreview(result);
-      if (result.status === 'verified-card') setText('');
+      if (result.status === 'verified-card') {
+        setText('');
+        setRelayPeerId(result.profileId);
+        if (relayChoices) {
+          const routes = await relayChoices.preview(text).catch(() => ({ status: 'unavailable' as const }));
+          if (isCurrent()) setRelayPreview({ action: 'select', result: routes });
+        }
+      }
     } catch {
       if (isCurrent()) setPreview({ status: 'unavailable' });
     } finally {
@@ -67,11 +91,40 @@ export function FriendsContactCardVerifier({ inspect, onClear, onClose }: {
     }
   }
 
+  async function relayAction(action: 'revoke' | 'apply', value: string) {
+    if (!relayChoices || pending.current || document.hidden || !document.hasFocus()) return;
+    const current = generation.current;
+    const isCurrent = () => generation.current === current && !document.hidden && document.hasFocus();
+    pending.current = true;
+    setChecking(true);
+    setRelayBusy(true);
+    setRelayPreview(undefined);
+    setRelayResult(undefined);
+    try {
+      if (action === 'revoke') {
+        const result = await relayChoices.revoke(value);
+        if (isCurrent()) setRelayPreview({ action, result });
+      } else {
+        const result = await relayChoices.apply(value);
+        if (isCurrent()) setRelayResult(result);
+      }
+    } catch {
+      if (isCurrent()) setRelayResult({ status: 'unavailable' });
+    } finally {
+      if (generation.current === current) {
+        pending.current = false;
+        setChecking(false);
+        setRelayBusy(false);
+      }
+    }
+  }
+
   const error = preview?.status === 'invalid-card' ? t('Карточка контакта недействительна.') :
     preview?.status === 'card-expired' ? t('Срок действия карточки контакта истёк. Попросите новую карточку.') :
     preview?.status === 'too-long' ? t('Карточка контакта слишком длинная.') :
     preview?.status === 'unavailable' ? t('Не удалось проверить карточку контакта. Попробуйте ещё раз.') : undefined;
 
+  const candidates = relayPreview?.result.status === 'ready' ? relayPreview.result.choices : [];
   const verifyButton = <Button variant="primary" type="submit" disabled={checking || !text.trim()}>{t('Проверить')}</Button>;
   const form = <form className="friends-contact-card-verification" onSubmit={submit}>
     <div className="form-fields">
@@ -84,9 +137,11 @@ export function FriendsContactCardVerifier({ inspect, onClear, onClose }: {
             // Never submit a truncated prefix of an oversized card.
             setText(tooLong ? '' : value);
             setPreview(tooLong ? { status: 'too-long' } : undefined);
+            setRelayPreview(undefined);
+            setRelayResult(undefined);
           }}/>
       </label>
-      {checking && <p role="status">{t('Проверяем подпись карточки…')}</p>}
+      {checking && !relayBusy && <p role="status">{t('Проверяем подпись карточки…')}</p>}
       {preview?.status === 'verified-card' && <>
         <p role="status">{t('Подпись карточки действительна. Сверьте ID профиля с владельцем по другому каналу связи.')}</p>
         <p>{t('Для отправки запроса в друзья нужен отдельный код приглашения.')}</p>
@@ -94,7 +149,41 @@ export function FriendsContactCardVerifier({ inspect, onClear, onClose }: {
           <input readOnly value={preview.profileId} onFocus={event => event.currentTarget.select()}/>
         </label>
       </>}
+      {relayPreview && candidates.length > 0 && <fieldset>
+        <legend>{relayPreview.action === 'revoke' ? t('Выбранный Relay') : t('Маршруты Relay из карточки')}</legend>
+        {candidates.map(({ token, route }) => <details key={token} open={candidates.length === 1 ? true : undefined}>
+          <summary>{route.origin}</summary>
+          <div className="form-fields">
+            <label>{t('ID Relay')}<input readOnly value={route.relayId}/></label>
+            <label>{t('Поколение Relay')}<input readOnly value={route.generationId}/></label>
+            <label>{t('Отпечаток TLS')}<input readOnly value={route.tlsFingerprint}/></label>
+            <Button type="button" disabled={checking} onClick={() => void relayAction('apply', token)}>
+              {relayPreview.action === 'revoke' ? t('Отозвать выбор Relay') : t('Выбрать Relay')}
+            </Button>
+          </div>
+        </details>)}
+      </fieldset>}
+      {relayPreview?.action === 'revoke' && relayPreview.result.status === 'none' &&
+        <p role="status">{t('Для этого контакта Relay не выбран.')}</p>}
+      {relayResult?.status === 'selected' && <p role="status">{t('Выбор Relay сохранён.')}</p>}
+      {relayResult?.status === 'revoked' && <p role="status">{t('Выбор Relay отозван.')}</p>}
+      {(relayResult?.status === 'unavailable' || relayPreview?.result.status === 'unavailable') &&
+        <p className="text-error" role="alert">{t('Не удалось открыть или изменить выбор Relay.')}</p>}
       {!modal && verifyButton}
+      {relayChoices && <details>
+        <summary>{t('Управление выбранным Relay')}</summary>
+        <div className="form-fields">
+          <label>{t('ID профиля контакта')}
+            <input autoComplete="off" spellCheck={false} readOnly={checking} maxLength={64} value={relayPeerId} onChange={event => {
+              setRelayPeerId(event.target.value);
+              setRelayPreview(undefined);
+              setRelayResult(undefined);
+            }}/>
+          </label>
+          <Button type="button" disabled={checking || !/^[a-f0-9]{64}$/.test(relayPeerId)}
+            onClick={() => void relayAction('revoke', relayPeerId)}>{t('Показать выбранный Relay')}</Button>
+        </div>
+      </details>}
     </div>
     {onClose && <div className="modal-actions">
       <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>

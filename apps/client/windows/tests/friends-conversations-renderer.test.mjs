@@ -2360,6 +2360,9 @@ async function runNavigationBadges() {
   const systemAccessReads = [];
   const systemAccessListeners = new Set();
   const cardChecks = [];
+  const relayChoices = [];
+  const relayRevocations = [];
+  const relayApplies = [];
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -2379,6 +2382,9 @@ async function runNavigationBadges() {
     listFriendsContacts: async () => ({ status:'ready', rows:[], nextCursor:null }),
     listFriendsRequests: async () => ({ status:'ready', rows:[], nextCursor:null }),
     inspectFriendsContactCard: (...args) => deferred(cardChecks, args),
+    previewFriendsRelayChoices: (...args) => deferred(relayChoices, args),
+    previewFriendsRelayRevocation: (...args) => deferred(relayRevocations, args),
+    applyFriendsRelayChoice: (...args) => deferred(relayApplies, args),
     resumeFriendsConversation: async () => ({ status:'none' }),
     capabilities: async () => ({ native:false }),
     configureKeys: async () => ({ failed:[] }),
@@ -2555,6 +2561,7 @@ async function runNavigationBadges() {
     await delay(25);
     check(!shown('Подпись карточки действительна') && !profile()?.querySelector('input[readonly]'),
       'A revoked check showed a late verified result');
+    check(relayChoices.length === 0 && relayApplies.length === 0, 'Revoked card inspected or applied a Relay');
     enterCard('fixture retry contact card');
     await click('Проверить');
     (await request(cardChecks, 1, ['fixture retry contact card'])).resolve({ status:'invalid-card' });
@@ -2566,6 +2573,24 @@ async function runNavigationBadges() {
       'Verified card did not display the authenticated ID and clear the input');
     check(shown('Для отправки запроса в друзья нужен отдельный код приглашения.'),
       'Authenticated contact card did not explain the independent request code');
+    const route = { origin:'https://relay.pawtalk.net', relayId:'1'.repeat(64), generationId:'2'.repeat(64), tlsFingerprint:'3'.repeat(64) };
+    (await request(relayChoices, 0, ['fixture valid contact card'])).resolve({ status:'ready', peerProfileId:secondPeer,
+      choices:[{ token:'4'.repeat(32), route }] });
+    await until(() => shown(route.origin) && button('Выбрать Relay'), 'Verified route choice did not show the proposed host');
+    const candidateInputs = [...profile().querySelector('fieldset').querySelectorAll('input')].map(input => input.value);
+    check(candidateInputs.join(' ') === [route.relayId, route.generationId, route.tlsFingerprint].join(' '),
+      'The proposed Relay details are incomplete');
+    check(relayApplies.length === 0, 'Verified card selected a route without an explicit action');
+    await click('Выбрать Relay');
+    (await request(relayApplies, 0, ['4'.repeat(32)])).resolve({ status:'selected' });
+    await until(() => shown('Выбор Relay сохранён.'), 'Verified route choice did not show the result');
+    [...profile().querySelectorAll('summary')].find(control => control.textContent === 'Управление выбранным Relay').click();
+    await click('Показать выбранный Relay');
+    (await request(relayRevocations, 0, [secondPeer])).resolve({ status:'ready', peerProfileId:secondPeer,
+      choices:[{ token:'5'.repeat(32), route }] });
+    await click('Отозвать выбор Relay');
+    (await request(relayApplies, 1, ['5'.repeat(32)])).resolve({ status:'revoked' });
+    await until(() => shown('Выбор Relay отозван.'), 'Route revocation did not show its result');
     publishSystemAccess('locked');
     await until(() => !addContactTab() && !cardField.isConnected && !shown(secondPeer), 'Windows lock retained the Add contact page');
     publishSystemAccess('available');

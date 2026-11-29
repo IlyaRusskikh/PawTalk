@@ -96,8 +96,9 @@ class FriendsRelaySelections {
 
   #change(input, route) {
     const scope = scopeFor(this.#localProfileId, input);
-    const { expectedRevision, requireCurrent } = input;
-    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || typeof requireCurrent !== 'function') {
+    const { expectedRevision, requireCurrent, authorizeInTransaction } = input;
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || typeof requireCurrent !== 'function' ||
+        (authorizeInTransaction !== undefined && typeof authorizeInTransaction !== 'function')) {
       throw new Error('Invalid Relay selection change');
     }
     const requireLive = () => {
@@ -105,6 +106,7 @@ class FriendsRelaySelections {
     };
     return withSelectionGate(scope, () => this.#storage.transaction(async tx => {
       requireLive();
+      if (authorizeInTransaction && await authorizeInTransaction(tx) !== true) throw new SelectionRevoked();
       const current = await readSelection(tx, scope);
       requireLive();
       if (expectedRevision !== current.revision) return { status: 'conflict' };
