@@ -50,6 +50,7 @@ type relayDeviceSubmission struct {
 	ExpiresAt                      time.Time
 	Ciphertext                     []byte
 	AttachmentIDs                  [][32]byte
+	RouteRevision                  int64 // Zero when an ordinary legacy request omits its expected route revision.
 }
 
 func directRouteRosterDeadline(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
@@ -106,6 +107,10 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 	if binding == [32]byte{} || mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || mailbox.maxTTL <= 0 {
 		return 0, errRelayDirectRouteDenied
 	}
+	if input.RouteRevision < 0 || input.RouteRevision > relayHostSafeInteger ||
+		(input.RouteRevision != 0 && len(input.AttachmentIDs) > 0) {
+		return 0, errRelayDirectRouteDenied
+	}
 	if len(input.AttachmentIDs) > 0 && !mailbox.attachmentStorageReady() {
 		return 0, relaypolicy.ErrAttachmentUnavailable
 	}
@@ -139,7 +144,7 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if err != nil {
 			return err
 		}
-		if session.GrantID != route.SenderGrantID {
+		if session.GrantID != route.SenderGrantID || (input.RouteRevision != 0 && route.Revision != input.RouteRevision) {
 			return errRelayDirectRouteDenied
 		}
 		envelope = relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: address,

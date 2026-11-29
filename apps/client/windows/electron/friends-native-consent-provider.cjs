@@ -19,6 +19,12 @@ function sameRoute(left, right) {
     left.origin === right.origin && left.tlsFingerprint === right.tlsFingerprint;
 }
 
+function sameAuthority(expected, actual) {
+  const fields = Object.keys(actual);
+  return expected !== null && typeof expected === 'object' && Reflect.ownKeys(expected).length === fields.length &&
+    fields.every(field => Object.hasOwn(expected, field) && expected[field] === actual[field]);
+}
+
 function mailboxMatches(mailbox, local, route) {
   try {
     return mailbox.supportsDirectConsentIssue &&
@@ -37,9 +43,10 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity });
   const sessionPools = new WeakMap();
 
-  async function authorize({ context, binding, storage, signal, requireCurrent }) {
+  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }) {
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
-    if (!isRevision(selectionRevision) || localProfileId === peerProfileId) return null;
+    if (!isRevision(selectionRevision) || localProfileId === peerProfileId || typeof localOnly !== 'boolean' ||
+        (localOnly && expectedAuthority === undefined)) return null;
     let observedAt = 0;
     function readTime() {
       const time = now();
@@ -76,6 +83,9 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     const [localScope, peerScope] = [localInput, peerInput].map((input, index) => ({ ...input, proof: proofs[index] }));
     const [localRoster, peerRoster] = await Promise.all([localScope, peerScope].map(input => rosters.readCurrentDevice({ ...input, nowMs: at })));
     if (!localRoster || !peerRoster || localRoster.deviceKey !== local.deviceKey || !live()) return null;
+    const authority = Object.freeze({ grantId: grant.grantId, grantRevision: admission.admission.revision,
+      localRosterHead: localRoster.rosterHead, peerRosterHead: peerRoster.rosterHead });
+    if (expectedAuthority !== undefined && !sameAuthority(expectedAuthority, authority)) return null;
     const expiresAtMs = Math.min(admission.admission.result.expiresAtMs, localRoster.expiresAtMs,
       peerRoster.expiresAtMs, context.expiresAtMs);
     function current() {
@@ -115,6 +125,10 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     }
 
     if (!current()) return null;
+    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent };
+    // An offline stage receives only the guarded local authority. The
+    // authenticated positive Relay observation belongs to its caller.
+    if (localOnly) return withCurrent(() => Object.freeze(scoped));
     let pool = sessionPools.get(signal);
     if (!pool) {
       pool = new Map();
@@ -150,7 +164,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       }
       pool.set(key, mailbox);
     }
-    return current() ? Object.freeze({ mailbox, binding, expiresAtMs, requireCurrent: current, withCurrent }) : null;
+    return current() ? Object.freeze({ ...scoped, mailbox }) : null;
   }
 
   async function revoke({ context, storage, signal, requireCurrent }) {

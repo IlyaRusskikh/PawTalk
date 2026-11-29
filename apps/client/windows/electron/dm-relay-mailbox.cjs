@@ -854,6 +854,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     async submit(input, guard) {
       if (input != null && Object.hasOwn(input, 'attachmentIds')) throw mailboxError('INVALID');
       const envelope = outgoingEnvelope(input);
+      if (Object.hasOwn(input, 'routeRevision')) {
+        const { routeRevision } = input;
+        if (!timestamp(routeRevision)) throw mailboxError('INVALID');
+        envelope.routeRevision = routeRevision;
+      }
       return serial(() => ({ op: 'submit', ...envelope }), sequenceFrom, undefined, ...sendGuard(guard));
     },
     async reserveAttachment(input, guard) {

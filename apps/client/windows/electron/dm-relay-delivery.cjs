@@ -15,7 +15,8 @@ class OutgoingAlreadyDelivered extends Error {}
 
 // Main obtains a current route lease first. The protected store owns the
 // relationship check, including at the synchronous HTTPS handoff.
-async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, signal, now = Date.now }) {
+async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, checkRouteBinding, routeRevision,
+  signal, now = Date.now }) {
   const target = copyDMAddress(address);
   if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function') {
     throw new TypeError('Trusted DM send authority is required');
@@ -30,7 +31,10 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     lastObserved = at;
     return at;
   }
-  const readPrepared = tx => readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
+  async function readPrepared(tx) {
+    if (checkRouteBinding && !await checkRouteBinding(tx)) return null;
+    return readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
+  }
   try {
     requireDirectMailbox(mailbox, target.senderProfileId, target.senderDeviceId, 'send');
     const prepared = await withCurrent(() => storage.transaction(readPrepared));
@@ -41,6 +45,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     const sequence = await mailbox.submit({
       recipientId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
       envelopeId: target.envelopeId, expiresAtMs: prepared.expiresAtMs, ciphertext,
+      ...(routeRevision !== undefined && { routeRevision }),
     }, { signal, async withSend(start) {
       const handedOff = await withCurrent(() => storage.transaction(async tx => {
         const current = await readPrepared(tx);
@@ -89,6 +94,8 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
       }
       const result = await submitStagedRelayDMText({ storage, address, mailbox: route.mailbox,
         withCurrent: callback => route.withCurrent(callback),
+        ...(route.checkRouteBinding && { checkRouteBinding: tx => route.checkRouteBinding(tx) }),
+        routeRevision: route.routeRevision,
         requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, now });
       checkCurrent();
       if (result.status === 'relay-accepted') {
@@ -124,7 +131,7 @@ async function fetchExact(mailbox, reference, expiresAtMs, guard) {
   return packet.ciphertext;
 }
 
-function receiptPublisher(mailbox, target, expiresAtMs, guard) {
+function receiptPublisher(mailbox, target, expiresAtMs, guard, routeRevision) {
   if (mailbox != null) requireDirectMailbox(mailbox, target.recipientProfileId, target.recipientDeviceId, 'send');
   return async (_address, ciphertext) => {
     requireDirectMailbox(mailbox, target.recipientProfileId, target.recipientDeviceId, 'send');
@@ -132,6 +139,7 @@ function receiptPublisher(mailbox, target, expiresAtMs, guard) {
     await mailbox.submit({
       recipientId: target.senderProfileId, recipientDeviceId: target.senderDeviceId,
       envelopeId: target.envelopeId, expiresAtMs, ciphertext,
+      ...(routeRevision !== undefined && { routeRevision }),
     }, guard);
   };
 }
@@ -247,7 +255,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         summary.skipped++;
         continue;
       }
-      const { storage, receiptRoute, requireCurrent: requirePeerCurrent, withCurrent: withPeerCurrent } = peer;
+      const { storage, receiptRoute, receiptRouteRevision, requireCurrent: requirePeerCurrent, withCurrent: withPeerCurrent } = peer;
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
       const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent);
       const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs, guard);
@@ -286,13 +294,13 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
 
       if (result.kind === 'text') {
         if (!result.duplicate) onTextCommitted?.();
-        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard);
+        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
         await publish(target, result.receipt);
       }
       if (result.kind === 'attachment') {
         const { receipt, duplicate } = await attachment.finish(packetDigest);
         if (!duplicate) onTextCommitted?.();
-        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard);
+        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard, receiptRouteRevision);
         await publish(target, receipt);
       }
       if (result.kind === 'friends-interactive' && result.historyChanged === true) onTextCommitted?.(result.kind);

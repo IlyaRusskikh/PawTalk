@@ -59,6 +59,7 @@ type relayMailboxHTTPRequest struct {
 	senderID, senderDeviceID, envelopeID string
 	recipientID, recipientDeviceID       string
 	expiresAtMS                          int64
+	routeRevision                        int64
 	ciphertext                           string
 	digest                               string
 	objectID                             string
@@ -85,6 +86,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signature": &request.signature, "senderId": &request.senderID, "senderDeviceId": &request.senderDeviceID,
 		"envelopeId": &request.envelopeID, "recipientId": &request.recipientID, "recipientDeviceId": &request.recipientDeviceID,
 		"expiresAtMs": &request.expiresAtMS, "ciphertext": &request.ciphertext, "digest": &request.digest, "cursor": &request.cursor,
+		"routeRevision": &request.routeRevision,
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requesterId": &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
@@ -139,6 +141,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"grantId", "roster", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+		if seen["routeRevision"] {
+			if request.routeRevision <= 0 || request.routeRevision > relayHostSafeInteger {
+				return request, errRelaySessionDenied
+			}
+			expected = append(expected, "routeRevision")
+		}
 	case "submitWithAttachments":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
 	case "reserveAttachment", "reserveAttachmentV2":
@@ -616,7 +624,7 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}
 		sequence, err := mailbox.submit(ctx, binding, credential, relayDeviceSubmission{
 			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID, EnvelopeID: request.envelopeID,
-			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: bytes, AttachmentIDs: ids,
+			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: bytes, AttachmentIDs: ids, RouteRevision: request.routeRevision,
 		})
 		if err != nil {
 			return err

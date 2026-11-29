@@ -244,6 +244,11 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	key := relaypolicy.DeviceEnvelopeKey{SenderID: senderRoster.profileID, SenderDeviceID: senderID, EnvelopeID: strings.Repeat("e", 64)}
 	packet := relayDeviceSubmission{RecipientID: recipientRoster.profileID, RecipientDeviceID: recipientID,
 		EnvelopeID: key.EnvelopeID, ExpiresAt: now.Add(time.Minute), Ciphertext: []byte("opaque queued packet")}
+	future := packet
+	future.RouteRevision = 2
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, future); !errors.Is(err, errRelayDirectRouteDenied) || broker.record != nil {
+		t.Fatalf("wrong expected revision admitted a new packet: %v", err)
+	}
 	if _, err := mailbox.submit(ctx, bindingFor(requestServer), requestToken, packet); !errors.Is(err, errRelaySessionDenied) || broker.record != nil {
 		t.Fatalf("request-only token was allowed to submit a direct packet: %v", err)
 	}
@@ -256,6 +261,14 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
 			t.Fatalf("canonical send or retry: sequence %d, error %v", sequence, err)
 		}
+	}
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, future); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("wrong expected revision admitted an existing packet: %v", err)
+	}
+	fenced := packet
+	fenced.RouteRevision = 1
+	if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, fenced); err != nil || sequence != 41 {
+		t.Fatalf("exact revision did not allow the same packet: %d, %v", sequence, err)
 	}
 	readdressed := packet
 	readdressed.RecipientDeviceID = publicKeyID(sibling.Public().(ed25519.PublicKey))
@@ -360,6 +373,10 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		t.Fatalf("cleanup did not converge: count=%d deletes=%d error=%v", count, broker.deletes, err)
 	}
 	routeRevision = 2
+	fenced.EnvelopeID = strings.Repeat("a", 64)
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, fenced); !errors.Is(err, errRelayDirectRouteDenied) || broker.record != nil {
+		t.Fatalf("stale expected revision admitted a new packet on the replacement route: %v", err)
+	}
 	previousReads := broker.gets
 	if _, err := mailbox.submit(ctx, senderBinding, senderToken, packet); !errors.Is(err, errRelayDirectRouteDenied) {
 		t.Fatalf("old reservation passed with renewed route: %v", err)
@@ -378,5 +395,9 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	}
 	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox_route_revision").Scan(&bound); err != nil || bound != 0 {
 		t.Fatalf("expired envelope left route binding: %d, %v", bound, err)
+	}
+	fenced.RouteRevision = 2
+	if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, fenced); err != nil || sequence != 41 {
+		t.Fatalf("current expected revision did not admit the new packet: %d, %v", sequence, err)
 	}
 }

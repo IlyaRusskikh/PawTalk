@@ -8,7 +8,9 @@ import revocations from '../electron/friends-consent-revocations.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
-  readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction } = revocations;
+  readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
+  noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
+  retireFriendsDirectRouteFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
 const id = number => number.toString(16).padStart(64, '0');
 const localProfileId = id(1);
@@ -147,4 +149,129 @@ test('the index rejects cross-profile reads and noncanonical protected records',
     await tx.putState(namespace, localProfileId, Buffer.from(JSON.stringify(value)));
   });
   await assert.rejects(list(storage), /Invalid protected Friends consent revocation index/);
+});
+
+function directOffer(number) {
+  const normalizedRoute = { relayId: route.relayId, generationId: route.generationId, origin: route.origin,
+    tlsFingerprint: route.tlsFingerprint };
+  const job = { peerProfileId, localDeviceId, peerDeviceId, requestId: id(number + 1000), requestDigest: id(100),
+    acceptanceDigest: id(101), returnBinding: id(102), pairRevision: 3, friendSinceMs: nowMs - 100,
+    expiresAtMs: nowMs + 300, direction: 'outgoing', route: normalizedRoute, selectionRevision: 7 };
+  const direct = { context: { localProfileId, ...job }, binding: acceptedConsentBinding(localProfileId, job),
+    pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 42)]).toString('base64url'),
+    authority: { grantId: 'admission-42', grantRevision: 6, localRosterHead: id(50), peerRosterHead: id(51) } };
+  return offer(number, { job, direct });
+}
+
+function directRoutes(storage, now = nowMs) {
+  return listFriendsDirectRoutes({ storage, localProfileId, nowMs: now });
+}
+
+function directRoute(storage, input, now = nowMs) {
+  return storage.transaction(tx => readFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: input.digest, nowMs: now }));
+}
+
+function sampleObservation(input, changes) {
+  return { localProfileId, digest: input.digest, binding: input.direct.binding, sendRevision: 11, receiveRevision: 13,
+    observedAtMs: nowMs + 1, expiresAtMs: input.routeExpiresAtMs, ...changes };
+}
+
+function observe(storage, input, changes) {
+  return storage.transaction(tx => noteFriendsDirectRouteFromTransaction(tx, sampleObservation(input, changes)));
+}
+
+function retire(storage, input, changes) {
+  return storage.transaction(tx => retireFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: input.digest,
+    binding: input.direct.binding, nowMs: nowMs + 2, ...changes }));
+}
+
+test('exact direct route provenance and observation survive reopening past first-contact expiry', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-consent-direct-'));
+  const path = join(directory, 'direct.sqlite');
+  let storage = openSQLite(path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const input = directOffer(32);
+  const { direct, ...legacy } = input;
+  assert.equal(await track(storage, legacy), true);
+  assert.equal(await observe(storage, input), false, 'legacy entry has no authenticated pin or authority');
+  assert.deepEqual(await directRoutes(storage), []);
+  assert.equal(await track(storage, { ...input, nowMs: input.job.expiresAtMs }), false);
+  assert.equal(await track(storage, input), true, 'fresh matching evidence can qualify the same live offer');
+  assert.equal(await retire(storage, input), false, 'an inactive unconfirmed candidate can still later become active');
+  const [candidate] = await directRoutes(storage);
+  assert.deepEqual(candidate.direct, direct);
+  assert.equal(candidate.active, undefined);
+  assert.equal(await observe(storage, input, { binding: id(68) }), false);
+  assert.equal(await observe(storage, input, { sendRevision: 0 }), false);
+  assert.equal(await observe(storage, input, { expiresAtMs: input.routeExpiresAtMs + 1 }), false);
+  assert.equal(await observe(storage, input), true);
+  assert.equal(await observe(storage, input), true);
+  assert.equal(await track(storage, input), true, 'matching retries preserve prior observations');
+  assert.equal(await track(storage, { ...input, direct: { ...direct,
+    authority: { ...direct.authority, grantRevision: direct.authority.grantRevision + 1 } } }), false);
+  assert.equal(await observe(storage, input, { observedAtMs: nowMs }), false);
+  assert.equal(await observe(storage, input, { sendRevision: 12, observedAtMs: nowMs + 3 }), false);
+  assert.equal(await observe(storage, input, { expiresAtMs: input.routeExpiresAtMs - 2, observedAtMs: nowMs + 3 }), true);
+  assert.equal(await observe(storage, input, { observedAtMs: nowMs + 4 }), false, 'the same offer cannot extend an observation');
+
+  await storage.close();
+  storage = openSQLite(path);
+  const afterRequestExpiry = input.job.expiresAtMs + 1;
+  const [active] = await directRoutes(storage, afterRequestExpiry);
+  assert.deepEqual(active, { ...candidate, active: { sendRevision: 11, receiveRevision: 13,
+    observedAtMs: nowMs + 3, expiresAtMs: input.routeExpiresAtMs - 2 } });
+  assert.deepEqual(await directRoute(storage, input, afterRequestExpiry), active);
+  assert.equal((await directRoute(storage, input, active.active.expiresAtMs)).active, undefined);
+  assert.equal(await directRoute(storage, input, input.routeExpiresAtMs), null);
+});
+
+test('atomic block and an authenticated inactive observation both retire direct use without impairing revocation', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const input = directOffer(33);
+  const other = directOffer(34);
+  assert.equal(await track(storage, input), true);
+  assert.equal(await track(storage, other), true);
+  await assert.rejects(storage.transaction(async tx => {
+    assert.equal(await noteFriendsDirectRouteFromTransaction(tx, sampleObservation(input)), true);
+    throw new Error('fixture rollback after active observation');
+  }), /fixture rollback/);
+  assert.equal((await directRoute(storage, input)).active, undefined);
+  assert.equal(await observe(storage, input), true);
+  assert.equal(await observe(storage, other), true);
+  assert.equal(await retire(storage, input, { binding: id(99) }), false);
+  assert.equal(await retire(storage, input), true);
+  assert.equal(await retire(storage, input), false);
+  assert.equal(await directRoute(storage, input, nowMs + 3), null);
+  assert.equal(await observe(storage, input, { observedAtMs: nowMs + 3 }), false);
+  assert.equal(await track(storage, input), false);
+  assert.deepEqual((await directRoutes(storage, nowMs + 3)).map(item => item.digest), [other.digest]);
+
+  await assert.rejects(storage.transaction(async tx => {
+    assert.equal(await queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId, peerProfileId, nowMs: nowMs + 4 }), 2);
+    throw new Error('fixture rollback after block');
+  }), /fixture rollback/);
+  assert.equal((await directRoute(storage, other, nowMs + 4)).active.sendRevision, 11);
+  assert.equal(await queue(storage, { nowMs: nowMs + 4 }), 2);
+  assert.deepEqual(await directRoutes(storage, nowMs + 4), []);
+  const revocable = await list(storage, { nowMs: nowMs + 4 });
+  assert.deepEqual(revocable.map(item => item.digest), [input.digest, other.digest]);
+  assert.ok(revocable.every(item => !Object.hasOwn(item, 'direct') && !Object.hasOwn(item, 'active') && !Object.hasOwn(item, 'retired')));
+});
+
+test('direct route provenance refuses another job, noncanonical pin, and changed stored binding', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const input = directOffer(35);
+  await assert.rejects(track(storage, { ...input, direct: { ...input.direct, pin: `${input.direct.pin.slice(0, -1)}=` } }),
+    /Invalid protected Friends consent revocation index/);
+  assert.equal(await track(storage, { ...input, job: { ...input.job, acceptanceDigest: id(125) } }), false);
+  assert.equal(await track(storage, input), true);
+  await storage.transaction(async tx => {
+    const raw = await tx.getState(namespace, localProfileId);
+    const value = JSON.parse(raw.toString('utf8'));
+    value.entries[0].direct.context.selectionRevision++;
+    await tx.putState(namespace, localProfileId, Buffer.from(JSON.stringify(value)));
+  });
+  await assert.rejects(directRoutes(storage), /Invalid protected Friends consent revocation index/);
 });

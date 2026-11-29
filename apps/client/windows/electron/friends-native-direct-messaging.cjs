@@ -1,7 +1,8 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
+  retireFriendsDirectRouteFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 
@@ -11,12 +12,13 @@ const peerKey = (profileId, peerId) => profileId + '.' + peerId;
 const routeKey = ({ origin, relayId, generationId, tlsFingerprint }) =>
   createHash('sha256').update(JSON.stringify([origin, relayId, generationId, tlsFingerprint])).digest('hex');
 
-// An active lookup selects a candidate only. Each operation reacquires the
-// native consent authority and the authenticated first-contact Signal pin.
+// A protected observation can stage text without a Relay connection. An
+// online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, clock = Date.now }) {
   const entries = new Map();
   const subscribers = new Set();
   const boundSignals = new WeakSet();
+  const recovery = new WeakMap();
 
   function isCurrent(entry) {
     const now = clock();
@@ -25,39 +27,83 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, cl
       entries.get(peerKey(entry.snapshot.context.localProfileId, entry.snapshot.context.peerProfileId)) === entry;
   }
 
-  async function acquireRoute({ profileId, peerId, peerDeviceId, route, signal, requireCurrent = () => true, isolatedInbox = false }) {
+  function readExact(tx, record) {
+    return readFriendsDirectRouteFromTransaction(tx, { localProfileId: record.localProfileId, digest: record.digest, nowMs: clock() })
+      .then(current => current?.direct.binding === record.direct.binding ? current : null);
+  }
+
+  function openAuthority(record, storage, signal, requireCurrent, localOnly = false) {
+    const { context, binding, authority: expectedAuthority } = record.direct;
+    const expiresAtMs = record.active?.expiresAtMs ?? record.routeExpiresAtMs;
+    return consent.authorize({ operation: 'lookup', context: { ...context, expiresAtMs }, binding, storage,
+      signal, requireCurrent, expectedAuthority, localOnly });
+  }
+
+  async function lookupRoute(record, authority, storage, signal, requireCurrent) {
+    const { localProfileId, digest, direct: { binding } } = record;
+    let retired = false;
+    const reply = await authority.mailbox.lookupDirectConsent({ digest }, { signal,
+      withSend: start => authority.withCurrent(() => storage.transaction(async tx => {
+        if (!requireCurrent() || !await readExact(tx, record) || !requireCurrent()) return;
+        start();
+      })) });
+    const result = await authority.withCurrent(() => storage.transaction(async tx => {
+      if (!requireCurrent() || !await readExact(tx, record)) return null;
+      if (!reply.active) {
+        retired = await retireFriendsDirectRouteFromTransaction(tx, {
+          localProfileId, digest, binding, nowMs: clock(),
+        });
+        return null;
+      }
+      const { sendRevision, receiveRevision, expiresAtMs } = reply;
+      if (record.active && (sendRevision !== record.active.sendRevision || receiveRevision !== record.active.receiveRevision)) return null;
+      const saved = await noteFriendsDirectRouteFromTransaction(tx, {
+        localProfileId, digest, binding, sendRevision, receiveRevision, expiresAtMs, observedAtMs: clock(),
+      });
+      return saved ? readExact(tx, record) : null;
+    }));
+    if (retired) {
+      const key = peerKey(localProfileId, record.peerProfileId);
+      if (entries.get(key)?.record.digest === digest) entries.delete(key);
+      for (const subscriber of subscribers) refresh(subscriber);
+    }
+    return result;
+  }
+
+  async function acquireRoute({ profileId, peerId, peerDeviceId, route, signal, requireCurrent = () => true,
+    isolatedInbox = false, localOnly = false }) {
     signal.throwIfAborted();
     const entry = entries.get(peerKey(profileId, peerId));
     if (!entry) return null;
-    const { snapshot, storage, leaseSignal } = entry;
+    const { snapshot, storage, leaseSignal, record } = entry;
     const { context, binding } = snapshot;
     const live = () => !signal.aborted && requireCurrent() === true && isCurrent(entry);
     if (!live() || (peerDeviceId !== undefined && peerDeviceId !== context.peerDeviceId) ||
         (route !== undefined && routeKey(route) !== routeKey(context.route))) return null;
-    const authority = await consent.authorize({ operation: 'lookup', context, binding, storage,
-      signal: isolatedInbox ? signal : leaseSignal, requireCurrent: live });
+    const authority = await openAuthority(record, storage, isolatedInbox ? signal : leaseSignal, live, localOnly);
     if (!authority) return null;
 
     let transferred = false;
     try {
       if (authority.binding !== binding || !live() || !authority.requireCurrent()) return null;
-      const readLocator = () => storage.transaction(async tx => {
-        const locator = await readFirstContactReturnFromTransaction(tx, context, clock());
-        if (!locator || locator.peerDeviceId !== context.peerDeviceId || firstContactReturnBinding(locator) !== context.returnBinding) return null;
-        return locator.peerSignalPublicKey;
-      });
-      const pin = await authority.withCurrent(readLocator);
-      if (!pin || !live() || !authority.requireCurrent()) return null;
-      const expiresAtMs = Math.min(snapshot.expiresAtMs, authority.expiresAtMs);
+      const observed = localOnly ? await authority.withCurrent(() => storage.transaction(tx => readExact(tx, record)))
+        : await lookupRoute(record, authority, storage, signal, live);
+      if (!observed?.active || !live() || !authority.requireCurrent()) return null;
+      const { sendRevision, receiveRevision } = observed.active;
+      const routeBinding = Object.freeze({ digest: record.digest, sendRevision, receiveRevision });
+      const expiresAtMs = Math.min(snapshot.expiresAtMs, observed.active.expiresAtMs, authority.expiresAtMs);
       const current = () => live() && clock() < expiresAtMs && authority.requireCurrent() === true;
       transferred = true;
-      return { context, mailbox: authority.mailbox, pin, expiresAtMs, requireCurrent: current,
+      return { context, mailbox: authority.mailbox, pin: record.direct.pin, routeBinding, expiresAtMs, requireCurrent: current,
         withCurrent: work => authority.withCurrent(async () => {
-          if (!current() || await readLocator() !== pin || !current()) return null;
+          if (!current()) return null;
+          const stored = await storage.transaction(tx => readExact(tx, record));
+          if (stored?.active?.sendRevision !== sendRevision || stored.active.receiveRevision !== receiveRevision ||
+              clock() >= stored.active.expiresAtMs || !current()) return null;
           return work();
         }) };
     } finally {
-      if (isolatedInbox && !transferred) authority.mailbox.close();
+      if (isolatedInbox && !transferred) authority.mailbox?.close();
     }
   }
 
@@ -112,15 +158,17 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, cl
     return unsubscribe;
   }
 
-  function onActiveSnapshot({ snapshot, storage, leaseSignal, requireCurrent }) {
+  function install(record, { storage, leaseSignal, requireCurrent }) {
     const now = clock();
-    if (!leaseSignal || leaseSignal.aborted || requireCurrent() !== true || !storage ||
-        snapshot?.status !== 'active-snapshot' || now < snapshot.observedAtMs || now >= snapshot.expiresAtMs) return;
+    if (!record?.active || !leaseSignal || leaseSignal.aborted || requireCurrent() !== true || !storage ||
+        now < record.active.observedAtMs || now >= record.active.expiresAtMs) return;
+    const snapshot = { status: 'active-snapshot', context: record.direct.context, binding: record.direct.binding,
+      digest: record.digest, ...record.active };
     const key = peerKey(snapshot.context.localProfileId, snapshot.context.peerProfileId);
     const previous = entries.get(key);
     if (previous?.leaseSignal === leaseSignal && previous.snapshot.binding === snapshot.binding &&
         previous.snapshot.sendRevision === snapshot.sendRevision && previous.snapshot.receiveRevision === snapshot.receiveRevision &&
-        previous.snapshot.expiresAtMs === snapshot.expiresAtMs) return;
+        previous.snapshot.expiresAtMs === snapshot.expiresAtMs) return previous.snapshot;
     if (!boundSignals.has(leaseSignal)) {
       boundSignals.add(leaseSignal);
       leaseSignal.addEventListener('abort', () => {
@@ -128,11 +176,59 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, cl
         for (const subscriber of subscribers) refresh(subscriber);
       }, { once: true });
     }
-    entries.set(key, { snapshot, storage, leaseSignal, requireCurrent, expiresAtTick: tick() + snapshot.expiresAtMs - now });
+    entries.set(key, { snapshot, record, storage, leaseSignal, requireCurrent, expiresAtTick: tick() + snapshot.expiresAtMs - now });
     for (const subscriber of subscribers) refresh(subscriber);
+    return snapshot;
   }
 
-  return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot }),
+  function recoveryState(leaseSignal) {
+    let state = recovery.get(leaseSignal);
+    if (!state) {
+      state = { verified: new Set(), after: null };
+      recovery.set(leaseSignal, state);
+    }
+    return state;
+  }
+
+  async function onActiveSnapshot({ snapshot, storage, leaseSignal, requireCurrent }) {
+    if (!snapshot?.digest || !leaseSignal || leaseSignal.aborted || !requireCurrent()) return;
+    const { localProfileId } = snapshot.context;
+    const record = await storage.transaction(tx => readFriendsDirectRouteFromTransaction(tx, {
+      localProfileId, digest: snapshot.digest, nowMs: clock(),
+    }));
+    if (record?.direct.binding !== snapshot.binding) return;
+    install(record, { storage, leaseSignal, requireCurrent });
+    recoveryState(leaseSignal).verified.add(record.digest);
+  }
+
+  async function refreshActiveRoutes({ storage, profileId, leaseSignal, signal, requireCurrent }) {
+    const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
+    const state = recoveryState(leaseSignal);
+    const records = await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() });
+    for (const record of records) install(record, { storage, leaseSignal, requireCurrent });
+    const remaining = records.filter(record => !state.verified.has(record.digest));
+    const after = remaining.findIndex(record => record.digest === state.after);
+    const ordered = after < 0 ? remaining : remaining.slice(after + 1).concat(remaining.slice(0, after + 1));
+    const activeSnapshots = [];
+    for (const record of ordered.slice(0, 4)) {
+      if (!live()) break;
+      state.after = record.digest;
+      try {
+        const authority = await openAuthority(record, storage, leaseSignal, live);
+        if (!authority || !live() || !authority.requireCurrent()) continue;
+        const observed = await lookupRoute(record, authority, storage, signal, live);
+        const snapshot = install(observed, { storage, leaseSignal, requireCurrent });
+        if (!snapshot) continue;
+        state.verified.add(record.digest);
+        activeSnapshots.push(snapshot);
+      } catch {
+        // A temporarily unavailable Relay leaves the last bounded observation available for local staging.
+      }
+    }
+    return { activeSnapshots, retry: remaining.some(record => !state.verified.has(record.digest)) };
+  }
+
+  return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock }) });
 }

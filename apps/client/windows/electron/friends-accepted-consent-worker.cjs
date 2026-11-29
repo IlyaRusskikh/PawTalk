@@ -1,9 +1,10 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { listPendingAcceptedConsentsFromTransaction } = require('./friends-accepted-consent.cjs');
-const { trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
+const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction } =
+  require('./friends-consent-revocations.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -15,11 +16,6 @@ class ConsentHandoffLost extends Error {}
 
 function retryable(error) {
   return error instanceof ConsentHandoffLost || retryableMailboxErrors.has(error?.code);
-}
-
-function acceptedConsentBinding(localProfileId, job) {
-  return createHash('sha256').update('pawtalk-friends-accepted-consent-v1\0')
-    .update(JSON.stringify({ localProfileId, ...job })).digest('hex');
 }
 
 function sameRoute(left, right) {
@@ -67,7 +63,7 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
     const maySend = () => live() && readTime() < deadline && authority.requireCurrent() === true;
     if (!maySend()) return null;
     const mustTrack = operation === 'confirm' && trackRevocations;
-    if (mustTrack && !isTime(authority.routeExpiresAtMs)) return null;
+    if (mustTrack && (!isTime(authority.routeExpiresAtMs) || !authority.authority)) return null;
     requireExactMailbox(mailbox, localProfileId, job);
     const method = operation === 'confirm' ? 'confirmDirectConsent' : 'lookupDirectConsent';
     const reply = await mailbox[method]({ digest }, { signal,
@@ -77,8 +73,12 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
           if (mustTrack) {
             const recorded = await storage.transaction(async tx => {
               if (!maySend() || !await stillStored(tx) || !maySend()) return false;
+              const at = readTime();
+              const locator = await readFirstContactReturnFromTransaction(tx, context, at);
+              if (!locator || firstContactReturnBinding(locator) !== context.returnBinding || !maySend()) return false;
               return trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest,
-                routeExpiresAtMs: authority.routeExpiresAtMs, nowMs: readTime() });
+                routeExpiresAtMs: authority.routeExpiresAtMs, nowMs: readTime(),
+                direct: { context, binding, pin: locator.peerSignalPublicKey, authority: authority.authority } });
             });
             if (!recorded) return;
           }
@@ -122,9 +122,12 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
             const { sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs } = lookup.reply;
             const expiresAtMs = Math.min(lookup.deadline, relayExpiresAtMs);
             const observedAtMs = readTime();
+            if (trackRevocations && !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: lookup.digest,
+              binding, sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs, observedAtMs })) return null;
             // Timestamp the exact protected read. The result is an observation.
             return observedAtMs < expiresAtMs ? Object.freeze({ status: 'active-snapshot', context, binding,
-              sendRevision, receiveRevision, observedAtMs, expiresAtMs }) : null;
+              sendRevision, receiveRevision, observedAtMs, expiresAtMs,
+              ...(trackRevocations && { digest: lookup.digest }) }) : null;
           });
         });
       } catch (error) {

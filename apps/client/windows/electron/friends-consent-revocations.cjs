@@ -2,12 +2,13 @@
 
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 
 const namespace = 'friends-consent-revocations';
 const maxEntries = 128;
-const maxRecordBytes = 256 * 1024;
-const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const maxRecordBytes = 512 * 1024;
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 
 function invalid() { return new Error('Invalid protected Friends consent revocation index'); }
@@ -22,6 +23,46 @@ function revocationRequestId({ localProfileId, localDeviceId, peerProfileId, pee
     route.tlsFingerprint, digest)).digest('hex');
 }
 
+function acceptedConsentBinding(localProfileId, job) {
+  return createHash('sha256').update('pawtalk-friends-accepted-consent-v1\0')
+    .update(JSON.stringify({ localProfileId, ...job })).digest('hex');
+}
+
+function normalizeContext(entry, input) {
+  const { localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest,
+    returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, selectionRevision } = input ?? {};
+  const route = readPrivateContactCardRoutes([input?.route])?.[0];
+  if (localProfileId !== entry.localProfileId || peerProfileId !== entry.peerProfileId ||
+      localDeviceId !== entry.localDeviceId || peerDeviceId !== entry.peerDeviceId || requestId !== entry.offerRequestId ||
+      !route || JSON.stringify(route) !== JSON.stringify(entry.route) ||
+      ![requestDigest, acceptanceDigest, returnBinding].every(isId) ||
+      ![pairRevision, friendSinceMs, expiresAtMs, selectionRevision].every(isTime) || expiresAtMs <= friendSinceMs ||
+      !['incoming', 'outgoing'].includes(direction)) throw invalid();
+  return Object.freeze({ localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest,
+    acceptanceDigest, returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, route, selectionRevision });
+}
+
+function normalizeDirect(entry, input) {
+  const context = normalizeContext(entry, input?.context);
+  const { binding, pin } = input ?? {};
+  const { grantId, grantRevision, localRosterHead, peerRosterHead } = input?.authority ?? {};
+  if (!isId(binding) || acceptedConsentBinding(entry.localProfileId, context) !== binding ||
+      typeof pin !== 'string' || pin.length !== 44 || !validRelayPublicationGrant(grantId) || !isTime(grantRevision) ||
+      ![localRosterHead, peerRosterHead].every(isId)) throw invalid();
+  const bytes = Buffer.from(pin, 'base64url');
+  if (bytes.length !== 33 || bytes[0] !== 5 || bytes.toString('base64url') !== pin) throw invalid();
+  return Object.freeze({ context, binding, pin, authority: Object.freeze({ grantId, grantRevision, localRosterHead, peerRosterHead }) });
+}
+
+function normalizeActive(entry, input) {
+  const { sendRevision, receiveRevision, expiresAtMs, observedAtMs } = input ?? {};
+  if (!entry.direct || ![sendRevision, receiveRevision, expiresAtMs, observedAtMs].every(isTime) ||
+      observedAtMs < entry.direct.context.friendSinceMs || expiresAtMs <= observedAtMs || expiresAtMs > entry.routeExpiresAtMs) {
+    return null;
+  }
+  return Object.freeze({ sendRevision, receiveRevision, expiresAtMs, observedAtMs });
+}
+
 function normalizeEntry(localProfileId, input) {
   const { localDeviceId, peerProfileId, peerDeviceId, digest, routeExpiresAtMs, offerRequestId, pending } = input ?? {};
   const route = readPrivateContactCardRoutes([input?.route])?.[0];
@@ -29,7 +70,17 @@ function normalizeEntry(localProfileId, input) {
       ![localDeviceId, peerProfileId, peerDeviceId, digest, offerRequestId].every(isId) ||
       !isTime(routeExpiresAtMs) || typeof pending !== 'boolean') throw invalid();
   const selected = { localProfileId, localDeviceId, peerProfileId, peerDeviceId, route, digest, routeExpiresAtMs };
-  return { ...selected, requestId: revocationRequestId(selected), offerRequestId, pending };
+  const entry = { ...selected, requestId: revocationRequestId(selected), offerRequestId, pending };
+  if (input.direct !== undefined) entry.direct = normalizeDirect(entry, input.direct);
+  if (input.active !== undefined) {
+    entry.active = normalizeActive(entry, input.active);
+    if (!entry.active) throw invalid();
+  }
+  if (input.retired !== undefined) {
+    if (input.retired !== true || !entry.active) throw invalid();
+    entry.retired = true;
+  }
+  return entry;
 }
 
 function encode(entries) {
@@ -66,29 +117,39 @@ async function writeEntries(tx, localProfileId, entries) {
   } finally { raw.fill(0); }
 }
 
-function pendingItem({ offerRequestId: _offerRequestId, pending: _pending, ...item }) {
+function pendingItem({ offerRequestId: _offerRequestId, pending: _pending, direct: _direct,
+  active: _active, retired: _retired, ...item }) {
   return Object.freeze(item);
 }
 
 // The confirmation worker records the exact offer in its writer immediately
 // before handoff. A lost confirmation reply must leave revocation possible.
-async function trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest, routeExpiresAtMs, nowMs }) {
+async function trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest, routeExpiresAtMs, nowMs, direct }) {
   checkScope(localProfileId, nowMs);
   if (!job || (job.localProfileId !== undefined && job.localProfileId !== localProfileId)) return false;
   const entry = normalizeEntry(localProfileId, { localProfileId, localDeviceId: job.localDeviceId,
     peerProfileId: job.peerProfileId, peerDeviceId: job.peerDeviceId, route: job.route, digest, routeExpiresAtMs,
-    offerRequestId: job.requestId, pending: false });
+    offerRequestId: job.requestId, pending: false, direct });
+  if (entry.direct) {
+    const context = normalizeContext(entry, { localProfileId, ...job });
+    if (entry.direct.binding !== acceptedConsentBinding(localProfileId, context) ||
+        nowMs < context.friendSinceMs || nowMs >= context.expiresAtMs) return false;
+  }
   const stored = await readEntries(tx, localProfileId);
   const entries = stored.filter(item => item.routeExpiresAtMs > nowMs);
   const existing = stored.find(item => item.digest === entry.digest);
   // A contradictory expiry must never extend an already authenticated offer.
-  const same = existing && JSON.stringify(existing) === JSON.stringify(entry);
-  const tracked = routeExpiresAtMs > nowMs && (existing ? same : entries.length < maxEntries);
+  const same = existing && !existing.pending && !existing.retired && existing.offerRequestId === entry.offerRequestId &&
+    JSON.stringify(pendingItem(existing)) === JSON.stringify(pendingItem(entry));
+  const enrich = same && existing.direct === undefined && entry.direct !== undefined;
+  const tracked = routeExpiresAtMs > nowMs && (existing ? same && (enrich ||
+    JSON.stringify(existing.direct) === JSON.stringify(entry.direct)) : entries.length < maxEntries);
+  if (tracked && enrich) existing.direct = entry.direct;
   if (tracked && !existing) {
     entries.push(entry);
     entries.sort((left, right) => left.digest < right.digest ? -1 : 1);
   }
-  if (entries.length !== stored.length || (tracked && !existing)) await writeEntries(tx, localProfileId, entries);
+  if (entries.length !== stored.length || (tracked && (enrich || !existing))) await writeEntries(tx, localProfileId, entries);
   return tracked === true;
 }
 
@@ -144,5 +205,63 @@ async function settleFriendsConsentRevocationFromTransaction(tx, { localProfileI
   return settled;
 }
 
-module.exports = { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
-  readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction };
+function canReadDirect(entry, nowMs) {
+  return entry?.direct && !entry.pending && !entry.retired && entry.routeExpiresAtMs > nowMs &&
+    entry.direct.context.friendSinceMs <= nowMs && (!entry.active || entry.active.observedAtMs <= nowMs);
+}
+
+function directItem(entry, nowMs) {
+  const { direct, active } = entry;
+  return Object.freeze({ ...pendingItem(entry), direct, ...(active?.expiresAtMs > nowMs && { active }) });
+}
+
+async function readFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, nowMs }) {
+  checkScope(localProfileId, nowMs);
+  if (!isId(digest)) throw new TypeError('Invalid Friends direct consent digest');
+  const entry = (await readEntries(tx, localProfileId)).find(item => item.digest === digest);
+  return canReadDirect(entry, nowMs) ? directItem(entry, nowMs) : null;
+}
+
+async function listFriendsDirectRoutes({ storage, localProfileId, nowMs }) {
+  checkScope(localProfileId, nowMs);
+  return storage.transaction(async tx => (await readEntries(tx, localProfileId))
+    .filter(entry => canReadDirect(entry, nowMs)).map(entry => directItem(entry, nowMs)));
+}
+
+async function noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding, sendRevision,
+  receiveRevision, expiresAtMs, observedAtMs }) {
+  checkScope(localProfileId, observedAtMs);
+  if (!isId(digest) || !isId(binding)) throw new TypeError('Invalid Friends direct consent binding');
+  const entries = await readEntries(tx, localProfileId);
+  const entry = entries.find(item => item.digest === digest);
+  if (!canReadDirect(entry, observedAtMs) || entry.direct.binding !== binding) return false;
+  const active = normalizeActive(entry, { sendRevision, receiveRevision, expiresAtMs, observedAtMs });
+  if (!active) return false;
+  const previous = entry.active;
+  if (previous) {
+    if (previous.sendRevision !== sendRevision || previous.receiveRevision !== receiveRevision ||
+        expiresAtMs > previous.expiresAtMs) return false;
+    if (observedAtMs === previous.observedAtMs && expiresAtMs === previous.expiresAtMs) return true;
+  }
+  entry.active = active;
+  await writeEntries(tx, localProfileId, entries);
+  return true;
+}
+
+// Only an authenticated inactive reply can retire a route with recorded active
+// consent. Keep the tombstone alongside the offer so it cannot be reactivated.
+async function retireFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding, nowMs }) {
+  checkScope(localProfileId, nowMs);
+  if (!isId(digest) || !isId(binding)) throw new TypeError('Invalid Friends direct consent binding');
+  const entries = await readEntries(tx, localProfileId);
+  const entry = entries.find(item => item.digest === digest);
+  if (!canReadDirect(entry, nowMs) || !entry.active || entry.direct.binding !== binding) return false;
+  entry.retired = true;
+  await writeEntries(tx, localProfileId, entries);
+  return true;
+}
+
+module.exports = { acceptedConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
+  listFriendsConsentRevocations, readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction,
+  noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
+  retireFriendsDirectRouteFromTransaction };

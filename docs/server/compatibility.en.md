@@ -32,6 +32,8 @@ The mailbox advertises `PawTalk-Friend-Target: 1` on authenticated session estab
 
 The development Relay returns a direct route deadline only to a client that requests `includeRouteExpiry: true` in `issueDirectConsent`. The native revocation worker requires that deadline before confirming a route. Existing clients receive the original reply shape when they omit the option. Upgrade the Relay first to enable the new confirmation path.
 
+Native queued direct text and receipts send the expected direction revision in the `submit` request. The updated Relay checks this value atomically with the reservation. Existing clients can still omit `routeRevision`. The native bound queue requires a Relay that understands the field.
+
 `PawTalk-Attachment-Resume: 1` additionally indicates support for querying the committed upload offset, sending bounded chunks and finalizing publication. Clients can still choose a whole upload for a new reservation. A reservation with a committed partial prefix must continue using the resumable operations.
 
 The source retains API/data schema 2 and adds optional activity-v1, attachment-removal-v1, link-cancel-v1, server-avatar-v1, polls-v1, system-poll-results-v1, chat-events-v1, server-events-v1 and message-events-v1. Upgrade Server first. Without capabilities, basic chat/voice remain available; avatar/poll creation is hidden and unsupported attachment removal/link cancellation asks for a Server update. Older Clients ignore extra state fields and display a poll as question text without voting controls. Notification mutes and the jump button are local Client features. Active chats use an authenticated WebSocket when chat-events-v1 is advertised; older Servers keep polling. Manager API and release contracts are unchanged.

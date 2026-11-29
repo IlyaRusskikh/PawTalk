@@ -110,7 +110,8 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         } });
       });
       transferred = true;
-      return Object.freeze({ storage, receiptRoute: mailbox, requireCurrent: current, withCurrent, release,
+      return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
+        requireCurrent: current, withCurrent, release,
         beforeCommit() { if (!current()) throw stale(); } });
     } finally {
       if (!transferred) release();

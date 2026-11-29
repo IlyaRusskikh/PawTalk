@@ -28,6 +28,8 @@ const textTTL = 15_000;
 const address = { senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId,
   recipientDeviceId: peerDeviceId, envelopeId: messageId };
 const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]);
+const bindingNamespace = 'dm-native-text-consent';
+const bindingKey = [profileId, peerId, messageId].join('.');
 
 class Record {
   constructor(bytes) { this.bytes = Buffer.from(bytes); }
@@ -69,7 +71,8 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
   });
 
   const controller = new AbortController();
-  const state = { revision: 1, peerDeviceId, pin: pin.toString('base64url'), time: baseTime, current: true, dropBeforeCommit: false };
+  const state = { revision: 1, peerDeviceId, pin: pin.toString('base64url'), time: baseTime, current: true, dropBeforeCommit: false,
+    routeBinding: { digest: id('9'), sendRevision: 17, receiveRevision: 18 } };
   const mailbox = {};
   let held = false;
   const api = {
@@ -90,12 +93,13 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     }),
   };
   const release = t.mock.fn();
-  const acquireRoute = t.mock.fn(async ({ profileId: local, peerId: peer, requireCurrent }) => {
+  const acquireRoute = t.mock.fn(async ({ profileId: local, peerId: peer, requireCurrent, localOnly }) => {
     assert.equal(local, profileId);
     assert.equal(peer, peerId);
     const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: state.peerDeviceId,
       pairRevision: state.revision, friendSinceMs };
-    return { context, mailbox, expiresAtMs, pin: state.pin, requireCurrent: () => state.current && requireCurrent(), release,
+    return { context, ...(!localOnly && { mailbox }), expiresAtMs, pin: state.pin, routeBinding: state.routeBinding,
+      requireCurrent: () => state.current && requireCurrent(), release,
       async withCurrent(work) {
         if (!state.current || !requireCurrent()) return null;
         assert.equal(held, false);
@@ -128,6 +132,7 @@ test('native outbox stages an existing Whisper session and retries with the orig
   const f = await fixture(t);
   assert.throws(() => createNativeFriendsDirectOutbox({ ...f.deps, textTTL: undefined }), /Invalid native Friends direct outbox/);
   assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+  assert.equal(f.acquireRoute.mock.calls[0].arguments[0].localOnly, true);
   const first = await f.read();
   assert.equal(first.ciphertext[0], 2);
   assert.equal(first.expiresAtMs, baseTime + textTTL);
@@ -167,6 +172,7 @@ test('PreKey output, missing session, and a commit-time retirement leave no queu
     }
     assert.equal(await f.read(), null);
     assert.deepEqual(await f.readSession(), options.withSession === false ? null : Buffer.of(7));
+    assert.equal(await f.db.transaction(tx => tx.getState(bindingNamespace, bindingKey)), null);
     assert.equal(f.release.mock.callCount(), 1);
   }
 });
@@ -178,8 +184,10 @@ test('outbox resolves only the exact addressed devices and ceases to authorize a
   assert.equal(await f.outbox.resolveRoute({ ...address, senderDeviceId: id('9') }, f.controller.signal, scope), null);
   assert.equal(await f.outbox.resolveRoute({ ...address, recipientDeviceId: id('9') }, f.controller.signal, scope), null);
   const route = await f.outbox.resolveRoute(address, f.controller.signal, scope);
+  assert.equal(f.acquireRoute.mock.calls.at(-1).arguments[0].localOnly, false);
   assert.equal(f.acquireRoute.mock.calls.at(-1).arguments[0].peerDeviceId, peerDeviceId);
   assert.equal(route.mailbox, f.mailbox);
+  assert.equal(route.routeRevision, f.state.routeBinding.sendRevision);
   assert.equal(route.requireCurrent(), true);
   assert.deepEqual(await f.stage(f.input), { status: 'staged' });
   assert.equal((await f.read()).expiresAtMs, baseTime + 200);
@@ -189,4 +197,34 @@ test('outbox resolves only the exact addressed devices and ceases to authorize a
   await route.release();
   f.controller.abort();
   assert.equal(await f.outbox.getDeviceId({ profileId, signal: f.controller.signal }), null);
+});
+
+test('only the exact staged consent digest and both route revisions can reach the send writer', async t => {
+  const f = await fixture(t);
+  const scope = { storage: f.store, requireCurrent: () => true };
+  assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+  const originalPacket = await f.read();
+  const originalBinding = f.state.routeBinding;
+  async function readUnderRoute() {
+    const route = await f.outbox.resolveRoute(address, f.controller.signal, scope);
+    try {
+      return await route.withCurrent(() => f.db.transaction(route.checkRouteBinding));
+    } finally {
+      await route.release();
+    }
+  }
+  assert.equal(await readUnderRoute(), true);
+  for (const change of [{ digest: id('8') }, { sendRevision: 19 }, { receiveRevision: 20 }]) {
+    f.state.routeBinding = { ...originalBinding, ...change };
+    assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+    assert.equal(await readUnderRoute(), false);
+    assert.deepEqual(await f.read(), originalPacket);
+  }
+  f.state.routeBinding = originalBinding;
+  // Existing bytes without the binding are preserved and never auto-enrolled.
+  await f.db.transaction(tx => tx.removeState(bindingNamespace, bindingKey));
+  assert.equal(await readUnderRoute(), false);
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+  assert.deepEqual(await f.read(), originalPacket);
+  assert.equal(f.encryptions(), 1);
 });

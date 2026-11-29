@@ -774,7 +774,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             stage: events.stage.bind(events),
             retry: events.retry.bind(events),
           }) : undefined;
-          return { storage: peer.storage, receiptRoute: peer.receiptRoute,
+          return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
             ...(interactive && { interactive }),
@@ -1531,6 +1531,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const passSignal = AbortSignal.any([signal, pass.signal]);
       const acquire = input => provider.authorize({ ...input, storage: store, requireCurrent });
       try {
+        const recovered = await provider.refreshActiveRoutes?.({
+          storage: store, profileId, signal: passSignal, leaseSignal: controller.signal, requireCurrent,
+        });
         const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal: passSignal,
           requireCurrent, now, trackRevocations: provider.trackRevocations === true,
           async authorize(input) {
@@ -1548,7 +1551,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           },
         });
         if (typeof provider.onActiveSnapshot === 'function') {
-          for (const snapshot of result.activeSnapshots) {
+          for (const snapshot of [...(recovered?.activeSnapshots ?? []), ...result.activeSnapshots]) {
             if (!await profileIsCurrent(requireCurrent)) break;
             if (now() >= snapshot.expiresAtMs) continue;
             // Private observation only. The consumer reauthorizes any use.
@@ -1558,7 +1561,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             } catch { /* A consumer may cancel. */ }
           }
         }
-        return result.pending > 0 || result.awaitingActiveLookup.length > 0;
+        return recovered?.retry === true || result.pending > 0 || result.awaitingActiveLookup.length > 0;
       } finally {
         pass.abort();
       }

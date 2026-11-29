@@ -23,6 +23,7 @@ type relayNativeFirstContactAttempt struct {
 
 type relayNativeHistoryPacket struct {
 	envelopeID, recipientID, recipientDeviceID, digest string
+	routeRevision                                      int64
 }
 
 // The real mailbox processes both submissions. The fixture discards only the
@@ -33,6 +34,8 @@ type relayFirstContactLostReply struct {
 	bilateralConsent bool
 	revokeConsent    bool
 	historyDirect    bool
+	historyRecovery  bool
+	directory        string
 	mu               sync.Mutex
 	attempts         []relayNativeFirstContactAttempt
 	acknowledgements []relayNativeFirstContactAttempt
@@ -42,6 +45,10 @@ type relayFirstContactLostReply struct {
 	identityReads    int
 	halfConfirmed    string
 	consentReplies   []bool
+	confirmedDigest  string
+	recoveryLookups  []string
+	recoveryIssuance int
+	offlineRequests  int
 	directSubmits    []int
 	historyPackets   []relayNativeHistoryPacket
 	invalidations    []relayNativeFirstContactAttempt
@@ -49,6 +56,16 @@ type relayFirstContactLostReply struct {
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if fixture.historyRecovery && fixture.markerExists("relay-offline") {
+		fixture.mu.Lock()
+		fixture.offlineRequests++
+		if fixture.offlineRequests == 1 {
+			_ = os.WriteFile(filepath.Join(fixture.directory, "offline-hit"), []byte{1}, 0o600)
+		}
+		fixture.mu.Unlock()
+		_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, relayMailboxRequestLimit+1))
 	if err != nil || len(raw) > relayMailboxRequestLimit {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -63,6 +80,11 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		return
 	}
 	switch request.op {
+	case "issueDirectConsent", "lookupDirectConsent":
+		if fixture.historyRecovery && fixture.markerExists("advance-clock") {
+			fixture.observeConsentTraffic(w, r, request)
+			return
+		}
 	case "invalidateDirectConsent":
 		if fixture.revokeConsent {
 			fixture.observeInvalidation(w, r, request)
@@ -123,6 +145,11 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	}
 }
 
+func (fixture *relayFirstContactLostReply) markerExists(name string) bool {
+	_, err := os.Stat(filepath.Join(fixture.directory, name))
+	return err == nil
+}
+
 func (fixture *relayFirstContactLostReply) observeInvalidation(w http.ResponseWriter, r *http.Request, request relayMailboxHTTPRequest) {
 	fixture.mu.Lock()
 	drop := len(fixture.invalidations) == 0
@@ -139,10 +166,24 @@ func (fixture *relayFirstContactLostReply) observeInvalidation(w http.ResponseWr
 }
 
 func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.ResponseWriter, r *http.Request, request relayMailboxHTTPRequest) {
+	advanced := fixture.historyRecovery && fixture.markerExists("advance-clock")
 	reply := &relayFirstContactFixtureResponse{ResponseWriter: w}
 	fixture.next.ServeHTTP(reply, r)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
+	if advanced && (request.op == "issueDirectConsent" || request.op == "confirmDirectConsent") {
+		fixture.recoveryIssuance++
+	}
+	if request.op == "issueDirectConsent" {
+		return
+	}
+	if request.op == "lookupDirectConsent" {
+		var status relayDirectConsentHTTPStatus
+		if reply.status == http.StatusOK && json.Unmarshal(reply.body.Bytes(), &status) == nil && status.Active {
+			fixture.recoveryLookups = append(fixture.recoveryLookups, request.digest)
+		}
+		return
+	}
 	if request.op == "submit" {
 		fixture.directSubmits = append(fixture.directSubmits, reply.status)
 		if fixture.historyDirect && reply.status == http.StatusOK {
@@ -151,7 +192,7 @@ func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.Response
 				digest := sha256.Sum256(packet)
 				clear(packet)
 				fixture.historyPackets = append(fixture.historyPackets, relayNativeHistoryPacket{request.envelopeID,
-					request.recipientID, request.recipientDeviceID, hex.EncodeToString(digest[:])})
+					request.recipientID, request.recipientDeviceID, hex.EncodeToString(digest[:]), request.routeRevision})
 			}
 		}
 		return
@@ -161,6 +202,9 @@ func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.Response
 		return
 	}
 	fixture.consentReplies = append(fixture.consentReplies, *body.Committed)
+	if *body.Committed && fixture.confirmedDigest == "" {
+		fixture.confirmedDigest = request.digest
+	}
 	if len(fixture.consentReplies) == 1 && !*body.Committed {
 		// This test-only barrier orders the first ordinary attempt after the
 		// real Relay has durably recorded its first consent.
@@ -217,7 +261,10 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	defer clear(input)
 	command := exec.CommandContext(ctx, electron, path)
 	hideWindow(command)
-	directory := t.TempDir()
+	directory := lost.directory
+	if directory == "" {
+		directory = t.TempDir()
+	}
 	if lost.bilateralConsent {
 		lost.mu.Lock()
 		lost.halfConfirmed = filepath.Join(directory, "half-confirmed")
@@ -231,8 +278,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	if err != nil {
 		lost.mu.Lock()
 		defer lost.mu.Unlock()
-		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, invalidations=%v)\n%s",
-			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, diagnostics.String())
+		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, invalidations=%v, restored=%d, offline=%d)\n%s",
+			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
 	}
 	var result struct {
 		RequestID        string `json:"requestId"`
@@ -256,6 +303,9 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	historyPackets := append([]relayNativeHistoryPacket(nil), lost.historyPackets...)
 	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
 	invalidateStatus := append([]int(nil), lost.invalidateStatus...)
+	confirmedDigest := lost.confirmedDigest
+	recoveryLookups := append([]string(nil), lost.recoveryLookups...)
+	recoveryIssuance, offlineRequests := lost.recoveryIssuance, lost.offlineRequests
 	lost.mu.Unlock()
 	for _, attempt := range attempts {
 		if attempt.requestID != result.RequestID || attempt.digest != result.ReceiptDigest {
@@ -301,6 +351,10 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			countRelayPacketDigest(packets, message.digest) != 1 || countRelayPacketDigest(packets, receipt.digest) != 1 {
 			t.Fatal("history message or authenticated receipt did not match the exact addressed broker packet")
 		}
+		if lost.historyRecovery && (message.routeRevision != 1 || receipt.routeRevision != 1) {
+			t.Fatalf("restored message and receipt did not carry the first confirmed route revision: message=%d, receipt=%d",
+				message.routeRevision, receipt.routeRevision)
+		}
 		t.Log("native Friends conversation sent text, recipient history saved it, and sender history verified the device-delivered receipt")
 	} else if lost.bilateralConsent {
 		wantPackets++
@@ -325,6 +379,18 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			t.Fatalf("expected an exact successful revocation retry, attempts=%d statuses=%v", len(invalidations), invalidateStatus)
 		}
 		t.Log("native block revoked both Relay directions; after a lost reply and storage reopen the exact invalidation settled and prior direct traffic was denied")
+	}
+	if lost.historyRecovery {
+		if !validHexID(confirmedDigest, 64) || len(recoveryLookups) < 2 || recoveryIssuance != 0 || offlineRequests == 0 {
+			t.Fatalf("expected lookup-only recovery and real Relay outage: active lookups=%d, issue/confirm=%d, offline requests=%d",
+				len(recoveryLookups), recoveryIssuance, offlineRequests)
+		}
+		for _, digest := range recoveryLookups {
+			if digest != confirmedDigest {
+				t.Fatal("restored active route used a different consent digest")
+			}
+		}
+		t.Log("both native histories restored the original active consent after first-contact expiry and delivered the text queued during outage")
 	}
 	if err != nil || len(packets) != wantPackets || countRelayPacketDigest(packets, result.ReceiptDigest) != 1 ||
 		countRelayPacketDigest(packets, result.ResolutionDigest) != 1 {

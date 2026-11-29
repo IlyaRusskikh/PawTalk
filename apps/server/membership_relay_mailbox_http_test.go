@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -59,11 +60,15 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 
 func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, electron string) {
 	t.Helper()
-	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, false, false)
+	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, false, "")
 }
 
-func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string, bilateralConsent, revokeConsent, historyDirect bool) {
+func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string,
+	bilateralConsent, revokeConsent bool, nativeHistoryMode string,
+) {
 	t.Helper()
+	historyDirect := nativeHistoryMode != ""
+	historyRecovery := nativeHistoryMode == "recover"
 	var node string
 	if electron == "" {
 		var err error
@@ -72,10 +77,28 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Skip("Node is not installed; run Relay mailbox HTTPS verification on the Client verification host")
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	timeout := 30 * time.Second
+	if historyRecovery {
+		timeout = 40 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	fixture := newRelayRosterTestFixture(t)
 	now := time.Now().Truncate(time.Millisecond)
+	var directory string
+	clock := time.Now
+	const clockAdvance = 30 * time.Second
+	if historyRecovery {
+		directory = t.TempDir()
+		advanced := filepath.Join(directory, "advance-clock")
+		clock = func() time.Time {
+			current := time.Now()
+			if _, err := os.Stat(advanced); err == nil {
+				return current.Add(clockAdvance)
+			}
+			return current
+		}
+	}
 	fixture.now = now
 	scope := fixture.scope
 	sender, recipient, sibling := newTestMemberSigner(61), newTestMemberSigner(62), newTestMemberSigner(63).device
@@ -177,7 +200,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		// authenticated sessions before their original server TTL elapses.
 		fixture.limits.MaxActive = 32
 	}
-	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, time.Now, rosterAuthority)
+	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, clock, rosterAuthority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +216,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		failureStep = 15
 	}
 	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef",
-		secret: secret, clock: time.Now, observe: func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+		secret: secret, clock: clock, observe: func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
 			if request.Head != head {
 				return relayHostObservationResponse{}, errors.New("unexpected sealed mailbox authority")
 			}
@@ -264,6 +287,10 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: time.Minute, policy: strings.Repeat("a", 64),
 		}}
 	}
+	if historyRecovery {
+		mailbox.friendRequests.maxTTL = 15 * time.Second
+		mailbox.directConsent.limits.maxLease = 2 * time.Minute
+	}
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +301,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
-			historyDirect: historyDirect}
+			historyDirect: historyDirect, historyRecovery: historyRecovery, directory: directory}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -323,6 +350,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"bilateralConsent": bilateralConsent,
 			"revokeConsent":    revokeConsent,
 			"historyDirect":    historyDirect,
+			"historyRecovery":  historyRecovery,
+			"clockAdvanceMs":   clockAdvance.Milliseconds(),
 		})
 		wantTransitions, wantRoutes := 10, 0
 		if bilateralConsent {

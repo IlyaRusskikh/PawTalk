@@ -337,6 +337,21 @@ test('local handshake authority fences both identity and signed proof handoffs',
   }
 });
 
+test('ordinary submit sends one exact optional safe route revision without fallback', async t => {
+  const relay = await fixture(t);
+  const mailbox = await relay.open();
+  for (const routeRevision of [undefined, null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '2']) {
+    await assert.rejects(mailbox.submit({ ...destination, routeRevision }), invalid);
+  }
+  const submitted = { ...destination, routeRevision: Number.MAX_SAFE_INTEGER };
+  const result = mailbox.submit(submitted, { withSend(start) { start(); } });
+  submitted.routeRevision = 3;
+  assert.equal(await result, '9223372036854775807');
+  assert.deepEqual(relay.seen.slice(2), [{ op: 'submit', ...destination, ciphertext: bytes.toString('base64'),
+    routeRevision: Number.MAX_SAFE_INTEGER }]);
+  mailbox.close();
+});
+
 const attachmentReservation = {
   requestId: hexId('1'), recipientId: destination.recipientId, recipientDeviceId: destination.recipientDeviceId,
   envelopeId: destination.envelopeId, expiresAtMs: destination.expiresAtMs, ciphertextBytes: bytes.length, digest,
@@ -1591,13 +1606,26 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   const { selectionRevision: _ignored, ...legacy } = input.context;
   assert.equal(await provider.authorize({ ...input, context: legacy }), null);
   assert.equal(await provider.authorize({ ...input, context: { ...input.context, selectionRevision: 2 } }), null);
+  const expectedAuthority = { grantId: grant.grantId, grantRevision: 1, localRosterHead: local.rosterHead, peerRosterHead: peer.rosterHead };
+  assert.equal(await provider.authorize({ ...input, localOnly: true }), null);
+  for (const change of [{ grantId: hexId('9') }, { grantRevision: 2 }, { localRosterHead: hexId('a') },
+    { peerRosterHead: hexId('a') }, { extra: true }]) {
+    assert.equal(await provider.authorize({ ...input, expectedAuthority: { ...expectedAuthority, ...change } }), null);
+  }
+  const offline = await provider.authorize({ ...input, expectedAuthority, localOnly: true });
+  assert.deepEqual(offline.authority, expectedAuthority);
+  assert.equal(offline.mailbox, undefined);
+  assert.equal(await offline.withCurrent(() => true), true);
   assert.equal(relay.counts().connects, 0);
-  const lease = await provider.authorize(input);
+  const lease = await provider.authorize({ ...input, expectedAuthority });
+  assert.deepEqual(lease.authority, expectedAuthority);
   assert.equal(lease.expiresAtMs, at + 25_000);
   assert.equal((await provider.authorize(input)).mailbox, lease.mailbox);
   assert.deepEqual(await lease.mailbox.lookupDirectConsent({ digest }, { withSend: lease.withCurrent }), { active: false });
   assert.equal((await admissions.retire({ result: grant, expectedRevision: 1, requireCurrent })).status, 'retired');
   assert.equal(await lease.withCurrent(() => assert.fail('retired admission reached handoff')), null);
+  assert.equal(await offline.withCurrent(() => assert.fail('retired admission reached local staging')), null);
+  assert.equal(await provider.authorize({ ...input, expectedAuthority, localOnly: true }), null);
   assert.equal(await provider.authorize(input), null);
   assert.equal((await admissions.save({ result: { ...grant, grantId: hexId('9') }, expectedRevision: 2, requireCurrent })).status, 'saved');
   const renewed = await provider.authorize(input);
