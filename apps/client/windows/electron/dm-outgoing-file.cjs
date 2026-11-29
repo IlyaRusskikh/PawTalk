@@ -1,0 +1,223 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { encodeDMFileEnvelope } = require('./dm-file-envelope.cjs');
+const { readFriendsFileManifest } = require('./friends-file-manifest.cjs');
+const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+
+const markerNamespace = 'dm-outgoing-file';
+const fileNamespace = 'dm-outgoing-file-core';
+const indexNamespace = 'dm-outgoing-file-queue';
+const recordVersion = 1;
+const maxEntries = 128;
+const maxPage = 40;
+const idPattern = /^[a-f0-9]{64}$/;
+const entryPattern = /^[a-f0-9]{192}$/;
+const isId = value => typeof value === 'string' && idPattern.test(value);
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+class FileAuthorizationLost extends Error {}
+
+function invalidIndex() {
+  return new Error('Invalid outgoing Friends attachment index');
+}
+
+function ownerKey({ senderProfileId, senderDeviceId }) {
+  return `${senderProfileId}.${senderDeviceId}`;
+}
+
+function entryKey({ recipientProfileId, recipientDeviceId, envelopeId }) {
+  return recipientProfileId + recipientDeviceId + envelopeId;
+}
+
+function physicalKey(address) {
+  return `${ownerKey(address)}.${address.recipientProfileId}.${address.recipientDeviceId}.${address.envelopeId}`;
+}
+
+function addressFromEntry(owner, entry) {
+  return { ...owner, recipientProfileId: entry.slice(0, 64), recipientDeviceId: entry.slice(64, 128), envelopeId: entry.slice(128) };
+}
+
+function validEntry(owner, value) {
+  return typeof value === 'string' && entryPattern.test(value) && !value.startsWith(owner.senderProfileId);
+}
+
+async function readIndex(tx, owner) {
+  const encoded = await tx.getState(indexNamespace, ownerKey(owner));
+  if (encoded === null) return [];
+  if (!Buffer.isBuffer(encoded) || encoded.length > 2 + maxEntries * 195) throw invalidIndex();
+  let entries;
+  try { entries = JSON.parse(encoded.toString('utf8')); } catch { throw invalidIndex(); }
+  if (!Array.isArray(entries) || entries.length === 0 || entries.length > maxEntries ||
+      entries.some((entry, index) => !validEntry(owner, entry) || index > 0 && entry <= entries[index - 1])) throw invalidIndex();
+  return entries;
+}
+
+async function currentRevision(tx, storage, address, nowMs) {
+  const pairs = new FriendsPairStore({ storage, localProfileId: address.senderProfileId });
+  const snapshot = await pairs.readPairFromTransaction(tx, address.senderProfileId, address.recipientProfileId);
+  const pair = snapshot?.pair;
+  return pair && !pair.blocked && pair.friendSinceMs !== null && pair.changedAtMs <= nowMs ? pair.revision : null;
+}
+
+function queueDescriptor({ manifest, binding }) {
+  return { fileId: manifest.file.fileId, messageId: manifest.file.messageId, originAuthorization: manifest.file.originAuthorization,
+    ciphertextBytes: manifest.ciphertextBytes, ciphertextDigest: manifest.ciphertextDigest,
+    recipientAuthorization: binding.recipientAuthorization, reference: binding.reference };
+}
+
+async function readMarker(tx, address) {
+  const encoded = await tx.getState(markerNamespace, physicalKey(address));
+  if (encoded === null) return null;
+  if (!Buffer.isBuffer(encoded) || encoded.length > 2048) throw invalidIndex();
+  let marker;
+  try { marker = JSON.parse(encoded.toString('utf8')); } catch { throw invalidIndex(); }
+  if (marker?.version !== recordVersion || !positive(marker.revision) || !isId(marker.intentDigest) || !isId(marker.packetDigest)) {
+    throw invalidIndex();
+  }
+  const { descriptor } = marker;
+  const { fileId, messageId, originAuthorization, ciphertextBytes, ciphertextDigest, recipientAuthorization, reference } = descriptor ?? {};
+  const { relayId, generationId, objectId, routeRevision, expiresAtMs } = reference ?? {};
+  if (![fileId, messageId, originAuthorization, ciphertextDigest, recipientAuthorization, relayId, generationId, objectId].every(isId) ||
+      !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes < fileTagBytes || ciphertextBytes > maxFileBytes + fileTagBytes ||
+      !positive(routeRevision) || !positive(expiresAtMs)) throw invalidIndex();
+  const canonical = { version: recordVersion, revision: marker.revision, intentDigest: marker.intentDigest, packetDigest: marker.packetDigest,
+    descriptor: { fileId, messageId, originAuthorization, ciphertextBytes, ciphertextDigest, recipientAuthorization,
+      reference: { relayId, generationId, objectId, routeRevision, expiresAtMs } } };
+  if (!encoded.equals(Buffer.from(JSON.stringify(canonical)))) throw invalidIndex();
+  return canonical;
+}
+
+async function readPrepared(tx, storage, address, nowMs) {
+  const marker = await readMarker(tx, address);
+  if (marker === null || marker.descriptor.reference.expiresAtMs <= nowMs ||
+      marker.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
+  const packet = await tx.getOutgoing(address);
+  if (!packet || digest(packet.ciphertext) !== marker.packetDigest) throw invalidIndex();
+  return { ...packet, descriptor: marker.descriptor };
+}
+
+async function pendingDescriptor(tx, storage, owner, entry, nowMs) {
+  const address = addressFromEntry(owner, entry);
+  const prepared = await readPrepared(tx, storage, address, nowMs);
+  return prepared?.receiptDigest === null ? { address, ...prepared.descriptor } : null;
+}
+
+async function includePending(tx, storage, address, nowMs) {
+  let entries = await readIndex(tx, address);
+  const entry = entryKey(address);
+  if (entries.includes(entry)) throw invalidIndex();
+  if (entries.length === maxEntries) {
+    const owner = { senderProfileId: address.senderProfileId, senderDeviceId: address.senderDeviceId };
+    const active = [];
+    for (const existing of entries) {
+      if (await pendingDescriptor(tx, storage, owner, existing, nowMs)) active.push(existing);
+    }
+    entries = active;
+    if (entries.length === maxEntries) return false;
+  }
+  entries.push(entry);
+  entries.sort();
+  await tx.putState(indexNamespace, ownerKey(address), Buffer.from(JSON.stringify(entries)));
+  return true;
+}
+
+// Trusted main supplies exact live route/device authority and positive v3
+// recipient support. The read-only sealed verifier checks the persisted file
+// in this writer transaction. Callers independently verify bytes at egress.
+async function stageOutgoingDMFile({ storage, address: input, manifest: rawManifest, binding: rawBinding,
+  requireCurrent, supportsRecipient, verifySealed, now = Date.now }) {
+  if ([requireCurrent, supportsRecipient, verifySealed, now].some(callback => typeof callback !== 'function')) {
+    throw new Error('Invalid outgoing Friends attachment authorization');
+  }
+  const address = copyDMAddress(input);
+  const manifest = readFriendsFileManifest(rawManifest);
+  const plaintext = encodeDMFileEnvelope(address, manifest, rawBinding);
+  try {
+    // Encoding validates the exact fields. Copy the route before awaiting any
+    // authorization, file read or storage operation.
+    const { relayId, generationId, objectId, routeRevision, expiresAtMs } = rawBinding.reference;
+    const binding = Object.freeze({ recipientAuthorization: rawBinding.recipientAuthorization,
+      reference: Object.freeze({ relayId, generationId, objectId, routeRevision, expiresAtMs }) });
+    const scope = Object.freeze({ address, manifest, binding });
+    const descriptor = queueDescriptor(scope);
+    const intentDigest = digest(plaintext);
+    const coreBytes = Buffer.from(JSON.stringify(manifest));
+    const coreDigest = Buffer.from(digest(coreBytes), 'hex');
+    coreBytes.fill(0);
+    const fileKey = `${address.senderProfileId}.${manifest.file.fileId}`;
+    let observed = 0;
+    function authorizedTime() {
+      const at = now();
+      if (!positive(at) || at < observed || at >= binding.reference.expiresAtMs ||
+          requireCurrent(scope) !== true || supportsRecipient(scope) !== true) throw new FileAuthorizationLost();
+      observed = at;
+      return at;
+    }
+
+    authorizedTime();
+    return await storage.transaction(async tx => {
+      const revision = await currentRevision(tx, storage, address, authorizedTime());
+      if (revision === null) return { status: 'unavailable' };
+      const key = physicalKey(address);
+      const previous = await readMarker(tx, address);
+      const packet = await tx.getOutgoing(address);
+      const storedCore = await tx.getState(fileNamespace, fileKey);
+      if (storedCore !== null && (!Buffer.isBuffer(storedCore) || !storedCore.equals(coreDigest))) return { status: 'unavailable' };
+      const retry = previous !== null || packet !== null;
+      if (retry && (!storedCore || !previous || !packet || previous.revision !== revision ||
+          previous.intentDigest !== intentDigest || previous.packetDigest !== digest(packet.ciphertext) ||
+          JSON.stringify(previous.descriptor) !== JSON.stringify(descriptor))) return { status: 'unavailable' };
+
+      authorizedTime();
+      if (await verifySealed(scope, tx) !== true) return { status: 'unavailable' };
+      const at = authorizedTime();
+      if (retry) return { status: 'already-staged' };
+      if (typeof tx.encryptMessage !== 'function' || !await includePending(tx, storage, address, at)) return { status: 'unavailable' };
+      authorizedTime();
+      const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
+      authorizedTime();
+      await tx.saveOutgoing(address, ciphertext);
+      if (storedCore === null) await tx.insertState(fileNamespace, fileKey, coreDigest);
+      await tx.insertState(markerNamespace, key, Buffer.from(JSON.stringify({ version: recordVersion,
+        revision, intentDigest, packetDigest: digest(ciphertext), descriptor })));
+      authorizedTime();
+      return { status: 'staged' };
+    });
+  } catch (error) {
+    if (error instanceof FileAuthorizationLost) return { status: 'unavailable' };
+    throw error;
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+// Discovery and keyed reads are internal queue operations. They carry no
+// attachment key and confer no network authority on the caller.
+async function readStagedOutgoingDMFileFromTransaction(tx, { storage, address: input, nowMs }) {
+  if (!positive(nowMs)) return null;
+  const address = copyDMAddress(input);
+  if (address.senderProfileId === address.recipientProfileId) return null;
+  return readPrepared(tx, storage, address, nowMs);
+}
+
+async function listStagedOutgoingDMFiles({ storage, senderProfileId, senderDeviceId, nowMs, limit = maxPage, cursor = null }) {
+  const owner = { senderProfileId, senderDeviceId };
+  if (![senderProfileId, senderDeviceId].every(isId) || !positive(nowMs) || !Number.isInteger(limit) || limit < 1 || limit > maxPage ||
+      (cursor !== null && !validEntry(owner, cursor))) throw invalidIndex();
+  return storage.transaction(async tx => {
+    const entries = (await readIndex(tx, owner)).filter(entry => cursor === null || entry > cursor);
+    const page = entries.slice(0, limit);
+    const items = [];
+    for (const entry of page) {
+      const item = await pendingDescriptor(tx, storage, owner, entry, nowMs);
+      if (item !== null) items.push(item);
+    }
+    return { items, nextCursor: entries.length > limit ? page.at(-1) : null };
+  });
+}
+
+module.exports = { stageOutgoingDMFile, readStagedOutgoingDMFileFromTransaction, listStagedOutgoingDMFiles };

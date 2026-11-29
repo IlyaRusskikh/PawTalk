@@ -9,6 +9,7 @@ const { buildFriendsFileManifest, friendsFileAAD, readFriendsFileManifest } = re
 
 const namespace = 'friends-sealed-file';
 const uploadBlockBytes = 1024 * 1024;
+const manifestLimitBytes = 4096;
 
 async function sealedPath(directory, fileId) {
   // The caller holds the profile storage lease and supplies its private media
@@ -94,6 +95,27 @@ async function recordMatches(tx, manifest) {
     return record.equals(expected);
   } finally {
     expected.fill(0);
+    record.fill(0);
+  }
+}
+
+// Private main-process read. Queue discovery includes only the file locator;
+// the manifest (including its key) never needs to be sent over IPC.
+async function readFriendsSealedManifestFromTransaction(tx, { ownerProfileId, fileId }) {
+  if (typeof fileId !== 'string' || fileId.length !== 64 || /[^0-9a-f]/.test(fileId)) throw integrityError();
+  const record = await tx.getState(namespace, fileId);
+  if (record === null) return null;
+  let expected;
+  try {
+    if (record.length > manifestLimitBytes) throw integrityError();
+    const manifest = readFriendsFileManifest(JSON.parse(record.toString('utf8')));
+    expected = Buffer.from(JSON.stringify(manifest));
+    if (!record.equals(expected) || manifest.file.fileId !== fileId || manifest.file.originProfileId !== ownerProfileId) {
+      throw integrityError();
+    }
+    return manifest;
+  } finally {
+    expected?.fill(0);
     record.fill(0);
   }
 }
@@ -191,4 +213,5 @@ async function withFriendsSealedUploadSource({ directory, storage, manifest: inp
   return outcome.result;
 }
 
-module.exports = { persistFriendsSealedFile, verifyFriendsSealedFile, withFriendsSealedUploadSource };
+module.exports = { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction,
+  verifyFriendsSealedFile, withFriendsSealedUploadSource };

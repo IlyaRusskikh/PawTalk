@@ -7,8 +7,12 @@ import path from 'node:path';
 import test from 'node:test';
 import sealedStore from '../electron/friends-sealed-file-store.cjs';
 import transactionalState from '../electron/dm-transactional-state.cjs';
+import outbox from '../electron/dm-outgoing-file.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 
-const { persistFriendsSealedFile, verifyFriendsSealedFile, withFriendsSealedUploadSource } = sealedStore;
+const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction,
+  verifyFriendsSealedFile, withFriendsSealedUploadSource } = sealedStore;
 const { DMTransactionalState } = transactionalState;
 const id = char => char.repeat(64);
 const ownerProfileId = id('a');
@@ -56,6 +60,7 @@ async function fixture(t, native, payload = plaintext) {
   });
   return {
     directory,
+    storage: () => storage,
     final: path.join(directory, `${context.fileId}.sealed`),
     persist: changes => persistFriendsSealedFile({ directory, storage, ownerProfileId, source,
       context: { ...context, plaintextBytes: payload.length },
@@ -157,4 +162,57 @@ test('native protected manifest and exact sealed bytes survive closing and reope
   bytes[bytes.length - 1] ^= 1;
   await fs.writeFile(f.final, bytes);
   assert.equal(await f.verify(manifest), false);
+});
+
+test('the addressed outbox and upload source share the durable file across retries and reject a changed local file', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, native);
+  const peerRoot = Buffer.alloc(32, 11).toString('base64url');
+  const peerProfileId = friendsProfileIdForRoot(peerRoot);
+  const savedManifest = await f.persist({ context: { ...context, peerProfileId } });
+  const address = { senderProfileId: ownerProfileId, senderDeviceId: context.originDeviceId,
+    recipientProfileId: peerProfileId, recipientDeviceId: id('1'), envelopeId: id('2') };
+  const reference = { relayId: id('3'), generationId: id('4'), objectId: id('5'), routeRevision: 1, expiresAtMs: 300 };
+  const pair = { localProfileId: ownerProfileId, peerProfileId, blocked: false, closedThroughMs: 0,
+    revision: 1, changedAtMs: 60, friendSinceMs: 60,
+    requests: [{ requestId: id('6'), requestDigest: id('7'), senderProfileId: ownerProfileId,
+      recipientProfileId: peerProfileId, issuedAtMs: 40, expiresAtMs: 500, status: 'accepted' }] };
+  const friends = new pairStore.FriendsPairStore({ storage: f.storage(), localProfileId: ownerProfileId });
+  assert.equal(await friends.compareAndSetPair(ownerProfileId, peerProfileId, null, { peerRoot, peerTrust: 'tofu', pair }), true);
+  let encryptions = 0;
+  const stage = manifest => outbox.stageOutgoingDMFile({
+    storage: f.storage().delivery(tx => ({
+      async encryptMessage(_address, bytes) {
+        await tx.putState('test-ratchet', 'current', Buffer.of(++encryptions));
+        return createHash('sha256').update(bytes).digest();
+      },
+    })),
+    address, manifest, binding: { reference, recipientAuthorization: id('8') },
+    requireCurrent: () => true, supportsRecipient: () => true, now: () => 100,
+    verifySealed: (scope, tx) => verifyFriendsSealedFile({ directory: f.directory, tx, manifest: scope.manifest }),
+  });
+  assert.deepEqual(await stage(savedManifest), { status: 'staged' });
+  await f.reopen();
+  const storage = f.storage();
+  const readManifest = input => storage.transaction(tx => readFriendsSealedManifestFromTransaction(tx, input));
+  const { items } = await outbox.listStagedOutgoingDMFiles({ storage, senderProfileId: ownerProfileId,
+    senderDeviceId: context.originDeviceId, nowMs: 100 });
+  assert.equal(items.length, 1);
+  assert.deepEqual(items[0].address, address);
+  const { fileId } = items[0];
+  const manifest = await readManifest({ ownerProfileId, fileId });
+  assert.deepEqual(manifest, savedManifest);
+  await assert.rejects(readManifest({ ownerProfileId: peerProfileId, fileId }), { code: 'DM_FILE_SEALED_INTEGRITY' });
+  assert.equal(await readManifest({ ownerProfileId, fileId: id('9') }), null);
+  assert.deepEqual(await stage(manifest), { status: 'already-staged' });
+  const bytes = await fs.readFile(f.final);
+  await f.upload(manifest, async open => {
+    const chunks = [];
+    for await (const chunk of await open(0, bytes.length)) chunks.push(chunk);
+    assert.deepEqual(Buffer.concat(chunks), bytes);
+  });
+  bytes[0] ^= 1;
+  await fs.writeFile(f.final, bytes);
+  assert.deepEqual(await stage(manifest), { status: 'unavailable' });
+  assert.equal(encryptions, 1);
 });
