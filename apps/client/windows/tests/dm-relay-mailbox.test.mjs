@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
 import https from 'node:https';
@@ -6,6 +7,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
+import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 
 const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
@@ -637,22 +639,27 @@ test('response transport commits a signed result before ACK and retries after so
   assert.equal(acks, 2);
 });
 
-test('response transport resends exactly the already sealed packet', async t => {
+test('response transport retries the exact packet and fences handoff against a local block', async t => {
   const local = resolutionProfile(hexId('1'));
   const peer = resolutionProfile(hexId('2'));
   const requestId = hexId('b');
   const nowMs = 1_800_000_000_000;
   let submissions = 0;
-  const relay = await fixture(t, (input, response, reply) => {
+  let pairs;
+  const relay = await fixture(t, async (input, response, reply) => {
     assert.deepEqual(input, { op: 'submitFriendResolution', requestId, requesterId: peer.profileId,
       ciphertext: bytes.toString('base64'), expiresAtMs: nowMs + 60_000 });
+    // A relay response can wait for another local operation to finish.
+    assert.equal((await pairs.readPair(local.profileId, peer.profileId)).pair.revision, 2);
     if (++submissions === 1) response.destroy();
     else reply(response, 200, { sequence: '8', expiresAtMs: nowMs + 50_000 });
     return true;
   }, undefined, { scopes: 2, profileId: local.profileId, deviceId: local.deviceId }, true, true);
   const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
   const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
-  const { request, storage } = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId);
+  const seeded = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId);
+  const { request, storage } = seeded;
+  pairs = seeded.pairs;
   const selection = { peerProfileId: peer.profileId, requestId };
   let encrypted = 0;
   const staged = await stageFirstContactResolution({ storage, local, localRoot: local.root, ...selection, kind: 'accept',
@@ -668,9 +675,19 @@ test('response transport resends exactly the already sealed packet', async t => 
     bindSignal: () => () => ({ encryptMessage() { encrypted++; return bytes; } }),
   });
   assert.deepEqual(staged, { status: 'staged', envelopeId: requestId });
+  const transactionScope = new AsyncLocalStorage();
+  const transaction = storage.transaction.bind(storage);
+  t.mock.method(storage, 'transaction', callback => transaction(tx => transactionScope.run(tx, () => callback(tx))));
+  const protectedHandoffs = [];
+  const sendRequest = https.request;
+  t.mock.method(https, 'request', function (url, options, callback) {
+    if (options?.headers?.Authorization) protectedHandoffs.push(Boolean(transactionScope.getStore()));
+    return sendRequest.call(this, url, options, callback);
+  });
   let authorized = true;
-  const worker = connection => createFirstContactResolutionTransport({ storage, mailbox: connection, local,
-    now: () => nowMs, requireCurrent: () => authorized, withCurrent: (_locator, callback) => callback() });
+  const worker = (connection, withCurrent = (_locator, callback) => callback()) =>
+    createFirstContactResolutionTransport({ storage, mailbox: connection, local, now: () => nowMs,
+      requireCurrent: () => authorized, withCurrent });
   const accepted = { status: 'relay-accepted', sequence: '8', expiresAtMs: nowMs + 50_000 };
   assert.deepEqual(await worker(mailbox).submit(selection), { status: 'retry' });
   const reconnected = await relay.open({ origin: route.origin });
@@ -678,6 +695,22 @@ test('response transport resends exactly the already sealed packet', async t => 
   assert.deepEqual(await worker(reconnected).submit(selection), { status: 'authority-expired' });
   authorized = true;
   assert.deepEqual(await worker(reconnected).submit(selection), accepted);
+
+  let checks = 0;
+  const result = await worker(reconnected, async (_locator, callback) => {
+    if (++checks === 2) {
+      const current = await pairs.readPair(local.profileId, peer.profileId);
+      const blocked = applyFriendshipEvent({ localProfileId: local.profileId, peerProfileId: peer.profileId,
+        previous: current.pair, nowMs, maximumRequests: 8,
+        event: { kind: 'block', actorProfileId: local.profileId, expectedRevision: current.pair.revision } });
+      assert.equal(blocked.decision, 'blocked');
+      assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, current, { ...current, pair: blocked.nextState }), true);
+    }
+    return callback();
+  }).submit(selection);
+  assert.deepEqual(result, { status: 'authority-expired' });
+  assert.equal(checks, 2);
+  assert.deepEqual(protectedHandoffs, [true, true]);
   assert.equal(submissions, 2);
   assert.equal(encrypted, 1);
 });

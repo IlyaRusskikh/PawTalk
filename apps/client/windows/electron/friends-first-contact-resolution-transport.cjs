@@ -2,7 +2,8 @@
 
 const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
 const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
-const { readStagedFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
+const { readStagedFirstContactResolution, readStagedFirstContactResolutionFromTransaction } =
+  require('./friends-first-contact-resolution-send.cjs');
 const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener, loadFirstContactResolutionReceipt } =
   require('./friends-first-contact-resolution-inbox.cjs');
 
@@ -79,19 +80,20 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
 
   async function submit(input) {
     return run('send', input, async ({ locator, fenced, live, signal, peerProfileId, requestId }) => {
-      const load = () => readStagedFirstContactResolution({ storage, local: identity, peerProfileId, requestId, now: readTime });
-      const packet = await fenced(load);
+      const selection = { storage, local: identity, peerProfileId, requestId, now: readTime };
+      const packet = await fenced(() => readStagedFirstContactResolution(selection));
       if (!packet || !sameLocator(packet.locator, locator)) return { status: 'response-unavailable' };
       const ciphertext = Buffer.from(packet.ciphertext);
       const accepted = await mailbox.submitFriendResolution({ requesterId: peerProfileId, requestId,
-        expiresAtMs: packet.expiresAtMs, ciphertext }, { signal, withSend: start => fenced(async () => {
-        const staged = await load();
+        expiresAtMs: packet.expiresAtMs, ciphertext }, { signal, withSend: start => fenced(() => storage.transaction(async tx => {
+        const staged = await readStagedFirstContactResolutionFromTransaction(tx, selection);
         if (!staged || !sameLocator(staged.locator, locator) || staged.expiresAtMs !== packet.expiresAtMs ||
             !staged.ciphertext.equals(ciphertext) || !live() || readTime() >= staged.expiresAtMs) {
           throw new ResolutionAuthorizationLost();
         }
+        // Serialize local relationship changes with handoff, then release before waiting for the relay.
         start();
-      }) });
+      })) });
       return { status: 'relay-accepted', ...accepted };
     });
   }

@@ -98,15 +98,18 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
 // A restarted sender can recover exactly the sealed reply without signing or
 // touching the ratchet. A transport must reauthorize this locator at handoff.
 async function readStagedFirstContactResolution({ storage, local, peerProfileId, requestId, now = Date.now }) {
-  const slot = locatorScope(local, peerProfileId, requestId);
-  return storage.transaction(async tx => {
-    const at = now();
-    if (!isTime(at)) return null;
-    const locator = await readFirstContactReturnFromTransaction(tx, slot, at);
-    if (!locator) return null;
-    const packet = await readOutgoingFriendPacketFromTransaction(tx, { storage, ...outboxScope(locator), now: () => at });
-    return packet ? Object.freeze({ ...packet, locator }) : null;
-  });
+  return storage.transaction(tx => readStagedFirstContactResolutionFromTransaction(tx, {
+    storage, local, peerProfileId, requestId, now,
+  }));
 }
 
-module.exports = { stageFirstContactResolution, readStagedFirstContactResolution };
+async function readStagedFirstContactResolutionFromTransaction(tx, { storage, local, peerProfileId, requestId, now }) {
+  const at = now();
+  if (!isTime(at)) return null;
+  const locator = await readFirstContactReturnFromTransaction(tx, locatorScope(local, peerProfileId, requestId), at);
+  if (!locator) return null;
+  const packet = await readOutgoingFriendPacketFromTransaction(tx, { storage, ...outboxScope(locator), now: () => at });
+  return packet ? Object.freeze({ ...packet, locator }) : null;
+}
+
+module.exports = { stageFirstContactResolution, readStagedFirstContactResolution, readStagedFirstContactResolutionFromTransaction };
