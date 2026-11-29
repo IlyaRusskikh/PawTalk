@@ -24,6 +24,7 @@ const (
 )
 
 var relayOptionalMailboxTables = []string{
+	relaypolicy.AttachmentTable,
 	relayDeviceMailboxRouteTable,
 	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
@@ -39,6 +40,7 @@ var relayOptionalMailboxTables = []string{
 }
 
 var relayResetTables = []string{
+	relaypolicy.AttachmentTable,
 	relayDeviceMailboxRouteTable,
 	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,
@@ -66,6 +68,7 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relaypolicy.AttachmentTable,
 	relayDeviceMailboxRouteTable,
 	relayDirectRoutePermissionTable,
 	relaySignalIdentityTable,

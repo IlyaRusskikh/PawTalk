@@ -282,6 +282,27 @@ CREATE TABLE IF NOT EXISTS relay_device_mailbox (
     PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_attachments (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    object_id BLOB NOT NULL CHECK (length(object_id) = 32),
+    request_id BLOB NOT NULL CHECK (length(request_id) = 32),
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    recipient_device_id TEXT NOT NULL,
+    sender_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    recipient_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    route_revision INTEGER NOT NULL CHECK (route_revision > 0),
+    ciphertext_bytes INTEGER NOT NULL CHECK (ciphertext_bytes > 0),
+    ciphertext_digest BLOB NOT NULL CHECK (length(ciphertext_digest) = 32),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    state INTEGER NOT NULL CHECK (state IN (1, 2, 3, 4)),
+    PRIMARY KEY (relay_id, generation_id, object_id),
+    UNIQUE (relay_id, generation_id, sender_id, sender_device_id, request_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox_route_revision (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,
