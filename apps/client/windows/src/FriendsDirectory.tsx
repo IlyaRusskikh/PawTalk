@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Icon } from './Controls';
 import { t } from './i18n';
 import { Button } from './ui/Button';
@@ -11,6 +11,20 @@ export type FriendsDirectoryAccess = {
 
 type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
+
+function navigateConversationRows(event: KeyboardEvent<HTMLUListElement>) {
+  if (event.defaultPrevented || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
+      !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || !(event.target instanceof HTMLElement)) return;
+  const button = event.target.closest('button[data-friends-conversation]');
+  if (!button) return;
+  const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button[data-friends-conversation]:enabled')];
+  const current = buttons.findIndex(row => row === button);
+  if (current < 0) return;
+  event.preventDefault();
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+    current + (event.key === 'ArrowDown' ? 1 : -1);
+  buttons[next]?.focus();
+}
 
 export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unreadOnly, onUnreadOnlyChange,
   hiddenOnly, refreshPaused = false, onUnblock, onResolve }: FriendsDirectoryAccess & {
@@ -196,7 +210,8 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     {view.status === 'ready' && <>
       {onUnreadOnlyChange && <Button type="button" aria-pressed={unreadOnly ?? false}
         onClick={() => onUnreadOnlyChange(!unreadOnly)}>{t('Только непрочитанные')}</Button>}
-      {visibleRows.length > 0 && <ul className="friends-directory-rows">{visibleRows.map(row => {
+      {visibleRows.length > 0 && <ul className="friends-directory-rows"
+        onKeyDown={kind === 'friends' && onOpen ? navigateConversationRows : undefined}>{visibleRows.map(row => {
         const alias = kind === 'friends' && 'alias' in row ? row.alias : undefined;
         const unread = kind === 'friends' && 'unread' in row ? row.unread ?? 0 : 0;
         const countId = unread > 0 ? id + '-unread-' + row.peerId : undefined;
@@ -208,7 +223,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
         return <li key={row.peerId}>
           {kind === 'friends' && onOpen
-            ? <Button type="button" disabled={loadingMore} aria-describedby={description}
+            ? <Button type="button" disabled={loadingMore} aria-describedby={description} data-friends-conversation
               onClick={() => onOpen(row.peerId)}>{label}</Button>
             : label}
           {alias && publicId}

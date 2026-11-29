@@ -1568,6 +1568,10 @@ export function ServerApp() {
           {requestsBadge ? <span id={friendsBadgeId + '-requests'} className="friends-navigation-badge" role="img"
             aria-label={t('Входящих запросов: {0}', requestsBadge)}>{requestsBadge}</span> : null}
         </button>}
+        {showFriends.inspectContactCard && <button type="button" className="member-channel friends-nav-add-contact"
+          aria-current={friendsPage === 'add-contact' ? 'page' : undefined} onClick={() => openFriendsPage('add-contact')}>
+          <Icon name="invite"/><span>{t('Добавить контакт')}</span>
+        </button>}
         {showFriends.blocked && <button type="button" className="member-channel friends-nav-blocked"
           aria-current={friendsPage === 'blocked' ? 'page' : undefined} onClick={() => openFriendsPage('blocked')}>
           <Icon name="lock"/><span>{t('Заблокированные')}</span>

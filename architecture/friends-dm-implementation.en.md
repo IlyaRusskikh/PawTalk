@@ -272,6 +272,8 @@ The Paw editor can preview the current draft with the common Markdown renderer. 
 
 The message context menu reuses Community keyboard navigation, confirmation and the Shift-delete shortcut. Copy writes the original message text through the Friends clipboard handler while the protected window is active and unlocked. Reply and delete appear only when available for the selected row.
 
+The Paw navigation opens the existing signed contact-card verifier on its own page. Locking or leaving the foreground clears both the input and the preview. The page verifies the card and shows its profile ID for confirmation through a separate channel. Sending an outgoing request from this page is still pending. In the confirmed conversation list, Up, Down, Home and End move focus among available rows without opening a conversation.
+
 An open confirmed conversation reads newly saved messages through a separate opaque update cursor. The Client checks the current foreground profile and relationship on every page. It adds the new records in storage order while keeping the older-history cursor, draft, and editor focus. The Client marks messages read only after it has read the complete unread range through the requested point. A live update keeps its unread state while the user is browsing older rows.
 
 Personal history uses the same Markdown display as channel messages. Web links require deliberate activation. Merely opening a conversation never fetches linked GIFs or other remote previews.

@@ -292,7 +292,8 @@ dialog.chat-edit-modal .form-fields textarea, .chat-inline-edit textarea {
 .chat-menu-separator { height: 1px; margin: 6px 7px; background: var(--line); }
 .chat-message-menu .chat-menu-delete { color: var(--danger); }
 .chat-message-menu .chat-menu-delete:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); }
-.modal .form-fields textarea { width: 100%; box-sizing: border-box; resize: vertical; padding: 12px; font: inherit; border: 1px solid var(--line); border-radius: calc(var(--ui-radius) * .5); }
+.modal .form-fields textarea, .friends-contact-card-verification textarea { width: 100%; box-sizing: border-box; resize: vertical; padding: 12px; font: inherit; border: 1px solid var(--line); border-radius: calc(var(--ui-radius) * .5); }
+.home-friends-profile > .friends-contact-card-verification textarea { background: var(--surface); color: var(--text); }
 .notification-previews { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .notification-previews button { background: var(--raised); padding: 10px 14px; border-radius: calc(var(--ui-radius) * .5); }
 

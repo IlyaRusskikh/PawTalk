@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } f
 import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
 import { FriendsDirectory } from './FriendsDirectory';
-import { FriendsContactCardDialog } from './FriendsContactCardDialog';
+import { FriendsContactCardVerifier } from './FriendsContactCardDialog';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -35,6 +35,7 @@ type FriendsProfileAccess = {
   copy?(profileId: string): Promise<void>;
   copyContactCard?(profileId: string): Promise<void>;
   inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
+  onPrivacyClear?(callback: () => void): () => void;
 };
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
@@ -56,6 +57,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       load: getFriendsIdentity, create: createFriendsIdentity,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
+      onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
           onChanged: onFriendsDirectoryChanged } : undefined,
@@ -81,9 +83,10 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
 type CopyTarget = 'id' | 'card';
 type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
 
-export type FriendsPage = 'friends' | 'requests' | 'blocked' | 'profile';
+export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, history, directory, blocked, page, headingRef, onCreated }: FriendsProfileAccess & {
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, onPrivacyClear,
+  history, directory, blocked, page, headingRef, onCreated }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   onCreated(): void;
@@ -134,7 +137,11 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }, []);
 
   useLayoutEffect(() => {
-    if (page !== 'profile') dismissNotifications();
+    if (page !== 'profile') {
+      dismissNotifications();
+      restoreInspectFocus.current = false;
+      setInspectingContactCard(false);
+    }
   }, [dismissNotifications, page]);
   useEffect(() => {
     if (notificationsOpen) return;
@@ -206,7 +213,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }
 
   const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' :
-    page === 'blocked' ? 'Заблокированные' : 'Друзья';
+    page === 'add-contact' ? 'Добавить контакт' : page === 'blocked' ? 'Заблокированные' : 'Друзья';
   const waitForConversation = ((page === 'requests' || page === 'blocked') && conversationOperation !== 'idle') ||
     (page === 'friends' && conversationOperation === 'awaiting-navigation');
 
@@ -254,7 +261,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           }}>
             {t('Проверить карточку контакта')}
           </Button>
-          {inspectingContactCard && <FriendsContactCardDialog inspect={inspectContactCard} onClose={() => {
+          {inspectingContactCard && <FriendsContactCardVerifier inspect={inspectContactCard} onClear={onPrivacyClear} onClose={() => {
             restoreInspectFocus.current = true;
             setInspectingContactCard(false);
           }}/>}
@@ -276,6 +283,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </>}
       </>}
     </div>
+    {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&
+      <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} onClear={onPrivacyClear}/>}
     {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}
     {state.status === 'ready' && !waitForConversation && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
       key={state.profileId + ':' + page} kind={page}

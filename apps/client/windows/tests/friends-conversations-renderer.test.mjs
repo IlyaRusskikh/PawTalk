@@ -236,8 +236,21 @@ async function run() {
   const initialResume = await request(resumes, 0, []);
   check(contacts.length === 0, 'Directory read competed with resume');
   initialResume.resolve({ status:'none' });
-  (await request(contacts, 0, [null])).resolve(directoryPage(peerId));
-  await click(peerId);
+  (await request(contacts, 0, [null])).resolve({ status:'ready',
+    rows:[{ peerId }, { peerId:secondPeer, alias:'Second contact' }], nextCursor:null });
+  const firstRow = await until(() => button(peerId), 'Missing first conversation');
+  const secondRow = await until(() => button('Second contact'), 'Missing another conversation');
+  const navigation = (row, key, options = {}) => row.dispatchEvent(new KeyboardEvent('keydown', {
+    key, bubbles:true, cancelable:true, ...options,
+  }));
+  firstRow.focus();
+  check(!navigation(firstRow, 'ArrowDown') && document.activeElement === secondRow, 'Down did not focus the next conversation');
+  check(!navigation(secondRow, 'ArrowUp') && document.activeElement === firstRow, 'Up did not focus the previous conversation');
+  check(!navigation(firstRow, 'End') && document.activeElement === secondRow, 'End did not focus the final loaded conversation');
+  check(navigation(secondRow, 'Home', { ctrlKey:true }) && document.activeElement === secondRow, 'List intercepted a modified shortcut');
+  check(!navigation(secondRow, 'Home') && document.activeElement === firstRow, 'Home did not focus the first conversation');
+  check(opens.length === 0 && contacts.length === 1, 'Arrow navigation opened a conversation or read extra data');
+  firstRow.click();
   (await request(opens, 0, [peerId, null])).resolve({ status:'ready', peerId, nextCursor:null, items:[] });
   await until(() => shown('Сохранённых входящих сообщений пока нет.') && button('Друзья'),
     'Confirmed contact did not open empty protected history');
@@ -1873,6 +1886,7 @@ async function runNavigationBadges() {
   const badgeListeners = new Set();
   const systemAccessReads = [];
   const systemAccessListeners = new Set();
+  const cardChecks = [];
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -1891,6 +1905,7 @@ async function runNavigationBadges() {
     ...window.desktop,
     listFriendsContacts: async () => ({ status:'ready', rows:[], nextCursor:null }),
     listFriendsRequests: async () => ({ status:'ready', rows:[], nextCursor:null }),
+    inspectFriendsContactCard: (...args) => deferred(cardChecks, args),
     resumeFriendsConversation: async () => ({ status:'none' }),
     capabilities: async () => ({ native:false }),
     configureKeys: async () => ({ failed:[] }),
@@ -1921,6 +1936,7 @@ async function runNavigationBadges() {
   const publishSystemAccess = state => { for (const callback of systemAccessListeners) callback(state); };
   const paw = () => document.querySelector('.member-home');
   const requestsTab = () => document.querySelector('.friends-nav-requests');
+  const addContactTab = () => document.querySelector('.friends-nav-add-contact');
   const badge = anchor => anchor()?.querySelector('.friends-navigation-badge');
   const communityBadge = () => document.querySelector('.member-server-list .member-unread-badge')?.textContent;
   const noBadges = () => !badge(paw) && !badge(requestsTab);
@@ -1928,7 +1944,7 @@ async function runNavigationBadges() {
   try {
     rail.render(createElement(ServerApp));
     const initialAccess = await request(systemAccessReads, 0, []);
-    check(!requestsTab() && noBadges(), 'Paw displayed private navigation before checking the Windows session');
+    check(!requestsTab() && !addContactTab() && noBadges(), 'Paw displayed private navigation before checking the Windows session');
     publishSystemAccess('available');
     const initial = await request(badgeReads, 0, []);
     await until(() => paw() && requestsTab() && communityBadge() === '7', 'Paw/Requests or independent Community badge missing');
@@ -2016,6 +2032,52 @@ async function runNavigationBadges() {
     publishSystemAccess('available');
     await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && document.activeElement?.id === 'home-friends-title',
       'Restoring Windows access in Paw did not return keyboard focus to the selected page');
+
+    addContactTab().click();
+    const cardField = await until(() => profile()?.querySelector('.friends-contact-card-verification textarea'),
+      'The Paw rail did not open contact-card verification');
+    check(addContactTab().getAttribute('aria-current') === 'page' &&
+      document.activeElement?.textContent === 'Добавить контакт', 'Add contact navigation did not focus the page heading');
+    function enterCard(card) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(cardField, card);
+      cardField.dispatchEvent(new Event('input', { bubbles:true }));
+    }
+    enterCard('fixture signed contact card');
+    await click('Проверить');
+    const lateCard = await request(cardChecks, 0, ['fixture signed contact card']);
+    for (const clear of listeners) clear();
+    lateCard.resolve({ status:'verified-card', profileId:secondPeer });
+    await until(() => cardField.value === '' && !shown(secondPeer), 'Privacy clear left a visible card or its draft');
+    await delay(25);
+    check(!shown('Подпись карточки действительна') && !profile()?.querySelector('input[readonly]'),
+      'A revoked check showed a late verified result');
+    enterCard('fixture retry contact card');
+    await click('Проверить');
+    (await request(cardChecks, 1, ['fixture retry contact card'])).resolve({ status:'invalid-card' });
+    await until(() => shown('Карточка контакта недействительна.'), 'Contact-card verification did not show a rejection');
+    enterCard('fixture valid contact card');
+    await click('Проверить');
+    (await request(cardChecks, 2, ['fixture valid contact card'])).resolve({ status:'verified-card', profileId:secondPeer });
+    await until(() => profile()?.querySelector('input[readonly]')?.value === secondPeer && cardField.value === '',
+      'Verified card did not display the authenticated ID and clear the input');
+    publishSystemAccess('locked');
+    await until(() => !addContactTab() && !cardField.isConnected && !shown(secondPeer), 'Windows lock retained the Add contact page');
+    publishSystemAccess('available');
+    await until(() => addContactTab()?.getAttribute('aria-current') === 'page' && document.activeElement?.id === 'home-friends-title',
+      'Unlock did not restore Add contact navigation and focus');
+    check(profile()?.querySelector('.friends-contact-card-verification textarea')?.value === '' &&
+      !profile()?.querySelector('input[readonly]'), 'Unlock restored a private card or verification result');
+
+    document.querySelector('.friends-nav-profile').click();
+    const verifyFromProfile = await until(() => button('Проверить карточку контакта'),
+      'The existing profile no longer opens the contact-card verifier');
+    verifyFromProfile.click();
+    const verifierDialog = await until(() => profile()?.querySelector('dialog[open]'),
+      'The existing contact-card modal did not open');
+    check(document.activeElement === verifierDialog.querySelector('textarea'), 'The existing modal did not focus its input');
+    verifierDialog.dispatchEvent(new Event('cancel', { cancelable:true }));
+    await until(() => !profile()?.querySelector('dialog[open]') && document.activeElement === verifyFromProfile,
+      'Closing the existing modal did not return focus to the profile trigger');
   } finally {
     rail.unmount();
     document.hasFocus = savedHasFocus;
