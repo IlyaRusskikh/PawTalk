@@ -1672,6 +1672,17 @@ async function run() {
   await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Принято узлом'),
     'An open status dialog did not update from the Relay confirmation');
   (await request(deliveryReads, 1, [peerId, deliveryToken, [oldPendingId]])).resolve({
+    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'expired' }],
+  });
+  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Срок отправки истёк'),
+    'The open delivery dialog did not mark the original attempt expired');
+  (await request(deliveryReads, 2, [peerId, deliveryToken, [oldPendingId]])).resolve({
+    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'expired' }],
+  });
+  await delay(90);
+  check(deliveryReads.length === 3, 'Expired text kept polling without activity');
+  for (const listener of directoryListeners) listener();
+  (await request(deliveryReads, 3, [peerId, deliveryToken, [oldPendingId]])).resolve({
     status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'device-delivered' }],
   });
   await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставлено'),
@@ -1680,7 +1691,7 @@ async function run() {
   await until(() => !statusDialog() && document.activeElement === pendingButton,
     'Live status changes replaced the button or lost focus');
   await delay(90);
-  check(opens.length === sendOpen + 1 && deliveryReads.length === 2 && exactDraft(c2Original),
+  check(opens.length === sendOpen + 1 && deliveryReads.length === 4 && exactDraft(c2Original),
     'Updating delivery reopened the conversation, reset the draft, or kept polling terminal rows');
   check(!sendEnter({ shiftKey:true }) && !sendEnter({ isComposing:true }) && conversationSends.length === 0,
     'Shift+Enter or the IME sent an unfinished draft');
@@ -1722,7 +1733,7 @@ async function run() {
     messages().textContent.includes(c2Replacement), 'A confirmed durable row did not appear with the queued status');
 
   const hiddenText = 'Черновик перед блокировкой Windows';
-  const staleDelivery = await request(deliveryReads, 2, [peerId, deliveryToken, ['f'.repeat(64)]]);
+  const staleDelivery = await request(deliveryReads, 4, [peerId, deliveryToken, ['f'.repeat(64)]]);
   (await saveDraft(hiddenText, c2DraftToken)).resolve({ status:'saved' });
   check(sendEnter(), 'Composer did not send after clearing an acknowledged draft');
   const staleSend = await request(conversationSends, 4, [peerId, hiddenText, c2ThirdToken]);
@@ -1731,7 +1742,7 @@ async function run() {
   staleSend.resolve({ status:'queued', messageId:'b'.repeat(64), sendToken:'stale-c2-token' });
   staleDelivery.resolve({ status:'ready', items:[{ messageId:'f'.repeat(64), deliveryStatus:'device-delivered' }] });
   await delay(70);
-  check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3 && deliveryReads.length === 3,
+  check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3 && deliveryReads.length === 5,
     'A stale queue result after revocation exposed data or mutated a later draft');
 
   await enterFriends([{ peerId }]);

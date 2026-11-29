@@ -688,6 +688,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) throw new Error('Friends inbox device unavailable');
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         onTextCommitted(kind) {
+          if (mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
           if (kind === 'friends-interactive' && mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onTimelineChanged();
           }).catch(() => {});
@@ -1512,6 +1513,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                       await acceptedConsentProvider()?.onActiveSnapshot?.({
                         snapshot, storage: store, signal, leaseSignal: signal, requireCurrent,
                       });
+                      if (acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
                     }
                   }
                 }
@@ -1613,6 +1615,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const recovered = await provider.refreshActiveRoutes?.({
           storage: store, profileId, signal: passSignal, leaseSignal: controller.signal, requireCurrent,
         });
+        if (recovered?.receiptsRecovered && requireCurrent() && onTimelineChanged) {
+          void Promise.resolve().then(() => { if (requireCurrent()) return onTimelineChanged(); }).catch(() => {});
+        }
         const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal: passSignal,
           requireCurrent, now, trackRevocations: provider.trackRevocations === true,
           async authorize(input) {
@@ -1652,7 +1657,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         timer = undefined;
         if (!live()) return;
         pending = false;
-        running = runOutsideWriter(() => runRequestJob(lease, epoch, run))
+        running = runOutsideWriter(() => runRequestJob(lease, epoch, run, provider.recoverSiblingReceipts === true))
           .catch(error => !(error instanceof RequestActionRevoked))
           .then(retry => {
             running = undefined;

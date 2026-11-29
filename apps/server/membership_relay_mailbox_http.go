@@ -185,6 +185,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode"}
 	case "claimConsentPreKey":
 		expected = []string{"digest", "attemptId"}
+	case "publishConsentReceipt":
+		expected = []string{"digest", "ciphertext"}
+	case "getConsentReceipt":
+		expected = []string{"digest"}
 	case "publishPreKey":
 		expected = []string{"proof"}
 	case "publishIdentity":
@@ -345,6 +349,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-PreKey", "1")
 		}
+		if request.op == "finish" && handler.mailbox.consentReceiptHTTPEnabled() {
+			w.Header().Set("PawTalk-Consent-Receipt", "1")
+		}
 		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Sibling-Consent", "1")
 		}
@@ -461,6 +468,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 				}{proof})
 			})
 		})
+	}
+	if request.op == "publishConsentReceipt" || request.op == "getConsentReceipt" {
+		return mailbox.consentReceiptHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "issueDirectConsent" {
 		return mailbox.issueDirectConsentHTTP(ctx, controller, request, binding, credential, reply)

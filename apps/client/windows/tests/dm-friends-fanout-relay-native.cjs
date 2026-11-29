@@ -154,6 +154,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   const proofByParty = new Map();
   const setupMailboxes = [];
   const runtimes = new Map();
+  let senderClockOffset = 0;
   function readOutgoing(address) { return sender.storage.transaction(tx => tx.getOutgoing(address)); }
   async function readReceived(party, address) {
     return party.storage.transaction(tx => tx.getIncoming(address));
@@ -162,11 +163,13 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   async function startHistory(party, receiveSibling = fixture.fanoutCollectSibling === true && party === recipients[1]) {
     const lease = new AbortController();
     const foreground = AbortSignal.any([signal, lease.signal]);
+    const operationClock = party === sender ? () => clock() + senderClockOffset : clock;
     const consent = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: true });
     const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
       requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true,
-      enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true, clock });
+      enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true,
+      enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
         consent, clock, openTLS }) } : direct;
@@ -337,13 +340,18 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     }
   }
 
-  async function waitForReceipt(party, address, history) {
+  async function waitForReceipt(party, address, history, advancePastExpiry) {
     const deadline = Date.now() + 18_000;
     let saved;
     let outgoing;
     do {
       [saved, outgoing] = await Promise.all([readReceived(party, address), readOutgoing(address)]);
       if (saved && outgoing?.receiptDigest) break;
+      if (saved && advancePastExpiry && !senderClockOffset) {
+        senderClockOffset = advancePastExpiry + 1 - clock();
+        assert.ok(senderClockOffset > 0, 'the first packet deadline is intentionally advanced');
+        await runtimes.get(sender).history.resumeOutbox();
+      }
       if (Date.now() >= deadline) {
         const records = await listFriendsDirectRoutes({ storage: party.storage, localProfileId: party.local.profileId, nowMs: clock() });
         assert.fail(`Relay receipt did not settle (incoming=${Boolean(saved)}, receipt=${Boolean(outgoing?.receiptDigest)}, routes=${records.map(row => row.direct.bootstrapRole ?? 'original').join(',')})`);
@@ -493,7 +501,9 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     assert.equal((await readOutgoing(addresses[1])).receiptDigest, null);
     history = await startHistory(sender);
     const secondHistory = await startHistory(second);
-    const secondDelivered = await waitForReceipt(second, addresses[1], secondHistory);
+    const secondExpiry = fixture.fanoutRecoverReceipt && items.find(item => item.address.recipientDeviceId === second.local.deviceId).expiresAtMs;
+    if (fixture.fanoutRecoverReceipt) assert.ok(secondExpiry > clock());
+    const secondDelivered = await waitForReceipt(second, addresses[1], secondHistory, secondExpiry);
     assert.notEqual(firstDelivered.receiptDigest, secondDelivered.receiptDigest);
     await Promise.all([stopHistory(sender), stopHistory(second), first.storage.close()]);
     for (const party of parties) party.storage = party.open('open');

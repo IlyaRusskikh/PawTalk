@@ -18,6 +18,7 @@ const maxControlBytes = 4096;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
 const maxSignalIdentityBytes = 1024;
+const maxConsentReceiptBytes = 1024;
 const maxRosterProofBytes = 8192;
 const maxFriendSenderBytes = 2 * maxRosterProofBytes + maxSignalIdentityBytes + 128;
 const maxFriendRosterChainBytes = maximumRosterChainProofs * maxRosterProofBytes + 128;
@@ -581,6 +582,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsSiblingConsent = false;
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
+  let supportsConsentReceiptRecovery = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -633,6 +635,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsConsentSignalIdentity = supportsDirectConsent && consentIdentity?.length === 1 && consentIdentity[0] === '1';
             const consentPreKey = response.headersDistinct['pawtalk-consent-prekey'];
             supportsConsentPreKey = supportsConsentSignalIdentity && consentPreKey?.length === 1 && consentPreKey[0] === '1';
+            const receiptRecovery = response.headersDistinct['pawtalk-consent-receipt'];
+            supportsConsentReceiptRecovery = supportsSiblingConsent && supportsConsentPreKey &&
+              receiptRecovery?.length === 1 && receiptRecovery[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -902,6 +907,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
+    get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },
@@ -1165,6 +1171,29 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
               proof.rosterHead !== input.peerRosterHead) throw mailboxError('PROTOCOL');
           return proof;
         });
+    },
+    async publishConsentReceipt(input, guard) {
+      if (!supportsConsentReceiptRecovery) throw mailboxError('DENIED');
+      if (!isShape(input, ['digest', 'ciphertext']) || !hex(input.digest) || !Buffer.isBuffer(input.ciphertext) ||
+          input.ciphertext.length < 2 || input.ciphertext.length > maxConsentReceiptBytes) throw mailboxError('INVALID');
+      const { digest, ciphertext } = input;
+      await siblingConsentControl('publishConsentReceipt', { digest, ciphertext: ciphertext.toString('base64') }, guard, acknowledgementFrom);
+    },
+    async getConsentReceipt(input, guard) {
+      if (!supportsConsentReceiptRecovery) throw mailboxError('DENIED');
+      return directConsentControl('getConsentReceipt', input, ['digest'], guard, reply => {
+        if (!isShape(reply, ['ciphertext'])) throw mailboxError('PROTOCOL');
+        const { ciphertext } = reply;
+        if (ciphertext === null) return null;
+        if (typeof ciphertext !== 'string' || ciphertext.length > 4 * Math.ceil(maxConsentReceiptBytes / 3)) {
+          throw mailboxError('PROTOCOL');
+        }
+        const bytes = Buffer.from(ciphertext, 'base64');
+        if (bytes.length < 2 || bytes.length > maxConsentReceiptBytes || bytes.toString('base64') !== ciphertext) {
+          throw mailboxError('PROTOCOL');
+        }
+        return bytes;
+      });
     },
     async invalidateDirectConsent(input, guard) {
       await directConsentControl('invalidateDirectConsent', input, ['digest', 'requestId'], guard, acknowledgementFrom);

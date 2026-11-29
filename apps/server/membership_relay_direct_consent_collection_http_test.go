@@ -13,14 +13,18 @@ import (
 )
 
 func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
-	testRelayDirectConsentSiblingCollectionSignedTLS(t, false)
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, false, false)
 }
 
 func TestRelayDirectConsentSiblingPreKeyClaimSignedTLS(t *testing.T) {
-	testRelayDirectConsentSiblingCollectionSignedTLS(t, true)
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, true, false)
 }
 
-func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey bool) {
+func TestRelayDirectConsentSiblingReceiptSignedTLS(t *testing.T) {
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, true, true)
+}
+
+func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey, recoverReceipt bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
@@ -62,6 +66,7 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey 
 	policy.sibling = &relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 5 * time.Second}
 	if claimPreKey {
 		policy.consentPreKey = true
+		policy.consentReceipt = recoverReceipt
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 2, maxPerDevice: 2}
 	}
 	mailbox.directConsent = &policy
@@ -83,6 +88,13 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey 
 		}
 		if headers.Get("PawTalk-Consent-PreKey") != wantPreKeyCapability {
 			t.Fatal("unexpected consent-prekey capability")
+		}
+		wantReceiptCapability := ""
+		if recoverReceipt && capability != "" {
+			wantReceiptCapability = "1"
+		}
+		if headers.Get("PawTalk-Consent-Receipt") != wantReceiptCapability {
+			t.Fatal("unexpected consent-receipt capability")
 		}
 		return peer
 	}
@@ -210,6 +222,6 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey 
 	}
 	if claimPreKey {
 		exerciseRelaySiblingPreKeyClaim(t, ctx, fixture, host, retainedPeer, siblingPeer, originalPeer,
-			sibling, original.RosterHead, ready.Digest, anchorOffer.Digest)
+			sibling, original.RosterHead, ready.Digest, anchorOffer.Digest, refreshed.AttemptID, recoverReceipt)
 	}
 }

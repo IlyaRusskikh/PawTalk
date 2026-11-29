@@ -137,6 +137,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
     enablePendingText: nativeSignal.requireCompleteTextRoster === true,
     enableSiblingBootstrap: nativeSignal.requireCompleteTextRoster === true,
+    enableSiblingReceiptRecovery: nativeSignal.requireCompleteTextRoster === true,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
   });

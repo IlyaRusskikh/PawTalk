@@ -266,6 +266,17 @@ CREATE TABLE IF NOT EXISTS relay_consent_signal_prekey_claims (
         REFERENCES relay_signal_prekey_publications(relay_id, generation_id, profile_id, device_id, ec_prekey_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_consent_signal_receipts (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    consent_digest TEXT NOT NULL CHECK (length(consent_digest) = 64),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    ciphertext BLOB NOT NULL CHECK (length(ciphertext) BETWEEN 2 AND 1024),
+    PRIMARY KEY (relay_id, generation_id, consent_digest),
+    FOREIGN KEY (relay_id, generation_id, consent_digest)
+        REFERENCES relay_consent_signal_prekey_claims(relay_id, generation_id, consent_digest)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_direct_route_permissions (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

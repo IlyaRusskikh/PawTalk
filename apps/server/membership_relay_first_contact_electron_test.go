@@ -55,6 +55,8 @@ type relayFirstContactLostReply struct {
 	halfConfirmed        string
 	consentReplies       []bool
 	confirmedDigest      string
+	blockedReceipt       func(relayMailboxHTTPRequest, string) bool
+	blockedReceiptCount  int
 	recoveryLookups      []string
 	recoveryIssuance     int
 	offlineRequests      int
@@ -234,6 +236,18 @@ func (fixture *relayFirstContactLostReply) observeInvalidation(w http.ResponseWr
 }
 
 func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.ResponseWriter, r *http.Request, request relayMailboxHTTPRequest) {
+	if fixture.blockedReceipt != nil && request.op == "submit" {
+		fixture.mu.Lock()
+		blocked := fixture.blockedReceipt(request, fixture.confirmedDigest)
+		if blocked {
+			fixture.blockedReceiptCount++
+		}
+		fixture.mu.Unlock()
+		if blocked {
+			_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+			return
+		}
+	}
 	advanced := fixture.historyRecovery && fixture.markerExists("advance-clock")
 	drop := false
 	if fixture.historyInteractive && request.op == "submit" {

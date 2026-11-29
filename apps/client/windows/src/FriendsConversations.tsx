@@ -269,6 +269,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const pendingDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' &&
         (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
+  const expiredDeliveryIds = deliveryToken && view?.kind === 'conversation'
+    ? view.items.filter(item => item.direction === 'outgoing' && !item.attachment &&
+        item.deliveryStatus === 'expired').map(item => item.messageId).join(',') : '';
   const clearMixed = !!view && view.kind !== 'list' && view.outgoingHistory === true;
   const clearHistoryLabel = view?.kind === 'conversation' && !clearMixed && view.items.some(item => item.direction === 'outgoing')
     ? 'Очистить входящие сообщения' : 'Очистить историю';
@@ -454,18 +457,25 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [view]);
 
   useEffect(() => {
-    if (!readDelivery || !deliveryPeer || !deliveryToken || !pendingDeliveryIds) return;
+    if (!readDelivery || !deliveryPeer || !deliveryToken || (!pendingDeliveryIds && !expiredDeliveryIds)) return;
     const query = (batch: string[]) => readDelivery(deliveryPeer, deliveryToken, batch);
-    const ids = pendingDeliveryIds.split(',');
+    const ids = pendingDeliveryIds ? pendingDeliveryIds.split(',') : [];
+    const expired = expiredDeliveryIds ? expiredDeliveryIds.split(',') : [];
     const foreground = () => !document.hidden && document.hasFocus();
     let active = true;
     let next = 0;
+    let expiredNext = 0;
+    let activityRevision = 0;
     let timer: number;
     async function refresh() {
       if (!active || !foreground()) return;
       if (!deliveryInFlight.current && !pending.current && !writeInFlight.current && !searchInFlight.current) {
+        const recovering = expiredNext < expired.length;
+        const activity = activityRevision;
         const count = Math.min(deliveryPollLimit, ids.length);
-        const batch = Array.from({ length: count }, (_, offset) => ids[(next + offset) % ids.length]);
+        const batch = recovering ? expired.slice(expiredNext, expiredNext + deliveryPollLimit)
+          : Array.from({ length: count }, (_, offset) => ids[(next + offset) % ids.length]);
+        if (!batch.length) return;
         const epoch = request.current;
         deliveryInFlight.current = true;
         try {
@@ -474,7 +484,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (reply.status === 'locked' || reply.status === 'identity-required' ||
               reply.status === 'invalid-request' || reply.status === 'none') return;
           if (reply.status === 'ready' && epoch === request.current) {
-            next = (next + count) % ids.length;
+            if (!recovering) next = (next + count) % ids.length;
             const requested = new Set(batch);
             const statuses = new Map(reply.items.filter(item => requested.has(item.messageId))
               .map(item => [item.messageId, item.deliveryStatus]));
@@ -484,7 +494,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               let changed = false;
               const items = previous.items.map(item => {
                 const status = statuses.get(item.messageId);
-                if (item.direction !== 'outgoing' || !status || item.deliveryStatus === status) return item;
+                if (item.direction !== 'outgoing' || !status || item.deliveryStatus === status ||
+                    (recovering && status !== 'device-delivered')) return item;
                 changed = true;
                 return { ...item, deliveryStatus: status };
               });
@@ -494,14 +505,24 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         } catch {
           // A brief IPC failure leaves the last confirmed status visible.
         } finally {
+          if (recovering && activity === activityRevision) expiredNext += batch.length;
           deliveryInFlight.current = false;
         }
       }
-      if (active && foreground()) timer = window.setTimeout(refresh, deliveryPollDelayMs);
+      if (active && foreground() && (ids.length || expiredNext < expired.length)) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(refresh, deliveryPollDelayMs);
+      }
     }
+    const unsubscribe = expired.length ? onActivity?.(() => {
+      activityRevision++;
+      expiredNext = 0;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(refresh, 0);
+    }) : undefined;
     timer = window.setTimeout(refresh, deliveryPollDelayMs);
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [deliveryPeer, deliveryToken, pendingDeliveryIds, readDelivery]);
+    return () => { active = false; unsubscribe?.(); window.clearTimeout(timer); };
+  }, [deliveryPeer, deliveryToken, expiredDeliveryIds, onActivity, pendingDeliveryIds, readDelivery]);
 
   const dismissNotifications = useCallback(() => {
     restoreNotificationsFocus.current = false;

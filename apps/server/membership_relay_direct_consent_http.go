@@ -17,6 +17,7 @@ type relayDirectConsentHTTPPolicy struct {
 	sibling        *relaySiblingConsentHTTPPolicy
 	signalIdentity bool
 	consentPreKey  bool
+	consentReceipt bool
 	// Resolve only previously issued terms for this actor using the supplied
 	// writer snapshot. The lookup must be bounded and side-effect-free.
 	issued func(context.Context, *sql.Tx, relayDirectRoutePairParticipant, string) (relayDirectConsentTerms, bool)
@@ -57,7 +58,7 @@ func (mailbox relayDeviceMailbox) resolveDirectConsentTerms(ctx context.Context,
 	}
 	first, second := resolved.route.First, resolved.route.Second
 	switch request.op {
-	case "confirmDirectConsent", "getConsentSignalIdentity", "claimConsentPreKey":
+	case "confirmDirectConsent", "getConsentSignalIdentity", "claimConsentPreKey", "publishConsentReceipt", "getConsentReceipt":
 		if actor != first && actor != second {
 			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}

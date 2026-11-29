@@ -72,7 +72,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	historyRecovery := nativeHistoryMode == "recover"
 	historyFiles := nativeHistoryMode == "attachments"
 	historyInteractive := nativeHistoryMode == "interactive"
-	fanoutCollectSibling := nativeHistoryMode == "fanout-collect"
+	fanoutRecoverReceipt := nativeHistoryMode == "fanout-recover-receipt"
+	fanoutCollectSibling := nativeHistoryMode == "fanout-collect" || fanoutRecoverReceipt
 	historyFanout := nativeHistoryMode == "fanout" || fanoutCollectSibling
 	var node string
 	if electron == "" {
@@ -320,7 +321,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		}
 		runRelayFriendsFanoutFixture(t, ctx, electron, fixture, mailbox, nativeBroker,
 			relayFanoutRoster{sender, senderProof, senderGrantID},
-			relayFanoutRoster{recipient, recipientProof, recipientGrantID}, sibling, fanoutCollectSibling)
+			relayFanoutRoster{recipient, recipientProof, recipientGrantID}, sibling, fanoutCollectSibling, fanoutRecoverReceipt)
 		return
 	}
 	certificate, _, err := roomCertificate(nil)

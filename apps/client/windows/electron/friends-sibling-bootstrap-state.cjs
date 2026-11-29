@@ -37,6 +37,10 @@ function readStagedState(saved) {
   return { messageId, expiresAtMs, ...(expiredAtMs !== undefined && { expiredAtMs }) };
 }
 
+async function readStagedSiblingBootstrap(tx, profileId, digest) {
+  return readStagedState(await readState(tx, profileId, digest));
+}
+
 async function readSiblingBootstrap(tx, { api, profileId, digest, route, peerProfileId, peerDeviceId, peerRosterHead, pin, nowMs }) {
   const saved = await readState(tx, profileId, digest);
   const staged = readStagedState(saved);
@@ -62,7 +66,7 @@ function settleSiblingBootstrap(tx, profileId, digest, messageId, expiresAtMs) {
 
 async function readSiblingBootstrapProgress(tx, { profileId, deviceId, peerProfileId, peerDeviceId, digest, generationId, nowMs }) {
   if (!validTime(nowMs)) throw new Error('Invalid Friends Signal bootstrap time');
-  const staged = readStagedState(await readState(tx, profileId, digest));
+  const staged = await readStagedSiblingBootstrap(tx, profileId, digest);
   if (!staged) return null;
   const address = { senderProfileId: profileId, senderDeviceId: deviceId,
     recipientProfileId: peerProfileId, recipientDeviceId: peerDeviceId };
@@ -78,4 +82,5 @@ async function readSiblingBootstrapProgress(tx, { profileId, deviceId, peerProfi
   return 'signal-recovery-required';
 }
 
-module.exports = { saveSiblingBootstrap, readSiblingBootstrap, settleSiblingBootstrap, readSiblingBootstrapProgress };
+module.exports = { saveSiblingBootstrap, readSiblingBootstrap, settleSiblingBootstrap, readStagedSiblingBootstrap,
+  readSiblingBootstrapProgress };

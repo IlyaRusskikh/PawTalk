@@ -412,6 +412,10 @@ The protected writer saves the prepared ciphertext, outgoing history row, ratche
 
 For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
 
+### Recovery of the first Signal receipt
+
+With the private receipt capability enabled, the addressed receiving device can publish the encrypted receipt already saved for the first sibling-device message. Relay retains one immutable receipt per active consent and checks the exact original prekey allocation and current device authorizations on both publication and retrieval. The initiating device can recover the receipt after the original packet deadline and verify it in the same Signal session against the original ciphertext. The original message stays in local history, and recovery sends no new copy of the text. An unavailable receipt leaves delivery unconfirmed. After confirmation, an open conversation refreshes the expired text status without resetting the draft. Recovery requires the current consent and roster.
+
 ### Private Relay checkpoint exchange
 
 Server and Manager can exchange an aggregate checkpoint receipt over a supplied, deadline-bound local channel. Both verify a fresh challenge bound to the installed Server, runtime, authority head and operation. Manager authenticates the exact response, checks the staged bytes against the receipt and records the final checkpoint while the independent supervisor pause is still held. The exchange closes its own capture once the reply is sent. The supervisor retains responsibility for the pause and for invalidating the final checkpoint before writes resume.

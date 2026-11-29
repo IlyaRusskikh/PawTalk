@@ -178,6 +178,19 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.ConsentSignalReceiptTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"consent-signal-receipts", `
+			SELECT json_array(consent_digest,expires_at_ms,hex(ciphertext))
+			FROM main.relay_consent_signal_receipts WHERE relay_id=? AND generation_id=?
+			ORDER BY consent_digest`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendRequestAddressTable)
 	if err != nil {
 		return "", err

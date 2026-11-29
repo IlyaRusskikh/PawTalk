@@ -92,7 +92,7 @@ function fixtureCertificate() {
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
-  verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader) {
+  verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
@@ -158,6 +158,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
+            ...(consentReceiptHeader !== undefined && { 'PawTalk-Consent-Receipt': consentReceiptHeader }),
           });
           break;
         default:
@@ -4292,4 +4293,42 @@ test('consent prekey claim keeps an empty pool inert and checks the authenticate
   publication = { ...proof, deviceId: hexId('f') };
   await assert.rejects(mailbox.claimConsentSignalPreKey(input, guard), protocol);
   mailbox.close();
+});
+
+test('receipt recovery requires an advertised capability and uses bounded canonical ciphertext', async t => {
+  const digest = hexId('a');
+  const ciphertext = Buffer.from([2, 255]);
+  const serialized = ciphertext.toString('base64');
+  const guard = { withSend: start => start() };
+  let responseCiphertext = null;
+  const relay = await fixture(t, (request, response, reply) => {
+    if (request.op === 'publishConsentReceipt') {
+      assert.deepEqual(request, { op: 'publishConsentReceipt', digest, ciphertext: serialized });
+      reply(response, 200, { ok: true });
+    } else {
+      assert.deepEqual(request, { op: 'getConsentReceipt', digest });
+      reply(response, 200, { ciphertext: responseCiphertext });
+    }
+    return true;
+  }, undefined, {}, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1', '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsConsentReceiptRecovery, true);
+  await assert.rejects(mailbox.publishConsentReceipt({ digest, ciphertext: Buffer.alloc(1025) }, guard), invalid);
+  await assert.rejects(mailbox.getConsentReceipt({ digest }), invalid);
+  await mailbox.publishConsentReceipt({ digest, ciphertext }, guard);
+  assert.equal(await mailbox.getConsentReceipt({ digest }, guard), null);
+  responseCiphertext = serialized;
+  assert.deepEqual(await mailbox.getConsentReceipt({ digest }, guard), ciphertext);
+  responseCiphertext = serialized.replace(/=+$/, '');
+  await assert.rejects(mailbox.getConsentReceipt({ digest }, guard), protocol);
+  mailbox.close();
+
+  for (const [prekey, receipt] of [['1', ['1', '1']], [undefined, '1']]) {
+    const older = await fixture(t, () => assert.fail('unsupported Relay received a receipt lookup'), undefined, {}, true, false,
+      undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1', prekey, receipt);
+    const connection = await older.open();
+    assert.equal(connection.supportsConsentReceiptRecovery, false);
+    await assert.rejects(connection.getConsentReceipt({ digest }, guard), denied);
+    connection.close();
+  }
 });

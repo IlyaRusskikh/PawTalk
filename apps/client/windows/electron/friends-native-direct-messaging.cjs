@@ -12,6 +12,8 @@ const { matchesSiblingConsent, readSiblingJobs } = require('./friends-sibling-co
 const { createFriendsSiblingConsentRequestWorker } = require('./friends-sibling-consent-request.cjs');
 const { createFriendsSiblingSignalClaim } = require('./friends-sibling-signal-claim.cjs');
 const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
+const { publishSavedSiblingReceipt } = require('./friends-sibling-receipt-publication.cjs');
+const { recoverSavedSiblingReceipt } = require('./friends-sibling-receipt-recovery.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -31,7 +33,8 @@ class SiblingIntentAuthorityLost extends Error {}
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive,
-  requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false, clock = Date.now }) {
+  requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
+  enableSiblingReceiptRecovery = false, clock = Date.now }) {
   const entries = new Map();
   const preferred = new Map();
   const subscribers = new Set();
@@ -309,7 +312,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   function recoveryState(leaseSignal) {
     let state = recovery.get(leaseSignal);
     if (!state) {
-      state = { verified: new Set(), after: null, siblingJobAfter: new Map() };
+      state = { verified: new Set(), after: null, siblingJobAfter: new Map(), receiptsSettled: new Set(), receiptAfter: null };
       recovery.set(leaseSignal, state);
     }
     return state;
@@ -401,6 +404,44 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return retry && requireCurrent();
   }
 
+  async function refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent }, state, records) {
+    const active = records.filter(record => record.active && record.direct.bootstrapRole);
+    const activeDigests = new Set(active.map(record => record.digest));
+    for (const digest of state.receiptsSettled) {
+      if (!activeDigests.has(digest)) state.receiptsSettled.delete(digest);
+    }
+    const pending = active.filter(record => !state.receiptsSettled.has(record.digest));
+    const start = pending.findIndex(record => record.digest === state.receiptAfter) + 1;
+    const ordered = pending.slice(start).concat(pending.slice(0, start));
+    let recovered = 0;
+    let retry = pending.length > 4;
+    for (const record of ordered.slice(0, 4)) {
+      if (!requireCurrent()) break;
+      state.receiptAfter = record.digest;
+      try {
+        const authority = await openAuthority(record, storage, leaseSignal, requireCurrent);
+        if (!authority || !requireCurrent()) {
+          retry = true;
+          continue;
+        }
+        if (!authority.mailbox?.supportsConsentReceiptRecovery) continue;
+        const input = { record, authority, storage, signal, clock, requireCurrent };
+        if (record.direct.bootstrapRole === 'receiver') {
+          if (await publishSavedSiblingReceipt(input)) state.receiptsSettled.add(record.digest);
+          else retry = true;
+        } else {
+          const outcome = await recoverSavedSiblingReceipt({ ...input, api });
+          if (outcome === 'confirmed' || outcome === 'recovered') state.receiptsSettled.add(record.digest);
+          else retry = true;
+          if (outcome === 'recovered') recovered++;
+        }
+      } catch {
+        if (requireCurrent()) retry = true;
+      }
+    }
+    return { recovered, retry };
+  }
+
   async function refreshActiveRoutes({ storage, profileId, leaseSignal, signal, requireCurrent }) {
     const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
     const state = recoveryState(leaseSignal);
@@ -435,14 +476,20 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         retrySibling = live();
       }
     }
-    return { activeSnapshots, retry: retrySibling || remaining.some(record => !state.verified.has(record.digest)) };
+    const receiptRoutes = enableSiblingReceiptRecovery && live() && requestSiblingConsent
+      ? await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() }) : records;
+    const receipts = enableSiblingReceiptRecovery && live()
+      ? await refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent: live }, state, receiptRoutes) : null;
+    return { activeSnapshots, ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
+      retry: retrySibling || receipts?.retry === true || remaining.some(record => !state.verified.has(record.digest)) };
   }
 
   const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });
   const interactiveOutbox = interactive === undefined ? null
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock });
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
-    ...(requestSiblingConsent && { trackSiblingConsentRequests: true }) }),
+    ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
+    ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
       ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
       ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),

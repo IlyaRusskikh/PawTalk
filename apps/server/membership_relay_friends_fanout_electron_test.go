@@ -32,6 +32,10 @@ func TestRelayFriendsFanoutCollectorElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-collect")
 }
 
+func TestRelayFriendsFanoutRecoverReceiptElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-recover-receipt")
+}
+
 type relayFanoutRoster struct {
 	signer testMemberSigner
 	proof  relayRosterProof
@@ -101,7 +105,7 @@ func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDi
 
 func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron string, fixture *relaySessionTestFixture,
 	mailbox relayDeviceMailbox, broker relaySignalQualificationBroker, sender, recipient relayFanoutRoster, sibling ed25519.PrivateKey,
-	collectSibling bool,
+	collectSibling, recoverReceipt bool,
 ) {
 	t.Helper()
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
@@ -117,10 +121,19 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		policy := *mailbox.directConsent
 		policy.signalIdentity = true
 		policy.consentPreKey = true
+		policy.consentReceipt = recoverReceipt
 		mailbox.directConsent = &policy
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2}
 	}
 	observed := &relayFirstContactLostReply{next: newRelayMailboxHTTPHandler(mailbox, 8), bilateralConsent: true, historyDirect: true}
+	if recoverReceipt {
+		observed.blockedReceipt = func(request relayMailboxHTTPRequest, digest string) bool {
+			return digest != "" && request.recipientID == sending.Device.ProfileID &&
+				request.recipientDeviceID == sending.Device.DeviceID && request.envelopeID == fanoutPhysicalEnvelopeID(
+				"pawtalk-friends-sibling-bootstrap-envelope-v1\x00", digest+fixture.scope.GenerationID+
+					sending.Device.ProfileID+sending.Device.DeviceID+siblingDevice.Device.ProfileID+siblingDevice.Device.DeviceID)
+		}
+	}
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -161,8 +174,9 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	defer clear(siblingDTO.DeviceKey)
 	input := map[string]any{
 		"historyFanout": true, "fanoutCollectSibling": collectSibling, "origin": server.URL, "fanoutConsents": consents,
-		"certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
-		"sender":  senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
+		"fanoutRecoverReceipt": recoverReceipt,
+		"certPem":              string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
+		"sender":               senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
 		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": peerAuthority,
 	}
 	for _, field := range []string{"senderStorageKey", "recipientStorageKey", "siblingStorageKey"} {
@@ -179,8 +193,23 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	if collectSibling {
 		bootstrapDigest = verifyRelayFanoutCollectedConsent(t, ctx, fixture, siblingDevice.Device, observed, consents[0].Digest)
 	}
+	var recoveredReceiptDigest string
+	if recoverReceipt {
+		var ciphertext []byte
+		err := fixture.store.db.QueryRowContext(ctx, `SELECT ciphertext FROM main.relay_consent_signal_receipts
+			WHERE relay_id=? AND generation_id=? AND consent_digest=?`, fixture.scope.RelayID, fixture.scope.GenerationID, bootstrapDigest).Scan(&ciphertext)
+		observed.mu.Lock()
+		blockedCount := observed.blockedReceiptCount
+		observed.mu.Unlock()
+		if err != nil || len(ciphertext) < 2 || blockedCount == 0 {
+			t.Fatalf("expected a saved receipt with its ordinary route blocked: count=%d error=%v", blockedCount, err)
+		}
+		recovered := sha256.Sum256(ciphertext)
+		recoveredReceiptDigest = hex.EncodeToString(recovered[:])
+		clear(ciphertext)
+	}
 	verifyRelayFanoutNativeResult(t, ctx, sending.Device, receiving.Device, siblingDevice.Device,
-		fixture.scope.GenerationID, bootstrapDigest, observed, broker, result)
+		fixture.scope.GenerationID, bootstrapDigest, recoveredReceiptDigest, observed, broker, result)
 }
 
 func verifyRelayFanoutCollectedConsent(t *testing.T, ctx context.Context, fixture *relaySessionTestFixture,
@@ -249,16 +278,29 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	}
 }
 
+func fanoutPhysicalEnvelopeID(domain, address string) string {
+	raw, err := hex.DecodeString(address)
+	if err != nil {
+		return ""
+	}
+	digest := sha256.Sum256(append([]byte(domain), raw...))
+	return hex.EncodeToString(digest[:])
+}
+
 func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, recipient, sibling relayDirectRoutePairDevice,
-	generation, bootstrapDigest string, observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
+	generation, bootstrapDigest, recoveredReceiptDigest string, observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
 ) {
 	t.Helper()
 	observed.mu.Lock()
 	history := append([]relayNativeHistoryPacket(nil), observed.historyPackets...)
 	observed.mu.Unlock()
 	packets, err := broker.verifiedPackets(ctx)
-	if err != nil || len(packets) != 4 {
-		t.Fatalf("expected two ciphertexts and two encrypted receipts, got %d, %v", len(packets), err)
+	expectedPackets := 4
+	if recoveredReceiptDigest != "" {
+		expectedPackets--
+	}
+	if err != nil || len(packets) != expectedPackets {
+		t.Fatalf("expected %d ciphertexts, got %d, %v", expectedPackets, len(packets), err)
 	}
 	brokerDigests := make(map[string]bool, len(packets))
 	for _, digest := range packets {
@@ -268,8 +310,13 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 	seen := make(map[string]bool, 2)
 	for _, receipt := range result.Receipts {
 		device := receipt.RecipientDeviceID
+		recovered := recoveredReceiptDigest != "" && device == sibling.DeviceID
+		validReceipt := brokerDigests[receipt.ReceiptDigest]
+		if recovered {
+			validReceipt = receipt.ReceiptDigest == recoveredReceiptDigest && !validReceipt
+		}
 		if (device != recipient.DeviceID && device != sibling.DeviceID) || seen[device] ||
-			!brokerDigests[receipt.CiphertextDigest] || !brokerDigests[receipt.ReceiptDigest] {
+			!brokerDigests[receipt.CiphertextDigest] || !validReceipt {
 			t.Fatal("native Relay fanout returned a foreign, repeated or uncommitted device receipt")
 		}
 		domain := "pawtalk-friends-text-recipient-v1\x00"
@@ -278,19 +325,16 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 			domain = "pawtalk-friends-sibling-bootstrap-envelope-v1\x00"
 			address = bootstrapDigest + generation + sender.ProfileID + sender.DeviceID + sibling.ProfileID + sibling.DeviceID
 		}
-		rawAddress, err := hex.DecodeString(address)
-		if err != nil {
-			t.Fatal(err)
-		}
-		physicalID := sha256.Sum256(append([]byte(domain), rawAddress...))
-		if receipt.EnvelopeID != hex.EncodeToString(physicalID[:]) || receipt.EnvelopeID == result.MessageID {
+		if receipt.EnvelopeID != fanoutPhysicalEnvelopeID(domain, address) || receipt.EnvelopeID == result.MessageID {
 			t.Fatal("native Relay fanout did not use the exact device-bound physical envelope ID")
 		}
 		seen[device] = true
 		expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
-		expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
+		if !recovered {
+			expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
+		}
 	}
-	if len(expected) != 4 || len(brokerDigests) != 4 || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {
+	if len(expected) != expectedPackets || len(brokerDigests) != expectedPackets || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {
 		t.Fatal("fanout physical envelopes or encrypted digests overlap")
 	}
 	for _, packet := range history {
