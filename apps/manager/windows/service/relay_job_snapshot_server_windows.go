@@ -119,7 +119,7 @@ func exchangeWindowsRelayJobSnapshot(ctx context.Context, transport *windowsRela
 		return windows.ReadFile(transport.pipe, request[:], count, io)
 	})
 	if err != nil || read != windowsRelayJobSnapshotNonceBytes || ctx.Err() != nil ||
-		!windowsRelayJobSnapshotClientIs(transport.pipe, client) {
+		!windowsRelayPipeClientIs(transport.pipe, client) {
 		return
 	}
 	var assigned int32
@@ -149,7 +149,7 @@ func exchangeWindowsRelayJobSnapshot(ctx context.Context, transport *windowsRela
 	}
 }
 
-func windowsRelayJobSnapshotClientIs(pipe windows.Handle, expected *windows.SID) bool {
+func windowsRelayPipeClientIs(pipe windows.Handle, expected *windows.SID) bool {
 	result := make(chan bool, 1)
 	go func() {
 		runtime.LockOSThread()

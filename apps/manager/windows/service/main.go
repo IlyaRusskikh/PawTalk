@@ -250,6 +250,13 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer snapshots.close()
+	var resident *windowsRelayResident
+	if s.kind == "manager" {
+		resident = openWindowsRelayResident(ctx, s.root)
+		if resident != nil {
+			defer resident.close()
+		}
+	}
 	stopFile := filepath.Join(s.root, "var", "log", "pawtalk", "stop-server")
 	if s.kind == "server" {
 		_ = os.Remove(stopFile)
@@ -297,20 +304,37 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 				status <- request.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				status <- svc.Status{State: svc.StopPending, WaitHint: 30000}
+				var managedStop *windowsRelayManagedLaunch
 				if s.kind == "server" {
 					_ = os.WriteFile(stopFile, []byte("stop"), 0600)
 				} else {
+					if resident != nil {
+						managedStop = resident.owner.beginShutdown()
+					}
 					cancel()
 				}
+				deadline := time.NewTimer(20 * time.Second)
+				defer deadline.Stop()
 				select {
 				case err := <-done:
 					if s.kind == "server" && err != nil {
 						return false, 1
 					}
-				case <-time.After(20 * time.Second):
+				case <-deadline.C:
 					cancel()
-					if s.kind == "server" {
-						// A timeout shuts down the Job but is not a positive drain acknowledgement.
+					if s.kind == "server" || managedStop != nil {
+						// A timeout is not a positive drain acknowledgement.
+						return false, 1
+					}
+					return false, 0
+				}
+				if managedStop != nil {
+					select {
+					case <-managedStop.done:
+						if state, err := managedStop.wait(context.Background()); state != windowsRelayManagedStopDrained || err != nil {
+							return false, 1
+						}
+					case <-deadline.C:
 						return false, 1
 					}
 				}
