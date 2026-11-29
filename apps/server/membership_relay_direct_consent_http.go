@@ -10,7 +10,7 @@ import (
 
 // The trusted issuer supplies terms by their canonical digest. Request fields
 // never construct an offer, select Relay policy, or name the acting device.
-// Standalone Relay does not configure this experimental adapter.
+// Standalone Relay can configure the durable adapter through its owner policy.
 type relayDirectConsentHTTPPolicy struct {
 	limits    relayDirectConsentLimits
 	maxOffers int

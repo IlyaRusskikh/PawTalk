@@ -232,7 +232,10 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 			ExpiresMS    int64  `json:"expiresMs"`
 		} `json:"challenge"`
 	}
-	request(http.MethodPost, mailbox, challenge, http.StatusOK, &relay)
+	beginHeaders := request(http.MethodPost, mailbox, challenge, http.StatusOK, &relay)
+	if beginHeaders.Get("PawTalk-Direct-Consent") != "" || beginHeaders.Get("PawTalk-Direct-Consent-Issue") != "" {
+		t.Fatal("mailbox advertised consent before session authentication")
+	}
 	if relay.Challenge.RuntimeID != binding.RuntimeID || relay.Challenge.RelayID != binding.RelayID ||
 		relay.Challenge.GenerationID != binding.Generation {
 		t.Fatalf("mailbox challenge did not bind the managed launch: %+v", relay)
@@ -264,6 +267,9 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	headers := request(http.MethodPost, mailbox, finish, http.StatusOK, &signedIn)
 	if beginConnection != connection || signedIn.Credential == "" || headers.Get("PawTalk-Attachments") != "1" {
 		t.Fatal("native attachment lease was not composed into the authenticated managed mailbox")
+	}
+	if headers.Get("PawTalk-Direct-Consent") != "1" || headers.Get("PawTalk-Direct-Consent-Issue") != "1" {
+		t.Fatal("authenticated managed mailbox did not advertise its standalone durable issuer")
 	}
 	if reopened, err := openPayload(); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 		if err == nil {

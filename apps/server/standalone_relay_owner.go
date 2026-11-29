@@ -20,6 +20,34 @@ type standaloneRelayPolicy struct {
 	friendRequest *relayFriendRequestPolicy
 	signalPreKeys *relaySignalPreKeyPolicy
 	attachments   *standaloneRelayAttachmentPolicy
+	directConsent *standaloneRelayDirectConsentPolicy
+}
+
+type standaloneRelayDirectConsentPolicy struct {
+	limits    relayDirectConsentLimits
+	maxOffers int
+}
+
+// The durable issuer uses the same stored bilateral permissions that guard
+// ordinary mailbox traffic. The qualified owner chooses this route authority
+// by supplying directConsent and leaving the alternate directRoute unset.
+func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentHTTPPolicy, error) {
+	consent := policy.directConsent
+	if consent == nil {
+		return nil, nil
+	}
+	friend, signal := policy.friendRequest, policy.signalPreKeys
+	_, cleanup := policy.broker.(relaypolicy.DeviceMailboxCleanupBroker)
+	if policy.directRoute != nil || !cleanup || friend == nil || !friend.resolutions || friend.issuance == nil || signal == nil ||
+		!consent.limits.valid(relayStartupMaxAuthorityRows) || consent.maxOffers < 1 || consent.maxOffers > relayStartupMaxAuthorityRows ||
+		consent.limits.challengeTTL.Milliseconds() >= consent.limits.maxLease.Milliseconds() ||
+		consent.limits.challengeTTL.Milliseconds() >= min(friend.maxTTL, relaypolicy.MaxFriendRequestLifetime).Milliseconds() ||
+		friend.limits.MaxEnvelopeBytes <= 0 || friend.limits.MaxReservedBytes < friend.limits.MaxEnvelopeBytes || friend.limits.MaxReservations <= 0 ||
+		friend.issuance.MaxStoredCodes <= 0 || friend.issuance.MaxUsesPerCode <= 0 || friend.issuance.MaxLifetime.Milliseconds() <= 0 ||
+		signal.maxPerDevice <= 0 || signal.maxTotal < signal.maxPerDevice || signal.maxTotal > relayStartupMaxAuthorityRows {
+		return nil, errRelayHostObservationDenied
+	}
+	return &relayDirectConsentHTTPPolicy{limits: consent.limits, maxOffers: consent.maxOffers}, nil
 }
 
 // A qualified launch owner opens the trusted generation store and keeps it
@@ -39,8 +67,19 @@ type standaloneRelayHostTransport interface {
 
 func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
 	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
-	if policy.broker == nil || policy.directRoute == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
+	if policy.broker == nil || transport == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	consent, err := policy.consentMailboxPolicy()
+	if err != nil {
+		return nil, nil, err
+	}
+	directRoute := policy.directRoute
+	if consent != nil {
+		directRoute = authorizeStoredRelayDirectRoute
+	}
+	if directRoute == nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
 	sessions, err := newManagedRelaySessionRuntime(store, binding, policy.sessions, time.Now, policy.authorize)
@@ -57,8 +96,8 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition,
 	}
 	mailbox := relayDeviceMailbox{
-		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: policy.directRoute,
-		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys,
+		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
+		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys, directConsent: consent,
 	}
 	stop := sessions.stop
 	if policy.attachments != nil {
@@ -75,7 +114,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 				closeFiles()
 			}
 		}
-		mailbox.attachments, err = newRelayAttachmentMailbox(gate, files, policy.directRoute, policy.attachments.limits)
+		mailbox.attachments, err = newRelayAttachmentMailbox(gate, files, directRoute, policy.attachments.limits)
 		if err != nil {
 			stop()
 			return nil, nil, err

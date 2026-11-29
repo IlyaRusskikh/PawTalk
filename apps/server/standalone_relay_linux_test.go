@@ -96,6 +96,7 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 
 	claim := relaySessionClaim{ProfileID: strings.Repeat("4", 64), DeviceID: strings.Repeat("5", 64),
 		RosterHead: strings.Repeat("6", 64), Scopes: relayDirectReceive}
+	consent := standaloneConsentFixturePolicy()
 	policy := standaloneRelayPolicy{
 		sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2, ChallengeTTL: 10 * time.Second, SessionTTL: 20 * time.Second},
 		authorize: func(_ context.Context, _ membershipIdentityQuery, askedScope relaypolicy.FriendCodeScope,
@@ -107,10 +108,7 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 				DeviceKey: [ed25519.PublicKeySize]byte(member.device.Public().(ed25519.PublicKey)),
 				ExpiresMS: at.Add(time.Minute).UnixMilli()}, nil
 		},
-		directRoute: func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
-			relaypolicy.DeviceEnvelopeAddress, time.Time) (relayDirectRouteWindow, error) {
-			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
-		},
+		friendRequest: consent.friendRequest, signalPreKeys: consent.signalPreKeys, directConsent: consent.directConsent,
 		broker: &relayFriendRequestTestBroker{},
 		queue:  relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		maxTTL: time.Minute, maxInFlight: 2,
@@ -209,8 +207,9 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 		reply.Challenge.GenerationID != binding.Generation {
 		t.Fatalf("mailbox challenge was not bound to the Manager launch: %+v", reply.Challenge)
 	}
-	if beginHeaders.Get("PawTalk-Attachments") != "" || beginHeaders.Get("PawTalk-Attachment-Resume") != "" {
-		t.Fatal("mailbox advertised attachment capabilities before session authentication")
+	if beginHeaders.Get("PawTalk-Attachments") != "" || beginHeaders.Get("PawTalk-Attachment-Resume") != "" ||
+		beginHeaders.Get("PawTalk-Direct-Consent") != "" || beginHeaders.Get("PawTalk-Direct-Consent-Issue") != "" {
+		t.Fatal("mailbox advertised attachment or consent capabilities before session authentication")
 	}
 	connectionBinding, err := relayConnectionBinding(connection)
 	if err != nil {
@@ -226,6 +225,9 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	if finishConnection != connection || signedIn.Credential == "" ||
 		headers.Get("PawTalk-Attachments") != "1" || headers.Get("PawTalk-Attachment-Resume") != "1" {
 		t.Fatal("authenticated mailbox did not advertise its Linux generation attachment store")
+	}
+	if headers.Get("PawTalk-Direct-Consent") != "1" || headers.Get("PawTalk-Direct-Consent-Issue") != "1" {
+		t.Fatal("authenticated mailbox did not advertise its standalone durable issuer")
 	}
 	name, err := relayPayloadScopeName(scope)
 	if err != nil {

@@ -1,0 +1,185 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+type standaloneConsentFixtureHost struct {
+	t                   *testing.T
+	secret              [32]byte
+	confirmed, prepared relayHostAuthorityHead
+}
+
+func (host *standaloneConsentFixtureHost) observe(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+	if request.Head != host.confirmed {
+		return relayHostObservationResponse{}, errRelayHostObservationDenied
+	}
+	return validRelayHostTestResponse(host.t, host.secret, request), nil
+}
+
+func (host *standaloneConsentFixtureHost) genesis(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error) {
+	return relayHostObservationResponse{}, errRelayHostObservationDenied
+}
+
+func (host *standaloneConsentFixtureHost) transition(_ context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
+	if request.Predecessor != host.confirmed {
+		return relayHostObservationResponse{}, errRelayHostObservationDenied
+	}
+	switch request.Action {
+	case relayHostPrepare:
+		host.prepared = request.Successor
+	case relayHostFinalize:
+		if request.Successor != host.prepared {
+			return relayHostObservationResponse{}, errRelayHostObservationDenied
+		}
+		host.confirmed = host.prepared
+	default:
+		return relayHostObservationResponse{}, errRelayHostObservationDenied
+	}
+	mac, err := request.mac(host.secret, relayHostTransitionResponseDomain)
+	return relayHostObservationResponse{MAC: hex.EncodeToString(mac)}, err
+}
+
+func standaloneConsentFixturePolicy() standaloneRelayPolicy {
+	queue := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 512, MaxReservedBytes: 1024, MaxReservations: 4}
+	return standaloneRelayPolicy{
+		broker: &relayFriendRequestTestBroker{}, queue: queue, maxTTL: time.Minute, maxInFlight: 4,
+		sessions: relaySessionLimits{MaxActive: 4, MaxPending: 4, ChallengeTTL: 10 * time.Second, SessionTTL: 30 * time.Second},
+		friendRequest: &relayFriendRequestPolicy{resolutions: true, limits: queue, maxTTL: 90 * time.Second,
+			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 4, MaxUsesPerCode: 1, MaxLifetime: time.Minute}},
+		signalPreKeys: &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2},
+		directConsent: &standaloneRelayDirectConsentPolicy{maxOffers: 2, limits: relayDirectConsentLimits{
+			maxPairs: 2, challengeTTL: 30 * time.Second, maxLease: time.Minute, policy: strings.Repeat("b", 64),
+		}},
+	}
+}
+
+func TestStandaloneRelayOwnerRejectsInvalidConsentPolicyBeforeStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		breakPolicy func(*standaloneRelayPolicy)
+	}{
+		{"offer cap absent", func(p *standaloneRelayPolicy) { p.directConsent.maxOffers = 0 }},
+		{"offer cap above authority bound", func(p *standaloneRelayPolicy) { p.directConsent.maxOffers = relayStartupMaxAuthorityRows + 1 }},
+		{"pair bound absent", func(p *standaloneRelayPolicy) { p.directConsent.limits.maxPairs = 0 }},
+		{"policy digest absent", func(p *standaloneRelayPolicy) { p.directConsent.limits.policy = "" }},
+		{"challenge too long", func(p *standaloneRelayPolicy) { p.directConsent.limits.challengeTTL = p.directConsent.limits.maxLease }},
+		{"friend request policy absent", func(p *standaloneRelayPolicy) { p.friendRequest = nil }},
+		{"response capability disabled", func(p *standaloneRelayPolicy) { p.friendRequest.resolutions = false }},
+		{"prekey policy absent", func(p *standaloneRelayPolicy) { p.signalPreKeys = nil }},
+		{"alternate route authority supplied", func(p *standaloneRelayPolicy) { p.directRoute = authorizeStoredRelayDirectRoute }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := standaloneConsentFixturePolicy()
+			tc.breakPolicy(&policy)
+			binding, _, _, _ := relayHostObservationFixture()
+			// Nil store/fixture host would fail at a later boundary. The policy
+			// error must be returned before either could be used.
+			_, _, err := prepareStandaloneRelay(t.Context(), nil, binding, "", [32]byte{}, &standaloneConsentFixtureHost{}, policy)
+			if !errors.Is(err, errRelayHostObservationDenied) {
+				t.Fatalf("unexpected startup result: %v", err)
+			}
+		})
+	}
+}
+
+func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
+	ctx := t.Context()
+	fixture := newRelayRosterTestFixture(t)
+	fixture.now = time.Now()
+	policy := standaloneConsentFixturePolicy()
+	const firstGrant, secondGrant = "standalone-first", "standalone-second"
+	grants := make(map[string]string, 2)
+	prepare := func(signer testMemberSigner, grant string) relayDirectRoutePairParticipant {
+		proof := signTestRelayRoster(t, signer.root, signer.device, verifiedRelayRoster{}, fixture.now)
+		roster := verifiedTestRelayRoster(t, proof)
+		issueRelayRosterTestGrant(t, fixture, grant, roster.profileID)
+		observeTestRelayRoster(t, fixture, roster.profileID, proof, relayRosterAccepted, nil)
+		grants[roster.profileID] = grant
+		return relayDirectRoutePairParticipant{Device: relayDirectRoutePairDevice{roster.profileID, proof.Approval.WriterDevice},
+			GrantID: grant, RosterHead: roster.head}
+	}
+	firstKeys, secondKeys := newTestMemberSigner(71), newTestMemberSigner(72)
+	first, second := prepare(firstKeys, firstGrant), prepare(secondKeys, secondGrant)
+	policy.authorize = relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+		claim relaySessionClaim, required relayRequestScope, now time.Time) (relayRosterSessionWindow, error) {
+		grant := grants[claim.ProfileID]
+		if scope != fixture.scope || grant == "" || required != relayDirectConsentSessionScopes {
+			return relayRosterSessionWindow{}, errRelaySessionDenied
+		}
+		return relayRosterSessionWindow{Scope: scope, GrantID: grant, Head: claim.RosterHead, Allowed: required,
+			ExpiresMS: now.Add(time.Minute).UnixMilli()}, nil
+	})
+	binding := testRelayStartupBinding(fixture)
+	initial := testRelayAuthorityDigest(t, fixture, startupRelayAuthority(fixture.store, binding), nil)
+	_, _, secret, _ := relayHostObservationFixture()
+	host := &standaloneConsentFixtureHost{t: t, secret: secret,
+		confirmed: relayHostAuthorityHead{Revision: 1, Operation: strings.Repeat("a", 64), Digest: initial}}
+	if _, err := fixture.store.db.ExecContext(ctx, `INSERT INTO relay_server_authority (id,relay_id,generation_id,revision,operation,digest)
+		VALUES (1,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID, host.confirmed.Revision, host.confirmed.Operation, initial); err != nil {
+		t.Fatal(err)
+	}
+	start := func(selected standaloneRelayPolicy) (*relayMailboxHTTPHandler, func()) {
+		t.Helper()
+		handler, stop, err := prepareStandaloneRelay(ctx, fixture.store, binding, "", secret, host, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stop)
+		return handler, stop
+	}
+	open := func(handler *relayMailboxHTTPHandler, actor relayDirectRoutePairParticipant, keys ed25519.PrivateKey, capability string) *relayAttachmentHTTPTestPeer {
+		t.Helper()
+		peer := startRelayAttachmentHTTPTestServer(t, handler)(ctx)
+		base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture}
+		headers := signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, actor.Device.ProfileID, actor.Device.DeviceID, relayDirectConsentSessionScopes, keys, "")
+		if headers.Get("PawTalk-Direct-Consent") != capability || headers.Get("PawTalk-Direct-Consent-Issue") != capability {
+			t.Fatalf("unexpected standalone consent capabilities: %v", headers)
+		}
+		return peer
+	}
+	disabled := policy
+	disabled.directConsent, disabled.directRoute = nil, authorizeStoredRelayDirectRoute
+	old, stopOld := start(disabled)
+	open(old, first, firstKeys.device, "")
+	stopOld()
+	handler, stop := start(policy)
+	open(handler, first, firstKeys.device, "1")
+	terms := relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{Scope: fixture.scope, First: first, Second: second,
+		ExpiresAtMS: fixture.now.Add(time.Minute).UnixMilli(), PolicyExpiresAtMS: fixture.now.Add(time.Minute).UnixMilli()},
+		challenge: strings.Repeat("9", 64), challengeExpires: fixture.now.Add(25 * time.Second).UnixMilli()}
+	if first.Device.ProfileID > second.Device.ProfileID {
+		terms.route.First, terms.route.Second = second, first
+	}
+	offer := testDirectConsentOffer(t, relayDirectConsentPublisher{limits: policy.directConsent.limits}, terms)
+	_, err := handler.mailbox.gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := storeRelayDirectConsentOffer(ctx, tx, offer.Key, terms, offer.Digest, policy.directConsent.maxOffers, fixture.now)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	binding.RuntimeID = strings.Repeat("4", 32)
+	reopened, _ := start(policy)
+	peer := open(reopened, first, firstKeys.device, "1")
+	var response relayDirectConsentIssueReply
+	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+		"op": "issueDirectConsent", "requesterId": offer.Key.RequesterID, "requestId": offer.Key.RequestID,
+	}), http.StatusOK, &response)
+	if response.Digest != offer.Digest || response.PeerProfileID != second.Device.ProfileID || response.PeerDeviceID != second.Device.DeviceID {
+		t.Fatalf("restarted standalone owner changed the durable offer: %+v", response)
+	}
+}

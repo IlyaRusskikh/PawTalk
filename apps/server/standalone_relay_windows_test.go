@@ -75,6 +75,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 	// Only this synthetic account and exact challenge can reach the fixture
 	// session policy. There is no send policy or production admission here.
+	consent := standaloneConsentFixturePolicy()
 	policy := standaloneRelayPolicy{
 		sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2, ChallengeTTL: 10 * time.Second, SessionTTL: 20 * time.Second},
 		authorize: func(_ context.Context, _ membershipIdentityQuery, candidate relaypolicy.FriendCodeScope,
@@ -86,10 +87,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 				DeviceKey: [ed25519.PublicKeySize]byte(member.device.Public().(ed25519.PublicKey)),
 				ExpiresMS: now.Add(time.Minute).UnixMilli()}, nil
 		},
-		directRoute: func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
-			relaypolicy.DeviceEnvelopeAddress, time.Time) (relayDirectRouteWindow, error) {
-			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
-		},
+		friendRequest: consent.friendRequest, signalPreKeys: consent.signalPreKeys, directConsent: consent.directConsent,
 		broker: &relayFriendRequestTestBroker{},
 		queue:  relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		maxTTL: time.Minute, maxInFlight: 2,
