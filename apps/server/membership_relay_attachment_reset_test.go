@@ -12,7 +12,7 @@ import (
 )
 
 func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
-	for _, scenario := range []string{"current", "pre-attachments", "foreign"} {
+	for _, scenario := range []string{"current", "pre-attachments", "pre-references", "foreign", "foreign-reference"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
@@ -20,7 +20,14 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
 			switch scenario {
 			case "pre-attachments":
+				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main."+relaypolicy.DeviceAttachmentTable); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main."+relaypolicy.AttachmentTable); err != nil {
+					t.Fatal(err)
+				}
+			case "pre-references":
+				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main."+relaypolicy.DeviceAttachmentTable); err != nil {
 					t.Fatal(err)
 				}
 			default:
@@ -35,19 +42,34 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 							return err
 						}
 					}
-					_, err := relaypolicy.ReserveAttachment(ctx, tx, fixture.previous.scope, fixture.now, relaypolicy.AttachmentLimits{
+					address := relaypolicy.DeviceEnvelopeAddress{
+						DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: sender, SenderDeviceID: strings.Repeat("3", 64), EnvelopeID: strings.Repeat("4", 64)},
+						RecipientID:       recipient, RecipientDeviceID: strings.Repeat("5", 64),
+					}
+					object, err := relaypolicy.ReserveAttachment(ctx, tx, fixture.previous.scope, fixture.now, relaypolicy.AttachmentLimits{
 						MaxAttachmentBytes: 64, MaxReservedBytes: 64, MaxReservations: 1, MaxRetainedReservations: 2,
 						MaxSenderReservedBytes: 64, MaxSenderReservations: 1, MaxSenderRetained: 2, MaxTTL: time.Hour,
 					}, [32]byte{1}, relaypolicy.AttachmentRequest{
-						RequestID: [32]byte{1},
-						Address: relaypolicy.DeviceEnvelopeAddress{
-							DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: sender, SenderDeviceID: strings.Repeat("3", 64), EnvelopeID: strings.Repeat("4", 64)},
-							RecipientID:       recipient, RecipientDeviceID: strings.Repeat("5", 64),
-						},
+						RequestID: [32]byte{1}, Address: address,
 						SenderGrantID: "attachment-sender", RecipientGrantID: "attachment-recipient",
 						RouteRevision: 1, ExpiresAt: fixture.now.Add(time.Minute), CiphertextBytes: 8,
 					})
-					return err
+					if err != nil {
+						return err
+					}
+					if _, err := relaypolicy.PublishAttachment(ctx, tx, fixture.now, object); err != nil {
+						return err
+					}
+					envelope, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, fixture.previous.scope, fixture.now,
+						relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 32, MaxReservedBytes: 32, MaxReservations: 1},
+						relaypolicy.DeviceEnvelope{
+							DeviceEnvelopeAddress: address, SenderGrantID: object.Request.SenderGrantID, RecipientGrantID: object.Request.RecipientGrantID,
+							ExpiresAt: fixture.now.Add(30 * time.Second), Ciphertext: []byte("fixture opaque envelope"),
+						})
+					if err != nil {
+						return err
+					}
+					return relaypolicy.BindDeviceAttachments(ctx, tx, fixture.previous.scope, fixture.now, envelope, 1, true, [][32]byte{object.ID})
 				}
 				head, err := fixture.previous.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
 				if err != nil {
@@ -66,12 +88,31 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 				}
 				return
 			}
+			if scenario == "foreign-reference" {
+				tx := fixture.tx(t)
+				defer tx.Rollback()
+				// A restore must reject foreign manifests independently of the
+				// schema's reference to a mailbox row in the same generation.
+				if _, err := tx.ExecContext(ctx, "PRAGMA defer_foreign_keys=ON"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(ctx, "UPDATE main."+relaypolicy.DeviceAttachmentTable+" SET generation_id = ?",
+					fixture.successor.scope.GenerationID); err != nil {
+					t.Fatal(err)
+				}
+				if err := clearPreviousRelayState(ctx, tx, fixture.previous.scope); !errors.Is(err, errRelayServerAuthorityMismatch) {
+					t.Fatalf("reset accepted foreign attachment references: %v", err)
+				}
+				return
+			}
 			if err := fixture.successor.resetGeneration(ctx, fixture.previous.scope, fixture.approved); err != nil {
 				t.Fatal(err)
 			}
 			var rows int
-			if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM main.relay_attachments").Scan(&rows); err != nil || rows != 0 {
-				t.Fatalf("reset retained attachment metadata: %d, %v", rows, err)
+			for _, table := range []string{relaypolicy.AttachmentTable, relaypolicy.DeviceAttachmentTable} {
+				if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM main."+table).Scan(&rows); err != nil || rows != 0 {
+					t.Fatalf("reset retained %s metadata: %d, %v", table, rows, err)
+				}
 			}
 			tx := fixture.tx(t)
 			defer tx.Rollback()

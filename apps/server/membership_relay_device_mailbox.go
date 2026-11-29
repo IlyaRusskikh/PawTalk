@@ -39,6 +39,7 @@ type relayDeviceMailbox struct {
 	authorize      authorizeRelayDirectRoute
 	friendRequests *relayFriendRequestPolicy
 	signalPreKeys  *relaySignalPreKeyPolicy
+	attachments    *relayAttachmentMailbox
 }
 
 type relayDeviceSubmission struct {
@@ -46,6 +47,7 @@ type relayDeviceSubmission struct {
 	EnvelopeID                     string
 	ExpiresAt                      time.Time
 	Ciphertext                     []byte
+	AttachmentIDs                  [][32]byte
 }
 
 func directRouteRosterDeadline(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
@@ -102,6 +104,9 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 	if binding == [32]byte{} || mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || mailbox.maxTTL <= 0 {
 		return 0, errRelayDirectRouteDenied
 	}
+	if len(input.AttachmentIDs) > 0 && !mailbox.attachmentStorageReady() {
+		return 0, relaypolicy.ErrAttachmentUnavailable
+	}
 	gate := mailbox.gate
 	held, observation, release, err := gate.holdCurrent(ctx)
 	if err != nil {
@@ -156,6 +161,10 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 			if err := bindRelayEnvelopeRoute(ctx, tx, gate.authority.scope, address.DeviceEnvelopeKey, route.Revision); err != nil {
 				return err
 			}
+		}
+		if err := relaypolicy.BindDeviceAttachments(ctx, tx, gate.authority.scope, now, record,
+			route.Revision, fresh, input.AttachmentIDs); err != nil {
+			return err
 		}
 		acknowledged, err := relaypolicy.DeviceEnvelopeAcknowledged(ctx, tx, gate.authority.scope, address.DeviceEnvelopeKey)
 		if err != nil {
@@ -248,32 +257,32 @@ func ensureRelayDeviceMailbox(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, binding [32]byte, credential string,
-	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, error) {
+	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, int64, error) {
 	gate := mailbox.gate
 	session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectReceive)
 	if err != nil {
-		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, 0, err
 	}
 	address := relaypolicy.DeviceEnvelopeAddress{DeviceEnvelopeKey: key, RecipientID: session.Claim.ProfileID,
 		RecipientDeviceID: session.Claim.DeviceID}
 	now := gate.clock()
 	if err := ensureRelayDeviceMailbox(ctx, tx); err != nil {
-		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, 0, err
 	}
 	record, err := relaypolicy.ReadDeviceEnvelope(ctx, tx, gate.authority.scope, now, address)
 	if err != nil {
-		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, 0, err
 	}
 	route, err := mailbox.checkRoute(ctx, tx, address, now)
 	if err != nil || route.SenderGrantID != record.SenderGrantID ||
 		route.RecipientGrantID != record.RecipientGrantID || session.GrantID != record.RecipientGrantID {
-		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, errRelayDirectRouteDenied
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, 0, errRelayDirectRouteDenied
 	}
 	bound, err := storedRelayEnvelopeRoute(ctx, tx, gate.authority.scope, key)
 	if err != nil || !bound.Valid || bound.Int64 != route.Revision {
-		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, errRelayDirectRouteDenied
+		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, 0, errRelayDirectRouteDenied
 	}
-	return record, earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt), nil
+	return record, earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt), route.Revision, nil
 }
 
 // acknowledge settles only this relay's copy. The sender's delivery status
@@ -284,7 +293,7 @@ func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, binding [32]b
 		return errRelayDirectRouteDenied
 	}
 	return mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		record, expires, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
+		record, expires, _, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
 		if err != nil {
 			return err
 		}
@@ -304,7 +313,7 @@ func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, binding [32]b
 
 func (mailbox relayDeviceMailbox) checkDispatch(ctx context.Context, tx *sql.Tx, binding [32]byte, credential string,
 	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, error) {
-	record, expires, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
+	record, expires, _, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
 	if err != nil {
 		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, err
 	}

@@ -395,7 +395,8 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 			ctx := t.Context()
 			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
 			if schema == "pre-mailbox" {
-				if _, err := fixture.store.db.ExecContext(ctx, `DROP TABLE relay_device_mailbox_route_revision;
+				if _, err := fixture.store.db.ExecContext(ctx, `DROP TABLE relay_device_mailbox_attachments;
+					DROP TABLE relay_device_mailbox_route_revision;
 					DROP TABLE relay_device_mailbox_broker_slots;
 					DROP TABLE relay_device_mailbox_broker_budget; DROP TABLE relay_device_mailbox_released;
 					DROP TABLE relay_device_mailbox_ack; DROP TABLE relay_device_mailbox`); err != nil {

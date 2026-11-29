@@ -28,9 +28,17 @@ type relayAttachmentTestLease interface {
 	close() error
 }
 
-func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+type managedAttachmentTestFixture struct {
+	*relaySessionTestFixture
+	gate                     *relayAuthorityGate
+	permission               relayDirectRoutePermission
+	senderToken, readerToken string
+	readerBinding            [32]byte
+	hostAvailable            bool
+}
+
+func newManagedAttachmentTestFixture(t *testing.T, ctx context.Context) *managedAttachmentTestFixture {
+	t.Helper()
 	fixture := newRelayRosterTestFixture(t)
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 32}
 	genesis := testRelayAuthorityGenesis(t, fixture, authority)
@@ -79,22 +87,46 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		RosterHead: senderRoster.head, Scopes: relayDirectSend}
 	runtime := fixture.runtime(t, relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,
 		scope relaypolicy.FriendCodeScope, claim relaySessionClaim, _ relayRequestScope, now time.Time) (relayRosterSessionWindow, error) {
-		return relayRosterSessionWindow{Scope: scope, Head: claim.RosterHead, ExpiresMS: now.Add(time.Minute).UnixMilli(),
-			GrantID: permission.SenderGrantID, Allowed: relayDirectSend}, nil
+		window := relayRosterSessionWindow{Scope: scope, Head: claim.RosterHead, ExpiresMS: now.Add(time.Minute).UnixMilli()}
+		switch claim.ProfileID {
+		case permission.SenderID:
+			window.GrantID, window.Allowed = permission.SenderGrantID, relayDirectSend
+		case permission.RecipientID:
+			window.GrantID, window.Allowed = permission.RecipientGrantID, relayDirectReceive
+		default:
+			return relayRosterSessionWindow{}, errRelayRosterDenied
+		}
+		return window, nil
 	}))
 	challenge := beginRelaySessionTestChallenge(t, runtime, fixture)
 	proof := signRelaySessionTestChallenge(t, challenge, sender.device)
 	credential := finishRelaySessionTestChallenge(t, runtime, fixture, challenge, proof, fixture.binding, nil)
+	reader := *fixture
+	reader.binding = sha256.Sum256([]byte("synthetic distinct attachment reader connection"))
+	reader.claim = relaySessionClaim{ProfileID: permission.RecipientID, DeviceID: permission.RecipientDeviceID,
+		RosterHead: recipientRoster.head, Scopes: relayDirectReceive}
+	readerChallenge := beginRelaySessionTestChallenge(t, runtime, &reader)
+	readerProof := signRelaySessionTestChallenge(t, readerChallenge, recipient.device)
+	readerToken := finishRelaySessionTestChallenge(t, runtime, &reader, readerChallenge, readerProof, reader.binding, nil)
 	_, _, secret, _ := relayHostObservationFixture()
-	hostAvailable := true
-	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef", secret: secret,
+	result := &managedAttachmentTestFixture{relaySessionTestFixture: fixture, permission: permission,
+		senderToken: credential, readerToken: readerToken, readerBinding: reader.binding, hostAvailable: true}
+	result.gate = &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-012345abcdef", secret: secret,
 		clock: func() time.Time { return fixture.now },
 		observe: func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
-			if !hostAvailable {
+			if !result.hostAvailable {
 				return relayHostObservationResponse{}, errRelayHostObservationDenied
 			}
 			return validRelayHostTestResponse(t, secret, request), nil
 		}}
+	return result
+}
+
+func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fixture := newManagedAttachmentTestFixture(t, ctx)
+	permission, credential := fixture.permission, fixture.senderToken
 	root := t.TempDir()
 	lease, directory := openManagedAttachmentTestLease(t, root, fixture.scope)
 	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: 64, MaxReservedBytes: 64,
@@ -102,7 +134,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		MaxSenderReservations: 1, MaxSenderRetained: 4, MaxTTL: time.Minute}
 	newMailbox := func() *relayAttachmentMailbox {
 		t.Helper()
-		mailbox, err := newRelayAttachmentMailbox(gate, lease, authorizeStoredRelayDirectRoute, limits)
+		mailbox, err := newRelayAttachmentMailbox(fixture.gate, lease, authorizeStoredRelayDirectRoute, limits)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +178,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	// inaccessible through the journal and still charged to the reservation.
 	body := bytes.NewReader(payload)
 	withdrawHost := relayAttachmentTestReader(func(p []byte) (int, error) {
-		hostAvailable = false
+		fixture.hostAvailable = false
 		return body.Read(p)
 	})
 	if _, err := mailbox.upload(ctx, fixture.binding, credential, reserved.ID, withdrawHost); !errors.Is(err, errRelayHostObservationDenied) {
@@ -169,7 +201,7 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	if stored := load(); stored.State != relaypolicy.AttachmentReserved {
 		t.Fatalf("interrupted upload state: %+v", stored)
 	}
-	hostAvailable = true
+	fixture.hostAvailable = true
 	if err := lease.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +273,139 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	}
 	if _, err := os.Stat(freshPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retried removal left the file in place: %v", err)
+	}
+}
+
+func TestManagedRelayAttachmentDownloadsOnlyPublishedMessageReference(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fixture := newManagedAttachmentTestFixture(t, ctx)
+	permission := fixture.permission
+	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	payload := bytes.Repeat([]byte{0x5a, 0x11, 0xfa}, relayAttachmentDownloadBlock/3+7)
+	budget := int64(2 * len(payload))
+	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: int64(len(payload)), MaxReservedBytes: budget,
+		MaxReservations: 2, MaxRetainedReservations: 8, MaxSenderReservedBytes: budget,
+		MaxSenderReservations: 2, MaxSenderRetained: 8, MaxTTL: time.Minute}
+	attachments, err := newRelayAttachmentMailbox(fixture.gate, lease, authorizeStoredRelayDirectRoute, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker := &relayDeviceMailboxTestBroker{}
+	mailbox := relayDeviceMailbox{gate: fixture.gate, broker: broker, authorize: authorizeStoredRelayDirectRoute, maxTTL: time.Minute,
+		limits:      relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 128, MaxReservations: 2},
+		attachments: attachments}
+	input := relayDeviceSubmission{RecipientID: permission.RecipientID, RecipientDeviceID: permission.RecipientDeviceID,
+		EnvelopeID: strings.Repeat("8", 64), ExpiresAt: fixture.now.Add(10 * time.Second), Ciphertext: []byte("synthetic message packet")}
+	key := relaypolicy.DeviceEnvelopeKey{SenderID: permission.SenderID, SenderDeviceID: permission.SenderDeviceID, EnvelopeID: input.EnvelopeID}
+	reserve := func(marker byte) [32]byte {
+		t.Helper()
+		record, err := attachments.reserve(ctx, fixture.binding, fixture.senderToken, relayAttachmentSubmission{
+			RequestID: [32]byte{marker}, RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
+			EnvelopeID: input.EnvelopeID, ExpiresAt: input.ExpiresAt, CiphertextBytes: int64(len(payload)),
+			CiphertextDigest: sha256.Sum256(payload),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record.ID
+	}
+	upload := func(id [32]byte) {
+		t.Helper()
+		if _, err := attachments.upload(ctx, fixture.binding, fixture.senderToken, id, bytes.NewReader(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, unused := reserve(1), reserve(2)
+	input.AttachmentIDs = [][32]byte{first}
+	if _, err := mailbox.submit(ctx, fixture.binding, fixture.senderToken, input); !errors.Is(err, relaypolicy.ErrAttachmentUnavailable) {
+		t.Fatalf("unpublished file admission: %v", err)
+	}
+	if broker.record != nil {
+		t.Fatal("rejected attachment set left a packet in the broker")
+	}
+	for _, object := range [][32]byte{first, unused} {
+		upload(object)
+	}
+	noBytes := func(context.Context, []byte, int64, time.Time) error {
+		t.Fatal("unauthorized file reached the receiver")
+		return nil
+	}
+	receive := func(id [32]byte, offset int64, send func(context.Context, []byte, int64, time.Time) error) error {
+		return mailbox.downloadAttachment(ctx, fixture.readerBinding, fixture.readerToken, key, id, offset, send)
+	}
+	if err := receive(first, 0, noBytes); err == nil {
+		t.Fatal("published file was offered before the envelope")
+	}
+	sequence, err := mailbox.submit(ctx, fixture.binding, fixture.senderToken, input)
+	if err != nil || sequence == 0 {
+		t.Fatalf("submit protected reference: %d, %v", sequence, err)
+	}
+	if err := receive(unused, 0, noBytes); !errors.Is(err, relaypolicy.ErrAttachmentUnavailable) {
+		t.Fatalf("unreferenced object from the same address: %v", err)
+	}
+	if err := mailbox.downloadAttachment(ctx, fixture.binding, fixture.readerToken, key, first, 0, noBytes); err == nil {
+		t.Fatal("wrong connection binding accepted")
+	}
+	replay, err := mailbox.submit(ctx, fixture.binding, fixture.senderToken, input)
+	if err != nil || replay != sequence {
+		t.Fatalf("exact replay: %d, %v", replay, err)
+	}
+	for _, changed := range [][][32]byte{nil, {unused}, {first, unused}} {
+		mutated := input
+		mutated.AttachmentIDs = changed
+		if _, err := mailbox.submit(ctx, fixture.binding, fixture.senderToken, mutated); !errors.Is(err, relaypolicy.ErrAttachmentConflict) {
+			t.Fatalf("changed manifest was accepted: %v", err)
+		}
+	}
+
+	var got bytes.Buffer
+	collect := func(handoff context.Context, block []byte, size int64, deadline time.Time) error {
+		if actual, ok := handoff.Deadline(); !ok || !actual.Equal(deadline) || size != int64(len(payload)) {
+			t.Fatalf("invalid bounded handoff: %v, %t, %d", actual, ok, size)
+		}
+		_, err := got.Write(block)
+		return err
+	}
+	if err := receive(first, 0, func(ctx context.Context, block []byte, size int64, deadline time.Time) error {
+		fixture.hostAvailable = false
+		return collect(ctx, block, size, deadline)
+	}); !errors.Is(err, errRelayHostObservationDenied) || got.Len() != relayAttachmentDownloadBlock {
+		t.Fatalf("host withdrawal did not fence the next block: bytes=%d, %v", got.Len(), err)
+	}
+	fixture.hostAvailable = true
+	if err := mailbox.acknowledge(ctx, fixture.readerBinding, fixture.readerToken, key, sha256.Sum256(input.Ciphertext)); err != nil {
+		t.Fatal(err)
+	}
+	var sweep relaypolicy.DeviceMailboxCleanupSweep
+	if count, err := mailbox.reconcile(ctx, &sweep, 8); err != nil || count != 1 || broker.record != nil {
+		t.Fatalf("settled broker packet was not removed: %d, %v", count, err)
+	}
+	if err := receive(first, int64(got.Len()), collect); err != nil || !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("post-ACK resume: bytes=%d, %v", got.Len(), err)
+	}
+	if err := receive(first, int64(len(payload)), noBytes); !errors.Is(err, relaypolicy.ErrAttachmentUnavailable) {
+		t.Fatalf("resume beyond available bytes: %v", err)
+	}
+	fixture.now = input.ExpiresAt
+	if err := receive(first, 0, noBytes); err == nil {
+		t.Fatal("expired message reference remained deliverable")
+	}
+	if err := attachments.expire(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	// Finish the previous cursor pass before starting a new expiry scan.
+	if count, err := mailbox.reconcile(ctx, &sweep, 8); err != nil || count != 0 {
+		t.Fatalf("pre-expiry cursor did not wrap: %d, %v", count, err)
+	}
+	if count, err := mailbox.reconcile(ctx, &sweep, 8); err != nil || count != 1 {
+		t.Fatalf("expired envelope could not be cleaned up: %d, %v", count, err)
+	}
+	var envelopes, references int
+	err = fixture.store.db.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM main.relay_device_mailbox),
+		(SELECT COUNT(*) FROM main.relay_device_mailbox_attachments)`).Scan(&envelopes, &references)
+	if err != nil || envelopes != 0 || references != 0 {
+		t.Fatalf("expired envelope kept obsolete state: envelopes=%d references=%d, %v", envelopes, references, err)
 	}
 }

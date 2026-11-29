@@ -14,6 +14,7 @@ import (
 type relayAttachmentStore interface {
 	matchesAttachmentScope(relaypolicy.FriendCodeScope) bool
 	writeRelayAttachment(context.Context, relayAttachmentReservation, io.Reader) error
+	readRelayAttachment(context.Context, relayAttachmentReservation, func(io.Reader) error) error
 	removeRelayAttachment(context.Context, relayAttachmentReservation) error
 }
 
