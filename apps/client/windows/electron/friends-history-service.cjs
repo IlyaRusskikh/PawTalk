@@ -27,6 +27,7 @@ const maxDeliveryStatusIds = 20;
 const maxUpdateCursors = 128;
 const maxRelationshipTokens = 128;
 const maxRequestTokens = 128;
+const maxClipboardTextBytes = 64 * 1024; // Same bound as stored protected message text.
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
@@ -1656,7 +1657,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   });
 }
 
-function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
+function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard }) {
   for (const [channel, method, arity] of [
     ['friends-history-read', 'read', 1],
     ['friends-history-search', 'search', 1],
@@ -1698,6 +1699,15 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
       return result;
     });
   }
+  ipcMain.handle('friends-message-text-copy', (event, ...args) => {
+    authorized(event);
+    const [text] = args;
+    if (args.length !== 1 || typeof text !== 'string' || !text || text.length > maxClipboardTextBytes ||
+        Buffer.byteLength(text, 'utf8') > maxClipboardTextBytes) throw new Error('FRIENDS_MESSAGE_COPY_INVALID_INPUT');
+    const mayCopy = history.guardReply();
+    if (!mayCopy()) throw new Error('FRIENDS_MESSAGE_COPY_UNAVAILABLE');
+    clipboard.writeText(text);
+  });
 }
 
 module.exports = { createFriendsHistoryService, registerFriendsHistoryIPC };

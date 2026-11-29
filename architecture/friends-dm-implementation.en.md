@@ -266,6 +266,8 @@ A confirmed conversation can hold a local text draft in the shared formatting ed
 
 The Paw editor can preview the current draft with the common Markdown renderer. Links are inert, remote media is disabled, and spoilers remain masked. Leaving the preview restores the editor selection and keeps both the draft and the active quote.
 
+The message context menu reuses Community keyboard navigation, confirmation and the Shift-delete shortcut. Copy writes the original message text through the Friends clipboard handler while the protected window is active and unlocked. Reply and delete appear only when available for the selected row.
+
 An open confirmed conversation reads newly saved messages through a separate opaque update cursor. The Client checks the current foreground profile and relationship on every page. It adds the new records in storage order while keeping the older-history cursor, draft, and editor focus. The Client marks messages read only after it has read the complete unread range through the requested point. A live update keeps its unread state while the user is browsing older rows.
 
 Personal history uses the same Markdown display as channel messages. Web links require deliberate activation. Merely opening a conversation never fetches linked GIFs or other remote previews.

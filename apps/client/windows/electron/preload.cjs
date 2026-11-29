@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('desktop', {
   copyFriendsContactCard: profileId => ipcRenderer.invoke('friends-contact-card-copy', profileId),
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
+  copyFriendsMessageText: text => ipcRenderer.invoke('friends-message-text-copy', text),
   removeFriendsHistoryMessage: (peerId, messageId, direction) => ipcRenderer.invoke('friends-history-remove',
     direction === undefined ? { peerId, messageId } : { peerId, messageId, direction }),
   clearFriendsHistory: (peerId, scope) => ipcRenderer.invoke('friends-history-clear',

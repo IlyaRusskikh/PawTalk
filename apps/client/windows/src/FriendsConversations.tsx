@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { flushSync } from 'react-dom';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
+import { ContextMenu, type MenuItem } from './ContextMenu';
 import { Icon } from './Controls';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
@@ -30,6 +32,7 @@ export type FriendsHistoryAccess = {
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
+  copyText?: NonNullable<Window['desktop']>['copyFriendsMessageText'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -71,6 +74,8 @@ type Removal = {
   status: 'confirm' | 'removing' | 'refreshing' | 'error';
 };
 type ReplyDraft = { peerId: string; draftToken: string; target: FriendsReplyTarget };
+type MessageMenu = { key: string; epoch: number; x: number; y: number; anchor: HTMLElement };
+type HistoryItem = HistoryView['items'][number];
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
 
 function historyKey({ messageId, direction = 'incoming' }: { messageId: string; direction?: 'incoming' | 'outgoing' }) {
@@ -118,7 +123,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
   readUpdates, onActivity, search,
-  removeMessage, clearHistory, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
+  removeMessage, clearHistory, copyText, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
   runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
@@ -134,6 +139,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [removal, setRemoval] = useState<Removal | null>(null);
   const [immediateRemovalError, setImmediateRemovalError] = useState(false);
   const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
+  const [messageMenu, setMessageMenu] = useState<MessageMenu | null>(null);
+  const [copyError, setCopyError] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [deliveryId, setDeliveryId] = useState<string | null>(null);
@@ -236,6 +243,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setRemoval(null);
       setImmediateRemovalError(false);
       setReplyDraft(null);
+      setMessageMenu(null);
+      setCopyError(false);
       setBookmarksOpen(false);
       setNotificationsOpen(false);
       setDeliveryId(null);
@@ -415,6 +424,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRemoval(null);
     setImmediateRemovalError(false);
     setReplyDraft(null);
+    setMessageMenu(null);
+    setCopyError(false);
     setBookmarksOpen(false);
     setNotificationsOpen(false);
     deliveryTrigger.current = null;
@@ -581,6 +592,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     pending.current = true;
     const current = ++request.current;
     setImmediateRemovalError(false);
+    setMessageMenu(null);
+    setCopyError(false);
     if (next.kind !== 'conversation' || next.cursor === null) setReplyDraft(null);
     setView({ ...next, status: 'loading' });
 
@@ -857,6 +870,28 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     archive.current?.querySelector<HTMLTextAreaElement>('.friends-draft-editor textarea')?.focus();
   }
 
+  function openMessageMenu(item: HistoryItem, anchor: HTMLElement, x: number, y: number) {
+    if (!view || view.kind === 'list' || view.status !== 'ready' || document.hidden || !document.hasFocus()) return false;
+    if (!(copyText && item.text) && !canReply && !canRemoveMessage(view, item)) return false;
+    setMessageMenu({ key: historyKey(item), epoch: request.current, x, y, anchor });
+    setCopyError(false);
+    return true;
+  }
+
+  function canRemoveMessage(history: HistoryView, item: HistoryItem) {
+    return Boolean(removeMessage && history.status === 'ready' &&
+      (item.direction !== 'outgoing' || (history.kind === 'conversation' && history.outgoingHistory)));
+  }
+
+  async function copyMessageText(text: string, epoch: number) {
+    if (!copyText || epoch !== request.current || document.hidden || !document.hasFocus()) return;
+    try {
+      await copyText(text);
+    } catch {
+      if (mounted.current && epoch === request.current && !document.hidden && document.hasFocus()) setCopyError(true);
+    }
+  }
+
   function sendMessage(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult> {
     if (!send || view?.kind !== 'conversation' || view.status !== 'ready' ||
         view.peerId !== peerId || view.sendToken !== token) return Promise.resolve({ status: 'unavailable' });
@@ -922,6 +957,31 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const invalidAliasChars = !rawAliasTooLong && /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(aliasDraft);
   const aliasTooLong = rawAliasTooLong || [...aliasValue].length > 64;
   const savingAlias = aliasEditor?.status === 'saving';
+  const menuItem = messageMenu && messageMenu.epoch === request.current && view &&
+    view.kind !== 'list' && view.status === 'ready' ? view.items.find(item => historyKey(item) === messageMenu.key) : undefined;
+  const messageActions: MenuItem[] = [];
+  if (messageMenu && menuItem && view && view.kind !== 'list') {
+    const busy = writingConversation || searching;
+    const target: FriendsReplyTarget = { messageId: menuItem.messageId, direction: menuItem.direction ?? 'incoming' };
+    function afterMenuClose(action: () => void) {
+      // The shared menu restores the row focus before reply or confirmation moves focus elsewhere.
+      flushSync(() => setMessageMenu(null));
+      if (messageMenu?.epoch === request.current) action();
+    }
+    if (canReply) messageActions.push({ icon: 'reply', label: t('Ответить'), disabled: busy,
+      action: () => afterMenuClose(() => selectReply(target)) });
+    if (copyText && menuItem.text) messageActions.push({ icon: 'copy', label: t('Скопировать текст'),
+      action: () => void copyMessageText(menuItem.text, messageMenu.epoch) });
+    if (canRemoveMessage(view, menuItem)) {
+      const { text, messageId, direction } = menuItem;
+      const remove = (skipConfirmation: boolean) => afterMenuClose(() => {
+        const trigger = messageMenu.anchor.querySelector<HTMLButtonElement>('.friends-message-remove');
+        if (trigger) requestRemoval(trigger, { text, messageId, direction }, skipConfirmation);
+      });
+      messageActions.push({ icon: 'trash', label: t('Удалить сообщение'), danger: true, disabled: busy,
+        separatorBefore: messageActions.length > 0, action: () => remove(false), shiftAction: () => remove(true) });
+    }
+  }
 
   return <>
     {!view && contacts && setHidden && <Button type="button" className="friends-hidden-toggle" aria-pressed={hiddenOnly}
@@ -1004,6 +1064,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <p className="text-error" role="alert">{t('Не удалось изменить закладку в защищённом хранилище.')}</p>}
         {view.kind !== 'list' && immediateRemovalError &&
           <p className="text-error" role="alert">{t('Не удалось удалить сообщение. Попробуйте ещё раз.')}</p>}
+        {view.kind !== 'list' && copyError &&
+          <p className="text-error" role="alert">{t('Не удалось скопировать текст.')}</p>}
         {view.kind === 'list' && view.peers.length > 0 && <ul className="friends-conversations-peers">
           {view.peers.map(peerId => <li key={peerId}>
             <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load({
@@ -1017,6 +1079,22 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
               const key = historyKey(item);
               const rowId = `${id}-${key}`;
+              const rowHasActions = item.direction === 'outgoing' ?
+                view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item)) :
+                canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
+              const contextHandlers = {
+                tabIndex: copyText && item.text && view.status === 'ready' && !rowHasActions ? 0 : -1,
+                onContextMenu(event: MouseEvent<HTMLLIElement>) {
+                  if (!event.defaultPrevented && openMessageMenu(item, event.currentTarget, event.clientX, event.clientY)) {
+                    event.preventDefault();
+                  }
+                },
+                onKeyDown(event: KeyboardEvent<HTMLLIElement>) {
+                  if (event.defaultPrevented || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return;
+                  const { left, bottom } = (event.target as HTMLElement).getBoundingClientRect();
+                  if (openMessageMenu(item, event.currentTarget, left, bottom)) event.preventDefault();
+                },
+              };
               const reference = item.replyTo;
               const referenceKey = reference && historyKey(reference);
               const targetId = reference?.status === 'available' && referenceKey !== key &&
@@ -1027,7 +1105,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 onClick={() => selectReply({ messageId: item.messageId, direction: item.direction ?? 'incoming' })}>
                 <Icon name="reply" size={16}/>
               </button>;
-              if (item.direction === 'outgoing') return <li key={key} id={rowId} tabIndex={-1} className="friends-outgoing-message">
+              if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
@@ -1037,7 +1115,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
                   }}/>}
-                  {view.outgoingHistory && removeMessage && view.status === 'ready' && <button type="button"
+                  {canRemoveMessage(view, item) && <button type="button"
                     className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
                     aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
                     onClick={event => requestRemoval(event.currentTarget,
@@ -1047,7 +1125,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 </div>}
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
-              return <li key={key} id={rowId} tabIndex={-1} dir="auto">
+              return <li key={key} id={rowId} {...contextHandlers} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
@@ -1059,7 +1137,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   onClick={() => { if (!writingConversation && !searching) void changeBookmark(item.messageId, !item.bookmarked); }}>
                   <Icon name="bookmark" size={16}/>
                 </button>}
-                {removeMessage && view.status === 'ready' && <button type="button" className="icon-button friends-message-remove"
+                {canRemoveMessage(view, item) && <button type="button" className="icon-button friends-message-remove"
                   aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')} aria-haspopup="dialog"
                   aria-disabled={writingConversation || searching || undefined}
                   onClick={event => requestRemoval(event.currentTarget, { messageId: item.messageId, text: item.text }, event.shiftKey)}>
@@ -1145,6 +1223,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           restoreNotificationsFocus.current = true;
           setNotificationsOpen(false);
         }}/>}
+      {messageMenu && messageActions.length > 0 && <ContextMenu x={messageMenu.x} y={messageMenu.y}
+        anchor={messageMenu.anchor} items={messageActions}
+        onClose={() => setMessageMenu(null)}/>}
       {removal && <Modal title={t(removal.target ? 'Удалить сообщение' : clearHistoryLabel)}
         className={removal.target ? 'friends-message-removal' : 'friends-history-clearing'}
         onClose={() => { if (!writingConversation) closeRemoval(); }}

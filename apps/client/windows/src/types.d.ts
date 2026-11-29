@@ -117,6 +117,7 @@ interface Window {
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     copyFriendsProfileId?(profileId: string): Promise<void>;
+    copyFriendsMessageText?(text: string): Promise<void>;
     getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;
     changeFriendsRelationship?(peerId: string, action: FriendsRelationshipAction, token: string): Promise<FriendsRelationshipChangeResult>;
     listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;

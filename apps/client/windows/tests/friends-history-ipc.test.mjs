@@ -29,6 +29,7 @@ const blockedChannel = 'friends-blocked-list';
 const relationshipGetChannel = 'friends-relationship-get';
 const relationshipChangeChannel = 'friends-relationship-change';
 const initializeChannel = 'friends-storage-initialize';
+const copyTextChannel = 'friends-message-text-copy';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
 const page = Object.freeze({
@@ -55,6 +56,7 @@ function fixture(read = async () => page, mayReply = () => true,
   const relationships = [];
   const starts = [];
   const checks = [];
+  const clipboardWrites = [];
   const denied = new Error('Unauthorized IPC');
   const event = { allowed: true };
   registerFriendsHistoryIPC({
@@ -67,6 +69,7 @@ function fixture(read = async () => page, mayReply = () => true,
       checks.push(sender.allowed);
       if (!sender.allowed) throw denied;
     },
+    clipboard: { writeText: text => clipboardWrites.push(text) },
     history: {
       guardReply: () => mayReply,
       async initialize(...args) {
@@ -178,11 +181,13 @@ function fixture(read = async () => page, mayReply = () => true,
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, deliveryChannel, updatesChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
-    requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel, initializeChannel]);
+    requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
+    initializeChannel, copyTextChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
-    aliasRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships,
+    aliasRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships, clipboardWrites,
+    copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
@@ -211,6 +216,22 @@ function fixture(read = async () => page, mayReply = () => true,
     invoke: (...args) => Promise.resolve().then(() => handler(event, ...args)),
   };
 }
+
+test('Friends message copy authorizes the sender, bounds UTF-8 and rechecks foreground before the write', () => {
+  let foreground = true;
+  const { copyText, clipboardWrites, event, denied } = fixture(async () => page, () => foreground);
+  const text = '🐾'.repeat(16 * 1024);
+  assert.equal(Buffer.byteLength(text, 'utf8'), 64 * 1024);
+  assert.equal(copyText(text), undefined);
+  for (const args of [[], [text, null], [''], [123], [text + 'x'], ['x'.repeat(64 * 1024 + 1)]]) {
+    assert.throws(() => copyText(...args), /FRIENDS_MESSAGE_COPY_INVALID_INPUT/);
+  }
+  foreground = false;
+  assert.throws(() => copyText('synthetic blocked clipboard text'), /FRIENDS_MESSAGE_COPY_UNAVAILABLE/);
+  event.allowed = false;
+  assert.throws(() => copyText('synthetic unauthorized clipboard text'), denied);
+  assert.deepEqual(clipboardWrites, [text]);
+});
 
 test('blocked directory and relationship IPC authorize one argument and fence replies after revocation', async () => {
   let allowed = true;

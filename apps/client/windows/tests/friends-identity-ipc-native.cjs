@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const { mkdirSync, mkdtempSync } = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, clipboard } = require('electron');
+const { app, BrowserWindow, clipboard, powerMonitor } = require('electron');
 
 if (process.platform !== 'win32' || app.isPackaged) {
   throw new Error('Friends identity IPC smoke requires development Electron on Windows');
@@ -61,7 +61,7 @@ client.then(async window => {
   });
   try {
     await other.loadURL(renderer);
-    for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId',
+    for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
       'copyFriendsContactCard', 'inspectFriendsContactCard']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
@@ -111,7 +111,26 @@ client.then(async window => {
   assert.equal((await fs.stat(credentialFile)).mtimeMs, beforeCopyStat.mtimeMs,
     'copy and preview must not rewrite the stored profile');
 
-  console.log('PASS Friends identity and contact card IPC with real main, preload and protected root');
+  // The offscreen smoke supplies deterministic foreground signals and intercepts clipboard writes.
+  let focused = true;
+  window.isVisible = () => true;
+  window.isFocused = () => focused;
+  const message = '🐾'.repeat(16384);
+  const copy = value => `window.desktop.copyFriendsMessageText(${JSON.stringify(value)})`;
+  const rejected = (expression, code) => expression + `.then(() => false, error => error.message.includes('${code}'))`;
+  assert.equal(await run(copy(message)), undefined);
+  assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
+  assert.equal(await run(rejected(copy(message + 'x'), 'FRIENDS_MESSAGE_COPY_INVALID_INPUT')), true);
+  assert.equal(await run(rejected(`window.desktop.copyChatText(${JSON.stringify(message)})`, 'Invalid chat text')), true);
+  focused = false;
+  window.emit('blur');
+  assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
+  focused = true;
+  powerMonitor.emit('lock-screen');
+  assert.equal(await run(rejected(copy('synthetic locked clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
+  assert.equal(copiedCard, message, 'denied calls must leave the clipboard untouched');
+
+  console.log('PASS Friends identity, contact card and guarded message copy IPC with real main and preload');
   clearTimeout(watchdog);
   app.exit(0);
 }).catch(error => {

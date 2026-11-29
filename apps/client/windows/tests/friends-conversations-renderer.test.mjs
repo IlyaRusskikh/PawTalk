@@ -36,6 +36,8 @@ const draftSaves = [];
 const searches = [];
 const hiddenActions = [];
 const removals = [];
+const clipboardCopies = [];
+let clipboardUnavailable = false;
 const directoryListeners = new Set();
 const initializations = [];
 const listeners = new Set();
@@ -46,6 +48,11 @@ window.desktop = {
   getLanguage: async () => 'ru',
   getFriendsIdentity: async () => ({ profileId }),
   createFriendsIdentity: () => { throw new Error('Unexpected profile creation'); },
+  copyChatText() { throw new Error('Paw messages must use the foreground-bound clipboard bridge'); },
+  copyFriendsMessageText: async text => {
+    clipboardCopies.push(text);
+    if (clipboardUnavailable) throw new Error('Clipboard unavailable');
+  },
   listFriendsConversations: (...args) => deferred(lists,args),
   readFriendsHistory: (...args) => deferred(reads,args),
   initializeFriendsStorage: (...args) => deferred(initializations,args),
@@ -1719,7 +1726,39 @@ async function run() {
   const draftPreview = () => profile()?.querySelector('.friends-draft-editor .chat-compose-preview');
   const previewToggle = () => profile()?.querySelector('.friends-draft-editor .chat-preview-toggle');
   const replyButton = direction => messages()?.querySelector('li[id*="-' + direction + ':"] [aria-label="Ответить"]');
-  (await until(() => replyButton('incoming'), 'Authorized incoming reply action is missing')).click();
+  const messageMenu = () => profile()?.querySelector('.member-context[role="menu"]');
+  const menuAction = label => [...(messageMenu()?.querySelectorAll('[role="menuitem"]') ?? [])]
+    .find(button => button.textContent === label);
+  function contextKey(target, key, shiftKey = false) {
+    return !target.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles:true, cancelable:true }));
+  }
+  async function contextClick(direction) {
+    const row = (await until(() => replyButton(direction), 'Missing message row action')).closest('li');
+    check(!row.dispatchEvent(new MouseEvent('contextmenu', { clientX:20, clientY:20, bubbles:true, cancelable:true })),
+      'Message did not handle the context click');
+    return until(messageMenu, 'No message menu');
+  }
+  const incomingTrigger = await until(() => replyButton('incoming'), 'Authorized incoming reply action is missing');
+  incomingTrigger.focus();
+  check(contextKey(incomingTrigger, 'F10', true), 'The keyboard did not open the message menu');
+  await until(() => document.activeElement === menuAction('Ответить'), 'The message menu did not focus the first command');
+  contextKey(messageMenu(), 'Escape');
+  await until(() => !messageMenu() && document.activeElement === incomingTrigger, 'Escape did not restore message focus');
+  check(contextKey(incomingTrigger, 'ContextMenu'), 'The context-menu key did not work');
+  await until(() => document.activeElement === menuAction('Ответить'), 'The reopened message menu did not focus the first command');
+  contextKey(messageMenu(), 'ArrowDown');
+  check(document.activeElement === menuAction('Скопировать текст'), 'Arrow navigation skipped the copy command');
+  menuAction('Скопировать текст').click();
+  await until(() => !messageMenu() && document.activeElement === incomingTrigger, 'Copy did not close the menu and restore focus');
+  check(clipboardCopies.length === 1 && clipboardCopies[0] === quotedIncoming.text, 'Copy altered the selected message text');
+  clipboardUnavailable = true;
+  await contextClick('outgoing');
+  menuAction('Скопировать текст').click();
+  await until(() => shown('Не удалось скопировать текст.'), 'A clipboard failure was not reported');
+  check(clipboardCopies.length === 2 && clipboardCopies[1] === quotedOutgoing.text, 'The menu copied text from the wrong row');
+  clipboardUnavailable = false;
+  await contextClick('incoming');
+  menuAction('Ответить').click();
   await until(() => replyContext()?.textContent.includes('Спойлер') && document.activeElement === draftEditor(),
     'Reply selection did not show a safe quote and focus the editor');
   check(!replyContext().textContent.includes('private spoiler text') && exactDraft(replyBody), 'Quote exposed a spoiler or replaced the draft text');
@@ -1769,8 +1808,15 @@ async function run() {
   replyButton('incoming').click();
   await until(() => replyContext(), 'Incoming reply selection was not restored');
   const nextFastRemoval = removals.length;
+  await contextClick('incoming');
+  menuAction('Удалить сообщение').click();
+  await until(removalDialog, 'Ordinary context deletion omitted confirmation');
+  check(removals.length === nextFastRemoval, 'Context deletion bypassed confirmation');
+  await click('Отмена');
+  await until(() => !removalDialog(), 'Cancel did not close context deletion');
   const fastDelete = () => removeButton('Incoming target').dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true, shiftKey:true }));
-  fastDelete();
+  await contextClick('incoming');
+  menuAction('Удалить сообщение').dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true, shiftKey:true }));
   const rejectedFast = await request(removals, nextFastRemoval, [peerId, quotedIncoming.messageId]);
   check(!removalDialog(), 'Shift-click displayed the normal confirmation');
   rejectedFast.resolve({ status:'unavailable' });
@@ -1804,8 +1850,13 @@ async function run() {
   await until(() => replyContext(), 'Missing quote before lock');
   previewToggle().click();
   await until(() => draftPreview() && replyContext(), 'Missing preview before lock');
+  await contextClick('outgoing');
+  const staleCopy = menuAction('Скопировать текст');
   for (const listener of listeners) listener();
-  await until(() => !draftPreview() && !replyContext() && !draftEditor(), 'Protection lock did not clear the preview, quote and editor');
+  staleCopy.click();
+  await until(() => !messageMenu() && !draftPreview() && !replyContext() && !draftEditor(),
+    'Protection lock did not clear the message menu, preview, quote and editor');
+  check(clipboardCopies.length === 2, 'An open menu copied a message after the history scope was revoked');
 
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;

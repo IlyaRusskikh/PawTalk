@@ -180,7 +180,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
-  registerFriendsHistoryIPC({ ipcMain, authorized, history });
+  registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard });
   return history;
 }
 
