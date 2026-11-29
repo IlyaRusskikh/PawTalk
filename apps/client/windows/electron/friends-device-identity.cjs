@@ -4,6 +4,7 @@ const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { signRelayDeviceChallenge, signRelayRosterPublication } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
+const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 
@@ -147,6 +148,33 @@ class FriendsDeviceIdentity {
         if (current.rosterHead !== rosterHead || current.deviceKey !== device.deviceKey ||
             !Number.isSafeInteger(at) || at < checkedAt || at >= current.expiresAtMs) return null;
         return signRelayRosterPublication({ ...selected, socket, grantId, deviceKey: key });
+      });
+    });
+  }
+
+  async signCommunityRelayEnrollment({ expected, intent, maxIntentMs, maxGrantMs, rosters, requireCurrent,
+    clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+    const at = clock();
+    const prepared = prepareCommunityRelayEnrollment({ expected, intent, nowMs: at, maxIntentMs, maxGrantMs });
+    if (!prepared) return null;
+    const { friendsProfileId: profileId, friendsDeviceId: deviceId, friendsRosterHead, expiresAt } = prepared.intent;
+    return this.#use(profileId, async (_slot, key) => {
+      const root = await this.#friendsIdentity.get();
+      if (!key || root?.profileId !== profileId) return null;
+      const device = publicIdentity(profileId, key);
+      if (device.deviceId !== deviceId) return null;
+      const scope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId };
+      const signed = await rosters.readStoredProof({ ...scope, nowMs: at });
+      if (!signed) return null;
+      return rosters.useCurrentDevice({ ...scope, proof: signed, nowMs: at }, current => {
+        signal?.throwIfAborted();
+        const now = clock();
+        if (!Number.isSafeInteger(now) || now < at || now >= expiresAt || now >= current.expiresAtMs ||
+            friendsRosterHead !== current.rosterHead || current.deviceKey !== device.deviceKey ||
+            requireCurrent() !== true) return null;
+        return sign(null, prepared.frame, key).toString('base64url');
       });
     });
   }

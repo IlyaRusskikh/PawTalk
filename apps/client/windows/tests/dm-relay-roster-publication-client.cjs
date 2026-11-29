@@ -10,6 +10,7 @@ const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { publishCurrentFriendsRoster } = require('../electron/friends-native-roster-publication.cjs');
 
 // Real disk CredentialStore with an isolated fixture protector; no Electron
@@ -53,9 +54,10 @@ async function main() {
     }
 
     const endpoint = new URL(input.origin);
+    const approvedOrigin = 'https://relay.pawtalk.net';
     const signal = AbortSignal.timeout(8000);
     async function openTLS(origin, fingerprint, { signal }) {
-      assert.equal(origin, input.origin);
+      assert.equal(origin, approvedOrigin);
       assert.equal(fingerprint, input.expected.fingerprint);
       const socket = connect({
         host: endpoint.hostname, port: Number(endpoint.port), ca: input.certPem, rejectUnauthorized: true,
@@ -72,19 +74,45 @@ async function main() {
         throw error;
       }
     }
-    let checks = 0;
     const { profileId, relayId, generationId, fingerprint, deviceId, rosterHead } = input.expected;
-    const route = { origin: input.origin, relayId, generationId, tlsFingerprint: fingerprint };
-    const publish = () => publishCurrentFriendsRoster({
-      identity, devices, rosters, profileId, route, grantId: input.grantId, clock, signal, openTLS,
-      async withCurrentGrant(grant, work) {
-        checks++;
-        assert.deepEqual(grant, { origin: input.origin, relayId, generationId, fingerprint,
-          grantId: input.grantId, profileId, deviceId });
-        assert.equal((await identity.get()).profileId, input.expected.profileId);
-        if (input.mode === 'fence-denied') return;
-        assert.equal(await work(), undefined);
+    const route = { origin: approvedOrigin, relayId, generationId, tlsFingerprint: fingerprint };
+    // Single-row protected fixture adapter. The isolated test protector keeps
+    // the grant record encrypted across Node process restarts.
+    const storage = { async transaction(work) {
+      const writes = new Map();
+      const keyFor = (space, id) => 'fixture:' + space + ':' + id;
+      const result = await work({
+        async getState(space, id) {
+          const key = keyFor(space, id);
+          const encoded = writes.get(key) ?? await credentials.load(key, { required: true });
+          return encoded === null ? null : Buffer.from(encoded, 'base64');
+        },
+        async putState(space, id, value) { writes.set(keyFor(space, id), value.toString('base64')); },
+      });
+      for (const [key, value] of writes) await credentials.save(key, value);
+      return result;
+    } };
+    const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+    const result = { origin: approvedOrigin, relayId, generationId, fingerprint, grantId: input.grantId,
+      profileId, deviceId, expiresAtMs: input.grantExpiresAtMs };
+    if (input.mode === 'denied') {
+      // Exercise a cached local admission that the Relay does not recognize.
+      assert.equal((await admissions.save({ result, expectedRevision: 0, requireCurrent: () => true })).status, 'saved');
+    } else {
+      assert.deepEqual((await admissions.read({ relayId, deviceId })).result, result);
+    }
+    let current = true;
+    let checks = 0;
+    const checkedRosters = {
+      readStoredProof: rosters.readStoredProof.bind(rosters),
+      useCurrentDevice(...args) {
+        if (++checks === 2 && input.mode === 'fence-denied') current = false;
+        return rosters.useCurrentDevice(...args);
       },
+    };
+    const publish = () => publishCurrentFriendsRoster({
+      identity, devices, rosters: checkedRosters, admissions, profileId, route, clock, signal, openTLS,
+      requireCurrent: () => current,
     });
     if (input.mode === 'denied') {
       await assert.rejects(publish(), { code: 'DM_RELAY_MAILBOX_DENIED' });
@@ -93,7 +121,7 @@ async function main() {
     } else {
       assert.deepEqual(await publish(), { decision: input.mode, rosterHead });
     }
-    assert.equal(checks, 1);
+    assert.equal(checks, 2);
     process.stdout.write(`PASS ${input.mode} Relay roster through protected Node publication`);
   } finally {
     key.fill(0);

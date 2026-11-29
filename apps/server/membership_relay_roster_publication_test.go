@@ -158,9 +158,10 @@ func TestRelayRosterPublicationFromProtectedNodeIdentity(t *testing.T) {
 	}
 	defer clear(secret)
 	const grantID = "protected-node-roster-grant"
+	grantExpiry := fixture.now.Add(30 * time.Minute)
 	input := map[string]any{"directory": t.TempDir(), "fixtureKey": secret, "nowMs": fixture.now.UnixMilli(),
 		"origin": server.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})),
-		"grantId": grantID}
+		"grantId": grantID, "grantExpiresAtMs": grantExpiry.UnixMilli()}
 	run := func(mode string) []byte {
 		t.Helper()
 		input["mode"] = mode
@@ -203,7 +204,7 @@ func TestRelayRosterPublicationFromProtectedNodeIdentity(t *testing.T) {
 	if _, err := gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
 		return relaypolicy.IssueGrant(ctx, tx, fixture.now, testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4}),
 			relaypolicy.GrantRequest{ID: grantID, ProfileID: enrolled.ProfileID, Source: relaypolicy.OperatorGrant,
-				ExpiresAt: fixture.now.Add(30 * time.Minute)})
+				ExpiresAt: grantExpiry})
 	}); err != nil {
 		t.Fatal(err)
 	}

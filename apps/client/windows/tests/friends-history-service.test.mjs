@@ -2357,6 +2357,129 @@ test('foreground outbox resumes the same writer, wakes after staging, and drains
   assert.deepEqual(events, ['route stopped', 'closed']);
 });
 
+test('foreground interactive outbox resumes its protected lane and relinquishes it before store close', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const address = { senderProfileId: profileId, senderDeviceId: id('3'), recipientProfileId: setup.peer().id,
+    recipientDeviceId: id('4'), envelopeId: id('5') };
+  const getDeviceId = t.mock.fn(async ({ profileId: owner, signal }) => {
+    assert.equal(owner, profileId);
+    assert.equal(signal.aborted, false);
+    return address.senderDeviceId;
+  });
+  const missingPolicy = setup.start({ interactiveOutbox: {
+    getDeviceId,
+    openOutbox: () => assert.fail('missing page limit must not start an interactive outbox'),
+    resolveRoute: () => assert.fail('missing page limit must not resolve routes'),
+  } });
+  await missingPolicy.resumeOutbox();
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  assert.equal(getDeviceId.mock.callCount(), 0);
+  await missingPolicy.close();
+
+  const firstScan = Promise.withResolvers();
+  const nextForeground = Promise.withResolvers();
+  const routed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const events = [];
+  const scopes = [];
+  let queued = false;
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({ interactiveOutbox: {
+    pageLimit: 3,
+    getDeviceId,
+    openOutbox(owner) {
+      assert.equal(owner.profileId, profileId);
+      assert.equal(owner.deviceId, address.senderDeviceId);
+      assert.equal(owner.requireCurrent(), true);
+      assert.equal(owner.signal.aborted, false);
+      const generation = scopes.push(owner);
+      return {
+        async list(request) {
+          assert.deepEqual(request, { limit: 3, cursor: null });
+          assert.equal(owner.requireCurrent(), true);
+          await owner.storage.transaction(tx => tx.getState('test-interactive-outbox', profileId));
+          (generation === 1 ? firstScan : nextForeground).resolve();
+          return { items: queued ? [{ address, expiresAtMs: 110_000 }] : [], nextCursor: null };
+        },
+        readPrepared() { assert.fail('resolver supplies no authorized route'); },
+      };
+    },
+    async resolveRoute(candidate, signal) {
+      routed.resolve({ candidate, signal });
+      await release.promise;
+      events.push('route stopped');
+      return null;
+    },
+  } });
+  setup.setForeground(false);
+  await service.resumeOutbox();
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  setup.setForeground(true);
+  await service.resumeOutbox();
+  await firstScan.promise;
+  queued = true;
+  await service.resumeOutbox();
+  const { candidate, signal } = await routed.promise;
+  assert.deepEqual(candidate, address);
+  assert.equal(signal.aborted, false);
+  assert.equal(setup.openStore.mock.callCount(), 1);
+  assert.equal(getDeviceId.mock.callCount(), 1);
+  assert.equal(scopes.length, 1, 'resume wakes the existing protected interactive lane');
+
+  setup.setForeground(false);
+  const revoked = service.invalidate();
+  assert.equal(signal.aborted, true);
+  assert.equal(scopes[0].signal.aborted, true);
+  assert.equal(scopes[0].requireCurrent(), false);
+  await assert.rejects(scopes[0].storage.transaction(() => assert.fail('a revoked interactive writer cannot enter')), /lease ended/);
+  assert.deepEqual(events, []);
+  release.resolve();
+  await revoked;
+  assert.deepEqual(events, ['route stopped', 'store closed']);
+
+  queued = false;
+  setup.setForeground(true);
+  await service.resumeOutbox();
+  await nextForeground.promise;
+  assert.equal(scopes.length, 2);
+  assert.equal(scopes[1].signal.aborted, false);
+  assert.equal(getDeviceId.mock.callCount(), 2);
+  assert.equal(setup.openStore.mock.callCount(), 2);
+});
+
+test('foreground revocation aborts an interactive outbox factory before its late worker can start', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const opening = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const events = [];
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({ interactiveOutbox: {
+    pageLimit: 1,
+    async getDeviceId() { return id('3'); },
+    async openOutbox({ signal }) {
+      opening.resolve(signal);
+      await release.promise;
+      events.push('factory returned');
+      return {
+        list() { assert.fail('a late interactive factory cannot start a worker'); },
+        readPrepared() { assert.fail('a late interactive factory cannot read an envelope'); },
+      };
+    },
+    resolveRoute() { assert.fail('a late interactive factory cannot resolve a route'); },
+  } });
+  await service.resumeOutbox();
+  const signal = await opening.promise;
+  setup.setForeground(false);
+  const revoked = service.invalidate();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(events, []);
+  release.resolve();
+  await revoked;
+  assert.deepEqual(events, ['factory returned', 'store closed']);
+});
+
 test('send lease rejects changed pairs and rolls a staged operation back on foreground revocation', async t => {
   const setup = conversationFixture(t);
   const contact = setup.peer();

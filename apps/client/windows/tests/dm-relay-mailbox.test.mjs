@@ -16,12 +16,16 @@ import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../
 import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
-const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
+const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
 const { acceptDMReceipt, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
+const { interactiveDeviceRef } = require('../electron/dm-interactive-envelope.cjs');
+const { outgoingAcceptanceKey } = require('../electron/dm-outgoing-history.cjs');
+const { submitStagedRelayDMInteractive, processRelayInteractiveOutboxPage } = require('../electron/dm-relay-interactive-outbox-worker.cjs');
 const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction } = require('../electron/friends-sealed-file-store.cjs');
 const { queueFriendsFileIntent, listFriendsFileIntents } = require('../electron/dm-outgoing-file-intent.cjs');
 const { processFriendsFileOutboxPage } = require('../electron/dm-relay-file-intent-worker.cjs');
@@ -2133,6 +2137,107 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   assert.deepEqual(protectedHandoffs, [true, true]);
   assert.equal(encrypted, 2);
   assert.equal(submissions, 2);
+});
+
+test('interactive Relay retries exact staged bytes through the protected write and records only acceptance', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 60_000;
+  const address = { senderProfileId: local.profileId, senderDeviceId: local.deviceId,
+    recipientProfileId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId: hexId('b') };
+  const authorization = { originAuthorization: hexId('c'), recipientAuthorization: hexId('d') };
+  const scope = { profileId: local.profileId, peerId: peer.profileId, authorProfileId: local.profileId,
+    objectId: hexId('4'), rootMessageId: hexId('5'), rootEventId: hexId('6') };
+  const closeDeviceRef = interactiveDeviceRef(local.deviceId, authorization.originAuthorization);
+  const options = ['a', 'b'];
+  const event = { id: scope.rootEventId, type: 'poll.create', parents: [], actorProfileId: local.profileId, options, closeDeviceRef };
+  let submissions = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'submit', recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
+      envelopeId: address.envelopeId, ciphertext: bytes.toString('base64'), expiresAtMs });
+    if (++submissions === 1) response.destroy();
+    else reply(response, 200, { sequence: '18' });
+    return true;
+  }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
+  const verifiedRelay = readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'send');
+  const returnRoute = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
+  const { storage, pairs, request: original } = await seedResolution(t, local, peer, returnRoute, 'incoming', nowMs, hexId('8'));
+  const pending = await pairs.readPair(local.profileId, peer.profileId);
+  const transition = applyFriendshipEvent({ localProfileId: local.profileId, peerProfileId: peer.profileId,
+    previous: pending.pair, nowMs, maximumRequests: 8,
+    event: { kind: 'accept', actorProfileId: local.profileId, requestId: original.requestId, requestDigest: original.requestDigest } });
+  assert.equal(transition.decision, 'friends');
+  assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, pending, { ...pending, pair: transition.nextState }), true);
+
+  let sealed = 0;
+  const outbox = createDMInteractiveOutbox({ profileId: local.profileId, deviceId: local.deviceId,
+    storage: storage.delivery(() => ({ encryptMessage(target, plaintext, mode) {
+      assert.deepEqual(target, address);
+      assert.deepEqual(mode, { requireWhisper: true });
+      assert.equal(JSON.parse(plaintext.toString()).body.event.id, event.id);
+      sealed++;
+      return bytes;
+    } })), limits: { maxPayloadBytes: 4096, maxPendingEnvelopes: 4,
+      journal: { maxEventBytes: 2048, maxEvents: 32, maxJournalBytes: 8192 } },
+    requireCurrent: () => true, now: () => nowMs,
+    authorizePeer({ address: target }) { assert.deepEqual(target, address); return authorization; },
+    resolveObject: () => ({ scope, kind: 'poll', options, closeDeviceRef }),
+  });
+  assert.deepEqual(await outbox.stage({ address, expiresAtMs, body: { objectId: scope.objectId, rootMessageId: scope.rootMessageId,
+    rootEventId: scope.rootEventId, authorProfileId: scope.authorProfileId, event, writerSequence: 1, previousWriterEventId: null } }),
+  { status: 'staged' });
+
+  let routeCurrent = true;
+  const transactionScope = new AsyncLocalStorage();
+  const transaction = storage.transaction.bind(storage);
+  t.mock.method(storage, 'transaction', callback => transaction(tx => transactionScope.run(tx, () => callback(tx))));
+  const protectedHandoffs = [];
+  const httpsRequest = https.request;
+  t.mock.method(https, 'request', function(url, settings, callback) {
+    if (settings?.headers?.Authorization) protectedHandoffs.push(Boolean(transactionScope.getStore()));
+    return httpsRequest.call(this, url, settings, callback);
+  });
+  const route = (connection = mailbox) => ({ mailbox: connection, address, relayId: verifiedRelay.relayId,
+    generationId: verifiedRelay.generationId, requireCurrent: () => routeCurrent, withCurrent: callback => callback() });
+  const request = { storage, outbox, address, expiresAtMs, mayProceed: () => true, now: () => nowMs };
+  const marker = () => storage.transaction(tx => tx.getState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address)));
+  const expired = { status: 'authority-expired' };
+  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request, route: { ...route(), generationId: hexId('9') } }), expired);
+  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request,
+    route: { ...route(), address: { ...address, recipientDeviceId: hexId('a') } } }), expired);
+  let reads = 0;
+  const replaced = { ...outbox, async readPrepared(tx, address) {
+    const prepared = await outbox.readPrepared(tx, address);
+    return ++reads === 2 ? { ...prepared, ciphertext: Buffer.of(7) } : prepared;
+  } };
+  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request, route: route(), outbox: replaced }), expired);
+  assert.equal(reads, 2);
+  let guards = 0;
+  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request, route: { ...route(), withCurrent(callback) {
+    if (++guards === 2) routeCurrent = false;
+    return callback();
+  } } }), expired);
+  routeCurrent = true;
+  assert.equal(guards, 2);
+  assert.equal(submissions, 0);
+  assert.deepEqual(protectedHandoffs, []);
+  assert.equal(await marker(), null);
+
+  assert.deepEqual(await submitStagedRelayDMInteractive({ ...request, route: route() }), { status: 'retry' });
+  assert.equal(await marker(), null);
+  const retry = await relay.open({ origin: verifiedRelay.origin });
+  const accepted = [];
+  assert.deepEqual(await processRelayInteractiveOutboxPage({ storage, outbox, local, pageLimit: 1, now: request.now,
+    mayProceed: request.mayProceed, resolveRoute: () => route(retry), onAccepted: (...args) => accepted.push(args) }),
+  { accepted: 1, delivered: 0, deferred: 0, failed: 0, nextCursor: null });
+  assert.deepEqual(accepted, [[address, expiresAtMs]]);
+  assert.deepEqual(protectedHandoffs, [true, true]);
+  assert.equal(submissions, 2);
+  assert.equal(sealed, 1);
+  assert.deepEqual(await marker(), Buffer.of(1));
+  assert.equal((await storage.transaction(tx => tx.getOutgoing(address))).receiptDigest, null);
 });
 
 test('an authenticated receive mailbox exports only its own pinned route', async t => {

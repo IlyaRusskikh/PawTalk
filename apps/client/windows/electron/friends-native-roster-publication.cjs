@@ -3,17 +3,25 @@
 const { publishRelayRoster } = require('./dm-relay-mailbox.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 
-// The trusted caller supplies the locally authorized grant and a fence for
-// that exact route and grant. Only the locally stored proof can be published.
-async function publishCurrentFriendsRoster({ identity, devices, rosters, profileId, route, grantId,
-  withCurrentGrant, clock = Date.now, signal, openTLS }) {
-  if (typeof withCurrentGrant !== 'function') throw new TypeError('Current Friends Relay grant fence is required');
+// The trusted caller supplies the approved route and protected admission
+// store. Both the grant and signed roster must come from protected state.
+async function publishCurrentFriendsRoster({ identity, devices, rosters, admissions, profileId, route,
+  requireCurrent, clock = Date.now, signal, openTLS }) {
+  if (typeof requireCurrent !== 'function' || typeof admissions?.read !== 'function' ||
+      typeof admissions?.acquire !== 'function') throw new TypeError('Current Friends Relay admission is required');
+  if (requireCurrent() !== true) return null;
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   signal?.throwIfAborted();
   const root = await identity.get();
   if (root?.profileId !== profileId) return null;
   const local = await devices.get(profileId);
   if (!local) return null;
+  const { result } = await admissions.read({ relayId, deviceId: local.deviceId });
+  if (!result) return null;
+  const grant = Object.freeze({ origin, relayId, generationId, fingerprint, grantId: result.grantId,
+    profileId, deviceId: local.deviceId });
+  const admission = await admissions.acquire({ scope: grant, requireCurrent, signal });
+  if (!admission) return null;
   const scope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: local.deviceId };
   const at = clock();
   const roster = await rosters.readStoredProof({ ...scope, nowMs: at });
@@ -22,17 +30,17 @@ async function publishCurrentFriendsRoster({ identity, devices, rosters, profile
 
   const expected = Object.freeze({ profileId, deviceId: local.deviceId, rosterHead: signed.rosterHead,
     relayId, generationId, fingerprint });
-  const grant = Object.freeze({ origin, relayId, generationId, fingerprint, grantId, profileId, deviceId: local.deviceId });
   return publishRelayRoster({
-    origin, expected, grantId, roster, clock, signal, openTLS,
+    origin, expected, grantId: grant.grantId, roster, clock, signal, openTLS,
     signPublication: input => devices.signRosterPublication({ ...input, rosters, clock }),
-    withSend: handoff => withCurrentGrant(grant, () => {
+    withSend: handoff => admission.withCurrentGrant(grant, requireGrant => {
       const nowMs = clock();
-      if (!Number.isSafeInteger(nowMs) || nowMs < at) return null;
+      if (typeof requireGrant !== 'function' || requireGrant() !== true || !Number.isSafeInteger(nowMs) || nowMs < at) return null;
       return rosters.useCurrentDevice({ ...scope, proof: roster, nowMs }, current => {
         const handoffAt = clock();
         if (!signal?.aborted && current.rosterHead === signed.rosterHead && current.deviceKey === local.deviceKey &&
-            Number.isSafeInteger(handoffAt) && handoffAt >= nowMs && handoffAt < current.expiresAtMs) handoff();
+            Number.isSafeInteger(handoffAt) && handoffAt >= nowMs && handoffAt < current.expiresAtMs &&
+            requireGrant() === true) handoff();
       });
     }),
   });

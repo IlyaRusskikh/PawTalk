@@ -6,6 +6,7 @@ const { isIP } = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 const { serverURL, invitation } = require('./address.cjs');
 const { readBoundedResponse, readProtectedProofResponse } = require('./protected-proof-response.cjs');
+const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
 const { ProtectedPolicyCheckpoint, runtimePolicyPreviewFrame, verifyPolicyTextProjection, protectedPolicySignatureFrame,
   validateScopedChannelOrderPreview } =
@@ -280,6 +281,20 @@ function validatedContent(content) {
   return result;
 }
 
+function readMembershipIdentity(saved) {
+  const seeds = JSON.parse(saved);
+  if (!hexID(seeds.root, 64) || !hexID(seeds.device, 64)) throw failure('INVALID_LOCAL_IDENTITY');
+  const key = seed => ed25519SeedKey(Buffer.from(seed, 'hex'));
+  const root = key(seeds.root), device = key(seeds.device);
+  const profileKey = createPublicKey(root).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url');
+  const deviceKey = createPublicKey(device).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url');
+  return {
+    profileKey, deviceKey, profileId: hash(Buffer.from(profileKey, 'base64url')), deviceId: hash(Buffer.from(deviceKey, 'base64url')),
+    certificate: sign(null, signatureFrame('pawtalk-device-v2', profileKey, deviceKey), root).toString('base64url'), device,
+    signProfile: frame => sign(null, frame, root),
+  };
+}
+
 class MembershipClient {
   #attachmentDrafts = new WeakMap();
   #attachmentMessageReads = new WeakMap();
@@ -295,6 +310,7 @@ class MembershipClient {
   #profileUnlinkRequests = new WeakMap();
   #roleRosterPreviews = new WeakMap();
   #protectedRateLimits = new Map();
+  #relayEnrollmentSessions = new WeakMap();
   constructor({ credentials, fetcher, verify, trust, allowLoopback = false, protectedOnly = false, diagnostics }) {
     this.credentials = credentials; this.fetcher = fetcher; this.verify = verify; this.trust = trust;
     this.allowLoopback = allowLoopback; this.connections = new Map(); this.pendingIdentity = undefined;
@@ -402,17 +418,7 @@ class MembershipClient {
         saved = JSON.stringify({ root: randomBytes(32).toString('hex'), device: randomBytes(32).toString('hex') });
         await this.credentials.save('pawtalk:identity:v2', saved);
       }
-      const seeds = JSON.parse(saved);
-      if (!hexID(seeds.root, 64) || !hexID(seeds.device, 64)) throw failure('INVALID_LOCAL_IDENTITY');
-      const key = seed => ed25519SeedKey(Buffer.from(seed, 'hex'));
-      const root = key(seeds.root), device = key(seeds.device);
-      const profileKey = createPublicKey(root).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url');
-      const deviceKey = createPublicKey(device).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url');
-      return {
-        profileKey, deviceKey, profileId: hash(Buffer.from(profileKey, 'base64url')), deviceId: hash(Buffer.from(deviceKey, 'base64url')),
-        certificate: sign(null, signatureFrame('pawtalk-device-v2', profileKey, deviceKey), root).toString('base64url'), device,
-        signProfile: frame => sign(null, frame, root),
-      };
+      return readMembershipIdentity(saved);
     })().catch(error => { this.pendingIdentity = undefined; throw error; });
   }
   async fetchJSON(base, path, options) {
@@ -924,6 +930,34 @@ class MembershipClient {
   async openProtectedRuntimeSession(serverId, cutoverDigest) {
     if (!hexID(serverId, 32) || !hexID(cutoverDigest, 64)) throw failure('INVALID_PROTECTED_CUTOVER');
     return this.#openRuntimeSession(serverId, cutoverDigest, await this.pinnedMembershipTransport(serverId));
+  }
+
+  async signFriendsRelayEnrollment({ connection, expected, intent, maxIntentMs, maxGrantMs,
+    requireCurrent, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    const authenticated = this.#relayEnrollmentSessions.get(connection);
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true || !authenticated ||
+        connection.pendingInvite || !authenticated.base.startsWith('https:') || !hexID(authenticated.fingerprint, 64)) return null;
+    const at = clock();
+    const prepared = prepareCommunityRelayEnrollment({ expected, intent, nowMs: at, maxIntentMs, maxGrantMs });
+    if (!prepared) return null;
+    const selected = prepared.intent;
+    const matches = () => Object.entries(authenticated).every(([field, value]) => connection[field] === value) &&
+      !connection.pendingInvite &&
+      connection.serverId === selected.serverId && connection.cutoverDigest === selected.cutoverDigest &&
+      connection.profileId === selected.communityProfileId && connection.deviceId === selected.communityDeviceId &&
+      connection.sessionId === selected.communitySessionId && Number.isSafeInteger(connection.expiresAt) &&
+      connection.expiresAt >= selected.expiresAt;
+    if (!matches()) return null;
+    const saved = await this.credentials.load('pawtalk:identity:v2', { required: true });
+    if (!saved) return null;
+    const local = readMembershipIdentity(saved);
+    signal?.throwIfAborted();
+    const now = clock();
+    if (!matches() || !Number.isSafeInteger(now) || now < at || now >= selected.expiresAt ||
+        local.deviceId !== selected.communityDeviceId || local.profileId !== selected.communityProfileId ||
+        requireCurrent() !== true) return null;
+    return sign(null, prepared.frame, local.device).toString('base64url');
   }
   #protectedInviteRequest(connection, path, method = 'GET', input) {
     if (connection?.pendingInvite || !hexID(connection?.fingerprint, 64) || !connection.base?.startsWith('https:')) {
@@ -2724,8 +2758,12 @@ class MembershipClient {
         typeof result.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(result.token) ||
         Buffer.from(result.token, 'base64url').toString('base64url') !== result.token ||
         pendingInvite && result.profileId !== profileId) throw failure('INVALID_API_RESPONSE');
-    return { base, fingerprint, serverId, cutoverDigest, deviceId, profileId: result.profileId, sessionId: result.sessionId, binding: challenge.binding,
+    const connection = { base, fingerprint, serverId, cutoverDigest, deviceId, profileId: result.profileId, sessionId: result.sessionId, binding: challenge.binding,
       token: result.token, expiresAt: result.expiresAt, ...(pendingInvite && { pendingInvite: true }) };
+    if (!pendingInvite && typeof base === 'string' && base.startsWith('https:') && hexID(fingerprint, 64)) {
+      this.#relayEnrollmentSessions.set(connection, Object.freeze({ ...connection }));
+    }
+    return connection;
   }
   #protectedRuntimeVoiceRequest(connection, channelId, suffix, method, body) {
     if (!hexID(channelId, 32) || !hexID(connection.sessionId, 32)) throw failure('INVALID_PROTECTED_VOICE_REQUEST');

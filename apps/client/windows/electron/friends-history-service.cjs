@@ -4,6 +4,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
+const { createRelayInteractiveOutboxWorker } = require('./dm-relay-interactive-outbox-worker.cjs');
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
 const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.cjs');
@@ -423,7 +424,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function retireCurrentStore() {
     const lease = current;
     current = undefined;
-    for (const lifecycle of [lease?.outbox, lease?.fileOutbox]) {
+    for (const lifecycle of [lease?.outbox, lease?.fileOutbox, lease?.interactiveOutbox]) {
       if (!lifecycle) continue;
       const { controller, ready, worker } = lifecycle;
       controller.abort();
@@ -511,9 +512,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
-  function startOutbox(lease, epoch, file = false) {
-    const lane = file ? 'fileOutbox' : 'outbox';
-    const provider = messaging?.[lane];
+  function startOutbox(lease, epoch, lane = 'outbox') {
+    const file = lane === 'fileOutbox';
+    const interactive = lane === 'interactiveOutbox';
+    const provider = interactive ? interactiveOutboxProvider() : messaging?.[lane];
     if (!provider || lease[lane] || (file && !attachmentWorkerEnabled())) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -543,13 +545,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         return result;
       }) });
       const storage = scoped(store);
-      if (file && typeof store.delivery === 'function') {
+      if ((file || interactive) && typeof store.delivery === 'function') {
         storage.delivery = bind => {
           if (!mayProceed()) throw new Error('Friends delivery lease ended');
           return scoped(store.delivery(bind));
         };
       }
-      lifecycle.worker = createRelayOutboxWorker({ local: { profileId, deviceId }, mayProceed, now,
+      const workerOptions = { local: { profileId, deviceId }, mayProceed, now,
         storage,
         async resolveRoute(address, operationSignal) {
           if (file) return null;
@@ -569,7 +571,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             return targets;
           },
         }) }),
-      });
+      };
+      if (interactive) {
+        const { pageLimit } = provider;
+        const outbox = await provider.openOutbox({ storage, profileId, deviceId, requireCurrent: mayProceed, signal });
+        await requireIdentity();
+        lifecycle.worker = createRelayInteractiveOutboxWorker({ ...workerOptions, outbox, pageLimit });
+      } else lifecycle.worker = createRelayOutboxWorker(workerOptions);
     })().catch(() => {}).finally(() => {
       if (!lifecycle.worker && lease[lane] === lifecycle) lease[lane] = undefined;
     });
@@ -912,6 +920,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function attachmentWorkerEnabled() {
     return typeof messaging?.fileOutbox?.getDeviceId === 'function' && typeof messaging.fileOutbox.resolveTargets === 'function' &&
       typeof attachmentFiles?.directory === 'function';
+  }
+
+  function interactiveOutboxProvider() {
+    const provider = messaging?.interactiveOutbox;
+    return provider && [provider.getDeviceId, provider.openOutbox, provider.resolveRoute].every(method => typeof method === 'function') &&
+      Number.isSafeInteger(provider.pageLimit) && provider.pageLimit > 0 ? provider : null;
   }
 
   function clearAttachmentAudience() {
@@ -1813,13 +1827,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         wakeMediaCleanup(current, epoch);
       }
       startOutbox(current, epoch);
-      startOutbox(current, epoch, true);
+      startOutbox(current, epoch, 'fileOutbox');
+      startOutbox(current, epoch, 'interactiveOutbox');
       startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
       startAcceptedConsent(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
         current.fileOutbox?.worker?.wake();
+        current.interactiveOutbox?.worker?.wake();
         current.acceptedConsent?.wake();
         return { status: 'ready' };
       }
@@ -2072,7 +2088,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function resumeOutbox() {
-    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox && !attachmentWorkerEnabled() &&
+    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox && !attachmentWorkerEnabled() && !interactiveOutboxProvider() &&
         !acceptedConsentProvider() && (!current || !mediaCleanupEnabled(current))) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;

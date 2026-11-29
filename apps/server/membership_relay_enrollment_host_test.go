@@ -1,0 +1,263 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "standalone.sqlite")
+	if err := initializeProtectedStandalone(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openMigrationImportDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &membershipStore{db: db, now: time.Now}
+	communityKey := newTestMemberSigner(1)
+	_, fingerprint, err := roomCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := protectedSelfhostOwner{ProfileKey: hex.EncodeToString(communityKey.root.Public().(ed25519.PublicKey)),
+		DeviceKey: hex.EncodeToString(communityKey.device.Public().(ed25519.PublicKey)), AgreementKey: testRecipientKey(t, 13),
+		Nickname: "Enrollment owner", DeviceLabel: "Enrollment device"}
+	bootstrap, err := prepareProtectedSelfhost(ctx, store, fingerprint, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = bootstrap.activateWithReceipt(ctx, store, signProtectedSelfhostFixture(t, bootstrap.offer, fingerprint, owner.AgreementKey, communityKey),
+		func(tx *sql.Tx, ready protectedSelfhostReady) error {
+			receipt, err := json.Marshal(ready)
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE main.protected_standalone_bootstrap SET receipt=? WHERE id=1`, receipt)
+			return err
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ready, err := readProtectedStandaloneStatus(ctx, db)
+	if err != nil || ready == nil {
+		t.Fatalf("standalone receipt failed startup verification: %v", err)
+	}
+	store.protectedBinding = ready.Binding
+	runtime := &protectedRuntime{store: store, serverID: ready.ServerID, cutoverDigest: ready.CutoverDigest,
+		anchorDigest: ready.AnchorDigest, challenges: make(map[string]int64)}
+	clock := runtime.store.now().Truncate(time.Millisecond)
+	runtime.store.now = func() time.Time { return clock }
+	openCommunitySession := func() protectedSessionReceipt {
+		t.Helper()
+		challenge, err := runtime.issueSessionChallenge()
+		if err != nil {
+			t.Fatal(err)
+		}
+		device := publicKeyID(communityKey.device.Public().(ed25519.PublicKey))
+		frame, err := signatureFrame("pawtalk-protected-session-v1", challenge.ServerID, challenge.CutoverDigest,
+			challenge.Binding, challenge.Nonce, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		member, err := runtime.openSession(ctx, protectedSessionRequest{
+			DeviceID: device, Nonce: challenge.Nonce, Signature: b64.EncodeToString(ed25519.Sign(communityKey.device, frame)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return member
+	}
+	member := openCommunitySession()
+	binding, _, secret, _ := relayHostObservationFixture()
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	fixture := &relaySessionTestFixture{store: runtime.store, scope: scope}
+	tx := fixture.tx(t)
+	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	authority := startupRelayAuthority(runtime.store, binding)
+	initial := testRelayAuthorityGenesis(t, fixture, authority)
+	host := &standaloneConsentFixtureHost{t: t, secret: secret, confirmed: initial}
+	clockSource := func() time.Time { return clock }
+	sessions, err := newManagedRelaySessionRuntime(runtime.store, binding,
+		relaySessionLimits{MaxPending: 2, MaxActive: 2, ChallengeTTL: time.Second, SessionTTL: 10 * time.Second}, clockSource,
+		func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
+			return relaySessionAuthority{}, errRelaySessionDenied
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessions.stop()
+	transitions := 0
+	advance := time.Millisecond
+	gate := &relayAuthorityGate{authority: authority, runtime: sessions, project: binding.Project, secret: secret,
+		clock: clockSource, observe: host.observe,
+		transition: func(ctx context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
+			reply, err := host.transition(ctx, request)
+			if err == nil {
+				transitions++
+				if request.Action == relayHostPrepare {
+					clock = clock.Add(advance)
+				}
+			}
+			return reply, err
+		},
+	}
+	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
+	friends := newTestMemberSigner(65)
+	genesis := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, clock)
+	first := verifiedTestRelayRoster(t, genesis)
+	makeIntent := func(proof relayRosterProof, nonce string) relayEnrollmentIntent {
+		t.Helper()
+		pinned := verifiedTestRelayRoster(t, proof)
+		return relayEnrollmentIntent{CommunityAPI: 3, ServerID: runtime.serverID, CutoverDigest: runtime.cutoverDigest,
+			CommunityProfileID: member.ProfileID, CommunityDeviceID: member.DeviceID, CommunitySessionID: member.SessionID,
+			RelayAudience: scope.RelayID, RelayGeneration: scope.GenerationID, FriendsProfileID: pinned.profileID,
+			FriendsDeviceID: proof.Approval.WriterDevice, FriendsRosterHead: pinned.head, Nonce: strings.Repeat(nonce, 64),
+			ExpiresAt: clock.Add(time.Minute).UnixMilli(), GrantExpiresAt: clock.Add(time.Hour).UnixMilli()}
+	}
+	enroll := func(intent, issuedIntent relayEnrollmentIntent, token string, proof relayRosterProof, friendsKey ed25519.PrivateKey) (relayProtectedEnrollmentGrant, error) {
+		t.Helper()
+		frame, err := intent.frame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gate.enrollProtectedCommunityRelay(ctx, intent, token,
+			b64.EncodeToString(ed25519.Sign(communityKey.device, frame)), b64.EncodeToString(ed25519.Sign(friendsKey, frame)), proof,
+			func(_ context.Context, _ membershipIdentityQuery, candidate relayEnrollmentIntent, now time.Time) (relayEnrollmentAuthority, error) {
+				if candidate != issuedIntent || now.UnixMilli() >= issuedIntent.ExpiresAt {
+					return relayEnrollmentAuthority{}, errRelayEnrollmentDenied
+				}
+				return relayEnrollmentAuthority{Generation: scope.GenerationID, Policy: policy}, nil
+			})
+	}
+	deny := func(intent, issued relayEnrollmentIntent, token string, proof relayRosterProof, signer ed25519.PrivateKey, want error) {
+		t.Helper()
+		if grant, err := enroll(intent, issued, token, proof, signer); grant != (relayProtectedEnrollmentGrant{}) || !errors.Is(err, want) {
+			t.Fatalf("enrollment did not fail closed: grant=%+v error=%v want=%v", grant, err, want)
+		}
+	}
+	intent := makeIntent(genesis, "1")
+	deny(intent, intent, member.Token, genesis, newTestMemberSigner(67).device, errRelayEnrollmentDenied)
+	unissued := intent
+	unissued.Nonce = strings.Repeat("2", 64)
+	deny(unissued, intent, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	wrongCutover := intent
+	wrongCutover.CutoverDigest = strings.Repeat("6", 64)
+	deny(wrongCutover, wrongCutover, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	wrongRelay := intent
+	wrongRelay.RelayGeneration = strings.Repeat("7", 64)
+	deny(wrongRelay, wrongRelay, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	otherSession := openCommunitySession()
+	deny(intent, intent, otherSession.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	successor := signTestRelayRoster(t, friends.root, friends.device, first, clock)
+	newIntent := makeIntent(successor, "3")
+	deny(newIntent, newIntent, member.Token, successor, friends.device, errRelayEnrollmentDenied)
+	if transitions != 0 {
+		t.Fatal("denied enrollment reached Manager prepare")
+	}
+	grant, err := enroll(intent, intent, member.Token, genesis, friends.device)
+	if err != nil || grant.GrantID != "member-enrollment-"+intent.Nonce || grant.ExpiresAtMS != intent.GrantExpiresAt || grant.Reused || transitions != 2 {
+		t.Fatalf("accepted genesis enrollment: grant=%+v transitions=%d error=%v", grant, transitions, err)
+	}
+	if _, err := loadRelayRoster(ctx, runtime.store.db, scope, first.profileID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("grant admission published a roster outside the separate writer protocol: %v", err)
+	}
+	wantRecovered := grant
+	wantRecovered.Reused = true
+	if recovered, err := enroll(intent, intent, member.Token, genesis, friends.device); recovered != wantRecovered || err != nil || transitions != 2 {
+		t.Fatalf("exact retry did not recover the committed grant: %+v, %v", recovered, err)
+	}
+	clock = time.UnixMilli(intent.ExpiresAt)
+	deny(intent, intent, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	fresh := makeIntent(genesis, "9")
+	fresh.CommunitySessionID = otherSession.SessionID
+	if recovered, err := enroll(fresh, fresh, otherSession.Token, genesis, friends.device); recovered != wantRecovered || err != nil || transitions != 2 {
+		t.Fatalf("fresh intent after lost response issued a new grant or lost the existing one: %+v, %v", recovered, err)
+	}
+	shorter := makeIntent(genesis, "d")
+	shorter.GrantExpiresAt = clock.Add(time.Minute).UnixMilli()
+	deny(shorter, shorter, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	otherFriends := newTestMemberSigner(66)
+	otherProof := signTestRelayRoster(t, otherFriends.root, otherFriends.device, verifiedRelayRoster{}, clock)
+	otherIntent := makeIntent(otherProof, "4")
+	deny(otherIntent, otherIntent, member.Token, otherProof, otherFriends.device, relaypolicy.ErrCommunityProfileBound)
+	confirmed := host.confirmed
+	host.confirmed = initial
+	deny(fresh, fresh, otherSession.Token, genesis, friends.device, errRelayHostObservationDenied)
+	host.confirmed = confirmed
+	observe := func(proof relayRosterProof, operation string, want relayRosterDecision) {
+		t.Helper()
+		_, err := gate.change(ctx, strings.Repeat(operation, 64), func(ctx context.Context, tx *sql.Tx) error {
+			decision, err := observeRelayRoster(ctx, tx, scope, first.profileID, clock, 15*time.Minute, 4, proof,
+				func(ctx context.Context, query membershipIdentityQuery, _ relaypolicy.FriendCodeScope, profile string, at time.Time) error {
+					_, err := relaypolicy.ActiveGrantExpiry(ctx, query, at.UnixMilli(), profile, grant.GrantID)
+					return err
+				})
+			if err == nil && decision != want {
+				t.Fatalf("observe = %s; want %s", decision, want)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(genesis, "a", relayRosterAccepted)
+	observe(successor, "b", relayRosterAccepted)
+	stale := makeIntent(genesis, "5")
+	deny(stale, stale, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
+	newIntent = makeIntent(successor, "7")
+	if current, err := enroll(newIntent, newIntent, member.Token, successor, friends.device); err != nil || current != wantRecovered {
+		t.Fatalf("exact current persisted head rejected: %+v, %v", current, err)
+	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM main.relay_session_rosters WHERE relay_id=? AND generation_id=? AND profile_id=?`,
+			scope.RelayID, scope.GenerationID, first.profileID); err != nil {
+			return err
+		}
+		return verifyRelayEnrollmentRosterContinuity(ctx, tx, scope, first)
+	}); !errors.Is(err, errRelayEnrollmentDenied) {
+		t.Fatalf("older signed genesis was admitted with surviving history and a missing current head: %v", err)
+	}
+	revokedAt := clock
+	if _, err := gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.Revoke(ctx, tx, revokedAt, relaypolicy.Revocation{GrantID: grant.GrantID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	late := makeIntent(successor, "8")
+	late.ExpiresAt = clock.Add(time.Second).UnixMilli()
+	advance = time.Second
+	deny(late, late, member.Token, successor, friends.device, errRelayEnrollmentDenied)
+	if !sessions.authorityUncertain {
+		t.Fatal("failed commit after durable Manager preparation did not close Relay")
+	}
+	var records int
+	if err := runtime.store.db.QueryRowContext(ctx, `SELECT count(*) FROM relay_admission_grants WHERE grant_id=?`,
+		"member-enrollment-"+late.Nonce).Scan(&records); err != nil || records != 0 {
+		t.Fatalf("expired enrollment crossed the writer boundary: rows=%d, error=%v", records, err)
+	}
+}

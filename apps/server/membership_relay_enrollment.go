@@ -77,53 +77,76 @@ func (s *membershipStore) enrollCommunityRelay(ctx context.Context, intent relay
 	}
 	defer tx.Rollback()
 
-	frame, err := intent.frame()
+	authority, now, err := s.prepareRelayEnrollment(ctx, tx, intent, communityToken, communitySignature, authorize, verifyFriends)
 	if err != nil {
 		return "", err
 	}
-	_, key, err := protectedSigner(ctx, tx, intent.CommunityDeviceID)
-	if err != nil {
-		return "", err
-	}
-	signature, err := decodeFixed(communitySignature, ed25519.SignatureSize)
-	if err != nil || !ed25519.Verify(key, frame, signature) {
-		return "", errRelayEnrollmentDenied
-	}
-	now := s.now()
-	if now.UnixMilli() >= intent.ExpiresAt {
-		return "", errRelayEnrollmentDenied
-	}
-	if err := verifyFriends(ctx, tx, intent, frame); err != nil {
-		return "", err
-	}
-
-	authority, err := authorize(ctx, tx, intent, s.now())
-	if err != nil {
-		return "", err
-	}
-	if authority.Generation != intent.RelayGeneration {
-		return "", errRelayEnrollmentDenied
-	}
-	// Resolve live Community authority immediately before issuing the grant.
-	// Both proof checks and quota admission use the same serialized snapshot.
-	if err := s.verifyRelayEnrollmentMember(ctx, tx, intent, communityToken); err != nil {
-		return "", err
-	}
-	now = s.now()
-	if now.UnixMilli() >= intent.ExpiresAt {
-		return "", errRelayEnrollmentDenied
-	}
-
-	// The nonce defines both unique keys. Retention must preserve that
-	// uniqueness through the validity of the issued intent.
-	grantID := "member-enrollment-" + intent.Nonce
-	err = relaypolicy.IssueCommunityGrant(ctx, tx, now, authority.Policy, intent.CommunityAPI, intent.CommunityProfileID,
-		relaypolicy.GrantRequest{ID: grantID, ProfileID: intent.FriendsProfileID, Source: relaypolicy.MembershipGrant,
-			MembershipIncarnation: grantID, ExpiresAt: time.UnixMilli(intent.GrantExpiresAt)})
+	grantID, err := issueRelayEnrollmentGrant(ctx, tx, intent, authority.Policy, now)
 	if err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return grantID, nil
+}
+
+// This verification runs entirely inside the caller's existing writer scope.
+// A Host-gated caller can re-run it against the same intent before commit.
+func (s *membershipStore) prepareRelayEnrollment(ctx context.Context, tx *sql.Tx, intent relayEnrollmentIntent,
+	communityToken, communitySignature string, authorize authorizeRelayEnrollment, verifyFriends verifyFriendsEnrollment,
+) (relayEnrollmentAuthority, time.Time, error) {
+	if tx == nil || !intent.valid() || authorize == nil || verifyFriends == nil {
+		return relayEnrollmentAuthority{}, time.Time{}, errRelayEnrollmentDenied
+	}
+	frame, err := intent.frame()
+	if err != nil {
+		return relayEnrollmentAuthority{}, time.Time{}, err
+	}
+	_, key, err := protectedSigner(ctx, tx, intent.CommunityDeviceID)
+	if err != nil {
+		return relayEnrollmentAuthority{}, time.Time{}, err
+	}
+	signature, err := decodeFixed(communitySignature, ed25519.SignatureSize)
+	if err != nil || !ed25519.Verify(key, frame, signature) {
+		return relayEnrollmentAuthority{}, time.Time{}, errRelayEnrollmentDenied
+	}
+	now := s.now()
+	if now.UnixMilli() >= intent.ExpiresAt {
+		return relayEnrollmentAuthority{}, time.Time{}, errRelayEnrollmentDenied
+	}
+	if err := verifyFriends(ctx, tx, intent, frame); err != nil {
+		return relayEnrollmentAuthority{}, time.Time{}, err
+	}
+
+	authority, err := authorize(ctx, tx, intent, s.now())
+	if err != nil {
+		return relayEnrollmentAuthority{}, time.Time{}, err
+	}
+	if authority.Generation != intent.RelayGeneration {
+		return relayEnrollmentAuthority{}, time.Time{}, errRelayEnrollmentDenied
+	}
+	// Resolve live Community authority immediately before issuing the grant.
+	// Both proof checks and quota admission use the same serialized snapshot.
+	if err := s.verifyRelayEnrollmentMember(ctx, tx, intent, communityToken); err != nil {
+		return relayEnrollmentAuthority{}, time.Time{}, err
+	}
+	now = s.now()
+	if now.UnixMilli() >= intent.ExpiresAt {
+		return relayEnrollmentAuthority{}, time.Time{}, errRelayEnrollmentDenied
+	}
+	return authority, now, nil
+}
+
+func issueRelayEnrollmentGrant(ctx context.Context, tx *sql.Tx, intent relayEnrollmentIntent,
+	policy relaypolicy.AdmissionPolicy, now time.Time) (string, error) {
+	// The nonce defines both unique keys. Retention must preserve that
+	// uniqueness through the validity of the issued intent.
+	grantID := "member-enrollment-" + intent.Nonce
+	err := relaypolicy.IssueCommunityGrant(ctx, tx, now, policy, intent.CommunityAPI, intent.CommunityProfileID,
+		relaypolicy.GrantRequest{ID: grantID, ProfileID: intent.FriendsProfileID, Source: relaypolicy.MembershipGrant,
+			MembershipIncarnation: grantID, ExpiresAt: time.UnixMilli(intent.GrantExpiresAt)})
+	if err != nil {
 		return "", err
 	}
 	return grantID, nil
@@ -149,13 +172,9 @@ func (s *membershipStore) verifyRelayEnrollmentMember(ctx context.Context, tx *s
 	switch {
 	case schema == membershipSchemaVersion && s.protectedBinding == "" && intent.CommunityAPI == membershipProtocol:
 		member, err = s.sessionIdentity(ctx, tx, communityToken)
-	case schema == protectedDataSchemaVersion && s.protectedBinding != "" && intent.CommunityAPI == 3:
-		var cutover string
-		if err := tx.QueryRowContext(ctx, "SELECT json_extract(record,'$.cutoverDigest') FROM protected_runtime_activation WHERE id=1").Scan(&cutover); err != nil {
+	case s.protectedBinding != "" && intent.CommunityAPI == 3:
+		if err := s.verifyProtectedRelayEnrollmentCutover(ctx, tx, schema, intent); err != nil {
 			return err
-		}
-		if cutover != intent.CutoverDigest {
-			return errRelayEnrollmentDenied
 		}
 		member, _, err = s.runtimeIdentityForToken(ctx, tx, communityToken)
 	default:
@@ -168,6 +187,37 @@ func (s *membershipStore) verifyRelayEnrollmentMember(ctx context.Context, tx *s
 	// between original and effective Community authority.
 	if member.ProfileID != intent.CommunityProfileID || member.EffectiveProfileID != intent.CommunityProfileID ||
 		member.DeviceID != intent.CommunityDeviceID || member.SessionID != intent.CommunitySessionID {
+		return errRelayEnrollmentDenied
+	}
+	return nil
+}
+
+func (s *membershipStore) verifyProtectedRelayEnrollmentCutover(ctx context.Context, tx *sql.Tx, schema int, intent relayEnrollmentIntent) error {
+	var cutover string
+	switch schema {
+	case protectedDataSchemaVersion:
+		if err := tx.QueryRowContext(ctx, `SELECT json_extract(record,'$.cutoverDigest')
+			FROM main.protected_runtime_activation WHERE id=1`).Scan(&cutover); err != nil {
+			return err
+		}
+	case protectedStandaloneSchemaVersion:
+		var serverID, binding string
+		// Fresh permanent rooms use the receipt that startup verified against
+		// the signed policy anchor. Check its exact identity in this snapshot.
+		if err := tx.QueryRowContext(ctx, `SELECT json_extract(b.receipt,'$.cutoverDigest'),
+			json_extract(b.receipt,'$.serverId'),json_extract(b.receipt,'$.binding')
+			FROM main.protected_standalone_bootstrap b JOIN main.protected_policy_proofs p
+			ON p.revision=1 AND p.digest=json_extract(b.receipt,'$.anchorDigest')
+			WHERE b.id=1 AND b.receipt IS NOT NULL AND b.token_hash='' AND b.expires_at=0`).Scan(&cutover, &serverID, &binding); err != nil {
+			return err
+		}
+		if serverID != intent.ServerID || binding != s.protectedBinding {
+			return errRelayEnrollmentDenied
+		}
+	default:
+		return errRelayEnrollmentDenied
+	}
+	if cutover != intent.CutoverDigest {
 		return errRelayEnrollmentDenied
 	}
 	return nil
