@@ -6,7 +6,7 @@ import { Icon } from './Controls';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
-import { FriendsHistorySearch, FriendsRailSearchButton } from './FriendsHistorySearch';
+import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
 import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
@@ -61,6 +61,7 @@ type HistoryView = Page & {
   unreadFrom?: number;
   readToken?: string;
   liveReadToken?: string;
+  searchTarget?: FriendsReplyTarget;
 };
 type View = ListView | HistoryView;
 const deliveryPollDelayMs = 3000;
@@ -82,16 +83,18 @@ function historyKey({ messageId, direction = 'incoming' }: { messageId: string; 
   return `${direction}:${messageId}`;
 }
 
+function focusHistoryRow(row: HTMLElement | null) {
+  row?.focus({ preventScroll: true });
+  row?.scrollIntoView({ block: 'nearest' });
+}
+
 function FriendsReplyQuote({ reply, targetId }: { reply: FriendsReplyPreview; targetId?: string }) {
   const text = reply.status === 'available'
     ? messagePreview(reply.preview, t('Спойлер')) : t('Исходное сообщение уже недоступно.');
   const content = <><Icon name="reply" size={13}/><span className="chat-reply-text" dir="auto">{text}</span></>;
   return targetId ? <button type="button" className="member-reply chat-reply-quote" aria-label={t('К исходному сообщению')}
-    onClick={() => {
-      const target = document.getElementById(targetId);
-      target?.focus({ preventScroll: true });
-      target?.scrollIntoView({ block: 'nearest' });
-    }}>{content}</button> : <div className="chat-reply-quote">{content}</div>;
+    onClick={() => focusHistoryRow(document.getElementById(targetId))}>{content}</button> :
+    <div className="chat-reply-quote">{content}</div>;
 }
 
 function listView(status: Page['status']): ListView {
@@ -181,6 +184,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const screen = view?.kind;
   const editingAlias = aliasEditor !== null;
   const searchOpen = searchDialog !== null;
+  const resultKey = view && view.kind !== 'list' && view.searchTarget ? historyKey(view.searchTarget) : undefined;
   const removalOpen = removal !== null;
   const listContacts = contacts?.list;
   const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && view.canReply && send &&
@@ -314,6 +318,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreSearchFocus.current = false;
     searchTrigger.current = null;
   }, [searchOpen]);
+
+  useEffect(() => {
+    if (!resultKey || searchOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
+        document.hidden || !document.hasFocus()) return;
+    const row = document.getElementById(`${id}-${resultKey}`);
+    if (!row) return;
+    focusHistoryRow(row);
+    setView(previous => previous && previous.kind !== 'list' && previous.peerId === view.peerId &&
+      previous.searchTarget === view.searchTarget ? { ...previous, searchTarget: undefined } : previous);
+  }, [id, resultKey, searchOpen, view]);
 
   useEffect(() => {
     if (removalOpen) return;
@@ -669,6 +683,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   function closeSearch() {
     restoreSearchFocus.current = true;
     setSearchDialog(null);
+  }
+
+  function openSearchResult({ peerId, messageId, direction }: FriendsHistorySearchTarget) {
+    if (!searchDialog || (searchDialog.peerId !== null && searchDialog.peerId !== peerId) ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const searchTarget = { messageId, direction };
+    restoreSearchFocus.current = false;
+    setSearchDialog(null);
+    if (view && view.kind !== 'list' && view.status === 'ready' && view.peerId === peerId) {
+      setView(previous => previous && previous.kind !== 'list' && previous.status === 'ready' && previous.peerId === peerId
+        ? { ...previous, searchTarget } : previous);
+    } else {
+      void load({ kind: 'history', peerId, searchTarget, items: [], cursor: null, status: 'loading' });
+    }
   }
 
   const searchHistory: NonNullable<FriendsHistoryAccess['search']> = async (...args) => {
@@ -1079,6 +1107,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         </ul>}
         {view.kind !== 'list' && <>
           <p className="friends-conversations-peer" dir="ltr">{view.peerId}</p>
+          {view.status === 'ready' && resultKey && !timelineKeys?.has(resultKey) && <p role="status">{t(view.cursor
+            ? 'Чтобы найти выбранное сообщение, загрузите более раннюю историю.'
+            : 'Выбранное сообщение больше недоступно в истории.')}</p>}
           {view.items.length > 0 && <ol className="friends-conversations-messages">
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
               const key = historyKey(item);
@@ -1207,7 +1238,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           </Modal>}
       </section>}
       {searchDialog && <FriendsHistorySearch peerId={searchDialog.peerId} search={searchHistory}
-        onClear={onClear} onClose={closeSearch} onUnavailable={close}/>}
+        onClear={onClear} onClose={closeSearch} onUnavailable={close} onOpenResult={openSearchResult}/>}
       {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
         remove={setBookmark && (messageId => changeBookmark(messageId, false, true))}
         onClear={onClear} onClose={closeBookmarks}/>}

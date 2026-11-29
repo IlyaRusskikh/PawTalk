@@ -7,6 +7,7 @@ import { t, useLanguage } from './i18n';
 
 type SearchHistory = NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
 type SearchResults = Extract<Awaited<ReturnType<SearchHistory>>, { status: 'ready' }>;
+export type FriendsHistorySearchTarget = FriendsReplyTarget & { peerId: string };
 const queryLimit = 160;
 
 function localDateStart(value: string, nextDay = false): number | null {
@@ -62,13 +63,14 @@ export function FriendsRailHistorySearch({ host, search, onClear }: {
   </>;
 }
 
-export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnavailable, onPrivacyDismiss }: {
+export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnavailable, onPrivacyDismiss, onOpenResult }: {
   peerId: string | null;
   search: SearchHistory;
   onClear(callback: () => void): () => void;
   onClose(): void;
   onUnavailable(): void;
   onPrivacyDismiss?(): void;
+  onOpenResult?(result: FriendsHistorySearchTarget): void;
 }) {
   const [query, setQuery] = useState('');
   const [sender, setSender] = useState('');
@@ -218,6 +220,11 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
             {outgoing && <span>{t('Исходящее')}</span>}
             {date && !Number.isNaN(date.getTime()) && <time dateTime={date.toISOString()}>{date.toLocaleString(language)}</time>}
             <p dir="auto">{item.text}</p>
+            {onOpenResult && <Button type="button" disabled={searching} onClick={() => {
+              if (!pending.current && active.current && !document.hidden && document.hasFocus()) {
+                onOpenResult({ peerId: item.peerId, messageId: item.messageId, direction: item.direction ?? 'incoming' });
+              }
+            }}>{t('Открыть сообщение в истории')}</Button>}
           </li>;
         })}
       </ol> : null}

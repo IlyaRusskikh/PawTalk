@@ -776,6 +776,13 @@ async function run() {
     await until(() => !searchDialog() && document.activeElement === opener, 'Closing search did not restore opening control focus');
   }
 
+  async function openSearchResult(text) {
+    const action = await until(() => [...(searchDialog()?.querySelectorAll('.friends-history-search-results li') ?? [])]
+      .find(row => row.querySelector('p')?.textContent === text)?.querySelector('button'),
+    'Missing history action for the search result');
+    action.click();
+  }
+
   await enterFriends([pinned]);
   await openDraft(reopenedToken, retryText);
   const previousDraftSaves = draftSaves.length;
@@ -807,6 +814,17 @@ async function run() {
   await closeSearch(peerOpener);
   check(exactDraft(retryText) && draftSaves.length === previousDraftSaves && button(removeFavorite) &&
     button(editorLabel) && shown(originalAlias), 'Search changed protected draft, alias or favorite controls');
+
+  const beforeCurrentResult = [opens.length, reads.length, draftSaves.length];
+  await showSearch(peerSearchLabel);
+  (await requestSearch('jump to a currently loaded result', peerId)).resolve(searchPage([
+    searchHit(peerId, 'e', 'Snippet for the loaded result'),
+  ]));
+  await openSearchResult('Snippet for the loaded result');
+  await until(() => !searchDialog() && document.activeElement?.matches('.friends-conversations-messages li') &&
+    document.activeElement.textContent.includes('Synthetic favorite history'), 'Current result did not focus the actual message');
+  check(exactDraft(retryText) && beforeCurrentResult.join(',') === [opens.length, reads.length, draftSaves.length].join(','),
+    'Jumping to an already loaded result reopened history or wrote the draft');
 
   const railButton = () => document.querySelector('#paw-search-rail .friends-nav-search');
   async function showRailSearch() {
@@ -924,10 +942,28 @@ async function run() {
     'Local search opened rich or remote content from a received snippet');
   await closeSearch(filterOpener);
 
+  await showSearch(archiveSearchLabel);
+  (await requestSearch('open a saved history result', null)).resolve(searchPage([
+    { ...searchHit(secondPeer, 'c', 'Saved outgoing result snippet', null), direction:'outgoing', sentAtMs:500 },
+  ]));
   const archivedPeerRead = reads.length;
-  await click(secondPeer);
-  (await request(reads, archivedPeerRead, [secondPeer, null])).resolve(history('c', 'Synthetic archived peer history'));
-  await until(() => shown('Synthetic archived peer history'), 'Archived peer fixture did not open');
+  const archiveResultOpens = opens.length;
+  await openSearchResult('Saved outgoing result snippet');
+  const nextResultCursor = 'saved-result-older-history';
+  (await request(reads, archivedPeerRead, [secondPeer, null])).resolve(history('c', 'An incoming message sharing the saved ID', nextResultCursor));
+  await until(() => !searchDialog() && shown('Чтобы найти выбранное сообщение, загрузите более раннюю историю.'),
+    'Archived result did not open protected history with an older-page continuation');
+  check(!document.activeElement?.textContent.includes('An incoming message sharing the saved ID'),
+    'Search focused the same ID from the wrong message direction');
+  await click(labels.more);
+  (await request(reads, archivedPeerRead + 1, [secondPeer, nextResultCursor])).resolve({
+    status:'ready', nextCursor:null, outgoingHistory:true, items:[
+      { messageId:'c'.repeat(64), text:'Synthetic archived peer history', sequence:null, direction:'outgoing', sentAtMs:500 },
+    ],
+  });
+  await until(() => document.activeElement?.matches('.friends-conversations-messages li.friends-outgoing-message') &&
+    document.activeElement.textContent.includes('Synthetic archived peer history'), 'Older outgoing result did not receive focus');
+  check(opens.length === archiveResultOpens && !draftEditor(), 'Opening an archive result requested a live conversation or a draft');
   const archivedPeerOpener = await showSearch(peerSearchLabel);
   check(senderField() && fromField()?.type === 'date' && linksField()?.type === 'checkbox',
     'Peer-scoped search omitted the sender or local message filters');
@@ -942,6 +978,18 @@ async function run() {
   ]));
   await until(() => searchShows('Synthetic archived peer hit'), 'Archived peer search did not constrain its request');
   await closeSearch(archivedPeerOpener);
+
+  await showRailSearch();
+  (await requestSearch('archive result before privacy revoke', null)).resolve(searchPage([
+    searchHit(peerId, '8', 'Sensitive cross-peer result'),
+  ]));
+  const revokedArchiveRead = reads.length;
+  await openSearchResult('Sensitive cross-peer result');
+  const staleArchive = await request(reads, revokedArchiveRead, [peerId, null]);
+  for (const listener of listeners) listener();
+  staleArchive.resolve(history('8', 'Synthetic revoked archive result'));
+  await delay(70);
+  check(!searchDialog() && !shown('Synthetic revoked archive result'), 'Privacy revoke allowed a late archived result to reappear');
 
   for (const trigger of [
     () => window.dispatchEvent(new Event('blur')),

@@ -282,6 +282,8 @@ The Paw navigation opens the existing signed contact-card verifier on its own pa
 
 Paw also opens global protected history search from its navigation while keeping the current page and conversation draft. The search uses the existing history filters and closes when the protected window loses foreground access. Closing it normally returns focus to the search button.
 
+In Friends, choosing a search result focuses the matching message in the current conversation when it is already loaded. A result for another peer opens that peer's saved archive with the earlier-page control available. The Client matches message direction and ID and keeps the current draft. Results reached from other Paw pages show a preview.
+
 An open confirmed conversation reads newly saved messages through a separate opaque update cursor. The Client checks the current foreground profile and relationship on every page. It adds the new records in storage order while keeping the older-history cursor, draft, and editor focus. The Client marks messages read only after it has read the complete unread range through the requested point. A live update keeps its unread state while the user is browsing older rows.
 
 Personal history uses the same Markdown display as channel messages. Web links require deliberate activation. Merely opening a conversation never fetches linked GIFs or other remote previews.
