@@ -6,6 +6,7 @@ const maxResults = 20;
 const maxHistoryPages = 4;
 const maxPeerPages = 4;
 const maximumDateMs = 8_640_000_000_000_000;
+const profilePattern = /^[a-f0-9]{64}$/;
 const httpLink = /(?<![\p{L}\p{N}_/\\])https?:\/\/(?![/\\])[^\s<>"'\x60\p{Cc}\p{Cf}\\]+/giu;
 
 function normalizeSearchQuery(query) {
@@ -20,14 +21,17 @@ function validReceivedAt(value) {
 
 function normalizeSearchFilters(filters) {
   if (!filters || typeof filters !== 'object' || Array.isArray(filters) ||
-      Reflect.ownKeys(filters).length !== (Object.hasOwn(filters, 'incomingOnly') ? 4 : 3) ||
-      !Object.hasOwn(filters, 'fromMs') || !Object.hasOwn(filters, 'toMs') || !Object.hasOwn(filters, 'linksOnly')) return null;
+      !['fromMs', 'toMs', 'linksOnly'].every(key => Object.hasOwn(filters, key))) return null;
+  const hasLegacySender = Object.hasOwn(filters, 'incomingOnly');
+  const hasSender = Object.hasOwn(filters, 'senderId');
+  if ((hasLegacySender && hasSender) || Reflect.ownKeys(filters).length !== (hasLegacySender || hasSender ? 4 : 3)) return null;
   const { fromMs, toMs, linksOnly } = filters;
-  const incomingOnly = Object.hasOwn(filters, 'incomingOnly') ? filters.incomingOnly : false;
+  const incomingOnly = hasLegacySender ? filters.incomingOnly : false;
   if ((fromMs !== null && !validReceivedAt(fromMs)) || (toMs !== null && !validReceivedAt(toMs)) ||
       (fromMs !== null && toMs !== null && fromMs >= toMs) || typeof linksOnly !== 'boolean' ||
-      typeof incomingOnly !== 'boolean') return null;
-  return { fromMs, toMs, linksOnly, incomingOnly };
+      typeof incomingOnly !== 'boolean' || (hasSender && (typeof filters.senderId !== 'string' ||
+        !profilePattern.test(filters.senderId)))) return null;
+  return { fromMs, toMs, linksOnly, incomingOnly, ...(hasSender && { senderId: filters.senderId }) };
 }
 
 function firstHttpLink(text) {
@@ -80,8 +84,18 @@ function matchSnippet(text, query) {
   return clipPoints(points, start, end);
 }
 
-async function scanHistory({ peerId, query, filters, cursor, mayRead, listPeers, readHistory }) {
-  const position = cursor ? { ...cursor } : { peerId, peerCursor: null, historyCursor: null };
+async function scanHistory({ localProfileId, peerId, query, filters, cursor, mayRead, listPeers, readHistory }) {
+  const { senderId } = filters;
+  if (senderId !== undefined && (typeof localProfileId !== 'string' || !profilePattern.test(localProfileId))) {
+    throw new Error('Missing protected Friends search identity');
+  }
+  const outgoingOnly = senderId !== undefined && senderId === localProfileId;
+  const incomingOnly = filters.incomingOnly || (senderId !== undefined && !outgoingOnly);
+  if (incomingOnly && senderId !== undefined && peerId !== null && senderId !== peerId) {
+    return mayRead() ? { payload: { items: [] }, cursor: null } : null;
+  }
+  const scopedPeerId = peerId ?? (incomingOnly ? senderId ?? null : null);
+  const position = cursor ? { ...cursor } : { peerId: scopedPeerId, peerCursor: null, historyCursor: null };
   const items = [];
   let peerPages = 0;
   let historyPages = 0;
@@ -90,7 +104,7 @@ async function scanHistory({ peerId, query, filters, cursor, mayRead, listPeers,
     if (position.peerId === null) {
       if (peerPages === maxPeerPages) break;
       peerPages++;
-      const page = await listPeers(position.peerCursor);
+      const page = await listPeers(position.peerCursor, incomingOnly);
       if (!mayRead()) return null;
       if (page.payload.peers.length > 1) throw new Error('Invalid Friends search peer page');
       position.peerCursor = page.cursor;
@@ -104,12 +118,12 @@ async function scanHistory({ peerId, query, filters, cursor, mayRead, listPeers,
     historyPages++;
     // The native page fits entirely even if every row matches.
     const remaining = maxResults - items.length;
-    const page = await readHistory(position.peerId, position.historyCursor, remaining);
+    const page = await readHistory(position.peerId, position.historyCursor, remaining, incomingOnly);
     if (!mayRead()) return null;
     if (page.payload.items.length > remaining) throw new Error('Invalid Friends search history page');
     for (const { messageId, sequence, text, receivedAtMs, direction, sentAtMs } of page.payload.items) {
       const outgoing = direction === 'outgoing';
-      if (filters.incomingOnly && outgoing) continue;
+      if ((incomingOnly && outgoing) || (outgoingOnly && !outgoing)) continue;
       const timestamp = outgoing ? sentAtMs : receivedAtMs;
       if ((filters.fromMs !== null && (timestamp === undefined || timestamp < filters.fromMs)) ||
           (filters.toMs !== null && (timestamp === undefined || timestamp >= filters.toMs))) continue;
@@ -126,7 +140,7 @@ async function scanHistory({ peerId, query, filters, cursor, mayRead, listPeers,
     }
     position.historyCursor = page.cursor;
     if (position.historyCursor === null) {
-      if (peerId !== null || position.peerCursor === null) return { payload: { items }, cursor: null };
+      if (scopedPeerId !== null || position.peerCursor === null) return { payload: { items }, cursor: null };
       position.peerId = null;
     }
   }

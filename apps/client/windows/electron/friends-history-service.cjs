@@ -130,8 +130,9 @@ function readSearchRequest(request) {
   const query = normalizeSearchQuery(request.query);
   const filters = hasFilters ? normalizeSearchFilters(request.filters) : { fromMs: null, toMs: null, linksOnly: false, incomingOnly: false };
   if (query === null || !filters || (filters.incomingOnly && peerId === null) ||
-      (!query && peerId === null && filters.fromMs === null && filters.toMs === null && !filters.linksOnly)) return null;
-  const searchKey = JSON.stringify([query, filters.fromMs, filters.toMs, filters.linksOnly, filters.incomingOnly]);
+      (!query && peerId === null && !filters.senderId && filters.fromMs === null && filters.toMs === null && !filters.linksOnly)) return null;
+  const searchKey = JSON.stringify([query, filters.fromMs, filters.toMs, filters.linksOnly, filters.incomingOnly,
+    ...(filters.senderId ? [filters.senderId] : [])]);
   return { peerId, query, filters, cursor, searchKey };
 }
 
@@ -1075,10 +1076,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else if (search) {
         const store = current.store;
         page = await store.transaction(tx => scanHistory({
-          peerId: request.peerId, query: request.query, filters: request.filters,
+          localProfileId: profileId, peerId: request.peerId, query: request.query, filters: request.filters,
           cursor: options.cursor, mayRead: () => allowed(epoch),
-          listPeers: cursor => readLocalPeers(tx, profileId, cursor, request.filters.incomingOnly),
-          readHistory: (peerId, cursor, limit) => readLocalHistory(tx, {
+          listPeers: (cursor, incomingOnly) => readLocalPeers(tx, profileId, cursor, incomingOnly),
+          readHistory: (peerId, cursor, limit, incomingOnly) => readLocalHistory(tx, {
             profileId, peerId, cursor, limit, includeReceivedAt: true,
           }, request.filters.incomingOnly),
         }));

@@ -59,7 +59,8 @@ type FriendsNotificationPreferencesResult<Status extends 'ready' | 'updated'> = 
   preferences: FriendsNotificationPreferences;
   effective?: FriendsEffectiveNotificationPreferences;
 } | Exclude<FriendsHistoryPage, { status: 'ready' }> | (Status extends 'updated' ? { status: 'none' } : never);
-type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean; incomingOnly?: true };
+type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean } &
+  ({ incomingOnly?: true; senderId?: never } | { senderId: string; incomingOnly?: never });
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
   outgoingHistory?: true;

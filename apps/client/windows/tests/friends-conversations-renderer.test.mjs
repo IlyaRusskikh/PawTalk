@@ -831,8 +831,13 @@ async function run() {
   await until(() => searchShows('Введите полный ID отправителя из 64 шестнадцатеричных символов.'),
     'Incomplete sender ID was not rejected');
   check(!searchControl('Найти'), 'Search accepted an incomplete sender ID');
+  changeFilter(senderField(), profileId.toUpperCase());
+  (await applyFilteredSearch(null, { fromMs:null, toMs:null, linksOnly:false, senderId:profileId })).resolve(searchPage([
+    { ...searchHit(peerId, '6', 'My outgoing message in global search', null), direction:'outgoing', sentAtMs:700 },
+  ]));
+  await until(() => searchShows('My outgoing message in global search'), 'Global sender filter did not accept the own profile ID');
   changeFilter(senderField(), secondPeer);
-  (await applyFilteredSearch(secondPeer, { fromMs:null, toMs:null, linksOnly:false, incomingOnly:true })).resolve(searchPage([]));
+  (await applyFilteredSearch(null, { fromMs:null, toMs:null, linksOnly:false, senderId:secondPeer })).resolve(searchPage([]));
   await until(() => searchShows(noSearchMatches), 'Sender-only search did not accept empty text');
 
   changeFilter(fromField(), '2026-02-01');
@@ -845,20 +850,20 @@ async function run() {
     fromMs:new Date(2026, 0, 31).getTime(),
     toMs:new Date(2026, 1, 1).getTime(),
     linksOnly:true,
-    incomingOnly:true,
+    senderId:secondPeer,
   };
   const dailyCursor = 'daily-filter-continuation';
-  (await applyFilteredSearch(secondPeer, localDay)).resolve(searchPage([
+  (await applyFilteredSearch(null, localDay)).resolve(searchPage([
     searchHit(secondPeer, 'a', 'Synthetic filter hit before edit'),
   ], dailyCursor));
   await until(() => searchShows('Synthetic filter hit before edit'), 'Filtered search hit did not appear');
-  const staleFilter = await applyFilteredSearch(secondPeer, localDay, dailyCursor);
+  const staleFilter = await applyFilteredSearch(null, localDay, dailyCursor);
   linksField().click();
   await until(() => !searchShows('Synthetic filter hit before edit'), 'Filter edit retained earlier results');
   staleFilter.resolve(searchPage([searchHit(secondPeer, 'b', 'Synthetic stale filter hit')]));
   await delay(60);
   check(!searchShows('Synthetic stale filter hit'), 'Old filter reply appeared after checkbox edit');
-  (await applyFilteredSearch(secondPeer, { ...localDay, linksOnly:false })).resolve(searchPage([]));
+  (await applyFilteredSearch(null, { ...localDay, linksOnly:false })).resolve(searchPage([]));
   await until(() => searchShows(noSearchMatches), 'Filter-only query did not show its terminal no-match status');
 
   changeFilter(senderField(), '');
@@ -882,8 +887,14 @@ async function run() {
   (await request(reads, archivedPeerRead, [secondPeer, null])).resolve(history('c', 'Synthetic archived peer history'));
   await until(() => shown('Synthetic archived peer history'), 'Archived peer fixture did not open');
   const archivedPeerOpener = await showSearch(peerSearchLabel);
-  check(!senderField() && fromField()?.type === 'date' && linksField()?.type === 'checkbox',
-    'Peer-scoped search exposed another sender or omitted local message filters');
+  check(senderField() && fromField()?.type === 'date' && linksField()?.type === 'checkbox',
+    'Peer-scoped search omitted the sender or local message filters');
+  changeFilter(senderField(), profileId);
+  (await applyFilteredSearch(secondPeer, { fromMs:null, toMs:null, linksOnly:false, senderId:profileId })).resolve(searchPage([
+    { ...searchHit(secondPeer, 'b', 'My outgoing message in this dialog', null), direction:'outgoing', sentAtMs:900 },
+  ]));
+  await until(() => searchShows('My outgoing message in this dialog'), 'Own sender filter lost the selected peer');
+  changeFilter(senderField(), '');
   (await requestSearch(archiveQuery, secondPeer)).resolve(searchPage([
     searchHit(secondPeer, 'd', 'Synthetic archived peer hit'),
   ]));

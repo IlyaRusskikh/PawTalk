@@ -50,10 +50,8 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   const invalidDates = (fromMs !== null && (!Number.isSafeInteger(fromMs) || fromMs <= 0)) ||
     (toMs !== null && (!Number.isSafeInteger(toMs) || toMs <= 0));
   const invalidRange = fromMs !== null && toMs !== null && fromMs >= toMs;
-  const selectedPeer = peerId ?? (senderId || null);
-  const incomingOnly = peerId === null && !!senderId;
-  const filtered = fromMs !== null || toMs !== null || linksOnly || incomingOnly;
-  const canSearch = !!(normalizedQuery || selectedPeer || filtered) && query.length <= queryLimit &&
+  const filtered = fromMs !== null || toMs !== null || linksOnly || !!senderId;
+  const canSearch = !!(normalizedQuery || peerId || filtered) && query.length <= queryLimit &&
     !invalidSender && !invalidDates && !invalidRange;
   const dateError = invalidDates ? t('Введите допустимые даты сообщений.') :
     invalidRange ? t('Дата начала не может быть позже даты окончания.') : null;
@@ -97,8 +95,8 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     try {
       const cursor = previous?.nextCursor ?? null;
       const page = filtered
-        ? await search(selectedPeer, normalizedQuery, cursor, { fromMs, toMs, linksOnly, ...(incomingOnly && { incomingOnly: true }) })
-        : await search(selectedPeer, normalizedQuery, cursor);
+        ? await search(peerId, normalizedQuery, cursor, { fromMs, toMs, linksOnly, ...(senderId && { senderId }) })
+        : await search(peerId, normalizedQuery, cursor);
       if (!mayDisplay()) return;
       if (page.status === 'locked' || page.status === 'identity-required') {
         onUnavailable();
@@ -126,14 +124,14 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
               resetResults();
             }}/>
         </label>
-        {peerId === null && <label>{t('ID отправителя')}
+        <label>{t('ID отправителя')}
           <input value={sender} maxLength={128} autoComplete="off" spellCheck={false} dir="ltr"
             aria-invalid={invalidSender || undefined} aria-describedby={invalidSender ? errorId + '-sender' : undefined}
             onChange={event => {
               setSender(event.target.value);
               resetResults();
             }}/>
-        </label>}
+        </label>
         {invalidSender && <p id={errorId + '-sender'} className="text-error" role="alert">
           {t('Введите полный ID отправителя из 64 шестнадцатеричных символов.')}
         </p>}
