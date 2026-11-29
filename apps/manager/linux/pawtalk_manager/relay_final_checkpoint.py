@@ -129,6 +129,13 @@ def _manifest_digest(files):
     return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode('ascii')).hexdigest()
 
 
+def _read_durable_checkpoint_record(controller, deadline):
+    """Reopen committed state without accepting a writer's in-memory result."""
+    controller.relay_recovery._require_admin()
+    with _checkpoint_transaction(controller.directory / _STATE_FILE, deadline) as (database, _):
+        return _read_record(database)
+
+
 class _RelayFinalCheckpointPublisher:
     """Compose only with the trusted local supervisor and its pinned streams.
 
@@ -203,7 +210,10 @@ class _RelayFinalCheckpointPublisher:
                     _write_record(database, prior, result)
                 try:
                     _check_owner(require, deadline)
-                except (OSError, ValueError):
+                    bind = getattr(capture, 'bind_final_checkpoint', None)
+                    if bind is not None and bind(request, result, deadline) is not None:
+                        raise ValueError('Unable to bind retained Relay checkpoint capture')
+                except (OSError, ValueError, sqlite3.Error):
                     # Never return a possibly stale publication. The
                     # supervisor keeps the writer stopped if verification or
                     # this separate invalidation fails after commit.

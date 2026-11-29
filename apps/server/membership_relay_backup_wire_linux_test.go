@@ -60,7 +60,7 @@ func TestRelayCheckpointWireUnixPinsPeerBeforeSendingChallenge(t *testing.T) {
 	if err := channel.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
-	request := testCheckpointWireRequest(t, channel, fixture.gate.secret, expected)
+	request := testCheckpointWireRequest(t, channel, fixture.gate.secret, expected, false)
 	mac, err := request.mac(fixture.gate.secret)
 	if err != nil {
 		t.Fatal(err)

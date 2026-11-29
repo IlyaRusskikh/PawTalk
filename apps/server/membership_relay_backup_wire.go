@@ -18,8 +18,11 @@ import (
 
 const (
 	relayCheckpointRequestLimit   = 4096
+	relayCheckpointReleaseLimit   = 128
 	relayCheckpointReplyMACSize   = sha256.Size
 	relayCheckpointWireFrameLimit = 1 << 20
+	// Go and Python can sample adjacent Windows clock ticks on the same host.
+	relayCheckpointClockLeadMS = 5
 )
 
 var errRelayCheckpointWireDenied = errors.New("private Relay checkpoint capture denied")
@@ -52,11 +55,40 @@ type relayCheckpointWirePolicy struct {
 	// continuity is sticky. The pause must outlive the wire exchange and any
 	// Manager publication. The wire never opens or resumes this pause.
 	requirePaused func(relayHostBinding) error
-	// An independently authenticated supervisor may confirm that any final
-	// record was durably invalidated before the application releases its fence.
-	// This callback runs after the staged receipt was sent, under the retained
-	// broker and application fences. No existing wire acknowledgement suffices.
-	confirmRelease func(context.Context, relaySQLiteCheckpointRequest, func() error) error
+	// A qualified supervisor enables this mode on its pinned private channel.
+	// The exchange keeps all writers fenced until the authenticated release.
+	retainUntilRelease bool
+}
+
+type relayCheckpointRelease struct {
+	Revision int64  `json:"revision"`
+	MAC      string `json:"mac"`
+}
+
+func relayCheckpointReleaseMAC(secret [32]byte, domain, nonce, requestMAC, replyMAC string, revision int64) ([]byte, error) {
+	return relayHostMAC(secret, domain, nonce, requestMAC, replyMAC, strconv.FormatInt(revision, 10))
+}
+
+func readRelayCheckpointRelease(stream io.Reader, secret [32]byte, nonce, requestMAC, replyMAC string) (int64, error) {
+	body, err := readRelayCheckpointFrame(stream, relayCheckpointReleaseLimit)
+	if err != nil {
+		return 0, err
+	}
+	var release relayCheckpointRelease
+	if err := json.Unmarshal(body, &release); err != nil {
+		return 0, errRelayCheckpointWireDenied
+	}
+	canonical, err := json.Marshal(release)
+	if err != nil || !bytes.Equal(body, canonical) || release.Revision <= 1 || release.Revision > relayHostSafeInteger ||
+		!validHexID(release.MAC, 64) {
+		return 0, errRelayCheckpointWireDenied
+	}
+	proof, err := relayCheckpointReleaseMAC(secret, "pawtalk-relay-checkpoint-wire-release-v1", nonce, requestMAC, replyMAC, release.Revision)
+	actual, _ := hex.DecodeString(release.MAC)
+	if err != nil || !hmac.Equal(proof, actual) {
+		return 0, errRelayCheckpointWireDenied
+	}
+	return release.Revision, nil
 }
 
 func relayCheckpointReplyLimit(maxAttachments int64) (uint32, bool) {
@@ -67,8 +99,12 @@ func relayCheckpointReplyLimit(maxAttachments int64) (uint32, bool) {
 	return uint32(fixed + 192*maxAttachments), true
 }
 
-func relayCheckpointChallengeMAC(secret [32]byte, binding relayHostBinding, state, nonce string) ([]byte, error) {
-	return relayHostMAC(secret, "pawtalk-relay-checkpoint-wire-challenge-v1", binding.Project, binding.RelayID,
+func relayCheckpointChallengeMAC(secret [32]byte, binding relayHostBinding, state, nonce string, retained bool) ([]byte, error) {
+	domain := "pawtalk-relay-checkpoint-wire-challenge-v1"
+	if retained {
+		domain = "pawtalk-relay-checkpoint-wire-retained-challenge-v1"
+	}
+	return relayHostMAC(secret, domain, binding.Project, binding.RelayID,
 		binding.Generation, binding.RuntimeID, state, nonce)
 }
 
@@ -104,6 +140,15 @@ func decodeRelayCheckpointWireRequest(body []byte) (relayCheckpointWireRequest, 
 	return request, nil
 }
 
+func relayCheckpointRequestWindow(request relayCheckpointWireRequest, nowMS int64) time.Duration {
+	if request.IssuedAtMS-nowMS > relayCheckpointClockLeadMS || nowMS >= request.ExpiresAtMS {
+		return 0
+	}
+	// A tolerated clock lead never extends the signed interval. The enclosing
+	// monotonic challenge deadline still bounds the complete exchange.
+	return time.Duration(min(request.ExpiresAtMS-nowMS, request.ExpiresAtMS-request.IssuedAtMS)) * time.Millisecond
+}
+
 func readRelayCheckpointFrame(stream io.Reader, limit uint32) ([]byte, error) {
 	var header [4]byte
 	if _, err := io.ReadFull(stream, header[:]); err != nil {
@@ -133,9 +178,8 @@ func writeRelayCheckpointFrame(stream io.Writer, body []byte, limit uint32) erro
 }
 
 // Serve one exchange on the private channel already pinned and owned by the
-// supervisor. There is no listener or retry here. A receipt attests staged
-// bytes, while final publication still requires the outer pause to remain
-// closed after the aggregate producer releases its narrower internal freeze.
+// supervisor. There is no listener or retry here. A staged receipt attests the
+// copied bytes. Final mode also verifies release before resuming any writer.
 func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDuplex, mailbox relayDeviceMailbox,
 	staging *os.Root, policy relayCheckpointWirePolicy) error {
 	gate := mailbox.gate
@@ -149,7 +193,7 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if _, capable := mailbox.broker.(relayBrokerCheckpointProvider); !capable {
 		return errRelayCheckpointWireDenied
 	}
-	if _, finalCapable := mailbox.broker.(relayFinalBrokerCheckpointProvider); policy.confirmRelease != nil && !finalCapable {
+	if _, finalCapable := mailbox.broker.(relayFinalBrokerCheckpointProvider); policy.retainUntilRelease && !finalCapable {
 		return errRelayCheckpointWireDenied
 	}
 	binding := gate.runtime.hostBinding(gate.project)
@@ -168,7 +212,7 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if err != nil {
 		return err
 	}
-	mac, err := relayCheckpointChallengeMAC(gate.secret, binding, policy.stateBinding, nonce)
+	mac, err := relayCheckpointChallengeMAC(gate.secret, binding, policy.stateBinding, nonce, policy.retainUntilRelease)
 	if err != nil {
 		return err
 	}
@@ -185,8 +229,9 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	}
 	request, err := decodeRelayCheckpointWireRequest(body)
 	nowMS := time.Now().UnixMilli()
+	window := relayCheckpointRequestWindow(request, nowMS)
 	if err != nil || request.Binding != binding || request.StateBinding != policy.stateBinding || request.Nonce != nonce ||
-		request.MaxBrokerBytes > policy.maxBrokerBytes || nowMS < request.IssuedAtMS || nowMS >= request.ExpiresAtMS {
+		request.MaxBrokerBytes > policy.maxBrokerBytes || window <= 0 {
 		return errRelayCheckpointWireDenied
 	}
 	expected, err := request.mac(gate.secret)
@@ -194,28 +239,31 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if err != nil || !hmac.Equal(expected, actual) || policy.requirePaused(binding) != nil {
 		return errRelayCheckpointWireDenied
 	}
-	held, finish := context.WithTimeout(ctx, time.Duration(request.ExpiresAtMS-nowMS)*time.Millisecond)
+	held, finish := context.WithTimeout(ctx, window)
 	defer finish()
 	heldDeadline, _ := held.Deadline()
 	if err := stream.SetDeadline(heldDeadline); err != nil {
 		return err
 	}
-	send := func(active context.Context, checkpoint relayAggregateCheckpoint) error {
+	send := func(active context.Context, checkpoint relayAggregateCheckpoint) (string, error) {
 		receipt, err := json.Marshal(checkpoint)
 		if err != nil || uint64(len(receipt))+relayCheckpointReplyMACSize > uint64(limit) ||
 			active.Err() != nil || policy.requirePaused(binding) != nil {
-			return errRelayCheckpointWireDenied
+			return "", errRelayCheckpointWireDenied
 		}
 		mac, err := relayCheckpointReplyMAC(gate.secret, nonce, request.MAC, receipt)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := active.Err(); err != nil {
-			return err
+			return "", err
 		}
-		return writeRelayCheckpointFrame(stream, append(mac, receipt...), limit)
+		replyMAC := hex.EncodeToString(mac)
+		return replyMAC, writeRelayCheckpointFrame(stream, append(mac, receipt...), limit)
 	}
-	if policy.confirmRelease != nil {
+	if policy.retainUntilRelease {
+		var replyMAC string
+		var releaseRevision int64
 		_, err := mailbox.captureAggregateRelayCheckpoint(held, staging, request.relaySQLiteCheckpointRequest,
 			request.MaxBrokerBytes, func(capture context.Context, checkpoint relayAggregateCheckpoint, requireCurrent func() error) error {
 				captureDeadline, _ := capture.Deadline()
@@ -233,22 +281,40 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 				if err := requirePause(); err != nil {
 					return err
 				}
-				if err := send(capture, checkpoint); err != nil {
+				sentMAC, err := send(capture, checkpoint)
+				if err != nil {
 					return err
 				}
 				if err := requirePause(); err != nil {
 					return err
 				}
-				if err := policy.confirmRelease(capture, request.relaySQLiteCheckpointRequest, requirePause); err != nil {
+				revision, err := readRelayCheckpointRelease(stream, gate.secret, nonce, request.MAC, sentMAC)
+				if err != nil {
 					return err
 				}
+				replyMAC, releaseRevision = sentMAC, revision
 				return requirePause()
 			})
-		return err
+		if err != nil {
+			return err
+		}
+		if err := held.Err(); err != nil {
+			return err
+		}
+		proof, err := relayCheckpointReleaseMAC(gate.secret, "pawtalk-relay-checkpoint-wire-released-v1", nonce, request.MAC, replyMAC, releaseRevision)
+		if err != nil {
+			return err
+		}
+		ack, err := json.Marshal(relayCheckpointRelease{Revision: releaseRevision, MAC: hex.EncodeToString(proof)})
+		if err != nil {
+			return err
+		}
+		return writeRelayCheckpointFrame(stream, ack, relayCheckpointReleaseLimit)
 	}
 	checkpoint, err := mailbox.produceAggregateRelayCheckpoint(held, staging, request.relaySQLiteCheckpointRequest, request.MaxBrokerBytes)
 	if err != nil {
 		return err
 	}
-	return send(held, checkpoint)
+	_, err = send(held, checkpoint)
+	return err
 }

@@ -11,6 +11,7 @@ import stat
 import sys
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from .controller import (
@@ -22,6 +23,7 @@ from .relay_checkpoint import _check_owner, _exact, _hex, _receipt_context
 
 
 _CONTROL_LIMIT = 4096
+_RELEASE_LIMIT = 128
 _WIRE_FRAME_LIMIT = 1 << 20
 _MAC_SIZE = 32
 _CALL_MS = 5000
@@ -235,6 +237,91 @@ def capture_relay_checkpoint_receipt(channel, expected, *, secret, max_attachmen
     through final publication outside this exchange. This function neither
     establishes the pause nor permits resuming writes or exporting data.
     """
+    receipt, *_ = _capture_relay_checkpoint_wire(channel, expected, secret, max_attachments, max_broker_bytes,
+                                               deadline, require_paused)
+    return receipt
+
+
+def capture_retained_relay_checkpoint_receipt(channel, expected, *, controller, secret, max_attachments,
+                                             max_broker_bytes, deadline, require_paused):
+    """Return a one-use release scope on the supervisor-owned live channel.
+
+    The supervisor must keep this same channel and the exact pause scope
+    through final publication and invalidation. It must close or retire the
+    exchange on any failure. This function does not acquire either resource.
+    """
+    expected_context = _receipt_context(expected)
+    receipt, nonce, request_mac, proof, wire_deadline = _capture_relay_checkpoint_wire(
+        channel, expected, secret, max_attachments, max_broker_bytes, deadline, require_paused, retained=True)
+    aggregate = json.loads(receipt.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                           parse_constant=_reject_relay_socket_json_constant)
+    if (type(aggregate) is not dict or not {'Binding', 'Head', 'OperationID', 'StateBinding', 'MAC'} <= aggregate.keys()
+            or _receipt_context(aggregate) != expected_context or not _hex(aggregate['MAC'], 64)):
+        raise ValueError('Invalid retained Relay checkpoint receipt scope')
+    return _RetainedRelayCheckpointReceipt(channel, controller, secret, require_paused, wire_deadline,
+                                          expected_context, nonce, request_mac, proof, aggregate['MAC'], receipt)
+
+
+class _RetainedRelayCheckpointReceipt:
+    def __init__(self, channel, controller, secret, require_paused, deadline, context, nonce, request_mac,
+                 reply_mac, aggregate_mac, receipt):
+        self._channel = channel
+        self._controller = controller
+        self._secret = secret
+        self._require_paused = require_paused
+        self._deadline = deadline
+        self._context = context
+        self._mac_fields = (nonce, request_mac, reply_mac.hex())
+        self._aggregate_mac = aggregate_mac
+        self.receipt = receipt
+        self._final = None
+        self._release_attempted = False
+
+    def bind_final_checkpoint(self, request, record, deadline):
+        from .relay_final_checkpoint import _read_durable_checkpoint_record
+
+        deadline = min(deadline, self._deadline)
+        if (self._final is not None or self._release_attempted or _receipt_context(request.wire()) != self._context
+                or record.request != request or record.phase != 'final' or record.receipt_mac != self._aggregate_mac):
+            raise ValueError('Retained Relay checkpoint does not match final publication')
+        _check_owner(self._require_paused, deadline)
+        if _read_durable_checkpoint_record(self._controller, deadline) != record:
+            raise ValueError('Retained Relay checkpoint final publication was not durable')
+        _check_owner(self._require_paused, deadline)
+        self._final = record
+
+    def resume_writes(self, request, deadline):
+        from .relay_final_checkpoint import _read_durable_checkpoint_record
+
+        deadline = min(deadline, self._deadline)
+        if self._release_attempted or self._final is None or request != self._final.request:
+            raise ValueError('Retained Relay checkpoint release does not match its final publication')
+        self._release_attempted = True
+        revision = self._final.revision + 1
+        if revision <= 1 or not _relay_observation_integer(revision):
+            raise ValueError('Invalid retained Relay checkpoint release revision')
+        _check_owner(self._require_paused, deadline)
+        invalidated = replace(self._final, revision=revision, phase='writable')
+        if _read_durable_checkpoint_record(self._controller, deadline) != invalidated:
+            raise ValueError('Retained Relay checkpoint has no exact durable invalidation')
+        _check_owner(self._require_paused, deadline)
+        fields = (*self._mac_fields, str(revision))
+        mac = _relay_host_mac(self._secret, 'pawtalk-relay-checkpoint-wire-release-v1', fields)
+        _send_frame(self._channel, _compact({'revision': revision, 'mac': mac}), deadline)
+        raw = _read_frame(self._channel, _RELEASE_LIMIT, deadline)
+        reply = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                           parse_constant=_reject_relay_socket_json_constant)
+        _exact(reply, {'revision', 'mac'})
+        if (not _relay_observation_integer(reply['revision']) or reply['revision'] != revision or not _hex(reply['mac'], 64)
+                or raw != _compact({'revision': revision, 'mac': reply['mac']})):
+            raise ValueError('Invalid retained Relay checkpoint release acknowledgment')
+        _require_relay_host_mac(self._secret, 'pawtalk-relay-checkpoint-wire-released-v1', fields,
+                                reply['mac'], 'checkpoint release acknowledgment')
+        _remaining_relay_host_window(deadline, 'checkpoint release acknowledgment')
+
+
+def _capture_relay_checkpoint_wire(channel, expected, secret, max_attachments, max_broker_bytes, deadline, require_paused,
+                                  *, retained=False):
     _exact(expected, {'Binding', 'Head', 'OperationID', 'StateBinding'})
     binding, head, operation, state_binding = _receipt_context(expected)
     _require_relay_host_secret(secret, 'checkpoint wire')
@@ -253,7 +340,9 @@ def capture_relay_checkpoint_receipt(channel, expected, *, secret, max_attachmen
     nonce = challenge['nonce']
     if not _hex(nonce, 64) or not _hex(challenge['mac'], 64) or raw != _compact({'nonce': nonce, 'mac': challenge['mac']}):
         raise ValueError('Invalid Relay checkpoint wire challenge')
-    _require_relay_host_mac(secret, 'pawtalk-relay-checkpoint-wire-challenge-v1',
+    challenge_domain = ('pawtalk-relay-checkpoint-wire-retained-challenge-v1' if retained
+                        else 'pawtalk-relay-checkpoint-wire-challenge-v1')
+    _require_relay_host_mac(secret, challenge_domain,
                             (*binding, state_binding, nonce), challenge['mac'], 'checkpoint wire challenge')
     _check_owner(require_paused, deadline)
     issued = time.time_ns() // 1_000_000
@@ -277,4 +366,4 @@ def capture_relay_checkpoint_receipt(channel, expected, *, secret, max_attachmen
     if not hmac.compare_digest(proof, bytes.fromhex(expected_mac)):
         raise ValueError('Invalid Relay checkpoint wire receipt authentication')
     _check_owner(require_paused, deadline)
-    return receipt
+    return receipt, nonce, request_mac, proof, deadline

@@ -40,7 +40,7 @@ func openTestCheckpointWire(t *testing.T, mailbox relayDeviceMailbox, staging *o
 }
 
 func testCheckpointWireRequest(t *testing.T, client net.Conn, secret [32]byte,
-	expected relaySQLiteCheckpointRequest) relayCheckpointWireRequest {
+	expected relaySQLiteCheckpointRequest, retained bool) relayCheckpointWireRequest {
 	t.Helper()
 	body, err := readRelayCheckpointFrame(client, relayCheckpointRequestLimit)
 	if err != nil {
@@ -50,7 +50,7 @@ func testCheckpointWireRequest(t *testing.T, client net.Conn, secret [32]byte,
 	if err := json.Unmarshal(body, &challenge); err != nil {
 		t.Fatal(err)
 	}
-	mac, err := relayCheckpointChallengeMAC(secret, expected.Binding, expected.StateBinding, challenge.Nonce)
+	mac, err := relayCheckpointChallengeMAC(secret, expected.Binding, expected.StateBinding, challenge.Nonce, retained)
 	if err != nil || hex.EncodeToString(mac) != challenge.MAC {
 		t.Fatal("invalid private challenge")
 	}
@@ -67,7 +67,7 @@ func TestRelayCheckpointWireStagesOnlyForExactAuthenticatedChallenge(t *testing.
 		}
 		return nil
 	})
-	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected)
+	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected, false)
 	mac, err := request.mac(fixture.gate.secret)
 	if err != nil {
 		t.Fatal(err)
@@ -105,12 +105,24 @@ func TestRelayCheckpointWireStagesOnlyForExactAuthenticatedChallenge(t *testing.
 	}
 }
 
+func TestRelayCheckpointWireClockLeadNeverExtendsSignedInterval(t *testing.T) {
+	request := relayCheckpointWireRequest{IssuedAtMS: 100, ExpiresAtMS: 140}
+	for _, sample := range []struct {
+		now  int64
+		want time.Duration
+	}{{94, 0}, {95, 40 * time.Millisecond}, {99, 40 * time.Millisecond}, {105, 35 * time.Millisecond}, {140, 0}} {
+		if got := relayCheckpointRequestWindow(request, sample.now); got != sample.want {
+			t.Errorf("clock sample %d yielded %v, want %v", sample.now, got, sample.want)
+		}
+	}
+}
+
 func TestRelayCheckpointWireRejectsMalformedExpiredOrSubstitutedRequestBeforeCapture(t *testing.T) {
 	for _, scenario := range []string{"nonce", "runtime", "installed", "expired", "duplicate", "over bound", "mac"} {
 		t.Run(scenario, func(t *testing.T) {
 			fixture, mailbox, broker, expected, staging := testRelayAggregateCheckpoint(t)
 			client, done := openTestCheckpointWire(t, mailbox, staging, expected, func(relayHostBinding) error { return nil })
-			request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected)
+			request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected, false)
 			switch scenario {
 			case "nonce":
 				request.Nonce = strings.Repeat("6", 64)
@@ -156,7 +168,7 @@ func TestRelayCheckpointWireRejectsOversizedFrameAndLostOuterPause(t *testing.T)
 	t.Run("oversized header", func(t *testing.T) {
 		fixture, mailbox, broker, expected, staging := testRelayAggregateCheckpoint(t)
 		client, done := openTestCheckpointWire(t, mailbox, staging, expected, func(relayHostBinding) error { return nil })
-		_ = testCheckpointWireRequest(t, client, fixture.gate.secret, expected)
+		_ = testCheckpointWireRequest(t, client, fixture.gate.secret, expected, false)
 		if _, err := client.Write(binary.BigEndian.AppendUint32(nil, relayCheckpointRequestLimit+1)); err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +186,7 @@ func TestRelayCheckpointWireRejectsOversizedFrameAndLostOuterPause(t *testing.T)
 			}
 			return nil
 		})
-		request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected)
+		request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected, false)
 		mac, _ := request.mac(fixture.gate.secret)
 		request.MAC = hex.EncodeToString(mac)
 		body, _ := json.Marshal(request)
@@ -192,14 +204,19 @@ func TestRelayCheckpointWireRejectsOversizedFrameAndLostOuterPause(t *testing.T)
 }
 
 func TestRelayCheckpointWireManagerPythonInterop(t *testing.T) {
-	testRelayCheckpointWireManagerPythonInterop(t, false)
+	testRelayCheckpointWireManagerPythonInterop(t, false, false)
 }
 
 func TestRelayCheckpointWireManagerPythonRetainedInterop(t *testing.T) {
-	testRelayCheckpointWireManagerPythonInterop(t, true)
+	testRelayCheckpointWireManagerPythonInterop(t, true, true)
 }
 
-func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained bool) {
+func TestRelayCheckpointWireManagerPythonRejectsMixedModes(t *testing.T) {
+	t.Run("legacy Server", func(t *testing.T) { testRelayCheckpointWireManagerPythonInterop(t, false, true) })
+	t.Run("legacy Manager", func(t *testing.T) { testRelayCheckpointWireManagerPythonInterop(t, true, false) })
+}
+
+func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, managerRetained bool) {
 	t.Helper()
 	python := os.Getenv("PAWTALK_CHECKPOINT_TEST_PYTHON")
 	if python == "" {
@@ -247,8 +264,10 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained bool) {
 		t.Fatal(err)
 	}
 	mode := "--interop"
-	if retained {
+	if managerRetained {
 		mode = "--interop-retained"
+	}
+	if retained {
 		mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
 	}
 	command := exec.CommandContext(ctx, python, managerTest, mode, listener.Addr().String(), string(body), staging.Name())
@@ -265,39 +284,19 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained bool) {
 	}
 	policy := relayCheckpointWirePolicy{
 		stateBinding: expected.StateBinding, maxBrokerBytes: 1024, maxAttachments: 2, requirePaused: func(relayHostBinding) error { return nil },
-	}
-	if retained {
-		policy.confirmRelease = func(ctx context.Context, request relaySQLiteCheckpointRequest, requireCurrent func() error) error {
-			// A private test marker represents the supervisor decision. Only the
-			// test Python Manager writes it, after its real SQLite resume commit.
-			wait := time.NewTicker(10 * time.Millisecond)
-			defer wait.Stop()
-			for {
-				if err := requireCurrent(); err != nil {
-					return err
-				}
-				value, err := staging.ReadFile("fixture-manager-invalidated")
-				if err == nil {
-					if string(value) != request.OperationID {
-						return errRelayCheckpointWireDenied
-					}
-					return nil
-				}
-				if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-wait.C:
-				}
-			}
-		}
+		retainUntilRelease: retained,
 	}
 	err = serveRelayCheckpointCapture(ctx, connection, mailbox, staging, policy)
 	_ = connection.Close()
-	if waitErr := command.Wait(); err != nil || waitErr != nil {
-		t.Fatalf("Manager capture exchange failed: Server %v, Manager %v, %s", err, waitErr, diagnostic.String())
+	waitErr := command.Wait()
+	if retained != managerRetained {
+		if err == nil || waitErr == nil || !strings.Contains(diagnostic.String(), "checkpoint wire challenge") || len(broker.trace) != 0 {
+			t.Fatalf("mismatched mode did not stop before capture: Server %v, Manager %v, %s", err, waitErr, diagnostic.String())
+		}
+		return
+	}
+	if err != nil || waitErr != nil {
+		t.Fatalf("Manager capture exchange failed: Server %v, Manager %v, broker %v, %s", err, waitErr, broker.trace, diagnostic.String())
 	}
 	var receipt relayAggregateCheckpoint
 	if err := json.Unmarshal(output.Bytes(), &receipt); err != nil {
@@ -308,7 +307,7 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained bool) {
 	}
 }
 
-func TestRelayCheckpointWireRetainsAllWritersUntilDurableInvalidation(t *testing.T) {
+func TestRelayCheckpointWireRetainsAllWritersUntilAuthenticatedRelease(t *testing.T) {
 	fixture, mailbox, broker, expected, staging := testRelayAggregateCheckpoint(t)
 	mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
 	client, server := net.Pipe()
@@ -317,8 +316,6 @@ func TestRelayCheckpointWireRetainsAllWritersUntilDurableInvalidation(t *testing
 	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	invalidated := make(chan struct{})
-	marker := filepath.Join(t.TempDir(), "manager-invalidation")
 	done := make(chan error, 1)
 	go func() {
 		done <- serveRelayCheckpointCapture(t.Context(), server, mailbox, staging, relayCheckpointWirePolicy{
@@ -329,23 +326,10 @@ func TestRelayCheckpointWireRetainsAllWritersUntilDurableInvalidation(t *testing
 				}
 				return nil
 			},
-			confirmRelease: func(ctx context.Context, request relaySQLiteCheckpointRequest, requireCurrent func() error) error {
-				if request != expected || requireCurrent() != nil {
-					return errRelayCheckpointWireDenied
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-invalidated:
-				}
-				if stored, err := os.ReadFile(marker); err != nil || string(stored) != expected.OperationID {
-					return errRelayCheckpointWireDenied
-				}
-				return requireCurrent()
-			},
+			retainUntilRelease: true,
 		})
 	}()
-	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected)
+	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected, true)
 	mac, err := request.mac(fixture.gate.secret)
 	if err != nil {
 		t.Fatal(err)
@@ -359,9 +343,11 @@ func TestRelayCheckpointWireRetainsAllWritersUntilDurableInvalidation(t *testing
 		t.Fatal(err)
 	}
 	limit, _ := relayCheckpointReplyLimit(2)
-	if _, err := readRelayCheckpointFrame(client, limit); err != nil {
+	reply, err := readRelayCheckpointFrame(client, limit)
+	if err != nil || len(reply) <= relayCheckpointReplyMACSize {
 		t.Fatal(err)
 	}
+	replyMAC := hex.EncodeToString(reply[:relayCheckpointReplyMACSize])
 	fence := fixture.gate.runtime.store.relayEffectFence()
 	for _, writer := range []*sync.Mutex{fence, &broker.mutation} {
 		if writer.TryLock() {
@@ -377,16 +363,14 @@ func TestRelayCheckpointWireRetainsAllWritersUntilDurableInvalidation(t *testing
 		default:
 		}
 	}
-	file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	release := testCheckpointReleaseFrame(t, fixture.gate.secret, request, replyMAC, "release")
+	if err := writeRelayCheckpointFrame(client, release, relayCheckpointReleaseLimit); err != nil {
 		t.Fatal(err)
 	}
-	_, writeErr := file.WriteString(expected.OperationID)
-	syncErr := file.Sync()
-	if err := errors.Join(writeErr, syncErr, file.Close()); err != nil {
-		t.Fatal(err)
+	ack, err := readRelayCheckpointFrame(client, relayCheckpointReleaseLimit)
+	if err != nil || !bytes.Equal(ack, testCheckpointReleaseFrame(t, fixture.gate.secret, request, replyMAC, "released")) {
+		t.Fatalf("missing exact released acknowledgement: %v", err)
 	}
-	close(invalidated)
 	if err := <-done; err != nil || fixture.gate.runtime.closed || broker.trace[len(broker.trace)-1] != "close" {
 		t.Fatalf("valid invalidation did not resume the writer: %v, %v", err, broker.trace)
 	}
@@ -394,6 +378,67 @@ func TestRelayCheckpointWireRetainsAllWritersUntilDurableInvalidation(t *testing
 		t.Fatal("room writer remained blocked after Manager invalidation")
 	}
 	fence.Unlock()
+}
+
+func testCheckpointReleaseFrame(t *testing.T, secret [32]byte, request relayCheckpointWireRequest, replyMAC, phase string) []byte {
+	t.Helper()
+	const revision = 2
+	proof, err := relayCheckpointReleaseMAC(secret, "pawtalk-relay-checkpoint-wire-"+phase+"-v1", request.Nonce, request.MAC, replyMAC, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(relayCheckpointRelease{Revision: revision, MAC: hex.EncodeToString(proof)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestRelayCheckpointWireRejectsReleaseFromAnotherExchange(t *testing.T) {
+	fixture, mailbox, broker, expected, staging := testRelayAggregateCheckpoint(t)
+	mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- serveRelayCheckpointCapture(t.Context(), server, mailbox, staging, relayCheckpointWirePolicy{
+			stateBinding: expected.StateBinding, maxBrokerBytes: 1024, maxAttachments: 2,
+			requirePaused: func(relayHostBinding) error { return nil }, retainUntilRelease: true,
+		})
+	}()
+	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected, true)
+	mac, err := request.mac(fixture.gate.secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.MAC = hex.EncodeToString(mac)
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRelayCheckpointFrame(client, body, relayCheckpointRequestLimit); err != nil {
+		t.Fatal(err)
+	}
+	limit, _ := relayCheckpointReplyLimit(2)
+	reply, err := readRelayCheckpointFrame(client, limit)
+	if err != nil || len(reply) <= relayCheckpointReplyMACSize {
+		t.Fatalf("missing staged receipt: %v", err)
+	}
+	replyMAC := hex.EncodeToString(reply[:relayCheckpointReplyMACSize])
+	wrong := request
+	wrong.Nonce = strings.Repeat("c", 64)
+	frame := testCheckpointReleaseFrame(t, fixture.gate.secret, wrong, replyMAC, "release")
+	if err := writeRelayCheckpointFrame(client, frame, relayCheckpointReleaseLimit); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, errRelayCheckpointWireDenied) || !fixture.gate.runtime.closed ||
+		broker.trace[len(broker.trace)-1] != "retire" {
+		t.Fatalf("cross-exchange release did not retire the writer: %v, trace=%v", err, broker.trace)
+	}
 }
 
 func TestRelayCheckpointWireRetiresWhenReceiptHandoffTimesOut(t *testing.T) {
@@ -405,19 +450,15 @@ func TestRelayCheckpointWireRetiresWhenReceiptHandoffTimesOut(t *testing.T) {
 	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	confirmed := false
 	done := make(chan error, 1)
 	go func() {
 		done <- serveRelayCheckpointCapture(t.Context(), server, mailbox, staging, relayCheckpointWirePolicy{
 			stateBinding: expected.StateBinding, maxBrokerBytes: 1024, maxAttachments: 2,
-			requirePaused: func(relayHostBinding) error { return nil },
-			confirmRelease: func(context.Context, relaySQLiteCheckpointRequest, func() error) error {
-				confirmed = true
-				return nil
-			},
+			requirePaused:      func(relayHostBinding) error { return nil },
+			retainUntilRelease: true,
 		})
 	}()
-	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected)
+	request := testCheckpointWireRequest(t, client, fixture.gate.secret, expected, true)
 	request.ExpiresAtMS = request.IssuedAtMS + 2500
 	mac, err := request.mac(fixture.gate.secret)
 	if err != nil {
@@ -434,7 +475,7 @@ func TestRelayCheckpointWireRetiresWhenReceiptHandoffTimesOut(t *testing.T) {
 	// Intentionally leave the receipt unread so the stream write expires.
 	err = <-done
 	var timeout net.Error
-	if !errors.As(err, &timeout) || !timeout.Timeout() || confirmed || !fixture.gate.runtime.closed ||
+	if !errors.As(err, &timeout) || !timeout.Timeout() || !fixture.gate.runtime.closed ||
 		len(broker.trace) == 0 || broker.trace[len(broker.trace)-1] != "retire" {
 		t.Fatalf("blocked receipt left an ambiguous writer active: %v, trace=%v", err, broker.trace)
 	}

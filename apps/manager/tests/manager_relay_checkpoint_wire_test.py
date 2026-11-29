@@ -23,7 +23,8 @@ import manager_relay_checkpoint_receiver_test as fixture
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
 from pawtalk_manager.relay_checkpoint_wire import (
-    accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, relay_compose_checkpoint_listener,
+    accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
+    relay_compose_checkpoint_listener,
     relay_process_checkpoint_capture,
 )
 from pawtalk_manager.relay_final_checkpoint import (
@@ -330,16 +331,19 @@ def interop(address, raw_expected, root, *, retained=False):
     installed = (staging / 'installed-fixture.json').read_bytes()
 
     class ScopedSupervisor:
+        def __init__(self, channel):
+            self.channel = channel
+            self.request = None
+
         @contextmanager
         def hold_capture(self, request, deadline):
             if request.wire() != expected:
                 raise ValueError('interop checkpoint scope mismatch')
-            with socket.create_connection((host, int(port)), timeout=4) as private_channel:
-                self.channel, self.request = private_channel, request
-                try:
-                    yield self
-                finally:
-                    self.request = None
+            self.request = request
+            try:
+                yield self
+            finally:
+                self.request = None
 
         def require_current(self, request):
             if self.request is not request:
@@ -357,27 +361,30 @@ def interop(address, raw_expected, root, *, retained=False):
 
         def resume_writes(self, request, deadline):
             self.require_current(request)
-            with _checkpoint_transaction(manager.directory / _STATE_FILE, deadline) as (database, _):
-                state = _read_record(database)
-                if state.phase != 'writable' or state.request != request:
-                    raise ValueError('interop writer opened before durable invalidation')
-            # The test supervisor exposes a fixture marker in place of the
-            # future authenticated release channel.
-            pending = staging / 'fixture-manager-invalidated.pending'
-            with pending.open('xb') as marker:
-                marker.write(request.operation_id.encode('ascii'))
-                marker.flush()
-                os.fsync(marker.fileno())
-            pending.replace(staging / 'fixture-manager-invalidated')
+            return self.retained.resume_writes(request, deadline)
+
+        def bind_final_checkpoint(self, request, record, deadline):
+            if retained:
+                self.require_current(request)
+                self.retained.bind_final_checkpoint(request, record, deadline)
 
         @property
         def secret(self):
             return hashlib.sha256(b'fixture-only private runtime key').digest()
 
         def produce_checkpoint(self, request, deadline):
-            self.receipt = capture_relay_checkpoint_receipt(
-                self.channel, request.wire(), secret=self.secret, max_attachments=2, max_broker_bytes=1024,
-                deadline=deadline, require_paused=lambda: self.require_current(request))
+            def require_pause():
+                if self.request is None or self.request.wire() != expected:
+                    raise ValueError('interop capture scope ended')
+
+            options = dict(secret=self.secret, max_attachments=2, max_broker_bytes=1024, deadline=deadline,
+                           require_paused=require_pause)
+            if retained:
+                self.retained = capture_retained_relay_checkpoint_receipt(self.channel, request.wire(), controller=manager,
+                                                                          **options)
+                self.receipt = self.retained.receipt
+            else:
+                self.receipt = capture_relay_checkpoint_receipt(self.channel, request.wire(), **options)
             return self.receipt
 
         def open_component(self, relative, _deadline):
@@ -407,17 +414,18 @@ def interop(address, raw_expected, root, *, retained=False):
         save(manager.relay_recovery.path, {'schema': 2, 'project': binding['project'], 'minimumProtocol': 2,
                                          'authority': {'relayId': binding['relayId'], 'generation': binding['generation'],
                                                        'committed': head, 'pending': None}})
-        supervisor = ScopedSupervisor()
-        publisher = _RelayFinalCheckpointPublisher(manager, supervisor)
-        record = publisher.publish(binding=binding, head=head, state_binding=expected['StateBinding'],
-                                   attachment_limit=2, total_limit=2**24, broker_limit=1024, deadline=time.monotonic()+5)
-        with _checkpoint_transaction(manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
-            if record.phase != 'final' or record != _read_record(database):
-                raise ValueError('interop did not persist the exact final checkpoint')
-        if retained:
-            publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
-                             deadline=time.monotonic()+5)
-        sys.stdout.buffer.write(supervisor.receipt)
+        with socket.create_connection((host, int(port)), timeout=4) as channel:
+            supervisor = ScopedSupervisor(channel)
+            publisher = _RelayFinalCheckpointPublisher(manager, supervisor)
+            record = publisher.publish(binding=binding, head=head, state_binding=expected['StateBinding'],
+                                       attachment_limit=2, total_limit=2**24, broker_limit=1024, deadline=time.monotonic()+5)
+            with _checkpoint_transaction(manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
+                if record.phase != 'final' or record != _read_record(database):
+                    raise ValueError('interop did not persist the exact final checkpoint')
+            if retained:
+                publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
+                                 deadline=time.monotonic()+5)
+            sys.stdout.buffer.write(supervisor.receipt)
 
 
 if __name__ == '__main__':
