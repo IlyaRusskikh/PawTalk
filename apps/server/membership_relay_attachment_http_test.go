@@ -35,10 +35,17 @@ type relayAttachmentHTTPTestPeer struct {
 	reader     *bufio.Reader
 	endpoint   string
 	credential string
+	canResume  bool
 }
 
 func (peer *relayAttachmentHTTPTestPeer) request(t *testing.T, ctx context.Context, method, contentType string,
 	objectID string, body []byte) *http.Response {
+	t.Helper()
+	return peer.requestWithOffset(t, ctx, method, contentType, objectID, nil, body)
+}
+
+func (peer *relayAttachmentHTTPTestPeer) requestWithOffset(t *testing.T, ctx context.Context, method, contentType string,
+	objectID string, offset *int64, body []byte) *http.Response {
 	t.Helper()
 	request, err := http.NewRequestWithContext(ctx, method, peer.endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -50,6 +57,9 @@ func (peer *relayAttachmentHTTPTestPeer) request(t *testing.T, ctx context.Conte
 	}
 	if objectID != "" {
 		request.Header.Set("PawTalk-Attachment-Id", objectID)
+	}
+	if offset != nil {
+		request.Header.Set("PawTalk-Attachment-Offset", strconv.FormatInt(*offset, 10))
 	}
 	if err := request.Write(peer.connection); err != nil {
 		t.Fatal(err)
@@ -238,6 +248,118 @@ func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *
 		t.Fatal("mailbox did not return the expected credential and attachment capability")
 	}
 	peer.credential = finished.Credential
+	peer.canResume = headers.Get("PawTalk-Attachment-Resume") == "1"
+}
+
+func TestRelayAttachmentHTTPResumesFromCommittedUploadPrefix(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	fixture := newManagedAttachmentTestFixture(t, ctx)
+	fixture.gate.runtime.discardCredential(fixture.senderToken)
+	fixture.gate.runtime.discardCredential(fixture.readerToken)
+	permission := fixture.permission
+	data := bytes.Repeat([]byte{0x9f, 0x7e, 0x33, 0x08}, 32*1024+13)
+	size := int64(len(data))
+	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: size, MaxReservedBytes: size, MaxReservations: 1,
+		MaxRetainedReservations: 4, MaxSenderReservedBytes: size, MaxSenderReservations: 1, MaxSenderRetained: 4, MaxTTL: time.Minute}
+	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	attachments, err := newRelayAttachmentMailbox(fixture.gate, lease, authorizeStoredRelayDirectRoute, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox := relayDeviceMailbox{gate: fixture.gate, broker: &relayDeviceMailboxTestBroker{}, authorize: authorizeStoredRelayDirectRoute,
+		maxTTL: time.Minute, limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 4},
+		attachments: attachments}
+	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+	senderKey, recipientKey := newTestMemberSigner(71).device, newTestMemberSigner(72).device
+	openSender := func() *relayAttachmentHTTPTestPeer {
+		t.Helper()
+		peer := dial(ctx)
+		signInRelayAttachmentHTTPTestPeer(t, ctx, peer, fixture, permission.SenderID, permission.SenderDeviceID,
+			relayDirectSend, senderKey, "1")
+		if !peer.canResume {
+			t.Fatal("authenticated sender did not receive resume capability")
+		}
+		return peer
+	}
+	sender := openSender()
+	envelopeID := strings.Repeat("4", 64)
+	digest := sha256.Sum256(data)
+	expiry := fixture.now.Add(30 * time.Second).UnixMilli()
+	var reserved relayAttachmentHTTPReply
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, map[string]any{
+		"op": "reserveAttachment", "requestId": strings.Repeat("6", 64), "recipientId": permission.RecipientID,
+		"recipientDeviceId": permission.RecipientDeviceID, "envelopeId": envelopeID, "expiresAtMs": expiry,
+		"ciphertextBytes": size, "digest": hex.EncodeToString(digest[:]),
+	}), http.StatusOK, &reserved)
+	if reserved.State != "reserved" || !validHexID(reserved.ObjectID, 64) {
+		t.Fatalf("wrong reservation: %+v", reserved)
+	}
+	control := func(peer *relayAttachmentHTTPTestPeer, op string, status int, out any) {
+		t.Helper()
+		readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{"op": op, "objectId": reserved.ObjectID}), status, out)
+	}
+	expect := func(reply relayAttachmentUploadHTTPReply, state string, offset int64) {
+		t.Helper()
+		if reply.ObjectID != reserved.ObjectID || reply.State != state || reply.Offset != offset {
+			t.Fatalf("wrong upload progress: %+v, expected %s at %d", reply, state, offset)
+		}
+	}
+	const first = int64(64 * 1024)
+	start := int64(0)
+	var progress relayAttachmentUploadHTTPReply
+	readRelayAttachmentHTTPTestResponse(t, sender.requestWithOffset(t, ctx, http.MethodPatch, "application/octet-stream",
+		reserved.ObjectID, &start, data[:first]), http.StatusOK, &progress)
+	expect(progress, "reserved", first)
+	control(sender, "finishAttachmentUpload", http.StatusForbidden, nil)
+
+	// Interrupt a real patch after the handler accepted its headers and read
+	// part of the body. Its partial tail must not advance the durable cursor.
+	if _, err := fmt.Fprintf(sender.connection, "PATCH %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"+
+		"Content-Type: application/octet-stream\r\nContent-Length: %d\r\nExpect: 100-continue\r\n"+
+		"PawTalk-Attachment-Id: %s\r\nPawTalk-Attachment-Offset: %d\r\n\r\n",
+		relayMailboxHTTPPath, sender.credential, size-first, reserved.ObjectID, first); err != nil {
+		t.Fatal(err)
+	}
+	continued, err := http.ReadResponse(sender.reader, &http.Request{Method: http.MethodPatch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readRelayAttachmentHTTPTestResponse(t, continued, http.StatusContinue, nil)
+	if _, err := sender.connection.Write(data[first : first+37]); err != nil {
+		t.Fatal(err)
+	}
+	_ = sender.connection.Close()
+
+	sender = openSender()
+	control(sender, "attachmentUploadOffset", http.StatusOK, &progress)
+	expect(progress, "reserved", first)
+	committed := first
+	readRelayAttachmentHTTPTestResponse(t, sender.requestWithOffset(t, ctx, http.MethodPatch, "application/octet-stream",
+		reserved.ObjectID, &committed, data[first:]), http.StatusOK, &progress)
+	expect(progress, "reserved", size)
+	submit := map[string]any{"op": "submitWithAttachments", "recipientId": permission.RecipientID,
+		"recipientDeviceId": permission.RecipientDeviceID, "envelopeId": envelopeID, "expiresAtMs": expiry,
+		"ciphertext": base64.StdEncoding.EncodeToString([]byte("opaque ciphertext manifest")), "attachmentIds": []string{reserved.ObjectID}}
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, submit), http.StatusForbidden, nil)
+	control(sender, "finishAttachmentUpload", http.StatusOK, &progress)
+	expect(progress, "published", size)
+	control(sender, "finishAttachmentUpload", http.StatusOK, &progress)
+	expect(progress, "published", size)
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, submit), http.StatusOK, nil)
+
+	recipient := dial(ctx)
+	signInRelayAttachmentHTTPTestPeer(t, ctx, recipient, fixture, permission.RecipientID, permission.RecipientDeviceID,
+		relayDirectReceive, recipientKey, "1")
+	control(recipient, "attachmentUploadOffset", http.StatusForbidden, nil)
+	response := recipient.post(t, ctx, map[string]any{"op": "fetchAttachment", "senderId": permission.SenderID,
+		"senderDeviceId": permission.SenderDeviceID, "envelopeId": envelopeID, "objectId": reserved.ObjectID, "offset": 0})
+	defer response.Body.Close()
+	checkRelayAttachmentHTTPTestDownload(t, response, 0, size)
+	downloaded, err := io.ReadAll(response.Body)
+	if err != nil || !bytes.Equal(downloaded, data) {
+		t.Fatalf("resumed upload did not publish the exact ciphertext: %d bytes, %v", len(downloaded), err)
+	}
 }
 
 func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {

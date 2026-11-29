@@ -144,6 +144,34 @@ func TestRelayAttachmentFilesPublishRetryCleanupAndRetirement(t *testing.T) {
 	}
 }
 
+func TestRelayAttachmentFilesResumePublicationAdoptsEarlierLink(t *testing.T) {
+	ctx := t.Context()
+	scope, _ := relayPayloadTestScopes()
+	root := t.TempDir()
+	lease, directory := openManagedAttachmentTestLease(t, root, scope)
+	data := []byte{0xf0, 0xa2, 0x24, 0x00}
+	reservation := relayAttachmentReservation{scope: scope, id: sha256.Sum256([]byte("interrupted publication")),
+		size: int64(len(data)), digest: sha256.Sum256(data)}
+	if err := lease.(relayAttachmentResumableStore).writeRelayAttachmentChunk(ctx, reservation, 0, reservation.size, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	name := hex.EncodeToString(reservation.id[:])
+	final, staging := filepath.Join(directory, name), filepath.Join(directory, "part-"+name)
+	// The first publisher linked the file but did not complete cleanup.
+	if err := os.Link(staging, final); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.close(); err != nil {
+		t.Fatal(err)
+	}
+	lease, _ = openManagedAttachmentTestLease(t, root, scope)
+	if err := lease.(relayAttachmentResumableStore).publishRelayAttachmentStage(ctx, reservation); err != nil {
+		t.Fatalf("resume did not adopt the earlier link: %v", err)
+	}
+	expectNoRelayPayloadTestPath(t, staging)
+	expectRelayPayloadTestFile(t, final, string(data))
+}
+
 func TestRelayAttachmentFilesUsePinnedDirectoryAndRefuseSymlinks(t *testing.T) {
 	ctx := context.Background()
 	data := t.TempDir()

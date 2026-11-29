@@ -126,6 +126,62 @@ func (lease *windowsRelayAttachmentLease) writeRelayAttachment(ctx context.Conte
 	})
 }
 
+// A successful chunk is durable in the pinned staging directory. Only then
+// may the caller advance the ledger's committed prefix.
+func (lease *windowsRelayAttachmentLease) writeRelayAttachmentChunk(ctx context.Context, reservation relayAttachmentReservation,
+	offset, length int64, source io.Reader) error {
+	if !validRelayAttachmentChunk(reservation, offset, length, source) {
+		return errRelayAttachmentCiphertext
+	}
+	return lease.withRelayAttachment(ctx, reservation, func(directory windows.Handle, name string) error {
+		if err := requireWindowsRelayAttachmentAbsent(directory, name); err != nil {
+			return err
+		}
+		disposition := uint32(windows.FILE_OPEN)
+		if offset == 0 {
+			disposition = windows.FILE_OPEN_IF
+		}
+		stage, err := openWindowsRelayAttachmentFile(directory, "part-"+name, windows.GENERIC_WRITE, disposition)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(appendRelayAttachmentChunk(ctx, stage, offset, length, source), stage.Close()); err != nil {
+			return err
+		}
+		return windows.FlushFileBuffers(directory)
+	})
+}
+
+// The caller has committed the full prefix. Only a verified object may be
+// renamed under the final name, and an interrupted publication is retryable.
+func (lease *windowsRelayAttachmentLease) publishRelayAttachmentStage(ctx context.Context, reservation relayAttachmentReservation) error {
+	return lease.withRelayAttachment(ctx, reservation, func(directory windows.Handle, name string) error {
+		staging := "part-" + name
+		file, err := openWindowsRelayAttachmentFile(directory, name, windows.GENERIC_READ, windows.FILE_OPEN)
+		if errors.Is(err, os.ErrNotExist) {
+			stage, err := openWindowsRelayAttachmentFile(directory, staging, windows.GENERIC_READ|windows.DELETE, windows.FILE_OPEN)
+			if err != nil {
+				return err
+			}
+			err = verifyRelayAttachment(ctx, stage, reservation)
+			if err == nil {
+				err = renameWindowsRelayAttachment(ctx, directory, name, stage)
+			}
+			if err := errors.Join(err, stage.Close()); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if err := errors.Join(verifyRelayAttachment(ctx, file, reservation), file.Close()); err != nil {
+			return err
+		}
+		if err := removeWindowsRelayAttachmentFile(directory, staging); err != nil {
+			return err
+		}
+		return windows.FlushFileBuffers(directory)
+	})
+}
+
 func (lease *windowsRelayAttachmentLease) readRelayAttachment(ctx context.Context, reservation relayAttachmentReservation, consume func(io.Reader) error) error {
 	if consume == nil {
 		return errWindowsRelayAttachmentUnavailable
@@ -211,6 +267,10 @@ func publishWindowsRelayAttachment(ctx context.Context, directory windows.Handle
 	if err := file.Sync(); err != nil {
 		return err
 	}
+	return renameWindowsRelayAttachment(ctx, directory, name, file)
+}
+
+func renameWindowsRelayAttachment(ctx context.Context, directory windows.Handle, name string, file *os.File) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

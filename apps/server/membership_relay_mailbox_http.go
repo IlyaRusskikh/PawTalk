@@ -124,6 +124,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"requestId", "recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertextBytes", "digest"}
 	case "fetchAttachment":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "objectId", "offset"}
+	case "attachmentUploadOffset", "finishAttachmentUpload":
+		expected = []string{"objectId"}
 	case "issueFriendCode", "revokeFriendCode":
 		expected = []string{"codeId"}
 	case "submitFriend":
@@ -201,7 +203,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method == http.MethodPut {
+	if r.Method == http.MethodPut || r.Method == http.MethodPatch {
 		handler.serveAttachmentUploadHTTP(w, r)
 		return
 	}
@@ -261,14 +263,20 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.attachmentHTTPReady() {
 			w.Header().Set("PawTalk-Attachments", "1")
+			if handler.attachmentResumeHTTPReady() {
+				w.Header().Set("PawTalk-Attachment-Resume", "1")
+			}
 		}
 		return writeRelayMailboxHTTP(w, http.StatusOK, value)
 	}
 	if parseErr == nil && bindErr == nil {
 		var err error
-		if request.op == "fetchAttachment" {
+		switch request.op {
+		case "fetchAttachment":
 			err = handler.serveAttachmentDownloadHTTP(w, r, controller, request, binding, &written)
-		} else {
+		case "attachmentUploadOffset", "finishAttachmentUpload":
+			err = handler.serveAttachmentUploadStatusHTTP(w, r, ctx, controller, request, binding, &written)
+		default:
 			err = handler.handle(ctx, controller, request, headers, binding, reply)
 		}
 		if err == nil {

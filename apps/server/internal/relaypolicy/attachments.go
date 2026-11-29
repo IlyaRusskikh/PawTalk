@@ -214,11 +214,6 @@ func ExpiredAttachments(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, 
 	return candidates, rows.Err()
 }
 
-func AuthorizeAttachment(ctx context.Context, tx *sql.Tx, now time.Time, expected AttachmentReservation) error {
-	_, err := currentLiveAttachment(ctx, tx, now, expected)
-	return err
-}
-
 // PublishAttachment makes only verified durable bytes visible. The caller
 // rechecks the exact current route, session and roster in this writer.
 func PublishAttachment(ctx context.Context, tx *sql.Tx, now time.Time, expected AttachmentReservation) (AttachmentReservation, error) {

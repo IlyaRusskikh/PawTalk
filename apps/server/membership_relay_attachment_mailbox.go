@@ -18,6 +18,19 @@ type relayAttachmentStore interface {
 	removeRelayAttachment(context.Context, relayAttachmentReservation) error
 }
 
+type relayAttachmentResumableStore interface {
+	writeRelayAttachmentChunk(context.Context, relayAttachmentReservation, int64, int64, io.Reader) error
+	publishRelayAttachmentStage(context.Context, relayAttachmentReservation) error
+}
+
+type relayAttachmentUploadState struct {
+	record   relaypolicy.AttachmentReservation
+	offset   int64
+	deadline time.Time
+}
+
+type relayAttachmentUploadReader func(context.Context, func(io.Reader) error) error
+
 // One owner is shared by the attachment runtime of a single managed generation.
 // Transfer callers enforce the supplied context on the underlying socket.
 type relayAttachmentMailbox struct {
@@ -121,19 +134,57 @@ func (mailbox *relayAttachmentMailbox) reserve(ctx context.Context, binding [32]
 	return record, nil
 }
 
-func (mailbox *relayAttachmentMailbox) verifyUpload(ctx context.Context, tx *sql.Tx, session relayResolvedSession,
-	record relaypolicy.AttachmentReservation, now time.Time) (time.Time, error) {
+func (mailbox *relayAttachmentMailbox) readUploadState(ctx context.Context, tx *sql.Tx, binding [32]byte,
+	credential string, id [32]byte) (relayAttachmentUploadState, error) {
+	session, err := mailbox.gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectSend)
+	if err != nil {
+		return relayAttachmentUploadState{}, err
+	}
+	record, err := relaypolicy.LoadAttachment(ctx, tx, mailbox.gate.authority.scope, id)
+	if err != nil {
+		return relayAttachmentUploadState{}, err
+	}
+	now := mailbox.gate.clock()
 	request := record.Request
 	route, err := mailbox.senderRoute(ctx, tx, session, request.Address, now)
 	if err != nil || route.SenderGrantID != request.SenderGrantID || route.RecipientGrantID != request.RecipientGrantID ||
 		route.Revision != request.RouteRevision {
-		return time.Time{}, errRelayDirectRouteDenied
+		return relayAttachmentUploadState{}, errRelayDirectRouteDenied
 	}
-	if err := relaypolicy.AuthorizeAttachment(ctx, tx, now, record); err != nil {
-		return time.Time{}, err
+	offset, err := relaypolicy.AttachmentUploadOffset(ctx, tx, now, record)
+	if err != nil {
+		return relayAttachmentUploadState{}, err
 	}
 	deadline := earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), route.ExpiresAt)
-	return earlierRelayDeadline(deadline, request.ExpiresAt), nil
+	return relayAttachmentUploadState{record: record, offset: offset, deadline: earlierRelayDeadline(deadline, request.ExpiresAt)}, nil
+}
+
+func (mailbox *relayAttachmentMailbox) uploadState(ctx context.Context, binding [32]byte, credential string,
+	id [32]byte) (relayAttachmentUploadState, error) {
+	var state relayAttachmentUploadState
+	err := mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		state, err = mailbox.readUploadState(ctx, tx, binding, credential, id)
+		return err
+	})
+	return state, err
+}
+
+func (mailbox *relayAttachmentMailbox) publishUpload(ctx context.Context, binding [32]byte, credential string,
+	expected relayAttachmentUploadState) (relaypolicy.AttachmentReservation, error) {
+	var published relaypolicy.AttachmentReservation
+	err := mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		current, err := mailbox.readUploadState(ctx, tx, binding, credential, expected.record.ID)
+		if err != nil {
+			return err
+		}
+		if current.record != expected.record || current.offset != expected.offset {
+			return relaypolicy.ErrAttachmentConflict
+		}
+		published, err = relaypolicy.PublishAttachment(ctx, tx, mailbox.gate.clock(), current.record)
+		return err
+	})
+	return published, err
 }
 
 func relayAttachmentFileFromRecord(record relaypolicy.AttachmentReservation) relayAttachmentReservation {
@@ -146,52 +197,32 @@ func relayAttachmentFileFromRecord(record relaypolicy.AttachmentReservation) rel
 // fresh authority check commits publication. Failed finalization retains the
 // charge. An exact retry can reconcile a file the earlier attempt left behind.
 func (mailbox *relayAttachmentMailbox) upload(ctx context.Context, binding [32]byte, credential string,
-	id [32]byte, length int64,
-	read func(context.Context, func(io.Reader) error) error) (relaypolicy.AttachmentReservation, error) {
+	id [32]byte, length int64, read relayAttachmentUploadReader) (relaypolicy.AttachmentReservation, error) {
 	if length <= 0 || read == nil {
 		return relaypolicy.AttachmentReservation{}, relaypolicy.ErrAttachmentUnavailable
 	}
 	var result relaypolicy.AttachmentReservation
 	err := mailbox.withObject(ctx, id, func() error {
-		var record relaypolicy.AttachmentReservation
-		var deadline time.Time
-		if err := mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			session, err := mailbox.gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectSend)
-			if err != nil {
-				return err
-			}
-			record, err = relaypolicy.LoadAttachment(ctx, tx, mailbox.gate.authority.scope, id)
-			if err != nil {
-				return err
-			}
-			if record.Request.CiphertextBytes != length {
-				return relaypolicy.ErrAttachmentUnavailable
-			}
-			deadline, err = mailbox.verifyUpload(ctx, tx, session, record, mailbox.gate.clock())
-			return err
-		}); err != nil {
-			return err
-		}
-		transfer, cancel := context.WithTimeout(ctx, deadline.Sub(mailbox.gate.clock()))
-		err := read(transfer, func(ciphertext io.Reader) error {
-			return mailbox.files.writeRelayAttachment(transfer, relayAttachmentFileFromRecord(record), ciphertext)
-		})
-		cancel()
+		state, err := mailbox.uploadState(ctx, binding, credential, id)
 		if err != nil {
 			return err
 		}
-		return mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			session, err := mailbox.gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectSend)
-			if err != nil {
-				return err
-			}
-			now := mailbox.gate.clock()
-			if _, err := mailbox.verifyUpload(ctx, tx, session, record, now); err != nil {
-				return err
-			}
-			result, err = relaypolicy.PublishAttachment(ctx, tx, now, record)
-			return err
+		if state.record.Request.CiphertextBytes != length {
+			return relaypolicy.ErrAttachmentUnavailable
+		}
+		if state.record.State == relaypolicy.AttachmentReserved && state.offset != 0 {
+			return relaypolicy.ErrAttachmentConflict
+		}
+		transfer, cancel := context.WithTimeout(ctx, state.deadline.Sub(mailbox.gate.clock()))
+		defer cancel()
+		err = read(transfer, func(ciphertext io.Reader) error {
+			return mailbox.files.writeRelayAttachment(transfer, relayAttachmentFileFromRecord(state.record), ciphertext)
 		})
+		if err != nil {
+			return err
+		}
+		result, err = mailbox.publishUpload(ctx, binding, credential, state)
+		return err
 	})
 	if err != nil {
 		return relaypolicy.AttachmentReservation{}, err
@@ -230,9 +261,8 @@ func (mailbox *relayAttachmentMailbox) reconcile(ctx context.Context, after rela
 	return after, reconciled, errors.Join(failures...)
 }
 
-// Only expired objects can be retired by this private maintenance entry.
-// No broker references exist yet. A future binding must exclude outstanding
-// references before terminalizing the row in the same writer.
+// Only expired objects can be retired. An attached envelope's expiry cannot
+// extend past the object expiry, so no live reference remains at this point.
 func (mailbox *relayAttachmentMailbox) expire(ctx context.Context, id [32]byte) error {
 	return mailbox.withObject(ctx, id, func() error {
 		var record relaypolicy.AttachmentReservation

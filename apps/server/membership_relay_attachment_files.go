@@ -29,9 +29,19 @@ func verifyRelayAttachment(ctx context.Context, file *os.File, reservation relay
 
 func checkRelayAttachmentBytes(ctx context.Context, reservation relayAttachmentReservation, source io.Reader, target io.Writer) error {
 	digest := sha256.New()
+	if err := copyExactRelayAttachmentBytes(ctx, reservation.size, source, io.MultiWriter(target, digest)); err != nil {
+		return err
+	}
+	if [sha256.Size]byte(digest.Sum(nil)) != reservation.digest {
+		return errRelayAttachmentCiphertext
+	}
+	return ctx.Err()
+}
+
+func copyExactRelayAttachmentBytes(ctx context.Context, length int64, source io.Reader, target io.Writer) error {
 	scratch := make([]byte, 32*1024)
 	reader := relayAttachmentReader{ctx: ctx, source: source}
-	read, err := io.CopyBuffer(io.MultiWriter(target, digest), io.LimitReader(reader, reservation.size), scratch)
+	read, err := io.CopyBuffer(target, io.LimitReader(reader, length), scratch)
 	if err != nil {
 		return err
 	}
@@ -40,10 +50,39 @@ func checkRelayAttachmentBytes(ctx context.Context, reservation relayAttachmentR
 	if n == 0 && err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
-	if read != reservation.size || n != 0 || [sha256.Size]byte(digest.Sum(nil)) != reservation.digest {
+	if read != length || n != 0 {
 		return errRelayAttachmentCiphertext
 	}
 	return ctx.Err()
+}
+
+func validRelayAttachmentChunk(reservation relayAttachmentReservation, offset, length int64, source io.Reader) bool {
+	return source != nil && offset >= 0 && offset < reservation.size && length > 0 && length <= reservation.size-offset
+}
+
+// The ledger owns offset. Extra bytes can be left by an earlier write whose
+// commit was interrupted. A smaller file cannot be repaired by inventing bytes
+// for the already committed prefix.
+func appendRelayAttachmentChunk(ctx context.Context, stage *os.File, offset, length int64, source io.Reader) error {
+	info, err := stage.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() < offset {
+		return errRelayAttachmentCiphertext
+	}
+	if info.Size() > offset {
+		if err := stage.Truncate(offset); err != nil {
+			return err
+		}
+	}
+	if _, err := stage.Seek(offset, io.SeekStart); err != nil {
+		return err
+	}
+	if err := copyExactRelayAttachmentBytes(ctx, length, source, stage); err != nil {
+		return err
+	}
+	return stage.Sync()
 }
 
 type relayAttachmentReader struct {

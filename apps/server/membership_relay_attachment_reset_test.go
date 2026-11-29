@@ -12,12 +12,17 @@ import (
 )
 
 func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
-	for _, scenario := range []string{"current", "pre-attachments", "pre-references", "foreign", "foreign-reference"} {
+	for _, scenario := range []string{"current", "pre-attachments", "pre-references", "pre-progress", "foreign", "foreign-reference", "foreign-progress"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 			community := bootstrapTestServer(t, fixture.store, newTestMemberSigner(1))
 			genesis := testRelayAuthorityGenesis(t, fixture.relaySessionTestFixture, fixture.previous)
+			if scenario == "pre-attachments" || scenario == "pre-references" || scenario == "pre-progress" {
+				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main."+relaypolicy.AttachmentUploadTable); err != nil {
+					t.Fatal(err)
+				}
+			}
 			switch scenario {
 			case "pre-attachments":
 				if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main."+relaypolicy.DeviceAttachmentTable); err != nil {
@@ -57,6 +62,14 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 					if err != nil {
 						return err
 					}
+					if scenario == "foreign-progress" {
+						return relaypolicy.AdvanceAttachmentUpload(ctx, tx, fixture.now, object, 0, 2)
+					}
+					if scenario == "current" {
+						if err := relaypolicy.AdvanceAttachmentUpload(ctx, tx, fixture.now, object, 0, object.Request.CiphertextBytes); err != nil {
+							return err
+						}
+					}
 					if _, err := relaypolicy.PublishAttachment(ctx, tx, fixture.now, object); err != nil {
 						return err
 					}
@@ -88,20 +101,24 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "foreign-reference" {
+			if scenario == "foreign-reference" || scenario == "foreign-progress" {
 				tx := fixture.tx(t)
 				defer tx.Rollback()
-				// A restore must reject foreign manifests independently of the
-				// schema's reference to a mailbox row in the same generation.
+				// A restore must reject foreign child records independently
+				// of each table's reference to an object in the same generation.
+				table := relaypolicy.DeviceAttachmentTable
+				if scenario == "foreign-progress" {
+					table = relaypolicy.AttachmentUploadTable
+				}
 				if _, err := tx.ExecContext(ctx, "PRAGMA defer_foreign_keys=ON"); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := tx.ExecContext(ctx, "UPDATE main."+relaypolicy.DeviceAttachmentTable+" SET generation_id = ?",
+				if _, err := tx.ExecContext(ctx, "UPDATE main."+table+" SET generation_id = ?",
 					fixture.successor.scope.GenerationID); err != nil {
 					t.Fatal(err)
 				}
 				if err := clearPreviousRelayState(ctx, tx, fixture.previous.scope); !errors.Is(err, errRelayServerAuthorityMismatch) {
-					t.Fatalf("reset accepted foreign attachment references: %v", err)
+					t.Fatalf("reset accepted foreign %s records: %v", table, err)
 				}
 				return
 			}
@@ -109,7 +126,7 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			var rows int
-			for _, table := range []string{relaypolicy.AttachmentTable, relaypolicy.DeviceAttachmentTable} {
+			for _, table := range []string{relaypolicy.AttachmentTable, relaypolicy.AttachmentUploadTable, relaypolicy.DeviceAttachmentTable} {
 				if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM main."+table).Scan(&rows); err != nil || rows != 0 {
 					t.Fatalf("reset retained %s metadata: %d, %v", table, rows, err)
 				}

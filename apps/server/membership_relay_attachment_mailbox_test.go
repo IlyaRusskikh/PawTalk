@@ -414,3 +414,62 @@ func TestManagedRelayAttachmentDownloadsOnlyPublishedMessageReference(t *testing
 		t.Fatalf("expired envelope kept obsolete state: envelopes=%d references=%d, %v", envelopes, references, err)
 	}
 }
+
+func TestManagedRelayAttachmentChunkNeedsFreshAuthorityToAdvance(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fixture := newManagedAttachmentTestFixture(t, ctx)
+	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	expected := []byte("complete synthetic ciphertext")
+	size := int64(len(expected))
+	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: size, MaxReservedBytes: size, MaxReservations: 1,
+		MaxRetainedReservations: 2, MaxSenderReservedBytes: size, MaxSenderReservations: 1, MaxSenderRetained: 2, MaxTTL: time.Minute}
+	mailbox, err := newRelayAttachmentMailbox(fixture.gate, lease, authorizeStoredRelayDirectRoute, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := mailbox.reserve(ctx, fixture.binding, fixture.senderToken, relayAttachmentSubmission{
+		RequestID: [32]byte{1}, RecipientID: fixture.permission.RecipientID, RecipientDeviceID: fixture.permission.RecipientDeviceID,
+		EnvelopeID: strings.Repeat("b", 64), ExpiresAt: fixture.now.Add(time.Minute),
+		CiphertextBytes: size, CiphertextDigest: sha256.Sum256(expected),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badTail := []byte("discard me")
+	lostAuthority := func(_ context.Context, consume func(io.Reader) error) error {
+		if err := consume(bytes.NewReader(badTail)); err != nil {
+			return err
+		}
+		fixture.hostAvailable = false
+		return nil
+	}
+	if _, err := mailbox.uploadChunk(ctx, fixture.binding, fixture.senderToken, record.ID, 0, int64(len(badTail)), lostAuthority); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("write advanced after host withdrawal: %v", err)
+	}
+	fixture.hostAvailable = true
+	state, err := mailbox.uploadState(ctx, fixture.binding, fixture.senderToken, record.ID)
+	if err != nil || state.offset != 0 || state.record.State != relaypolicy.AttachmentReserved {
+		t.Fatalf("uncommitted file bytes advanced progress: %+v, %v", state, err)
+	}
+	const first = int64(7)
+	if state, err := mailbox.uploadChunk(ctx, fixture.binding, fixture.senderToken, record.ID, 0, first, attachmentTestBody(bytes.NewReader(expected[:first]))); err != nil || state.offset != first {
+		t.Fatalf("retry from committed offset: %+v, %v", state, err)
+	}
+	mustNotRead := func(context.Context, func(io.Reader) error) error {
+		t.Fatal("unauthorized body reached the attachment store")
+		return nil
+	}
+	if _, err := mailbox.uploadChunk(ctx, fixture.binding, fixture.senderToken, record.ID, 0, first, mustNotRead); !errors.Is(err, relaypolicy.ErrAttachmentConflict) {
+		t.Fatalf("stale chunk offset accepted: %v", err)
+	}
+	if _, err := mailbox.upload(ctx, fixture.binding, fixture.senderToken, record.ID, size, mustNotRead); !errors.Is(err, relaypolicy.ErrAttachmentConflict) {
+		t.Fatalf("whole upload replaced a committed prefix: %v", err)
+	}
+	if state, err := mailbox.uploadChunk(ctx, fixture.binding, fixture.senderToken, record.ID, first, size-first, attachmentTestBody(bytes.NewReader(expected[first:]))); err != nil || state.offset != size {
+		t.Fatalf("complete staged prefix: %+v, %v", state, err)
+	}
+	if state, err := mailbox.finishUpload(ctx, fixture.binding, fixture.senderToken, record.ID); err != nil || state.record.State != relaypolicy.AttachmentPublished {
+		t.Fatalf("qualified finalize: %+v, %v", state, err)
+	}
+}

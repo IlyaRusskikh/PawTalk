@@ -306,6 +306,16 @@ CREATE TABLE IF NOT EXISTS relay_attachments (
 CREATE INDEX IF NOT EXISTS relay_attachments_expiry ON relay_attachments
     (relay_id, generation_id, expires_at_ms, object_id) WHERE state != 4;
 
+CREATE TABLE IF NOT EXISTS relay_attachment_upload_progress (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    object_id BLOB NOT NULL CHECK (length(object_id) = 32),
+    committed_bytes INTEGER NOT NULL CHECK (committed_bytes > 0),
+    PRIMARY KEY (relay_id, generation_id, object_id),
+    FOREIGN KEY (relay_id, generation_id, object_id)
+        REFERENCES relay_attachments(relay_id, generation_id, object_id) ON DELETE CASCADE
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox_attachments (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

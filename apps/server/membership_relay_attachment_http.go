@@ -21,8 +21,21 @@ type relayAttachmentHTTPReply struct {
 	State    string `json:"state"`
 }
 
+type relayAttachmentUploadHTTPReply struct {
+	relayAttachmentHTTPReply
+	Offset int64 `json:"offset"`
+}
+
 func (handler *relayMailboxHTTPHandler) attachmentHTTPReady() bool {
 	return handler.transferSlots != nil && handler.mailbox.attachmentStorageReady()
+}
+
+func (handler *relayMailboxHTTPHandler) attachmentResumeHTTPReady() bool {
+	if !handler.attachmentHTTPReady() {
+		return false
+	}
+	_, ok := handler.mailbox.attachments.files.(relayAttachmentResumableStore)
+	return ok
 }
 
 func (handler *relayMailboxHTTPHandler) acquireAttachmentTransfer() (func(), bool) {
@@ -45,6 +58,11 @@ func attachmentHTTPReply(record relaypolicy.AttachmentReservation) (relayAttachm
 		return relayAttachmentHTTPReply{}, relaypolicy.ErrAttachmentUnavailable
 	}
 	return relayAttachmentHTTPReply{ObjectID: hex.EncodeToString(record.ID[:]), State: status}, nil
+}
+
+func attachmentUploadHTTPReply(state relayAttachmentUploadState) (relayAttachmentUploadHTTPReply, error) {
+	record, err := attachmentHTTPReply(state.record)
+	return relayAttachmentUploadHTTPReply{relayAttachmentHTTPReply: record, Offset: state.offset}, err
 }
 
 func decodeRelayAttachmentHex(value string) ([32]byte, bool) {
@@ -119,10 +137,28 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 		}
 	}
 	kinds, ids := r.Header.Values("Content-Type"), r.Header.Values("PawTalk-Attachment-Id")
+	chunk := r.Method == http.MethodPatch
+	offsets := r.Header.Values("PawTalk-Attachment-Offset")
 	if !relayMailboxTLSRequest(r) || !handler.attachmentHTTPReady() ||
 		len(kinds) != 1 || kinds[0] != "application/octet-stream" || len(ids) != 1 ||
 		len(r.TransferEncoding) != 0 || len(r.Header.Values("Content-Encoding")) != 0 || r.ContentLength <= 0 ||
 		r.ContentLength > min(handler.mailbox.attachments.limits.MaxAttachmentBytes, relayHostSafeInteger) {
+		deny(http.StatusForbidden, "denied")
+		return
+	}
+	var offset int64
+	if chunk {
+		if len(offsets) != 1 || !handler.attachmentResumeHTTPReady() || r.ContentLength > relayAttachmentUploadBlock {
+			deny(http.StatusForbidden, "denied")
+			return
+		}
+		var err error
+		offset, err = strconv.ParseInt(offsets[0], 10, 64)
+		if err != nil || offset < 0 || offset > relayHostSafeInteger || strconv.FormatInt(offset, 10) != offsets[0] {
+			deny(http.StatusForbidden, "denied")
+			return
+		}
+	} else if len(offsets) != 0 {
 		deny(http.StatusForbidden, "denied")
 		return
 	}
@@ -147,12 +183,23 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 	}
 	defer release()
 	body := &io.LimitedReader{R: r.Body, N: r.ContentLength}
-	record, err := handler.mailbox.attachments.upload(ctx, binding, credential, id, r.ContentLength,
-		func(transfer context.Context, consume func(io.Reader) error) error {
-			return readRelayAttachmentBody(transfer, controller, body, consume)
-		})
-	wire, replyErr := attachmentHTTPReply(record)
-	if err != nil || replyErr != nil {
+	read := func(transfer context.Context, consume func(io.Reader) error) error {
+		return readRelayAttachmentBody(transfer, controller, body, consume)
+	}
+	var wire any
+	var err error
+	if chunk {
+		var state relayAttachmentUploadState
+		if state, err = handler.mailbox.attachments.uploadChunk(ctx, binding, credential, id, offset, r.ContentLength, read); err == nil {
+			wire, err = attachmentUploadHTTPReply(state)
+		}
+	} else {
+		var record relaypolicy.AttachmentReservation
+		if record, err = handler.mailbox.attachments.upload(ctx, binding, credential, id, r.ContentLength, read); err == nil {
+			wire, err = attachmentHTTPReply(record)
+		}
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			panic(http.ErrAbortHandler)
 		}
@@ -166,6 +213,46 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 	if err := writeRelayMailboxHTTP(w, http.StatusOK, wire); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (handler *relayMailboxHTTPHandler) serveAttachmentUploadStatusHTTP(w http.ResponseWriter, r *http.Request,
+	ctx context.Context, controller *http.ResponseController, request relayMailboxHTTPRequest, binding [32]byte, written *bool) error {
+	id, valid := decodeRelayAttachmentHex(request.objectID)
+	credential, err := relayMailboxBearer(r.Header.Values("Authorization"))
+	if err != nil || !valid || id == [32]byte{} || !handler.attachmentResumeHTTPReady() {
+		return relaypolicy.ErrAttachmentUnavailable
+	}
+	var state relayAttachmentUploadState
+	if request.op == "finishAttachmentUpload" {
+		release, available := handler.acquireAttachmentTransfer()
+		if !available {
+			*written = true
+			return writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		}
+		defer release()
+		transfer, cancel := context.WithTimeout(r.Context(), relayAttachmentHTTPTimeout)
+		defer cancel()
+		deadline, _ := transfer.Deadline()
+		if err := controller.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+		ctx = transfer
+		state, err = handler.mailbox.attachments.finishUpload(ctx, binding, credential, id)
+	} else {
+		state, err = handler.mailbox.attachments.uploadState(ctx, binding, credential, id)
+	}
+	if err != nil {
+		return err
+	}
+	wire, err := attachmentUploadHTTPReply(state)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	*written = true
+	return writeRelayMailboxHTTP(w, http.StatusOK, wire)
 }
 
 func readRelayAttachmentBody(transfer context.Context, controller *http.ResponseController,

@@ -64,6 +64,76 @@ func (lease *relayPayloadLease) writeRelayAttachment(ctx context.Context, reserv
 	})
 }
 
+// A successful chunk is durable in the pinned staging directory. Only then
+// may the caller advance the ledger's committed prefix.
+func (lease *relayPayloadLease) writeRelayAttachmentChunk(ctx context.Context, reservation relayAttachmentReservation,
+	offset, length int64, source io.Reader) error {
+	if !validRelayAttachmentChunk(reservation, offset, length, source) {
+		return errRelayAttachmentCiphertext
+	}
+	return lease.withRelayAttachment(ctx, reservation, func(directory *os.File, name string) error {
+		fd := int(directory.Fd())
+		var status unix.Stat_t
+		err := unix.Fstatat(fd, name, &status, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			return errRelayPayloadUnavailable
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		flags := unix.O_RDWR
+		if offset == 0 {
+			flags |= unix.O_CREAT
+		}
+		stage, err := openRelayAttachmentStage(fd, "part-"+name, flags)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(appendRelayAttachmentChunk(ctx, stage, offset, length, source), stage.Close()); err != nil {
+			return err
+		}
+		return directory.Sync()
+	})
+}
+
+// The caller has committed the full prefix. Only a verified object may be
+// linked under the final name, and an interrupted publication is retryable.
+func (lease *relayPayloadLease) publishRelayAttachmentStage(ctx context.Context, reservation relayAttachmentReservation) error {
+	return lease.withRelayAttachment(ctx, reservation, func(directory *os.File, name string) error {
+		fd := int(directory.Fd())
+		staging := "part-" + name
+		file, err := openRelayAttachmentFile(fd, name)
+		if errors.Is(err, os.ErrNotExist) {
+			stage, err := openRelayAttachmentStage(fd, staging, unix.O_RDONLY)
+			if err != nil {
+				return err
+			}
+			if err := errors.Join(verifyRelayAttachment(ctx, stage, reservation), stage.Close()); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := unix.Linkat(fd, staging, fd, name, 0); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if err := errors.Join(verifyRelayAttachment(ctx, file, reservation), file.Close()); err != nil {
+			return err
+		}
+		// Keep the stage until the new name is durable, including on a replay
+		// that finds a link from an earlier attempt.
+		if err := directory.Sync(); err != nil {
+			return err
+		}
+		if err := removeRelayAttachmentFile(fd, staging); err != nil {
+			return err
+		}
+		return directory.Sync()
+	})
+}
+
 // consume is synchronous and may use the verified descriptor only during the
 // callback. A future transfer must enforce its own authorization and deadlines.
 func (lease *relayPayloadLease) readRelayAttachment(ctx context.Context, reservation relayAttachmentReservation, consume func(io.Reader) error) error {
@@ -143,6 +213,20 @@ func openRelayAttachmentFile(directory int, name string) (*os.File, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		file.Close()
 		return nil, errors.Join(errRelayPayloadUnavailable, err)
+	}
+	return file, nil
+}
+
+func openRelayAttachmentStage(directory int, name string, flags int) (*os.File, error) {
+	fd, err := unix.Openat(directory, name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), name)
+	var status unix.Stat_t
+	err = unix.Fstat(fd, &status)
+	if err != nil || status.Mode&unix.S_IFMT != unix.S_IFREG || status.Mode&0077 != 0 || status.Nlink != 1 {
+		return nil, errors.Join(errRelayPayloadUnavailable, err, file.Close())
 	}
 	return file, nil
 }
