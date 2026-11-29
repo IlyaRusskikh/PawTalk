@@ -91,17 +91,19 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
 export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear,
-  history, directory, blocked, page, headingRef, onCreated, railSearchHost }: FriendsProfileAccess & {
+  history, directory, blocked, page, headingRef, onCreated, onOpenFriends, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
   onCreated(): void;
+  onOpenFriends?(): void;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
   const [inspectingContactCard, setInspectingContactCard] = useState(false);
   const [showingOwnCard, setShowingOwnCard] = useState(false);
+  const [acceptedPeer, setAcceptedPeer] = useState<string>();
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [conversationOperation, setConversationOperation] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
   const createPending = useRef(false);
@@ -174,6 +176,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   useLayoutEffect(() => {
     if (page !== 'friends' && conversationOperation === 'in-conversation') setConversationOperation('awaiting-navigation');
   }, [page, conversationOperation]);
+  useLayoutEffect(() => {
+    if (page !== 'requests') setAcceptedPeer(undefined);
+  }, [page]);
 
   useEffect(() => {
     let active = true;
@@ -322,11 +327,16 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
       key={state.profileId + ':' + page} kind={page}
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}
       onChanged={page === 'friends' || directory.resolveRequest ? directory.onChanged : undefined}
-      onResolve={page === 'requests' ? directory.resolveRequest : undefined}/>}
+      onResolve={page === 'requests' ? directory.resolveRequest : undefined}
+      onAccepted={page === 'requests' && history?.open && onOpenFriends ? peerId => {
+        setAcceptedPeer(peerId);
+        onOpenFriends();
+      } : undefined}/>}
     {state.status === 'ready' && !waitForConversation && page === 'blocked' && blocked &&
       <FriendsBlocked key={state.profileId} {...blocked}/>}
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
+        acceptedPeer={acceptedPeer}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
         railSearchHost={railSearchHost}
         search={searchHistory ? search : undefined}

@@ -1699,7 +1699,7 @@ export function ServerApp() {
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
     </div> : showFriends ? <div className="friends-workspace">
       <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} railSearchHost={friendsRailSearchHost}
-        onCreated={() => setFriendsPage('profile')}/>
+        onCreated={() => setFriendsPage('profile')} onOpenFriends={() => openFriendsPage('friends')}/>
     </div> : pawRestricted ? <div className="member-welcome friends-access-gate">
       <Icon name="lock" size={48}/>
       <h1 ref={restrictedPawHeading} tabIndex={-1} aria-live="polite">{t(friendsSystemAccess === 'locked' ? 'Личное пространство заблокировано' :

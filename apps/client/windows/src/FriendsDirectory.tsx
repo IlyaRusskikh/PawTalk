@@ -29,11 +29,12 @@ function navigateConversationRows(event: KeyboardEvent<HTMLUListElement>) {
 }
 
 export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unreadOnly, onUnreadOnlyChange,
-  hiddenOnly, refreshPaused = false, onUnblock, onResolve }: FriendsDirectoryAccess & {
+  hiddenOnly, refreshPaused = false, onUnblock, onResolve, onAccepted }: FriendsDirectoryAccess & {
   kind: 'friends' | 'requests' | 'blocked';
   onOpen?(peerId: string): void;
   onUnblock?(peerId: string, trigger: HTMLButtonElement): void;
   onResolve?(peerId: string, token: string, kind: 'accept' | 'decline'): Promise<FriendsRequestResolution>;
+  onAccepted?(peerId: string): void;
   unreadOnly?: boolean;
   onUnreadOnlyChange?(value: boolean): void;
   hiddenOnly?: boolean;
@@ -154,11 +155,15 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     setResolving(true);
     setNotice(null);
     let refresh = false;
+    let opening = false;
     try {
       const result = await onResolve(peerId, token, kind);
       if (!mayDisplay()) return;
       if (result.status === 'locked' || result.status === 'identity-required') setView({ status: 'locked' });
-      else if (result.status === 'queued' || result.status === 'none') {
+      else if (result.status === 'queued' && kind === 'accept' && onAccepted) {
+        onAccepted(peerId);
+        opening = true;
+      } else if (result.status === 'queued' || result.status === 'none') {
         setNotice(result.status === 'queued' ? 'queued' : 'stale');
         refresh = true;
       } else setNotice('failed');
@@ -168,7 +173,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       if (mayDisplay()) {
         resolvingRequest.current = false;
         setResolving(false);
-        if (refresh || refreshQueued.current) {
+        if (!opening && (refresh || refreshQueued.current)) {
           refreshQueued.current = false;
           void load(undefined, true);
         }

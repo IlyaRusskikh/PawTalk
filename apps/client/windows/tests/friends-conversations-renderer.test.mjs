@@ -232,6 +232,7 @@ async function run() {
   function showPage(page) {
     root.render(createElement(FriendsProfile, {
       ...getFriendsProfileAccess(), page, railSearchHost: document.getElementById('paw-search-rail'),
+      onOpenFriends: () => showPage('friends'),
       onCreated() { throw new Error('Unexpected profile creation'); },
     }));
   }
@@ -1746,8 +1747,26 @@ async function run() {
   await until(() => !button('Отклонить запрос'), 'Lock retained request actions');
   lateResolution.resolve({ status:'queued' });
   await delay(30);
-  check(!shown('Ответ на запрос добавлен в очередь.') && requests.length === actionPage + 3,
+  check(!shown('Ответ на запрос добавлен в очередь.') && requests.length === actionPage + 3 &&
+    document.getElementById('home-friends-title')?.textContent === 'Запросы',
     'A late reply exposed request state after lock');
+
+  showPage('profile');
+  await until(() => shown('Личный профиль PawTalk'), 'Prior request list did not close');
+  showPage('requests');
+  (await request(requests, actionPage + 3, [null])).resolve(favoritePage([incomingRequest]));
+  const acceptedOpen = opens.length;
+  const previousResumes = resumes.length;
+  const previousContacts = contacts.length;
+  await click('Принять запрос');
+  (await request(requestResolutions, 3, [peerId, incomingRequest.actionToken, 'accept'])).resolve({ status:'queued' });
+  const openedAccepted = await request(opens, acceptedOpen, [peerId, null]);
+  check(resumes.length === previousResumes && contacts.length === previousContacts && requests.length === actionPage + 4 &&
+    !button('Отклонить запрос'), 'Accept opened a competing list, resumed a different peer or refreshed Requests');
+  openedAccepted.resolve({ ...history('d', 'Durably accepted peer history'), peerId, alias:'Accepted friend' });
+  await until(() => shown('Accepted friend') && shown('Durably accepted peer history') && shown('Ответ на запрос добавлен в очередь.'),
+    'Accept did not open the exact confirmed conversation with its response queue state');
+  check(document.activeElement?.textContent === 'Accepted friend', 'Accepted conversation did not receive heading focus');
 
   const liveReads = [];
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(liveReads, args);

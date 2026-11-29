@@ -53,6 +53,7 @@ type HistoryView = Page & {
   draftToken?: string;
   sendToken?: string;
   canReply?: true;
+  acceptanceQueued?: true;
   deliveryToken?: string;
   updateCursor?: string;
   awaitingTimeline?: string[];
@@ -127,13 +128,15 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
   readUpdates, onActivity, search,
   removeMessage, clearHistory, copyText, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
-  runConversationOperation, railSearchHost }: FriendsHistoryAccess & {
+  runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
+  acceptedPeer?: string;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
   const [view, setView] = useState<View | null>(null);
-  const [checkingResume, setCheckingResume] = useState(Boolean(open && resume));
+  const [checkingResume, setCheckingResume] = useState(Boolean(open && (resume || acceptedPeer)));
+  const openingAcceptedPeer = useRef(acceptedPeer);
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [hiddenOnly, setHiddenOnly] = useState(false);
   const [writingConversation, setWritingConversation] = useState(false);
@@ -224,6 +227,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     let active = true;
     mounted.current = true;
     function clear() {
+      openingAcceptedPeer.current = undefined;
       request.current++;
       liveEpoch.current++;
       pending.current = false;
@@ -263,15 +267,19 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     const unsubscribe = onClear(clear);
     window.addEventListener('blur', clear);
     document.addEventListener('visibilitychange', visibilityChanged);
-    if (open && resume) {
+    if (open && (resume || openingAcceptedPeer.current)) {
       const current = ++request.current;
       queueMicrotask(async () => {
         if (!active || current !== request.current) return;
         try {
+          const peerId = openingAcceptedPeer.current;
+          openingAcceptedPeer.current = undefined;
           if (document.hidden || !document.hasFocus()) return;
-          const page = await resume();
-          if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
+          const page = peerId ? await open(peerId, null) : await resume?.();
+          if (current === request.current && !document.hidden && document.hasFocus() &&
+              page?.status === 'ready' && (!peerId || page.peerId === peerId)) {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
+              ...(peerId && { acceptanceQueued: true }),
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
               sendToken: page.sendToken, canReply: page.canReply, deliveryToken: page.deliveryToken,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
@@ -1044,6 +1052,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             : t(view.kind === 'list' ? (view.outgoingHistory ? 'Диалоги с сохранёнными сообщениями' : 'Диалоги с входящими сообщениями')
               : view.outgoingHistory ? 'История сообщений' : 'Входящие сообщения')}
         </h3>
+        {view.kind === 'conversation' && view.acceptanceQueued &&
+          <p role="status">{t('Ответ на запрос добавлен в очередь.')}</p>}
         <div className="friends-conversations-actions">
           {view.kind === 'history' && <Button type="button" aria-disabled={view.status === 'loading' || undefined}
             onClick={showList}>{t('Назад к диалогам')}</Button>}
