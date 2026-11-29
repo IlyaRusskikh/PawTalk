@@ -198,7 +198,7 @@ func (wire *relayResetWorkerPipe) exchange(ctx context.Context, operation string
 	if bytes.Equal(reply, []byte(`{"denied":true}`)) {
 		return relayHostObservationResponse{}, errRelayHostObservationDenied
 	}
-	return decodeRelayHostUnixReply(reply)
+	return decodeRelayHostReply(reply)
 }
 
 func (wire *relayResetWorkerPipe) read(ctx context.Context) ([]byte, error) {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -96,7 +95,7 @@ func (transport relayHostUnixTransport) exchange(ctx context.Context, operation 
 	if _, err := io.ReadFull(connection, size[:1]); err != io.EOF || callCtx.Err() != nil {
 		return denied, errRelayHostObservationDenied
 	}
-	return decodeRelayHostUnixReply(reply)
+	return decodeRelayHostReply(reply)
 }
 
 func (transport relayHostUnixTransport) validPeerPolicy() bool {
@@ -117,31 +116,4 @@ func (transport relayHostUnixTransport) matchesPeer(connection *net.UnixConn) bo
 	})
 	return controlErr == nil && err == nil && credentials != nil &&
 		transport.peer == (relayHostUnixPeer{pid: credentials.Pid, uid: credentials.Uid, gid: credentials.Gid})
-}
-
-// Read exactly the single response field. Unmarshalling into a struct would
-// silently accept duplicate fields and case-insensitive field spellings.
-func decodeRelayHostUnixReply(reply []byte) (relayHostObservationResponse, error) {
-	denied := relayHostObservationResponse{}
-	decoder := json.NewDecoder(bytes.NewReader(reply))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
-		return denied, errRelayHostObservationDenied
-	}
-	token, err = decoder.Token()
-	if err != nil || token != "mac" {
-		return denied, errRelayHostObservationDenied
-	}
-	var mac string
-	if err := decoder.Decode(&mac); err != nil || !validHexID(mac, 64) {
-		return denied, errRelayHostObservationDenied
-	}
-	token, err = decoder.Token()
-	if err != nil || token != json.Delim('}') {
-		return denied, errRelayHostObservationDenied
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return denied, errRelayHostObservationDenied
-	}
-	return relayHostObservationResponse{MAC: mac}, nil
 }

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +55,33 @@ type relayHostObservationRequest struct {
 
 type relayHostObservationResponse struct {
 	MAC string `json:"mac"`
+}
+
+// Read exactly one response field. Struct unmarshalling silently accepts
+// duplicate fields and case-insensitive names.
+func decodeRelayHostReply(reply []byte) (relayHostObservationResponse, error) {
+	denied := relayHostObservationResponse{}
+	decoder := json.NewDecoder(bytes.NewReader(reply))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return denied, errRelayHostObservationDenied
+	}
+	token, err = decoder.Token()
+	if err != nil || token != "mac" {
+		return denied, errRelayHostObservationDenied
+	}
+	var mac string
+	if err := decoder.Decode(&mac); err != nil || !validHexID(mac, 64) {
+		return denied, errRelayHostObservationDenied
+	}
+	token, err = decoder.Token()
+	if err != nil || token != json.Delim('}') {
+		return denied, errRelayHostObservationDenied
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return denied, errRelayHostObservationDenied
+	}
+	return relayHostObservationResponse{MAC: mac}, nil
 }
 
 func (request relayHostObservationRequest) mac(secret [32]byte, domain string) ([]byte, error) {
