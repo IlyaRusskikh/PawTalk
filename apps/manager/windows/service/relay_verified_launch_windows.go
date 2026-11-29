@@ -80,6 +80,14 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 		return errWindowsRelayPeer
 	}
 	root := filepath.Clean(plan.root)
+	enrollment, err := pinWindowsRelayEnrollmentJournal(root, false)
+	if err != nil {
+		return err
+	}
+	defer enrollment.close()
+	if err := requireWindowsRelayCompletedEnrollment(enrollment, plan.binding.Project); err != nil {
+		return err
+	}
 	account, err := windowsRelayParkServiceSID(root)
 	if err != nil {
 		return errWindowsRelayPeer
@@ -176,6 +184,7 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	// content pinned throughout the run and release the startup directory locks.
 	image.directories.close()
 	workDirectories.close()
+	enrollment.close()
 	if err := duplicateWindowsRelayParkFence(plan.parked.fence, child.process.Process); err != nil {
 		return err
 	}

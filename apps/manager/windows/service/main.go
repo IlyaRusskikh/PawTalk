@@ -181,22 +181,24 @@ func (s *service) Execute(args []string, requests <-chan svc.ChangeRequest, stat
 		return launchWithObservedJob(ctx, root, []string{"run-server"}, job, false, func(child windows.Handle) {
 			snapshots.start(ctx, root, child, job)
 		})
-	}, runWindowsRelayParkWrapper, &snapshots)
+	}, runWindowsRelayParkWrapper, &snapshots, acquireWindowsRelayRegistration)
 }
 
 func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
 	runServer func(context.Context, string, windows.Handle) error,
 	park func(context.Context, string, string, func()) error,
 ) (specific bool, code uint32) {
-	return s.executeWithJobSnapshots(args, requests, status, runServer, park, &windowsRelayJobSnapshots{})
+	return s.executeWithJobSnapshots(args, requests, status, runServer, park, &windowsRelayJobSnapshots{}, nil)
 }
 
 func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
 	runServer func(context.Context, string, windows.Handle) error,
 	park func(context.Context, string, string, func()) error,
 	snapshots *windowsRelayJobSnapshots,
+	acquireRegistration func(context.Context, string) (*windowsRelayRegistrationLease, error),
 ) (specific bool, code uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
+	var registration *windowsRelayRegistrationLease
 	if s.kind == "server" {
 		name, err := windowsRelayRequestedPark(s.root, args)
 		if err != nil {
@@ -204,6 +206,13 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 		}
 		if name != "" {
 			return executeWindowsRelayPark(s.root, name, requests, status, park)
+		}
+		if acquireRegistration != nil {
+			registration, err = acquireRegistration(context.Background(), s.root)
+			if err != nil {
+				return false, 1
+			}
+			defer registration.close()
 		}
 		fence, err := openWindowsRelayCommunityFence(s.root)
 		if err != nil {
@@ -223,6 +232,13 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, e = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); e != nil {
 		return false, 1
+	}
+	if registration != nil {
+		// Do not hold registration across the child's runtime or SCM Stop.
+		// Enrollment separately requires a live snapshot of this wrapper's Job.
+		if err := registration.close(); err != nil {
+			return false, 1
+		}
 	}
 	if s.kind == "server" {
 		defer func() {
@@ -304,15 +320,32 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 	}
 }
 
-func control(action, root string) error {
+func control(action, root string) (result error) {
 	pieces := strings.SplitN(action, "-", 2)
 	if len(pieces) != 2 || (pieces[1] != "server" && pieces[1] != "manager") {
 		return errors.New("invalid service operation")
 	}
 	kind := pieces[1]
-	if kind == "server" && (pieces[0] == "install" || pieces[0] == "start") {
-		if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
-			return err
+	if kind == "server" {
+		switch pieces[0] {
+		case "install", "start", "stop", "uninstall":
+			if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
+				return errors.Join(errWindowsRelayManagedControl, err)
+			}
+			registration, err := acquireWindowsRelayRegistration(context.Background(), root)
+			if err != nil {
+				// Preserve idempotent legacy cleanup if both the enrollment
+				// record and the Server registration are absent.
+				if errors.Is(err, errWindowsRelayRegistrationMissing) && (pieces[0] == "stop" || pieces[0] == "uninstall") &&
+					requireWindowsOrdinaryServerAdmission(root) == nil && !serviceExists("server", root) {
+					return nil
+				}
+				return err
+			}
+			defer func() { result = errors.Join(result, registration.close()) }()
+			if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
+				return errors.Join(errWindowsRelayManagedControl, err)
+			}
 		}
 	}
 	if pieces[0] == "install" {
