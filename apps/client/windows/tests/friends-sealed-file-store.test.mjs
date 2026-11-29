@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import sealedStore from '../electron/friends-sealed-file-store.cjs';
+import transactionalState from '../electron/dm-transactional-state.cjs';
+
+const { persistFriendsSealedFile, verifyFriendsSealedFile, withFriendsSealedUploadSource } = sealedStore;
+const { DMTransactionalState } = transactionalState;
+const id = char => char.repeat(64);
+const ownerProfileId = id('a');
+const plaintext = Buffer.from('Synthetic EAR-06 attachment marker');
+const context = Object.freeze({ fileId: id('b'), messageId: id('c'), originProfileId: ownerProfileId,
+  originDeviceId: id('d'), originAuthorization: id('e'), peerProfileId: id('f'), plaintextBytes: plaintext.length,
+  kind: 'file', mediaType: 'text/plain', originalName: 'test-attachment.txt' });
+
+async function fixture(t, native, payload = plaintext) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-sealed-store-'));
+  const directory = path.join(root, 'media');
+  await fs.mkdir(directory);
+  const input = path.join(root, 'test-input');
+  await fs.writeFile(input, payload);
+  const source = await fs.open(input, 'r');
+  let committed = new Map();
+  let staged;
+  let rejectCommit = false;
+  const database = path.join(root, 'messenger.db');
+  const open = (mode = 'open') => new DMTransactionalState(native ?
+    native.open(database, Buffer.alloc(32, 23), mode) : {
+    begin() { staged = new Map(committed); },
+    commit() {
+      if (rejectCommit) throw new Error('fixture commit failed');
+      committed = staged;
+    },
+    rollback() { staged = undefined; },
+    close() {},
+    get(key) { return staged.has(key) ? Buffer.from(staged.get(key)) : null; },
+    put(key, value, insertOnly) {
+      if (insertOnly && staged.has(key)) throw new Error('fixture duplicate');
+      staged.set(key, Buffer.from(value));
+    },
+    remove(key) { staged.delete(key); },
+  }, ownerProfileId);
+  let storage = open('initialize');
+  t.after(async () => {
+    await storage.close();
+    await source.close();
+    for (const name of await fs.readdir(directory)) await fs.unlink(path.join(directory, name));
+    await fs.rmdir(directory);
+    await fs.unlink(input);
+    if (native) await fs.unlink(database);
+    await fs.rmdir(root);
+  });
+  return {
+    directory,
+    final: path.join(directory, `${context.fileId}.sealed`),
+    persist: changes => persistFriendsSealedFile({ directory, storage, ownerProfileId, source,
+      context: { ...context, plaintextBytes: payload.length },
+      requireCurrent: () => true, ...changes }),
+    verify: manifest => storage.transaction(tx => verifyFriendsSealedFile({ directory, tx, manifest })),
+    upload: (manifest, upload, changes) => withFriendsSealedUploadSource({ directory, storage, manifest,
+      requireCurrent: () => true, ...changes }, upload),
+    rejectCommit: () => { rejectCommit = true; },
+    async reopen() {
+      await storage.close();
+      rejectCommit = false;
+      storage = open();
+    },
+  };
+}
+
+test('publish durable ciphertext and verify that exact protected manifest and file', async t => {
+  const f = await fixture(t);
+  const manifest = await f.persist();
+  const ciphertext = await fs.readFile(f.final);
+  assert.equal(ciphertext.length, plaintext.length + 16);
+  assert.equal(ciphertext.includes(plaintext), false);
+  assert.equal(manifest.ciphertextDigest, createHash('sha256').update(ciphertext).digest('hex'));
+  assert.equal(await f.verify(manifest), true);
+  assert.equal(await f.verify({ ...manifest, file: { ...manifest.file, originalName: 'different.txt' } }), false);
+  assert.deepEqual(await fs.readdir(f.directory), [path.basename(f.final)]);
+  ciphertext[0] ^= 1;
+  await fs.writeFile(f.final, ciphertext);
+  assert.equal(await f.verify(manifest), false);
+  await fs.unlink(f.final);
+  assert.equal(await f.verify(manifest), false);
+  await assert.rejects(f.persist(), { code: 'DM_FILE_ALREADY_EXISTS' });
+  assert.deepEqual(await fs.readdir(f.directory), []);
+});
+
+test('concurrent creation keeps a single immutable manifest and ciphertext', async t => {
+  const f = await fixture(t);
+  const results = await Promise.allSettled([f.persist(), f.persist()]);
+  const manifest = results.find(result => result.status === 'fulfilled').value;
+  assert.equal(results.find(result => result.status === 'rejected').reason.code, 'DM_FILE_ALREADY_EXISTS');
+  assert.equal(await f.verify(manifest), true);
+  assert.deepEqual(await fs.readdir(f.directory), [path.basename(f.final)]);
+});
+
+test('upload reuses exact bytes across attempts and verifies each requested range from the disk', async t => {
+  const block = 1024 * 1024;
+  const f = await fixture(t, undefined, Buffer.alloc(block + 32, 7));
+  const manifest = await f.persist();
+  const expected = await fs.readFile(f.final);
+  const readRange = async (source, offset, length) => {
+    const bytes = [];
+    for await (const chunk of await source(offset, length)) bytes.push(chunk);
+    return Buffer.concat(bytes);
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.upload(manifest, async open => {
+      assert.deepEqual(await readRange(open, block - 3, 6), expected.subarray(block - 3, block + 3));
+      assert.deepEqual(await readRange(open, block + 32, 16), expected.subarray(block + 32));
+      await assert.rejects(open(expected.length - 1, 2), { code: 'DM_FILE_SEALED_INTEGRITY' });
+    });
+  }
+  await f.upload(manifest, async open => {
+    const bytes = Buffer.from(expected);
+    bytes[block] ^= 1;
+    await fs.writeFile(f.final, bytes);
+    await assert.rejects(open(block - 3, 6), { code: 'DM_FILE_SEALED_INTEGRITY' });
+  });
+  await assert.rejects(f.upload(manifest, () => assert.fail('must not start upload')),
+    { code: 'DM_FILE_SEALED_INTEGRITY' });
+});
+
+test('denied publication and failed commit keep protected metadata and ciphertext fail-closed', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.persist({ ownerProfileId: id('1') }), TypeError);
+  let checks = 0;
+  await assert.rejects(f.persist({ requireCurrent: () => ++checks === 1 }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+  assert.deepEqual(await fs.readdir(f.directory), []);
+
+  f.rejectCommit();
+  await assert.rejects(f.persist(), /fixture commit failed/);
+  await f.reopen();
+  const orphan = await fs.readFile(f.final);
+  await assert.rejects(f.persist(), { code: 'EEXIST' });
+  assert.deepEqual(await fs.readFile(f.final), orphan);
+  await fs.unlink(f.final);
+  assert.equal(await f.verify(await f.persist()), true);
+});
+
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('native protected manifest and exact sealed bytes survive closing and reopening storage', { skip: !nativePath }, async t => {
+  const native = createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, native);
+  const manifest = await f.persist();
+  const bytes = await fs.readFile(f.final);
+  await f.reopen();
+  assert.equal(await f.verify(manifest), true);
+  await assert.rejects(f.persist(), { code: 'DM_FILE_ALREADY_EXISTS' });
+  assert.deepEqual(await fs.readFile(f.final), bytes);
+  bytes[bytes.length - 1] ^= 1;
+  await fs.writeFile(f.final, bytes);
+  assert.equal(await f.verify(manifest), false);
+});
