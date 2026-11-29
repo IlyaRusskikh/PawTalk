@@ -104,12 +104,14 @@
 .friends-delivery-steps .is-future { color: var(--muted); }
 .friends-conversations-unread { border-top: 1px solid var(--accent); color: var(--accent); margin-bottom: 8px; padding-top: 4px; font-weight: 600; }
 .friends-draft-editor { margin-block-start: 20px; }
-.friends-draft-editor label { display: grid; gap: 6px; }
+.friends-draft-field { display: grid; gap: 6px; }
+.friends-draft-input { position: relative; isolation: isolate; }
 .friends-draft-editor textarea {
+  display: block;
   box-sizing: border-box;
   width: 100%;
   resize: vertical;
-  padding: 10px 12px;
+  padding: 10px 44px 10px 12px;
   border: 1px solid var(--line);
   border-radius: calc(var(--ui-radius) * 0.6667);
   background: var(--surface);
@@ -117,6 +119,14 @@
   font: inherit;
 }
 .friends-draft-editor textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.friends-draft-input[data-preview="true"] textarea { visibility: hidden; pointer-events: none; }
+.friends-draft-editor .friends-draft-input .chat-compose-preview {
+  padding: 10px 44px 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--ui-radius) * 0.6667);
+  background: var(--surface);
+}
+.friends-draft-input .chat-compose-preview .chat-spoiler { interactivity: inert; user-select: none; }
 .friends-draft-editor p { margin: 0; }
 .friends-global-search { margin-inline-start: 8px; }
 .friends-history-search-results { display: grid; gap: 12px; padding-inline-start: 24px; }

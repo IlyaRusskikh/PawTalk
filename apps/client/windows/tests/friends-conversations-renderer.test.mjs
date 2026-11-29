@@ -1711,16 +1711,45 @@ async function run() {
   const replySendToken = 'reply-send-token';
   const quotedIncoming = { messageId:'4'.repeat(64), sequence:2, text:'Incoming target ||private spoiler text||' };
   const quotedOutgoing = { ...ownItem, messageId:'8'.repeat(64), text:'Earlier outgoing target' };
-  const replyBody = 'Reply text stays editable';
+  const replyBody = '**Reply text** stays editable ||private preview text|| https://preview-privacy.invalid/demo.gif';
   const replyReplacement = 'New draft while reply is committing';
   (await request(opens, replyOpen, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true, canReply:true,
     items:[quotedOutgoing, quotedIncoming], draft:replyBody, draftToken:replyDraftToken, sendToken:replySendToken });
   const replyContext = () => profile()?.querySelector('.friends-draft-editor .chat-reply-draft');
+  const draftPreview = () => profile()?.querySelector('.friends-draft-editor .chat-compose-preview');
+  const previewToggle = () => profile()?.querySelector('.friends-draft-editor .chat-preview-toggle');
   const replyButton = direction => messages()?.querySelector('li[id*="-' + direction + ':"] [aria-label="Ответить"]');
   (await until(() => replyButton('incoming'), 'Authorized incoming reply action is missing')).click();
   await until(() => replyContext()?.textContent.includes('Спойлер') && document.activeElement === draftEditor(),
     'Reply selection did not show a safe quote and focus the editor');
   check(!replyContext().textContent.includes('private spoiler text') && exactDraft(replyBody), 'Quote exposed a spoiler or replaced the draft text');
+  await import('/src/interface.css');
+  await import('/src/membership.css');
+  await import('/src/home.css');
+  const savesBeforePreview = draftSaves.length;
+  const sendsBeforePreview = conversationSends.length;
+  draftEditor().setSelectionRange(2, 7);
+  previewToggle().focus();
+  previewToggle().click();
+  await until(() => draftPreview()?.querySelector('strong')?.textContent === 'Reply text', 'Draft preview did not render Markdown');
+  check(previewToggle().getAttribute('aria-pressed') === 'true' && draftEditor().readOnly &&
+    draftEditor().getAttribute('aria-hidden') === 'true' && draftPreview().querySelector('span.chat-spoiler[aria-expanded="false"]') &&
+    !draftPreview().querySelector('a, img, video, iframe, button') && draftPreview().textContent.includes('preview-privacy.invalid') &&
+    replyContext() && exactDraft(replyBody), 'Preview changed the quote, draft, or local link and spoiler behavior');
+  const previewStyle = getComputedStyle(draftPreview());
+  const spoilerStyle = getComputedStyle(draftPreview().querySelector('.chat-spoiler'));
+  check(previewStyle.position === 'absolute' && getComputedStyle(draftEditor()).visibility === 'hidden' &&
+    spoilerStyle.color === 'rgba(0, 0, 0, 0)' && spoilerStyle.interactivity === 'inert',
+    'Preview did not cover the raw editor or protect spoiler text in the styled document');
+  draftPreview().focus();
+  draftPreview().dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true }));
+  draftPreview().dispatchEvent(new KeyboardEvent('keydown', { key:'Escape', bubbles:true, cancelable:true }));
+  await until(() => !draftPreview() && document.activeElement === draftEditor(), 'Escape did not return from preview to the editor');
+  check(draftEditor().selectionStart === 2 && draftEditor().selectionEnd === 7 && replyContext() &&
+    draftSaves.length === savesBeforePreview && conversationSends.length === sendsBeforePreview,
+    'Reviewing a preview changed the text selection, quote, draft persistence, or delivery');
+  draftEditor().setSelectionRange(7, 7);
+  await until(() => !document.querySelector('.chat-format-toolbar'), 'Collapsed text selection kept the formatting toolbar open');
   draftEditor().dispatchEvent(new KeyboardEvent('keydown', { key:'Escape', bubbles:true, cancelable:true }));
   await until(() => !replyContext() && exactDraft(replyBody) && document.activeElement === draftEditor(), 'Escape changed the reply text or lost editor focus');
 
@@ -1773,8 +1802,10 @@ async function run() {
   check(conversationSends.length === recoveryIndex + 2, 'Retry readiness silently submitted the current draft');
   (await until(() => replyButton('outgoing'), 'Missing remaining reply after Shift-delete')).click();
   await until(() => replyContext(), 'Missing quote before lock');
+  previewToggle().click();
+  await until(() => draftPreview() && replyContext(), 'Missing preview before lock');
   for (const listener of listeners) listener();
-  await until(() => !replyContext() && !draftEditor(), 'Protection lock did not clear the quote and editor');
+  await until(() => !draftPreview() && !replyContext() && !draftEditor(), 'Protection lock did not clear the preview, quote and editor');
 
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;

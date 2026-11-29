@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { Icon } from './Controls';
 import { FormattingTextarea } from './FormattingTextarea';
+import { MessageText } from './MessageText';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -23,7 +24,11 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(initialText ? 'saved' : 'idle');
   const [sendStatus, setSendStatus] = useState<'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'error'>('idle');
+  const [showPreview, setShowPreview] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const restoreInputFocus = useRef(false);
+  const previousReply = useRef(reply?.target);
   const active = useRef(false);
   const generation = useRef(0);
   const scope = useRef(0);
@@ -32,6 +37,18 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const previousToken = useRef(token);
   const id = useId();
   const canSend = Boolean(send && sendToken);
+
+  useLayoutEffect(() => {
+    const changed = previousReply.current !== reply?.target;
+    previousReply.current = reply?.target;
+    if (changed && reply && showPreview) {
+      restoreInputFocus.current = true;
+      setShowPreview(false);
+    } else if (!showPreview && restoreInputFocus.current) {
+      restoreInputFocus.current = false;
+      input.current?.focus();
+    }
+  }, [reply, showPreview]);
 
   useLayoutEffect(() => {
     active.current = true;
@@ -89,7 +106,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
     sendPending.current = true;
     setSendStatus('sending');
-    input.current?.focus();
+    if (showPreview) previewButton.current?.focus();
+    else input.current?.focus();
     try {
       const result = reply ? await send(peerId, submitted.text, sendToken, reply.target) : await send(peerId, submitted.text, sendToken);
       if (!mayDisplay()) return;
@@ -109,7 +127,13 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   function cancelReply() {
     if (sendPending.current || !active.current || document.hidden || !document.hasFocus()) return;
     onCancelReply?.();
-    input.current?.focus();
+    if (showPreview) closePreview();
+    else input.current?.focus();
+  }
+
+  function closePreview() {
+    restoreInputFocus.current = true;
+    setShowPreview(false);
   }
 
   return <form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || undefined}
@@ -120,26 +144,44 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       <button type="button" className="icon-button" aria-label={t('Отменить ответ')} disabled={sendStatus === 'sending'}
         onClick={cancelReply}>×</button>
     </div>}
-    <label>{t(canSend ? 'Сообщение' : 'Черновик сообщения')}
-      <FormattingTextarea ref={input} rows={3} maxLength={draftLimit} value={text} dir="auto"
-        autoComplete="off" spellCheck={false} aria-describedby={canSend ? undefined : id}
-        onChange={event => {
-          if (!sendPending.current) setSendStatus('idle');
-          void persist(event.target.value);
-        }}
-        onKeyDown={event => {
-          if (canSend && reply && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
-            event.preventDefault();
-            event.stopPropagation();
-            cancelReply();
-            return;
-          }
-          if (!canSend || event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
-              event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    <div className="friends-draft-field">
+      <label htmlFor={id + '-input'}>{t(canSend ? 'Сообщение' : 'Черновик сообщения')}</label>
+      <div className="chat-input-shell friends-draft-input" data-preview={showPreview} onKeyDown={event => {
+        if (showPreview && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
           event.preventDefault();
-          if (!event.repeat) void submit();
-        }}/>
-    </label>
+          event.stopPropagation();
+          closePreview();
+        }
+      }}>
+        <button ref={previewButton} type="button" className="chat-preview-toggle icon-button"
+          title={t(showPreview ? 'Отключить предпросмотр' : 'Предпросмотр')}
+          aria-label={t(showPreview ? 'Отключить предпросмотр' : 'Предпросмотр')} aria-pressed={showPreview}
+          onClick={() => showPreview ? closePreview() : setShowPreview(true)}><Icon name="eye" size={18}/></button>
+        {showPreview && <div className="chat-compose-preview member-message-text" tabIndex={0} dir="auto" role="region" aria-label={t('Предпросмотр')}>
+          <MessageText text={text} preview allowRemotePreview={false}/>
+        </div>}
+        <FormattingTextarea ref={input} id={id + '-input'} rows={3} maxLength={draftLimit} value={text} dir="auto"
+          autoComplete="off" spellCheck={false} aria-describedby={canSend ? undefined : id}
+          readOnly={showPreview} aria-hidden={showPreview || undefined} tabIndex={showPreview ? -1 : undefined}
+          onChange={event => {
+            if (!sendPending.current) setSendStatus('idle');
+            void persist(event.target.value);
+          }}
+          onKeyDown={event => {
+            if (showPreview) return;
+            if (canSend && reply && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelReply();
+              return;
+            }
+            if (!canSend || event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
+                event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            event.preventDefault();
+            if (!event.repeat) void submit();
+          }}/>
+      </div>
+    </div>
     {canSend
       ? <div><Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending'}>{t('Отправить')}</Button></div>
       : <p id={id}>{t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.')}</p>}
@@ -153,7 +195,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     {status === 'error' && <>
       <p id={id + '-error'} className="text-error" role="alert">{t('Не удалось сохранить черновик.')}</p>
       <div><Button type="button" aria-describedby={id + '-error'} onClick={() => {
-        input.current?.focus();
+        if (showPreview) closePreview();
+        else input.current?.focus();
         void persist(text);
       }}>{t('Повторить')}</Button></div>
     </>}
