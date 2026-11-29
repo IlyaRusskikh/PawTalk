@@ -1,3 +1,5 @@
+//go:build linux || windows
+
 package main
 
 import (
@@ -8,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +22,11 @@ import (
 type relayAttachmentTestReader func([]byte) (int, error)
 
 func (read relayAttachmentTestReader) Read(p []byte) (int, error) { return read(p) }
+
+type relayAttachmentTestLease interface {
+	relayAttachmentStore
+	close() error
+}
 
 func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -88,23 +96,19 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 			return validRelayHostTestResponse(t, secret, request), nil
 		}}
 	root := t.TempDir()
-	lease := openRelayPayloadTestLease(t, root)
-	t.Cleanup(func() { _ = lease.close() })
+	lease, directory := openManagedAttachmentTestLease(t, root, fixture.scope)
 	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: 64, MaxReservedBytes: 64,
-		MaxReservations: 1, MaxRetainedReservations: 4, MaxTTL: time.Minute}
-	newMailbox := func() (*relayAttachmentMailbox, relayPayloadDirectories) {
+		MaxReservations: 1, MaxRetainedReservations: 4, MaxSenderReservedBytes: 64,
+		MaxSenderReservations: 1, MaxSenderRetained: 4, MaxTTL: time.Minute}
+	newMailbox := func() *relayAttachmentMailbox {
 		t.Helper()
-		paths, err := lease.openGeneration(fixture.scope)
-		if err != nil {
-			t.Fatal(err)
-		}
 		mailbox, err := newRelayAttachmentMailbox(gate, lease, authorizeStoredRelayDirectRoute, limits)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return mailbox, paths
+		return mailbox
 	}
-	mailbox, paths := newMailbox()
+	mailbox := newMailbox()
 	payload := []byte("reserved synthetic ciphertext")
 	input := relayAttachmentSubmission{RequestID: sha256.Sum256([]byte("attachment operation A")),
 		RecipientID: permission.RecipientID, RecipientDeviceID: permission.RecipientDeviceID,
@@ -133,6 +137,10 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	if err := mailbox.expire(ctx, reserved.ID); !errors.Is(err, relaypolicy.ErrAttachmentUnavailable) {
 		t.Fatalf("live reservation was eligible for cleanup: %v", err)
 	}
+	start := relaypolicy.AttachmentCleanupCursor{}
+	if next, count, err := mailbox.reconcile(ctx, start, 1); err != nil || count != 0 || next != start {
+		t.Fatalf("expired scan included a live object: %v, %d, %v", next, count, err)
+	}
 
 	// Withdrawal between the short authority checks must leave durable bytes
 	// inaccessible through the journal and still charged to the reservation.
@@ -144,8 +152,10 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	if _, err := mailbox.upload(ctx, fixture.binding, credential, reserved.ID, withdrawHost); !errors.Is(err, errRelayHostObservationDenied) {
 		t.Fatalf("upload finalized after the host became unavailable: %v", err)
 	}
-	name := filepath.Join(paths.attachments, hex.EncodeToString(reserved.ID[:]))
-	expectRelayPayloadTestFile(t, name, string(payload))
+	name := filepath.Join(directory, hex.EncodeToString(reserved.ID[:]))
+	if written, err := os.ReadFile(name); err != nil || !bytes.Equal(written, payload) {
+		t.Fatalf("complete bytes missing after the host check failed: %q, %v", written, err)
+	}
 	load := func() relaypolicy.AttachmentReservation {
 		t.Helper()
 		tx := fixture.tx(t)
@@ -160,8 +170,11 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		t.Fatalf("interrupted upload state: %+v", stored)
 	}
 	hostAvailable = true
-	lease = renewRelayPayloadTestLease(t, lease, root)
-	mailbox, _ = newMailbox()
+	if err := lease.close(); err != nil {
+		t.Fatal(err)
+	}
+	lease, _ = openManagedAttachmentTestLease(t, root, fixture.scope)
+	mailbox = newMailbox()
 	second := input
 	second.RequestID = sha256.Sum256([]byte("attachment operation B"))
 	if _, err := mailbox.reserve(ctx, fixture.binding, credential, second); !errors.Is(err, relaypolicy.ErrAttachmentFull) {
@@ -172,13 +185,19 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 		t.Fatalf("exact publication recovery: %+v, %v", published, err)
 	}
 	fixture.now = input.ExpiresAt.Add(time.Millisecond)
-	if err := mailbox.expire(ctx, reserved.ID); err != nil {
-		t.Fatal(err)
+	next, count, err := mailbox.reconcile(ctx, start, 1)
+	if err != nil || count != 1 || next.ID != reserved.ID {
+		t.Fatalf("expired scan did not reconcile reserved file: %v, %d, %v", next, count, err)
+	}
+	if end, count, err := mailbox.reconcile(ctx, next, 1); err != nil || count != 0 || end != start {
+		t.Fatalf("completed scan did not reset its cursor: %v, %d, %v", end, count, err)
 	}
 	if err := mailbox.expire(ctx, reserved.ID); err != nil {
 		t.Fatalf("cleanup replay: %v", err)
 	}
-	expectNoRelayPayloadTestPath(t, name)
+	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reconciled object still exists: %v", err)
+	}
 	if stored := load(); stored.State != relaypolicy.AttachmentReleased {
 		t.Fatalf("cleanup failed to release quota: %+v", stored)
 	}
@@ -186,5 +205,41 @@ func TestManagedRelayAttachmentKeepsChargeUntilVerifiedPublishOrCleanup(t *testi
 	fresh, err := mailbox.reserve(ctx, fixture.binding, credential, second)
 	if err != nil || fresh.ID == reserved.ID || fresh.State != relaypolicy.AttachmentReserved {
 		t.Fatalf("released quota was not available: %+v, %v", fresh, err)
+	}
+	mailbox.limits.MaxReservations, mailbox.limits.MaxSenderReservations = 2, 2
+	third := second
+	third.RequestID = sha256.Sum256([]byte("attachment operation C"))
+	third.ExpiresAt = second.ExpiresAt.Add(time.Second)
+	waiting, err := mailbox.reserve(ctx, fixture.binding, credential, third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshPath := filepath.Join(directory, hex.EncodeToString(fresh.ID[:]))
+	if err := os.WriteFile(freshPath, []byte("torn ciphertext"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.now = third.ExpiresAt
+	end, count, err := mailbox.reconcile(ctx, start, 3)
+	if !errors.Is(err, errRelayAttachmentCiphertext) || count != 1 || end != start {
+		t.Fatalf("bad file prevented later cleanup: %v, %d, %v", end, count, err)
+	}
+	tx := fixture.tx(t)
+	broken, err := relaypolicy.LoadAttachment(ctx, tx, fixture.scope, fresh.ID)
+	if err != nil || broken.State != relaypolicy.AttachmentDeleting {
+		t.Fatalf("failed removal lost its charge: %+v, %v", broken, err)
+	}
+	settled, err := relaypolicy.LoadAttachment(ctx, tx, fixture.scope, waiting.ID)
+	_ = tx.Rollback()
+	if err != nil || settled.State != relaypolicy.AttachmentReleased {
+		t.Fatalf("later reservation is not released: %+v, %v", settled, err)
+	}
+	if err := os.WriteFile(freshPath, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, count, err := mailbox.reconcile(ctx, start, 3); err != nil || count != 1 {
+		t.Fatalf("next pass did not retry charged removal: %d, %v", count, err)
+	}
+	if _, err := os.Stat(freshPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retried removal left the file in place: %v", err)
 	}
 }

@@ -49,13 +49,31 @@ type AttachmentLimits struct {
 	MaxReservedBytes        int64
 	MaxReservations         int64
 	MaxRetainedReservations int64
+	MaxSenderReservedBytes  int64
+	MaxSenderReservations   int64
+	MaxSenderRetained       int64
 	MaxTTL                  time.Duration
+}
+
+// AttachmentCleanupCursor is a maintenance scan position, ordered by expiry
+// and object ID. The zero value starts a new pass.
+type AttachmentCleanupCursor struct {
+	ExpiresAtMS int64
+	ID          [32]byte
 }
 
 func (request AttachmentRequest) valid() bool {
 	return request.RequestID != ([32]byte{}) && request.Address.valid() &&
 		validGrantID(request.SenderGrantID) && validGrantID(request.RecipientGrantID) &&
 		request.RouteRevision > 0 && request.ExpiresAt.UnixMilli() > 0 && request.CiphertextBytes > 0
+}
+
+func (limits AttachmentLimits) Valid() bool {
+	return limits.MaxAttachmentBytes > 0 && limits.MaxReservedBytes > 0 && limits.MaxReservations > 0 &&
+		limits.MaxRetainedReservations >= limits.MaxReservations && limits.MaxSenderReservedBytes > 0 &&
+		limits.MaxSenderReservedBytes <= limits.MaxReservedBytes && limits.MaxSenderReservations > 0 &&
+		limits.MaxSenderReservations <= limits.MaxReservations && limits.MaxSenderRetained >= limits.MaxSenderReservations &&
+		limits.MaxSenderRetained <= limits.MaxRetainedReservations && limits.MaxTTL.Milliseconds() >= 1
 }
 
 // ReserveAttachment uses an immediate writer. The caller verifies the exact
@@ -65,9 +83,7 @@ func (request AttachmentRequest) valid() bool {
 func ReserveAttachment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	limits AttachmentLimits, candidateID [32]byte, request AttachmentRequest) (AttachmentReservation, error) {
 	nowMS := now.UnixMilli()
-	if candidateID == ([32]byte{}) || !request.valid() || nowMS <= 0 || limits.MaxAttachmentBytes < 1 ||
-		limits.MaxReservedBytes < 1 || limits.MaxReservations < 1 || limits.MaxRetainedReservations < limits.MaxReservations ||
-		limits.MaxTTL.Milliseconds() < 1 {
+	if candidateID == ([32]byte{}) || !request.valid() || nowMS <= 0 || !limits.Valid() {
 		return AttachmentReservation{}, ErrAttachmentUnavailable
 	}
 	if err := checkAttachmentScope(ctx, tx, scope); err != nil {
@@ -99,7 +115,7 @@ func ReserveAttachment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, n
 	if err := checkAttachmentGrants(ctx, tx, nowMS, request); err != nil {
 		return AttachmentReservation{}, err
 	}
-	if request.CiphertextBytes > limits.MaxAttachmentBytes || request.CiphertextBytes > limits.MaxReservedBytes {
+	if request.CiphertextBytes > limits.MaxAttachmentBytes || request.CiphertextBytes > limits.MaxSenderReservedBytes {
 		return AttachmentReservation{}, ErrAttachmentFull
 	}
 	if _, err := loadAttachmentRow(ctx, tx, scope, candidateID); err == nil {
@@ -118,11 +134,18 @@ func ReserveAttachment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, n
 		    HAVING COUNT(*) < ?
 		       AND COUNT(*) FILTER (WHERE state != ?) < ?
 		       AND COALESCE(SUM(ciphertext_bytes) FILTER (WHERE state != ?), 0) <= ?
+		) AND EXISTS (
+		    SELECT COUNT(*) FROM main.relay_attachments WHERE relay_id = ? AND generation_id = ? AND sender_id = ?
+		    HAVING COUNT(*) < ?
+		       AND COUNT(*) FILTER (WHERE state != ?) < ?
+		       AND COALESCE(SUM(ciphertext_bytes) FILTER (WHERE state != ?), 0) <= ?
 		)`, scope.RelayID, scope.GenerationID, candidateID[:], request.RequestID[:], address.SenderID, address.SenderDeviceID,
 		address.EnvelopeID, address.RecipientID, address.RecipientDeviceID, request.SenderGrantID, request.RecipientGrantID,
 		request.RouteRevision, request.CiphertextBytes, request.CiphertextDigest[:], expiryMS, AttachmentReserved,
 		scope.RelayID, scope.GenerationID, limits.MaxRetainedReservations, AttachmentReleased, limits.MaxReservations,
-		AttachmentReleased, limits.MaxReservedBytes-request.CiphertextBytes)
+		AttachmentReleased, limits.MaxReservedBytes-request.CiphertextBytes,
+		scope.RelayID, scope.GenerationID, address.SenderID, limits.MaxSenderRetained, AttachmentReleased,
+		limits.MaxSenderReservations, AttachmentReleased, limits.MaxSenderReservedBytes-request.CiphertextBytes)
 	if err != nil {
 		return AttachmentReservation{}, err
 	}
@@ -150,6 +173,45 @@ func LoadAttachment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, id [
 		err = ErrAttachmentUnavailable
 	}
 	return row, err
+}
+
+// ExpiredAttachments only selects candidates. The caller still fences the
+// object and rechecks eligibility before starting a filesystem effect.
+func ExpiredAttachments(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	after AttachmentCleanupCursor, batch int) ([]AttachmentCleanupCursor, error) {
+	if batch < 1 || batch > 64 || now.UnixMilli() <= 0 || after.ExpiresAtMS < 0 ||
+		(after.ExpiresAtMS == 0) != (after.ID == [32]byte{}) {
+		return nil, ErrAttachmentUnavailable
+	}
+	if err := checkAttachmentScope(ctx, tx, scope); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT expires_at_ms, object_id FROM main.relay_attachments
+		WHERE relay_id = ? AND generation_id = ? AND state != 4 AND expires_at_ms <= ?
+		AND (expires_at_ms, object_id) > (?, ?)
+		ORDER BY expires_at_ms, object_id LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(),
+		after.ExpiresAtMS, after.ID[:], batch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	candidates := make([]AttachmentCleanupCursor, 0, batch)
+	for rows.Next() {
+		var candidate AttachmentCleanupCursor
+		var id []byte
+		if err := rows.Scan(&candidate.ExpiresAtMS, &id); err != nil {
+			return nil, err
+		}
+		if len(id) != len(candidate.ID) {
+			return nil, ErrAttachmentJournal
+		}
+		copy(candidate.ID[:], id)
+		if candidate.ExpiresAtMS <= 0 || candidate.ID == [32]byte{} {
+			return nil, ErrAttachmentJournal
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates, rows.Err()
 }
 
 func AuthorizeAttachment(ctx context.Context, tx *sql.Tx, now time.Time, expected AttachmentReservation) error {

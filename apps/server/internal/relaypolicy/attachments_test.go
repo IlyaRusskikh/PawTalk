@@ -25,7 +25,8 @@ func TestAttachmentLedgerReservationAndCleanupAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	limits := AttachmentLimits{MaxAttachmentBytes: 12, MaxReservedBytes: 12, MaxReservations: 2,
-		MaxRetainedReservations: 3, MaxTTL: 45 * time.Minute}
+		MaxRetainedReservations: 3, MaxSenderReservedBytes: 12, MaxSenderReservations: 2, MaxSenderRetained: 3,
+		MaxTTL: 45 * time.Minute}
 	request := AttachmentRequest{
 		RequestID: [32]byte{1},
 		Address: DeviceEnvelopeAddress{
@@ -160,7 +161,7 @@ func TestAttachmentLedgerConcurrentWritersShareCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	limits := AttachmentLimits{MaxAttachmentBytes: 7, MaxReservedBytes: 7, MaxReservations: 1,
-		MaxRetainedReservations: 8, MaxTTL: time.Hour}
+		MaxRetainedReservations: 8, MaxSenderReservedBytes: 7, MaxSenderReservations: 1, MaxSenderRetained: 8, MaxTTL: time.Hour}
 	results := make(chan error, 8)
 	for attempt := byte(1); attempt <= 8; attempt++ {
 		go func() {
@@ -188,5 +189,86 @@ func TestAttachmentLedgerConcurrentWritersShareCapacity(t *testing.T) {
 	}
 	if admitted != 1 {
 		t.Fatalf("concurrent reserves admitted %d, want 1", admitted)
+	}
+}
+
+func TestAttachmentLedgerFencesProfileCapacityAndPagesExpiry(t *testing.T) {
+	ctx := t.Context()
+	db, now := newGrantTestDB(t), grantTime()
+	scope := FriendCodeScope{RelayID: "relay", GenerationID: "generation"}
+	for _, profile := range []string{"first", "second", "recipient"} {
+		addFriendCodeGrant(t, db, now, profile+"-grant", profile)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO main.relay_server_authority VALUES (1, ?, ?, 1, 'fixture', 'fixture')",
+		scope.RelayID, scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	limits := AttachmentLimits{MaxAttachmentBytes: 5, MaxReservedBytes: 10, MaxReservations: 5, MaxRetainedReservations: 9,
+		MaxSenderReservedBytes: 5, MaxSenderReservations: 2, MaxSenderRetained: 2, MaxTTL: time.Minute}
+	at := now.Add(30 * time.Second)
+	reserve := func(profile, device string, id byte, size int64, expires time.Time, want error) AttachmentReservation {
+		t.Helper()
+		var record AttachmentReservation
+		err := grantTxn(ctx, db, func(tx *sql.Tx) error {
+			var err error
+			record, err = ReserveAttachment(ctx, tx, scope, now, limits, [32]byte{id}, AttachmentRequest{
+				RequestID: [32]byte{id},
+				Address: DeviceEnvelopeAddress{
+					DeviceEnvelopeKey: DeviceEnvelopeKey{SenderID: profile, SenderDeviceID: device, EnvelopeID: "envelope"},
+					RecipientID:       "recipient", RecipientDeviceID: "recipient-device",
+				},
+				SenderGrantID: profile + "-grant", RecipientGrantID: "recipient-grant", RouteRevision: 1,
+				ExpiresAt: expires, CiphertextBytes: size,
+			})
+			return err
+		})
+		if !errors.Is(err, want) {
+			t.Fatalf("reserve %d for %s: got %v, want %v", id, profile, err, want)
+		}
+		return record
+	}
+	first := reserve("first", "device-a", 1, 3, at, nil)
+	reserve("first", "device-b", 2, 3, at, ErrAttachmentFull)
+	sibling := reserve("first", "device-b", 3, 1, at, nil)
+	reserve("first", "device-c", 4, 1, at, ErrAttachmentFull)
+	other := reserve("second", "device-a", 5, 2, at, nil)
+	reserve("second", "device-b", 6, 1, at.Add(time.Second), nil)
+
+	var initial, rest []AttachmentCleanupCursor
+	err := grantTxn(ctx, db, func(tx *sql.Tx) error {
+		// A pending removal remains eligible and charged after a restart.
+		if _, err := BeginAttachmentCleanup(ctx, tx, first); err != nil {
+			return err
+		}
+		var err error
+		initial, err = ExpiredAttachments(ctx, tx, scope, at, AttachmentCleanupCursor{}, 2)
+		if err != nil {
+			return err
+		}
+		if len(initial) != 2 || initial[0].ID != first.ID || initial[1].ID != sibling.ID {
+			t.Fatalf("expired first page: %+v", initial)
+		}
+		rest, err = ExpiredAttachments(ctx, tx, scope, at, initial[1], 2)
+		return err
+	})
+	if err != nil || len(rest) != 1 || rest[0].ID != other.ID {
+		t.Fatalf("expired next page: %+v, %v", rest, err)
+	}
+	err = grantTxn(ctx, db, func(tx *sql.Tx) error {
+		if _, err := CompleteAttachmentCleanup(ctx, tx, first); err != nil {
+			return err
+		}
+		if _, err := BeginAttachmentCleanup(ctx, tx, sibling); err != nil {
+			return err
+		}
+		_, err := CompleteAttachmentCleanup(ctx, tx, sibling)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve("first", "device-c", 7, 1, at, ErrAttachmentFull)
+	if replay := reserve("first", "device-a", 1, 3, at, nil); replay.State != AttachmentReleased || replay.ID != first.ID {
+		t.Fatalf("retained replay marker changed: %+v", replay)
 	}
 }

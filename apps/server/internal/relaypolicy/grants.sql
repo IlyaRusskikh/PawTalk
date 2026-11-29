@@ -303,6 +303,9 @@ CREATE TABLE IF NOT EXISTS relay_attachments (
     UNIQUE (relay_id, generation_id, sender_id, sender_device_id, request_id)
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS relay_attachments_expiry ON relay_attachments
+    (relay_id, generation_id, expires_at_ms, object_id) WHERE state != 4;
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox_route_revision (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

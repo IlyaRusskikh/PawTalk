@@ -4,18 +4,25 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"io"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
 
+type relayAttachmentStore interface {
+	matchesAttachmentScope(relaypolicy.FriendCodeScope) bool
+	writeRelayAttachment(context.Context, relayAttachmentReservation, io.Reader) error
+	removeRelayAttachment(context.Context, relayAttachmentReservation) error
+}
+
 // One owner is shared by the attachment runtime of a single managed generation.
 // Transfer callers must bound reads independently: canceling a context cannot
 // interrupt an arbitrary io.Reader blocked inside Read.
 type relayAttachmentMailbox struct {
 	gate      *relayAuthorityGate
-	files     *relayPayloadLease
+	files     relayAttachmentStore
 	authorize authorizeRelayDirectRoute
 	limits    relaypolicy.AttachmentLimits
 	effects   [64]chan struct{}
@@ -30,17 +37,16 @@ type relayAttachmentSubmission struct {
 	CiphertextDigest               [32]byte
 }
 
-func newRelayAttachmentMailbox(gate *relayAuthorityGate, files *relayPayloadLease, authorize authorizeRelayDirectRoute,
+func newRelayAttachmentMailbox(gate *relayAuthorityGate, files relayAttachmentStore, authorize authorizeRelayDirectRoute,
 	limits relaypolicy.AttachmentLimits) (*relayAttachmentMailbox, error) {
 	if gate == nil || gate.runtime == nil || gate.clock == nil || files == nil || authorize == nil {
 		return nil, errRelayDirectRouteDenied
 	}
-	scopeName, err := relayPayloadScopeName(gate.authority.scope)
-	files.mu.RLock()
-	ready := err == nil && files.liveScope == scopeName && files.attachments != nil
-	files.mu.RUnlock()
-	if !ready {
-		return nil, errRelayPayloadUnavailable
+	if !limits.Valid() {
+		return nil, relaypolicy.ErrAttachmentUnavailable
+	}
+	if !files.matchesAttachmentScope(gate.authority.scope) {
+		return nil, relaypolicy.ErrAttachmentUnavailable
 	}
 	mailbox := &relayAttachmentMailbox{gate: gate, files: files, authorize: authorize, limits: limits}
 	for index := range mailbox.effects {
@@ -182,6 +188,37 @@ func (mailbox *relayAttachmentMailbox) upload(ctx context.Context, binding [32]b
 		return relaypolicy.AttachmentReservation{}, err
 	}
 	return result, nil
+}
+
+// Reconcile progresses past failed objects so one failed removal cannot
+// starve later reservations. The next pass retries objects still charged.
+func (mailbox *relayAttachmentMailbox) reconcile(ctx context.Context, after relaypolicy.AttachmentCleanupCursor,
+	batch int) (relaypolicy.AttachmentCleanupCursor, int, error) {
+	var candidates []relaypolicy.AttachmentCleanupCursor
+	if err := mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		candidates, err = relaypolicy.ExpiredAttachments(ctx, tx, mailbox.gate.authority.scope, mailbox.gate.clock(), after, batch)
+		return err
+	}); err != nil {
+		return after, 0, err
+	}
+	var reconciled int
+	var failures []error
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return after, reconciled, errors.Join(append(failures, err)...)
+		}
+		if err := mailbox.expire(ctx, candidate.ID); err != nil {
+			failures = append(failures, err)
+		} else {
+			reconciled++
+		}
+		after = candidate
+	}
+	if len(candidates) < batch {
+		after = relaypolicy.AttachmentCleanupCursor{}
+	}
+	return after, reconciled, errors.Join(failures...)
 }
 
 // Only expired objects can be retired by this private maintenance entry.

@@ -36,7 +36,8 @@ func TestRelayResetReconcilesAttachmentLedgerScope(t *testing.T) {
 						}
 					}
 					_, err := relaypolicy.ReserveAttachment(ctx, tx, fixture.previous.scope, fixture.now, relaypolicy.AttachmentLimits{
-						MaxAttachmentBytes: 64, MaxReservedBytes: 64, MaxReservations: 1, MaxRetainedReservations: 2, MaxTTL: time.Hour,
+						MaxAttachmentBytes: 64, MaxReservedBytes: 64, MaxReservations: 1, MaxRetainedReservations: 2,
+						MaxSenderReservedBytes: 64, MaxSenderReservations: 1, MaxSenderRetained: 2, MaxTTL: time.Hour,
 					}, [32]byte{1}, relaypolicy.AttachmentRequest{
 						RequestID: [32]byte{1},
 						Address: relaypolicy.DeviceEnvelopeAddress{

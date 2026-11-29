@@ -13,7 +13,23 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"pawtalk/server/internal/relaypolicy"
 )
+
+func openManagedAttachmentTestLease(t *testing.T, root string, scope relaypolicy.FriendCodeScope) (relayAttachmentTestLease, string) {
+	t.Helper()
+	lease := openRelayPayloadTestLease(t, root)
+	t.Cleanup(func() {
+		if err := lease.close(); err != nil {
+			t.Error(err)
+		}
+	})
+	directories, err := lease.openGeneration(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lease, directories.attachments
+}
 
 func TestRelayAttachmentFilesPublishRetryCleanupAndRetirement(t *testing.T) {
 	ctx := context.Background()
