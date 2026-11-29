@@ -90,6 +90,9 @@ func (observed verifiedRelayHostObservation) matches(binding relayHostBinding, s
 }
 
 func (runtime *relaySessionRuntime) hostBinding(project string) relayHostBinding {
+	if runtime.hostProject != "" && project != runtime.hostProject {
+		return relayHostBinding{}
+	}
 	return relayHostBinding{Project: project, RelayID: runtime.scope.RelayID,
 		Generation: runtime.scope.GenerationID, RuntimeID: runtime.id}
 }

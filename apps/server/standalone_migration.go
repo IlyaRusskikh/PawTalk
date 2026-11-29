@@ -77,6 +77,13 @@ func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive str
 }
 
 func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate) error {
+	return serveStandaloneRuntimeWithRelay(ctx, runtime, state, certificate, nil)
+}
+
+// Relay composition accepts an already qualified mailbox from its owner.
+// Standalone startup does not create one from environment or diagnostic results.
+func serveStandaloneRuntimeWithRelay(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
+	relay *relayMailboxHTTPHandler) error {
 	stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 	defer stopRelayCheck()
 	media, err := startStandaloneMedia(ctx, state)
@@ -95,8 +102,30 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 	}
 	stopWorkers := runtime.startWorkers(ctx, cfg)
 	defer stopWorkers()
-	server := standaloneHTTPServer(runtime.handlerWithVoice(cfg, target), certificate)
+	server := standaloneHTTPServer(protectedStandaloneHTTPHandler(runtime, cfg, target, relay), certificate)
 	return serveStandaloneTLS(ctx, server, "PawTalk protected API 3 ready.", media.done)
+}
+
+func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, target *url.URL, relay *relayMailboxHTTPHandler) http.Handler {
+	community := runtime.handlerWithVoice(cfg, target)
+	if relay == nil {
+		return community
+	}
+	gate := relay.mailbox.gate
+	if runtime.store == nil || runtime.store.db == nil || gate == nil || gate.runtime == nil || gate.runtime.store == nil ||
+		gate.authority.db != runtime.store.db || gate.runtime.store.db != runtime.store.db ||
+		gate.runtime.store.relayEffectFence() != runtime.store.relayEffectFence() {
+		// Membership and Relay must observe the same database writer and authority fence.
+		return community
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Pass the request unchanged before the Community mux can clean the path.
+		if r.URL.Path == relayMailboxHTTPPath {
+			relay.ServeHTTP(w, r)
+			return
+		}
+		community.ServeHTTP(w, r)
+	})
 }
 
 func serveAutomaticMigration(ctx context.Context, dir, path string, migration *standaloneMigrationStore, state serverState, certificate tls.Certificate) error {

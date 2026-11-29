@@ -198,6 +198,8 @@ The private Server and Manager exchange authenticates a fresh challenge and resp
 
 This is an authenticated observation of the committed checkpoint. A production adapter needs a private local channel, secure in-memory key handoff and a separate fence for operations overlapping a later transition. No key is stored in the Server volume or backup by the observation path.
 
+The standalone API 3 HTTPS server can mount an already configured Relay mailbox when both use the same database writer and authority fence. The mailbox checks requests on its exact path, and the Community and voice handler continues to serve its existing routes. No mailbox is registered by default. A managed Relay session uses the runtime ID provisioned for that launch by Manager, and each operation still requires current authority.
+
 ### Checkpoint of Server authority data
 
 The private Server writer recomputes a bounded, ordered digest over the Relay schema, grants, membership bindings and revocations, scoped friend codes and uses, and signed roster records. A stored revision alone cannot pass when its underlying authority data differs. A new genesis can only be anchored on empty authority state under an explicit host provisioning decision.

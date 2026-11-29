@@ -129,6 +129,7 @@ type relaySessionRuntime struct {
 	mu                 sync.Mutex
 	scope              relaypolicy.FriendCodeScope
 	id                 string
+	hostProject        string
 	limits             relaySessionLimits
 	clock              func() time.Time
 	authorize          authorizeRelaySession
@@ -140,16 +141,38 @@ type relaySessionRuntime struct {
 
 func newRelaySessionRuntime(store *membershipStore, scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
 	authorize authorizeRelaySession) (*relaySessionRuntime, error) {
+	return newBoundRelaySessionRuntime(store, scope, limits, clock, authorize, nil)
+}
+
+// The binding identifies the launch Manager provisioned. Operations still
+// require a fresh verified observation over the private authority transport.
+func newManagedRelaySessionRuntime(store *membershipStore, binding relayHostBinding, limits relaySessionLimits,
+	clock func() time.Time, authorize authorizeRelaySession) (*relaySessionRuntime, error) {
+	if !binding.valid() {
+		return nil, errRelaySessionDenied
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	return newBoundRelaySessionRuntime(store, scope, limits, clock, authorize, &binding)
+}
+
+func newBoundRelaySessionRuntime(store *membershipStore, scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
+	authorize authorizeRelaySession, binding *relayHostBinding) (*relaySessionRuntime, error) {
 	if store == nil || store.db == nil || !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
 		limits.MaxPending <= 0 || limits.MaxActive <= 0 || limits.ChallengeTTL.Milliseconds() <= 0 ||
 		limits.SessionTTL.Milliseconds() <= 0 || clock == nil || authorize == nil {
 		return nil, errRelaySessionDenied
 	}
-	id, err := randomHex(16)
-	if err != nil {
-		return nil, err
+	var id, project string
+	if binding == nil {
+		var err error
+		id, err = randomHex(16)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		id, project = binding.RuntimeID, binding.Project
 	}
-	return &relaySessionRuntime{store: store, scope: scope, id: id, limits: limits, clock: clock, authorize: authorize,
+	return &relaySessionRuntime{store: store, scope: scope, id: id, hostProject: project, limits: limits, clock: clock, authorize: authorize,
 		pending: make(map[string]relaySessionChallenge), active: make(map[[sha256.Size]byte]relaySessionEntry)}, nil
 }
 

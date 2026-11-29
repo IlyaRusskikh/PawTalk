@@ -42,6 +42,43 @@ func validRelayHostTestResponse(t *testing.T, secret [32]byte, request relayHost
 	return relayHostObservationResponse{MAC: relayHostTestMAC(t, secret, "pawtalk-relay-host-observation-response-v1", request)}
 }
 
+func TestManagedRelaySessionUsesProvisionedHostBinding(t *testing.T) {
+	fixture := newRelaySessionTestFixture(t)
+	binding, head, secret, _ := relayHostObservationFixture()
+	binding.RelayID, binding.Generation = fixture.scope.RelayID, fixture.scope.GenerationID
+	clock := func() time.Time { return fixture.now }
+	runtime, err := newManagedRelaySessionRuntime(fixture.store, binding, fixture.limits, clock, fixture.authorize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.stop)
+	challenge := beginRelaySessionTestChallenge(t, runtime, fixture)
+	if challenge.RuntimeID != binding.RuntimeID || runtime.hostBinding(binding.Project) != binding {
+		t.Fatal("challenge or host requests lost the provisioned runtime identity")
+	}
+	otherProject := "pawtalk-111111111111"
+	if runtime.hostBinding(otherProject).valid() {
+		t.Fatal("managed runtime produced a binding for another project")
+	}
+	observe := func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+		return validRelayHostTestResponse(t, secret, request), nil
+	}
+	exact, err := queryRelayHostObservation(t.Context(), binding, head, secret, clock, observe)
+	if err != nil || !runtime.matchesHostObservation(binding.Project, head, exact) ||
+		runtime.matchesHostObservation(otherProject, head, exact) {
+		t.Fatalf("managed observation did not stay scoped to its launch: %v", err)
+	}
+	binding.RuntimeID = strings.Repeat("f", 32)
+	foreign, err := queryRelayHostObservation(t.Context(), binding, head, secret, clock, observe)
+	if err != nil || runtime.matchesHostObservation(binding.Project, head, foreign) {
+		t.Fatalf("accepted observation issued for another runtime: %v", err)
+	}
+	binding.RuntimeID = ""
+	if _, err := newManagedRelaySessionRuntime(fixture.store, binding, fixture.limits, clock, fixture.authorize); !errors.Is(err, errRelaySessionDenied) {
+		t.Fatalf("invalid managed binding: %v", err)
+	}
+}
+
 func TestRelayHostObservationBindsCurrentAuthority(t *testing.T) {
 	binding, head, secret, now := relayHostObservationFixture()
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
