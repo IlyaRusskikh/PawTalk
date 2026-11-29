@@ -51,10 +51,11 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     (toMs !== null && (!Number.isSafeInteger(toMs) || toMs <= 0));
   const invalidRange = fromMs !== null && toMs !== null && fromMs >= toMs;
   const selectedPeer = peerId ?? (senderId || null);
-  const filtered = fromMs !== null || toMs !== null || linksOnly;
+  const incomingOnly = peerId === null && !!senderId;
+  const filtered = fromMs !== null || toMs !== null || linksOnly || incomingOnly;
   const canSearch = !!(normalizedQuery || selectedPeer || filtered) && query.length <= queryLimit &&
     !invalidSender && !invalidDates && !invalidRange;
-  const dateError = invalidDates ? t('Введите допустимые даты получения.') :
+  const dateError = invalidDates ? t('Введите допустимые даты сообщений.') :
     invalidRange ? t('Дата начала не может быть позже даты окончания.') : null;
 
   useEffect(() => { input.current?.focus(); }, []);
@@ -96,7 +97,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     try {
       const cursor = previous?.nextCursor ?? null;
       const page = filtered
-        ? await search(selectedPeer, normalizedQuery, cursor, { fromMs, toMs, linksOnly })
+        ? await search(selectedPeer, normalizedQuery, cursor, { fromMs, toMs, linksOnly, ...(incomingOnly && { incomingOnly: true }) })
         : await search(selectedPeer, normalizedQuery, cursor);
       if (!mayDisplay()) return;
       if (page.status === 'locked' || page.status === 'identity-required') {
@@ -137,14 +138,14 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
           {t('Введите полный ID отправителя из 64 шестнадцатеричных символов.')}
         </p>}
         <div className="friends-history-search-dates">
-          <label>{t('Получено с')}
+          <label>{t('Дата сообщения с')}
             <input type="date" value={from} aria-invalid={invalidDates || invalidRange || undefined}
               aria-describedby={dateError ? errorId + '-date' : errorId + '-timezone'} onChange={event => {
                 setFrom(event.target.value);
                 resetResults();
               }}/>
           </label>
-          <label>{t('Получено по')}
+          <label>{t('Дата сообщения по')}
             <input type="date" value={to} aria-invalid={invalidDates || invalidRange || undefined}
               aria-describedby={dateError ? errorId + '-date' : errorId + '-timezone'} onChange={event => {
                 setTo(event.target.value);
@@ -153,7 +154,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
           </label>
         </div>
         {dateError ? <p id={errorId + '-date'} className="text-error" role="alert">{dateError}</p> :
-          <p id={errorId + '-timezone'}>{t('Даты получения указаны по местному времени.')}</p>}
+          <p id={errorId + '-timezone'}>{t('Даты сообщений указаны по местному времени.')}</p>}
         <label className="friends-history-search-links">
           <input type="checkbox" checked={linksOnly} onChange={event => {
             setLinksOnly(event.target.checked);
@@ -165,12 +166,13 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
       {searching && <p role="status">{t('Ищем сообщения…')}</p>}
       {results?.items.length ? <ol className="friends-history-search-results">
         {results.items.map(item => {
-          const timestamp = item.receivedAtMs;
-          const receivedAt = typeof timestamp === 'number' && Number.isSafeInteger(timestamp) ? new Date(timestamp) : null;
-          return <li key={item.peerId + ':' + item.messageId}>
+          const outgoing = item.direction === 'outgoing';
+          const timestamp = outgoing ? item.sentAtMs : item.receivedAtMs;
+          const date = typeof timestamp === 'number' && Number.isSafeInteger(timestamp) ? new Date(timestamp) : null;
+          return <li key={`${item.peerId}:${item.direction ?? 'incoming'}:${item.messageId}`}>
             {peerId === null && <bdi className="friends-history-search-peer" dir="ltr">{item.peerId}</bdi>}
-            {receivedAt && !Number.isNaN(receivedAt.getTime()) &&
-              <time dateTime={receivedAt.toISOString()}>{receivedAt.toLocaleString(language)}</time>}
+            {outgoing && <span>{t('Исходящее')}</span>}
+            {date && !Number.isNaN(date.getTime()) && <time dateTime={date.toISOString()}>{date.toLocaleString(language)}</time>}
             <p dir="auto">{item.text}</p>
           </li>;
         })}

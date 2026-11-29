@@ -861,6 +861,36 @@ test('explicit outgoing removal and mixed clear preserve the legacy incoming req
   assert.equal(outgoingRemove.mock.callCount(), 1);
 });
 
+test('global search merges outgoing-only friends with the incoming archive and respects sender and dates', async t => {
+  const dated = { messageId: id('7'), sequence: null, text: 'Private outgoing message', sentAtMs: 500,
+    deliveryStatus: 'queued', direction: 'outgoing' };
+  const readConversationTimeline = t.mock.fn(async input => {
+    assert.equal(input.includeReceivedAt, true);
+    return { items: [dated], nextCursor: null };
+  });
+  const setup = conversationFixture(t, undefined, undefined, { readConversationTimeline });
+  const friend = setup.peer();
+  const former = setup.peer();
+  await setup.setFriend(friend, 40);
+  setup.setMailbox(former.id, 1);
+  const service = setup.start();
+  const global = { peerId: null, query: 'private', cursor: null };
+  const result = await service.search(global);
+  assert.equal(result.status, 'ready');
+  assert.deepEqual(result.items.find(item => item.peerId === friend.id), {
+    peerId: friend.id, messageId: dated.messageId, sequence: null, direction: 'outgoing', sentAtMs: 500, text: dated.text,
+  });
+  assert.equal(result.items.filter(item => item.peerId === former.id).length, 1);
+  assert.equal(readConversationTimeline.mock.callCount(), 1);
+  const filters = { fromMs: 499, toMs: 501, linksOnly: false };
+  assert.deepEqual((await service.search({ ...global, filters })).items.map(item => item.peerId), [friend.id]);
+  assert.deepEqual((await service.search({ ...global, peerId: friend.id, filters: { ...filters, incomingOnly: true } })).items, []);
+  assert.deepEqual(await service.search({ ...global, filters: { ...filters, incomingOnly: true } }), { status: 'invalid-request' });
+  await setup.setFriend(friend, null, true);
+  assert.deepEqual((await service.search({ ...global, filters })).items, []);
+  assert.equal(readConversationTimeline.mock.callCount(), 2);
+});
+
 test('confirmed history returns the scoped reply preview and omits storage-only fields', async t => {
   const original = id('8');
   const reply = { messageId: original, direction: 'outgoing', status: 'available', preview: 'Verified quote' };

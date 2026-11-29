@@ -300,6 +300,12 @@ function openTransaction(connection, profileId) {
     return record === null ? 0 : sequenceNumber(record.readBigUInt64BE());
   }
 
+  async function readHistoryReceivedAt(history, messageId, item) {
+    const receivedAtMs = await readSequence(history.receivedAt + messageId);
+    if (receivedAtMs > maxDateMs) throw new Error('Invalid DM history date');
+    if (receivedAtMs > 0) item.receivedAtMs = receivedAtMs;
+  }
+
   async function advanceActivity(history) {
     const previous = await readSequence(history.activityHead);
     const activity = await readSequence(history.activity);
@@ -427,9 +433,11 @@ function openTransaction(connection, profileId) {
         await connection.put(key, record, true);
       });
     },
-    readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs }) {
+    readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false }) {
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
-          !Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid DM timeline options');
+          !Number.isSafeInteger(nowMs) || nowMs <= 0 || typeof includeReceivedAt !== 'boolean') {
+        throw new Error('Invalid DM timeline options');
+      }
       const timeline = timelineKeys(owner, peerId);
       const before = cursor?.before ?? '';
       if (cursor !== null) {
@@ -470,6 +478,7 @@ function openTransaction(connection, profileId) {
           const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
           if (content === null) throw new Error('Missing incoming DM timeline reference');
           const item = await projectBookmark(timeline.incoming, messageId, { messageId, text: historyText(content), sequence });
+          if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
           items.push(await projectReply(timeline, owner, peerId, item));
         }
         const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
@@ -590,11 +599,7 @@ function openTransaction(connection, profileId) {
             const content = await read(logicalMessageKey(scope, messageId), maxTextBytes);
             if (content === null) throw new Error('Invalid DM history reference');
             const item = { messageId, text: historyText(content), sequence };
-            if (includeReceivedAt) {
-              const receivedAtMs = await readSequence(history.receivedAt + messageId);
-              if (receivedAtMs > maxDateMs) throw new Error('Invalid DM history date');
-              if (receivedAtMs > 0) item.receivedAtMs = receivedAtMs;
-            }
+            if (includeReceivedAt) await readHistoryReceivedAt(history, messageId, item);
             items.push(await projectReply(null, owner, peerId, await projectBookmark(history, messageId, item)));
           }
           if (recent.length > limit) {

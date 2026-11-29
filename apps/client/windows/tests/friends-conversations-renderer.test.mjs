@@ -812,8 +812,8 @@ async function run() {
       .find(element => element.textContent.trim() === label)?.querySelector('input');
   }
   const senderField = () => searchField('ID отправителя');
-  const fromField = () => searchField('Получено с');
-  const toField = () => searchField('Получено по');
+  const fromField = () => searchField('Дата сообщения с');
+  const toField = () => searchField('Дата сообщения по');
   const linksField = () => searchField('Только сообщения со ссылками');
   function changeFilter(field, value) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
@@ -832,7 +832,7 @@ async function run() {
     'Incomplete sender ID was not rejected');
   check(!searchControl('Найти'), 'Search accepted an incomplete sender ID');
   changeFilter(senderField(), secondPeer);
-  (await applyFilteredSearch(secondPeer)).resolve(searchPage([]));
+  (await applyFilteredSearch(secondPeer, { fromMs:null, toMs:null, linksOnly:false, incomingOnly:true })).resolve(searchPage([]));
   await until(() => searchShows(noSearchMatches), 'Sender-only search did not accept empty text');
 
   changeFilter(fromField(), '2026-02-01');
@@ -845,6 +845,7 @@ async function run() {
     fromMs:new Date(2026, 0, 31).getTime(),
     toMs:new Date(2026, 1, 1).getTime(),
     linksOnly:true,
+    incomingOnly:true,
   };
   const dailyCursor = 'daily-filter-continuation';
   (await applyFilteredSearch(secondPeer, localDay)).resolve(searchPage([
@@ -866,8 +867,12 @@ async function run() {
   linksField().click();
   (await applyFilteredSearch(null, { fromMs:null, toMs:null, linksOnly:true })).resolve(searchPage([
     searchHit(peerId, 'c', 'https://fixture.invalid/ <img src=x>'),
+    { ...searchHit(peerId, 'c', 'https://fixture.invalid/ outgoing result', null), direction:'outgoing', sentAtMs:1000 },
   ]));
   await until(() => searchShows('https://fixture.invalid/ <img src=x>'), 'Links-only search did not accept blank text');
+  check(searchShows('Исходящее') && searchShows('outgoing result') &&
+    searchDialog().querySelector('.friends-history-search-results time').dateTime === new Date(1000).toISOString(),
+    'Outgoing search result did not retain its direction or sent timestamp');
   check(!searchDialog().querySelector('.friends-history-search-results img, .friends-history-search-results a, .friends-history-search-results video'),
     'Local search opened rich or remote content from a received snippet');
   await closeSearch(filterOpener);

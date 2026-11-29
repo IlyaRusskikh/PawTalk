@@ -19,12 +19,15 @@ function validReceivedAt(value) {
 }
 
 function normalizeSearchFilters(filters) {
-  if (!filters || typeof filters !== 'object' || Array.isArray(filters) || Reflect.ownKeys(filters).length !== 3 ||
+  if (!filters || typeof filters !== 'object' || Array.isArray(filters) ||
+      Reflect.ownKeys(filters).length !== (Object.hasOwn(filters, 'incomingOnly') ? 4 : 3) ||
       !Object.hasOwn(filters, 'fromMs') || !Object.hasOwn(filters, 'toMs') || !Object.hasOwn(filters, 'linksOnly')) return null;
   const { fromMs, toMs, linksOnly } = filters;
+  const incomingOnly = Object.hasOwn(filters, 'incomingOnly') ? filters.incomingOnly : false;
   if ((fromMs !== null && !validReceivedAt(fromMs)) || (toMs !== null && !validReceivedAt(toMs)) ||
-      (fromMs !== null && toMs !== null && fromMs >= toMs) || typeof linksOnly !== 'boolean') return null;
-  return { fromMs, toMs, linksOnly };
+      (fromMs !== null && toMs !== null && fromMs >= toMs) || typeof linksOnly !== 'boolean' ||
+      typeof incomingOnly !== 'boolean') return null;
+  return { fromMs, toMs, linksOnly, incomingOnly };
 }
 
 function firstHttpLink(text) {
@@ -77,7 +80,7 @@ function matchSnippet(text, query) {
   return clipPoints(points, start, end);
 }
 
-async function scanIncomingHistory({ peerId, query, filters, cursor, mayRead, listPeers, readHistory }) {
+async function scanHistory({ peerId, query, filters, cursor, mayRead, listPeers, readHistory }) {
   const position = cursor ? { ...cursor } : { peerId, peerCursor: null, historyCursor: null };
   const items = [];
   let peerPages = 0;
@@ -104,15 +107,21 @@ async function scanIncomingHistory({ peerId, query, filters, cursor, mayRead, li
     const page = await readHistory(position.peerId, position.historyCursor, remaining);
     if (!mayRead()) return null;
     if (page.payload.items.length > remaining) throw new Error('Invalid Friends search history page');
-    for (const { messageId, sequence, text, receivedAtMs } of page.payload.items) {
-      if ((filters.fromMs !== null && (receivedAtMs === undefined || receivedAtMs < filters.fromMs)) ||
-          (filters.toMs !== null && (receivedAtMs === undefined || receivedAtMs >= filters.toMs))) continue;
+    for (const { messageId, sequence, text, receivedAtMs, direction, sentAtMs } of page.payload.items) {
+      const outgoing = direction === 'outgoing';
+      if (filters.incomingOnly && outgoing) continue;
+      const timestamp = outgoing ? sentAtMs : receivedAtMs;
+      if ((filters.fromMs !== null && (timestamp === undefined || timestamp < filters.fromMs)) ||
+          (filters.toMs !== null && (timestamp === undefined || timestamp >= filters.toMs))) continue;
       const link = filters.linksOnly ? firstHttpLink(text) : null;
       if (filters.linksOnly && !link) continue;
       const snippet = query ? matchSnippet(text, query) : filterSnippet(text, link);
       if (snippet === null) continue;
       const hit = { peerId: position.peerId, messageId, sequence, text: snippet };
-      if (receivedAtMs !== undefined) hit.receivedAtMs = receivedAtMs;
+      if (outgoing) {
+        hit.direction = 'outgoing';
+        hit.sentAtMs = sentAtMs;
+      } else if (receivedAtMs !== undefined) hit.receivedAtMs = receivedAtMs;
       items.push(hit);
     }
     position.historyCursor = page.cursor;
@@ -124,4 +133,4 @@ async function scanIncomingHistory({ peerId, query, filters, cursor, mayRead, li
   return { payload: { items }, cursor: position };
 }
 
-module.exports = { normalizeSearchQuery, normalizeSearchFilters, scanIncomingHistory, validReceivedAt };
+module.exports = { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt };

@@ -27,7 +27,8 @@ type FriendsHistoryPage = {
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 type FriendsHistorySearchPage = {
   status: 'ready';
-  items: { peerId: string; messageId: string; sequence: number | null; text: string; receivedAtMs?: number }[];
+  items: ({ peerId: string; messageId: string; sequence: number | null; text: string } &
+    ({ direction?: never; receivedAtMs?: number } | { direction: 'outgoing'; sentAtMs: number }))[];
   nextCursor: string | null;
 } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsHistoryRemoveResult = { status: 'removed' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -56,7 +57,7 @@ type FriendsNotificationPreferencesResult<Status extends 'ready' | 'updated'> = 
   preferences: FriendsNotificationPreferences;
   effective?: FriendsEffectiveNotificationPreferences;
 } | Exclude<FriendsHistoryPage, { status: 'ready' }> | (Status extends 'updated' ? { status: 'none' } : never);
-type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean };
+type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean; incomingOnly?: true };
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
   outgoingHistory?: true;

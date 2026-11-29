@@ -8,7 +8,7 @@ const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./f
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
-const { normalizeSearchQuery, normalizeSearchFilters, scanIncomingHistory, validReceivedAt } =
+const { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt } =
   require('./friends-history-search.cjs');
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
 
@@ -110,10 +110,10 @@ function readSearchRequest(request) {
   if (peerId !== null && (typeof peerId !== 'string' || !profilePattern.test(peerId))) return null;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
   const query = normalizeSearchQuery(request.query);
-  const filters = hasFilters ? normalizeSearchFilters(request.filters) : { fromMs: null, toMs: null, linksOnly: false };
-  if (query === null || !filters ||
+  const filters = hasFilters ? normalizeSearchFilters(request.filters) : { fromMs: null, toMs: null, linksOnly: false, incomingOnly: false };
+  if (query === null || !filters || (filters.incomingOnly && peerId === null) ||
       (!query && peerId === null && filters.fromMs === null && filters.toMs === null && !filters.linksOnly)) return null;
-  const searchKey = JSON.stringify([query, filters.fromMs, filters.toMs, filters.linksOnly]);
+  const searchKey = JSON.stringify([query, filters.fromMs, filters.toMs, filters.linksOnly, filters.incomingOnly]);
   return { peerId, query, filters, cursor, searchKey };
 }
 
@@ -746,6 +746,36 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  async function readSearchPeers(tx, profileId, cursor, incomingOnly) {
+    const archive = projectConversations(await tx.listIncomingConversations({ profileId, cursor, limit: 1 }));
+    if (incomingOnly || typeof tx.readConversationTimeline !== 'function' || typeof tx.listFriendsPairPeers !== 'function') return archive;
+    // Merge the two descending scans. An empty archive page can still mark a
+    // scanned peer, so its boundary must be compared before advancing either.
+    const pairs = await tx.listFriendsPairPeers(profileId, cursor ?? '', 2);
+    const archivedPeer = archive.payload.peers[0];
+    const archiveBoundary = archivedPeer ?? archive.cursor ?? '';
+    const firstPair = pairs[0] ?? '';
+    const next = archiveBoundary > firstPair ? archiveBoundary : firstPair;
+    if (!next) return archive;
+    const peers = next === archivedPeer || next === firstPair ? [next] : [];
+    const hasMore = archive.cursor !== null || (!!archiveBoundary && archiveBoundary < next) ||
+      (!!firstPair && firstPair < next) || pairs.length > 1;
+    return { payload: { peers }, cursor: hasMore ? next : null };
+  }
+
+  async function readSearchHistory(tx, store, profileId, peerId, cursor, limit, incomingOnly) {
+    const input = { profileId, peerId, cursor, limit, includeReceivedAt: true };
+    if (!incomingOnly && (cursor === null || cursor.phase === 'timeline') && typeof tx.readConversationTimeline === 'function') {
+      const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+      if (await readCurrentFriend(tx, pairs, profileId, peerId)) {
+        const timeline = await tx.readConversationTimeline({ ...input, nowMs: now() });
+        if (timeline) return projectPage(timeline, true, true);
+      }
+    }
+    if (cursor?.phase === 'timeline') throw new Error('Friends search timeline is unavailable');
+    return projectPage(await tx.readIncomingHistory(input), true);
+  }
+
   async function readPage(request, epoch, operation) {
     try {
       await closure;
@@ -884,15 +914,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else if (bookmarkList) {
         page = await current.store.transaction(tx => tx.listIncomingBookmarks({ ...options, peerId: request.peerId }));
       } else if (search) {
-        page = await current.store.transaction(tx => scanIncomingHistory({
+        const store = current.store;
+        page = await store.transaction(tx => scanHistory({
           peerId: request.peerId, query: request.query, filters: request.filters,
           cursor: options.cursor, mayRead: () => allowed(epoch),
-          listPeers: async cursor => projectConversations(await tx.listIncomingConversations({
-            profileId, cursor, limit: 1,
-          })),
-          readHistory: async (peerId, cursor, limit) => projectPage(await tx.readIncomingHistory({
-            profileId, peerId, cursor, limit, includeReceivedAt: true,
-          }), true),
+          listPeers: cursor => readSearchPeers(tx, profileId, cursor, request.filters.incomingOnly),
+          readHistory: (peerId, cursor, limit) => readSearchHistory(tx, store, profileId, peerId, cursor, limit, request.filters.incomingOnly),
         }));
       } else if (directory) {
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });

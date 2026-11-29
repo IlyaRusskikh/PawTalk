@@ -258,7 +258,7 @@ A confirmed conversation can hold a local text draft in the shared formatting ed
 
 Personal history uses the same Markdown display as channel messages. Web links require deliberate activation. Merely opening a conversation never fetches linked GIFs or other remote previews.
 
-Search in Paw checks the active profile’s saved incoming messages, including older archive records and former conversations. It can cover a single conversation or the entire local history. Matching is literal and case-insensitive. The app reads bounded pages from the encrypted store and shows excerpts. A page without matches may still have more history to search. The search stays on the device and uses the same protected access as history.
+Search in Paw checks saved incoming and outgoing messages in confirmed conversations and incoming records in the existing archive, including former conversations. It can cover one conversation or search across them. Searching by a contact’s sender ID limits results to messages from that contact. Date filters use sent time for outgoing messages and received time for incoming ones. Matching is literal and case-insensitive, and the app reads bounded pages from the encrypted store. A page without matches may still have more history to search. The search stays on the device and uses the same protected access as history.
 
 You can remove an individual incoming message from this device’s history, including from the archive. The encrypted inbox retains a digest so duplicate delivery can be recognized after removal. Removed messages are skipped in history and search and omitted from unread counts. The action applies to the local profile on this device.
 
