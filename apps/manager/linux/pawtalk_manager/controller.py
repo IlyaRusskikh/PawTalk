@@ -1287,6 +1287,8 @@ class Controller:
                 self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
 
     def transaction(self,state,config,kind,*,resume=None):
+        if kind in ('backup', 'configure', 'protected-migration', 'restore', 'server-update'):
+            self._require_backup_checkpoint()
         if sys.platform == 'linux' and kind != 'restore':
             pending_reset = self._read_relay_reset_operation()
             if pending_reset is not None and pending_reset.get('resume') is True:
@@ -1334,7 +1336,13 @@ class Controller:
             if p.name not in (pinned,protected_backup):
                 shutil.rmtree(p)
 
+    def _require_backup_checkpoint(self):
+        check = getattr(self.runtime, 'require_backup_checkpoint', None)
+        if check is not None:
+            check()
+
     def backup(self,entry,resume=True):
+        self._require_backup_checkpoint()
         state,config = entry['previous'],entry['config']
         if resume:
             self.require_compatible_server(state)
@@ -1347,9 +1355,11 @@ class Controller:
         name = 'backup-'+uuid.uuid4().hex[:12]
         temporary = self.backups/('.'+name)
         temporary.mkdir(mode=0o700)
-        secure(temporary)
-        self.runtime.stop(state,config)
+        stopped = False
         try:
+            secure(temporary)
+            self.runtime.stop(state,config)
+            stopped = True
             archive = temporary/'data.tar'
             self.runtime.export(state,archive)
             os.chmod(archive,0o600)
@@ -1362,6 +1372,7 @@ class Controller:
                 metadata['managerSha256'] = checksum(temporary/'manager.tar.gz')
             save(temporary/'metadata.json',metadata)
             secure(temporary)
+            self._require_backup_checkpoint()
             os.rename(temporary,self.backups/name)
             sync_directory(self.backups)
             entry.update(backup=name,phase='backed-up')
@@ -1369,7 +1380,8 @@ class Controller:
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
-            if resume:
+            if resume and stopped:
+                self._require_backup_checkpoint()
                 self.runtime.start(state,config)
                 self.runtime.healthy(state,config,state.get('identity'))
         return name
@@ -1480,6 +1492,8 @@ class Controller:
         if entry['phase'] == 'committed':
             remove(self.journal)
             return True
+        if entry['kind'] == 'backup':
+            self._require_backup_checkpoint()
         state,config = entry['previous'],entry['config']
         if entry['phase'] == 'applying' and entry.get('backup'):
             restored, archive = self.snapshot(entry['backup'])
@@ -1711,6 +1725,7 @@ class Controller:
         return True
 
     def create_backup(self):
+        self._require_backup_checkpoint()
         self.recover()
         state,config = self.state(),self.config()
         was_running = bool(self.runtime.container(state,config)['State'].get('Running'))

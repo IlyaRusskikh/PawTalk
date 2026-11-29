@@ -428,7 +428,31 @@ class NativeRuntime:
         self.check_volume(state)
         return sum(p.stat().st_size for p in self.data(state).rglob('*') if p.is_file())
 
+    def require_backup_checkpoint(self):
+        """Admit the legacy archive path only when Windows Relay is unenrolled."""
+        for directory in (self.root, self.root/'var', self.root/'var/lib', self.control):
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                raise ValueError('Cannot verify Windows Relay enrollment before backup') from error
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Cannot verify Windows Relay enrollment before backup')
+        # A partially published enrollment or a leftover launch fence also
+        # needs reconciliation. File contents and SCM status grant no export.
+        for name in ('relay-windows-enrollment', 'relay-windows-enrollment-journal', 'relay-windows-launch.lock'):
+            try:
+                (self.control/name).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise ValueError('Cannot verify Windows Relay enrollment before backup') from error
+            raise ValueError('Managed Windows Relay backup requires a verified application checkpoint')
+
     def export(self,state,destination):
+        self.require_backup_checkpoint()
         self.check_volume(state)
         with tarfile.open(destination,'x') as archive:
             secure(destination)
