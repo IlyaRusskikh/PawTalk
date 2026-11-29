@@ -1,5 +1,6 @@
-import { Component, createRef, useId } from 'react';
+import { Component, createRef, useEffect, useId, useState } from 'react';
 import type { ComponentPropsWithoutRef } from 'react';
+import { Modal } from './Modal';
 import { t } from './i18n';
 
 type IncompleteSnapshot = { status: 'pending' | 'history-conflict' | 'capacity-incomplete' };
@@ -7,7 +8,7 @@ type PollSnapshot = {
   options: readonly { id: string; label: string }[];
   own?: { status: 'choice'; choiceId: string } | { status: 'withdrawn' | 'conflict' };
   tally?: { options: readonly { choiceId: string; votes: number }[]; votingProfiles: number; conflictingProfiles: number };
-} & ({ status: 'open'; partial?: true } | { status: 'closed'; partial?: never });
+} & ({ status: 'open'; partial?: true; canClose?: true } | { status: 'closed'; partial?: never });
 type ChecklistSnapshot = {
   status: 'ready';
   items: readonly {
@@ -16,6 +17,7 @@ type ChecklistSnapshot = {
     mark: 'checked' | 'unchecked' | 'conflict';
   }[];
   partial?: true;
+  canEdit?: true;
 };
 
 // Protected timeline projection. The renderer receives only the viewer's own
@@ -26,7 +28,15 @@ export type FriendsInteractiveSnapshot =
 
 export type FriendsInteractiveAction =
   | { kind: 'vote'; choiceId: string | null }
-  | { kind: 'mark'; itemId: string; checked: boolean };
+  | { kind: 'mark'; itemId: string; checked: boolean }
+  | { kind: 'close' }
+  | { kind: 'add'; text: string }
+  | { kind: 'rename'; itemId: string; text: string }
+  | { kind: 'remove'; itemId: string };
+
+export type FriendsInteractiveCreation =
+  | { kind: 'poll'; title: string; options: string[]; showInterim: boolean }
+  | { kind: 'checklist'; title: string; items: string[] };
 
 type CardActions = { onAction?: (action: FriendsInteractiveAction) => void; pending?: boolean };
 
@@ -68,6 +78,53 @@ const pendingLabels = {
   'capacity-incomplete': 'История неполная. Достигнут лимит хранения.',
 } as const;
 
+const adminLabels = { close: 'Завершить опрос', add: 'Добавить пункт', rename: 'Переименовать пункт', remove: 'Удалить пункт' } as const;
+type ChecklistEdit = { kind: 'add' } | { kind: 'rename' | 'remove'; itemId: string };
+type CardEdit = { kind: 'close' } | ChecklistEdit;
+
+function InteractiveAdminDialog({ edit, itemText, pending, onCancel, onAction }: {
+  edit: CardEdit; itemText?: string; pending?: boolean; onCancel(): void; onAction(action: FriendsInteractiveAction): void;
+}) {
+  const [text, setText] = useState(edit.kind === 'rename' ? itemText ?? '' : '');
+  const formId = useId();
+  const needsText = edit.kind === 'add' || edit.kind === 'rename';
+  const trimmed = text.trim();
+  const valid = !needsText || (!!trimmed && Array.from(trimmed).length <= 300);
+  function submit() {
+    if (pending || !valid) return;
+    if (edit.kind === 'add') onAction({ kind: 'add', text: trimmed });
+    else if (edit.kind === 'rename') onAction({ kind: 'rename', itemId: edit.itemId, text: trimmed });
+    else if (edit.kind === 'remove') onAction({ kind: 'remove', itemId: edit.itemId });
+    else onAction({ kind: 'close' });
+    onCancel();
+  }
+  return <Modal title={t(adminLabels[edit.kind])} onClose={onCancel} className="poll-dialog"
+    footer={<div className="modal-actions">
+      <button type="button" onClick={onCancel} autoFocus={!needsText}>{t('Отмена')}</button>
+      <button type="submit" form={formId} className="primary" aria-disabled={pending || !valid || undefined}>
+        {t(needsText ? 'Сохранить' : adminLabels[edit.kind])}
+      </button>
+    </div>}>
+    <form id={formId} onSubmit={event => { event.preventDefault(); submit(); }}>
+      {needsText ? <div className="form-fields"><label>{t('Название пункта')}
+        <input autoFocus required maxLength={300} value={text} onChange={event => setText(event.target.value)}/>
+      </label></div> : <>
+        <p>{t(edit.kind === 'close' ? 'Завершить этот опрос?' : 'Удалить этот пункт?')}</p>
+        {itemText && <p dir="auto">{itemText}</p>}
+      </>}
+    </form>
+  </Modal>;
+}
+
+function ClosePoll({ pending, onAction }: { pending?: boolean; onAction: NonNullable<CardActions['onAction']> }) {
+  const [confirm, setConfirm] = useState(false);
+  return <>
+    <button type="button" className="poll-close" aria-disabled={pending || undefined}
+      onClick={() => { if (!pending) setConfirm(true); }}>{t(adminLabels.close)}</button>
+    {confirm && <InteractiveAdminDialog edit={{ kind: 'close' }} pending={pending} onAction={onAction} onCancel={() => setConfirm(false)}/>}
+  </>;
+}
+
 function PollOptions({ poll, onAction, pending }: { poll: PollSnapshot } & CardActions) {
   const vote = poll.status === 'open' && !poll.partial ? onAction : undefined;
   const tally = poll.tally;
@@ -95,8 +152,11 @@ function PollOptions({ poll, onAction, pending }: { poll: PollSnapshot } & CardA
         </li>;
       })}
     </ul>
-    {vote && poll.own?.status === 'choice' && <button type="button" className="poll-close" aria-disabled={pending || undefined}
-      onClick={() => { if (!pending) vote({ kind: 'vote', choiceId: null }); }}>{t('Отозвать голос')}</button>}
+    {vote && poll.status === 'open' && (poll.own?.status === 'choice' || poll.canClose) && <div className="friends-poll-actions">
+      {poll.own?.status === 'choice' && <button type="button" className="poll-close" aria-disabled={pending || undefined}
+        onClick={() => { if (!pending) vote({ kind: 'vote', choiceId: null }); }}>{t('Отозвать голос')}</button>}
+      {poll.canClose && <ClosePoll pending={pending} onAction={vote}/>}
+    </div>}
     {poll.own?.status === 'withdrawn' && <small className="poll-hint">{t('Ваш голос отозван.')}</small>}
     {poll.own?.status === 'conflict' && <small className="poll-hint">{t('Ваши голоса с разных устройств расходятся.')}</small>}
     {tally && <div className="poll-footer">
@@ -109,6 +169,11 @@ function PollOptions({ poll, onAction, pending }: { poll: PollSnapshot } & CardA
 
 function ChecklistItems({ checklist, onAction, pending }: { checklist: ChecklistSnapshot } & CardActions) {
   const mark = checklist.partial ? undefined : onAction;
+  const editAction = checklist.canEdit ? mark : undefined;
+  const [edit, setEdit] = useState<ChecklistEdit | null>(null);
+  const editItem = edit && 'itemId' in edit ? checklist.items.find(item => item.id === edit.itemId) : null;
+  const editing = !!(editAction && edit && (edit.kind === 'add' || editItem));
+  useEffect(() => { if (edit && !editing) setEdit(null); }, [edit, editing]);
   const labelId = useId();
   return <>
     {checklist.items.length === 0 && <p>{t('В списке пока нет пунктов.')}</p>}
@@ -136,8 +201,18 @@ function ChecklistItems({ checklist, onAction, pending }: { checklist: Checklist
           <button type="button" className="poll-close" aria-disabled={pending || undefined}
             onClick={() => { if (!pending) mark({ kind: 'mark', itemId: item.id, checked: false }); }}>{t('Снять отметку')}</button>
         </div>}
+        {editAction && <div className="friends-checklist-resolve" role="group" aria-labelledby={`${labelId}-${index}`}>
+          <button type="button" className="poll-close" aria-disabled={pending || undefined}
+            onClick={() => { if (!pending) setEdit({ kind: 'rename', itemId: item.id }); }}>{t(adminLabels.rename)}</button>
+          <button type="button" className="poll-close" aria-disabled={pending || undefined}
+            onClick={() => { if (!pending) setEdit({ kind: 'remove', itemId: item.id }); }}>{t(adminLabels.remove)}</button>
+        </div>}
       </li>)}
     </ul>
+    {editAction && <button type="button" className="poll-close" aria-disabled={pending || undefined}
+      onClick={() => { if (!pending) setEdit({ kind: 'add' }); }}>{t(adminLabels.add)}</button>}
+    {editing && edit && editAction && <InteractiveAdminDialog edit={edit} pending={pending} onAction={editAction}
+      itemText={editItem?.label.status === 'value' ? editItem.label.text : undefined} onCancel={() => setEdit(null)}/>}
     {checklist.partial && <p role="status">{t(incompleteHistory)}</p>}
   </>;
 }

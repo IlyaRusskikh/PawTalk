@@ -93,6 +93,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   attachmentToken?: string;
   canReply?: true;
   canInteract?: true;
+  canCreateInteractive?: true;
   deliveryToken?: string;
   updateCursor?: string;
 })
@@ -147,6 +148,8 @@ interface Window {
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     actOnFriendsInteractiveMessage?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing';
       action: import('./FriendsInteractiveCard').FriendsInteractiveAction }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;
+    createFriendsInteractiveMessage?(input: { peerId: string; token: string; operationId: string;
+      creation: import('./FriendsInteractiveCard').FriendsInteractiveCreation }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;
     retryFriendsAttachment?(input: { peerId: string; messageId: string; token: string }): Promise<FriendsAttachmentRetryResult>;
     getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;
     changeFriendsRelationship?(peerId: string, action: FriendsRelationshipAction, token: string): Promise<FriendsRelationshipChangeResult>;

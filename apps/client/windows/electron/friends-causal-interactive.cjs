@@ -204,6 +204,13 @@ function checklistProjection(root, ready, events) {
   return { kind: 'checklist', status: 'ready', items, tombstones: [...tombstones].sort() };
 }
 
+function orderFriendsChecklistItems(rootId, events, items) {
+  const byId = new Map([...events].sort((left, right) => compare(left.id, right.id)).map(event => [event.id, event]));
+  const additions = [...buildGraph(byId).ready].map(id => byId.get(id)).filter(event => event.type === 'checklist.add');
+  const visible = new Map(items.map(item => [item.itemId, item]));
+  return [...byId.get(rootId).items, ...additions].map(({ itemId }) => visible.get(itemId)).filter(Boolean);
+}
+
 // One already-authenticated object's normalized immutable journal. The caller
 // handles object/device binding, writer-chain admission, restore, and display
 // permissions. This is an in-memory projection; IDs are not a wire format.
@@ -227,4 +234,4 @@ function projectFriendsCausalObject({ rootEventId, authorProfileId, peerProfileI
   return { ...projection, ...coverage };
 }
 
-module.exports = { projectFriendsCausalObject, normalizeFriendsCausalEvent };
+module.exports = { projectFriendsCausalObject, normalizeFriendsCausalEvent, orderFriendsChecklistItems };

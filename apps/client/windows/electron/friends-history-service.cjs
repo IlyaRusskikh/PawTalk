@@ -79,24 +79,68 @@ function readRequestAction(input) {
   return { peerId, token, kind, cursor: null };
 }
 
+function hasInteractiveFields(value, fields) {
+  return value && typeof value === 'object' && !Array.isArray(value) && Reflect.ownKeys(value).length === fields.length &&
+    fields.every(field => Object.hasOwn(value, field));
+}
+
+function readInteractiveText(input, max = 300) {
+  if (typeof input !== 'string' || input.length > max * 2) return null;
+  const text = input.trim();
+  return text && Array.from(text).length <= max ? text : null;
+}
+
+const interactiveTarget = (value, kind) => typeof value === 'string' && value.length === kind.length + 65 &&
+  value.startsWith(`${kind}-`) && profilePattern.test(value.slice(kind.length + 1));
+
 function readInteractiveAction(input) {
   const fields = ['peerId', 'token', 'messageId', 'direction', 'action'];
-  if (!input || typeof input !== 'object' || Reflect.ownKeys(input).length !== fields.length ||
-      !fields.every(field => Object.hasOwn(input, field))) return null;
+  if (!hasInteractiveFields(input, fields)) return null;
   const { peerId, token, messageId, direction, action } = input;
   if (typeof peerId !== 'string' || !profilePattern.test(peerId) || typeof token !== 'string' || !cursorPattern.test(token) ||
       typeof messageId !== 'string' || !profilePattern.test(messageId) || !['incoming', 'outgoing'].includes(direction) ||
       !action || typeof action !== 'object' || !Object.hasOwn(action, 'kind')) return null;
   const scope = { peerId, token, messageId, direction };
-  if (action.kind === 'vote' && Reflect.ownKeys(action).length === 2 && Object.hasOwn(action, 'choiceId') &&
-      (action.choiceId === null || (typeof action.choiceId === 'string' && /^option-[a-f0-9]{64}$/.test(action.choiceId)))) {
+  if (action.kind === 'vote' && hasInteractiveFields(action, ['kind', 'choiceId']) &&
+      (action.choiceId === null || interactiveTarget(action.choiceId, 'option'))) {
     return { ...scope, action: { kind: 'vote', choiceId: action.choiceId } };
   }
-  if (action.kind === 'mark' && Reflect.ownKeys(action).length === 3 && ['itemId', 'checked'].every(field => Object.hasOwn(action, field)) &&
-      typeof action.itemId === 'string' && /^item-[a-f0-9]{64}$/.test(action.itemId) && typeof action.checked === 'boolean') {
+  if (action.kind === 'mark' && hasInteractiveFields(action, ['kind', 'itemId', 'checked']) &&
+      interactiveTarget(action.itemId, 'item') && typeof action.checked === 'boolean') {
     return { ...scope, action: { kind: 'mark', itemId: action.itemId, checked: action.checked } };
   }
+  if (action.kind === 'close' && hasInteractiveFields(action, ['kind'])) return { ...scope, action: { kind: 'close' } };
+  if (action.kind === 'remove' && hasInteractiveFields(action, ['kind', 'itemId']) && interactiveTarget(action.itemId, 'item')) {
+    return { ...scope, action: { kind: 'remove', itemId: action.itemId } };
+  }
+  if (action.kind === 'add' && hasInteractiveFields(action, ['kind', 'text'])) {
+    const text = readInteractiveText(action.text);
+    return text ? { ...scope, action: { kind: 'add', text } } : null;
+  }
+  if (action.kind === 'rename' && hasInteractiveFields(action, ['kind', 'itemId', 'text']) && interactiveTarget(action.itemId, 'item')) {
+    const text = readInteractiveText(action.text);
+    return text ? { ...scope, action: { kind: 'rename', itemId: action.itemId, text } } : null;
+  }
   return null;
+}
+
+function readInteractiveCreation(input) {
+  if (!hasInteractiveFields(input, ['peerId', 'token', 'operationId', 'creation'])) return null;
+  const { peerId, token, operationId, creation } = input;
+  if (typeof peerId !== 'string' || !profilePattern.test(peerId) ||
+      ![token, operationId].every(value => typeof value === 'string' && cursorPattern.test(value))) return null;
+  const { kind } = creation ?? {};
+  const choices = kind === 'poll';
+  if ((!choices && kind !== 'checklist') || !hasInteractiveFields(creation,
+    choices ? ['kind', 'title', 'options', 'showInterim'] : ['kind', 'title', 'items'])) return null;
+  const title = readInteractiveText(creation.title);
+  const entries = choices ? creation.options : creation.items;
+  if (!title || !Array.isArray(entries) || entries.length < (choices ? 2 : 1) || entries.length > (choices ? 10 : 100) ||
+      (choices && typeof creation.showInterim !== 'boolean')) return null;
+  const labels = Array.from(entries, entry => readInteractiveText(entry, choices ? 100 : 300));
+  if (labels.some(label => label === null)) return null;
+  return { peerId, token, operationId, creation: choices ? { kind, title, options: labels, showInterim: creation.showInterim }
+    : { kind, title, items: labels } };
 }
 
 function readRequest(request, operation) {
@@ -562,6 +606,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const deviceId = await provider.getDeviceId({ profileId, signal });
       if (!mayProceed() || typeof deviceId !== 'string' || !profilePattern.test(deviceId)) return;
       await requireIdentity();
+      lifecycle.deviceId = deviceId;
       const scoped = source => ({ transaction: (callback, beforeCommit) => source.transaction(async tx => {
         await requireIdentity();
         const result = await callback(tx);
@@ -957,12 +1002,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       Number.isSafeInteger(provider.pageLimit) && provider.pageLimit > 0 ? provider : null;
   }
 
-  async function actOnInteractiveMessage(input) {
-    const request = readInteractiveAction(input);
+  async function mutateInteractiveMessage(input, create) {
+    const request = create ? readInteractiveCreation(input) : readInteractiveAction(input);
     if (!request) return { status: 'invalid-request' };
     const provider = interactiveOutboxProvider();
     if (!interactiveHistoryLimits || typeof provider?.resolveActionTargets !== 'function') return { status: 'unavailable' };
-    const { token, peerId, messageId, direction, action } = request;
+    const { token, peerId, ...mutation } = request;
     const epoch = revision;
     const lease = current;
     const slot = deliverySlot;
@@ -977,16 +1022,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     try {
       await lifecycle.ready;
       if (!requireCurrent()) return { status: 'locked' };
-      if (typeof lifecycle.outbox?.stageAction !== 'function') return { status: 'unavailable' };
+      const method = create ? 'stageCreate' : 'stageAction';
+      if (typeof lifecycle.outbox?.[method] !== 'function') return { status: 'unavailable' };
       const { profileId } = lease;
       const target = await provider.resolveActionTargets({ profileId, peerId, pairRevision: slot.pairRevision, signal, requireCurrent });
       if (!requireCurrent()) return { status: 'locked' };
       if (!target) return { status: 'unavailable' };
-      const result = await lifecycle.outbox.stageAction({ peerId, messageId, direction, action, expectedPairRevision: slot.pairRevision,
+      const result = await lifecycle.outbox[method]({ peerId, ...mutation, expectedPairRevision: slot.pairRevision,
         targetDeviceIds: target.targetDeviceIds, expiresAtMs: target.expiresAtMs, requireCurrent });
-      if (result?.status === 'staged' && !signal.aborted) lifecycle.worker.wake();
+      const staged = result?.status === 'staged' || (create && result?.status === 'already-staged');
+      if (staged && !signal.aborted) lifecycle.worker.wake();
       if (!requireCurrent()) return { status: 'locked' };
-      if (result?.status !== 'staged') return { status: 'unavailable' };
+      if (!staged) return { status: 'unavailable' };
       if (result.historyChanged && onTimelineChanged) void Promise.resolve().then(() => {
         if (requireCurrent()) return onTimelineChanged();
       }).catch(() => {});
@@ -1833,6 +1880,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       try {
         const interactive = await readFriendsInteractiveHistorySnapshot(tx, {
           profileId, peerId, row, limits: interactiveHistoryLimits, requireCurrent,
+          localDeviceId: current?.profileId === profileId ? current.interactiveOutbox?.deviceId : undefined,
         });
         if (interactive && requireCurrent()) row.interactive = interactive;
       } catch (error) {
@@ -2034,6 +2082,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           attachmentSlot = undefined;
           if (!resume && attachmentAudience?.peerId !== request.peerId) clearAttachmentAudience();
         }
+        if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
+          await current.interactiveOutbox?.ready;
+          if (!allowed(epoch)) return revokedStatus(epoch);
+        }
         page = await readConfirmedConversation(current.store, options, request, seek, epoch, resume);
         if (!seek && page.status) clearAttachmentAudience();
       } else if (bookmarkList) {
@@ -2149,7 +2201,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
           payload.deliveryToken = deliveryToken;
           if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
-            payload.canInteract = true;
+            const outbox = current.interactiveOutbox?.outbox;
+            if (typeof outbox?.stageAction === 'function') payload.canInteract = true;
+            if (typeof outbox?.stageCreate === 'function') payload.canCreateInteractive = true;
           }
           if (projection.updateHead) {
             const { head, inboxHead } = projection.updateHead;
@@ -2333,7 +2387,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     setContactHidden: input => read(input, 'hidden'),
     saveConversationDraft: input => read(input, 'draft'),
     sendConversation: input => read(input, 'send'),
-    actOnInteractiveMessage,
+    actOnInteractiveMessage: input => mutateInteractiveMessage(input, false),
+    createInteractiveMessage: input => mutateInteractiveMessage(input, true),
     deliveryStatuses: input => read(input, 'delivery-status'),
     readConversationUpdates: input => read(input, 'conversation-updates'),
     requests: input => read(input, 'requests'),
@@ -2379,6 +2434,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     ['friends-conversation-draft-save', 'saveConversationDraft', 1],
     ['friends-conversation-send', 'sendConversation', 1],
     ['friends-interactive-act', 'actOnInteractiveMessage', 1],
+    ['friends-interactive-create', 'createInteractiveMessage', 1],
     ['friends-conversation-delivery-status', 'deliveryStatuses', 1],
     ['friends-conversation-updates', 'readConversationUpdates', 1],
     ['friends-contacts-list', 'friends', 1],

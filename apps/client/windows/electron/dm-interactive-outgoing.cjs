@@ -2,7 +2,7 @@
 
 const { createHash, randomBytes } = require('node:crypto');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
-const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope } = require('./dm-interactive-envelope.cjs');
+const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope, interactiveDeviceRef } = require('./dm-interactive-envelope.cjs');
 const { checkDMInteractiveObject, hasDMInteractiveWriterFork } = require('./dm-interactive-receive.cjs');
 const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject,
   resolveFriendsInteractiveAction } = require('./friends-interactive-history.cjs');
@@ -14,6 +14,7 @@ const targets = 'dm-interactive-out-target';
 const authored = 'dm-interactive-out-authored';
 const writers = 'dm-interactive-out-writer';
 const queue = 'dm-interactive-out-queue';
+const creations = 'dm-interactive-out-creation';
 const stateCeiling = 1024 * 1024;
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.test(value);
 const isQueueEntry = value => typeof value === 'string' && /^[0-9a-f]{192}(?![\s\S])/.test(value);
@@ -24,6 +25,9 @@ const queueEntry = address => address.recipientProfileId + address.recipientDevi
 const exact = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const actionId = (value, kind) => typeof value === 'string' && value.startsWith(`${kind}-`) && isId(value.slice(kind.length + 1));
+const createId = () => randomBytes(32).toString('hex');
+const validText = (value, maximum = 300) => typeof value === 'string' && value.length <= maximum * 2 &&
+  value.trim().length > 0 && Array.from(value).length <= maximum;
 
 function copyAction(action) {
   if (action?.kind === 'vote' && exact(action, ['kind', 'choiceId']) &&
@@ -32,7 +36,43 @@ function copyAction(action) {
       actionId(action.itemId, 'item') && typeof action.checked === 'boolean') {
     return { kind: 'mark', itemId: action.itemId, checked: action.checked };
   }
+  if (action?.kind === 'close' && exact(action, ['kind'])) return { kind: 'close' };
+  if (action?.kind === 'add' && exact(action, ['kind', 'text']) && validText(action.text)) return { kind: 'add', text: action.text };
+  if (action?.kind === 'rename' && exact(action, ['kind', 'itemId', 'text']) &&
+      actionId(action.itemId, 'item') && validText(action.text)) return { kind: 'rename', itemId: action.itemId, text: action.text };
+  if (action?.kind === 'remove' && exact(action, ['kind', 'itemId']) && actionId(action.itemId, 'item')) {
+    return { kind: 'remove', itemId: action.itemId };
+  }
   throw invalid();
+}
+
+function copyCreation(input) {
+  if (!validText(input?.title)) throw invalid();
+  const { kind, title } = input;
+  if (kind === 'poll' && exact(input, ['kind', 'title', 'options', 'showInterim']) && typeof input.showInterim === 'boolean' &&
+      Array.isArray(input.options) && input.options.length >= 2 && input.options.length <= 10) {
+    const options = Array.from(input.options);
+    if (options.every(option => validText(option, 100))) return { kind, title, options, showInterim: input.showInterim };
+  }
+  if (kind === 'checklist' && exact(input, ['kind', 'title', 'items']) && Array.isArray(input.items) &&
+      input.items.length >= 1 && input.items.length <= 100) {
+    const items = Array.from(input.items);
+    if (items.every(item => validText(item))) return { kind, title, items };
+  }
+  throw invalid();
+}
+
+function createRoot(creation, profileId, closeDeviceRef) {
+  const id = createId();
+  const common = { id, parents: [], actorProfileId: profileId };
+  const definition = { title: creation.title };
+  if (creation.kind === 'poll') {
+    const options = creation.options.map(createId);
+    const labels = creation.options.map((label, index) => ({ optionId: options[index], label }));
+    return { event: { ...common, type: 'poll.create', options, closeDeviceRef },
+      definition: { ...definition, labels, showInterim: creation.showInterim } };
+  }
+  return { event: { ...common, type: 'checklist.create', items: creation.items.map(text => ({ itemId: createId(), text })) }, definition };
 }
 
 class OutgoingUnavailable extends Error {}
@@ -260,52 +300,101 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     }
   }
 
-  async function stageAction(input) {
-    if (!exact(input, ['targetDeviceIds', 'peerId', 'messageId', 'direction', 'action', 'expiresAtMs', 'expectedPairRevision', 'requireCurrent'])) throw invalid();
-    const { targetDeviceIds, peerId, messageId, direction, expiresAtMs, expectedPairRevision, requireCurrent: current } = input;
+  async function runAuthoring(input, write) {
+    const { targetDeviceIds, peerId, expiresAtMs, expectedPairRevision, requireCurrent: current } = input;
     if (!Array.isArray(targetDeviceIds) || targetDeviceIds.length === 0 || targetDeviceIds.length > 10 ||
-        ![peerId, messageId].every(isId) || !['incoming', 'outgoing'].includes(direction) || !positive(expiresAtMs) ||
-        !positive(expectedPairRevision) || typeof current !== 'function') throw invalid();
+        !isId(peerId) || !positive(expiresAtMs) || !positive(expectedPairRevision) || typeof current !== 'function') throw invalid();
     const devices = Array.from(targetDeviceIds);
     if (!devices.every(isId) || new Set(devices).size !== devices.length) throw invalid();
-    const action = copyAction(input.action);
-    const addresses = devices.map(recipientDeviceId => addressFrom({ ...owner, recipientProfileId: peerId, recipientDeviceId,
-      envelopeId: randomBytes(32).toString('hex') }));
     const check = clock(current);
     const requireLive = () => check(expiresAtMs);
     try {
       return await storage.transaction(async tx => {
         requireLive();
         await tx.readInboxActivityHead({ profileId });
-        const revision = await pairRevision(tx, addresses[0], requireLive());
+        const revision = await pairRevision(tx, { recipientProfileId: peerId }, requireLive());
         if (revision !== expectedPairRevision) throw new OutgoingUnavailable();
-        const resolved = await resolveFriendsInteractiveAction(tx, { profileId, peerId, messageId, direction,
-          nowMs: requireLive(), action, readJournal: journal.read, check: requireLive });
-        if (!resolved) throw new OutgoingUnavailable();
-        const targets = [];
-        for (const address of addresses) targets.push(await verifyTarget(tx, address, requireLive));
-        const { originAuthorization } = targets[0];
-        if (targets.some(target => !target.allowDefinitionV2 || target.originAuthorization !== originAuthorization)) throw new OutgoingUnavailable();
-        const { scope, parents, fields } = resolved;
-        const head = await readWriterHead(tx, scope, originAuthorization);
-        const writerSequence = (head?.sequence ?? 0) + 1;
-        const previousWriterEventId = head?.eventId ?? null;
-        const event = { id: randomBytes(32).toString('hex'), parents: [...new Set(head ? [...parents, head.eventId] : parents)].sort(),
-          actorProfileId: profileId, ...fields };
-        const bodyInput = { objectId: scope.objectId, rootMessageId: scope.rootMessageId, rootEventId: scope.rootEventId,
-          authorProfileId: scope.authorProfileId, writerSequence, previousWriterEventId, event };
-        for (let index = 0; index < addresses.length; index++) {
-          const staged = await stageInTransaction({ tx, address: addresses[index], bodyInput, expiresAtMs, revision,
-            target: targets[index], check, action: true });
-          if (staged.status !== 'staged' || (index === 0 && !staged.historyChanged)) throw new OutgoingUnavailable();
-        }
-        return { status: 'staged', historyChanged: true };
+        return write({ tx, peerId, devices, expiresAtMs, revision, check, requireLive });
       }, requireLive);
     } catch (error) {
       if (error instanceof OutgoingUnavailable || error?.code === 'DM_INTERACTIVE_ENVELOPE_INVALID' ||
           error?.code === 'FRIENDS_INTERACTIVE_CAPACITY') return { status: 'unavailable' };
       throw error;
     }
+  }
+
+  async function authorizeFanout({ tx, peerId, devices, requireLive }) {
+    const recipients = [];
+    for (const recipientDeviceId of devices) {
+      const address = addressFrom({ ...owner, recipientProfileId: peerId, recipientDeviceId, envelopeId: createId() });
+      recipients.push({ address, target: await verifyTarget(tx, address, requireLive) });
+    }
+    const { originAuthorization } = recipients[0].target;
+    if (recipients.some(({ target }) => !target.allowDefinitionV2 || target.originAuthorization !== originAuthorization)) {
+      throw new OutgoingUnavailable();
+    }
+    return { originAuthorization, recipients };
+  }
+
+  async function stageFanout({ tx, expiresAtMs, revision, check }, recipients, bodyInput) {
+    let historyChanged = false;
+    for (const { address, target } of recipients) {
+      const staged = await stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check, action: true });
+      if (staged.status !== 'staged') throw new OutgoingUnavailable();
+      historyChanged ||= staged.historyChanged === true;
+    }
+    if (!historyChanged) throw new OutgoingUnavailable();
+    return { status: 'staged', historyChanged: true };
+  }
+
+  async function stageAction(input) {
+    if (!exact(input, ['targetDeviceIds', 'peerId', 'messageId', 'direction', 'action', 'expiresAtMs', 'expectedPairRevision', 'requireCurrent'])) throw invalid();
+    const { messageId, direction } = input;
+    if (!isId(messageId) || !['incoming', 'outgoing'].includes(direction)) throw invalid();
+    const action = copyAction(input.action);
+    return runAuthoring(input, async context => {
+      const { tx, peerId, requireLive } = context;
+      const resolved = await resolveFriendsInteractiveAction(tx, { profileId, peerId, messageId, direction,
+        nowMs: requireLive(), action, readJournal: journal.read, check: requireLive });
+      if (!resolved) throw new OutgoingUnavailable();
+      const { originAuthorization, recipients } = await authorizeFanout(context);
+      const { scope, parents, fields } = resolved;
+      if (action.kind === 'close' && fields.deviceRef !== interactiveDeviceRef(deviceId, originAuthorization)) throw new OutgoingUnavailable();
+      const head = await readWriterHead(tx, scope, originAuthorization);
+      const writerSequence = (head?.sequence ?? 0) + 1;
+      const previousWriterEventId = head?.eventId ?? null;
+      const event = { id: createId(), parents: [...new Set(head ? [...parents, head.eventId] : parents)].sort(),
+        actorProfileId: profileId, ...fields, ...(action.kind === 'add' && { itemId: createId() }) };
+      const body = { objectId: scope.objectId, rootMessageId: scope.rootMessageId, rootEventId: scope.rootEventId,
+        authorProfileId: scope.authorProfileId, writerSequence, previousWriterEventId, event };
+      return stageFanout(context, recipients, body);
+    });
+  }
+
+  async function stageCreate(input) {
+    if (!exact(input, ['targetDeviceIds', 'peerId', 'creation', 'operationId', 'expiresAtMs', 'expectedPairRevision', 'requireCurrent']) ||
+        typeof input.operationId !== 'string' || !/^[a-f0-9]{32}(?![\s\S])/.test(input.operationId)) throw invalid();
+    const { operationId, peerId } = input;
+    const creation = copyCreation(input.creation);
+    const key = `${profileId}.${operationId}`;
+    const binding = { peerId, deviceId, contentDigest: digest(JSON.stringify(creation)) };
+    return runAuthoring(input, async context => {
+      const { tx, requireLive } = context;
+      const prior = await readRecord(tx, creations, key);
+      requireLive();
+      if (prior !== null) {
+        if (Object.entries(binding).some(([field, value]) => prior[field] !== value)) throw new OutgoingUnavailable();
+        return { status: 'already-staged' };
+      }
+      const { originAuthorization, recipients } = await authorizeFanout(context);
+      const { event, definition } = createRoot(creation, profileId, interactiveDeviceRef(deviceId, originAuthorization));
+      const body = { objectId: createId(), rootMessageId: createId(), rootEventId: event.id, authorProfileId: profileId,
+        writerSequence: 1, previousWriterEventId: null, event, definition };
+      const staged = await stageFanout(context, recipients, body);
+      await writeRecord(tx, creations, key, binding, true);
+      requireLive();
+      return staged;
+    });
   }
 
   // This uses a supplied transaction so the current protected route can
@@ -361,7 +450,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     });
   }
 
-  return Object.freeze({ stage, stageAction, readPrepared, list });
+  return Object.freeze({ stage, stageAction, stageCreate, readPrepared, list });
 }
 
 module.exports = { createDMInteractiveOutbox };

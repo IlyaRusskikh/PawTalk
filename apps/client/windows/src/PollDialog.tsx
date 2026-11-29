@@ -3,27 +3,39 @@ import {Modal} from './Modal';
 import {membership} from './membership';
 import {pollDurations, validatePoll} from '../../../../shared/polls.mjs';
 import {t} from './i18n';
+import type {FriendsInteractiveCreation} from './FriendsInteractiveCard';
 
-export function PollDialog({serverId, channelId, onClose, onPosted, commit, canSubmit = true}: {
-  serverId: string; channelId: string; onClose(): void; onPosted(): Promise<void>; canSubmit?: boolean;
-  commit?(question: string, definition: ReturnType<typeof validatePoll>, operationId: string): Promise<void>;
-}) {
+type PollDialogScope = { friends: { commit(creation: Extract<FriendsInteractiveCreation, {kind: 'poll'}>, operationId: string): Promise<void> };
+  serverId?: never; channelId?: never; commit?: never } | { friends?: never; serverId: string; channelId: string;
+  commit?(question: string, definition: ReturnType<typeof validatePoll>, operationId: string): Promise<void> };
+
+export function PollDialog({serverId, channelId, onClose, onPosted, commit, friends, canSubmit = true}: {
+  onClose(): void; onPosted(): Promise<void>; canSubmit?: boolean;
+} & PollDialogScope) {
   const [question, setQuestion] = useState(''), [options, setOptions] = useState(['', '']);
   const [duration, setDuration] = useState(86400), [multiple, setMultiple] = useState(false);
   const [anonymous, setAnonymous] = useState(true), [intermediate, setIntermediate] = useState(true);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const formId=useId();
   const pending = useRef<{signature: string; id: string}|undefined>(undefined);
-  const valid = !!question.trim() && Array.from(question).length <= 300 && options.every(option => !!option.trim());
+  const valid = !!question.trim() && Array.from(question).length <= 300 && options.every(option => !!option.trim()) &&
+    (!friends || options.every(option => Array.from(option.trim()).length <= 100));
   async function publish() {
     if (busy || !valid || !canSubmit) return;
     setBusy(true); setError('');
     try {
-      const definition = validatePoll({options, duration, multiple, anonymous, intermediate});
-      const signature = JSON.stringify({question: question.trim(), definition});
-      if (pending.current?.signature !== signature) pending.current = {signature, id: crypto.randomUUID().replaceAll('-', '')};
-      if (commit) await commit(question.trim(), definition, pending.current.id);
-      else await membership('poll.create', {serverId, channelId, question: question.trim(), definition, requestId: pending.current.id});
+      if (friends) {
+        const creation = {kind: 'poll' as const, title: question.trim(), options: options.map(option => option.trim()), showInterim: intermediate};
+        const signature = JSON.stringify(creation);
+        if (pending.current?.signature !== signature) pending.current = {signature, id: crypto.randomUUID().replaceAll('-', '')};
+        await friends.commit(creation, pending.current.id);
+      } else {
+        const definition = validatePoll({options, duration, multiple, anonymous, intermediate});
+        const signature = JSON.stringify({question: question.trim(), definition});
+        if (pending.current?.signature !== signature) pending.current = {signature, id: crypto.randomUUID().replaceAll('-', '')};
+        if (commit) await commit(question.trim(), definition, pending.current.id);
+        else await membership('poll.create', {serverId, channelId, question: question.trim(), definition, requestId: pending.current.id});
+      }
       await onPosted(); onClose();
     } catch (error) { setError((error as Error).message); }
     finally { setBusy(false); }
@@ -39,12 +51,15 @@ export function PollDialog({serverId, channelId, onClose, onPosted, commit, canS
           </div>)}
           <button type="button" className="poll-add-option" disabled={options.length >= 10} onClick={() => setOptions(values => [...values, ''])}>+ {t('Добавить еще один ответ')}</button></div>
         </fieldset>
-        <label>{t('Срок')}<select disabled={busy} value={duration} onChange={event => setDuration(Number(event.target.value))}>{pollDurations.map((value, index) => <option key={value} value={value}>{[t('1 ч.'), t('4 ч.'), t('8 ч.'), t('24 ч.'), t('3 дня'), t('1 неделя'), t('2 недели')][index]}</option>)}</select></label>
+        {!friends && <label>{t('Срок')}<select disabled={busy} value={duration} onChange={event => setDuration(Number(event.target.value))}>{pollDurations.map((value, index) => <option key={value} value={value}>{[t('1 ч.'), t('4 ч.'), t('8 ч.'), t('24 ч.'), t('3 дня'), t('1 неделя'), t('2 недели')][index]}</option>)}</select></label>}
         <div className="poll-settings">
-          <label className="inline-check"><input type="checkbox" disabled={busy} checked={multiple} onChange={event => setMultiple(event.target.checked)}/>{t('Разрешить несколько ответов')}</label>
-          <label className="inline-check"><input type="checkbox" disabled={busy} checked={anonymous} onChange={event => setAnonymous(event.target.checked)}/>{t('Анонимное голосование')}</label>
+          {!friends && <>
+            <label className="inline-check"><input type="checkbox" disabled={busy} checked={multiple} onChange={event => setMultiple(event.target.checked)}/>{t('Разрешить несколько ответов')}</label>
+            <label className="inline-check"><input type="checkbox" disabled={busy} checked={anonymous} onChange={event => setAnonymous(event.target.checked)}/>{t('Анонимное голосование')}</label>
+          </>}
           <label className="inline-check"><input type="checkbox" disabled={busy} checked={intermediate} onChange={event => setIntermediate(event.target.checked)}/>{t('Показывать промежуточные результаты')}</label>
         </div>
+        {friends && <p className="poll-hint">{t('Опрос можно завершить вручную с устройства, на котором он создан.')}</p>}
       </div>
       {error && <p role="alert" className="text-error">{error}</p>}
 

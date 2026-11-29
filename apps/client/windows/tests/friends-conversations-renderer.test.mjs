@@ -17,6 +17,8 @@ import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { FriendsInteractiveCard } from '/src/FriendsInteractiveCard.tsx';
+import { PollDialog } from '/src/PollDialog.tsx';
+import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 import '/src/home.css';
@@ -2371,13 +2373,15 @@ async function run() {
     .find(item => item.id.endsWith(':' + row.messageId))?.querySelector('.friends-interactive-card');
   const interactiveReads = [];
   const interactiveActions = [];
+  const interactiveCreations = [];
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(interactiveReads, args);
   window.desktop.actOnFriendsInteractiveMessage = (...args) => deferred(interactiveActions, args);
+  window.desktop.createFriendsInteractiveMessage = (...args) => deferred(interactiveCreations, args);
   await enterFriends([{ peerId }]);
   const interactiveOpen = opens.length;
   await click(peerId);
   (await request(opens, interactiveOpen, [peerId, null])).resolve({ ...queuePage, outgoingHistory:true,
-    deliveryToken:'interactive-delivery', updateCursor:'interactive-first', canInteract:true,
+    deliveryToken:'interactive-delivery', updateCursor:'interactive-first', canInteract:true, canCreateInteractive:true,
     items:[closedPoll, hiddenPoll, cutoff, fork, checklist, budget, editable, fileItem, regular] });
   await until(() => displayCard(hiddenPoll) && displayCard(checklist) && displayCard(budget), 'Protected interactive rows did not render');
   const hiddenCard = displayCard(hiddenPoll);
@@ -2422,6 +2426,30 @@ async function run() {
   (await request(interactiveReads, 1, [peerId, 'interactive-delivery', 'interactive-next'])).resolve({ status:'ready', items:[],
     changedItems:[voted], updateCursor:'interactive-voted', hasMore:false });
   await until(() => firstChoice()?.getAttribute('aria-pressed') === 'true', 'Committed vote did not update the exact visible card');
+  await click('Создать опрос');
+  const createPoll = await until(() => document.querySelector('dialog[open]'), 'Poll creation did not open from the composer');
+  const fillPoll = (field, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+  };
+  fillPoll(createPoll.querySelector('input[required]'), 'Saturday plans');
+  fillPoll(createPoll.querySelector('[aria-label="Ответ 1"]'), 'Walk');
+  fillPoll(createPoll.querySelector('[aria-label="Ответ 2"]'), 'Stay in');
+  await until(() => !createPoll.querySelector('button[type="submit"]').disabled, 'Valid Friends poll could not be published');
+  createPoll.querySelector('button[type="submit"]').click();
+  const firstCreation = await until(() => interactiveCreations[0], 'Poll creation did not reach the protected action');
+  const operationId = firstCreation.args[0].operationId;
+  check(/^[a-f0-9]{32}$/.test(operationId), 'Poll creation has no stable operation ID');
+  const expectedCreation = { peerId, token:'interactive-delivery', operationId,
+    creation:{ kind:'poll', title:'Saturday plans', options:['Walk','Stay in'], showInterim:true } };
+  (await request(interactiveCreations, 0, [expectedCreation])).resolve({ status:'unavailable' });
+  await until(() => createPoll.querySelector('[role="alert"]') && !createPoll.querySelector('button[type="submit"]').disabled,
+    'Failed poll creation did not leave the form ready to retry');
+  createPoll.querySelector('button[type="submit"]').click();
+  (await request(interactiveCreations, 1, [expectedCreation])).resolve({ status:'queued' });
+  await until(() => !createPoll.isConnected, 'Queued poll did not dismiss the creation dialog');
+  check(!shown('Saturday plans') && profile()?.querySelector('textarea')?.value === composerDraft,
+    'Poll creation invented an unconfirmed row or altered the message draft');
   for (const clear of listeners) clear();
   await until(() => !profile()?.querySelector('.friends-interactive-card'), 'Lock left protected interactive content visible');
 
@@ -2762,6 +2790,9 @@ function runInteractiveCardActions() {
   const show = (snapshot, props) => flushSync(() => renderer.render(createElement(FriendsInteractiveCard,
     { title: 'Test', snapshot, ...props })));
   const buttons = () => [...host.querySelectorAll('button')];
+  const named = (name, parent = host) => [...parent.querySelectorAll('button')].find(button => button.textContent.trim() === name);
+  const press = button => flushSync(() => button.click());
+  const dialog = () => host.querySelector('dialog[open]');
   const choices = () => buttons().filter(button => button.hasAttribute('aria-pressed'));
   const checkboxes = () => [...host.querySelectorAll('input[type=checkbox]')];
   const poll = { kind: 'poll', status: 'open', options: [{ id:'option-0', label:'A' }, { id:'option-1', label:'B' }],
@@ -2835,6 +2866,49 @@ function runInteractiveCardActions() {
       { kind:'mark', itemId:'item-0', checked:true }, { kind:'mark', itemId:'item-0', checked:false },
       { kind:'mark', itemId:'item-1', checked:true }, { kind:'mark', itemId:'item-1', checked:false },
     ]), 'Interactive cards sent unexpected action intents');
+
+    received.length = 0;
+    show(poll, { onAction });
+    check(!named('Завершить опрос'), 'Ordinary participants cannot close a poll');
+    const authorPoll = { ...poll, canClose:true };
+    show(authorPoll, { onAction });
+    press(named('Завершить опрос'));
+    check(dialog() && received.length === 0, 'Closing a poll requires explicit confirmation');
+    press(named('Отмена', dialog()));
+    check(!dialog() && received.length === 0, 'Cancelling close must send no intent');
+    press(named('Завершить опрос'));
+    show({ ...authorPoll, partial:true }, { onAction });
+    check(!dialog() && !named('Завершить опрос'), 'A partial poll must revoke an open confirmation');
+    show(authorPoll, { onAction });
+    press(named('Завершить опрос'));
+    press(named('Завершить опрос', dialog()));
+    check(host.textContent.includes('Опрос открыт'), 'Closing stays controlled by the snapshot');
+
+    show(checklist, { onAction });
+    check(!named('Добавить пункт') && !named('Переименовать пункт') && !named('Удалить пункт'), 'Only the checklist author may edit its structure');
+    const editable = { ...checklist, canEdit:true };
+    show(editable, { onAction });
+    press(named('Добавить пункт'));
+    flushSync(() => setInteractiveField(dialog().querySelector('input'), ' Added '));
+    press(named('Сохранить', dialog()));
+    check(!host.textContent.includes('Added'), 'Checklist addition must await confirmation');
+
+    press(named('Переименовать пункт'));
+    check(dialog().querySelector('input').value === 'Regular', 'Rename starts with the protected label');
+    flushSync(() => setInteractiveField(dialog().querySelector('input'), ' Renamed '));
+    press(named('Сохранить', dialog()));
+    check(host.textContent.includes('Regular') && !host.textContent.includes('Renamed'), 'Checklist rename must await confirmation');
+
+    press(named('Удалить пункт'));
+    check(dialog().textContent.includes('Regular') && received.length === 3, 'Deleting the exact checklist item requires confirmation');
+    show(editable, { onAction, pending:true });
+    press(named('Удалить пункт', dialog()));
+    check(received.length === 3, 'Pending confirmation cannot send a duplicate admin action');
+    show(editable, { onAction });
+    press(named('Удалить пункт', dialog()));
+    check(host.textContent.includes('Regular') && JSON.stringify(received) === JSON.stringify([
+      { kind:'close' }, { kind:'add', text:'Added' }, { kind:'rename', itemId:'item-0', text:'Renamed' }, { kind:'remove', itemId:'item-0' },
+    ]), 'Only confirmed admin intents are sent and the existing row stays until the update');
   } finally {
     renderer.unmount();
     host.remove();
@@ -2842,8 +2916,66 @@ function runInteractiveCardActions() {
   }
 }
 
+function setInteractiveField(field, text) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, text);
+  field.dispatchEvent(new Event('input', { bubbles:true }));
+}
+
+async function runInteractiveCreationForms() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const sent = [];
+  let closed = 0;
+  const show = (Dialog, props) => flushSync(() => renderer.render(createElement(Dialog, {
+    onClose: () => closed++, onPosted: async () => {}, ...props,
+  })));
+  const dialog = () => host.querySelector('dialog[open]');
+  const fill = values => flushSync(() => {
+    const inputs = dialog().querySelectorAll('input:not([type=checkbox])');
+    values.forEach((value, index) => setInteractiveField(inputs[index], value));
+  });
+  const submit = () => flushSync(() => dialog().querySelector('button[type=submit]').click());
+  try {
+    show(PollDialog, { serverId:'community', channelId:'channel' });
+    check(dialog().querySelector('select') && dialog().querySelectorAll('input[type=checkbox]').length === 3,
+      'Community polls keep deadline and settings');
+    flushSync(() => renderer.render(null));
+    show(PollDialog, { friends: { commit: async (...args) => {
+      sent.push(args);
+      if (sent.length === 1) throw new Error('Try again');
+    } } });
+    check(!dialog().querySelector('select') && dialog().querySelectorAll('input[type=checkbox]').length === 1,
+      'Friends polls may set only interim results');
+    fill([' Question ', ' One ', ' Two ']);
+    flushSync(() => { const control = dialog().querySelector('input[type=checkbox]'); if (control.checked) control.click(); });
+    submit();
+    await until(() => dialog().querySelector('[role=alert]'), 'Poll rejection did not return to the form');
+    submit();
+    await until(() => closed === 1, 'Poll creation did not complete');
+    const [first, retry] = sent;
+    check(first[1] === retry[1] && /^[a-f0-9]{32}$/.test(first[1]) && JSON.stringify(first[0]) === JSON.stringify({
+      kind:'poll', title:'Question', options:['One','Two'], showInterim:false,
+    }), 'Poll creation must use a stable operation and only the Friends payload');
+
+    show(ChecklistDialog, { serverId:'community', channelId:'channel' });
+    check(dialog().querySelector('select'), 'Community checklist still selects mark access');
+    flushSync(() => renderer.render(null));
+    show(ChecklistDialog, { friends: { commit: async (...args) => sent.push(args) } });
+    check(!dialog().querySelector('select') && dialog().querySelector('button[type=submit]').disabled,
+      'Friends checklist omits access selection and requires title and item');
+    fill([' List ', ' Item ']);
+    submit();
+    await until(() => closed === 2, 'Checklist creation did not complete');
+    check(JSON.stringify(sent[2][0]) === JSON.stringify({ kind:'checklist', title:'List', items:['Item'] }),
+      'Friends checklist submitted the wrong fields');
+  } finally {
+    renderer.unmount();
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(() => { result.textContent = 'FRIENDS_RENDERER_PASS'; }, error => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(() => { result.textContent = 'FRIENDS_RENDERER_PASS'; }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
 });
 </script></body></html>`;

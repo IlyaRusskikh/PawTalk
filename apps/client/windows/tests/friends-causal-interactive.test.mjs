@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import model from '../electron/friends-causal-interactive.cjs';
 
-const { projectFriendsCausalObject } = model;
+const { projectFriendsCausalObject, orderFriendsChecklistItems } = model;
 const scope = { rootEventId: 'root', authorProfileId: 'a', peerProfileId: 'b' };
 const poll = { id: 'root', parents: [], actorProfileId: 'a', type: 'poll.create', options: ['x', 'y', 'z'], closeDeviceRef: 'designated-a1' };
 const checklist = { id: 'root', parents: [], actorProfileId: 'a', type: 'checklist.create', items: [{ itemId: 'item', text: 'Buy milk' }] };
@@ -38,6 +38,19 @@ function converges(events) {
   }
   return expected;
 }
+
+test('checklist display keeps the authored order and places causal additions after their predecessors', () => {
+  const root = { ...checklist, items: [{ itemId: 'last-by-id', text: 'First' }, { itemId: 'first-by-id', text: 'Second' }] };
+  const firstAdd = edit('z-event', 'add', 'third', { text: 'Third' });
+  const secondAdd = edit('a-event', 'add', 'fourth', { text: 'Fourth' }, [firstAdd.id]);
+  const arrivals = [secondAdd, root, firstAdd];
+  const { items } = project(...arrivals);
+  assert.deepEqual(items.map(item => item.itemId), ['first-by-id', 'fourth', 'last-by-id', 'third']);
+  for (const sequence of permutations(arrivals)) {
+    assert.deepEqual(orderFriendsChecklistItems(root.id, sequence, items).map(item => item.itemId),
+      ['last-by-id', 'first-by-id', 'third', 'fourth']);
+  }
+});
 
 test('concurrent equal choices count once and keep separate causal heads', () => {
   assert.throws(() => project({ ...poll, options: ['x'] }), TypeError);

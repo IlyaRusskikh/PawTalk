@@ -2,18 +2,20 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { flushSync } from 'react-dom';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { ContextMenu, type MenuItem } from './ContextMenu';
+import { ChecklistDialog } from './Checklist';
 import { Icon } from './Controls';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
-import { FriendsInteractiveCard, type FriendsInteractiveAction } from './FriendsInteractiveCard';
+import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { t } from './i18n';
 import { MessageText } from './MessageText';
 import { Modal } from './Modal';
+import { PollDialog } from './PollDialog';
 import { Button } from './ui/Button';
 
 export type FriendsHistoryAccess = {
@@ -28,6 +30,7 @@ export type FriendsHistoryAccess = {
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   actOnInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['actOnFriendsInteractiveMessage']>;
+  createInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['createFriendsInteractiveMessage']>;
   readDelivery?: NonNullable<NonNullable<Window['desktop']>['readFriendsDeliveryStatuses']>;
   readUpdates?: NonNullable<NonNullable<Window['desktop']>['readFriendsConversationUpdates']>;
   onActivity?(callback: () => void): () => void;
@@ -61,6 +64,7 @@ type HistoryView = Page & {
   attachmentToken?: string;
   canReply?: true;
   canInteract?: true;
+  canCreateInteractive?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -136,6 +140,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     attachmentToken: firstPage ? confirmed?.attachmentToken : previous.attachmentToken,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
     canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
+    canCreateInteractive: firstPage ? confirmed?.canCreateInteractive : previous.canCreateInteractive,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
     awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
@@ -150,7 +155,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
 }
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
-  readUpdates, onActivity, search, actOnInteractiveMessage,
+  readUpdates, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
   notifications, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
@@ -177,6 +182,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
   const [interactiveFeedback, setInteractiveFeedback] = useState<{ token: string; key: string; status: 'pending' | 'failed' }>();
+  const [interactiveEditor, setInteractiveEditor] = useState<{ token: string; kind: FriendsInteractiveCreation['kind'] }>();
   const interactivePending = useRef<string | undefined>(undefined);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -245,6 +251,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && view.canReply && send &&
     view.sendToken && view.draftToken && saveDraft);
+  const canCreateInteractive = Boolean(createInteractiveMessage && readUpdates && onActivity && view?.kind === 'conversation' &&
+    view.status === 'ready' && view.canCreateInteractive && view.deliveryToken && view.updateCursor);
+  const editor = canCreateInteractive && view?.kind === 'conversation' && interactiveEditor?.token === view.deliveryToken ? interactiveEditor : undefined;
   const replyScope = canReply && view?.kind === 'conversation' && replyDraft?.peerId === view.peerId &&
     replyDraft.draftToken === view.draftToken ? replyDraft : null;
   const replyItem = replyScope && view?.kind === 'conversation'
@@ -311,6 +320,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       clearAttachmentPreview();
       setAttachmentRetryFeedback(null);
       setInteractiveFeedback(undefined);
+      setInteractiveEditor(undefined);
       restoreRetryFocus.current = null;
       setBookmarksOpen(false);
       setNotificationsOpen(false);
@@ -522,6 +532,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     clearAttachmentPreview();
     setAttachmentRetryFeedback(null);
     setInteractiveFeedback(undefined);
+    setInteractiveEditor(undefined);
     restoreRetryFocus.current = null;
     setBookmarksOpen(false);
     setNotificationsOpen(false);
@@ -1009,6 +1020,31 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     } catch {
       if (mounted.current && epoch === request.current && !document.hidden && document.hasFocus()) setCopyError(true);
     }
+  }
+
+  function openInteractiveEditor(kind: FriendsInteractiveCreation['kind']) {
+    const selected = liveView.current;
+    if (!canCreateInteractive || selected?.kind !== 'conversation' || !selected.deliveryToken || selected.status !== 'ready' ||
+        writeInFlight.current || searchInFlight.current || pending.current || document.hidden || !document.hasFocus()) return;
+    setInteractiveEditor({ token: selected.deliveryToken, kind });
+  }
+
+  async function commitInteractiveCreation(creation: FriendsInteractiveCreation, operationId: string) {
+    const selected = liveView.current;
+    const error = () => new Error(t('Не удалось добавить сообщение в очередь.'));
+    if (!createInteractiveMessage || !editor || editor.kind !== creation.kind || selected?.kind !== 'conversation' ||
+        selected.deliveryToken !== editor.token || selected.status !== 'ready' || !selected.canCreateInteractive ||
+        interactivePending.current === editor.token || writeInFlight.current || searchInFlight.current || pending.current ||
+        document.hidden || !document.hasFocus()) throw error();
+    const { token } = editor;
+    interactivePending.current = token;
+    try {
+      const result = await createInteractiveMessage({ peerId: selected.peerId, token, operationId, creation });
+      const latest = liveView.current;
+      if (result.status !== 'queued' || latest?.kind !== 'conversation' || latest.deliveryToken !== token ||
+          document.hidden || !document.hasFocus()) throw error();
+    } catch { throw error(); }
+    finally { if (interactivePending.current === token) interactivePending.current = undefined; }
   }
 
   async function submitInteractiveAction(item: HistoryItem, action: FriendsInteractiveAction) {
@@ -1541,10 +1577,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
             queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
+            createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
               ...(replyItem.attachment && { attachment: true }) } : undefined}
             onCancelReply={() => setReplyDraft(null)}
             onClear={onClear} onUnavailable={close}/>}
+        {editor?.kind === 'poll' && <PollDialog key={editor.token} friends={{ commit: commitInteractiveCreation }}
+          onPosted={async () => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
+        {editor?.kind === 'checklist' && <ChecklistDialog key={editor.token} friends={{ commit: commitInteractiveCreation }}
+          onPosted={() => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
         {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog message={deliveryMessage}
           peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}/>}
         {view.kind === 'conversation' && aliasEditor &&

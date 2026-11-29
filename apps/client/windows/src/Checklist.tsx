@@ -4,6 +4,7 @@ import {Modal} from './Modal';
 import {MessageText} from './MessageText';
 import {membership,effectiveProfile,type Message,type ServerState} from './membership';
 import {t} from './i18n';
+import type {FriendsInteractiveCreation} from './FriendsInteractiveCard';
 
 export function ChecklistItems({items,checked,disabled,onCheck}:{
  items:{id:string;text:string}[];checked:Record<string,boolean>;disabled:boolean;onCheck(id:string,checked:boolean):void;
@@ -16,29 +17,55 @@ export function ChecklistItems({items,checked,disabled,onCheck}:{
 
 export type ChecklistContent = {text:string;checklist:{everyone:boolean;items:{id:string;text:string}[]}};
 
-export function ChecklistDialog({serverId,channelId,message,initialContent,onClose,onPosted,commit,canSubmit=true}:{
- serverId:string;channelId:string;message?:Message;onClose():void;onPosted():void;canSubmit?:boolean;
- initialContent?:ChecklistContent;
+type ChecklistDialogScope = { friends: { commit(creation: Extract<FriendsInteractiveCreation, {kind: 'checklist'}>, operationId: string): Promise<void> };
+ serverId?: never; channelId?: never; message?: never; initialContent?: never; commit?: never } |
+ { friends?: never; serverId: string; channelId: string; message?: Message; initialContent?: ChecklistContent;
  commit?(content:ChecklistContent,operationId:string):Promise<void>;
-}){
+};
+
+export function ChecklistDialog({serverId,channelId,message,initialContent,onClose,onPosted,commit,friends,canSubmit=true}:{
+ onClose():void;onPosted():void;canSubmit?:boolean;
+} & ChecklistDialogScope){
  const initial=initialContent??message?.content;
  const [title,setTitle]=useState(initial?.text||''),[everyone,setEveryone]=useState(initial?.checklist?.everyone??true);
  const [items,setItems]=useState(initial?.checklist?.items||[{id:crypto.randomUUID().replaceAll('-',''),text:''}]);
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
  const formId=useId();
  const pending=useRef<{signature:string;id:string} | undefined>(undefined);
+ const valid = !!title.trim() && items.every(item => !!item.text.trim()) && (!friends ||
+  (Array.from(title.trim()).length <= 300 && items.length >= 1 && items.length <= 100 &&
+   items.every(item => Array.from(item.text.trim()).length <= 300)));
  async function submit(){
-  if(busy||!canSubmit)return;
+  if(busy||!canSubmit||(friends&&!valid))return;
   setBusy(true);setError('');
   try{
-   const content={text:title.trim(),checklist:{everyone,items}},signature=JSON.stringify(content);
-   if(pending.current?.signature!==signature)pending.current={signature,id:crypto.randomUUID().replaceAll('-','')};
-   if(commit)await commit(content,pending.current.id);
-   else await membership('send',{serverId,channelId,content,original:message,requestId:pending.current.id});
+   if(friends){
+    const creation={kind:'checklist' as const,title:title.trim(),items:items.map(item=>item.text.trim())};
+    const signature=JSON.stringify(creation);
+    if(pending.current?.signature!==signature)pending.current={signature,id:crypto.randomUUID().replaceAll('-','')};
+    await friends.commit(creation,pending.current.id);
+   }else{
+    const content={text:title.trim(),checklist:{everyone,items}},signature=JSON.stringify(content);
+    if(pending.current?.signature!==signature)pending.current={signature,id:crypto.randomUUID().replaceAll('-','')};
+    if(commit)await commit(content,pending.current.id);
+    else await membership('send',{serverId,channelId,content,original:message,requestId:pending.current.id});
+   }
    onPosted();onClose();
   }catch(e){setError((e as Error).message);}finally{setBusy(false);}
  }
- return <Modal title={t('Интерактивный список')} className="poll-dialog checklist-dialog" footer={<div className="modal-actions"><button type="button" disabled={busy} onClick={onClose}>{t('Отмена')}</button><button form={formId} type="submit" className="primary" disabled={busy||!canSubmit||!title.trim()||items.some(item=>!item.text.trim())}>{t(initial?'Сохранить':'Отправить')}</button></div>} onClose={()=>{if(!busy)onClose();}}><form id={formId} onSubmit={e=>{e.preventDefault();void submit();}}><div className="form-fields"><label>{t('Название')}<input autoFocus value={title} maxLength={300} required disabled={busy} placeholder={t('Название списка')} onChange={e=>setTitle(e.target.value)}/><small className="poll-question-limit">{Array.from(title).length} / 300</small></label><fieldset disabled={busy} className="poll-options"><legend>{t('Пункты списка')}</legend><div className="form-fields">{items.map((item,i)=><div className="poll-option-field" key={item.id}><input aria-label={t('Пункт {0}',i+1)} placeholder={t('Пункт {0}',i+1)} required maxLength={300} value={item.text} onChange={e=>setItems(items.map(row=>row.id===item.id?{...row,text:e.target.value}:row))}/><button className="icon-button" type="button" disabled={items.length===1} aria-label={t('Удалить пункт')} onClick={()=>setItems(items.filter(row=>row.id!==item.id))}>×</button></div>)}<button type="button" className="poll-add-option" disabled={items.length>=100} onClick={()=>setItems([...items,{id:crypto.randomUUID().replaceAll('-',''),text:''}])}>+ {t('Добавить пункт')}</button></div></fieldset><label>{t('Кто может отмечать пункты')}<select disabled={busy} value={everyone?'all':'author'} onChange={e=>setEveryone(e.target.value==='all')}><option value="all">{t('Все участники')}</option><option value="author">{t('Только автор')}</option></select></label></div>{error&&<p className="text-error" role="alert">{error}</p>}</form></Modal>;
+ return <Modal title={t('Интерактивный список')} className="poll-dialog checklist-dialog" footer={<div className="modal-actions"><button type="button" disabled={busy} onClick={onClose}>{t('Отмена')}</button><button form={formId} type="submit" className="primary" disabled={busy||!canSubmit||!valid}>{t(initial?'Сохранить':'Отправить')}</button></div>} onClose={()=>{if(!busy)onClose();}}>
+  <form id={formId} onSubmit={e=>{e.preventDefault();void submit();}}>
+   <div className="form-fields">
+    <label>{t('Название')}<input autoFocus value={title} maxLength={300} required disabled={busy} placeholder={t('Название списка')} onChange={e=>setTitle(e.target.value)}/><small className="poll-question-limit">{Array.from(title).length} / 300</small></label>
+    <fieldset disabled={busy} className="poll-options"><legend>{t('Пункты списка')}</legend><div className="form-fields">
+     {items.map((item,i)=><div className="poll-option-field" key={item.id}><input aria-label={t('Пункт {0}',i+1)} placeholder={t('Пункт {0}',i+1)} required maxLength={300} value={item.text} onChange={e=>setItems(items.map(row=>row.id===item.id?{...row,text:e.target.value}:row))}/><button className="icon-button" type="button" disabled={items.length===1} aria-label={t('Удалить пункт')} onClick={()=>setItems(items.filter(row=>row.id!==item.id))}>×</button></div>)}
+     <button type="button" className="poll-add-option" disabled={items.length>=100} onClick={()=>setItems([...items,{id:crypto.randomUUID().replaceAll('-',''),text:''}])}>+ {t('Добавить пункт')}</button>
+    </div></fieldset>
+    {!friends&&<label>{t('Кто может отмечать пункты')}<select disabled={busy} value={everyone?'all':'author'} onChange={e=>setEveryone(e.target.value==='all')}><option value="all">{t('Все участники')}</option><option value="author">{t('Только автор')}</option></select></label>}
+   </div>
+   {error&&<p className="text-error" role="alert">{error}</p>}
+  </form>
+ </Modal>;
 }
 
 export function ChecklistCard({message,state,onEdit}:{message:Message;state:ServerState;onEdit():void}){

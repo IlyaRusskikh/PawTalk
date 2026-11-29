@@ -104,6 +104,7 @@ async function fixture(t, native) {
   let raw = open('initialize');
   let failPublication = false;
   let allowDefinitionV2 = false;
+  let outgoingOrigin = binding.recipientAuthorization;
   let commitAllowed = true;
   let retireBeforeCommit = false;
   let encrypted = 0;
@@ -120,7 +121,7 @@ async function fixture(t, native) {
     async encryptMessage(address, plaintext) {
       encrypted++;
       seals.push({ address, body: decodeDMInteractiveEnvelope(address, plaintext, { maxPayloadBytes: 4096,
-        originAuthorization: binding.recipientAuthorization, recipientAuthorization: authorizedTarget.get(address.recipientDeviceId) }) });
+        originAuthorization: outgoingOrigin, recipientAuthorization: authorizedTarget.get(address.recipientDeviceId) }) });
       await tx.putState('test-out-ratchet', 'counter', Buffer.of(encrypted));
       return Buffer.from([2, 4]);
     },
@@ -144,7 +145,7 @@ async function fixture(t, native) {
     limits: { maxPayloadBytes: 4096, maxEnvelopeRecords: 20, maxAdmissionBytes: 8192, journal }, authorizePeer: () => binding });
   const outbox = createDMInteractiveOutbox({ ...settings, deviceId: toPeer.senderDeviceId, now: () => 100,
     limits: { maxPayloadBytes: 4096, maxPendingEnvelopes: 8, journal },
-    authorizePeer: ({ address }) => ({ originAuthorization: binding.recipientAuthorization,
+    authorizePeer: ({ address }) => ({ originAuthorization: outgoingOrigin,
       recipientAuthorization: authorizedTarget.get(address.recipientDeviceId), allowDefinitionV2 }) });
   t.after(async () => {
     await raw.close();
@@ -160,7 +161,11 @@ async function fixture(t, native) {
     stageAction: (action, overrides) => outbox.stageAction({ peerId, messageId: rootScope.rootMessageId,
       direction: 'incoming', targetDeviceIds: [toPeer.recipientDeviceId], action, expiresAtMs: 200,
       expectedPairRevision: 1, requireCurrent: () => commitAllowed, ...overrides }),
+    stageCreate: (creation, overrides) => outbox.stageCreate({ peerId, operationId: '0'.repeat(31) + '1',
+      targetDeviceIds: [toPeer.recipientDeviceId], creation, expiresAtMs: 200,
+      expectedPairRevision: 1, requireCurrent: () => commitAllowed, ...overrides }),
     retireAtCommit: () => { retireBeforeCommit = true; },
+    restoreCommitLease: () => { retireBeforeCommit = false; commitAllowed = true; },
     queue: () => outbox.list({ limit: 8 }),
     seals,
     prepared: (address = toPeer) => raw.transaction(tx => outbox.readPrepared(tx, address)),
@@ -171,6 +176,10 @@ async function fixture(t, native) {
         return readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row: transform(real), limits: journal, requireCurrent: () => true });
       });
     },
+    outgoingSnapshot: (messageId, localDeviceId) => raw.transaction(async tx => {
+      const row = await tx.readConversationInteractiveItem({ profileId, peerId, messageId, direction: 'outgoing', nowMs: 100 });
+      return readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits: journal, localDeviceId, requireCurrent: () => true });
+    }),
     remove: () => raw.transaction(tx => tx.removeIncomingHistory({ profileId, peerId, messageId: rootScope.rootMessageId })),
     raw: callback => raw.transaction(callback),
     failWrite: value => { failPublication = value; },
@@ -182,6 +191,7 @@ async function fixture(t, native) {
       return service;
     },
     setCapability: value => { allowDefinitionV2 = value; },
+    setOutgoingOrigin: value => { outgoingOrigin = value; },
     authorizeTarget: (deviceId, authorization) => authorizedTarget.set(deviceId, authorization),
     encryptions: () => encrypted,
     async reopen() { await raw.close(); raw = open('open'); },
@@ -460,4 +470,127 @@ test('a checklist mark resolves the exact item incarnation and its observed conf
   assert.deepEqual(marked.event.parents, [root.id, ours.id, theirs.id].sort());
   assert.equal(marked.event.itemId, b);
   assert.equal((await f.snapshot()).items[0].mark, 'checked');
+});
+
+async function assertAtomicCreate(t, native) {
+  const f = await fixture(t, native);
+  const draft = { kind: 'poll', title: 'Lunch?', options: ['Now', 'Later'], showInterim: false };
+  const alternate = id(170);
+  f.authorizeTarget(alternate, id(171));
+  const targetDeviceIds = [toPeer.recipientDeviceId, alternate];
+  assert.deepEqual(await f.stageCreate(draft, { targetDeviceIds }), { status: 'unavailable' });
+  f.setCapability(true);
+  f.retireAtCommit();
+  assert.deepEqual(await f.stageCreate(draft, { targetDeviceIds }), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 2);
+  assert.equal(await f.timeline(), null);
+  assert.deepEqual((await f.queue()).items, []);
+  assert.equal(await f.raw(tx => tx.getState('test-out-ratchet', 'counter')), null);
+  f.restoreCommitLease();
+  assert.deepEqual(await Promise.all([f.stageCreate(draft, { targetDeviceIds }), f.stageCreate(draft, { targetDeviceIds })]),
+    [{ status: 'staged', historyChanged: true }, { status: 'already-staged' }]);
+  const [left, right] = f.seals.slice(-2);
+  assert.notEqual(left.address.envelopeId, right.address.envelopeId);
+  assert.deepEqual(left.body, right.body);
+  const { body } = left;
+  assert.equal(body.event.id, body.rootEventId);
+  assert.equal(body.event.closeDeviceRef, interactiveDeviceRef(toPeer.senderDeviceId, binding.recipientAuthorization));
+  assert.deepEqual(body.event.options, body.definition.labels.map(({ optionId }) => optionId));
+  const { items } = await f.timeline();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].messageId, body.rootMessageId);
+  assert.equal(items[0].text, draft.title);
+
+  await f.reopen();
+  assert.deepEqual(await f.stageCreate(draft, { expiresAtMs: 300 }), { status: 'already-staged' });
+  assert.deepEqual(await f.stageCreate({ ...draft, showInterim: true }), { status: 'unavailable' });
+  assert.equal(await f.raw(tx => tx.removeOutgoingHistory({ profileId, peerId, messageId: body.rootMessageId })), true);
+  assert.deepEqual(await f.stageCreate(draft), { status: 'already-staged' });
+  assert.deepEqual((await f.timeline()).items, []);
+  assert.equal(f.encryptions(), 4);
+}
+
+test('creating one poll commits all device copies and an exact durable replay decision', t => assertAtomicCreate(t));
+test('native SQLCipher rolls back creation at commit and reopens its accepted operation', { skip: !nativePath },
+  t => assertAtomicCreate(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('a poll author closes the observed ballot cut only with the designated writer incarnation', async t => {
+  const f = await fixture(t);
+  f.setCapability(true);
+  const draft = { kind: 'poll', title: 'Lunch?', options: ['Now', 'Later'], showInterim: false };
+  await f.stageCreate(draft);
+  const { event, objectId, rootMessageId, rootEventId, authorProfileId } = f.seals[0].body;
+  const scope = { objectId, rootMessageId, rootEventId, authorProfileId };
+  const selection = { messageId: rootMessageId, direction: 'outgoing' };
+  const own = await f.outgoingSnapshot(rootMessageId, toPeer.senderDeviceId);
+  assert.equal(own.canClose, true);
+  assert.equal((await f.outgoingSnapshot(rootMessageId, id(172))).canClose, undefined);
+  assert.equal((await f.outgoingSnapshot(rootMessageId)).canClose, undefined);
+  await f.stageAction({ kind: 'vote', choiceId: own.options[0].id }, selection);
+  const ownVote = f.seals.at(-1).body.event;
+  const peerVote = { id: id(173), type: 'poll.vote', parents: [rootEventId], actorProfileId: peerId, choiceId: event.options[1] };
+  await f.append(174, eventBody(peerVote, 1, null, scope));
+
+  f.setOutgoingOrigin(id(175));
+  assert.deepEqual(await f.stageAction({ kind: 'close' }, selection), { status: 'unavailable' });
+  f.setOutgoingOrigin(binding.recipientAuthorization);
+  assert.deepEqual(await f.stageAction({ kind: 'close' }, selection), { status: 'staged', historyChanged: true });
+  const close = f.seals.at(-1).body;
+  assert.deepEqual(close.event.parents, [rootEventId, ownVote.id, peerVote.id].sort());
+  assert.equal(close.event.deviceRef, event.closeDeviceRef);
+  const closed = await f.outgoingSnapshot(rootMessageId, toPeer.senderDeviceId);
+  assert.equal(closed.status, 'closed');
+  assert.equal(closed.canClose, undefined);
+  assert.equal(closed.tally.votingProfiles, 2);
+  assert.deepEqual(await f.stageAction({ kind: 'close' }, selection), { status: 'unavailable' });
+});
+
+test('a checklist author adds, renames, and removes exact items with stable local handles', async t => {
+  const f = await fixture(t);
+  f.setCapability(true);
+  const entered = ['Coat', 'Phone', 'Tent'];
+  assert.deepEqual(await f.stageCreate({ kind: 'checklist', title: 'Packing', items: entered }),
+    { status: 'staged', historyChanged: true });
+  const { rootMessageId: messageId } = f.seals[0].body;
+  const selection = { messageId, direction: 'outgoing' };
+  assert.equal((await f.outgoingSnapshot(messageId)).canEdit, true);
+  assert.deepEqual((await f.outgoingSnapshot(messageId)).items.map(item => item.label.text), entered);
+  await f.stageAction({ kind: 'add', text: 'Boots' }, selection);
+  assert.deepEqual((await f.outgoingSnapshot(messageId)).items.map(item => item.label.text), [...entered, 'Boots']);
+  const added = f.seals.at(-1).body.event;
+  const itemId = (await f.outgoingSnapshot(messageId)).items.find(item => item.label.text === 'Boots').id;
+  await f.stageAction({ kind: 'rename', itemId, text: 'Walking boots' }, selection);
+  const renamed = f.seals.at(-1).body.event;
+  assert.equal(renamed.itemId, added.itemId);
+  assert.ok(renamed.parents.includes(added.id));
+  assert.equal((await f.outgoingSnapshot(messageId)).items.find(item => item.id === itemId).label.text, 'Walking boots');
+  await f.stageAction({ kind: 'remove', itemId }, selection);
+  const removed = f.seals.at(-1).body.event;
+  assert.deepEqual(removed.parents, [added.id, renamed.id].sort());
+  assert.deepEqual(await f.stageAction({ kind: 'rename', itemId, text: 'Wrong item' }, selection), { status: 'unavailable' });
+  assert.deepEqual((await f.outgoingSnapshot(messageId)).items.map(item => item.label.text), entered);
+
+  const incomingChecklist = { id: rootScope.rootEventId, type: 'checklist.create', parents: [], actorProfileId: peerId,
+    items: [{ itemId: 'their item', text: 'Their item' }] };
+  await f.append(176, { ...eventBody(incomingChecklist), definition: { title: 'Their checklist' } });
+  const incoming = await f.snapshot();
+  assert.equal(incoming.canEdit, undefined);
+  assert.deepEqual(await f.stageAction({ kind: 'add', text: 'Unauthorized item' }), { status: 'unavailable' });
+  assert.deepEqual(await f.stageAction({ kind: 'remove', itemId: incoming.items[0].id }), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 4);
+});
+
+test('creation bounds and canonical payload limits reject oversized protected drafts', async t => {
+  const f = await fixture(t);
+  const draft = { kind: 'checklist', title: 'Packing', items: ['Coat'] };
+  f.setCapability(true);
+  const invalid = { code: 'DM_INTERACTIVE_OUTBOX_INVALID' };
+  await assert.rejects(f.stageCreate(draft, { operationId: '1'.repeat(32) + '\n' }), invalid);
+  await assert.rejects(f.stageCreate({ ...draft, title: 'x'.repeat(301) }), invalid);
+  await assert.rejects(f.stageCreate({ ...draft, items: Array(101).fill('Coat') }), invalid);
+  const poll = { kind: 'poll', title: 'Lunch?', options: ['Now', '🍎'.repeat(101)], showInterim: false };
+  await assert.rejects(f.stageCreate(poll), invalid);
+  assert.deepEqual(await f.stageCreate({ ...draft, items: Array(12).fill('木'.repeat(300)) }), { status: 'unavailable' });
+  assert.deepEqual(await f.stageCreate({ ...poll, options: ['Now', '🍎'.repeat(100)] }), { status: 'staged', historyChanged: true });
+  assert.equal(f.encryptions(), 1);
 });

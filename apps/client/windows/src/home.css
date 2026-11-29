@@ -144,6 +144,7 @@
 .friends-interactive-card .poll-answer { text-align: start; }
 .friends-interactive-card li.poll-answer, .friends-interactive-card .poll-answer[aria-disabled="true"] { cursor: default; }
 .friends-interactive-card .poll-answer:focus-visible { outline-offset: -2px; }
+.friends-poll-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .friends-interactive-list { list-style: none; margin: 0; padding: 0; }
 .friends-interactive-card.chat-checklist .friends-interactive-list { display: grid; gap: 8px; }
 .friends-interactive-label, .friends-interactive-status { color: var(--muted); font-size: 12px; }

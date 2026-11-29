@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeFriendsCausalEvent, projectFriendsCausalObject } = require('./friends-causal-interactive.cjs');
+const { normalizeFriendsCausalEvent, projectFriendsCausalObject, orderFriendsChecklistItems } = require('./friends-causal-interactive.cjs');
 
 const namespace = 'friends-interactive-journal';
 const version = 1;
@@ -151,11 +151,15 @@ function createFriendsInteractiveJournal({ profileId, limits: rawLimits, require
     }
   }
 
-  async function read(tx, requestedScope) {
+  async function read(tx, requestedScope, { checklistDisplayOrder = false } = {}) {
     const scope = boundScope(requestedScope, profileId);
     await requireOwner(tx, scope);
     const current = await load(tx, scope);
-    return current === null ? null : exposedProjection(current);
+    if (current === null) return null;
+    const projection = exposedProjection(current);
+    if (!checklistDisplayOrder || projection.kind !== 'checklist' || projection.status !== 'ready') return projection;
+    // The persisted projection remains canonical for existing journals.
+    return { ...projection, items: orderFriendsChecklistItems(scope.rootEventId, current.events, projection.items) };
   }
 
   async function append(tx, requestedScope, evidence) {

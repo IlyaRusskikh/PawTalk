@@ -10,7 +10,7 @@ const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, queueAttachment, attachmentToken,
-  reply, onCancelReply, onClear, onUnavailable }: {
+  createInteractive, reply, onCancelReply, onClear, onUnavailable }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -19,6 +19,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   sendToken?: string;
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   attachmentToken?: string;
+  createInteractive?(kind: 'poll' | 'checklist'): void;
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
   onClear(callback: () => void): () => void;
@@ -216,6 +217,10 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           }}/>
       </div>
     </div>
+    {createInteractive && <div className="modal-actions">
+      <Button type="button" onClick={() => createInteractive('checklist')}>{t('Интерактивный список')}</Button>
+      <Button type="button" onClick={() => createInteractive('poll')}>{t('Создать опрос')}</Button>
+    </div>}
     {canSend
       ? <div><Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button></div>
       : <p id={id}>{t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.')}</p>}

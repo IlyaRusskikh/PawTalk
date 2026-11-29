@@ -192,7 +192,7 @@ async function readVisibleDefinition(tx, { profileId, peerId, row, check }) {
 
 // Input row is the already-authorized directional timeline row in this same
 // transaction. A deleted row is never materialized from a surviving journal.
-async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits, requireCurrent }) {
+async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits, requireCurrent, localDeviceId }) {
   if (typeof requireCurrent !== 'function') throw invalid();
   const check = () => { if (requireCurrent() !== true) throw invalid(); };
   const record = await readVisibleDefinition(tx, { profileId, peerId, row, check });
@@ -202,19 +202,25 @@ async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, ro
   const journal = createFriendsInteractiveJournal({ profileId, limits, requireCurrent: () => requireCurrent(),
     verifyEvent() { throw invalid(); } });
   const fork = await hasDMInteractiveWriterFork(tx, record.scope, digestDMInteractiveDefinition(definition));
-  const projection = await journal.read(tx, record.scope);
+  const projection = await journal.read(tx, record.scope, { checklistDisplayOrder: true });
   check();
   if (fork || projection?.status === 'history-conflict') return { kind, status: 'history-conflict' };
   if (projection === null || projection.status === 'pending-root') return { kind, status: 'pending' };
   if (projection.status === 'capacity-incomplete') return { kind, status: projection.status };
   if (kind !== projection.kind) throw invalid();
-  if (kind === 'poll') return projection.status === 'closing-pending' ? { kind, status: projection.status } :
-    pollSnapshot(record, projection, profileId);
+  const locallyAuthored = record.scope.authorProfileId === profileId;
+  const complete = projection.pendingIds.length === 0;
+  if (kind === 'poll') {
+    if (projection.status === 'closing-pending') return { kind, status: projection.status };
+    const canClose = locallyAuthored && complete && projection.status === 'open' && isId(localDeviceId) &&
+      record.root.closeDeviceRef.split(':', 1)[0] === localDeviceId;
+    return { ...pollSnapshot(record, projection, profileId), ...(canClose && { canClose: true }) };
+  }
   if (projection.status !== 'ready') throw invalid();
   const items = projection.items.map(({ itemId, label, mark }) => ({ id: actionId(record.scope, 'item', itemId),
     label: label.status === 'value' ? { status: 'value', text: label.value } : { status: 'conflict', texts: label.values },
     mark: mark.status === 'conflict' ? 'conflict' : mark.value === true ? 'checked' : 'unchecked' }));
-  return { kind, status: 'ready', items, ...(projection.pendingIds.length > 0 && { partial: true }) };
+  return { kind, status: 'ready', items, ...(!complete && { partial: true }), ...(locallyAuthored && complete && { canEdit: true }) };
 }
 
 async function resolveFriendsInteractiveAction(tx, { profileId, peerId, messageId, direction, nowMs, action, readJournal, check }) {
@@ -234,12 +240,21 @@ async function resolveFriendsInteractiveAction(tx, { profileId, peerId, messageI
     const ballot = projection.ballots.find(entry => entry.profileId === profileId);
     return { scope, parents: [scope.rootEventId, ...ballot.heads], fields: { type: 'poll.vote', choiceId } };
   }
-  if (action.kind === 'mark' && projection?.kind === 'checklist' && projection.status === 'ready') {
-    const item = projection.items.find(entry => actionId(scope, 'item', entry.itemId) === action.itemId);
-    if (!item) return null;
-    return { scope, parents: [item.birthEventId, ...item.mark.heads],
-      fields: { type: 'checklist.mark', itemId: item.itemId, checked: action.checked } };
+  const locallyAuthored = scope.authorProfileId === profileId;
+  if (action.kind === 'close' && locallyAuthored && projection?.kind === 'poll' && projection.status === 'open') {
+    return { scope, parents: [scope.rootEventId, ...projection.ballots.flatMap(ballot => ballot.heads)],
+      fields: { type: 'poll.close', deviceRef: record.root.closeDeviceRef } };
   }
+  if (projection?.kind !== 'checklist' || projection.status !== 'ready' || (!locallyAuthored && action.kind !== 'mark')) return null;
+  if (action.kind === 'add' && projection.items.length < 100) {
+    return { scope, parents: [scope.rootEventId], fields: { type: 'checklist.add', text: action.text } };
+  }
+  const item = projection.items.find(entry => actionId(scope, 'item', entry.itemId) === action.itemId);
+  if (!item) return null;
+  const { itemId, birthEventId, label, mark } = item;
+  if (action.kind === 'mark') return { scope, parents: [birthEventId, ...mark.heads], fields: { type: 'checklist.mark', itemId, checked: action.checked } };
+  if (action.kind === 'rename') return { scope, parents: [birthEventId, ...label.heads], fields: { type: 'checklist.rename', itemId, text: action.text } };
+  if (action.kind === 'remove') return { scope, parents: [birthEventId, ...label.heads, ...mark.heads], fields: { type: 'checklist.remove', itemId } };
   return null;
 }
 

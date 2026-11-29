@@ -2374,10 +2374,14 @@ test('interactive action binds the visible conversation and revokes a delayed ta
     assert.equal(request.requireCurrent(), true);
     return { status: 'staged', historyChanged: true, privateField: 'must not reach IPC' };
   });
+  const stageCreate = t.mock.fn(async request => {
+    assert.equal(request.requireCurrent(), true);
+    return { status: 'already-staged' };
+  });
   const service = setup.start({ interactiveHistoryLimits: { maxEventBytes: 2048, maxEvents: 32, maxJournalBytes: 8192 },
     interactiveOutbox: {
       pageLimit: 3, getDeviceId: () => id('4'), resolveRoute: () => null,
-      openOutbox: () => ({ stageAction, list: async () => ({ items: [], nextCursor: null }), readPrepared: () => null }),
+      openOutbox: () => ({ stageAction, stageCreate, list: async () => ({ items: [], nextCursor: null }), readPrepared: () => null }),
       async resolveActionTargets(options) {
         assert.deepEqual([options.profileId, options.peerId, options.pairRevision], [profileId, peer.id, 1]);
         if (!hold) return target;
@@ -2389,6 +2393,7 @@ test('interactive action binds the visible conversation and revokes a delayed ta
     } }, undefined, timelineChanged);
   const opened = await service.conversation({ peerId: peer.id });
   assert.equal(opened.canInteract, true);
+  assert.equal(opened.canCreateInteractive, true);
   const input = { peerId: peer.id, token: opened.deliveryToken, messageId, direction: 'incoming',
     action: { kind: 'vote', choiceId: 'option-' + id('b') } };
   assert.deepEqual(await service.actOnInteractiveMessage({ ...input, peerId: other.id }), { status: 'invalid-request' });
@@ -2397,6 +2402,15 @@ test('interactive action binds the visible conversation and revokes a delayed ta
   const { requireCurrent, ...bound } = stageAction.mock.calls[0].arguments[0];
   const { token, ...data } = input;
   assert.deepEqual(bound, { ...data, ...target, expectedPairRevision: 1 });
+  const creation = { peerId: peer.id, token: opened.deliveryToken, operationId: '9'.repeat(32),
+    creation: { kind: 'poll', title: ' Weekend ', options: [' Saturday ', 'Sunday'], showInterim: false } };
+  assert.deepEqual(await service.createInteractiveMessage({ ...creation, creation: { ...creation.creation,
+    role: 'author' } }), { status: 'invalid-request' });
+  assert.deepEqual(await service.createInteractiveMessage(creation), { status: 'queued' });
+  const { requireCurrent: checkCreation, ...creationBound } = stageCreate.mock.calls[0].arguments[0];
+  assert.equal(checkCreation(), true);
+  assert.deepEqual(creationBound, { peerId: peer.id, operationId: creation.operationId, expectedPairRevision: 1,
+    ...target, creation: { ...creation.creation, title: 'Weekend', options: ['Saturday', 'Sunday'] } });
   await nextTurn();
   assert.equal(timelineChanged.mock.callCount(), 1);
   hold = true;
@@ -2407,6 +2421,7 @@ test('interactive action binds the visible conversation and revokes a delayed ta
   release.resolve();
   assert.deepEqual(await delayed, { status: 'locked' });
   assert.equal(requireCurrent(), false);
+  assert.equal(checkCreation(), false);
   assert.equal(stageAction.mock.callCount(), 1);
 });
 
