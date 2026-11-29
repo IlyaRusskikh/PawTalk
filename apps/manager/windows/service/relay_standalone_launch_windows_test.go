@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -29,6 +30,12 @@ import (
 )
 
 func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testWindowsRelayManagedStandalone(t, false) })
+	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true) })
+}
+
+func testWindowsRelayManagedStandalone(t *testing.T, scoped bool) {
+	t.Helper()
 	python := os.Getenv("PAWTALK_TEST_RELAY_AUTHORITY_PYTHON")
 	exe := os.Getenv("PAWTALK_TEST_RELAY_SERVER_BOOTSTRAP_EXE")
 	if python == "" || exe == "" {
@@ -111,9 +118,24 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 		}
 	}()
 	port := reserveWindowsRelayFixturePort(t)
+	var scope []byte
+	stateDigest := sha256.Sum256(checkpoint)
+	stateBinding := hex.EncodeToString(stateDigest[:])
+	if scoped {
+		plan := windowsRelayVerifiedLaunchPlan{binding: binding, genesis: genesis, stateBinding: stateBinding}
+		scope, err = plan.scopedBootstrap()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	child, err := createWindowsRelaySuspendedChildWithPayload(exe, func(inherited windows.Handle) []string {
-		return []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
+		args := []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
 			genesis, dir, strconv.Itoa(port), livekit}
+		if scoped {
+			args[2] = "serve-scoped"
+			args = append(args, stateBinding)
+		}
+		return args
 	}, dir, nil, 0, descriptor, payload, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +164,7 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	defer worker.stop()
 	hostDone := make(chan error, 1)
 	go func() { hostDone <- host.serve(worker.context, worker.exchange) }()
-	if err := child.resume(host.name, secret); err != nil {
+	if err := child.resumeWithScope(host.name, secret, scope); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {

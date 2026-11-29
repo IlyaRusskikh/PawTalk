@@ -25,6 +25,14 @@ type relayWindowsBootstrap struct {
 	secret  [32]byte
 }
 
+func (bootstrap *relayWindowsBootstrap) close() {
+	clear(bootstrap.secret[:])
+	_ = windows.CloseHandle(bootstrap.manager)
+	if bootstrap.payload != 0 {
+		_ = windows.CloseHandle(bootstrap.payload)
+	}
+}
+
 func relayWindowsHandleInherited(handle windows.Handle) bool {
 	var flags uint32
 	ok, _, _ := relayWindowsGetHandleInformation.Call(uintptr(handle), uintptr(unsafe.Pointer(&flags)))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -294,6 +295,7 @@ func TestWindowsRelayQualifiedLaunchScopedBootstrapInterop(t *testing.T) {
 	}{
 		{"authorized scope", metadata, true},
 		{"surplus field", append([]byte(`{"unexpected":false,`), metadata[1:]...), false},
+		{"different qualified state", bytes.Replace(metadata, []byte(plan.stateBinding), []byte(strings.Repeat("e", 64)), 1), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			child, err := createWindowsRelaySuspendedChild(exe, func(handle windows.Handle) []string {

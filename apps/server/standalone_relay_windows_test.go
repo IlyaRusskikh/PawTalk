@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit string) {
+func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit, stateBinding string) {
 	t.Helper()
 	if !filepath.IsAbs(directory) || filepath.Base(directory) != "fixture-server" || !filepath.IsAbs(livekit) {
 		t.Fatal("invalid standalone fixture paths")
@@ -126,6 +126,11 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	policy, exchangeDevices := enhancedManagedRelayExchangePolicy(t, policy, scope)
 	ready := make(chan relayDeviceMailbox, 1)
 	relayOwner := provisionedManagedRelayExchangeOwner(func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+		if stateBinding != "" {
+			expected := relayWindowsScopedBootstrapMetadata{relayHostBinding: binding, Genesis: genesis,
+				Policy: relayWindowsScopedBootstrapPolicy, StateBinding: stateBinding}
+			return prepareStandaloneWindowsScopedRelay(ctx, store, windows.Handle(handle), user.User.Sid, expected, policy)
+		}
 		return prepareStandaloneWindowsRelay(ctx, store, windows.Handle(handle), user.User.Sid, binding, genesis, policy)
 	}, exchangeDevices, ready)
 	ended := make(chan error, 1)
