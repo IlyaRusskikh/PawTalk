@@ -1,0 +1,291 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHash, createPrivateKey, randomBytes } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
+const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
+const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
+const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
+const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
+const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction } =
+  require('../electron/friends-consent-revocations.cjs');
+const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { readPrivateContactCardRoutes } = require('../electron/friends-contact-card.cjs');
+const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
+const { signFriendsSignalIdentityProof, verifyFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
+const { readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
+
+const newId = () => randomBytes(32).toString('hex');
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const pairRevision = 1;
+const requireCurrent = () => true;
+const text = 'One logical Friends message addressed independently to two devices';
+
+function addressOf(sender, receiver, envelopeId = newId()) {
+  return { senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId,
+    recipientProfileId: receiver.local.profileId, recipientDeviceId: receiver.local.deviceId, envelopeId };
+}
+
+async function fixturePin(api, party, peer, proof, clock) {
+  const { profileId } = party.local;
+  const input = { localProfileId: profileId, pinnedRoot: peer.root.profileKey, nowMs: clock() };
+  const signed = await party.rosters.readStoredProof(input);
+  const device = await party.rosters.readCurrentDevice({ ...input, proof: signed, deviceId: peer.local.deviceId });
+  assert.ok(device);
+  const verified = verifyFriendsSignalIdentityProof({ api, proof, peerProfileId: peer.local.profileId, nowMs: clock(),
+    device: { ...device, peerProfileId: peer.local.profileId } });
+  assert.ok(verified);
+  return Buffer.from(verified.publicKey.serialize()).toString('base64url');
+}
+
+// Establish each real native Signal session through an ordinary signed EC/PQ
+// bundle and reverse ciphertext. Only transport of these two bootstrap packets
+// is in-process. The DM packets and device receipts below traverse the Relay.
+async function exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock }) {
+  const identity = await recipient.storage.transaction(tx => readFriendsSignalIdentity(api, tx, recipient.local));
+  assert.ok(identity?.privateKey);
+  const { privateKey, registrationId } = identity;
+  const oneTime = api.PrivateKey.generate();
+  const signed = api.PrivateKey.generate();
+  const pq = api.KEMKeyPair.generate();
+  const signedPublicKey = signed.getPublicKey();
+  const signedSignature = privateKey.sign(signedPublicKey.serialize());
+  const pqPublicKey = pq.getPublicKey();
+  const pqSignature = privateKey.sign(pqPublicKey.serialize());
+  const preKeys = { ec: api.PreKeyRecord.new(21, oneTime.getPublicKey(), oneTime),
+    signed: api.SignedPreKeyRecord.new(22, clock(), signedPublicKey, signed, signedSignature),
+    kyber: api.KyberPreKeyRecord.new(23, clock(), pq, pqSignature) };
+  const bundle = api.PreKeyBundle.new(registrationId, 1, 21, oneTime.getPublicKey(), 22, signedPublicKey,
+    signedSignature, privateKey.getPublicKey(), 23, pqPublicKey, pqSignature);
+  await recipient.storage.transaction(tx => provisionDMSignalPreKeys(tx, recipient.local, preKeys));
+
+  const bind = (party, peer, pin) => createDMSignalBinding({ api, local: party.local,
+    peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(pin, 'base64url')) } });
+  const outgoing = bind(sender, recipient, recipientPin);
+  const incoming = bind(recipient, sender, senderPin);
+  const address = addressOf(sender, recipient);
+  const forward = Buffer.from('Native fixture authenticated prekey bootstrap');
+  const packet = await sender.storage.transaction(async tx => {
+    const crypto = outgoing(tx);
+    await crypto.prepareSession(bundle);
+    return crypto.encryptMessage(address, forward);
+  });
+  assert.equal(packet[0], api.CiphertextMessageType.PreKey);
+  assert.deepEqual(await recipient.storage.transaction(tx => incoming(tx).decryptMessage(address, packet)), forward);
+
+  const reverse = addressOf(recipient, sender);
+  const replyText = Buffer.from('Native fixture established reverse Signal session');
+  const reply = await recipient.storage.transaction(tx => incoming(tx).encryptMessage(reverse, replyText, { requireWhisper: true }));
+  assert.equal(reply[0], api.CiphertextMessageType.Whisper);
+  assert.deepEqual(await sender.storage.transaction(tx => outgoing(tx).decryptMessage(reverse, reply)), replyText);
+}
+
+async function seedPair({ party, peer, requestId, friendSinceMs, route, clock }) {
+  const localProfileId = party.local.profileId;
+  const peerProfileId = peer.local.profileId;
+  const pairs = new FriendsPairStore({ storage: party.storage, localProfileId });
+  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null, {
+    peerRoot: peer.root.profileKey, peerTrust: 'tofu', pair: {
+      localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: pairRevision, changedAtMs: friendSinceMs, friendSinceMs,
+      requests: [{ requestId, requestDigest: newId(), senderProfileId: localProfileId, recipientProfileId: peerProfileId,
+        issuedAtMs: friendSinceMs - 1, expiresAtMs: clock() + 60_000, status: 'accepted' }],
+    },
+  }), true);
+  const selection = new FriendsRelaySelections({ storage: party.storage, localProfileId, clock });
+  const selected = await selection.select({ localDeviceId: party.local.deviceId, peerProfileId, route,
+    expectedRevision: 0, requireCurrent });
+  assert.equal(selected.status, 'selected');
+  assert.equal(selected.selection.revision, 1);
+}
+
+function lookupFixtureConsent(mailbox, commitment, signal) {
+  return mailbox.lookupDirectConsent({ digest: commitment }, { signal, withSend(start) {
+    signal.throwIfAborted();
+    start();
+  } });
+}
+
+async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSinceMs, route, clock, signal }) {
+  const { profileId: localProfileId, deviceId: localDeviceId } = party.local;
+  const { profileId: peerProfileId, deviceId: peerDeviceId } = peer.local;
+  const reply = await lookupFixtureConsent(mailbox, consent.digest, signal);
+  assert.equal(reply.active, true);
+  assert.ok(reply.sendRevision > 0 && reply.receiveRevision > 0 && reply.expiresAtMs > clock());
+  const admissions = new FriendsRelayAdmissions({ storage: party.storage, profileId: localProfileId, clock });
+  const grant = await admissions.read({ relayId: route.relayId, deviceId: localDeviceId });
+  assert.ok(grant.result);
+  const job = { peerProfileId, localDeviceId, peerDeviceId, requestId: consent.requestId,
+    requestDigest: newId(), acceptanceDigest: newId(), returnBinding: newId(),
+    pairRevision, friendSinceMs, expiresAtMs: reply.expiresAtMs, direction: 'outgoing', route, selectionRevision: 1 };
+  const context = { localProfileId, ...job };
+  const binding = acceptedConsentBinding(localProfileId, job);
+  const active = { sendRevision: reply.sendRevision, receiveRevision: reply.receiveRevision,
+    observedAtMs: clock(), expiresAtMs: reply.expiresAtMs };
+  const authority = { grantId: grant.result.grantId, grantRevision: grant.revision,
+    localRosterHead: party.expected.rosterHead, peerRosterHead: peer.expected.rosterHead };
+  await party.storage.transaction(async tx => {
+    assert.equal(await trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest: consent.digest,
+      routeExpiresAtMs: reply.expiresAtMs, nowMs: active.observedAtMs,
+      direct: { context, binding, pin: peerPin, authority } }), true);
+    assert.equal(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: consent.digest, binding, ...active }), true);
+  });
+  return { digest: consent.digest, binding, context, ...active };
+}
+
+async function runNativeTextFanout({ api, fixture, sender, recipients, route: inputRoute, signal, openTLS, openNativeHistory, clock }) {
+  const [route] = readPrivateContactCardRoutes([inputRoute]);
+  const parties = [sender, ...recipients];
+  const names = ['sender', 'recipient', 'sibling'];
+  const snapshots = new Map(parties.map(party => [party, []]));
+  const proofByParty = new Map();
+  const setupMailboxes = [];
+  const runtimes = new Map();
+  function readOutgoing(address) { return sender.storage.transaction(tx => tx.getOutgoing(address)); }
+  async function readReceived(party, address) {
+    return party.storage.transaction(tx => tx.getIncoming(address));
+  }
+
+  async function startHistory(party) {
+    const lease = new AbortController();
+    const foreground = AbortSignal.any([signal, lease.signal]);
+    const consent = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
+      now: clock, openTLS, trackRevocations: true });
+    const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
+      requireCompleteTextRoster: true, clock });
+    for (const snapshot of snapshots.get(party)) {
+      await messaging.acceptedConsent.onActiveSnapshot({ snapshot, storage: party.storage, leaseSignal: foreground, requireCurrent });
+    }
+    const history = openNativeHistory(party, messaging);
+    runtimes.set(party, { lease, history });
+    const peer = party === sender ? recipients[0] : sender;
+    assert.equal((await history.getRelationship({ peerId: peer.local.profileId })).relationship, 'friends');
+    return history;
+  }
+
+  async function stopHistory(party) {
+    const runtime = runtimes.get(party);
+    if (!runtime) return;
+    runtimes.delete(party);
+    try { await runtime.history.close(); } finally { runtime.lease.abort(); }
+  }
+
+  async function waitForReceipt(party, address, history) {
+    let saved;
+    let outgoing;
+    do {
+      [saved, outgoing] = await Promise.all([readReceived(party, address), readOutgoing(address)]);
+      if (saved && outgoing?.receiptDigest) break;
+      await delay(35, undefined, { signal });
+    } while (true);
+    assert.equal(saved.digest, digest(outgoing.ciphertext));
+    assert.equal(outgoing.receiptDigest, digest(saved.receipt));
+    const page = await history.conversation({ peerId: sender.local.profileId });
+    assert.equal(page.status, 'ready');
+    assert.deepEqual(page.items.map(item => [item.messageId, item.text]), [[messageId, text]]);
+    return outgoing;
+  }
+
+  let messageId;
+  try {
+    for (const [index, party] of parties.entries()) {
+      const source = fixture[names[index]];
+      const raw = Buffer.from(source.deviceKey, 'base64');
+      try {
+        const devicePrivateKey = createPrivateKey({ key: raw, type: 'pkcs8', format: 'der' });
+        proofByParty.set(party, signFriendsSignalIdentityProof({ ...party.local, rosterHead: party.expected.rosterHead,
+          signalPublicKey: party.signal.signalPublicKey, devicePrivateKey }));
+      } finally {
+        raw.fill(0);
+      }
+      const mailbox = await openRelayMailbox({ origin: route.origin, expected: party.expected, signal, openTLS,
+        signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }) });
+      setupMailboxes.push(mailbox);
+      await mailbox.publishSignalIdentity(proofByParty.get(party));
+    }
+
+    const friendSinceMs = clock() - 10;
+    for (const [index, recipient] of recipients.entries()) {
+      const authorization = fixture.fanoutConsents.find(item => item.deviceId === recipient.local.deviceId);
+      assert.ok(authorization);
+      const otherMailbox = setupMailboxes[index === 0 ? 2 : 1];
+      await assert.rejects(() => lookupFixtureConsent(otherMailbox, authorization.digest, signal), { code: 'DM_RELAY_MAILBOX_DENIED' });
+      if (index === 0) await seedPair({ party: sender, peer: recipient, requestId: authorization.requestId, friendSinceMs, route, clock });
+      await seedPair({ party: recipient, peer: sender, requestId: authorization.requestId, friendSinceMs, route, clock });
+      const observe = (party, peer, proof) => party.rosters.observe({ localProfileId: party.local.profileId,
+        pinnedRoot: peer.root.profileKey, nowMs: clock(), proof });
+      if (index === 0) assert.equal((await observe(sender, recipient, fixture.recipientAuthority.roster)).decision, 'accepted');
+      assert.equal((await observe(recipient, sender, fixture.senderAuthority.roster)).decision, 'accepted');
+      const senderPin = await fixturePin(api, recipient, sender, proofByParty.get(sender), clock);
+      const recipientPin = await fixturePin(api, sender, recipient, proofByParty.get(recipient), clock);
+      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock });
+      snapshots.get(sender).push(await seedConsent({ party: sender, peer: recipient, peerPin: recipientPin,
+        mailbox: setupMailboxes[0], consent: authorization, friendSinceMs, route, clock, signal }));
+      snapshots.get(recipient).push(await seedConsent({ party: recipient, peer: sender, peerPin: senderPin,
+        mailbox: setupMailboxes[index + 1], consent: authorization, friendSinceMs, route, clock, signal }));
+    }
+    for (const mailbox of setupMailboxes.splice(0)) mailbox.close();
+
+    let history = await startHistory(sender);
+    const peerId = recipients[0].local.profileId;
+    const before = await history.conversation({ peerId });
+    assert.equal(before.status, 'ready');
+    assert.deepEqual(before.items, []);
+    const queued = await history.sendConversation({ peerId, token: before.sendToken, text });
+    assert.equal(queued.status, 'queued');
+    messageId = queued.messageId;
+    const { items, nextCursor } = await listStagedOutgoingDMText({ storage: sender.storage,
+      senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId, nowMs: clock() });
+    assert.equal(nextCursor, null);
+    assert.equal(items.length, 2);
+    assert.ok(items.every(item => item.messageId === messageId));
+    const addresses = recipients.map(recipient => {
+      const addressed = items.find(item => item.address.recipientDeviceId === recipient.local.deviceId);
+      assert.ok(addressed);
+      return addressed.address;
+    });
+    assert.equal(new Set(addresses.map(address => address.envelopeId)).size, 2);
+    const initialPackets = await Promise.all(addresses.map(readOutgoing));
+    for (const packet of initialPackets) {
+      assert.equal(packet.receiptDigest, null);
+      assert.equal(packet.ciphertext[0], api.CiphertextMessageType.Whisper);
+    }
+    assert.notEqual(digest(initialPackets[0].ciphertext), digest(initialPackets[1].ciphertext));
+
+    const [first, second] = recipients;
+    const firstHistory = await startHistory(first);
+    const firstDelivered = await waitForReceipt(first, addresses[0], firstHistory);
+    assert.equal((await readOutgoing(addresses[1])).receiptDigest, null, 'the untouched sibling has no device receipt');
+    const delivered = await history.conversation({ peerId });
+    assert.equal(delivered.items.length, 1);
+    assert.equal(delivered.items[0].messageId, messageId);
+    assert.equal(delivered.items[0].deliveryStatus, 'device-delivered');
+
+    await Promise.all([stopHistory(sender), stopHistory(first), second.storage.close()]);
+    for (const party of parties) party.storage = party.open('open');
+    assert.deepEqual(await readOutgoing(addresses[0]), firstDelivered);
+    assert.equal((await readOutgoing(addresses[1])).receiptDigest, null);
+    history = await startHistory(sender);
+    const secondHistory = await startHistory(second);
+    const secondDelivered = await waitForReceipt(second, addresses[1], secondHistory);
+    assert.notEqual(firstDelivered.receiptDigest, secondDelivered.receiptDigest);
+    await Promise.all([stopHistory(sender), stopHistory(second), first.storage.close()]);
+    for (const party of parties) party.storage = party.open('open');
+
+    const transfers = await Promise.all(addresses.map(async (address, index) => {
+      const [persisted, received] = await Promise.all([readOutgoing(address), readReceived(recipients[index], address)]);
+      assert.deepEqual(persisted.ciphertext, initialPackets[index].ciphertext);
+      assert.equal(received.digest, digest(persisted.ciphertext));
+      assert.equal(persisted.receiptDigest, digest(received.receipt));
+      return { recipientDeviceId: address.recipientDeviceId, envelopeId: address.envelopeId,
+        ciphertextDigest: received.digest, receiptDigest: persisted.receiptDigest };
+    }));
+    return { fanoutMessageId: messageId, fanoutReceipts: transfers };
+  } finally {
+    for (const mailbox of setupMailboxes) mailbox.close();
+    await Promise.allSettled(parties.map(stopHistory));
+  }
+}
+
+module.exports = { runNativeTextFanout };

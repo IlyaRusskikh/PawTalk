@@ -72,6 +72,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	historyRecovery := nativeHistoryMode == "recover"
 	historyFiles := nativeHistoryMode == "attachments"
 	historyInteractive := nativeHistoryMode == "interactive"
+	historyFanout := nativeHistoryMode == "fanout"
 	var node string
 	if electron == "" {
 		var err error
@@ -84,7 +85,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyRecovery {
 		timeout = 40 * time.Second
 	}
-	if historyFiles || historyInteractive {
+	if historyFiles || historyInteractive || historyFanout {
 		timeout = 55 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
@@ -150,7 +151,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 				return errRelayRosterDenied
 			}
 		}
-		if friendRequest {
+		if friendRequest || historyFanout {
 			return nil
 		}
 		if err := storeRelayDirectRoute(ctx, tx, scope, now, 0, route); err != nil || electron == "" {
@@ -229,7 +230,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			return validRelayHostTestResponse(t, secret, request), nil
 		},
 	}
-	if friendRequest {
+	if friendRequest || historyFanout {
 		gate.transition = func(_ context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
 			if request.Predecessor != head {
 				return relayHostObservationResponse{}, errors.New("test Manager received a stale checkpoint")
@@ -307,6 +308,13 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Fatal("native Windows attachment lease fixture is unavailable")
 		}
 		mailbox.attachments = newNativeRelayAttachmentMailbox(t, gate)
+	}
+	if historyFanout {
+		mailbox.directConsent.limits.maxLease = 2 * time.Minute
+		runRelayFriendsFanoutFixture(t, ctx, electron, fixture, mailbox, nativeBroker,
+			relayFanoutRoster{sender, senderProof, senderGrantID},
+			relayFanoutRoster{recipient, recipientProof, recipientGrantID}, sibling)
+		return
 	}
 	certificate, _, err := roomCertificate(nil)
 	if err != nil {

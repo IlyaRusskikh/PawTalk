@@ -661,7 +661,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
 }
 
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout((fixture.historyFiles || fixture.historyInteractive) ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
+  const signal = AbortSignal.timeout((fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout)
+    ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
   const parties = [];
   let mailbox;
   let receiver;
@@ -673,6 +674,15 @@ async function exercise(fixture, api, native) {
     const { relayId, generationId, fingerprint } = fixture.recipient.expected;
     const route = { origin: publicOrigin, relayId, generationId, tlsFingerprint: fingerprint };
     const openTLS = fixtureTLS(fixture, publicOrigin, fingerprint, { pinOnly: true });
+    if (fixture.historyFanout) {
+      const { runNativeTextFanout } = require('./dm-friends-fanout-relay-native.cjs');
+      const sibling = await firstContactParty(fixture, 'sibling', api, native);
+      parties.push(sibling);
+      assert.equal(sibling.local.profileId, recipient.local.profileId);
+      assert.notEqual(sibling.local.deviceId, recipient.local.deviceId);
+      return await runNativeTextFanout({ api, fixture, sender, recipients: [recipient, sibling], route, signal,
+        openTLS, openNativeHistory, clock });
+    }
     const createReceiver = ordinaryPreKeys => createNativeFriendsFirstContactReceiver({
       identity: recipient.identity, devices: recipient.devices, rosters: recipient.rosters,
       storage: recipient.storage, profileId: recipient.local.profileId, api, signal, requireCurrent, policy, maximumRequests,

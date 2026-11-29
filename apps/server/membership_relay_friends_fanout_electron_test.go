@@ -1,0 +1,255 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestRelayFriendsFanoutElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
+}
+
+type relayFanoutRoster struct {
+	signer testMemberSigner
+	proof  relayRosterProof
+	grant  string
+}
+
+func (roster relayFanoutRoster) participant(t *testing.T, key ed25519.PrivateKey) relayDirectRoutePairParticipant {
+	t.Helper()
+	verified := verifiedTestRelayRoster(t, roster.proof)
+	return relayDirectRoutePairParticipant{
+		Device: relayDirectRoutePairDevice{
+			ProfileID: verified.profileID,
+			DeviceID:  publicKeyID(key.Public().(ed25519.PublicKey)),
+		},
+		GrantID: roster.grant, RosterHead: verified.head,
+	}
+}
+
+type relayFanoutConsent struct {
+	DeviceID  string `json:"deviceId"`
+	RequestID string `json:"requestId"`
+	Digest    string `json:"digest"`
+}
+
+// Production first contact is profile-scoped. Here the two otherwise valid
+// device-specific offers are supplied by the fixture, then passed through the
+// normal Host-sealed consent writer before the signed native TLS sessions run.
+func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDirectConsentPublisher,
+	sender, reader relayDirectRoutePairParticipant, index int,
+) relayFanoutConsent {
+	t.Helper()
+	now := publisher.gate.clock().Truncate(time.Millisecond)
+	first, second := sender, reader
+	if first.Device.ProfileID > second.Device.ProfileID {
+		first, second = second, first
+	}
+	terms := relayDirectConsentTerms{
+		route: relayVerifiedDirectRoutePairConsent{
+			Scope: publisher.gate.authority.scope, First: first, Second: second,
+			ExpiresAtMS: now.Add(90 * time.Second).UnixMilli(), PolicyExpiresAtMS: now.Add(90 * time.Second).UnixMilli(),
+		},
+		challenge: strings.Repeat(string("12"[index]), 64), challengeExpires: now.Add(10 * time.Second).UnixMilli(),
+	}
+	digest, err := terms.digest(publisher.limits.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := relaypolicy.FriendRequestInboxKey{RequesterID: sender.Device.ProfileID, RequestID: strings.Repeat(string("34"[index]), 64)}
+	if _, err := publisher.gate.change(ctx, strings.Repeat(string("56"[index]), 64), func(ctx context.Context, tx *sql.Tx) error {
+		ok, err := storeRelayDirectConsentOffer(ctx, tx, key, terms, digest, 2, now)
+		if err == nil && !ok {
+			return errors.New("fanout fixture offer was not stored")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for index, participant := range []relayDirectRoutePairParticipant{sender, reader} {
+		committed, err := publisher.confirm(ctx, terms, participant.Device,
+			func(context.Context, *sql.Tx) (relayDirectRoutePairParticipant, error) { return participant, nil })
+		if err != nil || committed != (index == 1) {
+			t.Fatalf("fanout fixture consent half %d: committed=%t, %v", index+1, committed, err)
+		}
+	}
+	return relayFanoutConsent{reader.Device.DeviceID, key.RequestID, digest}
+}
+
+func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron string, fixture *relaySessionTestFixture,
+	mailbox relayDeviceMailbox, broker relaySignalQualificationBroker, sender, recipient relayFanoutRoster, sibling ed25519.PrivateKey,
+) {
+	t.Helper()
+	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
+	sending := sender.participant(t, sender.signer.device)
+	receiving := recipient.participant(t, recipient.signer.device)
+	siblingDevice := recipient.participant(t, sibling)
+	consents := []relayFanoutConsent{
+		seedRelayFanoutConsent(t, ctx, publisher, sending, receiving, 0),
+		seedRelayFanoutConsent(t, ctx, publisher, sending, siblingDevice, 1),
+	}
+	observed := &relayFirstContactLostReply{next: newRelayMailboxHTTPHandler(mailbox, 8), bilateralConsent: true, historyDirect: true}
+	certificate, _, err := roomCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(observed)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13,
+		NextProtos: []string{"http/1.1"}, SessionTicketsDisabled: true}
+	server.StartTLS()
+	defer server.Close()
+	fingerprint := sha256.Sum256(certificate.Certificate[0])
+	device := func(address relayDirectRoutePairParticipant, key ed25519.PrivateKey) relayMailboxHTTPClientDevice {
+		t.Helper()
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return relayMailboxHTTPClientDevice{DeviceKey: der, Expected: relaySessionClientExpectation{
+			RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
+			ProfileID: address.Device.ProfileID, DeviceID: address.Device.DeviceID, RosterHead: address.RosterHead,
+			Scopes: relayDirectConsentSessionScopes, Fingerprint: hex.EncodeToString(fingerprint[:]),
+		}}
+	}
+	authority := func(roster relayFanoutRoster) relayFriendCodeClientAuthority {
+		t.Helper()
+		der, err := x509.MarshalPKCS8PrivateKey(roster.signer.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return relayFriendCodeClientAuthority{GrantID: roster.grant, GrantExpiresAtMS: fixture.now.Add(time.Hour).UnixMilli(),
+			Roster: roster.proof, RootKey: der}
+	}
+	primaryAuthority, peerAuthority := authority(sender), authority(recipient)
+	defer clear(primaryAuthority.RootKey)
+	defer clear(peerAuthority.RootKey)
+	senderDTO, receiverDTO, siblingDTO := device(sending, sender.signer.device), device(receiving, recipient.signer.device), device(siblingDevice, sibling)
+	defer clear(senderDTO.DeviceKey)
+	defer clear(receiverDTO.DeviceKey)
+	defer clear(siblingDTO.DeviceKey)
+	input := map[string]any{
+		"historyFanout": true, "origin": server.URL, "fanoutConsents": consents,
+		"certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
+		"sender":  senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
+		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": peerAuthority,
+	}
+	for _, field := range []string{"senderStorageKey", "recipientStorageKey", "siblingStorageKey"} {
+		var key [32]byte
+		if _, err := rand.Read(key[:]); err != nil {
+			t.Fatal(err)
+		}
+		input[field] = b64.EncodeToString(key[:])
+		clear(key[:])
+	}
+	var result relayFanoutNativeResult
+	runRelayFanoutElectron(t, ctx, electron, input, &result)
+	verifyRelayFanoutNativeResult(t, ctx, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
+}
+
+type relayFanoutNativeReceipt struct {
+	RecipientDeviceID string `json:"recipientDeviceId"`
+	EnvelopeID        string `json:"envelopeId"`
+	CiphertextDigest  string `json:"ciphertextDigest"`
+	ReceiptDigest     string `json:"receiptDigest"`
+}
+
+type relayFanoutNativeResult struct {
+	MessageID string                     `json:"fanoutMessageId"`
+	Receipts  []relayFanoutNativeReceipt `json:"fanoutReceipts"`
+}
+
+func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, input map[string]any, result *relayFanoutNativeResult) {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "client", "windows", "tests", "dm-first-contact-relay-native.cjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(payload)
+	command := exec.CommandContext(ctx, electron, path)
+	hideWindow(command)
+	command.Env = append(os.Environ(), "PAWTALK_TEST_SIGNAL_RELAY_DIRECTORY="+t.TempDir())
+	command.Stdin = bytes.NewReader(payload)
+	var diagnostics bytes.Buffer
+	command.Stderr = &diagnostics
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("native Relay fanout failed: %v\n%s", err, diagnostics.String())
+	}
+	if err := json.Unmarshal(output, result); err != nil || !validHexID(result.MessageID, 64) || len(result.Receipts) != 2 {
+		t.Fatal("native Relay fanout did not report one logical message and two addressed receipts")
+	}
+}
+
+func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, recipient, sibling relayDirectRoutePairDevice,
+	observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
+) {
+	t.Helper()
+	observed.mu.Lock()
+	history := append([]relayNativeHistoryPacket(nil), observed.historyPackets...)
+	observed.mu.Unlock()
+	packets, err := broker.verifiedPackets(ctx)
+	if err != nil || len(packets) != 4 {
+		t.Fatalf("expected two ciphertexts and two encrypted receipts, got %d, %v", len(packets), err)
+	}
+	brokerDigests := make(map[string]bool, len(packets))
+	for _, digest := range packets {
+		brokerDigests[digest] = true
+	}
+	expected := make(map[relayNativeHistoryPacket]bool, 4)
+	seen := make(map[string]bool, 2)
+	for _, receipt := range result.Receipts {
+		device := receipt.RecipientDeviceID
+		if (device != recipient.DeviceID && device != sibling.DeviceID) || seen[device] ||
+			!brokerDigests[receipt.CiphertextDigest] || !brokerDigests[receipt.ReceiptDigest] {
+			t.Fatal("native Relay fanout returned a foreign, repeated or uncommitted device receipt")
+		}
+		rawAddress, err := hex.DecodeString(sender.ProfileID + sender.DeviceID + recipient.ProfileID + device + result.MessageID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		physicalID := sha256.Sum256(append([]byte("pawtalk-friends-text-recipient-v1\x00"), rawAddress...))
+		if receipt.EnvelopeID != hex.EncodeToString(physicalID[:]) || receipt.EnvelopeID == result.MessageID {
+			t.Fatal("native Relay fanout did not use the exact device-bound physical envelope ID")
+		}
+		seen[device] = true
+		expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
+		expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
+	}
+	if len(expected) != 4 || len(brokerDigests) != 4 || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {
+		t.Fatal("fanout physical envelopes or encrypted digests overlap")
+	}
+	for _, packet := range history {
+		if !expected[packet] {
+			t.Fatal("native Relay fanout altered a packet or used a foreign route")
+		}
+	}
+	for _, packet := range history {
+		delete(expected, packet)
+	}
+	if len(expected) != 0 {
+		t.Fatal("a protected device receipt was absent from authenticated Relay traffic")
+	}
+}
