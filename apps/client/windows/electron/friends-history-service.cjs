@@ -1,6 +1,7 @@
 'use strict';
 
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 
@@ -323,6 +324,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         await stopped;
       }).catch(() => { failed = true; });
     }
+    if (lease?.inbox) {
+      const { controller, ready, worker } = lease.inbox;
+      controller.abort();
+      const stopped = worker?.stop();
+      closure = closure.then(async () => {
+        try {
+          await ready;
+          await lease.inbox.unsubscribe?.();
+        } finally {
+          await stopped;
+        }
+      }).catch(() => { failed = true; });
+    }
     if (lease?.requestJobs?.size) {
       const jobs = [...lease.requestJobs];
       for (const job of jobs) job.controller.abort();
@@ -371,6 +385,106 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
     })().catch(() => {}).finally(() => {
       if (!lifecycle.worker && lease.outbox === lifecycle) lease.outbox = undefined;
+    });
+  }
+
+  function startInbox(lease, epoch) {
+    const provider = messaging?.inbox;
+    if (!provider || lease.inbox) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const lifecycle = { controller };
+    lease.inbox = lifecycle;
+    const { profileId, store } = lease;
+    const mayRead = () => !signal.aborted && current === lease && allowed(epoch);
+    const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+
+    async function requireIdentity() {
+      if (!mayRead()) throw new Error('Friends inbox lease ended');
+      const identity = await readIdentity();
+      if (!mayRead() || identity?.profileId !== profileId) {
+        controller.abort();
+        // This can run from inside a route. Ask the worker to stop without
+        // joining the route from itself. The store retirement joins it.
+        void lifecycle.worker?.stop();
+        throw new Error('Friends inbox lease ended');
+      }
+    }
+
+    lifecycle.ready = (async () => {
+      await requireIdentity();
+      const deviceId = await provider.getDeviceId({ profileId, signal });
+      await requireIdentity();
+      if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) throw new Error('Friends inbox device unavailable');
+      lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
+        onTextCommitted() {
+          if (mayRead() && onBadgeChanged) void Promise.resolve().then(() => {
+            if (mayRead()) return onBadgeChanged();
+          }).catch(() => {});
+        },
+        async resolvePeer(address, operationSignal, fetchSignalIdentity) {
+          const peerId = address.senderProfileId;
+          const requireCurrent = () => mayRead() && !operationSignal.aborted;
+          async function requireProfile() {
+            operationSignal.throwIfAborted();
+            await requireIdentity();
+            operationSignal.throwIfAborted();
+          }
+          await requireProfile();
+          const pair = await store.transaction(tx => readCurrentFriend(tx, pairs, profileId, peerId));
+          await requireProfile();
+          if (!pair) return null;
+          const scopedStores = new WeakSet();
+          let verifyPeer;
+          async function checkPeer() {
+            if (!verifyPeer || await verifyPeer() !== true) throw new Error('Friends inbox peer revoked');
+          }
+          function scope(source, receiving = false) {
+            const scoped = Object.freeze({ async transaction(callback) {
+              if (receiving && !verifyPeer) throw new Error('Friends inbox peer not verified');
+              return source.transaction(async tx => {
+                await requireProfile();
+                const currentPair = await readCurrentFriend(tx, pairs, profileId, peerId);
+                if (currentPair?.revision !== pair.revision) throw new Error('Friends inbox pair changed');
+                if (receiving) await checkPeer();
+                const result = await callback(tx);
+                if (receiving) await checkPeer();
+                await requireProfile();
+                return result;
+              });
+            } });
+            scopedStores.add(scoped);
+            return scoped;
+          }
+          const lookup = scope(store);
+          const peer = await provider.resolvePeer({ address, signal: operationSignal, requireCurrent,
+            store: Object.freeze({ ...lookup,
+              ...(typeof store.delivery === 'function' && { delivery: bind => scope(store.delivery(bind), true) }),
+            }),
+            fetchSignalIdentity: requirePeer => fetchSignalIdentity(undefined, work => lookup.transaction(async () => {
+              if (requirePeer && await requirePeer() !== true) throw new Error('Friends inbox peer revoked');
+              work();
+            })),
+          });
+          if (!scopedStores.has(peer?.storage) || typeof peer.requireCurrent !== 'function') return null;
+          // The trusted provider checks its in-memory route/roster lease. It
+          // must not reenter the protected writer or perform a network call.
+          verifyPeer = peer.requireCurrent.bind(peer);
+          return { storage: peer.storage, receiptRoute: peer.receiptRoute,
+            withCurrent: work => lookup.transaction(async () => {
+              await checkPeer();
+              work();
+            }),
+          };
+        },
+      });
+      lifecycle.unsubscribe = await provider.subscribeRoutes({ profileId, deviceId, signal,
+        replaceRoutes: routes => mayRead() && lifecycle.worker.replaceRoutes(routes) });
+      if (typeof lifecycle.unsubscribe !== 'function') throw new Error('Friends inbox subscription unavailable');
+    })().catch(async () => {
+      controller.abort();
+      await lifecycle.worker?.stop();
+      if (lease.inbox === lifecycle && current === lease) lease.inbox = undefined;
     });
   }
 
@@ -1000,6 +1114,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
       }
       startOutbox(current, epoch);
+      startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
       if (operation === 'outbox-resume') return { status: 'ready' };
       if (operation === 'badge-store') {
@@ -1081,7 +1196,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           listPeers: (cursor, incomingOnly) => readLocalPeers(tx, profileId, cursor, incomingOnly),
           readHistory: (peerId, cursor, limit, incomingOnly) => readLocalHistory(tx, {
             profileId, peerId, cursor, limit, includeReceivedAt: true,
-          }, request.filters.incomingOnly),
+          }, incomingOnly),
         }));
       } else if (directory) {
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
@@ -1229,7 +1344,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function resumeOutbox() {
-    if (!messaging?.outbox && !messaging?.requestActions) return;
+    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');

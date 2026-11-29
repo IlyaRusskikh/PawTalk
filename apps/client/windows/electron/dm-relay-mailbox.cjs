@@ -468,25 +468,28 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('PROTOCOL');
   }
 
+  function sendGuard(guard) {
+    if (guard != null && typeof guard !== 'function' && (typeof guard !== 'object' || Array.isArray(guard) ||
+        Reflect.ownKeys(guard).some(field => field !== 'beforeSend' && field !== 'withSend' && field !== 'signal'))) {
+      throw mailboxError('INVALID');
+    }
+    const { beforeSend, withSend, signal } = typeof guard === 'function' ? { beforeSend: guard } : guard ?? {};
+    if (!validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+    return [beforeSend, signal, withSend];
+  }
+
   const mailbox = Object.freeze({
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     async submit(input, guard) {
-      if (guard != null && typeof guard !== 'function' && (typeof guard !== 'object' || Array.isArray(guard) ||
-          Reflect.ownKeys(guard).some(field => field !== 'beforeSend' && field !== 'withSend' && field !== 'signal'))) {
-        throw mailboxError('INVALID');
-      }
-      const { beforeSend, withSend, signal: operationSignal } =
-        typeof guard === 'function' ? { beforeSend: guard } : guard ?? {};
       const { recipientId, recipientDeviceId, envelopeId, expiresAtMs, ciphertext } = input ?? {};
       if (![recipientId, recipientDeviceId, envelopeId].every(value => hex(value)) || !timestamp(expiresAtMs)
-        || !Buffer.isBuffer(ciphertext) || !ciphertext.length || ciphertext.length > maxCiphertextBytes
-        || !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+        || !Buffer.isBuffer(ciphertext) || !ciphertext.length || ciphertext.length > maxCiphertextBytes) throw mailboxError('INVALID');
       return serial(() => ({ op: 'submit', recipientId, recipientDeviceId, envelopeId, expiresAtMs,
-        ciphertext: ciphertext.toString('base64') }), sequenceFrom, undefined, beforeSend, operationSignal, withSend);
+        ciphertext: ciphertext.toString('base64') }), sequenceFrom, undefined, ...sendGuard(guard));
     },
-    async fetch(input, beforeSend) {
-      return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, beforeSend);
+    async fetch(input, guard) {
+      return serial(() => ({ op: 'fetch', ...senderAddress(input) }), envelopeFrom, maxWireBytes, ...sendGuard(guard));
     },
     async issueFriendCode(codeId, { signal: operationSignal, beforeSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
@@ -590,10 +593,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       return serial(() => ({ op: 'pendingFriend', cursor }), reply => pendingFriendRequestsFrom(reply, cursor),
         maxPendingPageBytes, beforeSend, operationSignal);
     },
-    async pending(cursor = null) {
+    async pending(cursor = null, guard) {
       if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
       if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
-      return serial(() => ({ op: 'pending', cursor }), reply => pendingFrom(reply, cursor), maxPendingPageBytes);
+      return serial(() => ({ op: 'pending', cursor }), reply => pendingFrom(reply, cursor), maxPendingPageBytes, ...sendGuard(guard));
     },
     async publishSignalIdentity(input) {
       if (!(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
@@ -630,7 +633,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       await serial(() => ({ op: 'publishPreKey', proof }), acknowledgementFrom,
         maxControlBytes, beforeSend, operationSignal);
     },
-    async fetchSignalIdentity(input, beforeSend) {
+    async fetchSignalIdentity(input, guard) {
       if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
       const reference = senderAddress(input);
       return serial(() => ({ op: 'getIdentity', ...reference }), reply => {
@@ -640,11 +643,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         }
         // The caller still verifies the signature against the trusted current roster.
         return Object.freeze(proof);
-      }, maxSignalIdentityBytes, beforeSend);
+      }, maxSignalIdentityBytes, ...sendGuard(guard));
     },
-    async acknowledge(input, digestHex, beforeSend) {
+    async acknowledge(input, digestHex, guard) {
       if (!hex(digestHex)) throw mailboxError('INVALID');
-      await serial(() => ({ op: 'acknowledge', ...senderAddress(input), digest: digestHex }), acknowledgementFrom, undefined, beforeSend);
+      await serial(() => ({ op: 'acknowledge', ...senderAddress(input), digest: digestHex }), acknowledgementFrom, undefined, ...sendGuard(guard));
     },
     close,
   });

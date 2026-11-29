@@ -1926,6 +1926,7 @@ test('discovered inbox page skips untrusted references and settles authenticated
   const resolved = [];
   const signal = new AbortController().signal;
   const summary = await processRelayInboxPage({ inbox: inbox.mailbox, local, cursor, signal,
+    onTextCommitted() { events.push('text committed'); },
     async resolvePeer(peer, suppliedSignal) {
       assert.equal(suppliedSignal, signal);
       assert.deepEqual(peer, { senderProfileId: peer.senderProfileId, senderDeviceId: address.senderDeviceId,
@@ -1949,8 +1950,8 @@ test('discovered inbox page skips untrusted references and settles authenticated
     expiresAtMs, ciphertext: receiptPacket.toString('base64'),
   })));
   assert.deepEqual(events, [
-    'fetch 3', 'fetch 4', 'decrypt 4', 'fetch 5', 'decrypt 5', 'commit 5', 'receipt submit 5', 'acknowledge 5',
-    'fetch 6', 'decrypt 6', 'commit 6', 'receipt submit 6', 'acknowledge 6',
+    'fetch 3', 'fetch 4', 'decrypt 4', 'fetch 5', 'decrypt 5', 'commit 5', 'text committed', 'receipt submit 5', 'acknowledge 5',
+    'fetch 6', 'decrypt 6', 'commit 6', 'text committed', 'receipt submit 6', 'acknowledge 6',
     'fetch 7', 'decrypt 7', 'commit 7', 'acknowledge 7',
   ]);
   assert.equal(malformedStorage.state().incoming, null);
@@ -2067,6 +2068,42 @@ test('pair revocation or worker lease loss stops the next Relay effect', async t
       assert.deepEqual(receipt.requests(), phase === 'acknowledge' ? [reverseSubmission(expiresAtMs)] : []);
     });
   }
+});
+
+test('an inbox operation aborts an in-flight receipt on a distinct route without acknowledging the original', { timeout: 3000 }, async t => {
+  const controller = new AbortController();
+  const receiptStarted = Promise.withResolvers();
+  const expiresAtMs = Date.now() + 60_000;
+  const storage = deliveryStore('recipient', [], { discoveredText: true });
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    if (input.op === 'pending') reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+    else {
+      assert.equal(input.op, 'fetch');
+      reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    }
+    return true;
+  });
+  const receipt = await deliveryMailbox(t, { ...recipientClaims, scopes: 4 }, input => {
+    assert.deepEqual(input, reverseSubmission(expiresAtMs));
+    receiptStarted.resolve();
+    return true;
+  });
+  let handoffs = 0;
+  const result = processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims, signal: controller.signal,
+    async resolvePeer() {
+      return { storage, receiptRoute: receipt.mailbox, async withCurrent(start) {
+        handoffs++;
+        start();
+      } };
+    },
+  });
+  const aborted = assert.rejects(result, { name: 'AbortError' });
+  await Promise.race([receiptStarted.promise, aborted]);
+  assert.equal(handoffs, 2);
+  assert.notEqual(storage.durable().incoming, null);
+  controller.abort();
+  await aborted;
+  assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }, { op: 'fetch', ...address }]);
 });
 
 test('worker lease is rechecked when a pair authority check finishes asynchronously', { timeout: 3000 }, async t => {

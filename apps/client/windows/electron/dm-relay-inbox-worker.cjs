@@ -19,10 +19,10 @@ function validTick(tick) {
 // profile change or loss of foreground authority. Reuse a route ID and open
 // callback only for the same pin, roster and authorization generation. Open
 // and peer resolution must honor cancellation and settle before teardown.
-function createRelayInboxWorker({ local, resolvePeer, processPage = processRelayInboxPage,
+function createRelayInboxWorker({ local, resolvePeer, processPage = processRelayInboxPage, mayRead = () => true, onTextCommitted,
   nowMs = () => Math.floor(performance.now()), idleDelayMs = 5000, pageDelayMs = 100 }) {
   if (![local?.profileId, local?.deviceId].every(id => typeof id === 'string' && hexID.test(id)) ||
-      typeof resolvePeer !== 'function' || typeof processPage !== 'function' ||
+      typeof mayRead !== 'function' || typeof resolvePeer !== 'function' || typeof processPage !== 'function' ||
       ![idleDelayMs, pageDelayMs].every(delay => Number.isSafeInteger(delay) && delay > 0)) {
     throw new TypeError('Invalid Relay inbox worker profile or timing');
   }
@@ -48,7 +48,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
 
   function schedule() {
     clearTimeout(timer);
-    if (stopped) return;
+    if (stopped || !mayRead()) return;
     const now = nowMs();
     let wakeAt = Infinity;
     for (const route of routes.values()) {
@@ -65,7 +65,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   }
 
   function replaceRoutes(snapshot) {
-    if (stopped) return false;
+    if (stopped || !mayRead()) return false;
     const admitted = new Map();
     const now = nowMs();
     const bounded = Array.isArray(snapshot) && snapshot.length <= maxRoutes;
@@ -99,7 +99,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   }
 
   function pump() {
-    if (stopped) return;
+    if (stopped || !mayRead()) return;
     const now = nowMs();
     const snapshot = [];
     const byKey = new Map();
@@ -132,7 +132,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
 
   async function runPage({ route, lease, controller, deadline }) {
     const { signal } = controller;
-    const mayProceed = () => !signal.aborted && work.isCurrent(lease) &&
+    const mayProceed = () => !signal.aborted && mayRead() && work.isCurrent(lease) &&
       nowMs() < Math.min(deadline, route.expiresAtMs);
     try {
       if (!mayProceed()) throw new Error('Relay inbox lease expired');
@@ -145,7 +145,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         route.inbox = inbox;
       }
       const page = await processPage({ inbox: route.inbox, local: receivingDevice,
-        cursor: route.cursor, resolvePeer, signal, mayProceed });
+        cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted });
       if (mayProceed()) {
         route.cursor = page.nextCursor;
         route.failures = 0;

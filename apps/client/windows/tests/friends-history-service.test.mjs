@@ -1213,6 +1213,53 @@ test('request staging rolls back when foreground is withdrawn before commit', { 
     { status: 'invalid-request' });
 });
 
+test('foreground inbox-only provider resumes and drains late routes before the profile store closes', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const opening = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const events = [];
+  let replaceRoutes;
+  let scope;
+  const deviceId = id('9');
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({ inbox: {
+    async getDeviceId({ profileId: owner, signal }) {
+      assert.equal(owner, profileId);
+      assert.equal(signal.aborted, false);
+      return deviceId;
+    },
+    subscribeRoutes(input) {
+      scope = input;
+      replaceRoutes = input.replaceRoutes;
+      assert.equal(input.profileId, profileId);
+      assert.equal(input.deviceId, deviceId);
+      assert.equal(replaceRoutes([{
+        id: 'trusted fixture', expiresAtMs: Math.floor(performance.now()) + 10_000,
+        async open(signal) {
+          opening.resolve(signal);
+          await release.promise;
+          return { close() { events.push('mailbox closed'); } };
+        },
+      }]), true);
+      return () => { events.push('unsubscribed'); };
+    },
+    async resolvePeer() { assert.fail('a late route must never reach peer discovery'); },
+  } });
+  await service.resumeOutbox();
+  const routeSignal = await opening.promise;
+  setup.setForeground(false);
+  const revoked = service.invalidate();
+  assert.equal(scope.signal.aborted, true);
+  assert.equal(routeSignal.aborted, true);
+  assert.equal(replaceRoutes([]), false);
+  assert(!events.includes('store closed'));
+  release.resolve();
+  await revoked;
+  assert.deepEqual(events.slice(0, 2).sort(), ['mailbox closed', 'unsubscribed']);
+  assert.equal(events[2], 'store closed');
+});
+
 test('foreground outbox resumes the same writer, wakes after staging, and drains before profile close', { timeout: 5000 }, async t => {
   const packets = new Map();
   const setup = conversationFixture(t, undefined, undefined, {

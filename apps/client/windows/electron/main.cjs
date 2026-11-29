@@ -390,10 +390,13 @@ module.exports = Object.freeze({
   // provider before Paw starts. The packaged entry and renderer cannot enable it.
   configureDevelopmentFriendsMessaging(messaging) {
     if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging ||
-        (!messaging?.requestActions && typeof messaging?.stage !== 'function')) {
+        (!messaging?.requestActions && !messaging?.inbox && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    const { outbox, requestActions } = messaging;
+    const { outbox, requestActions, inbox } = messaging;
+    if (inbox !== undefined && ['getDeviceId', 'subscribeRoutes', 'resolvePeer'].some(method => typeof inbox?.[method] !== 'function')) {
+      throw new Error('Development Friends inbox cannot be configured');
+    }
     if (requestActions !== undefined &&
         (typeof requestActions?.resolveRequest !== 'function' || typeof requestActions.submitResolution !== 'function' ||
           typeof requestActions.listPendingResolutions !== 'function')) {
@@ -410,6 +413,8 @@ module.exports = Object.freeze({
         submitResolution: requestActions.submitResolution.bind(requestActions),
         listPendingResolutions: requestActions.listPendingResolutions.bind(requestActions),
       }) }),
+      ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),
+        subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),
       ...(outbox && { outbox: Object.freeze({
         getDeviceId: outbox.getDeviceId.bind(outbox), resolveRoute: outbox.resolveRoute.bind(outbox),
       }) }),
