@@ -34,6 +34,25 @@ func (lease *windowsRelayAttachmentLease) matchesAttachmentScope(scope relaypoli
 	return lease.directory != 0 && lease.scope == scope
 }
 
+func (lease *windowsRelayAttachmentLease) scanRelayAttachmentCheckpoint(ctx context.Context, scope relaypolicy.FriendCodeScope,
+	visit func(string) error) error {
+	// Directory enumeration restarts on the duplicated file object, whose
+	// position is shared with the original. Serialize all enumerations.
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.directory == 0 || lease.scope != scope {
+		return errWindowsRelayAttachmentUnavailable
+	}
+	var owned windows.Handle
+	process := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(process, lease.directory, process, &owned, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return err
+	}
+	directory := os.NewFile(uintptr(owned), "relay-attachments")
+	defer directory.Close()
+	return scanRelayAttachmentCheckpointNames(ctx, directory, visit)
+}
+
 func openWindowsRelayAttachmentLease(scope relaypolicy.FriendCodeScope, directory windows.Handle) (*windowsRelayAttachmentLease, error) {
 	if directory == 0 || directory == windows.InvalidHandle ||
 		!validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) {

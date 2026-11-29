@@ -21,6 +21,23 @@ func (lease *relayPayloadLease) matchesAttachmentScope(scope relaypolicy.FriendC
 	return lease.liveScope == name && lease.attachments != nil
 }
 
+func (lease *relayPayloadLease) scanRelayAttachmentCheckpoint(ctx context.Context, scope relaypolicy.FriendCodeScope,
+	visit func(string) error) error {
+	lease.mu.RLock()
+	defer lease.mu.RUnlock()
+	name, err := relayPayloadScopeName(scope)
+	if err != nil || lease.liveScope != name || lease.attachments == nil {
+		return errRelayPayloadUnavailable
+	}
+	fd, err := unix.Openat(int(lease.attachments.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	directory := os.NewFile(uintptr(fd), "relay-attachments")
+	defer directory.Close()
+	return scanRelayAttachmentCheckpointNames(ctx, directory, visit)
+}
+
 // A successful write has a verified final entry and no staging entry after
 // directory sync. After an error the ledger must keep its reservation;
 // retrying the same value can finish a publish whose outcome was ambiguous.
