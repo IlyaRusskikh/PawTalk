@@ -72,10 +72,10 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 	mismatched := strings.Repeat("8", 64)
 	lookupCount := 0
 	mailbox.directConsent = &relayDirectConsentHTTPPolicy{limits: publisher.limits,
-		issued: func(_ context.Context, actor relayDirectRoutePairParticipant, lookup string) (relayDirectConsentTerms, bool) {
+		issued: func(_ context.Context, tx *sql.Tx, actor relayDirectRoutePairParticipant, lookup string) (relayDirectConsentTerms, bool) {
 			lookupCount++
 			// Inject an inconsistent issuer lookup to exercise digest validation.
-			return terms, (actor.Device == pair.first || actor.Device == pair.second) && (lookup == digest || lookup == mismatched)
+			return terms, tx != nil && (actor.Device == pair.first || actor.Device == pair.second) && (lookup == digest || lookup == mismatched)
 		}}
 	enabled := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	type connection struct {
@@ -99,8 +99,10 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 		return connection{peer, binding}
 	}
 	confirmation := map[string]any{"op": "confirmDirectConsent", "digest": digest}
+	lookup := map[string]any{"op": "lookupDirectConsent", "digest": digest}
 	off := open(disabled, pair.first, relayDirectConsentSessionScopes, "")
 	readRelayAttachmentHTTPTestResponse(t, off.peer.post(t, ctx, confirmation), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, off.peer.post(t, ctx, lookup), http.StatusForbidden, nil)
 	publisher.gate.runtime.discardCredential(off.peer.credential)
 	left := open(enabled, pair.first, relayDirectConsentSessionScopes, "1")
 	right := open(enabled, pair.second, relayDirectConsentSessionScopes, "1")
@@ -131,18 +133,31 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 		}
 	}
 	readRelayAttachmentHTTPTestResponse(t, limited.peer.post(t, ctx, confirmation), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, limited.peer.post(t, ctx, lookup), http.StatusForbidden, nil)
 	rightCredential := right.peer.credential
 	right.peer.credential = left.peer.credential
 	readRelayAttachmentHTTPTestResponse(t, right.peer.post(t, ctx, confirmation), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, right.peer.post(t, ctx, lookup), http.StatusForbidden, nil)
 	right.peer.credential = rightCredential
 	expectState(0, 0)
 	readRelayAttachmentHTTPTestResponse(t, sibling.peer.post(t, ctx, confirmation), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, sibling.peer.post(t, ctx, lookup), http.StatusForbidden, nil)
 	for _, unknown := range []string{strings.Repeat("0", 64), mismatched} {
 		readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, map[string]any{"op": "confirmDirectConsent", "digest": unknown}),
 			http.StatusForbidden, nil)
 	}
-	expectState(0, 3)
+	expectState(0, 4)
 
+	status := func(conn connection, active bool) {
+		t.Helper()
+		var result map[string]any
+		readRelayAttachmentHTTPTestResponse(t, conn.peer.post(t, ctx, lookup), http.StatusOK, &result)
+		if result["active"] != active || (!active && len(result) != 1) ||
+			(active && (len(result) != 4 || result["sendRevision"] != float64(1) || result["receiveRevision"] != float64(1) ||
+				result["expiresAtMs"] != float64(terms.route.ExpiresAtMS))) {
+			t.Fatalf("unexpected consent lookup (active=%t): %v", active, result)
+		}
+	}
 	confirm := func(conn connection, want bool) {
 		t.Helper()
 		var result map[string]bool
@@ -154,16 +169,36 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 	packet := map[string]any{"op": "submit", "recipientId": pair.second.ProfileID, "recipientDeviceId": pair.second.DeviceID,
 		"envelopeId": strings.Repeat("7", 64), "expiresAtMs": fixture.now.Add(15 * time.Second).UnixMilli(),
 		"ciphertext": base64.StdEncoding.EncodeToString([]byte("opaque isolated test envelope"))}
+	status(left, false)
 	confirm(left, false)
 	confirm(left, false)
-	expectState(2, 5)
+	status(right, false)
+	expectState(2, 8)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, packet), http.StatusForbidden, nil)
 	denied(pair.second, left.binding, left.peer.credential)
 	confirm(right, true)
 	confirm(left, true)
-	expectState(4, 7)
+	status(left, true)
+	status(right, true)
+	expectState(4, 12)
 	expectDirectConsentRoutes(t, publisher, pair, [2]int64{1, 1})
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, packet), http.StatusOK, nil)
+
+	// A later replacement may be live in both directions while the ledger
+	// still contains the historical, older consent digest.
+	replacement := terms.route
+	replacement.ExpectedRevisions = [2]int64{1, 1}
+	if _, err := publisher.gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
+		changed, err := storeRelayDirectRoutePair(ctx, tx, pair.scope, fixture.now, replacement)
+		if err == nil && !changed {
+			return errors.New("fixture route replacement was not installed")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectDirectConsentRoutes(t, publisher, pair, [2]int64{2, 2})
+	status(left, false)
 
 	invalidation := map[string]any{"op": "invalidateDirectConsent", "digest": digest, "requestId": strings.Repeat("e", 64)}
 	readRelayAttachmentHTTPTestResponse(t, sibling.peer.post(t, ctx, invalidation), http.StatusForbidden, nil)
@@ -176,8 +211,9 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 	readRelayAttachmentHTTPTestResponse(t, right.peer.post(t, ctx, invalidation), http.StatusForbidden, nil)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, invalidation), http.StatusOK, nil)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, invalidation), http.StatusOK, nil)
-	expectState(8, 10)
+	expectState(10, 16)
 	expectDirectConsentRoutes(t, publisher, pair, [2]int64{})
+	status(left, false)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, confirmation), http.StatusForbidden, nil)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, packet), http.StatusForbidden, nil)
 }
@@ -218,8 +254,8 @@ func TestRelayDirectConsentNodeClientHTTPS(t *testing.T) {
 	mailbox := relayDeviceMailbox{gate: publisher.gate, broker: broker, authorize: authorizeStoredRelayDirectRoute,
 		maxTTL: time.Minute, limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		directConsent: &relayDirectConsentHTTPPolicy{limits: publisher.limits,
-			issued: func(_ context.Context, actor relayDirectRoutePairParticipant, lookup string) (relayDirectConsentTerms, bool) {
-				return terms, lookup == digest && (actor == terms.route.First || actor == terms.route.Second)
+			issued: func(_ context.Context, tx *sql.Tx, actor relayDirectRoutePairParticipant, lookup string) (relayDirectConsentTerms, bool) {
+				return terms, tx != nil && lookup == digest && (actor == terms.route.First || actor == terms.route.Second)
 			}}}
 	server, certificate := newRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	certDER := certificate.Certificate[0]
@@ -240,7 +276,7 @@ func TestRelayDirectConsentNodeClientHTTPS(t *testing.T) {
 	ciphertext := []byte("opaque buffered packet for Node direct consent fixture")
 	input, err := json.Marshal(map[string]any{
 		"origin": server.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})),
-		"fixtureClockMs": fixture.now.UnixMilli(), "directConsentDigest": digest,
+		"fixtureClockMs": fixture.now.UnixMilli(), "directConsentDigest": digest, "routeExpiresAtMs": terms.route.ExpiresAtMS,
 		"sender": device(terms.route.First), "recipient": device(terms.route.Second),
 		"ciphertext": ciphertext, "envelopeId": strings.Repeat("7", 64), "expiresAtMs": fixture.now.Add(15 * time.Second).UnixMilli(),
 	})
@@ -260,4 +296,61 @@ func TestRelayDirectConsentNodeClientHTTPS(t *testing.T) {
 		t.Fatalf("unexpected consent lifecycle: checkpoint transitions=%d, publications=%d", host.transitions, publications)
 	}
 	expectDirectConsentRoutes(t, publisher, pair, [2]int64{})
+}
+
+func TestRelayDirectConsentLookupFencesExpiredSessionAtHandoff(t *testing.T) {
+	for _, state := range []string{"inactive", "active"} {
+		t.Run(state, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			publisher, terms, _, fixture := newDirectConsentSessionTestFixture(t)
+			first, second := terms.route.First, terms.route.Second
+			active := state == "active"
+			if active {
+				if committed, err := publisher.confirm(ctx, terms, first.Device, directConsentTestActor(first)); err != nil || committed {
+					t.Fatalf("first consent = %t, %v", committed, err)
+				}
+				if committed, err := publisher.confirm(ctx, terms, second.Device, directConsentTestActor(second)); err != nil || !committed {
+					t.Fatalf("second consent = %t, %v", committed, err)
+				}
+			}
+			digest, err := terms.digest(publisher.limits.policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publisher.gate.runtime.limits.SessionTTL = time.Second
+			lookups := 0
+			mailbox := relayDeviceMailbox{gate: publisher.gate, authorize: authorizeStoredRelayDirectRoute,
+				directConsent: &relayDirectConsentHTTPPolicy{limits: publisher.limits,
+					issued: func(_ context.Context, _ *sql.Tx, actor relayDirectRoutePairParticipant, lookup string) (relayDirectConsentTerms, bool) {
+						if lookup != digest || actor != first {
+							return relayDirectConsentTerms{}, false
+						}
+						lookups++
+						if lookups == 2 {
+							// The session authenticated in this snapshot but expires before handoff.
+							fixture.now = fixture.now.Add(time.Second)
+						}
+						return terms, true
+					}}}
+			dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+			peer := dial(ctx)
+			base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
+			signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, first.Device.ProfileID, first.Device.DeviceID,
+				relayDirectConsentSessionScopes, directConsentTestDeviceKey(t, first.Device.DeviceID), "")
+			request := map[string]any{"op": "lookupDirectConsent", "digest": digest}
+			var status relayDirectConsentHTTPStatus
+			readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, request), http.StatusOK, &status)
+			if status.Active != active || (active && status.ExpiresAtMS != terms.route.ExpiresAtMS) {
+				t.Fatalf("lookup before session expiry = %+v", status)
+			}
+			readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, request), http.StatusForbidden, nil)
+			fence := fixture.store.relayEffectFence()
+			fence.Lock()
+			defer fence.Unlock()
+			if lookups != 2 {
+				t.Fatalf("issuer lookups = %d, want 2", lookups)
+			}
+		})
+	}
 }

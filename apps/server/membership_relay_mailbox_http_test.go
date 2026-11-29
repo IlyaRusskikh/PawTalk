@@ -336,6 +336,12 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 				"SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1 AND released=1").Scan(&released); err != nil || released != 1 {
 				t.Fatalf("released queue charge = %d, %v", released, err)
 			}
+			testIssueConsentFromSettledContact(t, fixture, gate, mailbox.friendRequests.limits, envelopeID,
+				relayDirectRoutePairParticipant{
+					Device: relayDirectRoutePairDevice{route.SenderID, route.SenderDeviceID}, GrantID: senderGrantID, RosterHead: senderRoster.head,
+				}, relayDirectRoutePairParticipant{
+					Device: relayDirectRoutePairDevice{route.RecipientID, route.RecipientDeviceID}, GrantID: recipientGrantID, RosterHead: recipientRoster.head,
+				})
 		}
 		for _, mutation := range []struct {
 			queries         []string

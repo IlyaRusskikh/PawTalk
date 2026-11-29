@@ -12,6 +12,10 @@ const retryableMailboxErrors = new Set([
 
 class ConsentHandoffLost extends Error {}
 
+function retryable(error) {
+  return error instanceof ConsentHandoffLost || retryableMailboxErrors.has(error?.code);
+}
+
 function acceptedConsentBinding(localProfileId, job) {
   return createHash('sha256').update('pawtalk-friends-accepted-consent-v1\0')
     .update(JSON.stringify({ localProfileId, ...job })).digest('hex');
@@ -39,6 +43,7 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
   const live = () => !signal?.aborted && requireCurrent() === true;
   let observedAt = 0;
   const awaitingActiveLookup = [];
+  const activeSnapshots = [];
   let pending = 0;
   function readTime() {
     const time = now();
@@ -49,22 +54,19 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
   function readJobs(tx, peerProfileId) {
     return listPendingAcceptedConsentsFromTransaction(tx, { storage, localProfileId, nowMs: readTime(), peerProfileId });
   }
-  async function confirm(job) {
-    const context = Object.freeze({ localProfileId, ...job });
-    const binding = acceptedConsentBinding(localProfileId, job);
-    const authority = await authorize({ context, binding, signal });
+  async function perform(operation, { job, context, binding, stillStored }, expectedDigest) {
+    if (!live()) return null;
+    const authority = await authorize({ operation, context, binding, signal });
     if (!authority || authority.binding !== binding || !isId(authority.digest) || !isTime(authority.expiresAtMs) ||
-        typeof authority.requireCurrent !== 'function' || typeof authority.withCurrent !== 'function') return false;
+        (expectedDigest !== undefined && expectedDigest !== authority.digest) ||
+        typeof authority.requireCurrent !== 'function' || typeof authority.withCurrent !== 'function') return null;
     const { mailbox, digest, expiresAtMs } = authority;
     const deadline = Math.min(expiresAtMs, job.expiresAtMs);
     const maySend = () => live() && readTime() < deadline && authority.requireCurrent() === true;
-    if (!maySend()) return false;
+    if (!maySend()) return null;
     requireExactMailbox(mailbox, localProfileId, job);
-    const stillStored = async tx => {
-      const [current] = await readJobs(tx, job.peerProfileId);
-      return current && acceptedConsentBinding(localProfileId, current) === binding;
-    };
-    const result = await mailbox.confirmDirectConsent({ digest }, { signal,
+    const method = operation === 'confirm' ? 'confirmDirectConsent' : 'lookupDirectConsent';
+    const reply = await mailbox[method]({ digest }, { signal,
       async withSend(handoff) {
         let started = false;
         await authority.withCurrent(() => storage.transaction(async tx => {
@@ -76,13 +78,46 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
         if (!started) throw new ConsentHandoffLost();
       },
     });
-    if (result.committed !== true || !live() || !await storage.transaction(stillStored) || !live()) return false;
-    // A Relay reply is historical. It cannot activate ordinary DM routing.
-    awaitingActiveLookup.push(Object.freeze({ status: 'awaiting-active-lookup', context, binding }));
+    return { reply, digest, deadline, maySend };
+  }
+  async function confirmThenLookup(job) {
+    const context = Object.freeze({ localProfileId, ...job });
+    const binding = acceptedConsentBinding(localProfileId, job);
+    const stillStored = async tx => {
+      const [current] = await readJobs(tx, job.peerProfileId);
+      return current && acceptedConsentBinding(localProfileId, current) === binding;
+    };
+    const scope = { job, context, binding, stillStored };
+    const confirmation = await perform('confirm', scope);
+    if (!confirmation?.reply.committed || !live() || !await storage.transaction(stillStored)) return false;
+    let lookup;
+    try {
+      lookup = await perform('lookup', scope, confirmation.digest);
+    } catch (error) {
+      if (!retryable(error)) throw error;
+    }
+    const observation = await storage.transaction(async tx => {
+      if (!live() || !await stillStored(tx) || !live()) return null;
+      if (lookup?.reply.active && lookup.maySend()) {
+        const { sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs } = lookup.reply;
+        const expiresAtMs = Math.min(lookup.deadline, relayExpiresAtMs);
+        const observedAtMs = readTime();
+        if (observedAtMs < expiresAtMs) {
+          // Timestamp the exact protected read. The result is an observation.
+          return Object.freeze({ status: 'active-snapshot', context, binding,
+            sendRevision, receiveRevision, observedAtMs, expiresAtMs });
+        }
+      }
+      // Confirmation alone is historical, including when the lookup fails.
+      return Object.freeze({ status: 'awaiting-active-lookup', context, binding });
+    });
+    if (!observation || !live()) return false;
+    if (observation.status === 'active-snapshot') activeSnapshots.push(observation);
+    else awaitingActiveLookup.push(observation);
     return true;
   }
   function stopped() {
-    return { status: 'stopped', pending: 0, awaitingActiveLookup: [] };
+    return { status: 'stopped', pending: 0, awaitingActiveLookup: [], activeSnapshots: [] };
   }
   if (!live()) return stopped();
   let jobs;
@@ -95,14 +130,14 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
   for (const job of jobs) {
     if (!live()) return stopped();
     try {
-      if (!await confirm(job)) pending++;
+      if (!await confirmThenLookup(job)) pending++;
     } catch (error) {
       if (!live()) return stopped();
-      if (!(error instanceof ConsentHandoffLost) && !retryableMailboxErrors.has(error?.code)) throw error;
+      if (!retryable(error)) throw error;
       pending++;
     }
   }
-  return live() ? { status: 'processed', pending, awaitingActiveLookup } : stopped();
+  return live() ? { status: 'processed', pending, awaitingActiveLookup, activeSnapshots } : stopped();
 }
 
 module.exports = { acceptedConsentBinding, processPendingAcceptedConsents };

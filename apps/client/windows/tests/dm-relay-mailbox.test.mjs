@@ -1037,6 +1037,30 @@ test('direct consent sends only the issued digest and exact revocation ID after 
   assert.equal(calls, 4);
 });
 
+test('direct consent lookup requires the guarded digest and exact active or inactive response', async t => {
+  const offer = { digest: hexId('b') };
+  const active = { active: true, sendRevision: 8, receiveRevision: 10, expiresAtMs: 1_800_000_001_000 };
+  const invalidReplies = [{ active: false, expiresAtMs: active.expiresAtMs }, { ...active, extra: true },
+    { ...active, sendRevision: 0 }, { ...active, receiveRevision: '10' },
+    { ...active, expiresAtMs: Number.MAX_SAFE_INTEGER + 1 }, { ...active, expiresAtMs: 1.5 }];
+  for (const replyBody of [{ active: false }, active, ...invalidReplies]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      assert.deepEqual(input, { op: 'lookupDirectConsent', ...offer });
+      reply(response, 200, replyBody);
+      return true;
+    }, undefined, { scopes: 12 }, true, false, undefined, undefined, undefined, undefined, '1');
+    const mailbox = await relay.open();
+    const guard = { withSend: handoff => handoff() };
+    await assert.rejects(mailbox.lookupDirectConsent(offer), invalid);
+    await assert.rejects(mailbox.lookupDirectConsent({ ...offer, deviceId: hexId('a') }, guard), invalid);
+    await assert.rejects(mailbox.lookupDirectConsent(offer, { withSend() { throw Object.assign(new Error('local fence'), denied); } }), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    if (invalidReplies.includes(replyBody)) await assert.rejects(mailbox.lookupDirectConsent(offer, guard), protocol);
+    else assert.deepEqual(await mailbox.lookupDirectConsent(offer, guard), replyBody);
+    mailbox.close();
+  }
+});
+
 test('direct consent denies old and ambiguous Relay capabilities and sessions lacking either direct scope', async t => {
   for (const [header, scopes, advertised] of [[undefined, 12, false], [['1', '1'], 12, false], ['1', 4, true], ['1', 8, true]]) {
     const relay = await fixture(t, () => assert.fail('direct consent must not reach Relay'), undefined, { scopes },
@@ -1045,6 +1069,7 @@ test('direct consent denies old and ambiguous Relay capabilities and sessions la
     assert.equal(mailbox.supportsDirectConsent, advertised);
     const guard = { withSend: handoff => handoff() };
     await assert.rejects(mailbox.confirmDirectConsent({ digest: hexId('b') }, guard), denied);
+    await assert.rejects(mailbox.lookupDirectConsent({ digest: hexId('b') }, guard), denied);
     await assert.rejects(mailbox.invalidateDirectConsent({ digest: hexId('b'), requestId: hexId('a') }, guard), denied);
     assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
     mailbox.close();
@@ -1140,28 +1165,79 @@ async function acceptedConsentWorkerFixture(t, onOperation) {
       event: { kind: 'remove', actorProfileId: localProfileId, expectedRevision: 2 }, nowMs, maximumRequests: 8 });
     assert.ok(await pairStore.compareAndSetPairFromTransaction(tx, localProfileId, peer.profileId, previous, { ...previous, pair: nextState }));
   });
-  return { relay, mailbox, open, storage, consentDigest, controller, process, authorized, removeFriend };
+  return { relay, mailbox, open, storage, consentDigest, controller, process, authorized, removeFriend, nowMs };
 }
 
-test('accepted consent reauthorizes retries and reports historical commit for active lookup without holding the writer', async t => {
-  let attempt = 0;
-  let trustedLookups = 0;
+test('accepted consent independently refreshes active lookup authority and releases the writer before each reply', async t => {
+  let confirmations = 0;
+  let lookups = 0;
+  const authorizedOperations = [];
+  const sendRevision = 11;
+  const receiveRevision = 13;
   const f = await acceptedConsentWorkerFixture(t, async (input, response, reply) => {
-    assert.deepEqual(input, { op: 'confirmDirectConsent', digest: f.consentDigest });
     await f.storage.transaction(tx => tx.putState('consent-test', 'writer-available', Buffer.of(1)));
-    reply(response, 200, { committed: ++attempt === 2 });
+    if (input.op === 'confirmDirectConsent') {
+      assert.deepEqual(input, { op: 'confirmDirectConsent', digest: f.consentDigest });
+      reply(response, 200, { committed: ++confirmations > 1 });
+    } else {
+      assert.deepEqual(input, { op: 'lookupDirectConsent', digest: f.consentDigest });
+      reply(response, 200, ++lookups === 1 ? { active: false } :
+        { active: true, sendRevision, receiveRevision, expiresAtMs: f.nowMs + 1000 });
+    }
     return true;
   });
-  const authorize = scope => { trustedLookups++; return f.authorized(scope); };
-  assert.deepEqual(await f.process({ authorize }), { status: 'processed', pending: 1, awaitingActiveLookup: [] });
-  const result = await f.process({ authorize });
-  assert.equal(result.status, 'processed');
-  assert.equal(result.pending, 0);
-  assert.equal(result.awaitingActiveLookup.length, 1);
-  assert.equal(result.awaitingActiveLookup[0].status, 'awaiting-active-lookup');
-  assert.deepEqual(Object.keys(result.awaitingActiveLookup[0]), ['status', 'context', 'binding']);
-  assert.equal(trustedLookups, 2);
-  assert.equal(attempt, 2);
+  const authorize = scope => {
+    authorizedOperations.push(scope.operation);
+    return { ...f.authorized(scope), ...(scope.operation === 'lookup' && { expiresAtMs: f.nowMs + 500 }) };
+  };
+  assert.deepEqual(await f.process({ authorize }), { status: 'processed', pending: 1, awaitingActiveLookup: [], activeSnapshots: [] });
+  const inactive = await f.process({ authorize });
+  assert.equal(inactive.status, 'processed');
+  assert.equal(inactive.pending, 0);
+  assert.equal(inactive.awaitingActiveLookup.length, 1);
+  assert.deepEqual(inactive.activeSnapshots, []);
+  const { status, context, binding } = inactive.awaitingActiveLookup[0];
+  assert.equal(status, 'awaiting-active-lookup');
+  const active = await f.process({ authorize });
+  assert.deepEqual(active, { status: 'processed', pending: 0, awaitingActiveLookup: [], activeSnapshots: [
+    { status: 'active-snapshot', context, binding, sendRevision, receiveRevision, observedAtMs: f.nowMs, expiresAtMs: f.nowMs + 500 },
+  ] });
+  assert.deepEqual(authorizedOperations, ['confirm', 'confirm', 'lookup', 'confirm', 'lookup']);
+  assert.equal(confirmations, 3);
+  assert.equal(lookups, 2);
+});
+
+test('historical confirmation cannot substitute for an authorized unexpired active lookup', async t => {
+  for (const reason of ['rotated-digest', 'revoked-lease', 'changed-friendship', 'expired-result']) {
+    await t.test(reason, async subtest => {
+      const f = await acceptedConsentWorkerFixture(subtest, (input, response, reply) => {
+        if (input.op === 'confirmDirectConsent') reply(response, 200, { committed: true });
+        else {
+          assert.equal(reason, 'expired-result');
+          assert.deepEqual(input, { op: 'lookupDirectConsent', digest: f.consentDigest });
+          reply(response, 200, { active: true, sendRevision: 4, receiveRevision: 5, expiresAtMs: f.nowMs });
+        }
+        return true;
+      });
+      let authorityCurrent = true;
+      const result = await f.process({ authorize(scope) {
+        const authority = f.authorized(scope);
+        if (scope.operation !== 'lookup') return authority;
+        return { ...authority, digest: reason === 'rotated-digest' ? hexId('e') : authority.digest,
+          requireCurrent: () => authorityCurrent,
+          async withCurrent(handoff) {
+            if (reason === 'revoked-lease') authorityCurrent = false;
+            if (reason === 'changed-friendship') await f.removeFriend();
+            return handoff();
+          },
+        };
+      } });
+      assert.deepEqual(result.activeSnapshots, []);
+      assert.equal(result.awaitingActiveLookup.length, reason === 'changed-friendship' ? 0 : 1);
+      assert.deepEqual(f.relay.seen.slice(2).map(({ op }) => op),
+        reason === 'expired-result' ? ['confirmDirectConsent', 'lookupDirectConsent'] : ['confirmDirectConsent']);
+    });
+  }
 });
 
 test('accepted consent denies wrong binding, wrong TLS route, lost job, and stopped foreground handoff', async t => {
@@ -1187,7 +1263,7 @@ test('accepted consent denies wrong binding, wrong TLS route, lost job, and stop
         };
       } });
       assert.deepEqual(result, { status: reason === 'stopped' ? 'stopped' : 'processed',
-        pending: reason === 'stopped' ? 0 : 1, awaitingActiveLookup: [] });
+        pending: reason === 'stopped' ? 0 : 1, awaitingActiveLookup: [], activeSnapshots: [] });
       assert.equal(f.relay.seen.some(({ op }) => op === 'confirmDirectConsent'), false);
     });
   }
@@ -1207,7 +1283,7 @@ test('accepted consent discards a result when the foreground closes after networ
   try {
     await entered.promise;
     f.controller.abort();
-    assert.deepEqual(await attempt, { status: 'stopped', pending: 0, awaitingActiveLookup: [] });
+    assert.deepEqual(await attempt, { status: 'stopped', pending: 0, awaitingActiveLookup: [], activeSnapshots: [] });
   } finally {
     release.resolve();
   }
@@ -1215,8 +1291,9 @@ test('accepted consent discards a result when the foreground closes after networ
 
 test('accepted consent leaves a saturated mailbox pending and retries once a slot opens', async t => {
   const f = await acceptedConsentWorkerFixture(t, (input, response, reply) => {
-    assert.deepEqual(input, { op: 'confirmDirectConsent', digest: f.consentDigest });
-    reply(response, 200, { committed: true });
+    assert.ok(['confirmDirectConsent', 'lookupDirectConsent'].includes(input.op));
+    assert.equal(input.digest, f.consentDigest);
+    reply(response, 200, input.op === 'confirmDirectConsent' ? { committed: true } : { active: false });
     return true;
   });
   const release = Promise.withResolvers();
@@ -1225,7 +1302,7 @@ test('accepted consent leaves a saturated mailbox pending and retries once a slo
   }));
   const settled = Promise.allSettled(occupied);
   try {
-    assert.deepEqual(await f.process(), { status: 'processed', pending: 1, awaitingActiveLookup: [] });
+    assert.deepEqual(await f.process(), { status: 'processed', pending: 1, awaitingActiveLookup: [], activeSnapshots: [] });
     assert.equal(f.relay.seen.some(({ op }) => op === 'confirmDirectConsent'), false);
   } finally {
     release.resolve();

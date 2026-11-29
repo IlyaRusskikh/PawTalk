@@ -15,19 +15,24 @@ const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-pre
 const deny = error => error.code === 'DM_RELAY_MAILBOX_DENIED';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
-async function exerciseDirectConsent({ sender, recipient, submission, key, termsDigest }) {
+async function exerciseDirectConsent({ sender, recipient, submission, key, termsDigest, routeExpiresAtMs }) {
   assert.equal(sender.supportsDirectConsent, true);
   assert.equal(recipient.supportsDirectConsent, true);
   let handoffs = 0;
   const fence = { withSend(start) { handoffs++; start(); } };
   const terms = { digest: termsDigest };
+  const active = { active: true, sendRevision: 1, receiveRevision: 1, expiresAtMs: routeExpiresAtMs };
+  assert.deepEqual(await sender.lookupDirectConsent(terms, fence), { active: false });
   await assert.rejects(sender.submit(submission), deny);
   assert.deepEqual(await sender.confirmDirectConsent(terms, fence), { committed: false });
   assert.deepEqual(await sender.confirmDirectConsent(terms, fence), { committed: false });
+  assert.deepEqual(await recipient.lookupDirectConsent(terms, fence), { active: false });
   await assert.rejects(sender.submit(submission), deny);
   await assert.rejects(recipient.fetch(key), deny);
   assert.deepEqual(await recipient.confirmDirectConsent(terms, fence), { committed: true });
   assert.deepEqual(await sender.confirmDirectConsent(terms, fence), { committed: true });
+  assert.deepEqual(await sender.lookupDirectConsent(terms, fence), active);
+  assert.deepEqual(await recipient.lookupDirectConsent(terms, fence), active);
   const sequence = await sender.submit(submission);
   assert.equal(sequence, '41');
   assert.equal(await sender.submit(submission), sequence);
@@ -36,8 +41,10 @@ async function exerciseDirectConsent({ sender, recipient, submission, key, terms
   const invalidation = { ...terms, requestId: 'e'.repeat(64) };
   await recipient.invalidateDirectConsent(invalidation, fence);
   await recipient.invalidateDirectConsent(invalidation, fence);
+  assert.deepEqual(await sender.lookupDirectConsent(terms, fence), { active: false });
+  assert.deepEqual(await recipient.lookupDirectConsent(terms, fence), { active: false });
   await assert.rejects(sender.confirmDirectConsent(terms, fence), deny);
-  assert.equal(handoffs, 7, 'consent and invalidation requests pass through the local send fence');
+  assert.equal(handoffs, 13, 'consent, status and invalidation requests pass through the local send fence');
   await assert.rejects(sender.submit(submission), deny);
   await assert.rejects(recipient.fetch(key), deny);
   console.log('PASS bilateral Relay consent through the signed Node mailbox');
@@ -206,7 +213,8 @@ async function main() {
       envelopeId, expiresAtMs, ciphertext
     };
     if (fixture.directConsentDigest) {
-      await exerciseDirectConsent({ sender, recipient, submission, key, termsDigest: fixture.directConsentDigest });
+      await exerciseDirectConsent({ sender, recipient, submission, key,
+        termsDigest: fixture.directConsentDigest, routeExpiresAtMs: fixture.routeExpiresAtMs });
       return;
     }
     if (fixture.attachments) {

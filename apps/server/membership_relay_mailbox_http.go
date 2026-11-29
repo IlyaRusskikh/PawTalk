@@ -159,7 +159,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
-	case "confirmDirectConsent":
+	case "confirmDirectConsent", "lookupDirectConsent":
 		expected = []string{"digest"}
 	case "invalidateDirectConsent":
 		expected = []string{"digest", "requestId"}
@@ -355,6 +355,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "confirmDirectConsent" || request.op == "invalidateDirectConsent" {
 		return mailbox.handleDirectConsentHTTP(ctx, request, binding, credential, reply)
+	}
+	if request.op == "lookupDirectConsent" {
+		return mailbox.lookupDirectConsentHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "reserveAttachment" || request.op == "reserveAttachmentV2" {
 		return handler.reserveAttachmentHTTP(ctx, request, binding, credential, reply)

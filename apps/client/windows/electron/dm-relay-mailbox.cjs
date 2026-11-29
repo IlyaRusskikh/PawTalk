@@ -932,6 +932,14 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return { committed: reply.committed };
       });
     },
+    async lookupDirectConsent(input, guard) {
+      return directConsentControl('lookupDirectConsent', input, ['digest'], guard, reply => {
+        if (isShape(reply, ['active']) && reply.active === false) return { active: false };
+        if (!isShape(reply, ['active', 'sendRevision', 'receiveRevision', 'expiresAtMs']) || reply.active !== true ||
+            ![reply.sendRevision, reply.receiveRevision, reply.expiresAtMs].every(timestamp)) throw mailboxError('PROTOCOL');
+        return { active: true, sendRevision: reply.sendRevision, receiveRevision: reply.receiveRevision, expiresAtMs: reply.expiresAtMs };
+      });
+    },
     async invalidateDirectConsent(input, guard) {
       await directConsentControl('invalidateDirectConsent', input, ['digest', 'requestId'], guard, acknowledgementFrom);
     },
