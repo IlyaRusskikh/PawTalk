@@ -1,5 +1,7 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readStagedOutgoingDMTextFromTransaction, stageOutgoingDMText } = require('./dm-outgoing-text.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -8,6 +10,8 @@ const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
 const bindingNamespace = 'dm-native-text-consent';
+const recipientSetNamespace = 'dm-native-text-recipients';
+const maxRecipientDevices = 10;
 
 class DirectOutboxAuthorityLost extends Error {}
 
@@ -44,11 +48,26 @@ function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sen
   return bytes;
 }
 
-function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, textTTL,
+async function stageBoundText(tx, { address, routeBinding, ...input }) {
+  const key = bindingKey(address);
+  const expected = encodeRouteBinding(address, routeBinding);
+  const previous = await tx.getState(bindingNamespace, key);
+  const packet = await tx.getOutgoing(address);
+  if ((previous !== null || packet) && (!Buffer.isBuffer(previous) || !previous.equals(expected) || !packet)) {
+    throw new DirectOutboxAuthorityLost();
+  }
+  const result = await stageOutgoingDMText({ ...input, address, storage: { transaction: work => work(tx) } });
+  if (result.status === 'unavailable') throw new DirectOutboxAuthorityLost();
+  if (result.status === 'staged' && previous === null) await tx.insertState(bindingNamespace, key, expected);
+  return result;
+}
+
+function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL,
   requireCompleteTextRoster = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
       typeof requireCompleteTextRoster !== 'boolean' ||
+      (withTextRecipients !== undefined && typeof withTextRecipients !== 'function') ||
       ((requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
     throw new TypeError('Invalid native Friends direct outbox provider');
   }
@@ -90,11 +109,118 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
+  async function stageRecipientSet({ store, profileId, peerId, messageId, text }, scope) {
+    const { localDeviceId, rosterHead, requireCurrent, verifyTargets } = scope;
+    if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
+        scope.targets.length > maxRecipientDevices || typeof requireCurrent !== 'function' ||
+        typeof verifyTargets !== 'function' || !requireCurrent()) return unavailable;
+
+    const local = { profileId, deviceId: localDeviceId };
+    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs }) => ({
+      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs,
+    }));
+    if (targets.some(({ peerDeviceId, publicKey, routeBinding, expiresAtMs }) =>
+      !isId(peerDeviceId) || !publicKey || !routeBinding || !isTime(expiresAtMs)) ||
+        new Set(targets.map(target => target.peerDeviceId)).size !== targets.length) return unavailable;
+    targets.sort((left, right) => left.peerDeviceId < right.peerDeviceId ? -1 : 1);
+
+    const key = [profileId, peerId, messageId].join('.');
+    const setDigest = createHash('sha256').update(JSON.stringify([localDeviceId, rosterHead,
+      targets.map(({ peerDeviceId, pin, routeBinding }) => [
+        peerDeviceId, pin, routeBinding.digest,
+        routeBinding.sendRevision, routeBinding.receiveRevision,
+      ])])).digest();
+    const packets = targets.map(target => {
+      // The logical message ID remains unchanged inside each authenticated
+      // packet. The relay and receipt address identifies an individual copy.
+      const envelopeId = targets.length === 1 ? messageId : createHash('sha256')
+        .update('pawtalk-friends-text-recipient-v1\0')
+        .update(profileId + localDeviceId + peerId + target.peerDeviceId + messageId, 'hex').digest('hex');
+      return { ...target, address: { senderProfileId: profileId, senderDeviceId: localDeviceId,
+        recipientProfileId: peerId, recipientDeviceId: target.peerDeviceId, envelopeId } };
+    });
+    const delivery = store.delivery(tx => {
+      let registration;
+      const byDevice = new Map(packets.map(packet => [packet.peerDeviceId, packet]));
+      return {
+        async encryptMessage(address, plaintext, options) {
+          const packet = byDevice.get(address.recipientDeviceId);
+          if (!packet || address.envelopeId !== packet.address.envelopeId) throw new DirectOutboxAuthorityLost();
+          registration ??= readDMLocalSignalRegistration(tx, local);
+          const bind = createDMSignalBinding({ api, local: { ...local, registrationId: await registration },
+            peer: { profileId: peerId, deviceId: packet.peerDeviceId, publicKey: packet.publicKey } });
+          return bind(tx).encryptMessage(address, plaintext, options);
+        },
+      };
+    });
+
+    let lastClock = 0;
+    let commitBefore = 0;
+    function readClock() {
+      const next = clock();
+      if (!isTime(next) || next < lastClock) throw new DirectOutboxAuthorityLost();
+      lastClock = next;
+      return next;
+    }
+
+    return delivery.transaction(async tx => {
+      if (!await verifyTargets(tx) || !requireCurrent()) throw new DirectOutboxAuthorityLost();
+      const now = readClock();
+      const upperExpiry = Math.min(now + textTTL, ...packets.map(packet => packet.expiresAtMs));
+      if (!isTime(upperExpiry) || upperExpiry <= now) throw new DirectOutboxAuthorityLost();
+      const savedSet = await tx.getState(recipientSetNamespace, key);
+      let expiresAtMs = upperExpiry;
+      let expectedStatus = 'staged';
+      if (savedSet !== null) {
+        if (!Buffer.isBuffer(savedSet) || savedSet.length !== 40 || !savedSet.subarray(0, 32).equals(setDigest)) {
+          throw new DirectOutboxAuthorityLost();
+        }
+        expiresAtMs = Number(savedSet.readBigUInt64BE(32));
+        expectedStatus = 'already-staged';
+      } else if (await tx.hasCommittedOutgoingIntent({ profileId, peerId, messageId,
+        textDigest: createHash('sha256').update(JSON.stringify(text)).digest() })) {
+        // A legacy single copy can be recognized, but never extended as if
+        // it were a previously committed multi-device send.
+        if (packets.length !== 1) throw new DirectOutboxAuthorityLost();
+        const prior = await readStagedOutgoingDMTextFromTransaction(tx, { storage: store, address: packets[0].address, nowMs: now });
+        if (!prior) throw new DirectOutboxAuthorityLost();
+        expiresAtMs = prior.expiresAtMs;
+        expectedStatus = 'already-staged';
+      }
+      if (!isTime(expiresAtMs) || expiresAtMs <= now || packets.some(packet => expiresAtMs > packet.expiresAtMs)) {
+        throw new DirectOutboxAuthorityLost();
+      }
+      commitBefore = expiresAtMs;
+      for (const { address, routeBinding } of packets) {
+        const staged = await stageBoundText(tx, { address, routeBinding, messageId, text, expiresAtMs, requireCurrent, now: readClock });
+        if (staged.status !== expectedStatus) throw new DirectOutboxAuthorityLost();
+      }
+      if (savedSet === null) {
+        const record = Buffer.alloc(40);
+        setDigest.copy(record);
+        record.writeBigUInt64BE(BigInt(expiresAtMs), 32);
+        await tx.insertState(recipientSetNamespace, key, record);
+      }
+      return { status: expectedStatus };
+    }, () => {
+      if (!requireCurrent() || readClock() >= commitBefore) throw new DirectOutboxAuthorityLost();
+    });
+  }
+
   async function stage({ store, profileId, peerId, friendSinceMs, expectedPairRevision, messageId, text, replyTo, signal,
     requireCurrent } = {}) {
     if (![profileId, peerId, messageId].every(isId) || profileId === peerId || !isTime(expectedPairRevision) ||
         !isTime(friendSinceMs) || typeof text !== 'string' || !text.length || replyTo !== undefined || typeof requireCurrent !== 'function' ||
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
+    if (requireCompleteTextRoster && withTextRecipients) {
+      try {
+        return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent },
+          scope => stageRecipientSet({ store, profileId, peerId, messageId, text }, scope)) ?? unavailable;
+      } catch (error) {
+        if (error instanceof DirectOutboxAuthorityLost) return unavailable;
+        throw error;
+      }
+    }
     const resolution = requireCompleteTextRoster
       ? await resolveTextRecipients({ storage: store, profileId, peerId, signal, requireCurrent }) : null;
     // The single-packet writer cannot represent a successful send to an
@@ -114,8 +240,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         const local = { profileId, deviceId: localDeviceId };
         const address = { senderProfileId: profileId, senderDeviceId: localDeviceId,
           recipientProfileId: peerId, recipientDeviceId: peerDeviceId, envelopeId: messageId };
-        const key = bindingKey(address);
-        const expectedBinding = encodeRouteBinding(address, route.routeBinding);
+
         const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
         const { registrationId, stagedExpiry } = await store.transaction(async tx => {
           const at = clock();
@@ -127,27 +252,19 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         const bind = createDMSignalBinding({ api, local: { ...local, registrationId },
           peer: { profileId: peerId, deviceId: peerDeviceId, publicKey } });
         const delivery = store.delivery(bind);
-        const storage = { transaction: work => delivery.transaction(async tx => {
+        return delivery.transaction(async tx => {
           const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
           if (!snapshot || snapshot.pair.blocked || snapshot.pair.revision !== expectedPairRevision ||
               snapshot.pair.friendSinceMs !== friendSinceMs) throw new DirectOutboxAuthorityLost();
-          const previousBinding = await tx.getState(bindingNamespace, key);
-          const previousPacket = await tx.getOutgoing(address);
-          if (previousBinding !== null) {
-            if (!Buffer.isBuffer(previousBinding) || !previousBinding.equals(expectedBinding) || !previousPacket) {
-              throw new DirectOutboxAuthorityLost();
-            }
-          } else if (previousPacket) {
-            // A pre-upgrade packet has no proof of which Relay terms it used.
+          const savedSet = await tx.getState(recipientSetNamespace, [profileId, peerId, messageId].join('.'));
+          if (savedSet !== null && (!Buffer.isBuffer(savedSet) || savedSet.length !== 40 || !await tx.getOutgoing(address))) {
             throw new DirectOutboxAuthorityLost();
           }
-          const result = await work(tx);
-          if (result?.status === 'staged' && previousBinding === null) await tx.insertState(bindingNamespace, key, expectedBinding);
-          return result;
+          return stageBoundText(tx, { address, messageId, text, expiresAtMs, routeBinding: route.routeBinding,
+            requireCurrent: route.requireCurrent, now: clock });
         }, () => {
           if (!route.requireCurrent()) throw new DirectOutboxAuthorityLost();
-        }) };
-        return stageOutgoingDMText({ storage, address, messageId, text, expiresAtMs, requireCurrent: route.requireCurrent, now: clock });
+        });
       }) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost) return unavailable;

@@ -16,6 +16,11 @@ const noTextRecipients = Object.freeze({ status: 'unavailable', targets: Object.
 const routeKey = ({ origin, relayId, generationId, tlsFingerprint }) =>
   createHash('sha256').update(JSON.stringify([origin, relayId, generationId, tlsFingerprint])).digest('hex');
 
+function matchesTextAuthority({ grantId, grantRevision, localRosterHead, peerRosterHead }, roster) {
+  return peerRosterHead === roster.rosterHead && grantId === roster.authority.grantId &&
+    grantRevision === roster.authority.grantRevision && localRosterHead === roster.authority.localRosterHead;
+}
+
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive,
@@ -202,21 +207,25 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return snapshot;
   }
 
+  function matchingTextEntries(roster, profileId, peerId) {
+    const eligible = new Set(roster.deviceIds);
+    const candidates = [...entries.values()].filter(entry => {
+      const { context } = entry.snapshot;
+      return context.localProfileId === profileId && context.peerProfileId === peerId &&
+        context.localDeviceId === roster.localDeviceId && context.pairRevision === roster.pairRevision &&
+        context.friendSinceMs === roster.friendSinceMs && context.selectionRevision === roster.selectionRevision &&
+        routeKey(context.route) === routeKey(roster.route) && eligible.has(context.peerDeviceId) &&
+        matchesTextAuthority(entry.record.direct.authority, roster) && isCurrent(entry);
+    });
+    const byId = new Map(candidates.map(entry => [entry.snapshot.context.peerDeviceId, entry]));
+    return roster.deviceIds.map(deviceId => byId.get(deviceId)).filter(Boolean);
+  }
+
   async function resolveTextRecipients({ storage, profileId, peerId, signal, requireCurrent }) {
     const live = () => !signal?.aborted && requireCurrent() === true;
     const roster = await consent.resolveTextRoster({ storage, profileId, peerId, signal, requireCurrent: live });
     if (!roster?.authority || !live()) return noTextRecipients;
-    const eligibleDevices = new Set(roster.deviceIds);
-    const candidates = [...entries.values()].filter(entry => {
-      const { context } = entry.snapshot;
-      const { grantId, grantRevision, localRosterHead, peerRosterHead } = entry.record.direct.authority;
-      return context.localProfileId === profileId && context.peerProfileId === peerId &&
-        context.localDeviceId === roster.localDeviceId && context.pairRevision === roster.pairRevision &&
-        context.friendSinceMs === roster.friendSinceMs && context.selectionRevision === roster.selectionRevision &&
-        routeKey(context.route) === routeKey(roster.route) && eligibleDevices.has(context.peerDeviceId) &&
-        peerRosterHead === roster.rosterHead && grantId === roster.authority.grantId &&
-        grantRevision === roster.authority.grantRevision && localRosterHead === roster.authority.localRosterHead && isCurrent(entry);
-    });
+    const candidates = matchingTextEntries(roster, profileId, peerId);
     const targets = await storage.transaction(async tx => {
       const current = [];
       for (const entry of candidates) {
@@ -228,8 +237,44 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       return current;
     });
     if (!targets.length || !live() || clock() >= roster.expiresAtMs) return noTextRecipients;
-    return Object.freeze({ status: targets.length === eligibleDevices.size ? 'ready' : 'partial',
+    return Object.freeze({ status: targets.length === roster.deviceIds.length ? 'ready' : 'partial',
       targets: Object.freeze(targets), rosterHead: roster.rosterHead });
+  }
+
+  // The caller owns the one protected writer. All exact consent observations
+  // and the relationship must be checked again in that same transaction.
+  async function withTextRecipients(input, work) {
+    return consent.withTextRoster(input, async roster => {
+      const candidates = matchingTextEntries(roster, input.profileId, input.peerId);
+      if (!candidates.length || candidates.length !== roster.deviceIds.length) return null;
+      const targets = Object.freeze(candidates.map(({ snapshot, record }) => Object.freeze({
+        peerDeviceId: snapshot.context.peerDeviceId, pin: record.direct.pin,
+        routeBinding: Object.freeze({ digest: record.digest,
+          sendRevision: snapshot.sendRevision, receiveRevision: snapshot.receiveRevision }),
+        expiresAtMs: Math.min(snapshot.expiresAtMs, roster.expiresAtMs),
+      })));
+      let open = true;
+      const requireCurrent = () => open && roster.requireCurrent() && candidates.every(isCurrent);
+      if (!requireCurrent()) return null;
+      try {
+        return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, targets, requireCurrent,
+          async verifyTargets(tx) {
+            if (!requireCurrent() || !await roster.verifyPair(tx)) return false;
+            for (const [index, entry] of candidates.entries()) {
+              const target = targets[index];
+              const record = await readExact(tx, entry.record);
+              if (!record?.active || record.active.sendRevision !== target.routeBinding.sendRevision ||
+                  record.active.receiveRevision !== target.routeBinding.receiveRevision ||
+                  record.active.expiresAtMs < target.expiresAtMs || record.direct.pin !== target.pin ||
+                  !matchesTextAuthority(record.direct.authority, roster) || !requireCurrent()) return false;
+            }
+            return requireCurrent();
+          },
+        }));
+      } finally {
+        open = false;
+      }
+    });
   }
 
   function recoveryState(leaseSignal) {
@@ -284,7 +329,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock });
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
-      ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }) }),
+      ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),
+      ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) }),
     ...(files && { fileOutbox: files.fileOutbox }),
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,

@@ -194,23 +194,12 @@ class DMRosterReader {
   }
 
   async readStoredProof({ localProfileId, pinnedRoot, nowMs }) {
-    return this.#readStoredRoster({ localProfileId, pinnedRoot, nowMs }, proof => proof);
-  }
-
-  async readCurrentDeviceSet(input) {
-    return this.#readStoredRoster(input, (_proof, roster) => Object.freeze({
-      rosterHead: roster.checkpoint.digest, expiresAtMs: roster.expiresAtMs,
-      deviceIds: Object.freeze(roster.deviceIds),
-    }));
-  }
-
-  #readStoredRoster({ localProfileId, pinnedRoot, nowMs }, project) {
     if (!positiveTime(nowMs)) return null;
     return this.#checkpoints.useCurrentProof({ localProfileId, pinnedRoot }, (state, saved) => {
       if (!state || state.quarantined || !saved) return null;
       const proof = snapshotV2Proof(pinnedRoot, saved);
       const verified = verifiedV2Proof(pinnedRoot, proof);
-      return namesHead(verified, state.head.revision, state.head.digest) && verified.expiresAtMs > nowMs ? project(proof, verified) : null;
+      return namesHead(verified, state.head.revision, state.head.digest) && verified.expiresAtMs > nowMs ? proof : null;
     });
   }
 

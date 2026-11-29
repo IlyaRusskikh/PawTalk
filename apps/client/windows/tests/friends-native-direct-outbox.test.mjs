@@ -9,7 +9,7 @@ import binding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { createNativeFriendsDirectOutbox } = directOutbox;
-const { readStagedOutgoingDMTextFromTransaction } = outgoingText;
+const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = outgoingText;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
 const { provisionDMSignalIdentity } = binding;
@@ -20,8 +20,10 @@ const localDeviceId = id('2');
 const peerRoot = Buffer.alloc(32, 4).toString('base64url');
 const peerId = friendsProfileIdForRoot(peerRoot);
 const peerDeviceId = id('3');
+const siblingId = id('b');
 const messageId = id('4');
-const sessionKey = [profileId, localDeviceId].join('.') + ':' + [peerId, peerDeviceId].join('.');
+const sessionFor = deviceId => [profileId, localDeviceId].join('.') + ':' + [peerId, deviceId].join('.');
+const sessionKey = sessionFor(peerDeviceId);
 const baseTime = 1_800_000_000_000;
 const friendSinceMs = baseTime - 100;
 const textTTL = 15_000;
@@ -38,7 +40,7 @@ class Record {
   equals(other) { return this.bytes.equals(other.bytes); }
 }
 
-async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000 } = {}) {
+async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false } = {}) {
   let saved = new Map();
   let pending;
   const db = new DMTransactionalState({
@@ -67,6 +69,10 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     if (withSession) {
       await tx.putState('session', sessionKey, Buffer.of(7));
       await tx.putState('identity-peer', sessionKey, pin);
+      if (multi && !missingSiblingSession) {
+        await tx.putState('session', sessionFor(siblingId), Buffer.of(7));
+        await tx.putState('identity-peer', sessionFor(siblingId), pin);
+      }
     }
   });
 
@@ -87,8 +93,18 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       assert.equal(await identities.getLocalRegistrationId(), 123);
       const session = await sessions.getSession(remote);
       if (!session) throw new Error('Existing Signal session is missing');
-      assert.deepEqual(JSON.parse(plaintext.toString()), { version: 1, kind: 'text', ...address, messageId, text: 'обычный текст' });
+      const decoded = JSON.parse(plaintext.toString());
+      const target = multi ? remote.name().split('.').at(-1) : peerDeviceId;
+      if (multi) {
+        assert.match(decoded.envelopeId, /^[0-9a-f]{64}$/);
+        assert.notEqual(decoded.envelopeId, messageId);
+      }
+      assert.deepEqual(decoded, {
+        version: 1, kind: 'text', ...address, recipientDeviceId: target, envelopeId: multi ? decoded.envelopeId : messageId,
+        messageId, text: 'обычный текст',
+      });
       await sessions.saveSession(remote, new Record(Buffer.of(8)));
+      if (state.expireDuringEncryption) state.time = baseTime + textTTL;
       return { type: () => packetType, serialize: () => createHash('sha256').update(plaintext).digest() };
     }),
   };
@@ -114,6 +130,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       const delivery = db.delivery(bind);
       return { transaction: (work, guard) => delivery.transaction(work, () => {
         if (state.dropBeforeCommit) state.current = false;
+        if (state.expireBeforeCommit) state.time = baseTime + textTTL;
         guard?.();
       }) };
     },
@@ -124,7 +141,19 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     signal: controller.signal, requireCurrent: () => true };
   const read = () => db.transaction(tx => readStagedOutgoingDMTextFromTransaction(tx, { storage: db, address, nowMs: state.time }));
   const readSession = () => db.transaction(tx => tx.getState('session', sessionKey));
+  const targets = [peerDeviceId, siblingId].map((peerDeviceId, index) => ({
+    peerDeviceId, pin: state.pin, expiresAtMs,
+    routeBinding: index === 0 ? state.routeBinding : { digest: id('c'), sendRevision: 24, receiveRevision: 25 },
+  }));
+  const guardedSet = { localDeviceId, rosterHead: id('d'), targets,
+    requireCurrent: () => held && state.current, verifyTargets: () => held && state.current };
+  const guarded = t.mock.fn(async (_scope, work) => {
+    assert.equal(held, false);
+    held = true;
+    try { return await work(guardedSet); } finally { held = false; }
+  });
   return { stage, outbox, deps, input, store, db, snapshot, pairs, mailbox, state, controller, acquireRoute, release, read, readSession,
+    guarded, guardedSet,
     encryptions: () => api.signalEncrypt.mock.callCount() };
 }
 
@@ -185,12 +214,13 @@ test('stage requires the exact protected pair and rejects replies and an invalid
 });
 
 test('PreKey output, missing session, and a commit-time retirement leave no queued text or ratchet advance', async t => {
-  for (const options of [{ packetType: 3 }, { withSession: false }, {}]) {
+  for (const options of [{ packetType: 3 }, { withSession: false }, { expiry: true }, {}]) {
     const f = await fixture(t, options);
     if (options.packetType === 3) await assert.rejects(f.stage(f.input), /requires an established Signal session/);
     else if (options.withSession === false) await assert.rejects(f.stage(f.input), /session is missing/);
     else {
-      f.state.dropBeforeCommit = true;
+      if (options.expiry) f.state.expireDuringEncryption = true;
+      else f.state.dropBeforeCommit = true;
       assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
     }
     assert.equal(await f.read(), null);
@@ -250,4 +280,75 @@ test('only the exact staged consent digest and both route revisions can reach th
   assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
   assert.deepEqual(await f.read(), originalPacket);
   assert.equal(f.encryptions(), 1);
+});
+
+function stageStrictText(f) {
+  return createNativeFriendsDirectOutbox({
+    ...f.deps, requireCompleteTextRoster: true, resolveTextRecipients: () => assert.fail('unguarded roster read'),
+    withTextRecipients: f.guarded,
+  }).stage(f.input);
+}
+
+function listCopies(f) {
+  return listStagedOutgoingDMText({ storage: f.store, senderProfileId: profileId, senderDeviceId: localDeviceId, nowMs: f.state.time });
+}
+
+test('strict text stages and retries two independently addressed packets as one logical message', async t => {
+  const f = await fixture(t, { multi: true });
+  assert.deepEqual(await stageStrictText(f), { status: 'staged' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+  const { items } = await listCopies(f);
+  assert.equal(items.length, 2);
+  assert.deepEqual(items.map(item => [item.messageId, item.address.recipientDeviceId]), [
+    [messageId, peerDeviceId], [messageId, siblingId],
+  ]);
+  assert.notEqual(items[0].address.envelopeId, items[1].address.envelopeId);
+  const read = () => f.db.transaction(tx => Promise.all(items.map(({ address }) =>
+    readStagedOutgoingDMTextFromTransaction(tx, { storage: f.store, address, nowMs: f.state.time }))));
+  const copies = await read();
+  assert(!copies[0].ciphertext.equals(copies[1].ciphertext));
+  f.state.time++;
+  assert.deepEqual(await stageStrictText(f), { status: 'already-staged' });
+  assert.deepEqual(await read(), copies);
+  assert.equal(f.encryptions(), 2);
+  const history = await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time }));
+  assert.equal(history.text, f.input.text);
+  assert.equal(history.deliveryStatus, 'queued');
+  f.guardedSet.targets.pop();
+  assert.deepEqual(await stageStrictText(f), { status: 'unavailable' });
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' }, 'compatibility cannot extend an existing set');
+  assert.equal(f.encryptions(), 2);
+  assert.deepEqual((await listCopies(f)).items, items);
+  await f.db.transaction(tx => tx.markDelivered(items[0].address, id('e')));
+  assert.deepEqual((await listCopies(f)).items, [items[1]], 'a receipt settles only its physical copy');
+  const delivered = await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time }));
+  assert.equal(delivered.deliveryStatus, 'device-delivered');
+});
+
+test('strict single recipient recognizes a committed compatibility copy without re-encrypting it', async t => {
+  const f = await fixture(t);
+  f.guardedSet.targets.pop();
+  assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+  const original = await f.read();
+  assert.deepEqual(await stageStrictText(f), { status: 'already-staged' });
+  assert.deepEqual(await f.read(), original);
+  assert.equal(f.encryptions(), 1);
+});
+
+test('second-device failure, expiry or revocation rolls back every prepared copy', async t => {
+  for (const failure of ['missing session', 'expiry', 'revocation']) {
+    const missingSiblingSession = failure === 'missing session';
+    const f = await fixture(t, { multi: true, missingSiblingSession });
+    if (missingSiblingSession) await assert.rejects(stageStrictText(f), /session is missing/);
+    else {
+      if (failure === 'expiry') f.state.expireBeforeCommit = true;
+      else f.state.dropBeforeCommit = true;
+      assert.deepEqual(await stageStrictText(f), { status: 'unavailable' });
+    }
+    assert.deepEqual((await listCopies(f)).items, []);
+    assert.deepEqual(await f.readSession(), Buffer.of(7));
+    const session = await f.db.transaction(tx => tx.getState('session', sessionFor(siblingId)));
+    assert.deepEqual(session, missingSiblingSession ? null : Buffer.of(7));
+    assert.equal(await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time })), null);
+  }
 });

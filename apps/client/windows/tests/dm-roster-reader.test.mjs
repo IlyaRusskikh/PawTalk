@@ -377,13 +377,6 @@ test('current device reads the exact signed v2 key after a durable reopen withou
   assert.equal(await readStore.load(f.scope), null);
   assert.equal((await f.observe(proof)).decision, 'accepted');
   const before = await readStore.load(f.scope);
-  const setReader = new DMRosterReader(readStore);
-  const roster = await setReader.readCurrentDeviceSet({ ...f.scope, nowMs: request.nowMs });
-  assert.deepEqual(roster, { rosterHead: proof.digest, expiresAtMs: proof.record.expiresAtMs,
-    deviceIds: devices.map(device => device.deviceId) });
-  assert.equal(Object.isFrozen(roster.deviceIds), true);
-  assert.equal(await setReader.readCurrentDeviceSet({ ...f.scope, pinnedRoot: keys().publicKey, nowMs: request.nowMs }), null);
-  assert.equal(await setReader.readCurrentDeviceSet({ ...f.scope, nowMs: proof.record.expiresAtMs }), null);
   const found = await reader.readCurrentDevice(request);
   assert.deepEqual(found, { ...other, rosterHead: proof.digest, expiresAtMs: proof.record.expiresAtMs });
   assert.equal(Object.isFrozen(found), true);

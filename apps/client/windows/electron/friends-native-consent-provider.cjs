@@ -44,11 +44,20 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity });
   const sessionPools = new WeakMap();
 
-  // This is only a local address set. Every address still needs its own
-  // durable direct-consent observation and guarded transport authorization.
-  async function resolveTextRoster({ storage, profileId, peerId, signal, requireCurrent }) {
+  // Acquire the common local and peer checkpoint gates once. One verified
+  // device is an anchor for the whole already-verified peer proof: the
+  // roster gate is scoped to pinned root, and useCurrentDevice checks its
+  // exact signed head again while holding that gate.
+  async function withTextRoster({ storage, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent }, work) {
     const live = () => !signal?.aborted && requireCurrent() === true;
-    if (!isId(profileId) || !isId(peerId) || profileId === peerId || !live()) return null;
+    if (!isId(profileId) || !isId(peerId) || profileId === peerId || typeof work !== 'function' || !live()) return null;
+    let observedAt = 0;
+    function readTime() {
+      const at = now();
+      if (!isRevision(at) || at < observedAt) return null;
+      observedAt = at;
+      return at;
+    }
     const identity = await friendsIdentity.get();
     const local = identity?.profileId === profileId ? await devices.get(profileId) : null;
     if (local?.profileId !== profileId || !isId(local.deviceId) || !live()) return null;
@@ -65,24 +74,55 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
     return picks.withCurrent(selected, () => admission.withCurrentGrant(grant, async requireGrant => {
       const pair = await pairs.readPair(profileId, peerId);
-      const at = now();
-      if (!pair || pair.pair.blocked || !isRevision(pair.pair.friendSinceMs) || !isRevision(at) ||
-          pair.pair.changedAtMs > at || !live()) return null;
-      const localScope = { localProfileId: profileId, pinnedRoot: identity.profileKey, deviceId: local.deviceId, nowMs: at };
-      const proof = await rosters.readStoredProof(localScope);
-      const [ownRoster, roster] = await Promise.all([
-        proof && rosters.readCurrentDevice({ ...localScope, proof }),
-        rosters.readCurrentDeviceSet({ localProfileId: profileId, pinnedRoot: pair.peerRoot, nowMs: at }),
+      const at = readTime();
+      if (!pair || pair.peerRoot === identity.profileKey || pair.pair.blocked || !isRevision(pair.pair.friendSinceMs) ||
+          (expectedPairRevision !== undefined && pair.pair.revision !== expectedPairRevision) ||
+          (friendSinceMs !== undefined && pair.pair.friendSinceMs !== friendSinceMs) || at === null ||
+          pair.pair.changedAtMs > at || !requireGrant()) return null;
+      const localScope = { localProfileId: profileId, pinnedRoot: identity.profileKey, deviceId: local.deviceId };
+      const peerScope = { localProfileId: profileId, pinnedRoot: pair.peerRoot };
+      const [localProof, peerProof] = await Promise.all([
+        rosters.readStoredProof({ ...localScope, nowMs: at }),
+        rosters.readStoredProof({ ...peerScope, nowMs: at }),
       ]);
-      if (!roster || !ownRoster || ownRoster.deviceKey !== local.deviceKey || !requireGrant()) return null;
-      const expiresAtMs = Math.min(ownRoster.expiresAtMs, roster.expiresAtMs, admission.admission.result.expiresAtMs);
-      const current = now();
-      if (!isRevision(current) || current < at || current >= expiresAtMs || !live()) return null;
-      const authority = Object.freeze({ grantId: grant.grantId, grantRevision: admission.admission.revision,
-        localRosterHead: ownRoster.rosterHead, peerRosterHead: roster.rosterHead });
-      return Object.freeze({ ...roster, expiresAtMs, authority, route: selected.route, localDeviceId: local.deviceId,
-        selectionRevision: selected.revision, pairRevision: pair.pair.revision, friendSinceMs: pair.pair.friendSinceMs });
+      const checkedAt = readTime();
+      if (!localProof || !peerProof || checkedAt === null || !requireGrant()) return null;
+      const deviceIds = Object.freeze(peerProof.record.devices.map(device => device.deviceId));
+      return rosters.useCurrentDevice({ ...localScope, proof: localProof, nowMs: checkedAt }, ownRoster => {
+        const peerAt = readTime();
+        if (ownRoster.deviceKey !== local.deviceKey || peerAt === null || !requireGrant()) return null;
+        return rosters.useCurrentDevice({ ...peerScope, proof: peerProof, deviceId: deviceIds[0], nowMs: peerAt }, async roster => {
+          const expiresAtMs = Math.min(ownRoster.expiresAtMs, roster.expiresAtMs, admission.admission.result.expiresAtMs);
+          let open = true;
+          function current() {
+            if (!open || !requireGrant()) return false;
+            const time = readTime();
+            return time !== null && time < expiresAtMs;
+          }
+          if (!current()) return null;
+          const authority = Object.freeze({ grantId: grant.grantId, grantRevision: admission.admission.revision,
+            localRosterHead: ownRoster.rosterHead, peerRosterHead: roster.rosterHead });
+          try {
+            return await work(Object.freeze({ rosterHead: roster.rosterHead, deviceIds, expiresAtMs, authority,
+              route: selected.route, localDeviceId: local.deviceId, selectionRevision: selected.revision,
+              pairRevision: pair.pair.revision, friendSinceMs: pair.pair.friendSinceMs, requireCurrent: current,
+              async verifyPair(tx) {
+                if (!current()) return false;
+                const latest = await pairs.readPairFromTransaction(tx, profileId, peerId);
+                return latest?.peerRoot === pair.peerRoot && !latest.pair.blocked &&
+                  latest.pair.revision === pair.pair.revision && latest.pair.friendSinceMs === pair.pair.friendSinceMs && current();
+              },
+            }));
+          } finally {
+            open = false;
+          }
+        });
+      });
     }), live);
+  }
+
+  function resolveTextRoster(input) {
+    return withTextRoster(input, ({ requireCurrent, verifyPair, ...roster }) => Object.freeze(roster));
   }
 
   async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }) {
@@ -241,7 +281,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     }
   }
 
-  return Object.freeze({ authorize, resolveTextRoster, ...(trackRevocations && { revoke, trackRevocations: true }) });
+  return Object.freeze({ authorize, resolveTextRoster, withTextRoster, ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 
 module.exports = { createFriendsNativeConsentProvider };

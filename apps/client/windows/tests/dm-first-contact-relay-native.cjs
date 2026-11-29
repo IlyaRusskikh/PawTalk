@@ -517,12 +517,27 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         if (historyRecovery) {
           const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
           const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
-          const strict = createNativeFriendsDirectMessaging({ api, devices: sender.devices, consent: createConsent(sender),
+          const strictConsent = createConsent(sender);
+          const strict = createNativeFriendsDirectMessaging({ api, devices: sender.devices, consent: strictConsent,
             textTTL: 30_000, clock, requireCompleteTextRoster: true });
           const snapshot = observations.get(sender);
           await strict.acceptedConsent.onActiveSnapshot({ snapshot, storage: sender.storage, leaseSignal: signal, requireCurrent });
           const targetScope = { storage: sender.storage, profileId: sender.local.profileId, peerId: recipient.local.profileId,
             signal, requireCurrent };
+          const pairScope = { ...targetScope, expectedPairRevision: snapshot.context.pairRevision,
+            friendSinceMs: snapshot.context.friendSinceMs };
+          let held;
+          assert.equal(await strictConsent.withTextRoster(pairScope, async scope => {
+            held = scope;
+            assert.equal(scope.localDeviceId, sender.local.deviceId);
+            assert.equal(scope.rosterHead, recipient.expected.rosterHead);
+            assert.equal(scope.deviceIds.length, 2);
+            assert.ok(scope.deviceIds.includes(recipient.local.deviceId));
+            return sender.storage.transaction(tx => scope.verifyPair(tx), () => assert.equal(scope.requireCurrent(), true));
+          }), true);
+          assert.equal(held.requireCurrent(), false, 'a released roster scope cannot authorize a later writer');
+          assert.equal(await strictConsent.withTextRoster({ ...pairScope, expectedPairRevision: pairScope.expectedPairRevision + 1 },
+            () => assert.fail('a stale pair must not acquire the multi-device authority')), null);
           const planned = await strict.outbox.resolveRecipients(targetScope);
           assert.equal(planned.status, 'partial', 'the signed roster has a sibling with no direct consent');
           assert.deepEqual(planned.targets, [{ peerDeviceId: recipient.local.deviceId, digest: snapshot.digest }]);
