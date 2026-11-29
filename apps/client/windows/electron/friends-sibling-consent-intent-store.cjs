@@ -33,6 +33,12 @@ function siblingKey({ localProfileId, localDeviceId, peerProfileId }) {
   return [localProfileId, localDeviceId, peerProfileId].join('.');
 }
 
+function readSiblingOffer({ digest, challengeExpiresAtMs, routeExpiresAtMs } = {}) {
+  if (!isId(digest) || !isTime(challengeExpiresAtMs) || !isTime(routeExpiresAtMs) ||
+      challengeExpiresAtMs >= routeExpiresAtMs) throw invalid();
+  return Object.freeze({ digest, challengeExpiresAtMs, routeExpiresAtMs });
+}
+
 async function readSiblingJobs(tx, scopeKey) {
   const raw = await tx.getState(namespace, siblingKey(scopeKey));
   if (raw === null) return null;
@@ -45,12 +51,13 @@ async function readSiblingJobs(tx, scopeKey) {
     if (siblingKey(scopeKey) !== siblingKey(scope) || !isTime(createdAtMs) || !isTime(expiresAtMs) ||
         createdAtMs < scope.friendSinceMs || createdAtMs >= expiresAtMs ||
         !Array.isArray(jobs) || !jobs.length || jobs.length > scope.deviceIds.length) throw invalid();
-    const parsed = jobs.map(({ peerDeviceId, operationId, anchorDigest }, index) => {
+    const parsed = jobs.map(({ peerDeviceId, operationId, anchorDigest, offer }, index) => {
       if (!isId(operationId) || (anchorDigest !== undefined && !isId(anchorDigest)) || !scope.deviceIds.includes(peerDeviceId) ||
-          (index > 0 && peerDeviceId <= jobs[index - 1].peerDeviceId)) {
+          (offer !== undefined && anchorDigest === undefined) || (index > 0 && peerDeviceId <= jobs[index - 1].peerDeviceId)) {
         throw invalid();
       }
-      return Object.freeze({ peerDeviceId, operationId, ...(anchorDigest !== undefined && { anchorDigest }) });
+      return Object.freeze({ peerDeviceId, operationId, ...(anchorDigest !== undefined && { anchorDigest }),
+        ...(offer !== undefined && { offer: readSiblingOffer(offer) }) });
     });
     if (new Set(parsed.map(job => job.operationId)).size !== parsed.length) throw invalid();
     const record = { version: 1, kind: siblingKind, scope, createdAtMs, expiresAtMs, jobs: parsed };
@@ -100,4 +107,4 @@ async function consumeSiblingIntentFromTransaction(tx, entry, observation) {
 }
 
 module.exports = { namespace, maxRecordBytes, siblingKind, readDirectConsentRoute, readSiblingScope,
-  readSiblingJobs, saveSiblingJobs, matchesSiblingConsent, consumeSiblingIntentFromTransaction };
+  readSiblingOffer, readSiblingJobs, saveSiblingJobs, matchesSiblingConsent, consumeSiblingIntentFromTransaction };

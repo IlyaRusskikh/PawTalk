@@ -115,6 +115,7 @@ test('sibling request persists its active anchor before network and retries the 
   let current = true;
   let afterSend;
   let wrongPeer = false;
+  let offerDigest = id(52);
   const request = createFriendsSiblingConsentRequestWorker({ clock: () => nowMs, consent: {
     withTextRoster(input, work) { return input.requireCurrent() ? work(roster) : null; },
     authorize({ context, binding, expectedAuthority, requireCurrent }) {
@@ -126,7 +127,7 @@ test('sibling request persists its active anchor before network and retries the 
           await withSend(() => sent.push(fields));
           if (sent.length === 1) throw Object.assign(new Error('discarded fixture reply'), { code: 'DM_RELAY_MAILBOX_CLOSED' });
           await afterSend?.();
-          return { state: 'ready', digest: id(52), peerProfileId: wrongPeer ? id(90) : peerProfileId, peerDeviceId: sibling,
+          return { state: 'ready', digest: offerDigest, peerProfileId: wrongPeer ? id(90) : peerProfileId, peerDeviceId: sibling,
             challengeExpiresAtMs: nowMs + 1000, routeExpiresAtMs: nowMs + 3000 };
         },
       } };
@@ -141,19 +142,27 @@ test('sibling request persists its active anchor before network and retries the 
   assert.deepEqual(await request(input), { status: 'ready', digest: id(52), peerProfileId, peerDeviceId: sibling,
     challengeExpiresAtMs: nowMs + 1000, routeExpiresAtMs: nowMs + 3000, expiresAtMs: nowMs + 1000 });
   assert.deepEqual(sent, [sent[0], sent[0]]);
+  const readOffer = async () => (await storage.transaction(tx => readPendingSiblingConsentIntentsFromTransaction(tx, scope)))[0].offer;
+  const savedOffer = { digest: id(52), challengeExpiresAtMs: nowMs + 1000, routeExpiresAtMs: nowMs + 3000 };
+  assert.deepEqual(await readOffer(), savedOffer);
+  offerDigest = id(53);
+  assert.deepEqual(await request(input), { status: 'unavailable' });
+  assert.deepEqual(await readOffer(), savedOffer, 'a different reply cannot replace an unexpired offer');
+  offerDigest = id(52);
   wrongPeer = true;
   assert.deepEqual(await request(input), { status: 'unavailable' });
   wrongPeer = false;
   afterSend = () => { current = false; };
   assert.deepEqual(await request(input), { status: 'unavailable' });
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 5);
+  assert.deepEqual(await readOffer(), savedOffer);
 
   current = true;
   const anchor = (await listFriendsDirectRoutes({ storage, localProfileId, nowMs }))[0];
   assert.equal(await storage.transaction(tx => retireFriendsDirectRouteFromTransaction(tx, { localProfileId,
     digest: anchor.digest, binding: anchor.direct.binding, nowMs })), true);
   assert.deepEqual(await request(input), { status: 'unavailable' });
-  assert.equal(sent.length, 4, 'a lost anchor cannot redirect the pinned attempt');
+  assert.equal(sent.length, 5, 'a lost anchor cannot redirect the pinned attempt');
 });
 
 test('sibling intent writer rolls back and current exact consent suppresses queued work', async t => {

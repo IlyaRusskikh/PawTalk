@@ -133,6 +133,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
+    requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
   });
@@ -659,6 +660,7 @@ module.exports = Object.freeze({
     const nativeSignal = firstContactRequests?.nativeSignal;
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
     const directTextTTL = nativeSignal?.directTextTTL;
+    const requireCompleteTextRoster = nativeSignal?.requireCompleteTextRoster;
     const attachments = nativeSignal?.attachments;
     const interactive = nativeSignal?.interactive;
     let nativeInteractive;
@@ -686,6 +688,7 @@ module.exports = Object.freeze({
       (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function') &&
       (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function') &&
       (directTextTTL === undefined || (Number.isSafeInteger(directTextTTL) && directTextTTL > 0)) &&
+      (requireCompleteTextRoster === undefined || (typeof requireCompleteTextRoster === 'boolean' && directTextTTL !== undefined)) &&
       (attachments === undefined || (directTextTTL !== undefined && Number.isSafeInteger(attachments?.fileTTL) &&
         attachments.fileTTL > 0 && typeof attachments.supportsPeer === 'function')) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
@@ -748,7 +751,8 @@ module.exports = Object.freeze({
       }) }),
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
-          maximumRequests: nativeSignal.maximumRequests, directTextTTL, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
+          maximumRequests: nativeSignal.maximumRequests, directTextTTL, requireCompleteTextRoster,
+          verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           interactive: nativeInteractive,
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,

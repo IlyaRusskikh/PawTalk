@@ -6,7 +6,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
 const { namespace, maxRecordBytes, siblingKind, readDirectConsentRoute, readSiblingScope, readSiblingJobs,
-  saveSiblingJobs, matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
+  readSiblingOffer, saveSiblingJobs, matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
 
 const maxPending = 64;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -199,9 +199,9 @@ async function prepareSiblingConsentRequestFromTransaction(tx, input) {
 }
 
 // Called by the existing guarded anchor lease in the SQL handoff. The lease
-// checks the signed rosters and selected grant; the same writer checks the
-// mutable pair and pinned durable operation immediately before sending.
-async function verifySiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs }) {
+// checks the signed rosters and selected grant. The same writer protects the
+// exact operation before sending and when recording a returned offer.
+async function recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs, offer }) {
   const { scope } = plan;
   if (!isTime(nowMs) || nowMs >= plan.expiresAtMs) return false;
   const pairs = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
@@ -212,11 +212,22 @@ async function verifySiblingConsentRequestFromTransaction(tx, { storage, plan, n
   const job = stored?.jobs.find(item => item.operationId === plan.job.operationId && item.peerDeviceId === plan.job.peerDeviceId &&
     item.anchorDigest === plan.job.anchorDigest);
   const current = await activeSiblingPlanFromTransaction(tx, scope, stored, job, nowMs);
-  return Boolean(current && current.anchor.direct.binding === plan.anchor.direct.binding &&
+  const matches = current && current.anchor.direct.binding === plan.anchor.direct.binding &&
     current.anchor.active.sendRevision === plan.anchor.active.sendRevision &&
-    current.anchor.active.receiveRevision === plan.anchor.active.receiveRevision && current.expiresAtMs >= plan.expiresAtMs);
+    current.anchor.active.receiveRevision === plan.anchor.active.receiveRevision && current.expiresAtMs >= plan.expiresAtMs;
+  if (!matches) return false;
+  if (!offer) return true;
+  const ready = readSiblingOffer(offer);
+  if (ready.challengeExpiresAtMs <= nowMs) return false;
+  const earlier = job.offer;
+  if (earlier?.digest === ready.digest) {
+    return earlier.challengeExpiresAtMs === ready.challengeExpiresAtMs && earlier.routeExpiresAtMs === ready.routeExpiresAtMs;
+  }
+  if (earlier?.challengeExpiresAtMs > nowMs) return false;
+  await saveSiblingJobs(tx, stored, stored.jobs.map(item => item === job ? { ...job, offer: ready } : item));
+  return true;
 }
 
 module.exports = { readDirectConsentRoute, stageAcceptedConsentFromTransaction, listPendingAcceptedConsentsFromTransaction,
   reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction,
-  prepareSiblingConsentRequestFromTransaction, verifySiblingConsentRequestFromTransaction };
+  prepareSiblingConsentRequestFromTransaction, recheckSiblingConsentRequestFromTransaction };

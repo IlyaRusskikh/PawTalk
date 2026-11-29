@@ -7,7 +7,9 @@ const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbo
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
 const { createNativeFriendsInteractiveOutbox } = require('./friends-native-interactive-outbox.cjs');
-const { reconcileSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
+const { reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
+const { matchesSiblingConsent, readSiblingJobs } = require('./friends-sibling-consent-intent-store.cjs');
+const { createFriendsSiblingConsentRequestWorker } = require('./friends-sibling-consent-request.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -33,6 +35,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const subscribers = new Set();
   const boundSignals = new WeakSet();
   const recovery = new WeakMap();
+  const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
+    ? createFriendsSiblingConsentRequestWorker({ consent, clock }) : null;
 
   function isCurrent(entry) {
     const now = clock();
@@ -298,7 +302,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   function recoveryState(leaseSignal) {
     let state = recovery.get(leaseSignal);
     if (!state) {
-      state = { verified: new Set(), after: null };
+      state = { verified: new Set(), after: null, siblingJobAfter: new Map() };
       recovery.set(leaseSignal, state);
     }
     return state;
@@ -313,6 +317,55 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     if (record?.direct.binding !== snapshot.binding) return;
     install(record, { storage, leaseSignal, requireCurrent });
     recoveryState(leaseSignal).verified.add(record.digest);
+  }
+
+  async function refreshSiblingRequests(input, state, records) {
+    const { storage, profileId, requireCurrent } = input;
+    const nowMs = clock();
+    const pending = await storage.transaction(async tx => {
+      const jobsByAnchor = new Map();
+      const peers = new Set();
+      for (const record of records) {
+        if (!record.active || peers.has(record.peerProfileId)) continue;
+        const context = record.direct.context;
+        const key = peerKey(context.localDeviceId, context.peerProfileId);
+        if (!jobsByAnchor.has(key)) jobsByAnchor.set(key, await readSiblingJobs(tx, context));
+        const jobs = jobsByAnchor.get(key);
+        if (jobs && jobs.createdAtMs <= nowMs && jobs.expiresAtMs > nowMs && matchesSiblingConsent(jobs.scope, record)) {
+          peers.add(record.peerProfileId);
+        }
+      }
+      return peers;
+    });
+    if (!requireCurrent()) return false;
+    for (const peerId of state.siblingJobAfter.keys()) {
+      if (!pending.has(peerId)) state.siblingJobAfter.delete(peerId);
+    }
+    const peers = [...pending];
+    const start = peers.indexOf(state.siblingAfter) + 1;
+    const ordered = peers.slice(start).concat(peers.slice(0, start));
+    let retry = peers.length > 4;
+    for (const peerId of ordered.slice(0, 4)) {
+      if (!requireCurrent()) break;
+      state.siblingAfter = peerId;
+      const scope = { ...input, peerId };
+      try {
+        const jobs = await consent.withTextRoster(scope, roster => storage.transaction(tx =>
+          readPendingSiblingConsentIntentsFromTransaction(tx, {
+            localProfileId: profileId, peerProfileId: peerId, roster, nowMs: clock(),
+          })));
+        // Release the roster lease before the worker reopens the exact authority.
+        if (!jobs?.length || !requireCurrent()) continue;
+        const next = (jobs.findIndex(job => job.operationId === state.siblingJobAfter.get(peerId)) + 1) % jobs.length;
+        const { operationId } = jobs[next];
+        state.siblingJobAfter.set(peerId, operationId);
+        const result = await requestSiblingConsent({ ...scope, operationId });
+        retry ||= jobs.length > 1 || result.status === 'pending' || result.status === 'retry';
+      } catch {
+        if (requireCurrent()) retry = true;
+      }
+    }
+    return retry && requireCurrent();
   }
 
   async function refreshActiveRoutes({ storage, profileId, leaseSignal, signal, requireCurrent }) {
@@ -339,13 +392,23 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         // A temporarily unavailable Relay leaves the last bounded observation available for local staging.
       }
     }
-    return { activeSnapshots, retry: remaining.some(record => !state.verified.has(record.digest)) };
+    let retrySibling = false;
+    if (requestSiblingConsent && live()) {
+      try {
+        retrySibling = await refreshSiblingRequests({ storage, profileId, signal, requireCurrent: live }, state, records);
+      } catch {
+        // A failed sibling scan must not interrupt ordinary friendship consent.
+        retrySibling = live();
+      }
+    }
+    return { activeSnapshots, retry: retrySibling || remaining.some(record => !state.verified.has(record.digest)) };
   }
 
   const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });
   const interactiveOutbox = interactive === undefined ? null
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock });
-  return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes }),
+  return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
+    ...(requestSiblingConsent && { trackSiblingConsentRequests: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
       ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),
       ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) }),

@@ -10,6 +10,7 @@ const { createFriendsNativeConsentProvider } = require('../electron/friends-nati
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('../electron/friends-sibling-consent-request.cjs');
+const { createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
@@ -204,14 +205,34 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal(pending[0].peerDeviceId, sibling.local.deviceId);
       const { operationId } = pending[0];
       const request = createFriendsSiblingConsentRequestWorker({ consent: senderConsent, clock });
-      const requested = await request({ ...scope, operationId });
-      assert.equal(requested.status, 'pending');
-      assert.ok(requested.expiresAtMs > clock());
+      const siblingConsent = createFriendsNativeConsentProvider({ credentials: sibling.credentials, friendsIdentity: sibling.identity,
+        now: clock, openTLS, trackRevocations: true });
+      const createReceiver = () => createFriendsSiblingConsentReceiver({ identity: sibling.identity, devices: sibling.devices,
+        rosters: sibling.rosters, consent: siblingConsent, clock, openTLS });
+      const receiver = createReceiver();
+      const receiptScope = { storage: sibling.storage, profileId: sibling.local.profileId, peerId: sender.local.profileId,
+        requireCurrent, signal: leaseSignal };
+      await startHistory(sender);
+      let items;
+      do {
+        const listed = await receiver.list(receiptScope);
+        assert.equal(listed.status, 'ready');
+        ({ items } = listed);
+        if (!items.length) await delay(100, undefined, { signal: leaseSignal });
+      } while (!items.length);
+      assert.equal(items.length, 1);
+      assert.deepEqual(Object.keys(items[0]), ['token', 'peerDeviceId', 'expiresAtMs']);
+      assert.equal(items[0].peerDeviceId, sender.local.deviceId);
+      receiver.invalidate();
+      assert.deepEqual(await receiver.accept({ ...receiptScope, token: items[0].token }), { status: 'unavailable' });
+      const addressable = await receiver.list(receiptScope);
+      assert.equal(addressable.status, 'ready');
+      assert.equal(addressable.items.length, 1);
       assert.deepEqual(await primaryMailbox.listSiblingConsentRequests(guard), { items: [] });
       assert.deepEqual(await senderMailbox.listSiblingConsentRequests(guard), { items: [] });
-      const { items } = await siblingMailbox.listSiblingConsentRequests(guard);
-      assert.equal(items.length, 1);
-      const notice = items[0];
+      const { items: rawNotices } = await siblingMailbox.listSiblingConsentRequests(guard);
+      assert.equal(rawNotices.length, 1);
+      const [notice] = rawNotices;
       assert.equal(notice.attemptId, operationId);
       assert.equal(notice.peerProfileId, sender.local.profileId);
       assert.equal(notice.peerDeviceId, sender.local.deviceId);
@@ -219,10 +240,33 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       await assert.rejects(() => primaryMailbox.acceptSiblingConsent(accept, guard), { code: 'DM_RELAY_MAILBOX_DENIED' });
       await assert.rejects(() => siblingMailbox.acceptSiblingConsent({ ...accept, ticket: newId() }, guard),
         { code: 'DM_RELAY_MAILBOX_DENIED' });
-      const accepted = await siblingMailbox.acceptSiblingConsent(accept, guard);
-      assert.equal(accepted.state, 'ready');
+      const { token } = addressable.items[0];
+      assert.deepEqual(await receiver.accept({ ...receiptScope, peerId: newId(), token }), { status: 'unavailable' });
+      const accepted = await receiver.accept({ ...receiptScope, token });
+      assert.equal(accepted.status, 'ready');
+      assert.equal(accepted.attemptId, operationId);
       assert.equal(accepted.peerProfileId, sender.local.profileId);
       assert.equal(accepted.peerDeviceId, sender.local.deviceId);
+      assert.equal(accepted.scope.localProfileId, sibling.local.profileId);
+      assert.equal(accepted.scope.localDeviceId, sibling.local.deviceId);
+      assert.equal(accepted.scope.authority.localRosterHead, sibling.expected.rosterHead);
+      assert.equal(accepted.scope.authority.peerRosterHead, sender.expected.rosterHead);
+      assert.deepEqual(accepted.scope.route, route);
+      assert.deepEqual(await receiver.accept({ ...receiptScope, token }), { status: 'unavailable' });
+      assert.deepEqual(await siblingMailbox.listSiblingConsentRequests(guard), { items: [] }, 'settled offers leave the relay inbox');
+      await sibling.storage.close();
+      sibling.storage = sibling.open('open');
+      const recovered = createReceiver();
+      const reopenedScope = { ...receiptScope, storage: sibling.storage };
+      const recoveryList = await recovered.list(reopenedScope);
+      assert.equal(recoveryList.status, 'ready');
+      assert.equal(recoveryList.items.length, 1);
+      assert.equal(recoveryList.items[0].authorized, true);
+      assert.equal(recoveryList.items[0].peerDeviceId, sender.local.deviceId);
+      const { expiresAtMs: recoveredUntil, ...recoveredOffer } = await recovered.accept({ ...reopenedScope, token: recoveryList.items[0].token });
+      const { expiresAtMs: initialUntil, ...acceptedOffer } = accepted;
+      assert.deepEqual(recoveredOffer, acceptedOffer);
+      assert.ok(recoveredUntil >= initialUntil && recoveredUntil <= accepted.challengeExpiresAtMs);
       const offered = await request({ ...scope, operationId });
       assert.equal(offered.status, 'ready');
       assert.equal(offered.digest, accepted.digest);
@@ -237,6 +281,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       return { deviceId: sibling.local.deviceId, requestId: operationId, digest: offered.digest };
     } finally {
       operation.abort();
+      await stopHistory(sender);
+      sender.storage = sender.open('open');
     }
   }
 

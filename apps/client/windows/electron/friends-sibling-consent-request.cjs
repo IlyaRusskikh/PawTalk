@@ -1,6 +1,6 @@
 'use strict';
 
-const { prepareSiblingConsentRequestFromTransaction, verifySiblingConsentRequestFromTransaction } =
+const { prepareSiblingConsentRequestFromTransaction, recheckSiblingConsentRequestFromTransaction } =
   require('./friends-accepted-consent.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -47,8 +47,8 @@ function createFriendsSiblingConsentRequestWorker({ consent, clock = Date.now })
       if (!retained?.mailbox?.supportsSiblingConsent || retained.binding !== binding ||
           !requirePlan() || !retained.requireCurrent()) return unavailable;
 
-      function verify(tx) {
-        return verifySiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs: readTime() });
+      function verify(tx, offer) {
+        return recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs: readTime(), offer });
       }
 
       const reply = await retained.mailbox.requestSiblingConsent({ anchorDigest: plan.job.anchorDigest,
@@ -63,16 +63,26 @@ function createFriendsSiblingConsentRequestWorker({ consent, clock = Date.now })
         },
       });
 
-      const current = await retained.withCurrent(() => storage.transaction(async tx =>
-        requirePlan() && retained.requireCurrent() && await verify(tx) && requirePlan() && retained.requireCurrent()));
-      if (!current) return unavailable;
       const at = readTime();
-      if (reply.state === 'pending' && isTime(reply.expiresAtMs) && reply.expiresAtMs > at) {
+      const waiting = reply.state === 'pending' && isTime(reply.expiresAtMs) && reply.expiresAtMs > at;
+      const ready = reply.state === 'ready' && reply.peerProfileId === peerId && reply.peerDeviceId === plan.job.peerDeviceId &&
+        isId(reply.digest) && isTime(reply.challengeExpiresAtMs) && reply.challengeExpiresAtMs > at &&
+        isTime(reply.routeExpiresAtMs) && reply.routeExpiresAtMs > reply.challengeExpiresAtMs;
+      if (!waiting && !ready) return unavailable;
+      const offer = ready && { digest: reply.digest, challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs };
+      const checkCommit = () => {
+        if (!requirePlan() || !retained.requireCurrent() || (offer && readTime() >= offer.challengeExpiresAtMs)) {
+          throw new SiblingRequestAuthorityLost();
+        }
+      };
+      const current = await retained.withCurrent(() => storage.transaction(async tx =>
+        requirePlan() && retained.requireCurrent() && await verify(tx, offer), checkCommit));
+      if (!current) return unavailable;
+      checkCommit();
+      if (waiting) {
+        if (reply.expiresAtMs <= readTime()) return unavailable;
         return Object.freeze({ status: 'pending', expiresAtMs: Math.min(plan.expiresAtMs, reply.expiresAtMs) });
       }
-      if (reply.state !== 'ready' || reply.peerProfileId !== peerId || reply.peerDeviceId !== plan.job.peerDeviceId ||
-          !isId(reply.digest) || !isTime(reply.challengeExpiresAtMs) || reply.challengeExpiresAtMs <= at ||
-          !isTime(reply.routeExpiresAtMs) || reply.routeExpiresAtMs <= reply.challengeExpiresAtMs) return unavailable;
       return Object.freeze({ status: 'ready', digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
         challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs,
         expiresAtMs: Math.min(plan.expiresAtMs, reply.challengeExpiresAtMs) });

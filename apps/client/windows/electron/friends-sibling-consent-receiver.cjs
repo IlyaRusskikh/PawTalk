@@ -1,0 +1,254 @@
+'use strict';
+
+const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
+const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
+const { readDirectConsentRoute } = require('./friends-sibling-consent-intent-store.cjs');
+
+const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const isTime = value => Number.isSafeInteger(value) && value > 0;
+const directScopes = 4 | 8;
+const unavailable = Object.freeze({ status: 'unavailable' });
+const retry = Object.freeze({ status: 'retry' });
+const retryable = new Set(['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY']);
+const namespace = 'friends-sibling-consent-receive';
+const maxRecoveryItems = 16;
+const maxRecoveryBytes = 16 * 1024;
+
+class SiblingReceiverAuthorityLost extends Error {}
+
+function snapshotOf(roster) {
+  const { localDeviceId, route, authority, selectionRevision, pairRevision, friendSinceMs } = roster;
+  return Object.freeze({ localDeviceId, route, authority, selectionRevision, pairRevision, friendSinceMs });
+}
+
+function sameSnapshot(left, right) {
+  return left.localDeviceId === right.localDeviceId && left.selectionRevision === right.selectionRevision &&
+    left.pairRevision === right.pairRevision && left.friendSinceMs === right.friendSinceMs &&
+    ['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(field => left.route[field] === right.route[field]) &&
+    ['grantId', 'grantRevision', 'localRosterHead', 'peerRosterHead'].every(field => left.authority[field] === right.authority[field]);
+}
+
+function validInput(input) {
+  return input && isId(input.profileId) && isId(input.peerId) && input.profileId !== input.peerId &&
+    typeof input.storage?.transaction === 'function' && typeof input.requireCurrent === 'function' && Boolean(input.signal);
+}
+
+function readSnapshot(input) {
+  const { localDeviceId, selectionRevision, pairRevision, friendSinceMs } = input ?? {};
+  const { grantId, grantRevision, localRosterHead, peerRosterHead } = input?.authority ?? {};
+  const route = readDirectConsentRoute(input?.route);
+  if (![localDeviceId, localRosterHead, peerRosterHead].every(isId) || !route || !validRelayPublicationGrant(grantId) ||
+      ![selectionRevision, pairRevision, friendSinceMs, grantRevision].every(isTime)) throw invalidRecovery();
+  return snapshotOf({ localDeviceId, route, authority: Object.freeze({ grantId, grantRevision, localRosterHead, peerRosterHead }),
+    selectionRevision, pairRevision, friendSinceMs });
+}
+
+const invalidRecovery = () => new Error('Invalid protected sibling consent recovery');
+const recoveryKey = (input, snapshot) => [input.profileId, snapshot.localDeviceId, input.peerId].join('.');
+const ticketKey = record => record.attemptId + record.ticket;
+
+async function readRecovery(tx, input, snapshot) {
+  const raw = await tx.getState(namespace, recoveryKey(input, snapshot));
+  if (raw === null) return [];
+  let canonical;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length > maxRecoveryBytes) throw invalidRecovery();
+    const decoded = JSON.parse(raw.toString('utf8'));
+    const saved = readSnapshot(decoded?.snapshot);
+    if (saved.localDeviceId !== snapshot.localDeviceId || !Array.isArray(decoded.items) ||
+        !decoded.items.length || decoded.items.length > maxRecoveryItems) throw invalidRecovery();
+    const items = decoded.items.map(({ attemptId, ticket, peerDeviceId, expiresAtMs, authorizedAtMs, recoverUntilMs }) => {
+      if (![attemptId, ticket, peerDeviceId].every(isId) || ![expiresAtMs, authorizedAtMs, recoverUntilMs].every(isTime) ||
+          authorizedAtMs < saved.friendSinceMs || authorizedAtMs >= expiresAtMs || expiresAtMs > recoverUntilMs) throw invalidRecovery();
+      return { attemptId, ticket, peerDeviceId, expiresAtMs, authorizedAtMs, recoverUntilMs };
+    });
+    canonical = Buffer.from(JSON.stringify({ version: 1, profileId: input.profileId, peerId: input.peerId, snapshot: saved, items }));
+    if (!raw.equals(canonical) || items.some((item, index) => index > 0 && ticketKey(items[index - 1]) >= ticketKey(item))) {
+      throw invalidRecovery();
+    }
+    return sameSnapshot(saved, snapshot) ? items : [];
+  } catch {
+    throw invalidRecovery();
+  } finally {
+    if (Buffer.isBuffer(raw)) raw.fill(0);
+    canonical?.fill(0);
+  }
+}
+
+async function saveRecovery(tx, input, snapshot, items) {
+  const raw = Buffer.from(JSON.stringify({ version: 1, profileId: input.profileId, peerId: input.peerId, snapshot, items }));
+  try {
+    if (raw.length > maxRecoveryBytes) throw invalidRecovery();
+    await tx.putState(namespace, recoveryKey(input, snapshot), raw);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+// This receiver is called by trusted main code with current protected profile
+// access. It discovers and accepts a collector invitation for an existing
+// friend. Acceptance yields a peer-bound offer hint, never a delivery grant.
+function createFriendsSiblingConsentReceiver({ identity, devices, rosters, consent, clock = Date.now, openTLS }) {
+  if (typeof identity?.get !== 'function' || typeof devices?.get !== 'function' || typeof rosters?.readStoredProof !== 'function' ||
+      typeof consent?.withTextRoster !== 'function' || typeof clock !== 'function') {
+    throw new TypeError('Trusted sibling consent receipt authority is required');
+  }
+  let tokens = new WeakMap();
+
+  function invalidate() {
+    tokens = new WeakMap();
+  }
+
+  async function withMailbox(input, startAt, stillOwned, expected, work) {
+    let previousTime = startAt;
+    function readTime() {
+      const at = clock();
+      if (!isTime(at) || at < previousTime || !stillOwned() || input.signal.aborted || input.requireCurrent() !== true) return null;
+      previousTime = at;
+      return at;
+    }
+    const live = () => readTime() !== null;
+    const args = { ...input, requireCurrent: live };
+    const { storage, profileId, peerId, signal } = input;
+
+    // Keep the roster gates only around local verification and synchronous
+    // network handoff. Neither signing nor a network reply runs inside them.
+    function underRoster(snapshot, action) {
+      return consent.withTextRoster(args, roster => {
+        if (snapshot && !sameSnapshot(snapshot, snapshotOf(roster))) return null;
+        return storage.transaction(async tx => {
+          const at = readTime();
+          if (at === null || at >= roster.expiresAtMs || !roster.requireCurrent() || !await roster.verifyPair(tx) ||
+              !live() || !roster.requireCurrent()) return null;
+          return action(roster, at, tx);
+        }, () => {
+          if (!live() || !roster.requireCurrent()) throw new SiblingReceiverAuthorityLost();
+        });
+      });
+    }
+
+    if (!live()) return unavailable;
+    let lease;
+    let mailbox;
+    try {
+      const initial = await underRoster(expected?.snapshot, (roster, at) => {
+        if (expected && (at >= expected.deadline || !roster.deviceIds.includes(expected.peerDeviceId))) return null;
+        return snapshotOf(roster);
+      });
+      if (!initial || !live()) return unavailable;
+      lease = await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage, route: initial.route,
+        profileId, localDeviceId: initial.localDeviceId, peerProfileId: peerId, signal, requireCurrent: live, clock: readTime });
+      if (!lease || lease.rosterHead !== initial.authority.localRosterHead || !live()) return unavailable;
+      const checkPeer = (roster, at) => !expected || (at < expected.deadline && roster.deviceIds.includes(expected.peerDeviceId));
+      const withSend = async (start, verifyRecorded) => {
+        const handedOff = await underRoster(initial, async (roster, at, tx) => {
+          if (!lease.requireCurrent() || !checkPeer(roster, at) || (verifyRecorded && !await verifyRecorded(tx, initial, at)) ||
+              !lease.requireCurrent() || !roster.requireCurrent()) return false;
+          start();
+          return true;
+        });
+        if (handedOff !== true) throw new SiblingReceiverAuthorityLost();
+      };
+      const { origin, relayId, generationId, tlsFingerprint: fingerprint } = initial.route;
+      mailbox = await openRelayMailbox({ origin, signal, ...(openTLS && { openTLS }),
+        expected: { profileId, deviceId: initial.localDeviceId, rosterHead: lease.rosterHead,
+          relayId, generationId, fingerprint, scopes: directScopes },
+        signChallenge: lease.signChallenge, withHandshakeSend: withSend });
+      if (!mailbox.supportsSiblingConsent || !lease.requireCurrent()) return unavailable;
+
+      return await work({ mailbox, withSend, inspect: action => underRoster(initial, (roster, at, tx) =>
+        lease.requireCurrent() && checkPeer(roster, at) ? action(initial, roster, at, tx) : unavailable) }) ?? unavailable;
+    } catch (error) {
+      if (!live() || error instanceof SiblingReceiverAuthorityLost ||
+          error?.code === 'DM_RELAY_MAILBOX_DENIED' || error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') return unavailable;
+      if (retryable.has(error?.code)) return retry;
+      throw error;
+    } finally {
+      mailbox?.close();
+      lease?.release();
+    }
+  }
+
+  async function list(input) {
+    if (!validInput(input)) return unavailable;
+    const current = tokens;
+    return withMailbox(input, 0, () => tokens === current, null, async ({ mailbox, withSend, inspect }) => {
+      const { items } = await mailbox.listSiblingConsentRequests({ withSend, signal: input.signal });
+      return inspect(async (snapshot, roster, at, tx) => {
+        const eligible = [];
+        const known = new Map(items.filter(notice => notice.peerProfileId === input.peerId &&
+          roster.deviceIds.includes(notice.peerDeviceId) && notice.expiresAtMs > at).map(notice => [ticketKey(notice), notice]));
+        for (const recovery of await readRecovery(tx, input, snapshot)) {
+          if (at >= recovery.authorizedAtMs && at < recovery.recoverUntilMs && roster.deviceIds.includes(recovery.peerDeviceId)) {
+            known.set(ticketKey(recovery), recovery);
+          }
+        }
+        for (const notice of known.values()) {
+          const token = Object.freeze({});
+          const expiresAtMs = Math.min(roster.expiresAtMs, notice.expiresAtMs);
+          const deadline = Math.min(roster.expiresAtMs, notice.recoverUntilMs ?? expiresAtMs);
+          current.set(token, { snapshot, profileId: input.profileId, peerId: input.peerId, peerDeviceId: notice.peerDeviceId,
+            attemptId: notice.attemptId, ticket: notice.ticket, expiresAtMs, deadline, observedAtMs: at,
+            authorizedAtMs: notice.authorizedAtMs, busy: false });
+          eligible.push(Object.freeze({ token, peerDeviceId: notice.peerDeviceId, expiresAtMs: deadline,
+            ...(notice.authorizedAtMs !== undefined && { authorized: true }) }));
+        }
+        return Object.freeze({ status: 'ready', items: Object.freeze(eligible) });
+      });
+    });
+  }
+
+  async function accept(input) {
+    if (!validInput(input)) return unavailable;
+    const token = input.token;
+    const current = tokens;
+    const notice = current.get(token);
+    if (!notice || notice.busy || notice.profileId !== input.profileId || notice.peerId !== input.peerId) return unavailable;
+
+    notice.busy = true;
+    try {
+      const result = await withMailbox(input, notice.observedAtMs, () => tokens === current && current.get(token) === notice, notice,
+        async ({ mailbox, withSend, inspect }) => {
+          // Commit authorization before network handoff. A crash after the
+          // server settles the invitation leaves its exact recovery ticket.
+          const prepared = await inspect(async (snapshot, roster, at, tx) => {
+            const items = (await readRecovery(tx, input, snapshot)).filter(item => item.recoverUntilMs > at);
+            const previous = items.find(item => ticketKey(item) === ticketKey(notice));
+            if (previous) return previous.peerDeviceId === notice.peerDeviceId && previous.authorizedAtMs <= at;
+            if (notice.authorizedAtMs !== undefined || items.length >= maxRecoveryItems || at >= notice.expiresAtMs) return false;
+            items.push({ attemptId: notice.attemptId, ticket: notice.ticket, peerDeviceId: notice.peerDeviceId,
+              expiresAtMs: notice.expiresAtMs, authorizedAtMs: at, recoverUntilMs: roster.expiresAtMs });
+            items.sort((left, right) => ticketKey(left) < ticketKey(right) ? -1 : 1);
+            await saveRecovery(tx, input, snapshot, items);
+            return true;
+          });
+          if (prepared !== true) return unavailable;
+          const reply = await mailbox.acceptSiblingConsent({ attemptId: notice.attemptId, ticket: notice.ticket },
+            { signal: input.signal, withSend: start => withSend(start, async (tx, snapshot, at) =>
+              (await readRecovery(tx, input, snapshot)).some(item => ticketKey(item) === ticketKey(notice) &&
+                item.peerDeviceId === notice.peerDeviceId && item.authorizedAtMs <= at && at < item.recoverUntilMs)) });
+          return inspect((snapshot, roster, at) => {
+            const latest = Math.min(notice.deadline, roster.expiresAtMs);
+            if (reply.state === 'pending' && reply.expiresAtMs > at) {
+              return Object.freeze({ status: 'pending', expiresAtMs: Math.min(latest, reply.expiresAtMs) });
+            }
+            if (reply.state !== 'ready' || reply.peerProfileId !== notice.peerId || reply.peerDeviceId !== notice.peerDeviceId ||
+                reply.challengeExpiresAtMs <= at) return unavailable;
+            return Object.freeze({ status: 'ready', digest: reply.digest, peerProfileId: notice.peerId, peerDeviceId: notice.peerDeviceId,
+              attemptId: notice.attemptId, challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs,
+              expiresAtMs: Math.min(latest, reply.challengeExpiresAtMs),
+              scope: Object.freeze({ localProfileId: notice.profileId, peerProfileId: notice.peerId, ...snapshot }) });
+          });
+        });
+      if (result.status !== 'retry' && result.status !== 'pending') current.delete(token);
+      return result;
+    } finally {
+      notice.busy = false;
+    }
+  }
+
+  return Object.freeze({ list, accept, invalidate });
+}
+
+module.exports = { createFriendsSiblingConsentReceiver };
