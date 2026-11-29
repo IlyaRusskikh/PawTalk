@@ -388,3 +388,77 @@ test('capacity preserves pending transfers and only retires terminal index entri
   });
   assert.deepEqual(await f.raw.transaction(tx => tx.getOutgoing(transfer(1))), { ciphertext, receiptDigest: id('9') });
 });
+
+
+test('timeline delta reads the oldest unseen mixed segment and skips removed and cleared history', async t => {
+  const f = await fixture(t, { history: true });
+  const readHead = () => f.raw.transaction(tx => tx.readConversationTimelineHead(historyScope));
+  const read = (after, limit = 2) => f.raw.transaction(tx => tx.readConversationTimelineUpdates({
+    ...historyScope, after, limit, nowMs: now,
+  }));
+  const incoming = (envelopeId, messageId, text) => f.raw.transaction(tx => tx.saveIncoming({
+    senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
+    recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId, envelopeId,
+  }, { messageId, text, digest: id('8'), receipt: Buffer.of(1) }));
+  assert.deepEqual(await readHead(), { head: 0, inboxHead: 0 });
+  assert.deepEqual(await read(0), { items: [], coverage: [], through: 0, inboxHead: 0, hasMore: false });
+  await incoming(id('2'), id('3'), 'first incoming row');
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  await incoming(id('4'), id('5'), 'second incoming row');
+  assert.deepEqual(await readHead(), { head: 3, inboxHead: 2 });
+  const first = await read(0);
+  assert.deepEqual(first.items.map(row => row.messageId), [messageId, id('3')]);
+  assert.deepEqual(first.coverage, [1]);
+  assert.equal(first.through, 2);
+  assert.equal(first.hasMore, true);
+  assert.deepEqual(await read(0), first);
+  assert.deepEqual(await read(first.through), {
+    items: [{ messageId: id('5'), text: 'second incoming row', sequence: 2 }],
+    coverage: [2], through: 3, inboxHead: 2, hasMore: false,
+  });
+
+  await f.raw.transaction(tx => tx.removeIncomingHistory({ ...historyScope, messageId: id('3') }));
+  const removed = await read(0);
+  assert.deepEqual(removed.items.map(row => row.messageId), [messageId]);
+  assert.deepEqual(removed.coverage, [1]);
+  await f.raw.transaction(tx => tx.clearConversationHistory({ ...historyScope, mayContinue: () => true }));
+  assert.deepEqual(await read(0), { items: [], coverage: [], through: 3, inboxHead: 2, hasMore: false });
+  await incoming(id('6'), id('7'), 'first incoming after clear');
+  assert.deepEqual(await read(0), {
+    items: [{ messageId: id('7'), text: 'first incoming after clear', sequence: 3 }],
+    coverage: [3], through: 4, inboxHead: 3, hasMore: false,
+  });
+});
+
+test('timeline delta safely pages the maximum sequence and refuses impossible cursors', async t => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const scope = historyScope.profileId + '.' + historyScope.peerId;
+  const limit = value => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64BE(BigInt(value));
+    return bytes;
+  };
+  const records = new Map([
+    ['timeline-head.' + scope, limit(max)],
+    ['timeline-base.' + scope, limit(0)],
+    ['timeline-inbox-head.' + scope, limit(0)],
+    ['timeline-cleared.' + scope, limit(max - 1)],
+    ['outgoing-history-deleted.' + scope + '.' + messageId, Buffer.alloc(32, 1)],
+  ]);
+  const lookup = t.mock.fn((owner, peer, before, count) => {
+    assert.deepEqual({ owner, peer, before, count }, { owner: historyScope.profileId, peer: historyScope.peerId, before: '', count: 1 });
+    return [[String(max), Buffer.concat([Buffer.of(1), Buffer.from(messageId, 'hex')])]];
+  });
+  const store = new DMTransactionalState({
+    begin() {}, commit() {}, rollback() {}, close() {}, put() {}, remove() {},
+    get(key) { return records.get(key) ?? null; },
+    listInbox() { return []; }, listConversationTimeline: lookup,
+  }, historyScope.profileId);
+  t.after(() => store.close());
+  const read = after => store.transaction(tx =>
+    tx.readConversationTimelineUpdates({ ...historyScope, after, nowMs: now, limit: 25 }));
+  assert.deepEqual(await read(max - 1), { items: [], coverage: [], through: max, inboxHead: 0, hasMore: false });
+  assert.deepEqual(await read(max), { items: [], coverage: [], through: max, inboxHead: 0, hasMore: false });
+  await assert.rejects(read(max + 1), /Invalid DM timeline update options/);
+  assert.equal(lookup.mock.callCount(), 1);
+});

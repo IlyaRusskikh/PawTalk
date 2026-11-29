@@ -24,6 +24,7 @@ const maxReadTokens = 128;
 const maxDraftTokens = 128;
 const maxSendIntents = 128;
 const maxDeliveryStatusIds = 20;
+const maxUpdateCursors = 128;
 const maxRelationshipTokens = 128;
 const maxRequestTokens = 128;
 const lastConversationNamespace = 'friends-last-conversation';
@@ -117,6 +118,15 @@ function readDeliveryStatusRequest(request) {
   const ids = [...messageIds];
   if (ids.some(id => typeof id !== 'string' || !profilePattern.test(id)) || new Set(ids).size !== ids.length) return null;
   return { peerId, token, messageIds: ids, cursor: null };
+}
+
+function readConversationUpdateRequest(input) {
+  if (!input || typeof input !== 'object' || Reflect.ownKeys(input).length !== 3 ||
+      !['peerId', 'token', 'cursor'].every(field => Object.hasOwn(input, field))) return null;
+  const { peerId, token, cursor } = input;
+  if (typeof peerId !== 'string' || !profilePattern.test(peerId) || typeof token !== 'string' ||
+      !cursorPattern.test(token) || typeof cursor !== 'string' || !cursorPattern.test(cursor)) return null;
+  return { peerId, token, updateCursor: cursor, cursor: null };
 }
 
 function readSearchRequest(request) {
@@ -870,6 +880,71 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  function issueReadToken(profileId, peerId, friendSinceMs, through) {
+    const token = randomBytes(16).toString('hex');
+    readTokens.set(token, { profileId, peerId, friendSinceMs, through });
+    if (readTokens.size > maxReadTokens) readTokens.delete(readTokens.keys().next().value);
+    return token;
+  }
+
+  function updateCursorFor(scope, after, inboxThrough) {
+    for (const [cursor, position] of scope.cursors) {
+      if (position.after === after && position.inboxThrough === inboxThrough) return cursor;
+    }
+    const cursor = randomBytes(16).toString('hex');
+    scope.cursors.set(cursor, { after, inboxThrough });
+    if (scope.cursors.size > maxUpdateCursors) scope.cursors.delete(scope.cursors.keys().next().value);
+    return cursor;
+  }
+
+  function readConversationUpdates(store, profileId, request, epoch) {
+    const scope = deliverySlot;
+    if (!scope || scope.token !== request.token || scope.peerId !== request.peerId || scope.profileId !== profileId) {
+      return { status: 'invalid-request' };
+    }
+    const position = scope.cursors?.get(request.updateCursor);
+    if (!position) return { status: 'invalid-request' };
+    const { peerId, friendSinceMs } = scope;
+    const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+    return store.transaction(async tx => {
+      if (!allowed(epoch)) return { status: 'locked' };
+      const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+      if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== scope.pairRevision) return { status: 'none' };
+      if (typeof tx.readConversationTimelineUpdates !== 'function') return { status: 'unavailable' };
+      const delta = await tx.readConversationTimelineUpdates({ profileId, peerId, after: position.after,
+        limit: pageSize, nowMs: now() });
+      const { head, readThrough, firstUnread = head > readThrough ? readThrough + 1 : null } =
+        await tx.readIncomingUnread({ profileId, peerId });
+      if (!Number.isSafeInteger(delta?.through) || delta.through < position.after ||
+          typeof delta.hasMore !== 'boolean' || delta.inboxHead !== head || position.inboxThrough > head) {
+        throw new Error('Invalid Friends conversation update');
+      }
+      const { payload } = projectPage({ items: delta.items, nextCursor: null }, false, 'delivery');
+      if (!Array.isArray(delta.coverage)) throw new Error('Missing Friends conversation update coverage');
+      const coverage = conversationCoverage(delta, payload.items);
+
+      // Deltas cover ascending inbox sequences after the original open. Any
+      // older gap must still be proved by ordinary pagination or already read.
+      let inboxThrough = Math.max(position.inboxThrough, readThrough);
+      for (const sequence of [...coverage].reverse()) {
+        if (sequence > head) throw new Error('Invalid Friends conversation update coverage');
+        if (sequence <= inboxThrough) continue;
+        if (sequence !== inboxThrough + 1) throw new Error('Incomplete Friends conversation update coverage');
+        inboxThrough = sequence;
+      }
+      if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
+      const result = { status: 'ready', items: payload.items,
+        updateCursor: updateCursorFor(scope, delta.through, inboxThrough), hasMore: delta.hasMore };
+      if (firstUnread !== null && firstUnread <= inboxThrough && inboxThrough > scope.initialInboxHead) {
+        result.unreadFrom = firstUnread;
+        if (scope.initialCovered || readThrough >= scope.initialInboxHead || firstUnread > scope.initialInboxHead) {
+          result.readToken = issueReadToken(profileId, peerId, friendSinceMs, inboxThrough);
+        }
+      }
+      return result;
+    });
+  }
+
   function changeHistory(store, profileId, request, epoch, operation) {
     const { peerId, messageId } = request;
     if (peerId === profileId) return { status: 'invalid-request' };
@@ -958,10 +1033,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const favorite = await pairs.readFavoriteFromTransaction(tx, profileId, peerId);
       if (!allowed(epoch)) return { status: 'locked' };
       let unread = seek?.unread ?? null;
+      let updateHead = null;
       if (!seek) {
         const { head, readThrough, firstUnread = head > readThrough ? readThrough + 1 : null } =
           await tx.readIncomingUnread({ profileId, peerId });
         if (firstUnread !== null) unread = { head, unreadFrom: firstUnread, nextSequence: head };
+        if (typeof tx.readConversationTimelineHead === 'function' &&
+            typeof tx.readConversationTimelineUpdates === 'function') {
+          updateHead = await tx.readConversationTimelineHead({ profileId, peerId });
+          if (!Number.isSafeInteger(updateHead?.head) || updateHead.head < 0 || updateHead.inboxHead !== head) {
+            throw new Error('Invalid Friends conversation update head');
+          }
+        }
       }
       if (!allowed(epoch)) return { status: 'locked' };
       const useTimeline = options.cursor === null || options.cursor.phase === 'timeline';
@@ -987,7 +1070,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
-      return { payload: reply, cursor, friendSinceMs, pairRevision: pair.revision, unread: snapshot, markThrough };
+      return { payload: reply, cursor, friendSinceMs, pairRevision: pair.revision, unread: snapshot, markThrough, updateHead };
     });
   }
 
@@ -1090,7 +1173,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (operation === 'badge-store' && !request.canRead()) return { status: 'locked' };
       if (operation === 'bookmarks' && request.peerId === profileId) return { status: 'invalid-request' };
-      if (operation === 'delivery-status' && !current) return { status: 'invalid-request' };
+      if ((operation === 'delivery-status' || operation === 'conversation-updates') && !current) {
+        return { status: 'invalid-request' };
+      }
 
       if (!current) {
         let store;
@@ -1159,6 +1244,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         page = await sendConversation(current.store, profileId, request, epoch);
       } else if (operation === 'delivery-status') {
         page = await readDeliveryStatuses(current.store, profileId, request, epoch);
+      } else if (operation === 'conversation-updates') {
+        page = await readConversationUpdates(current.store, profileId, request, epoch);
       } else if (removal || operation === 'bookmark') {
         page = await changeHistory(current.store, profileId, request, epoch, operation);
         if (page.status === 'removed' || page.status === 'cleared') {
@@ -1232,7 +1319,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         return { status: 'ready', relationship: page.relationship, token };
       }
       if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || conversation || relationship ||
-          operation === 'send' || operation === 'delivery-status' || operation === 'request-resolve') && page.status) {
+          operation === 'send' || operation === 'delivery-status' || operation === 'conversation-updates' ||
+          operation === 'request-resolve') && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
@@ -1267,12 +1355,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (scopedCursors.size > maxCursors) scopedCursors.delete(scopedCursors.keys().next().value);
       }
       if (conversation && projection.markThrough !== null) {
-        const token = randomBytes(16).toString('hex');
-        readTokens.set(token, {
-          profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs, through: projection.markThrough,
-        });
-        if (readTokens.size > maxReadTokens) readTokens.delete(readTokens.keys().next().value);
-        payload.readToken = token;
+        payload.readToken = issueReadToken(profileId, payload.peerId, projection.friendSinceMs, projection.markThrough);
+        if (seek && deliverySlot?.profileId === profileId && deliverySlot.peerId === payload.peerId &&
+            deliverySlot.friendSinceMs === projection.friendSinceMs && deliverySlot.pairRevision === projection.pairRevision &&
+            deliverySlot.initialInboxHead === projection.markThrough) deliverySlot.initialCovered = true;
       }
       if (conversation && !seek) {
         for (const [token, binding] of draftTokens) {
@@ -1292,6 +1378,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           deliverySlot = { token: deliveryToken, profileId, peerId: payload.peerId,
             friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
           payload.deliveryToken = deliveryToken;
+          if (projection.updateHead) {
+            const { head, inboxHead } = projection.updateHead;
+            deliverySlot.initialInboxHead = inboxHead;
+            deliverySlot.initialCovered = projection.unread === null || projection.markThrough !== null;
+            deliverySlot.cursors = new Map();
+            payload.updateCursor = updateCursorFor(deliverySlot, head, inboxHead);
+          }
         }
       }
       return { status: 'ready', ...payload, nextCursor };
@@ -1315,6 +1408,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'alias' || operation === 'favorite' || operation === 'hidden') request = readContactUpdate(input, operation);
     else if (operation === 'draft') request = readDraftRequest(input);
     else if (operation === 'delivery-status') request = readDeliveryStatusRequest(input);
+    else if (operation === 'conversation-updates') request = readConversationUpdateRequest(input);
     else if (operation === 'request-resolve') request = readRequestAction(input);
     else if (operation === 'send') {
       request = readDraftRequest(input);
@@ -1338,7 +1432,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (ended || failed) return Promise.resolve({ status: 'unavailable' });
     const epoch = revision;
     if (operation === 'draft') return queueDraft(request, epoch);
-    if (operation === 'delivery-status') return startRead(request, epoch, operation);
+    if (operation === 'delivery-status' || operation === 'conversation-updates') return startRead(request, epoch, operation);
     if (waitsForActive(operation)) return waitForRead(request, epoch, operation);
     return startRead(request, epoch, operation);
   }
@@ -1372,7 +1466,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       (active?.operation === 'search' && operation !== 'search') ||
       (active?.operation === 'bookmarks' && operation !== 'bookmarks') ||
       (active?.operation === 'clear' && operation !== 'clear') ||
-      active?.operation === 'delivery-status' ||
+      active?.operation === 'delivery-status' || active?.operation === 'conversation-updates' ||
       active?.operation === 'draft' || Boolean(pendingDraft);
   }
 
@@ -1454,6 +1548,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     saveConversationDraft: input => read(input, 'draft'),
     sendConversation: input => read(input, 'send'),
     deliveryStatuses: input => read(input, 'delivery-status'),
+    readConversationUpdates: input => read(input, 'conversation-updates'),
     requests: input => read(input, 'requests'),
     resolveRequest: input => read(input, 'request-resolve'),
     blocked: input => read(input, 'blocked'),
@@ -1492,6 +1587,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history }) {
     ['friends-conversation-draft-save', 'saveConversationDraft', 1],
     ['friends-conversation-send', 'sendConversation', 1],
     ['friends-conversation-delivery-status', 'deliveryStatuses', 1],
+    ['friends-conversation-updates', 'readConversationUpdates', 1],
     ['friends-contacts-list', 'friends', 1],
     ['friends-contact-alias-set', 'setContactAlias', 1],
     ['friends-contact-favorite-set', 'setContactFavorite', 1],

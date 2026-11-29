@@ -214,6 +214,46 @@ function openTransaction(connection, profileId) {
     return rows;
   }
 
+  async function readTimelineBounds(timeline) {
+    const head = await readSequence(timeline.head);
+    const inboxHead = await readSequence(timeline.incoming.head);
+    const cleared = await readSequence(timeline.cleared);
+    const baseRecord = await read(timeline.base, 8, 8);
+    if (head === 0 && cleared === 0 && baseRecord === null) return { head, inboxHead, cleared, base: null };
+    if (head === 0 || baseRecord === null || cleared > head) throw new Error('Invalid DM timeline head');
+    const base = Number(baseRecord.readBigUInt64BE());
+    if (!Number.isSafeInteger(base) || base > inboxHead || !await readTimelineInboxHead(timeline, inboxHead)) {
+      throw new Error('Invalid DM timeline boundary');
+    }
+    return { head, inboxHead, cleared, base };
+  }
+
+  async function projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs, includeReceivedAt, localOnly }) {
+    const items = [];
+    const coverage = [];
+    const incomingAddress = { senderProfileId: peerId, recipientProfileId: owner };
+    for (const [, row] of rows) {
+      const messageId = row.toString('hex', 1);
+      if (row[0] === 1) {
+        const outgoing = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, true, localOnly);
+        if (outgoing === null && await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) continue;
+        if (outgoing === null) throw new Error('Missing outgoing DM timeline reference');
+        items.push(outgoing);
+        continue;
+      }
+      const sequence = await readSequence(timeline.incoming.order + messageId);
+      if (sequence <= base || sequence > inboxHead) throw new Error('Invalid incoming DM timeline sequence');
+      coverage.push(sequence);
+      if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
+      const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
+      if (content === null) throw new Error('Missing incoming DM timeline reference');
+      const item = await projectBookmark(timeline.incoming, messageId, { messageId, text: historyText(content), sequence });
+      if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
+      items.push(await projectReply(timeline, owner, peerId, item));
+    }
+    return { items, coverage };
+  }
+
   function outgoingTextDigest(text) {
     return contentDigest(Buffer.from(JSON.stringify(text)));
   }
@@ -446,46 +486,49 @@ function openTransaction(connection, profileId) {
         sequenceNumber(before);
       }
       return run(async () => {
-        const head = await readSequence(timeline.head);
-        const baseRecord = await read(timeline.base, 8, 8);
-        if (head === 0 && baseRecord === null && before === '') return null;
-        if (head === 0 || baseRecord === null) throw new Error('Invalid DM timeline head');
-        const base = Number(baseRecord.readBigUInt64BE());
-        const inboxHead = await readSequence(timeline.incoming.head);
-        if (!Number.isSafeInteger(base) || base > inboxHead || !await readTimelineInboxHead(timeline, inboxHead)) {
-          throw new Error('Invalid DM timeline boundary');
+        const { head, inboxHead, cleared, base } = await readTimelineBounds(timeline);
+        if (base === null) {
+          if (before === '') return null;
+          throw new Error('Invalid DM timeline head');
         }
-        const cleared = await readSequence(timeline.cleared);
         const highest = before === '' ? head : sequenceNumber(before) - 1;
         if (highest < cleared || highest > head) throw new Error('Invalid DM timeline range');
         const count = Math.min(limit + 1, highest - cleared);
         const rows = count > 0 ? await listTimelineRows(owner, peerId, before, highest, count) : [];
-        const items = [];
-        const coverage = [];
-        const incomingAddress = { senderProfileId: peerId, recipientProfileId: owner };
-        for (const [, row] of rows.slice(0, limit)) {
-          const messageId = row.toString('hex', 1);
-          if (row[0] === 1) {
-            const outgoing = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, true, localOnly);
-            if (outgoing === null && await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) continue;
-            if (outgoing === null) throw new Error('Missing outgoing DM timeline reference');
-            items.push(outgoing);
-            continue;
-          }
-          const sequence = await readSequence(timeline.incoming.order + messageId);
-          if (sequence <= base) throw new Error('Invalid incoming DM timeline sequence');
-          coverage.push(sequence);
-          if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
-          const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
-          if (content === null) throw new Error('Missing incoming DM timeline reference');
-          const item = await projectBookmark(timeline.incoming, messageId, { messageId, text: historyText(content), sequence });
-          if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
-          items.push(await projectReply(timeline, owner, peerId, item));
-        }
+        const { items, coverage } = await projectTimelineRows(rows.slice(0, limit), timeline, owner, peerId,
+          { base, inboxHead, nowMs, includeReceivedAt, localOnly });
         const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
           : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
           : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
         return { items, coverage, nextCursor };
+      });
+    },
+    readConversationTimelineHead({ profileId: owner, peerId }) {
+      const timeline = timelineKeys(owner, peerId);
+      return run(async () => {
+        const { head, inboxHead } = await readTimelineBounds(timeline);
+        return { head, inboxHead };
+      });
+    },
+    readConversationTimelineUpdates({ profileId: owner, peerId, after, limit = 25, nowMs }) {
+      if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 ||
+          limit > historyPageLimit || !Number.isSafeInteger(nowMs) || nowMs <= 0) {
+        throw new Error('Invalid DM timeline update options');
+      }
+      const timeline = timelineKeys(owner, peerId);
+      return run(async () => {
+        const { head, inboxHead, cleared, base } = await readTimelineBounds(timeline);
+        if (after > head) throw new Error('Invalid DM timeline update position');
+        const start = Math.max(after, cleared);
+        const count = Math.min(limit, head - start);
+        if (count === 0) return { items: [], coverage: [], through: start, inboxHead, hasMore: false };
+        const through = start + count;
+        // Use the existing descending index. The exclusive upper position is
+        // finite only when a later index exists, including near MAX_SAFE_INTEGER.
+        const before = through === head ? '' : sequenceSuffix(through + 1);
+        const rows = await listTimelineRows(owner, peerId, before, through, count);
+        const { items, coverage } = await projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs });
+        return { items, coverage, through, inboxHead, hasMore: through < head };
       });
     },
     scanArchivedOutgoing({ profileId: owner, peerId, cursor = null, limit = 8 }) {
@@ -862,6 +905,8 @@ function openTransaction(connection, profileId) {
   };
   if (!hasTimeline) {
     delete operations.readConversationTimeline;
+    delete operations.readConversationTimelineHead;
+    delete operations.readConversationTimelineUpdates;
     delete operations.scanArchivedOutgoing;
     delete operations.readOutgoingHistory;
     delete operations.readOutgoingHistoryDelivery;

@@ -25,6 +25,8 @@ export type FriendsHistoryAccess = {
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   readDelivery?: NonNullable<NonNullable<Window['desktop']>['readFriendsDeliveryStatuses']>;
+  readUpdates?: NonNullable<NonNullable<Window['desktop']>['readFriendsConversationUpdates']>;
+  onActivity?(callback: () => void): () => void;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
   removeMessage?: NonNullable<NonNullable<Window['desktop']>['removeFriendsHistoryMessage']>;
   clearHistory?: NonNullable<NonNullable<Window['desktop']>['clearFriendsHistory']>;
@@ -48,14 +50,19 @@ type HistoryView = Page & {
   draftToken?: string;
   sendToken?: string;
   deliveryToken?: string;
+  updateCursor?: string;
+  awaitingTimeline?: string[];
   outgoingHistory?: true;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   unreadFrom?: number;
   readToken?: string;
+  liveReadToken?: string;
 };
 type View = ListView | HistoryView;
 const deliveryPollDelayMs = 3000;
 const deliveryPollLimit = 20;
+const updateRetryDelayMs = 50;
+const nearLatestPixels = 12;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
 type Removal = {
@@ -94,16 +101,20 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
+    updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
+    awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
     outgoingHistory: page.outgoingHistory ?? previous.outgoingHistory,
     draft: firstPage ? (confirmed?.draftToken ? confirmed.draft : undefined) : previous.draft,
     unreadFrom: firstPage ? confirmed?.unreadFrom : previous.unreadFrom ?? confirmed?.unreadFrom,
     readToken: firstPage ? confirmed?.readToken : confirmed?.readToken ?? previous.readToken,
+    liveReadToken: firstPage || confirmed?.readToken ? undefined : previous.liveReadToken,
     items: [...items, ...page.items.filter(item => !seen.has(historyKey(item)))],
     cursor: page.nextCursor, status: 'ready',
   };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery, search,
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
+  readUpdates, onActivity, search,
   removeMessage, clearHistory, setBookmark, listBookmarks, notifications, relationship, initialize, onClear, contacts,
   runConversationOperation }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -149,6 +160,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const directoryReads = useRef(0);
   const deliveryInFlight = useRef(false);
   const mounted = useRef(false);
+  const liveView = useRef<View | null>(null);
+  const liveEpoch = useRef(0);
+  const liveScroll = useRef<{ container: HTMLElement; epoch: number; token: string; cursor: string } | null>(null);
   const id = useId();
   const timelineKeys = view && view.kind !== 'list' ? new Set(view.items.map(historyKey)) : undefined;
   const screen = view?.kind;
@@ -161,6 +175,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   );
   const deliveryPeer = view?.kind === 'conversation' && view.status === 'ready' ? view.peerId : undefined;
   const deliveryToken = deliveryPeer && view?.kind === 'conversation' ? view.deliveryToken : undefined;
+  const updatePeer = view?.kind === 'conversation' && view.updateCursor &&
+    (view.status === 'ready' || view.status === 'loading') ? view.peerId : undefined;
+  const updateToken = updatePeer && view?.kind === 'conversation' ? view.deliveryToken : undefined;
   const pendingDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' &&
         (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
@@ -185,6 +202,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     mounted.current = true;
     function clear() {
       request.current++;
+      liveEpoch.current++;
       pending.current = false;
       restoreFocus.current = false;
       restoreAliasFocus.current = false;
@@ -228,7 +246,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, deliveryToken: page.deliveryToken, outgoingHistory: page.outgoingHistory,
+              sendToken: page.sendToken, deliveryToken: page.deliveryToken, updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -368,6 +386,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   const close = useCallback(() => {
     request.current++;
+    liveEpoch.current++;
     pending.current = false;
     restoreFocus.current = true;
     restoreAliasFocus.current = false;
@@ -389,20 +408,134 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setView(null);
   }, []);
 
+  useLayoutEffect(() => {
+    liveView.current = view;
+    const follow = liveScroll.current;
+    if (!follow) return;
+    if (view?.kind !== 'conversation' || view.deliveryToken !== follow.token || request.current !== follow.epoch) {
+      liveScroll.current = null;
+    } else if (view.updateCursor === follow.cursor) {
+      liveScroll.current = null;
+      if (follow.container.isConnected) follow.container.scrollTop = follow.container.scrollHeight;
+    }
+  }, [view]);
+
+  useEffect(() => {
+    if (!readUpdates || !onActivity || !updatePeer || !updateToken) return;
+    const token = updateToken;
+    const query = (cursor: string) => readUpdates(updatePeer, token, cursor);
+    const foreground = () => !document.hidden && document.hasFocus();
+    const isCurrent = (candidate: View | null): candidate is HistoryView => candidate?.kind === 'conversation' &&
+      candidate.peerId === updatePeer && candidate.deliveryToken === updateToken;
+    let active = true;
+    let wanted = false;
+    let running = false;
+    let timer: number | undefined;
+    let waitingForCommit: { cursor: string; epoch: number } | undefined;
+
+    function schedule(delay = 0) {
+      if (!active || (!wanted && !waitingForCommit) || running || timer !== undefined || !foreground()) return;
+      timer = window.setTimeout(refresh, delay);
+    }
+
+    async function refresh() {
+      timer = undefined;
+      const snapshot = liveView.current;
+      if (!active || !foreground() || !isCurrent(snapshot) || !snapshot.updateCursor) return;
+      if (waitingForCommit) {
+        if (snapshot.updateCursor === waitingForCommit.cursor) {
+          if (request.current === waitingForCommit.epoch) { schedule(updateRetryDelayMs); return; }
+          wanted = true;
+        }
+        waitingForCommit = undefined;
+      }
+      if (!wanted) return;
+      if (snapshot.status !== 'ready' || pending.current || writeInFlight.current || searchInFlight.current) {
+        schedule(updateRetryDelayMs);
+        return;
+      }
+      const cursor = snapshot.updateCursor;
+      const scopeEpoch = liveEpoch.current;
+      wanted = false;
+      running = true;
+      try {
+        const reply = await query(cursor);
+        if (!active || scopeEpoch !== liveEpoch.current || !foreground() || !isCurrent(liveView.current)) return;
+        if (pending.current || writeInFlight.current || searchInFlight.current || reply.status === 'busy') {
+          wanted = true;
+        } else if (reply.status === 'ready') {
+          const epoch = request.current;
+          waitingForCommit = reply.updateCursor === cursor ? undefined : { cursor, epoch };
+          wanted ||= reply.hasMore && reply.updateCursor !== cursor;
+          const updatedItems = new Map(reply.items.map(item => [historyKey(item), item]));
+          const container = updatedItems.size ? archive.current?.closest<HTMLElement>('.friends-workspace, .home-screen') : null;
+          if (container && container.scrollHeight - container.clientHeight - container.scrollTop <= nearLatestPixels) {
+            liveScroll.current = { container, epoch, token, cursor: reply.updateCursor };
+          }
+          setView(previous => {
+            if (!active || !foreground() || !isCurrent(previous) || previous.updateCursor !== cursor || previous.status !== 'ready' ||
+                request.current !== epoch || liveEpoch.current !== scopeEpoch) return previous;
+            const readProgress = { unreadFrom: reply.unreadFrom ?? previous.unreadFrom,
+              readToken: reply.readToken ?? previous.readToken, liveReadToken: reply.readToken ?? previous.liveReadToken };
+            if (updatedItems.size === 0) return { ...previous, updateCursor: reply.updateCursor, ...readProgress };
+            const optimistic = new Set(previous.awaitingTimeline);
+            const known = new Set(previous.items.map(historyKey));
+            const additions = new Map([...updatedItems].filter(([key]) => optimistic.has(key) || !known.has(key)));
+            const ahead = [...optimistic].filter(key => !additions.has(key));
+            const remaining = previous.items.filter(item => !additions.has(historyKey(item)));
+            const aheadKeys = new Set(ahead);
+            const delivered = new Set(previous.items.filter(item => item.direction === 'outgoing' && item.deliveryStatus === 'device-delivered')
+              .map(historyKey));
+            const reconciled = [...additions].map(([key, item]) => item.direction === 'outgoing' && delivered.has(key)
+              ? { ...item, deliveryStatus: 'device-delivered' as const } : item);
+            return { ...previous, updateCursor: reply.updateCursor, awaitingTimeline: ahead, ...readProgress,
+              items: [...remaining.filter(item => aheadKeys.has(historyKey(item))), ...reconciled,
+                ...remaining.filter(item => !aheadKeys.has(historyKey(item)))] };
+          });
+        } else if (reply.status === 'locked' || reply.status === 'identity-required' || reply.status === 'none') {
+          active = false;
+          close();
+        } else if (reply.status === 'invalid-request') {
+          active = false;
+        }
+      } catch {
+        // The next change can retry without losing the current timeline.
+      } finally {
+        running = false;
+        schedule(updateRetryDelayMs);
+      }
+    }
+
+    function wake() {
+      wanted = true;
+      schedule();
+    }
+    const unsubscribe = onActivity(wake);
+    wake();
+    return () => { active = false; window.clearTimeout(timer); unsubscribe(); };
+  }, [close, onActivity, readUpdates, updatePeer, updateToken]);
+
   useEffect(() => {
     if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || notificationsOpen || deliveryId || relationshipAction ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
+    const currentView = view;
+    const submitRead = markRead;
     const token = view.readToken;
     const current = request.current;
-    const frame = requestAnimationFrame(async () => {
+    const liveOnly = token === view.liveReadToken;
+    const scroller = liveOnly ? archive.current?.closest<HTMLElement>('.friends-workspace, .home-screen') : null;
+    let frame: number | undefined;
+    async function applyRead() {
+      frame = undefined;
       if (current !== request.current || pending.current || writeInFlight.current || searchInFlight.current ||
           document.hidden || !document.hasFocus()) return;
+      if (liveOnly && (!scroller || scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > nearLatestPixels)) return;
       pending.current = true;
       writeInFlight.current = true;
       setWritingConversation(true);
       try {
-        const result = await markRead(token);
+        const result = await submitRead(token);
         if (current === request.current &&
             (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required')) close();
       } catch {
@@ -412,11 +545,19 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         if (mounted.current) setWritingConversation(false);
         if (current === request.current) {
           pending.current = false;
-          setView(previous => previous === view ? { ...view, readToken: undefined } : previous);
+          setView(previous => previous === currentView ? { ...currentView, readToken: undefined, liveReadToken: undefined } : previous);
         }
       }
-    });
-    return () => cancelAnimationFrame(frame);
+    }
+    function scheduleRead() {
+      if (frame === undefined) frame = requestAnimationFrame(applyRead);
+    }
+    scheduleRead();
+    scroller?.addEventListener('scroll', scheduleRead, { passive: true });
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      scroller?.removeEventListener('scroll', scheduleRead);
+    };
   }, [bookmarksOpen, close, deliveryId, editingAlias, markRead, notificationsOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
@@ -679,10 +820,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     return runHistoryOperation(() => send(peerId, text, token), result => {
       if (result.status !== 'queued') return;
       const item = result.item;
-      setView(previous => previous?.kind === 'conversation' && previous.peerId === peerId && previous.sendToken === token
-        ? { ...previous, sendToken: result.sendToken,
-          items: item ? [item, ...previous.items.filter(existing => historyKey(existing) !== historyKey(item))] : previous.items }
-        : previous);
+      setView(previous => {
+        if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.sendToken !== token) return previous;
+        const key = item && historyKey(item);
+        if (!item || !key || previous.items.some(existing => historyKey(existing) === key)) {
+          return { ...previous, sendToken: result.sendToken };
+        }
+        return { ...previous, sendToken: result.sendToken, items: [item, ...previous.items],
+          awaitingTimeline: previous.updateCursor ? [key, ...(previous.awaitingTimeline ?? [])] : undefined };
+      });
     });
   }
 

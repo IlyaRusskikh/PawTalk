@@ -73,6 +73,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   draftToken?: string;
   sendToken?: string;
   deliveryToken?: string;
+  updateCursor?: string;
 })
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsConversationReadResult = { status: 'marked' } | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
@@ -86,6 +87,14 @@ type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationSendResult = { status: 'queued'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsConversationUpdatesResult = {
+  status: 'ready';
+  items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
+  updateCursor: string;
+  hasMore: boolean;
+  readToken?: string;
+  unreadFrom?: number;
+} | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage, 'messageId' | 'deliveryStatus'>[] }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
@@ -135,6 +144,7 @@ interface Window {
     setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;
     sendFriendsConversation?(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult>;
+    readFriendsConversationUpdates?(peerId: string, token: string, cursor: string): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;

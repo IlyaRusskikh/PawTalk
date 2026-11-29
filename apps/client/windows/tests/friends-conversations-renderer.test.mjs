@@ -1611,6 +1611,98 @@ async function run() {
   check(!shown('Ответ на запрос добавлен в очередь.') && requests.length === actionPage + 3,
     'A late reply exposed request state after lock');
 
+  const liveReads = [];
+  window.desktop.readFriendsConversationUpdates = (...args) => deferred(liveReads, args);
+  window.desktop.readFriendsDeliveryStatuses = undefined;
+  const scroller = document.getElementById('root');
+  scroller.classList.add('friends-workspace');
+  scroller.style.cssText = 'height: 240px; overflow: auto';
+  await enterFriends([{ peerId }]);
+  const initialLiveOpen = opens.length;
+  await click(peerId);
+  const firstCursor = 'live-start-cursor';
+  const middleCursor = 'live-middle-cursor';
+  const latestCursor = 'live-current-cursor';
+  const olderCursor = 'live-existing-older-cursor';
+  const liveDeliveryToken = 'live-delivery-token';
+  const liveDraftToken = 'live-draft-token';
+  const liveSendToken = 'live-send-token';
+  const textToSend = 'Send while incoming refresh is pending';
+  const replacementDraft = 'Keep writing this draft';
+  const pastRows = Array.from({ length: 18 }, (_, offset) => ({ messageId: (offset + 21).toString(16).padStart(64, '0'),
+    sequence:18 - offset, text:'Earlier visible row ' + offset }));
+  (await request(opens, initialLiveOpen, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true,
+    items:pastRows, nextCursor:olderCursor, deliveryToken:liveDeliveryToken, updateCursor:firstCursor,
+    draft:textToSend, draftToken:liveDraftToken, sendToken:liveSendToken });
+  const initialRefresh = await request(liveReads, 0, [peerId, liveDeliveryToken, firstCursor]);
+  publishDirectoryChange();
+  publishDirectoryChange();
+  initialRefresh.resolve({ status:'busy' });
+  const oldestNew = await request(liveReads, 1, [peerId, liveDeliveryToken, firstCursor]);
+  check(liveReads.length === 2, 'Activity pulses started overlapping live updates');
+  const liveSendIndex = conversationSends.length;
+  await click('Отправить');
+  const liveSend = await request(conversationSends, liveSendIndex, [peerId, textToSend, liveSendToken]);
+  (await saveDraft(replacementDraft, liveDraftToken)).resolve({ status:'saved' });
+  const sharedLiveMessageId = '5'.repeat(64);
+  const ownItem = { messageId:sharedLiveMessageId, direction:'outgoing', sentAtMs:Date.now(), sequence:null,
+    deliveryStatus:'queued', text:textToSend };
+  liveSend.resolve({ status:'queued', sendToken:'live-rotated-send-token', messageId:sharedLiveMessageId, item:ownItem });
+  await until(() => exactDraft(replacementDraft) && messages().textContent.includes(textToSend), 'Sending during live read lost the local outgoing row or replacement draft');
+  const editor = draftEditor();
+  editor.focus();
+  editor.setSelectionRange(2, 7);
+  scroller.scrollTop = 0;
+  const firstLiveIncoming = { messageId:sharedLiveMessageId, sequence:19, text:'Incoming same ID before the outgoing message' };
+  const hiddenLiveMark = marks.length;
+  oldestNew.resolve({ status:'ready', items:[firstLiveIncoming], updateCursor:middleCursor, hasMore:true,
+    unreadFrom:19, readToken:'live-unread-above-viewport' });
+  await until(() => messages().textContent.includes(firstLiveIncoming.text), 'Older unseen live batch was not appended');
+  check(messages().textContent.indexOf(firstLiveIncoming.text) < messages().textContent.indexOf(textToSend) &&
+    draftEditor() === editor && editor.selectionStart === 2 && editor.selectionEnd === 7 && document.activeElement === editor &&
+    scroller.scrollTop < 12, 'Live merge reordered the newer local send or moved focus, caret, or older scroll position');
+  await until(() => animationFrames.size, 'Live unread token did not check the viewport');
+  repaint();
+  await delay(40);
+  check(marks.length === hiddenLiveMark && unreadBoundary()?.closest('li')?.textContent.includes(firstLiveIncoming.text),
+    'Live messages were marked read while the user was viewing older history');
+
+  const newestBatch = await request(liveReads, 2, [peerId, liveDeliveryToken, middleCursor]);
+  scroller.scrollTop = scroller.scrollHeight;
+  scroller.dispatchEvent(new Event('scroll'));
+  await until(() => animationFrames.size, 'Returning to latest did not schedule a live read');
+  repaint();
+  (await request(marks, hiddenLiveMark, ['live-unread-above-viewport'])).resolve({ status:'marked' });
+  await until(() => button(labels.more), 'Marking the visible live message blocked the conversation');
+  scroller.scrollTop = scroller.scrollHeight;
+  const finalLiveIncoming = { messageId:'6'.repeat(64), sequence:20, text:'Latest live incoming message' };
+  const firstLiveMark = marks.length;
+  newestBatch.resolve({ status:'ready', items:[finalLiveIncoming, ownItem], updateCursor:latestCursor, hasMore:false,
+    unreadFrom:20, readToken:'live-unread-proof' });
+  await until(() => messages().textContent.includes(finalLiveIncoming.text), 'Continuation did not display the newest live batch');
+  check(messages().textContent.split(textToSend).length === 2 && messages().textContent.indexOf(textToSend) <
+    messages().textContent.indexOf(finalLiveIncoming.text), 'Catch-up duplicated or misplaced the staged outgoing message');
+  check(exactDraft(replacementDraft) && document.activeElement === editor && opens.length === initialLiveOpen + 1,
+    'Catch-up changed the draft, moved editor focus or reopened the conversation');
+  check(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 12, 'Catch-up moved away from the latest rows');
+  await until(() => animationFrames.size, 'Live unread boundary did not queue a visible-frame mark');
+  repaint();
+  (await request(marks, firstLiveMark, ['live-unread-proof'])).resolve({ status:'marked' });
+  await click(labels.more);
+  (await request(opens, initialLiveOpen + 1, [peerId, olderCursor])).resolve({ ...history('3', 'Older cursor stayed valid'), peerId });
+  await until(() => shown('Older cursor stayed valid') && shown(finalLiveIncoming.text), 'Loading older history discarded the live rows');
+
+  publishDirectoryChange();
+  const staleLive = await request(liveReads, 3, [peerId, liveDeliveryToken, latestCursor]);
+  for (const listener of listeners) listener();
+  staleLive.resolve({ status:'ready', items:[{ messageId:'a'.repeat(64), sequence:21, text:'Private stale live row' }],
+    updateCursor:'stale-live-cursor', hasMore:true });
+  await until(() => !draftEditor(), 'Lock did not close the live conversation');
+  await delay(80);
+  check(!shown('Private stale live row') && liveReads.length === 4, 'Revoked live read rendered or continued loading');
+  scroller.classList.remove('friends-workspace');
+  scroller.removeAttribute('style');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

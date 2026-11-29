@@ -1015,6 +1015,107 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   assert.deepEqual(await service.deliveryStatuses({ ...args, token: reopened.deliveryToken }), { status: 'invalid-request' });
 });
 
+test('protected conversation deltas replay and keep the older unread coverage and draft intact', async t => {
+  let inboxHead = 30;
+  const reply = (sequence) => ({ messageId: sequence.toString(16).padStart(64, '0'), text: 'live text', sequence });
+  const sent = { messageId: id('9'), text: 'outgoing between arrivals', sequence: null,
+    direction: 'outgoing', sentAtMs: 100, deliveryStatus: 'queued' };
+  const deltas = {
+    10: { items: [reply(32), sent, reply(31)], coverage: [32, 31], through: 13, hasMore: true },
+    13: { items: [reply(33)], coverage: [33], through: 14, hasMore: false },
+    14: { items: [], coverage: [], through: 14, hasMore: false },
+  };
+  const readUpdates = t.mock.fn(async ({ after }) => ({ ...deltas[after], inboxHead }));
+  const setup = conversationFixture(t, undefined, undefined, {
+    async readConversationTimeline() { return null; },
+    async readConversationTimelineHead() { return { head: 10, inboxHead }; },
+    readConversationTimelineUpdates: readUpdates,
+  });
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setMailbox(contact.id, 30);
+  const service = setup.start();
+  const opened = await service.conversation({ peerId: contact.id });
+  assert.equal(opened.readToken, undefined);
+  assert.match(opened.updateCursor, /^[a-f0-9]{32}$/);
+  assert.match(opened.nextCursor, /^[a-f0-9]{32}$/);
+  assert.equal(opened.items.length, 25);
+  const input = { peerId: contact.id, token: opened.deliveryToken, cursor: opened.updateCursor };
+  assert.deepEqual(await service.readConversationUpdates({ ...input, token: opened.draftToken }), { status: 'invalid-request' });
+  assert.deepEqual(await service.readConversationUpdates({ ...input, cursor: opened.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.readConversationUpdates({ ...input, peerId: other.id }), { status: 'invalid-request' });
+  assert.equal(readUpdates.mock.callCount(), 0);
+
+  inboxHead = 33;
+  setup.setMailbox(contact.id, 33);
+  const first = await service.readConversationUpdates(input);
+  assert.deepEqual(first, { status: 'ready', items: [reply(32), sent, reply(31)],
+    updateCursor: first.updateCursor, hasMore: true, unreadFrom: 1 });
+  assert.notEqual(first.updateCursor, opened.updateCursor);
+  assert.deepEqual(await service.readConversationUpdates(input), first);
+  const next = { ...input, cursor: first.updateCursor };
+  const second = await service.readConversationUpdates(next);
+  assert.deepEqual(second.items, [reply(33)]);
+  assert.equal(second.readToken, undefined, 'the unseen first-page unread gap is still open');
+  assert.equal(second.hasMore, false);
+  assert.deepEqual(await service.saveConversationDraft({ peerId: contact.id, token: opened.draftToken, text: 'draft kept' }),
+    { status: 'saved' });
+
+  const older = await service.conversation({ peerId: contact.id, cursor: opened.nextCursor });
+  assert.deepEqual(older.items.map(row => row.sequence), [5, 4, 3, 2, 1]);
+  assert.match(older.readToken, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.markConversationRead(older.readToken), { status: 'marked' });
+  assert.equal(setup.markWrite.mock.calls[0].arguments[0], 30);
+  const drained = await service.readConversationUpdates({ ...input, cursor: second.updateCursor });
+  assert.deepEqual(drained.items, []);
+  assert.equal(drained.updateCursor, second.updateCursor);
+  assert.equal(drained.unreadFrom, 31);
+  assert.match(drained.readToken, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.markConversationRead(drained.readToken), { status: 'marked' });
+  assert.equal(setup.markWrite.mock.calls[1].arguments[0], 33);
+
+  const replacement = await service.resumeConversation();
+  assert.equal(replacement.draft, 'draft kept');
+  assert.notEqual(replacement.deliveryToken, input.token);
+  assert.deepEqual(await service.readConversationUpdates({ ...input, cursor: second.updateCursor }), { status: 'invalid-request' });
+});
+
+test('an empty protected conversation gets a live cursor, and revoked updates return no data', async t => {
+  let inboxHead = 0;
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const item = { messageId: id('6'), text: 'new incoming', sequence: 1 };
+  const setup = conversationFixture(t, undefined, undefined, {
+    async readConversationTimeline() { return null; },
+    async readConversationTimelineHead() { return { head: inboxHead, inboxHead }; },
+    async readConversationTimelineUpdates() {
+      pending.resolve();
+      await release.promise;
+      return { through: 1, inboxHead: 1, items: [item], coverage: [1], hasMore: false };
+    },
+  });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setMailbox(contact.id, 0);
+  const service = setup.start();
+  const opened = await service.conversation({ peerId: contact.id });
+  assert.deepEqual(opened.items, []);
+  assert.match(opened.updateCursor, /^[a-f0-9]{32}$/);
+  inboxHead = 1;
+  setup.setMailbox(contact.id, 1);
+  const args = { peerId: contact.id, token: opened.deliveryToken, cursor: opened.updateCursor };
+  const reading = service.readConversationUpdates(args);
+  await pending.promise;
+  setup.setForeground(false);
+  const invalidation = service.invalidate();
+  release.resolve();
+  assert.deepEqual(await reading, { status: 'locked' });
+  await invalidation;
+  setup.setForeground(true);
+  assert.deepEqual(await service.readConversationUpdates(args), { status: 'invalid-request' });
+});
+
 test('queueing text requires the current conversation and returns only a durable staged intent', async t => {
   const setup = conversationFixture(t);
   const contact = setup.peer();
