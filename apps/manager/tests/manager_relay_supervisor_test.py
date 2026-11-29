@@ -1,18 +1,21 @@
 """Explicit Relay supervisor command boundaries with fake host operations."""
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
 import stat
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import cli
+from pawtalk_manager import cli, config
+from pawtalk_manager.controller import Controller
 
 
 class RelaySupervisorCommandTests(unittest.TestCase):
@@ -24,6 +27,10 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             provision_relay_authority=Mock(), registered_relay_id=Mock(return_value=self.relay_id),
             serve_relay_authority=Mock(),
         )
+        @contextmanager
+        def qualified_relay_service():
+            yield self.controller.registered_relay_id()
+        self.controller.qualified_relay_service = qualified_relay_service
         self.unit = 'pawtalk-relay-authority.service'
         self.unit_path = Path('/etc/systemd/system') / self.unit
 
@@ -105,6 +112,46 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         atomic.assert_not_called()
         run.assert_called_once_with(['systemctl', 'daemon-reload'])
 
+    def test_register_holds_recovery_lock_through_publication_only(self):
+        with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor(max_workers=1) as recovery:
+            controller = Controller(temporary, runtime=Mock())
+            controller.relay_recovery._require_admin = Mock()
+            unit = cli._relay_supervisor_unit_path(controller)
+            unit.parent.mkdir(parents=True)
+            operation_lock = controller.relay_recovery.lock_file
+
+            def try_recovery_lock():
+                try:
+                    with config.lock(operation_lock):
+                        return True
+                except ValueError as error:
+                    self.assertEqual(str(error), 'Another PawTalk operation is running')
+                    return False
+
+            def qualify():
+                self.assertFalse(recovery.submit(try_recovery_lock).result(timeout=3))
+                return {}, {'relayId': self.relay_id}
+
+            def publish(path, content, mode):
+                self.assertEqual(path, unit)
+                self.assertFalse(recovery.submit(try_recovery_lock).result(timeout=3))
+                config.atomic(path, content, mode)
+
+            def reload(command):
+                self.assertEqual(command, ['systemctl', 'daemon-reload'])
+                self.assertTrue(recovery.submit(try_recovery_lock).result(timeout=3))
+
+            with patch.object(controller, '_qualified_relay_authority_locked', side_effect=qualify) as qualified, \
+                 patch.object(cli.sys, 'platform', 'linux'), patch.object(config, 'secure'), \
+                 patch.object(cli, '_require_relay_host_manager'), patch.object(cli, '_require_relay_systemd'), \
+                 patch.object(cli, 'atomic', side_effect=publish) as atomic, patch.object(cli, 'run', side_effect=reload) as run:
+                self.assertEqual(cli.relay_authority_command(controller, self.arguments('register')), 0)
+
+            qualified.assert_called_once_with()
+            atomic.assert_called_once()
+            run.assert_called_once()
+            self.assertEqual(unit.read_bytes(), cli.RELAY_SUPERVISOR_UNIT)
+
     def test_start_stop_and_restart_target_only_the_registered_static_unit(self):
         for action in ('start', 'stop', 'restart'):
             with self.subTest(action=action):
@@ -144,8 +191,10 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                                                                  call(['systemctl', 'start', self.unit])])
 
     def test_status_reports_supervisor_and_host_evidence_without_claiming_mailbox_readiness(self):
-        for registered in (True, False):
-            with self.subTest(registered=registered):
+        for registered, qualified in ((True, True), (False, True), (False, False)):
+            with self.subTest(registered=registered, qualified=qualified):
+                self.controller.registered_relay_id.reset_mock()
+                self.controller.registered_relay_id.side_effect = None if qualified else ValueError('unqualified fixture')
                 stack, atomic, run = self.host_operations()
                 with stack, redirect_stdout(io.StringIO()) as output:
                     stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat())
@@ -156,17 +205,19 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                     self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('status')), 0)
                 self.assertEqual(json.loads(output.getvalue()), {'hostState': 'unavailable',
                                                                 'supervisorState': 'active' if registered else 'unregistered',
-                                                                'startAllowed': registered,
+                                                                'startAllowed': registered and qualified,
+                                                                'registerAllowed': not registered and qualified,
                                                                 'mailboxReadiness': 'unverified'})
+                self.controller.registered_relay_id.assert_called_once_with()
                 if registered:
                     run.assert_called_once_with(['systemctl', 'show', '--property=ActiveState', '--value', self.unit], timeout=5)
                 else:
                     run.assert_not_called()
                 atomic.assert_not_called()
 
-    def test_start_and_supervise_require_qualified_registration(self):
+    def test_register_start_and_supervise_require_qualified_registration(self):
         self.controller.registered_relay_id.side_effect = ValueError('fixture has no registered Relay identity')
-        for action in ('start', 'restart', 'supervise'):
+        for action in ('register', 'start', 'restart', 'supervise'):
             with self.subTest(action=action):
                 stack, atomic, run = self.host_operations()
                 with stack:

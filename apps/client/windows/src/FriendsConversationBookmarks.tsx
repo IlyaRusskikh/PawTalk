@@ -6,9 +6,10 @@ import { t } from './i18n';
 type BookmarkPage = Extract<FriendsHistoryPage, { status: 'ready' }>;
 type SetBookmark = NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
 
-export function FriendsConversationBookmarks({ list, remove, onClear, onClose }: {
+export function FriendsConversationBookmarks({ list, remove, onOpen, onClear, onClose }: {
   list(cursor: string | null): Promise<FriendsHistoryPage>;
   remove?(messageId: string): ReturnType<SetBookmark>;
+  onOpen(messageId: string): void;
   onClear(callback: () => void): () => void;
   onClose(): void;
 }) {
@@ -108,8 +109,14 @@ export function FriendsConversationBookmarks({ list, remove, onClear, onClose }:
     {page?.items.length ? <ol className="friends-bookmark-items">
       {page.items.map(item => <li key={item.messageId}>
         <p dir="auto">{item.text}</p>
-        {remove && <Button type="button" className="friends-bookmark-remove" disabled={activity !== null}
-          onClick={() => void unbookmark(item.messageId)}>{t('Удалить закладку')}</Button>}
+        <div className="friends-conversations-actions">
+          {item.direction !== 'outgoing' && <Button type="button" disabled={activity !== null}
+            onClick={() => { if (!pending.current && canUpdate(epoch.current)) onOpen(item.messageId); }}>
+            {t('Открыть сообщение в истории')}
+          </Button>}
+          {remove && <Button type="button" className="friends-bookmark-remove" disabled={activity !== null}
+            onClick={() => void unbookmark(item.messageId)}>{t('Удалить закладку')}</Button>}
+        </div>
       </li>)}
     </ol> : null}
     {page?.nextCursor === null && !page.items.length && !activity && !error &&

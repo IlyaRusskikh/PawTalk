@@ -1249,6 +1249,12 @@ class Controller:
 
     def registered_relay_id(self):
         """Return the durable Relay identity of this qualified Linux installation."""
+        with self.qualified_relay_service() as relay_id:
+            return relay_id
+
+    @contextmanager
+    def qualified_relay_service(self):
+        """Keep authorization current through local unit publication."""
         self.relay_recovery._require_admin()
         if sys.platform != 'linux':
             raise ValueError('Registered Relay service requires Linux')
@@ -1256,7 +1262,7 @@ class Controller:
             _, authority = self._qualified_relay_authority_locked()
             if 'relayId' not in authority:
                 raise ValueError('No registered Relay identity')
-            return authority['relayId']
+            yield authority['relayId']
 
     def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None):
         """Run one supervised Relay launch. A successor requires a fresh invocation."""

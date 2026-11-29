@@ -69,6 +69,7 @@ const deliveryPollDelayMs = 3000;
 const deliveryPollLimit = 20;
 const updateRetryDelayMs = 50;
 const nearLatestPixels = 12;
+const bookmarkJumpPageLimit = 4;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
 type Removal = {
@@ -328,14 +329,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [searchOpen]);
 
   useEffect(() => {
-    if (!resultKey || searchOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
+    if (!resultKey || searchOpen || bookmarksOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
         document.hidden || !document.hasFocus()) return;
     const row = document.getElementById(`${id}-${resultKey}`);
     if (!row) return;
     focusHistoryRow(row);
     setView(previous => previous && previous.kind !== 'list' && previous.peerId === view.peerId &&
       previous.searchTarget === view.searchTarget ? { ...previous, searchTarget: undefined } : previous);
-  }, [id, resultKey, searchOpen, view]);
+  }, [bookmarksOpen, id, resultKey, searchOpen, view]);
 
   useEffect(() => {
     if (removalOpen) return;
@@ -973,6 +974,57 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     return runHistoryOperation(() => listBookmarks(view.peerId, cursor));
   }
 
+  function openBookmarkedMessage(messageId: string) {
+    if (!bookmarksOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const selected = view;
+    const target: FriendsReplyTarget = { direction: 'incoming', messageId };
+    const targetKey = historyKey(target);
+    const epoch = liveEpoch.current;
+    type ReadPage = { page: Extract<FriendsHistoryPage, { status: 'ready' }>; confirmed?: ConfirmedHistoryPage };
+    restoreBookmarksFocus.current = false;
+    setBookmarksOpen(false);
+
+    function reveal(pages: ReadPage[]) {
+      setView(previous => {
+        if (previous?.kind !== selected.kind || previous.peerId !== selected.peerId ||
+            previous.status !== 'ready' || previous.cursor !== selected.cursor) return previous;
+        const next = pages.reduce<HistoryView>((current, { page, confirmed }) => updatedHistory(current, page, confirmed),
+          { ...previous, searchTarget: target });
+        // Opening older bookmarked history does not acknowledge newly loaded unread coverage.
+        return { ...next, readToken: previous.readToken, liveReadToken: previous.liveReadToken };
+      });
+    }
+
+    if (selected.cursor === null || selected.items.some(item => historyKey(item) === targetKey)) {
+      reveal([]);
+      return;
+    }
+
+    restoreBookmarksFocus.current = true;
+    void runHistoryOperation(async () => {
+      const pages: ReadPage[] = [];
+      const seen = new Set<string>();
+      let cursor: string | null = selected.cursor;
+      while (cursor !== null && pages.length < bookmarkJumpPageLimit && !seen.has(cursor)) {
+        if (epoch !== liveEpoch.current || document.hidden || !document.hasFocus()) return { status: 'locked' as const };
+        seen.add(cursor);
+        const livePage = selected.kind === 'conversation' ? await open?.(selected.peerId, cursor) : undefined;
+        const reply = selected.kind === 'conversation' ? livePage : await read(selected.peerId, cursor);
+        if (reply?.status === 'locked' || reply?.status === 'identity-required' || reply?.status === 'none') return reply;
+        if (reply?.status !== 'ready' || (livePage?.status === 'ready' && livePage.peerId !== selected.peerId) ||
+            (reply.nextCursor !== null && seen.has(reply.nextCursor))) break;
+        pages.push({ page: reply, ...(livePage?.status === 'ready' && { confirmed: livePage }) });
+        if (reply.items.some(item => historyKey(item) === targetKey)) break;
+        cursor = reply.nextCursor;
+      }
+      return { status: 'ready' as const, pages };
+    }, result => {
+      if (result.status === 'none') close();
+      else reveal(result.status === 'ready' ? result.pages : []);
+    });
+  }
+
   function changeBookmark(messageId: string, bookmarked: boolean, inDialog = false) {
     if (!setBookmark || !view || view.kind === 'list') return Promise.resolve({ status: 'unavailable' as const });
     if (!inDialog) setBookmarkError(false);
@@ -1251,7 +1303,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         onClear={onClear} onClose={closeSearch} onUnavailable={close} onOpenResult={openSearchResult}/>}
       {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
         remove={setBookmark && (messageId => changeBookmark(messageId, false, true))}
-        onClear={onClear} onClose={closeBookmarks}/>}
+        onOpen={openBookmarkedMessage} onClear={onClear} onClose={closeBookmarks}/>}
       {relationshipAction && relationship && view?.kind === 'conversation' && <FriendsRelationshipDialog
         key={view.peerId + ':' + relationshipAction} peerId={view.peerId} action={relationshipAction} onClear={onClear}
         get={peerId => runHistoryOperation(() => relationship.get(peerId))}

@@ -298,6 +298,56 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertEqual(commands,[('relay-authority','start'),('relay-authority','restart'),('relay-authority','stop')])
                 self.assertEqual(shown,[cli.text('tui_relay_action_changed',lang)])
 
+    def test_relay_registration_is_separate_from_start_and_rechecks_authority(self):
+        ready = dict(hostState='checkpoint',supervisorState='unregistered',startAllowed=False,
+                     registerAllowed=True,mailboxReadiness='unverified')
+        denied = dict(ready,hostState='quarantined',registerAllowed=False)
+        registered = dict(ready,supervisorState='inactive',registerAllowed=False,startAllowed=True)
+        for lang in ('ru', 'en'):
+            with self.subTest(lang=lang):
+                snapshots = iter((ready,denied,denied,ready,ready,registered))
+                commands = []
+
+                def execute(*command):
+                    commands.append(command)
+                    if command == ('relay-authority','status'):
+                        return 0,json.dumps(next(snapshots))
+                    if command == ('relay-authority','register'):
+                        return 0,''
+                    self.assertEqual(command,('status',))
+                    return 0,'{"installed":false}'
+
+                # First cancel. The next confirmation loses authority; no command runs.
+                # A later read shows qualified registration again. Register once and exit.
+                choices = ['7','4','no','4','yes','','1','4','yes','','0','0']
+                with patch.object(cli.sys,'platform','linux'), patch.object(cli,'WINDOWS',False), \
+                     patch.object(sys.stdin,'isatty',return_value=True), patch('builtins.input',side_effect=choices), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.tui(lang,execute),0)
+
+                self.assertEqual([c for c in commands if c not in (('status',),('relay-authority','status'))],
+                                 [('relay-authority','register')])
+                screen = output.getvalue()
+                for key in ('tui_relay_register_confirm','tui_relay_action_changed','tui_relay_registration_finished',
+                            'tui_relay_start','tui_relay_live'):
+                    self.assertIn(cli.text(key,lang),screen)
+
+    def test_relay_legacy_or_contradictory_status_cannot_authorize_registration(self):
+        legacy = dict(hostState='checkpoint',supervisorState='unregistered',startAllowed=False,
+                      mailboxReadiness='unverified')
+        for result in (legacy,dict(legacy,registerAllowed='true'),
+                       dict(legacy,registerAllowed=True,startAllowed=True),
+                       dict(legacy,registerAllowed=True,supervisorState='active'),
+                       dict(legacy,registerAllowed=True,hostState='quarantined')):
+            with self.subTest(result=result), patch.object(cli.sys,'platform','linux'), patch.object(cli,'WINDOWS',False):
+                def execute(*command):
+                    if command == ('relay-authority','status'):
+                        return 0,json.dumps(result)
+                    self.assertEqual(command,('tui-relay-overview',))
+                    return 0,'{"hostState":"checkpoint"}'
+
+                self.assertNotIn('register',cli.tui_relay_supervisor_actions(cli.tui_relay_supervisor_snapshot(execute)))
+
     def test_relay_reset_progress_matches_current_and_historical_result_in_both_languages(self):
         current = {'id':'a'*64,'generation':'b'*64}
         snapshot = {'available':True,'current':current,'lastConfirmed':{**current,'recordedAtMs':1700000000000}}

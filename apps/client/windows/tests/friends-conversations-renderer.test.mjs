@@ -1362,14 +1362,18 @@ async function run() {
   const addBookmarkLabel = 'Добавить в закладки';
   const removeBookmarkLabel = 'Удалить закладку';
   const bookmarksLabel = 'Закладки сообщений';
+  const openBookmarkLabel = 'Открыть сообщение в истории';
   const savedBookmark = { ...history('a', 'Synthetic message to bookmark').items[0], bookmarked:true };
   const olderBookmark = { ...history('c', 'Second synthetic bookmark').items[0], bookmarked:true };
+  const sameIdOutgoing = { messageId:olderBookmark.messageId, text:'Same ID in the other direction',
+    direction:'outgoing', sequence:null, sentAtMs:500, deliveryStatus:'device-delivered' };
 
   await enterFriends([{ peerId }]);
   const bookmarkOpen = opens.length;
   await click(peerId);
   (await request(opens, bookmarkOpen, [peerId, null])).resolve({
-    ...history('a', savedBookmark.text), peerId, draft:'Retained bookmark fixture draft', draftToken:'bookmark-fixture-draft',
+    status:'ready', peerId, items:[history('a', savedBookmark.text).items[0], sameIdOutgoing], nextCursor:'first-earlier-bookmark-page',
+    draft:'Retained bookmark fixture draft', draftToken:'bookmark-fixture-draft',
   });
   (await until(() => bookmarkToggle(addBookmarkLabel), 'Missing bookmark action in confirmed conversation')).click();
   (await request(bookmarkWrites, 0, [peerId, savedBookmark.messageId, true])).resolve({ status:'updated', bookmarked:true });
@@ -1399,19 +1403,70 @@ async function run() {
     'Bookmark actions reset the draft or kept a stale toggle');
   check(opens.length === bookmarkOpen + 1 && shown(savedBookmark.text), 'Removing bookmark changed conversation history');
 
+  const deepBookmarkList = bookmarkLists.length;
+  const marksBeforeBookmark = marks.length;
+  bookmarkOpener.click();
+  (await request(bookmarkLists, deepBookmarkList, [peerId, null])).resolve({ status:'ready', items:[olderBookmark], nextCursor:null });
+  (await until(() => bookmarkDialogControl(openBookmarkLabel), 'The bookmark did not offer navigation')).click();
+  (await request(opens, bookmarkOpen + 1, [peerId, 'first-earlier-bookmark-page'])).resolve({ peerId,
+    ...history('7', 'Another incoming message before the bookmarked message', 'next-earlier-bookmark-page') });
+  (await request(opens, bookmarkOpen + 2, [peerId, 'next-earlier-bookmark-page'])).resolve({ status:'ready', peerId,
+    items:[olderBookmark], nextCursor:'bookmark-scan-cursor-0', unreadFrom:olderBookmark.sequence, readToken:'bookmark-unused-read-token' });
+  await until(() => document.activeElement?.matches('.friends-conversations-messages li') &&
+    document.activeElement.textContent.includes(olderBookmark.text), 'Bookmark did not focus the exact incoming row after paging');
+  check(!bookmarkDialog() && exactDraft('Retained bookmark fixture draft') && shown(savedBookmark.text) && shown(sameIdOutgoing.text),
+    'Bookmark navigation reset the draft or replaced loaded history');
+  check(marks.length === marksBeforeBookmark, 'Bookmark pagination attempted to acknowledge unread coverage');
+
+  const distantBookmark = { ...history('f', 'Synthetic distant bookmark').items[0], bookmarked:true };
+  const distantList = bookmarkLists.length;
+  const distantOpen = opens.length;
+  bookmarkOpener.click();
+  (await request(bookmarkLists, distantList, [peerId, null])).resolve({ status:'ready', items:[distantBookmark], nextCursor:null });
+  (await until(() => bookmarkDialogControl(openBookmarkLabel), 'The distant bookmark could not be selected')).click();
+  for (let page = 0; page < 4; page++) {
+    (await request(opens, distantOpen + page, [peerId, 'bookmark-scan-cursor-' + page])).resolve({ status:'ready', peerId,
+      items:[], nextCursor:'bookmark-scan-cursor-' + (page + 1) });
+  }
+  await until(() => shown('Чтобы найти выбранное сообщение, загрузите более раннюю историю.'),
+    'Bounded bookmark scan did not offer manual continuation');
+  check(opens.length === distantOpen + 4, 'Bookmark automatically loaded beyond its page budget');
+  await click(labels.more);
+  (await request(opens, distantOpen + 4, [peerId, 'bookmark-scan-cursor-4'])).resolve({ status:'ready', peerId,
+    items:[distantBookmark], nextCursor:null });
+  await until(() => document.activeElement?.matches('.friends-conversations-messages li') &&
+    document.activeElement.textContent.includes(distantBookmark.text), 'Manual continuation lost the selected bookmark target');
+
   await enterFriends([]);
   const bookmarkArchiveList = lists.length;
   const bookmarkArchiveRead = reads.length;
   await openPeers(bookmarkArchiveList, [secondPeer]);
   await click(secondPeer);
   (await request(reads, bookmarkArchiveRead, [secondPeer, null])).resolve(history('c', olderBookmark.text));
+  const delayedBookmarkList = bookmarkLists.length;
   await click(bookmarksLabel);
-  const delayedBookmarks = await request(bookmarkLists, 4, [secondPeer, null]);
+  const delayedBookmarks = await request(bookmarkLists, delayedBookmarkList, [secondPeer, null]);
   window.dispatchEvent(new Event('blur'));
   await until(() => !bookmarkDialog() && !shown(olderBookmark.text), 'Blur retained an archived bookmark view');
   delayedBookmarks.resolve({ status:'ready', items:[olderBookmark], nextCursor:null });
   await delay(70);
   check(!bookmarkDialog() && !shown(olderBookmark.text), 'Late bookmark read exposed archived history after blur');
+
+  await enterFriends([]);
+  const delayedArchivePage = reads.length;
+  await openPeers(lists.length, [secondPeer]);
+  await click(secondPeer);
+  (await request(reads, delayedArchivePage, [secondPeer, null])).resolve(history('c', olderBookmark.text, 'archive-bookmark-earlier'));
+  const archiveBookmarkList = bookmarkLists.length;
+  await click(bookmarksLabel);
+  (await request(bookmarkLists, archiveBookmarkList, [secondPeer, null])).resolve({ status:'ready', items:[distantBookmark], nextCursor:null });
+  (await until(() => bookmarkDialogControl(openBookmarkLabel), 'Archived bookmark did not offer navigation')).click();
+  const lateArchivedPage = await request(reads, delayedArchivePage + 1, [secondPeer, 'archive-bookmark-earlier']);
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !bookmarkDialog() && !shown(olderBookmark.text), 'Blur retained history while a bookmark page was in flight');
+  lateArchivedPage.resolve({ status:'ready', items:[distantBookmark], nextCursor:null });
+  await delay(70);
+  check(!shown(distantBookmark.text) && !bookmarkDialog(), 'Late bookmark navigation restored private history');
 
   const notificationReads = [];
   const notificationWrites = [];
