@@ -16,6 +16,10 @@ import (
 const windowsServerJobListAttribute = 0x0002000d
 
 func runWindowsServerJobCommand(ctx context.Context, command *exec.Cmd, job windows.Handle) error {
+	return runWindowsServerJobCommandObserved(ctx, command, job, nil)
+}
+
+func runWindowsServerJobCommandObserved(ctx context.Context, command *exec.Cmd, job windows.Handle, onStart func(windows.Handle)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -84,6 +88,9 @@ func runWindowsServerJobCommand(ctx context.Context, command *exec.Cmd, job wind
 	}
 	defer windows.CloseHandle(process.Process)
 	windows.CloseHandle(process.Thread)
+	if onStart != nil {
+		onStart(process.Process)
+	}
 
 	for {
 		state, err := windows.WaitForSingleObject(process.Process, 100)

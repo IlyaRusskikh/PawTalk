@@ -116,6 +116,10 @@ func selected(root string) (string, error) {
 }
 
 func launch(ctx context.Context, root string, args []string, job windows.Handle, stdio bool) error {
+	return launchWithObservedJob(ctx, root, args, job, stdio, nil)
+}
+
+func launchWithObservedJob(ctx context.Context, root string, args []string, job windows.Handle, stdio bool, onStart func(windows.Handle)) error {
 	var script string
 	var e error
 	// Windows UI and services use the same shipped, protected controller. Full
@@ -149,7 +153,7 @@ func launch(ctx context.Context, root string, args []string, job windows.Handle,
 		command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	}
 	if !stdio && job != 0 && len(args) == 1 && args[0] == "run-server" {
-		return runWindowsServerJobCommand(ctx, command, job)
+		return runWindowsServerJobCommandObserved(ctx, command, job, onStart)
 	}
 	if e = command.Start(); e != nil {
 		return e
@@ -172,14 +176,25 @@ func launch(ctx context.Context, root string, args []string, job windows.Handle,
 type service struct{ kind, root string }
 
 func (s *service) Execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
-	return s.execute(args, requests, status, func(ctx context.Context, root string, job windows.Handle) error {
-		return launch(ctx, root, []string{"run-server"}, job, false)
-	}, runWindowsRelayParkWrapper)
+	var snapshots windowsRelayJobSnapshots
+	return s.executeWithJobSnapshots(args, requests, status, func(ctx context.Context, root string, job windows.Handle) error {
+		return launchWithObservedJob(ctx, root, []string{"run-server"}, job, false, func(child windows.Handle) {
+			snapshots.start(ctx, root, child, job)
+		})
+	}, runWindowsRelayParkWrapper, &snapshots)
 }
 
 func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
 	runServer func(context.Context, string, windows.Handle) error,
 	park func(context.Context, string, string, func()) error,
+) (specific bool, code uint32) {
+	return s.executeWithJobSnapshots(args, requests, status, runServer, park, &windowsRelayJobSnapshots{})
+}
+
+func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
+	runServer func(context.Context, string, windows.Handle) error,
+	park func(context.Context, string, string, func()) error,
+	snapshots *windowsRelayJobSnapshots,
 ) (specific bool, code uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 	if s.kind == "server" {
@@ -218,6 +233,7 @@ func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, stat
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	defer snapshots.close()
 	stopFile := filepath.Join(s.root, "var", "log", "pawtalk", "stop-server")
 	if s.kind == "server" {
 		_ = os.Remove(stopFile)

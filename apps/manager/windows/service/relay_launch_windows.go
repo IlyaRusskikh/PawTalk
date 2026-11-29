@@ -52,14 +52,23 @@ func verifyWindowsRelaySCMRegistration(root string) error {
 }
 
 func verifyWindowsRelayServiceConfig(config mgr.Config, launcher, root string) error {
+	if err := verifyWindowsServerSCMRegistration(config, launcher, root); err != nil {
+		return err
+	}
+	if config.SidType != windows.SERVICE_SID_TYPE_UNRESTRICTED && config.SidType != windows.SERVICE_SID_TYPE_RESTRICTED {
+		return errWindowsRelayServiceConfiguration
+	}
+	return nil
+}
+
+func verifyWindowsServerSCMRegistration(config mgr.Config, launcher, root string) error {
 	args, err := windows.DecomposeCommandLine(config.BinaryPathName)
 	if err != nil || len(args) != 4 || !filepath.IsAbs(args[0]) ||
 		!strings.EqualFold(filepath.Clean(args[0]), filepath.Clean(launcher)) ||
 		args[1] != "--service" || args[2] != "server" || !filepath.IsAbs(args[3]) ||
 		!strings.EqualFold(filepath.Clean(args[3]), filepath.Clean(root)) ||
 		config.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS ||
-		!strings.EqualFold(config.ServiceStartName, `NT AUTHORITY\LocalService`) ||
-		(config.SidType != windows.SERVICE_SID_TYPE_UNRESTRICTED && config.SidType != windows.SERVICE_SID_TYPE_RESTRICTED) {
+		!strings.EqualFold(config.ServiceStartName, `NT AUTHORITY\LocalService`) {
 		return errWindowsRelayServiceConfiguration
 	}
 	return nil
