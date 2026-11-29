@@ -36,7 +36,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const boundSignals = new WeakSet();
   const recovery = new WeakMap();
   const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
-    ? createFriendsSiblingConsentRequestWorker({ consent, clock }) : null;
+    ? createFriendsSiblingConsentRequestWorker({ consent, clock, confirmTransport: consent.trackRevocations === true }) : null;
 
   function isCurrent(entry) {
     const now = clock();
@@ -360,7 +360,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         const { operationId } = jobs[next];
         state.siblingJobAfter.set(peerId, operationId);
         const result = await requestSiblingConsent({ ...scope, operationId });
-        retry ||= jobs.length > 1 || result.status === 'pending' || result.status === 'retry';
+        retry ||= jobs.length > 1 || ['pending', 'retry', 'awaiting-peer'].includes(result.status);
       } catch {
         if (requireCurrent()) retry = true;
       }

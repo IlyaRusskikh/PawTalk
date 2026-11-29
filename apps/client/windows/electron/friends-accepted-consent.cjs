@@ -201,7 +201,7 @@ async function prepareSiblingConsentRequestFromTransaction(tx, input) {
 // Called by the existing guarded anchor lease in the SQL handoff. The lease
 // checks the signed rosters and selected grant. The same writer protects the
 // exact operation before sending and when recording a returned offer.
-async function recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs, offer }) {
+async function recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs, offer, expectedDigest }) {
   const { scope } = plan;
   if (!isTime(nowMs) || nowMs >= plan.expiresAtMs) return false;
   const pairs = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
@@ -216,6 +216,7 @@ async function recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, 
     current.anchor.active.sendRevision === plan.anchor.active.sendRevision &&
     current.anchor.active.receiveRevision === plan.anchor.active.receiveRevision && current.expiresAtMs >= plan.expiresAtMs;
   if (!matches) return false;
+  if (expectedDigest !== undefined && (job.offer?.digest !== expectedDigest || job.offer.routeExpiresAtMs <= nowMs)) return false;
   if (!offer) return true;
   const ready = readSiblingOffer(offer);
   if (ready.challengeExpiresAtMs <= nowMs) return false;

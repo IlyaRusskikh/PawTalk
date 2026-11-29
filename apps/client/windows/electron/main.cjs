@@ -36,6 +36,7 @@ const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
+const { createFriendsSiblingConsentReceiver } = require('./friends-sibling-consent-receiver.cjs');
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
@@ -141,6 +142,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...direct,
     ...messaging,
     acceptedConsent: direct?.acceptedConsent ?? consent,
+    ...(nativeSignal.requireCompleteTextRoster && { openSiblingConsentReceiver: () =>
+      createFriendsSiblingConsentReceiver({ identity, devices: relayDevice, rosters: rosterReader, consent }) }),
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope }),

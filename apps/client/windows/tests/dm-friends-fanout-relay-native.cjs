@@ -11,7 +11,8 @@ const { createNativeFriendsDirectMessaging } = require('../electron/friends-nati
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('../electron/friends-sibling-consent-request.cjs');
 const { createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
-const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction } =
+const { acceptedConsentBinding, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
+  queueFriendsConsentRevocationsFromTransaction, trackFriendsConsentFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { readPrivateContactCardRoutes } = require('../electron/friends-contact-card.cjs');
@@ -150,13 +151,16 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     return party.storage.transaction(tx => tx.getIncoming(address));
   }
 
-  async function startHistory(party) {
+  async function startHistory(party, receiveSibling = false) {
     const lease = new AbortController();
     const foreground = AbortSignal.any([signal, lease.signal]);
     const consent = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: true });
-    const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
+    const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
       requireCompleteTextRoster: true, clock });
+    const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
+      createFriendsSiblingConsentReceiver({ identity: party.identity, devices: party.devices, rosters: party.rosters,
+        consent, clock, openTLS }) } : direct;
     for (const snapshot of snapshots.get(party)) {
       await messaging.acceptedConsent.onActiveSnapshot({ snapshot, storage: party.storage, leaseSignal: foreground, requireCurrent });
     }
@@ -212,7 +216,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       const receiver = createReceiver();
       const receiptScope = { storage: sibling.storage, profileId: sibling.local.profileId, peerId: sender.local.profileId,
         requireCurrent, signal: leaseSignal };
-      await startHistory(sender);
+      const resumed = await startHistory(sender);
       let items;
       do {
         const listed = await receiver.list(receiptScope);
@@ -273,16 +277,39 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal(offered.peerProfileId, sibling.local.profileId);
       assert.equal(offered.peerDeviceId, sibling.local.deviceId);
 
-      const confirmation = { digest: offered.digest };
       assert.deepEqual(await lookupFixtureConsent(siblingMailbox, offered.digest, leaseSignal), { active: false });
-      assert.deepEqual(await senderMailbox.confirmDirectConsent(confirmation, guard), { committed: false });
-      assert.deepEqual(await lookupFixtureConsent(senderMailbox, offered.digest, leaseSignal), { active: false });
-      assert.deepEqual(await siblingMailbox.confirmDirectConsent(confirmation, guard), { committed: true });
+      await startHistory(sibling, true);
+      let active;
+      do {
+        active = await lookupFixtureConsent(siblingMailbox, offered.digest, leaseSignal);
+        if (!active.active) await delay(100, undefined, { signal: leaseSignal });
+      } while (!active.active);
+      assert.equal(active.sendRevision, 1);
+      assert.equal(active.receiveRevision, 1);
+      assert.equal((await listFriendsDirectRoutes({ storage: sibling.storage,
+        localProfileId: sibling.local.profileId, nowMs: clock() })).length, 0);
+      const rollback = new Error('Discard test revocation probe');
+      for (const [owner, peer, expected] of [[sender, sibling, 2], [sibling, sender, 1]]) {
+        await assert.rejects(owner.storage.transaction(async tx => {
+          const queued = await queueFriendsConsentRevocationsFromTransaction(tx, {
+            localProfileId: owner.local.profileId, peerProfileId: peer.local.profileId, nowMs: clock(),
+          });
+          assert.equal(queued, expected);
+          throw rollback;
+        }), error => error === rollback);
+      }
+      const stillUnprepared = await resumed.conversation(expect);
+      assert.deepEqual(await resumed.sendConversation({ ...expect, token: stillUnprepared.sendToken, text }), { status: 'unavailable' });
+      assert.deepEqual((await resumed.conversation(expect)).items, []);
       return { deviceId: sibling.local.deviceId, requestId: operationId, digest: offered.digest };
     } finally {
       operation.abort();
       await stopHistory(sender);
       sender.storage = sender.open('open');
+      if (runtimes.has(sibling)) {
+        await stopHistory(sibling);
+        sibling.storage = sibling.open('open');
+      }
     }
   }
 
@@ -334,8 +361,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal((await observe(recipient, sender, fixture.senderAuthority.roster)).decision, 'accepted');
       const senderPin = await fixturePin(api, recipient, sender, proofByParty.get(sender), clock);
       const recipientPin = await fixturePin(api, sender, recipient, proofByParty.get(recipient), clock);
-      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock });
       if (collect) authorization = await collectSiblingConsent(recipient);
+      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock });
       const otherMailbox = setupMailboxes[index === 0 ? 2 : 1];
       await assert.rejects(() => lookupFixtureConsent(otherMailbox, authorization.digest, signal), { code: 'DM_RELAY_MAILBOX_DENIED' });
       snapshots.get(sender).push(await seedConsent({ party: sender, peer: recipient, peerPin: recipientPin,

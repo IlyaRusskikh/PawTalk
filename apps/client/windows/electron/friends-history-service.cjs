@@ -1456,6 +1456,45 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         firstContact.openReceiver({ ...scope, storage: store }));
     }
 
+    if (typeof messaging?.openSiblingConsentReceiver === 'function') {
+      startRequestReceiver(lease, epoch, 'siblingConsentReceiver', ({ store, profileId, signal, requireCurrent }) => {
+        const receiver = messaging.openSiblingConsentReceiver();
+        let cursor = '';
+        let round = 0;
+        return {
+          close: () => receiver.invalidate(),
+          async poll() {
+            const peers = await store.transaction(tx => tx.listFriendsPairPeers(profileId, cursor, 5));
+            const page = peers.slice(0, 4);
+            cursor = peers.length > 4 ? page.at(-1) : '';
+            for (const peerId of page) {
+              if (!requireCurrent()) break;
+              const scope = { storage: store, profileId, peerId, signal, requireCurrent };
+              try {
+                const list = await receiver.list(scope);
+                if (list.status !== 'ready' || !requireCurrent()) continue;
+                const offset = round % (list.items.length || 1);
+                const ordered = list.items.slice(offset).concat(list.items.slice(0, offset));
+                for (const { token } of ordered.slice(0, 4)) {
+                  if (!requireCurrent()) break;
+                  const offer = await receiver.accept({ ...scope, token });
+                  if (offer.status !== 'ready' || !requireCurrent()) continue;
+                  const operation = { ...scope, offer };
+                  if ((await receiver.lookup(operation)).status === 'inactive' && now() < offer.challengeExpiresAtMs) {
+                    await receiver.confirm(operation);
+                  }
+                }
+              } catch {
+                // An unavailable route must not delay other friends on this page.
+              }
+            }
+            if (!cursor) round = (round + 1) % 1024;
+            return { committed: 0, more: cursor !== '' };
+          },
+        };
+      });
+    }
+
     const actions = messaging?.requestActions;
     if (typeof actions?.listIncomingResolutions !== 'function' || typeof actions.receiveResolution !== 'function') return;
     startRequestReceiver(lease, epoch, 'requestResponseReceiver', scope => {

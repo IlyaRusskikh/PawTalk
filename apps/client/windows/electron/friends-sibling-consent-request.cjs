@@ -2,6 +2,7 @@
 
 const { prepareSiblingConsentRequestFromTransaction, recheckSiblingConsentRequestFromTransaction } =
   require('./friends-accepted-consent.cjs');
+const { trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -11,11 +12,11 @@ const retryable = new Set(['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY']);
 
 class SiblingRequestAuthorityLost extends Error {}
 
-// Explicit, trusted reconciliation of an existing device intent. The retained
-// device requests an offer only. No Signal state, consent confirmation, or
-// delivery entitlement is changed here.
-function createFriendsSiblingConsentRequestWorker({ consent, clock = Date.now }) {
-  if (typeof consent?.withTextRoster !== 'function' || typeof consent.authorize !== 'function' || typeof clock !== 'function') {
+// Reconcile a protected device intent. The opt-in transport lane records
+// revocation provenance before confirming. Signal state is independent.
+function createFriendsSiblingConsentRequestWorker({ consent, clock = Date.now, confirmTransport = false }) {
+  if (typeof consent?.withTextRoster !== 'function' || typeof consent.authorize !== 'function' || typeof clock !== 'function' ||
+      typeof confirmTransport !== 'boolean' || (confirmTransport && consent.trackRevocations !== true)) {
     throw new TypeError('Trusted sibling consent authority is required');
   }
 
@@ -47,10 +48,57 @@ function createFriendsSiblingConsentRequestWorker({ consent, clock = Date.now })
       if (!retained?.mailbox?.supportsSiblingConsent || retained.binding !== binding ||
           !requirePlan() || !retained.requireCurrent()) return unavailable;
 
-      function verify(tx, offer) {
-        return recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs: readTime(), offer });
+      function verify(tx, { offer, expectedDigest } = {}) {
+        return recheckSiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs: readTime(), offer, expectedDigest });
       }
 
+      async function observeTransport(offer) {
+        const { digest, routeExpiresAtMs, challengeExpiresAtMs } = offer;
+        const activeUntil = Math.min(plan.expiresAtMs, routeExpiresAtMs);
+        const current = () => requirePlan() && retained.requireCurrent() && readTime() < activeUntil;
+        if (!current()) return unavailable;
+        const { mailbox } = retained;
+        const job = { localDeviceId: plan.scope.localDeviceId, peerProfileId: peerId,
+          peerDeviceId: plan.job.peerDeviceId, route: plan.scope.route, requestId: operationId };
+        const track = tx => trackFriendsConsentFromTransaction(tx, { localProfileId: profileId, job, digest,
+          routeExpiresAtMs, nowMs: readTime() });
+        const exact = tx => verify(tx, { expectedDigest: digest });
+        const mayConfirm = () => current() && readTime() < challengeExpiresAtMs;
+        const guard = (confirming = false) => ({ signal, async withSend(start) {
+          const check = confirming ? mayConfirm : current;
+          const sent = await retained.withCurrent(() => storage.transaction(async tx => {
+            if (!check() || !await exact(tx) || (confirming && !await track(tx)) || !check()) return false;
+            start();
+            return true;
+          }));
+          if (!sent) throw new SiblingRequestAuthorityLost();
+        } });
+        let status = await mailbox.lookupDirectConsent({ digest }, guard());
+        if (!status.active && mayConfirm()) {
+          const tracked = await retained.withCurrent(() => storage.transaction(async tx =>
+            mayConfirm() && await exact(tx) && await track(tx), () => {
+            if (!mayConfirm()) throw new SiblingRequestAuthorityLost();
+          }));
+          if (!tracked) return unavailable;
+          await mailbox.confirmDirectConsent({ digest }, guard(true));
+          status = await mailbox.lookupDirectConsent({ digest }, guard());
+        }
+        const verified = await retained.withCurrent(() => storage.transaction(async tx =>
+          current() && await exact(tx) && (!status.active || await track(tx)) && current(), () => {
+          if (!current()) throw new SiblingRequestAuthorityLost();
+        }));
+        if (!verified || !current()) return unavailable;
+        if (!status.active) return Object.freeze({ status: mayConfirm() ? 'awaiting-peer' : 'challenge-expired' });
+        const expiresAtMs = Math.min(activeUntil, status.expiresAtMs);
+        if (expiresAtMs <= readTime()) return unavailable;
+        return Object.freeze({ status: 'transport-active', digest, peerDeviceId: job.peerDeviceId,
+          sendRevision: status.sendRevision, receiveRevision: status.receiveRevision, expiresAtMs });
+      }
+
+      if (confirmTransport && plan.job.offer?.routeExpiresAtMs > readTime()) {
+        const observed = await observeTransport(plan.job.offer);
+        if (observed.status !== 'challenge-expired') return observed;
+      }
       const reply = await retained.mailbox.requestSiblingConsent({ anchorDigest: plan.job.anchorDigest,
         attemptId: operationId, siblingDeviceId: plan.job.peerDeviceId, replaceDigest: '' }, { signal,
         async withSend(start) {
@@ -76,13 +124,14 @@ function createFriendsSiblingConsentRequestWorker({ consent, clock = Date.now })
         }
       };
       const current = await retained.withCurrent(() => storage.transaction(async tx =>
-        requirePlan() && retained.requireCurrent() && await verify(tx, offer), checkCommit));
+        requirePlan() && retained.requireCurrent() && await verify(tx, { offer }), checkCommit));
       if (!current) return unavailable;
       checkCommit();
       if (waiting) {
         if (reply.expiresAtMs <= readTime()) return unavailable;
         return Object.freeze({ status: 'pending', expiresAtMs: Math.min(plan.expiresAtMs, reply.expiresAtMs) });
       }
+      if (confirmTransport) return observeTransport(offer);
       return Object.freeze({ status: 'ready', digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
         challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs,
         expiresAtMs: Math.min(plan.expiresAtMs, reply.challengeExpiresAtMs) });

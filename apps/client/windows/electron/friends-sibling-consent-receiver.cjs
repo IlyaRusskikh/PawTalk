@@ -4,6 +4,7 @@ const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { readDirectConsentRoute } = require('./friends-sibling-consent-intent-store.cjs');
+const { trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -48,6 +49,17 @@ const invalidRecovery = () => new Error('Invalid protected sibling consent recov
 const recoveryKey = (input, snapshot) => [input.profileId, snapshot.localDeviceId, input.peerId].join('.');
 const ticketKey = record => record.attemptId + record.ticket;
 
+function readOffer(input) {
+  const { digest, challengeExpiresAtMs, routeExpiresAtMs } = input ?? {};
+  return isId(digest) && isTime(challengeExpiresAtMs) && isTime(routeExpiresAtMs) && routeExpiresAtMs > challengeExpiresAtMs
+    ? Object.freeze({ digest, challengeExpiresAtMs, routeExpiresAtMs }) : null;
+}
+
+function sameOffer(left, right) {
+  return left?.digest === right.digest && left.challengeExpiresAtMs === right.challengeExpiresAtMs &&
+    left.routeExpiresAtMs === right.routeExpiresAtMs;
+}
+
 async function readRecovery(tx, input, snapshot) {
   const raw = await tx.getState(namespace, recoveryKey(input, snapshot));
   if (raw === null) return [];
@@ -58,10 +70,12 @@ async function readRecovery(tx, input, snapshot) {
     const saved = readSnapshot(decoded?.snapshot);
     if (saved.localDeviceId !== snapshot.localDeviceId || !Array.isArray(decoded.items) ||
         !decoded.items.length || decoded.items.length > maxRecoveryItems) throw invalidRecovery();
-    const items = decoded.items.map(({ attemptId, ticket, peerDeviceId, expiresAtMs, authorizedAtMs, recoverUntilMs }) => {
+    const items = decoded.items.map(({ attemptId, ticket, peerDeviceId, expiresAtMs, authorizedAtMs, recoverUntilMs, offer }) => {
+      const ready = offer === undefined ? undefined : readOffer(offer);
       if (![attemptId, ticket, peerDeviceId].every(isId) || ![expiresAtMs, authorizedAtMs, recoverUntilMs].every(isTime) ||
-          authorizedAtMs < saved.friendSinceMs || authorizedAtMs >= expiresAtMs || expiresAtMs > recoverUntilMs) throw invalidRecovery();
-      return { attemptId, ticket, peerDeviceId, expiresAtMs, authorizedAtMs, recoverUntilMs };
+          authorizedAtMs < saved.friendSinceMs || authorizedAtMs >= expiresAtMs || expiresAtMs > recoverUntilMs ||
+          ready === null || (ready && ready.challengeExpiresAtMs <= authorizedAtMs)) throw invalidRecovery();
+      return { attemptId, ticket, peerDeviceId, expiresAtMs, authorizedAtMs, recoverUntilMs, ...(ready && { offer: ready }) };
     });
     canonical = Buffer.from(JSON.stringify({ version: 1, profileId: input.profileId, peerId: input.peerId, snapshot: saved, items }));
     if (!raw.equals(canonical) || items.some((item, index) => index > 0 && ticketKey(items[index - 1]) >= ticketKey(item))) {
@@ -74,6 +88,17 @@ async function readRecovery(tx, input, snapshot) {
     if (Buffer.isBuffer(raw)) raw.fill(0);
     canonical?.fill(0);
   }
+}
+
+function matchesNotice(item, notice, at) {
+  return ticketKey(item) === ticketKey(notice) && item.peerDeviceId === notice.peerDeviceId &&
+    item.authorizedAtMs <= at && at < item.recoverUntilMs;
+}
+
+function readyHint(notice, snapshot, roster, offer) {
+  return Object.freeze({ status: 'ready', ...offer, peerProfileId: notice.peerId, peerDeviceId: notice.peerDeviceId,
+    attemptId: notice.attemptId, expiresAtMs: Math.min(notice.deadline, roster.expiresAtMs, offer.challengeExpiresAtMs),
+    scope: Object.freeze({ localProfileId: notice.profileId, peerProfileId: notice.peerId, ...snapshot }) });
 }
 
 async function saveRecovery(tx, input, snapshot, items) {
@@ -132,9 +157,11 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
     let lease;
     let mailbox;
     try {
-      const initial = await underRoster(expected?.snapshot, (roster, at) => {
-        if (expected && (at >= expected.deadline || !roster.deviceIds.includes(expected.peerDeviceId))) return null;
-        return snapshotOf(roster);
+      const initial = await underRoster(expected?.snapshot, async (roster, at, tx) => {
+        const snapshot = snapshotOf(roster);
+        if (expected && (at >= expected.deadline || !roster.deviceIds.includes(expected.peerDeviceId) ||
+            (expected.verify && !await expected.verify(tx, snapshot, at)))) return null;
+        return snapshot;
       });
       if (!initial || !live()) return unavailable;
       lease = await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage, route: initial.route,
@@ -143,8 +170,9 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
       const checkPeer = (roster, at) => !expected || (at < expected.deadline && roster.deviceIds.includes(expected.peerDeviceId));
       const withSend = async (start, verifyRecorded) => {
         const handedOff = await underRoster(initial, async (roster, at, tx) => {
-          if (!lease.requireCurrent() || !checkPeer(roster, at) || (verifyRecorded && !await verifyRecorded(tx, initial, at)) ||
-              !lease.requireCurrent() || !roster.requireCurrent()) return false;
+          if (!lease.requireCurrent() || !checkPeer(roster, at) || (verifyRecorded && !await verifyRecorded(tx, initial, at))) return false;
+          const currentAt = readTime();
+          if (currentAt === null || !checkPeer(roster, currentAt) || !lease.requireCurrent() || !roster.requireCurrent()) return false;
           start();
           return true;
         });
@@ -215,30 +243,36 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
           const prepared = await inspect(async (snapshot, roster, at, tx) => {
             const items = (await readRecovery(tx, input, snapshot)).filter(item => item.recoverUntilMs > at);
             const previous = items.find(item => ticketKey(item) === ticketKey(notice));
-            if (previous) return previous.peerDeviceId === notice.peerDeviceId && previous.authorizedAtMs <= at;
-            if (notice.authorizedAtMs !== undefined || items.length >= maxRecoveryItems || at >= notice.expiresAtMs) return false;
+            if (previous) {
+              if (!matchesNotice(previous, notice, at)) return unavailable;
+              if (previous.offer) return previous.offer.routeExpiresAtMs > at
+                ? readyHint(notice, snapshot, roster, previous.offer) : unavailable;
+              return true;
+            }
+            if (notice.authorizedAtMs !== undefined || items.length >= maxRecoveryItems || at >= notice.expiresAtMs) return unavailable;
             items.push({ attemptId: notice.attemptId, ticket: notice.ticket, peerDeviceId: notice.peerDeviceId,
               expiresAtMs: notice.expiresAtMs, authorizedAtMs: at, recoverUntilMs: roster.expiresAtMs });
             items.sort((left, right) => ticketKey(left) < ticketKey(right) ? -1 : 1);
             await saveRecovery(tx, input, snapshot, items);
             return true;
           });
-          if (prepared !== true) return unavailable;
+          if (prepared !== true) return prepared ?? unavailable;
           const reply = await mailbox.acceptSiblingConsent({ attemptId: notice.attemptId, ticket: notice.ticket },
             { signal: input.signal, withSend: start => withSend(start, async (tx, snapshot, at) =>
-              (await readRecovery(tx, input, snapshot)).some(item => ticketKey(item) === ticketKey(notice) &&
-                item.peerDeviceId === notice.peerDeviceId && item.authorizedAtMs <= at && at < item.recoverUntilMs)) });
-          return inspect((snapshot, roster, at) => {
+              (await readRecovery(tx, input, snapshot)).some(item => matchesNotice(item, notice, at))) });
+          return inspect(async (snapshot, roster, at, tx) => {
             const latest = Math.min(notice.deadline, roster.expiresAtMs);
             if (reply.state === 'pending' && reply.expiresAtMs > at) {
               return Object.freeze({ status: 'pending', expiresAtMs: Math.min(latest, reply.expiresAtMs) });
             }
+            const offer = readOffer(reply);
             if (reply.state !== 'ready' || reply.peerProfileId !== notice.peerId || reply.peerDeviceId !== notice.peerDeviceId ||
-                reply.challengeExpiresAtMs <= at) return unavailable;
-            return Object.freeze({ status: 'ready', digest: reply.digest, peerProfileId: notice.peerId, peerDeviceId: notice.peerDeviceId,
-              attemptId: notice.attemptId, challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs,
-              expiresAtMs: Math.min(latest, reply.challengeExpiresAtMs),
-              scope: Object.freeze({ localProfileId: notice.profileId, peerProfileId: notice.peerId, ...snapshot }) });
+                !offer || offer.challengeExpiresAtMs <= at) return unavailable;
+            const items = await readRecovery(tx, input, snapshot);
+            const accepted = items.find(item => matchesNotice(item, notice, at));
+            if (!accepted || (accepted.offer && !sameOffer(accepted.offer, offer))) return unavailable;
+            if (!accepted.offer) await saveRecovery(tx, input, snapshot, items.map(item => item === accepted ? { ...item, offer } : item));
+            return readyHint(notice, snapshot, roster, offer);
           });
         });
       if (result.status !== 'retry' && result.status !== 'pending') current.delete(token);
@@ -248,7 +282,52 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
     }
   }
 
-  return Object.freeze({ list, accept, invalidate });
+  async function offerOperation(input, confirming) {
+    if (!validInput(input)) return unavailable;
+    const hint = input.offer;
+    const offer = readOffer(hint);
+    if (!offer || hint.status !== 'ready' || !isId(hint.attemptId) || !isId(hint.peerDeviceId) ||
+        hint.scope?.localProfileId !== input.profileId || hint.scope.peerProfileId !== input.peerId || hint.peerProfileId !== input.peerId) {
+      return unavailable;
+    }
+    let snapshot;
+    try {
+      snapshot = readSnapshot(hint.scope);
+    } catch {
+      return unavailable;
+    }
+    const current = tokens;
+    const verify = async (tx, _snapshot, at) => (await readRecovery(tx, input, snapshot)).some(item =>
+      item.attemptId === hint.attemptId && item.peerDeviceId === hint.peerDeviceId &&
+      item.authorizedAtMs <= at && at < item.recoverUntilMs && sameOffer(item.offer, offer));
+    const expected = { snapshot, peerDeviceId: hint.peerDeviceId, verify,
+      deadline: confirming ? offer.challengeExpiresAtMs : offer.routeExpiresAtMs };
+    return withMailbox(input, 0, () => tokens === current, expected, async ({ mailbox, withSend, inspect }) => {
+      const track = async (tx, authority, at) => {
+        if (!await verify(tx, authority, at)) return false;
+        // Consent may need revocation as soon as this device confirms. Without
+        // an authenticated Signal pin this record grants no direct route use.
+        return trackFriendsConsentFromTransaction(tx, { localProfileId: input.profileId, digest: offer.digest,
+          routeExpiresAtMs: offer.routeExpiresAtMs, nowMs: at, job: { localDeviceId: authority.localDeviceId,
+            peerProfileId: input.peerId, peerDeviceId: hint.peerDeviceId, route: authority.route, requestId: hint.attemptId } });
+      };
+      if (confirming && await inspect((authority, _roster, at, tx) => track(tx, authority, at)) !== true) return unavailable;
+      const method = confirming ? 'confirmDirectConsent' : 'lookupDirectConsent';
+      const reply = await mailbox[method]({ digest: offer.digest }, { signal: input.signal,
+        withSend: start => withSend(start, confirming ? track : verify) });
+      return inspect(async (authority, roster, at, tx) => {
+        if (!await verify(tx, authority, at)) return unavailable;
+        if (confirming) return Object.freeze({ status: 'confirmed', committed: reply.committed });
+        if (!reply.active) return Object.freeze({ status: 'inactive' });
+        const expiresAtMs = Math.min(reply.expiresAtMs, offer.routeExpiresAtMs, roster.expiresAtMs);
+        return expiresAtMs > at ? Object.freeze({ status: 'active', sendRevision: reply.sendRevision,
+          receiveRevision: reply.receiveRevision, expiresAtMs }) : unavailable;
+      });
+    });
+  }
+
+  return Object.freeze({ list, accept, confirm: input => offerOperation(input, true),
+    lookup: input => offerOperation(input, false), invalidate });
 }
 
 module.exports = { createFriendsSiblingConsentReceiver };
