@@ -254,6 +254,8 @@ You can hide a confirmed conversation from the Friends list and open or restore 
 
 A confirmed conversation can hold a local text draft in the shared formatting editor. Changes are saved to the encrypted profile, and clearing the field removes the saved draft. The last saved text returns when the same conversation is reopened. Drafts are scoped to the local profile and the current friendship. In a development run with a trusted messaging provider, the editor can submit text to the encrypted outbox. It reports queueing after storage confirms the write and preserves any newer edits. Packaged clients keep draft mode until a production provider is available.
 
+Personal history uses the same Markdown display as channel messages. Web links require deliberate activation. Merely opening a conversation never fetches linked GIFs or other remote previews.
+
 Search in Paw checks the active profile’s saved incoming messages, including older archive records and former conversations. It can cover a single conversation or the entire local history. Matching is literal and case-insensitive. The app reads bounded pages from the encrypted store and shows excerpts. A page without matches may still have more history to search. The search stays on the device and uses the same protected access as history.
 
 You can remove an individual incoming message from this device’s history, including from the archive. The encrypted inbox retains a digest so duplicate delivery can be recognized after removal. Removed messages are skipped in history and search and omitted from unread counts. The action applies to the local profile on this device.

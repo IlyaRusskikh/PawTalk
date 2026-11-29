@@ -1405,15 +1405,24 @@ async function run() {
   const sendOpen = opens.length;
   await click(peerId);
   const firstMessage = history('c', 'Incoming message with send available');
+  const privateGif = 'https://media.example.invalid/private.gif';
+  const formattedIncoming = history('8', ['**Private bold** and \`literal code\`', privateGif, '<img alt="raw input">'].join(String.fromCharCode(10))).items[0];
   const confirmedOutgoing = { messageId: firstMessage.items[0].messageId, text: 'Previously delivered text', direction:'outgoing',
     deliveryStatus:'device-delivered', sequence:null, sentAtMs: Date.now() - 5000 };
   const pendingOutgoing = { ...confirmedOutgoing, messageId: oldPendingId, text: 'Waiting for a device', deliveryStatus:'queued' };
   (await request(opens, sendOpen, [peerId, null])).resolve({
-    ...firstMessage, items: [pendingOutgoing, confirmedOutgoing, ...firstMessage.items], peerId,
+    ...firstMessage, items: [pendingOutgoing, confirmedOutgoing, ...firstMessage.items, formattedIncoming], peerId,
     draft:c2Original, draftToken:c2DraftToken, sendToken:c2SendToken, deliveryToken,
   });
   await until(() => exactDraft(c2Original) && button('Отправить'), 'Confirmed send capability did not expose the real composer');
   const messages = () => profile().querySelector('.friends-conversations-messages');
+  const formattedRow = [...messages().querySelectorAll('li')].find(row => row.textContent.includes('Private bold'));
+  check(formattedRow?.querySelector('strong')?.textContent === 'Private bold' &&
+    formattedRow.querySelector('code')?.textContent === 'literal code' &&
+    formattedRow.querySelector('a')?.getAttribute('href') === privateGif &&
+    formattedRow.querySelector('a')?.rel.includes('noreferrer') &&
+    !formattedRow.querySelector('img,video') && formattedRow.textContent.includes('<img alt="raw input">'),
+    'Personal history did not reuse formatting safely or tried to load remote media');
   const deliveredButton = messages().querySelector('[aria-label="Доставлено"]');
   check(deliveredButton && messages().textContent.includes(firstMessage.items[0].text) &&
     messages().querySelectorAll('.friends-outgoing-message').length === 2 &&

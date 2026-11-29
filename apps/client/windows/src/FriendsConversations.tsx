@@ -8,6 +8,7 @@ import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDe
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { t } from './i18n';
+import { MessageText } from './MessageText';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
 
@@ -805,7 +806,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.items.length > 0 && <ol className="friends-conversations-messages">
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
               if (item.direction === 'outgoing') return <li key={historyKey(item)} className="friends-outgoing-message">
-                <bdi dir="auto">{item.text}</bdi>
+                <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
                 <div className="friends-outgoing-actions">
                   <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
                     deliveryTrigger.current = button;
@@ -822,7 +823,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={historyKey(item)} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
-                <bdi dir="auto">{item.text}</bdi>
+                <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
                 {setBookmark && view.status === 'ready' && <button type="button"
                   className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}
                   aria-label={t(item.bookmarked ? 'Удалить закладку' : 'Добавить в закладки')}
