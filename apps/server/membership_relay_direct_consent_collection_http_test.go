@@ -13,6 +13,15 @@ import (
 )
 
 func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, false)
+}
+
+func TestRelayDirectConsentSiblingPreKeyClaimSignedTLS(t *testing.T) {
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, true)
+}
+
+func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	publisher, anchor, host, fixture := newDirectConsentSessionTestFixture(t)
@@ -23,6 +32,21 @@ func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 	}
 	sibling := original.Device
 	sibling.DeviceID = fixture.sibling
+	siblingScopes := relayDirectConsentSessionScopes
+	if claimPreKey {
+		siblingScopes |= relayRequestReceive
+		authorizer := publisher.gate.runtime.authorize
+		publisher.gate.runtime.authorize = func(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+			claim relaySessionClaim, required relayRequestScope, now time.Time,
+		) (relaySessionAuthority, error) {
+			if claim.ProfileID == sibling.ProfileID && claim.DeviceID == sibling.DeviceID {
+				result, err := authorizer(ctx, tx, scope, claim, required&^relayRequestReceive, now)
+				result.Allowed |= required & relayRequestReceive
+				return result, err
+			}
+			return authorizer(ctx, tx, scope, claim, required, now)
+		}
+	}
 	anchorOffer := testDirectConsentOffer(t, publisher, anchor)
 	changeTestDirectConsentOffer(t, publisher, fixture, anchorOffer, strings.Repeat("a", 63)+"2")
 	for index, actor := range []relayDirectRoutePairParticipant{retained, original} {
@@ -36,6 +60,10 @@ func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 	dialDisabled := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	policy := *mailbox.directConsent
 	policy.sibling = &relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 5 * time.Second}
+	if claimPreKey {
+		policy.consentPreKey = true
+		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 2, maxPerDevice: 2}
+	}
 	mailbox.directConsent = &policy
 	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	open := func(dial func(context.Context) *relayAttachmentHTTPTestPeer, device relayDirectRoutePairDevice,
@@ -49,10 +77,17 @@ func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 		if headers.Get("PawTalk-Sibling-Consent") != capability {
 			t.Fatal("unexpected sibling-consent capability")
 		}
+		wantPreKeyCapability := ""
+		if claimPreKey && capability != "" {
+			wantPreKeyCapability = "1"
+		}
+		if headers.Get("PawTalk-Consent-PreKey") != wantPreKeyCapability {
+			t.Fatal("unexpected consent-prekey capability")
+		}
 		return peer
 	}
 	retainedPeer := open(dial, retained.Device, relayDirectConsentSessionScopes, "1")
-	siblingPeer := open(dial, sibling, relayDirectConsentSessionScopes, "1")
+	siblingPeer := open(dial, sibling, siblingScopes, "1")
 	originalPeer := open(dial, original.Device, relayDirectConsentSessionScopes, "1")
 	disabledPeer := open(dialDisabled, retained.Device, relayDirectConsentSessionScopes, "")
 	send := func(peer *relayAttachmentHTTPTestPeer, packet map[string]any, code int, response any) {
@@ -158,6 +193,10 @@ func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 	if status.Active {
 		t.Fatal("collection alone activated an ordinary route")
 	}
+	if claimPreKey {
+		send(retainedPeer, map[string]any{"op": "claimConsentPreKey", "digest": ready.Digest,
+			"attemptId": strings.Repeat("c", 64)}, http.StatusForbidden, nil)
+	}
 	confirm := map[string]any{"op": "confirmDirectConsent", "digest": ready.Digest}
 	var done struct{ Committed bool }
 	send(retainedPeer, confirm, http.StatusOK, &done)
@@ -168,5 +207,9 @@ func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 	send(siblingPeer, digest, http.StatusOK, &status)
 	if !done.Committed || !status.Active || status.SendRevision != 1 || status.ReceiveRevision != 1 {
 		t.Fatal("both exact confirmations did not activate the new route")
+	}
+	if claimPreKey {
+		exerciseRelaySiblingPreKeyClaim(t, ctx, fixture, host, retainedPeer, siblingPeer, originalPeer,
+			sibling, original.RosterHead, ready.Digest, anchorOffer.Digest)
 	}
 }

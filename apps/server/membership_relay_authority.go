@@ -164,6 +164,20 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.ConsentSignalPreKeyClaimTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"consent-claimed-signal-prekeys", `
+			SELECT json_array(consent_digest,attempt_id,requester_id,requester_device_id,requester_grant_id,
+				requester_roster_head,recipient_id,recipient_device_id,ec_prekey_id)
+			FROM main.relay_consent_signal_prekey_claims WHERE relay_id=? AND generation_id=?
+			ORDER BY consent_digest`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendRequestAddressTable)
 	if err != nil {
 		return "", err

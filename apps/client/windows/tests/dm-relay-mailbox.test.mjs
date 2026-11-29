@@ -92,7 +92,7 @@ function fixtureCertificate() {
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
-  verifyFinish, siblingConsentHeader, consentIdentityHeader) {
+  verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
@@ -157,6 +157,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
+            ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
           });
           break;
         default:
@@ -4241,4 +4242,27 @@ test('consent Signal identity requests transmit only the digest and require the 
     await assert.rejects(connection.fetchConsentSignalIdentity(input, guard), denied);
     connection.close();
   }
+});
+
+test('consent prekey claim keeps an empty pool inert and checks the authenticated target', async t => {
+  const input = { digest: hexId('a'), attemptId: hexId('b'), peerProfileId: hexId('c'), peerDeviceId: hexId('d'),
+    peerRosterHead: hexId('e') };
+  const proof = { ...ordinaryPreKeyProof(), profileId: input.peerProfileId, deviceId: input.peerDeviceId,
+    rosterHead: input.peerRosterHead };
+  const guard = { withSend: start => start() };
+  let publication = null;
+  const relay = await fixture(t, (request, response, reply) => {
+    assert.deepEqual(request, { op: 'claimConsentPreKey', digest: input.digest, attemptId: input.attemptId });
+    reply(response, 200, { proof: publication });
+    return true;
+  }, undefined, {}, true, false, undefined, undefined, undefined, undefined, '1', undefined, undefined, undefined, '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsConsentPreKey, true);
+  await assert.rejects(mailbox.claimConsentSignalPreKey(input), invalid);
+  assert.equal(await mailbox.claimConsentSignalPreKey(input, guard), null);
+  publication = proof;
+  assert.deepEqual(await mailbox.claimConsentSignalPreKey(input, guard), proof);
+  publication = { ...proof, deviceId: hexId('f') };
+  await assert.rejects(mailbox.claimConsentSignalPreKey(input, guard), protocol);
+  mailbox.close();
 });

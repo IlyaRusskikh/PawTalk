@@ -207,7 +207,9 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     }
 
     if (!current()) return null;
-    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent };
+    const peerDevice = Object.freeze({ peerProfileId, deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey,
+      rosterHead: peerRoster.rosterHead, expiresAtMs: peerRoster.expiresAtMs });
+    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent, peerDevice };
     // An offline stage receives only the guarded local authority. The
     // authenticated positive Relay observation belongs to its caller.
     if (localOnly) return withCurrent(() => Object.freeze(scoped));

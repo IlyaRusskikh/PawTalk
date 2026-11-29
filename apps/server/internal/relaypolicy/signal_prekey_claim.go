@@ -96,7 +96,9 @@ func ClaimSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, n
 	case !errors.Is(err, sql.ErrNoRows):
 		return ClaimedSignalPreKey{}, err
 	}
-	publication, err = selectUnclaimedSignalPreKey(ctx, tx, scope, nowMS, code, claim)
+	publication, err = selectUnclaimedSignalPreKey(ctx, tx, scope, nowMS, SignalPreKeyPublication{
+		ProfileID: claim.RecipientID, DeviceID: claim.RecipientDeviceID, RosterHead: claim.RecipientRosterHead, GrantID: code.GrantID,
+	}, code.CodeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, nil
 	}
@@ -150,10 +152,20 @@ func checkSignalPreKeyClaimAttempt(ctx context.Context, tx *sql.Tx, scope Friend
 }
 
 func selectUnclaimedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
-	code liveFriendCode, claim SignalPreKeyClaim) (SignalPreKeyPublication, error) {
-	row := SignalPreKeyPublication{ProfileID: claim.RecipientID, DeviceID: claim.RecipientDeviceID,
-		RosterHead: claim.RecipientRosterHead, GrantID: code.GrantID}
-	err := tx.QueryRowContext(ctx, `
+	row SignalPreKeyPublication, codeID string) (SignalPreKeyPublication, error) {
+	consent, err := consentSignalPreKeyClaimTablePresent(ctx, tx)
+	if err != nil {
+		return row, err
+	}
+	var consentExclusion string
+	if consent {
+		consentExclusion = ` AND NOT EXISTS (
+			SELECT 1 FROM main.relay_consent_signal_prekey_claims c
+			WHERE c.relay_id=p.relay_id AND c.generation_id=p.generation_id AND c.recipient_id=p.profile_id
+			  AND c.recipient_device_id=p.device_id AND c.ec_prekey_id=p.ec_prekey_id
+		)`
+	}
+	err = tx.QueryRowContext(ctx, `
 		SELECT p.ec_prekey_id, p.pq_prekey_id, p.expires_at_ms, p.proof
 		FROM main.relay_signal_prekey_publications p
 		WHERE p.relay_id=? AND p.generation_id=? AND p.profile_id=? AND p.device_id=?
@@ -163,15 +175,15 @@ func selectUnclaimedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCo
 			WHERE c.relay_id=p.relay_id AND c.generation_id=p.generation_id AND c.recipient_id=p.profile_id
 			  AND c.recipient_device_id=p.device_id AND c.ec_prekey_id=p.ec_prekey_id
 		  )
-		  AND NOT EXISTS (
+		  AND (?='' OR NOT EXISTS (
 			SELECT 1 FROM main.relay_signal_prekey_claims c
 			WHERE c.relay_id=? AND c.generation_id=? AND c.code_id=?
 			LIMIT 1 OFFSET ?
-		  )
+		  ))`+consentExclusion+`
 		ORDER BY p.ec_prekey_id
 		LIMIT 1`,
-		scope.RelayID, scope.GenerationID, claim.RecipientID, claim.RecipientDeviceID, claim.RecipientRosterHead,
-		code.GrantID, nowMS, scope.RelayID, scope.GenerationID, code.CodeID, maxSignalPreKeyClaimsPerCode-1).Scan(
+		scope.RelayID, scope.GenerationID, row.ProfileID, row.DeviceID, row.RosterHead,
+		row.GrantID, nowMS, codeID, scope.RelayID, scope.GenerationID, codeID, maxSignalPreKeyClaimsPerCode-1).Scan(
 		&row.ECPreKeyID, &row.PQPreKeyID, &row.ExpiresAtMS, &row.Proof)
 	return row, err
 }

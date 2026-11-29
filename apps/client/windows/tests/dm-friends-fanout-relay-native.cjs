@@ -12,6 +12,7 @@ const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('../electron/friends-sibling-consent-request.cjs');
 const { createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
+const { createFriendsSiblingSignalClaim } = require('../electron/friends-sibling-signal-claim.cjs');
 const { acceptedConsentBinding, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
   queueFriendsConsentRevocationsFromTransaction, trackFriendsConsentFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
@@ -21,6 +22,8 @@ const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { signFriendsSignalIdentityProof, verifyFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
+const { prepareFriendsSignalPreKey, markFriendsSignalPreKeyPublished } = require('../electron/friends-signal-prekey-pool.cjs');
+const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
 
 const newId = () => randomBytes(32).toString('hex');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -48,7 +51,7 @@ async function fixturePin(api, party, peer, proof, clock) {
 // Establish each real native Signal session through an ordinary signed EC/PQ
 // bundle and reverse ciphertext. Only transport of these two bootstrap packets
 // is in-process. The DM packets and device receipts below traverse the Relay.
-async function exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock }) {
+async function prepareFixtureBundle({ api, recipient, clock }) {
   const identity = await recipient.storage.transaction(tx => readFriendsSignalIdentity(api, tx, recipient.local));
   assert.ok(identity?.privateKey);
   const { privateKey, registrationId } = identity;
@@ -65,18 +68,27 @@ async function exchangeFixturePreKeys({ api, sender, recipient, senderPin, recip
   const bundle = api.PreKeyBundle.new(registrationId, 1, 21, oneTime.getPublicKey(), 22, signedPublicKey,
     signedSignature, privateKey.getPublicKey(), 23, pqPublicKey, pqSignature);
   await recipient.storage.transaction(tx => provisionDMSignalPreKeys(tx, recipient.local, preKeys));
+  return bundle;
+}
 
+async function exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock, withClaim }) {
+  const bundle = withClaim ? null : await prepareFixtureBundle({ api, recipient, clock });
   const bind = (party, peer, pin) => createDMSignalBinding({ api, local: party.local,
     peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(pin, 'base64url')) } });
   const outgoing = bind(sender, recipient, recipientPin);
   const incoming = bind(recipient, sender, senderPin);
   const address = addressOf(sender, recipient);
   const forward = Buffer.from('Native fixture authenticated prekey bootstrap');
-  const packet = await sender.storage.transaction(async tx => {
+  const prepare = async (tx, bundle) => {
     const crypto = outgoing(tx);
     await crypto.prepareSession(bundle);
-    return crypto.encryptMessage(address, forward);
-  });
+    const ciphertext = await crypto.encryptMessage(address, forward);
+    await tx.putState('fixture-signal-bootstrap', address.envelopeId, ciphertext);
+    return ciphertext;
+  };
+  const packet = withClaim
+    ? await withClaim((tx, { bundle }) => prepare(tx, bundle))
+    : await sender.storage.transaction(async tx => prepare(tx, bundle));
   assert.equal(packet[0], api.CiphertextMessageType.PreKey);
   assert.deepEqual(await recipient.storage.transaction(tx => incoming(tx).decryptMessage(address, packet)), forward);
 
@@ -344,6 +356,29 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     return outgoing;
   }
 
+  async function publishSiblingPreKey(recipient) {
+    const fieldsInput = { api, storage: recipient.storage, ...recipient.local, route,
+      authorityId: recipient.expected.rosterHead, rosterHead: recipient.expected.rosterHead,
+      expiresAtMs: clock() + 30_000, nowMs: clock(), requireCurrent };
+    const prepared = await prepareFriendsSignalPreKey(fieldsInput);
+    assert.ok(prepared?.fields);
+    const raw = Buffer.from(fixture.sibling.deviceKey, 'base64');
+    let mailbox;
+    try {
+      mailbox = await openRelayMailbox({ origin: route.origin, expected: { ...recipient.expected, scopes: 2 }, signal, openTLS,
+        signChallenge: challenge => recipient.devices.signRelayChallenge({ ...challenge, clock }) });
+      const devicePrivateKey = createPrivateKey({ key: raw, type: 'pkcs8', format: 'der' });
+      const proof = signFriendsSignalPreKeyProof({ devicePrivateKey, ...prepared.fields });
+      await mailbox.publishSignalPreKey(proof);
+      assert.equal(await markFriendsSignalPreKeyPublished({ ...fieldsInput, fields: prepared.fields }), true);
+    } catch (cause) {
+      throw new Error(mailbox ? 'Native sibling prekey publication failed' : 'Native sibling prekey publisher could not connect', { cause });
+    } finally {
+      raw.fill(0);
+      mailbox?.close();
+    }
+  }
+
   let messageId;
   try {
     for (const [index, party] of parties.entries()) {
@@ -376,8 +411,19 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal((await observe(recipient, sender, fixture.senderAuthority.roster)).decision, 'accepted');
       const senderPin = await fixturePin(api, recipient, sender, proofByParty.get(sender), clock);
       const recipientPin = await fixturePin(api, sender, recipient, proofByParty.get(recipient), clock);
-      if (collect) authorization = await collectSiblingConsent(recipient);
-      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock });
+      let withClaim;
+      if (collect) {
+        authorization = await collectSiblingConsent(recipient);
+        const consent = createFriendsNativeConsentProvider({ credentials: sender.credentials, friendsIdentity: sender.identity,
+          now: clock, openTLS, trackRevocations: true });
+        const claim = createFriendsSiblingSignalClaim({ api, consent, clock });
+        const input = { storage: sender.storage, profileId: sender.local.profileId, peerId: recipient.local.profileId,
+          operationId: authorization.requestId, signal, requireCurrent };
+        assert.deepEqual(await claim(input, () => assert.fail('an empty pool must keep waiting')), { status: 'waiting-for-prekeys' });
+        await publishSiblingPreKey(recipient);
+        withClaim = write => claim(input, write);
+      }
+      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock, withClaim });
       const otherMailbox = setupMailboxes[index === 0 ? 2 : 1];
       await assert.rejects(() => lookupFixtureConsent(otherMailbox, authorization.digest, signal), { code: 'DM_RELAY_MAILBOX_DENIED' });
       snapshots.get(sender).push(await seedConsent({ party: sender, peer: recipient, peerPin: recipientPin,

@@ -75,16 +75,8 @@ func (mailbox relayDeviceMailbox) claimSignalPreKey(ctx context.Context, binding
 		}
 		proof = nil
 		if claim.Publication.Proof != "" {
-			published, err := readRelaySignalPreKeyProof([]byte(claim.Publication.Proof))
+			published, err := readClaimedRelaySignalPreKey(scope, roster, claim.Publication, started)
 			if err != nil {
-				return err
-			}
-			if published.RelayID != scope.RelayID || published.GenerationID != scope.GenerationID ||
-				published.DeviceID != input.RecipientDeviceID || published.ECPreKeyID != claim.Publication.ECPreKeyID ||
-				published.PQPreKeyID != claim.Publication.PQPreKeyID || published.ExpiresAtMS != claim.Publication.ExpiresAtMS {
-				return errRelaySessionDenied
-			}
-			if err := verifyRelaySignalPreKey(published, roster, started); err != nil {
 				return err
 			}
 			proof = &published
@@ -112,4 +104,23 @@ func (mailbox relayDeviceMailbox) claimSignalPreKey(ctx context.Context, binding
 		return err
 	}
 	return handoff.Err()
+}
+
+func readClaimedRelaySignalPreKey(scope relaypolicy.FriendCodeScope, roster storedRelayRoster,
+	publication relaypolicy.SignalPreKeyPublication, now time.Time,
+) (relaySignalPreKeyProof, error) {
+	proof, err := readRelaySignalPreKeyProof([]byte(publication.Proof))
+	if err != nil {
+		return relaySignalPreKeyProof{}, err
+	}
+	if proof.RelayID != scope.RelayID || proof.GenerationID != scope.GenerationID ||
+		proof.ProfileID != publication.ProfileID || proof.DeviceID != publication.DeviceID ||
+		proof.ECPreKeyID != publication.ECPreKeyID || proof.PQPreKeyID != publication.PQPreKeyID ||
+		proof.ExpiresAtMS != publication.ExpiresAtMS {
+		return relaySignalPreKeyProof{}, errRelaySessionDenied
+	}
+	if err := verifyRelaySignalPreKey(proof, roster, now); err != nil {
+		return relaySignalPreKeyProof{}, err
+	}
+	return proof, nil
 }

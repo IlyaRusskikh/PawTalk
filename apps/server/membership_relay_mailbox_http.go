@@ -183,6 +183,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"cursor"}
 	case "claimPreKey":
 		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode"}
+	case "claimConsentPreKey":
+		expected = []string{"digest", "attemptId"}
 	case "publishPreKey":
 		expected = []string{"proof"}
 	case "publishIdentity":
@@ -340,6 +342,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
 		}
+		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
+			w.Header().Set("PawTalk-Consent-PreKey", "1")
+		}
 		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Sibling-Consent", "1")
 		}
@@ -447,6 +452,15 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "getConsentSignalIdentity" {
 		return mailbox.consentSignalIdentityHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	if request.op == "claimConsentPreKey" {
+		return mailbox.claimConsentPreKey(ctx, request, binding, credential, func(handoff context.Context, proof *relaySignalPreKeyProof) error {
+			return relayMailboxHandoff(handoff, controller, func() error {
+				return reply(struct {
+					Proof *relaySignalPreKeyProof `json:"proof"`
+				}{proof})
+			})
+		})
 	}
 	if request.op == "issueDirectConsent" {
 		return mailbox.issueDirectConsentHTTP(ctx, controller, request, binding, credential, reply)

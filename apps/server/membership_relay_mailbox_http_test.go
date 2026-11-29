@@ -182,6 +182,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		senderScopes |= relayDirectConsentSessionScopes
 		recipientScopes |= relayDirectConsentSessionScopes
 	}
+	if fanoutCollectSibling {
+		recipientScopes |= relayRequestReceive
+	}
 	rosterAuthority := relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,
 		askedScope relaypolicy.FriendCodeScope, claim relaySessionClaim, _ relayRequestScope, at time.Time) (relayRosterSessionWindow, error) {
 		window := relayRosterSessionWindow{Scope: askedScope, Head: claim.RosterHead, ExpiresMS: at.Add(2 * time.Minute).UnixMilli()}
