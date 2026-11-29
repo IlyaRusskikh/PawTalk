@@ -250,6 +250,19 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaySiblingConsentCollectionTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"sibling-consent-collections", `
+			SELECT json_array(attempt_id,target_profile,target_device,expires_at_ms,body)
+			FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?
+			ORDER BY attempt_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

@@ -28,6 +28,10 @@ func TestRelayFriendsFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsFanoutCollectorElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-collect")
+}
+
 type relayFanoutRoster struct {
 	signer testMemberSigner
 	proof  relayRosterProof
@@ -97,6 +101,7 @@ func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDi
 
 func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron string, fixture *relaySessionTestFixture,
 	mailbox relayDeviceMailbox, broker relaySignalQualificationBroker, sender, recipient relayFanoutRoster, sibling ed25519.PrivateKey,
+	collectSibling bool,
 ) {
 	t.Helper()
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
@@ -105,7 +110,9 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	siblingDevice := recipient.participant(t, sibling)
 	consents := []relayFanoutConsent{
 		seedRelayFanoutConsent(t, ctx, publisher, sending, receiving, 0),
-		seedRelayFanoutConsent(t, ctx, publisher, sending, siblingDevice, 1),
+	}
+	if !collectSibling {
+		consents = append(consents, seedRelayFanoutConsent(t, ctx, publisher, sending, siblingDevice, 1))
 	}
 	observed := &relayFirstContactLostReply{next: newRelayMailboxHTTPHandler(mailbox, 8), bilateralConsent: true, historyDirect: true}
 	certificate, _, err := roomCertificate(nil)
@@ -147,7 +154,7 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	defer clear(receiverDTO.DeviceKey)
 	defer clear(siblingDTO.DeviceKey)
 	input := map[string]any{
-		"historyFanout": true, "origin": server.URL, "fanoutConsents": consents,
+		"historyFanout": true, "fanoutCollectSibling": collectSibling, "origin": server.URL, "fanoutConsents": consents,
 		"certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"sender":  senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
 		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": peerAuthority,
@@ -163,6 +170,36 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	var result relayFanoutNativeResult
 	runRelayFanoutElectron(t, ctx, electron, input, &result)
 	verifyRelayFanoutNativeResult(t, ctx, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
+	if collectSibling {
+		verifyRelayFanoutCollectedConsent(t, ctx, fixture, siblingDevice.Device, observed, consents[0].Digest)
+	}
+}
+
+func verifyRelayFanoutCollectedConsent(t *testing.T, ctx context.Context, fixture *relaySessionTestFixture,
+	sibling relayDirectRoutePairDevice, observed *relayFirstContactLostReply, anchorDigest string,
+) {
+	t.Helper()
+	observed.mu.Lock()
+	replies := append([]bool(nil), observed.consentReplies...)
+	digest := observed.confirmedDigest
+	observed.mu.Unlock()
+	if len(replies) < 2 || replies[0] || !replies[len(replies)-1] || !validHexID(digest, 64) || digest == anchorDigest {
+		t.Fatalf("signed sibling collection did not require two confirmations on its own offer: %v", replies)
+	}
+	var collected, offers, directions int
+	if err := fixture.store.db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?
+		 AND target_profile=? AND target_device=? AND json_extract(body,'$.OfferDigest')=?),
+		(SELECT count(*) FROM main.relay_direct_consent_offers WHERE relay_id=? AND generation_id=?
+		 AND request_id LIKE 'sibling:%' AND terms_digest=?),
+		(SELECT count(*) FROM main.relay_direct_route_permissions WHERE relay_id=? AND generation_id=?
+		 AND revoked=0 AND revision=1 AND (sender_device_id=? OR recipient_device_id=?))`,
+		fixture.scope.RelayID, fixture.scope.GenerationID, sibling.ProfileID, sibling.DeviceID, digest,
+		fixture.scope.RelayID, fixture.scope.GenerationID, digest,
+		fixture.scope.RelayID, fixture.scope.GenerationID, sibling.DeviceID, sibling.DeviceID).Scan(&collected, &offers, &directions); err != nil ||
+		collected != 1 || offers != 1 || directions != 2 {
+		t.Fatalf("unexpected collected sibling authority: collection=%d offer=%d directions=%d, %v", collected, offers, directions, err)
+	}
 }
 
 type relayFanoutNativeReceipt struct {

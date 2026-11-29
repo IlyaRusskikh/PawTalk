@@ -45,11 +45,12 @@ async function readSiblingJobs(tx, scopeKey) {
     if (siblingKey(scopeKey) !== siblingKey(scope) || !isTime(createdAtMs) || !isTime(expiresAtMs) ||
         createdAtMs < scope.friendSinceMs || createdAtMs >= expiresAtMs ||
         !Array.isArray(jobs) || !jobs.length || jobs.length > scope.deviceIds.length) throw invalid();
-    const parsed = jobs.map(({ peerDeviceId, operationId }, index) => {
-      if (!isId(operationId) || !scope.deviceIds.includes(peerDeviceId) || (index > 0 && peerDeviceId <= jobs[index - 1].peerDeviceId)) {
+    const parsed = jobs.map(({ peerDeviceId, operationId, anchorDigest }, index) => {
+      if (!isId(operationId) || (anchorDigest !== undefined && !isId(anchorDigest)) || !scope.deviceIds.includes(peerDeviceId) ||
+          (index > 0 && peerDeviceId <= jobs[index - 1].peerDeviceId)) {
         throw invalid();
       }
-      return Object.freeze({ peerDeviceId, operationId });
+      return Object.freeze({ peerDeviceId, operationId, ...(anchorDigest !== undefined && { anchorDigest }) });
     });
     if (new Set(parsed.map(job => job.operationId)).size !== parsed.length) throw invalid();
     const record = { version: 1, kind: siblingKind, scope, createdAtMs, expiresAtMs, jobs: parsed };

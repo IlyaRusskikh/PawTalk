@@ -14,6 +14,7 @@ import (
 type relayDirectConsentHTTPPolicy struct {
 	limits    relayDirectConsentLimits
 	maxOffers int
+	sibling   *relaySiblingConsentHTTPPolicy
 	// Resolve only previously issued terms for this actor using the supplied
 	// writer snapshot. The lookup must be bounded and side-effect-free.
 	issued func(context.Context, *sql.Tx, relayDirectRoutePairParticipant, string) (relayDirectConsentTerms, bool)

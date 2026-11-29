@@ -39,28 +39,12 @@ func (mailbox relayDeviceMailbox) prepareSiblingConsentOffer(ctx context.Context
 		if err != nil {
 			return errRelayDirectRouteDenied
 		}
-		anchor, err := loadRelayDirectConsentOfferByDigest(ctx, tx, gate.authority.scope, anchorDigest)
-		if err != nil || !validHexID(anchor.Key.RequestID, 64) {
-			return errRelayDirectRouteDenied
-		}
-		first, second := anchor.Terms.route.First, anchor.Terms.route.Second
-		if retained == second {
-			first, second = second, first
-		}
-		if retained != first || sibling.Device.ProfileID != second.Device.ProfileID ||
-			sibling.Device.DeviceID == second.Device.DeviceID || sibling.RosterHead != second.RosterHead {
-			return errRelayDirectRouteDenied
-		}
-		canonical, err := anchor.Terms.digest(policy.limits.policy)
-		if err != nil || canonical != anchorDigest {
-			return errRelayDirectRouteDenied
-		}
-		status, err := mailbox.readDirectConsentStatus(ctx, tx, now, anchor.Terms, anchorDigest, retained)
-		if err != nil || !status.Active {
+		opposite, anchorExpires, err := mailbox.verifySiblingConsentAnchor(ctx, tx, now, anchorDigest, retained, sibling.Device.DeviceID)
+		if err != nil || sibling.Device.ProfileID != opposite.Device.ProfileID || sibling.RosterHead != opposite.RosterHead {
 			return errRelayDirectRouteDenied
 		}
 		returned, err := mailbox.storeFirstSiblingConsent(ctx, tx, now, publisher, attempt, anchorDigest, replacesDigest,
-			time.UnixMilli(status.ExpiresAtMS), retained, sibling, window)
+			anchorExpires, retained, sibling, window)
 		if err == nil || errors.Is(err, errRelayDirectConsentUnchanged) {
 			issued = returned
 		}
@@ -73,6 +57,42 @@ func (mailbox relayDeviceMailbox) prepareSiblingConsentOffer(ctx context.Context
 		return relayDirectConsentOffer{}, err
 	}
 	return issued, nil
+}
+
+func (mailbox relayDeviceMailbox) verifySiblingConsentAnchor(ctx context.Context, tx *sql.Tx, now time.Time,
+	anchorDigest string, retained relayDirectRoutePairParticipant, siblingID string,
+) (relayDirectRoutePairParticipant, time.Time, error) {
+	denied := relayDirectRoutePairParticipant{}
+	scope := mailbox.gate.authority.scope
+	anchor, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, anchorDigest)
+	if err != nil || !validHexID(anchor.Key.RequestID, 64) {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	first, opposite := anchor.Terms.route.First, anchor.Terms.route.Second
+	if retained == opposite {
+		first, opposite = opposite, first
+	}
+	if retained != first || siblingID == opposite.Device.DeviceID {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	canonical, err := anchor.Terms.digest(mailbox.directConsent.limits.policy)
+	if err != nil || canonical != anchorDigest {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	status, err := mailbox.readDirectConsentStatus(ctx, tx, now, anchor.Terms, anchorDigest, retained)
+	if err != nil || !status.Active {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	roster, err := loadRelayRoster(ctx, tx, scope, opposite.Device.ProfileID)
+	if err != nil || roster.quarantined || roster.head != opposite.RosterHead {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	for _, device := range roster.proof.Record.Devices {
+		if device.DeviceID == siblingID {
+			return opposite, time.UnixMilli(status.ExpiresAtMS), nil
+		}
+	}
+	return denied, time.Time{}, errRelayDirectRouteDenied
 }
 
 func (mailbox relayDeviceMailbox) storeFirstSiblingConsent(ctx context.Context, tx *sql.Tx, now time.Time,

@@ -91,7 +91,8 @@ function fixtureCertificate() {
 }
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
-  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader, verifyFinish) {
+  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
+  verifyFinish, siblingConsentHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
@@ -154,6 +155,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
+            ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
           });
           break;
         default:
@@ -4144,4 +4146,69 @@ test('first-contact acknowledgement requires receive scope and an exact successf
   });
   await assert.rejects(client.mailbox.acknowledgeFriendRequest(ack),
     error => error.code === 'DM_RELAY_MAILBOX_PROTOCOL' && !error.message.includes('untrusted'));
+});
+
+test('sibling mailbox requires separately guarded request, discovery and acceptance without confirming consent', async t => {
+  const attemptId = hexId('a');
+  const expiresAtMs = 1_800_000_001_000;
+  const target = hexId('f');
+  const request = { anchorDigest: hexId('b'), attemptId, siblingDeviceId: target, replaceDigest: '' };
+  const notice = { attemptId, ticket: hexId('c'), peerProfileId: hexId('e'), peerDeviceId: target, expiresAtMs };
+  const ready = { state: 'ready', digest: hexId('d'), peerProfileId: notice.peerProfileId, peerDeviceId: target,
+    challengeExpiresAtMs: expiresAtMs, routeExpiresAtMs: expiresAtMs + 1000 };
+  const guard = { withSend: start => start() };
+  let prepared = false;
+  const relay = await fixture(t, (input, response, reply) => {
+    switch (input.op) {
+      case 'requestSiblingConsent':
+        assert.deepEqual(input, { op: 'requestSiblingConsent', ...request });
+        reply(response, 200, prepared ? ready : { state: 'pending', expiresAtMs });
+        return true;
+      case 'listSiblingConsentRequests':
+        assert.deepEqual(input, { op: 'listSiblingConsentRequests' });
+        reply(response, 200, { items: [notice] });
+        return true;
+      case 'acceptSiblingConsent':
+        assert.deepEqual(input, { op: 'acceptSiblingConsent', attemptId, ticket: notice.ticket });
+        prepared = true;
+        reply(response, 200, ready);
+        return true;
+      default:
+        assert.fail('unexpected sibling consent operation');
+    }
+  }, undefined, {}, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsSiblingConsent, true);
+  await assert.rejects(mailbox.requestSiblingConsent(request), invalid);
+  await assert.rejects(mailbox.listSiblingConsentRequests(), invalid);
+  await assert.rejects(mailbox.acceptSiblingConsent({ attemptId }, guard), invalid);
+  await assert.rejects(mailbox.requestSiblingConsent(request, { withSend() { throw Object.assign(new Error('revoked'), denied); } }), denied);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  assert.deepEqual(await mailbox.requestSiblingConsent(request, guard), { state: 'pending', expiresAtMs });
+  assert.deepEqual(await mailbox.listSiblingConsentRequests(guard), { items: [notice] });
+  assert.deepEqual(await mailbox.acceptSiblingConsent({ attemptId, ticket: notice.ticket }, guard), ready);
+  assert.deepEqual(await mailbox.requestSiblingConsent(request, guard), ready);
+  mailbox.close();
+});
+
+test('sibling mailbox refuses missing or duplicate capability and mismatched ready target', async t => {
+  const input = { anchorDigest: hexId('a'), attemptId: hexId('b'), siblingDeviceId: hexId('c'), replaceDigest: '' };
+  const guard = { withSend: start => start() };
+  for (const consent of [undefined, ['1', '1']]) {
+    const relay = await fixture(t, () => assert.fail('legacy Relay received a sibling operation'), undefined, {}, true, false,
+      undefined, undefined, undefined, undefined, '1', '1', undefined, consent);
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsSiblingConsent, false);
+    await assert.rejects(mailbox.requestSiblingConsent(input, guard), denied);
+    await assert.rejects(mailbox.listSiblingConsentRequests(guard), denied);
+    mailbox.close();
+  }
+  const relay = await fixture(t, (_input, response, reply) => {
+    reply(response, 200, { state: 'ready', digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'),
+      challengeExpiresAtMs: 1_800_000_001_000, routeExpiresAtMs: 1_800_000_002_000 });
+    return true;
+  }, undefined, {}, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1');
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.requestSiblingConsent(input, guard), protocol);
+  await assert.rejects(mailbox.requestSiblingConsent(input, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
 });

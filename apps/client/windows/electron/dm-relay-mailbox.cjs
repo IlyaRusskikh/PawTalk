@@ -578,6 +578,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendResolution = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentIssue = false;
+  let supportsSiblingConsent = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -624,6 +625,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentIssue = response.headersDistinct['pawtalk-direct-consent-issue'];
             supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
+            const siblingConsent = response.headersDistinct['pawtalk-sibling-consent'];
+            supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -848,12 +851,49 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return serial(() => payload, parse, maxControlBytes, beforeSend, operationSignal, withSend);
   }
 
+  function siblingConsentControl(op, input, guard, parse) {
+    if (!supportsSiblingConsent || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+    const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+    if (!withSend) throw mailboxError('INVALID');
+    return serial(() => ({ op, ...input }), parse, maxControlBytes, beforeSend, operationSignal, withSend);
+  }
+
+  function siblingOfferFrom(reply, requestedDeviceId) {
+    if (isShape(reply, ['state', 'expiresAtMs']) && reply.state === 'pending' && timestamp(reply.expiresAtMs)) {
+      return Object.freeze({ state: 'pending', expiresAtMs: reply.expiresAtMs });
+    }
+    if (!isShape(reply, ['state', 'digest', 'peerProfileId', 'peerDeviceId', 'challengeExpiresAtMs', 'routeExpiresAtMs']) ||
+        reply.state !== 'ready' || ![reply.digest, reply.peerProfileId, reply.peerDeviceId].every(value => hex(value)) ||
+        reply.peerProfileId === selected.profileId || (requestedDeviceId !== undefined && reply.peerDeviceId !== requestedDeviceId) ||
+        !timestamp(reply.challengeExpiresAtMs) || !timestamp(reply.routeExpiresAtMs) ||
+        reply.routeExpiresAtMs <= reply.challengeExpiresAtMs) throw mailboxError('PROTOCOL');
+    return Object.freeze({ state: 'ready', digest: reply.digest, peerProfileId: reply.peerProfileId,
+      peerDeviceId: reply.peerDeviceId, challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs });
+  }
+
+  function siblingInboxFrom(reply) {
+    if (!isShape(reply, ['items']) || !Array.isArray(reply.items) || reply.items.length > maxPendingPageItems) throw mailboxError('PROTOCOL');
+    const seen = new Set();
+    const items = reply.items.map(item => {
+      if (!isShape(item, ['attemptId', 'ticket', 'peerProfileId', 'peerDeviceId', 'expiresAtMs']) ||
+          ![item.attemptId, item.ticket, item.peerProfileId, item.peerDeviceId].every(value => hex(value)) ||
+          item.peerProfileId === selected.profileId || !timestamp(item.expiresAtMs)) throw mailboxError('PROTOCOL');
+      const key = item.attemptId + item.ticket;
+      if (seen.has(key)) throw mailboxError('PROTOCOL');
+      seen.add(key);
+      return Object.freeze({ attemptId: item.attemptId, ticket: item.ticket, peerProfileId: item.peerProfileId,
+        peerDeviceId: item.peerDeviceId, expiresAtMs: item.expiresAtMs });
+    });
+    return Object.freeze({ items: Object.freeze(items) });
+  }
+
   const mailbox = Object.freeze({
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendTarget() { return supportsFriendTarget; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
+    get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },
@@ -1058,6 +1098,22 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return { digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
           challengeExpiresAtMs: reply.challengeExpiresAtMs, ...(includeRouteExpiry && { routeExpiresAtMs: reply.routeExpiresAtMs }) };
       }, includeRouteExpiry);
+    },
+    async requestSiblingConsent(input, guard) {
+      if (!isShape(input, ['anchorDigest', 'attemptId', 'siblingDeviceId', 'replaceDigest']) ||
+          ![input.anchorDigest, input.attemptId, input.siblingDeviceId].every(value => hex(value)) ||
+          (input.replaceDigest !== '' && !hex(input.replaceDigest))) throw mailboxError('INVALID');
+      const { anchorDigest, attemptId, siblingDeviceId, replaceDigest } = input;
+      return siblingConsentControl('requestSiblingConsent', { anchorDigest, attemptId, siblingDeviceId, replaceDigest },
+        guard, reply => siblingOfferFrom(reply, siblingDeviceId));
+    },
+    async listSiblingConsentRequests(guard) {
+      return siblingConsentControl('listSiblingConsentRequests', {}, guard, siblingInboxFrom);
+    },
+    async acceptSiblingConsent(input, guard) {
+      if (!isShape(input, ['attemptId', 'ticket']) || !hex(input.attemptId) || !hex(input.ticket)) throw mailboxError('INVALID');
+      const { attemptId, ticket } = input;
+      return siblingConsentControl('acceptSiblingConsent', { attemptId, ticket }, guard, siblingOfferFrom);
     },
     async confirmDirectConsent(input, guard) {
       return directConsentControl('confirmDirectConsent', input, ['digest'], guard, reply => {

@@ -175,5 +175,48 @@ async function reconcileSiblingConsentIntentsFromTransaction(tx, input) {
   return pendingSiblingJobs(scope, jobs, record.expiresAtMs);
 }
 
+async function activeSiblingPlanFromTransaction(tx, scope, stored, job, nowMs) {
+  if (!stored || !job || nowMs < stored.createdAtMs || nowMs >= stored.expiresAtMs ||
+      JSON.stringify(stored.scope) !== JSON.stringify(scope)) return null;
+  const consents = (await listFriendsDirectRoutesFromTransaction(tx, { localProfileId: scope.localProfileId, nowMs }))
+    .filter(entry => entry.active && matchesSiblingConsent(scope, entry));
+  if (consents.some(entry => entry.peerDeviceId === job.peerDeviceId)) return null;
+  // An already-sent operation never switches anchors after expiry or loss.
+  const anchor = job.anchorDigest ? consents.find(entry => entry.digest === job.anchorDigest) : consents[0];
+  return anchor ? Object.freeze({ scope, job: Object.freeze({ ...job, anchorDigest: anchor.digest }), anchor,
+    expiresAtMs: Math.min(stored.expiresAtMs, anchor.active.expiresAtMs) }) : null;
+}
+
+async function prepareSiblingConsentRequestFromTransaction(tx, input) {
+  const scope = await heldSiblingScope(tx, input);
+  if (!scope || !isId(input.operationId)) return null;
+  const stored = await readSiblingJobs(tx, scope);
+  const job = stored?.jobs.find(item => item.operationId === input.operationId);
+  const plan = await activeSiblingPlanFromTransaction(tx, scope, stored, job, input.nowMs);
+  if (!plan || !input.roster.requireCurrent()) return null;
+  if (!job.anchorDigest) await saveSiblingJobs(tx, stored, stored.jobs.map(item => item === job ? plan.job : item));
+  return plan;
+}
+
+// Called by the existing guarded anchor lease in the SQL handoff. The lease
+// checks the signed rosters and selected grant; the same writer checks the
+// mutable pair and pinned durable operation immediately before sending.
+async function verifySiblingConsentRequestFromTransaction(tx, { storage, plan, nowMs }) {
+  const { scope } = plan;
+  if (!isTime(nowMs) || nowMs >= plan.expiresAtMs) return false;
+  const pairs = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
+  const pair = (await pairs.readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId))?.pair;
+  if (!pair || pair.blocked || pair.revision !== scope.pairRevision || pair.friendSinceMs !== scope.friendSinceMs ||
+      pair.changedAtMs > nowMs) return false;
+  const stored = await readSiblingJobs(tx, scope);
+  const job = stored?.jobs.find(item => item.operationId === plan.job.operationId && item.peerDeviceId === plan.job.peerDeviceId &&
+    item.anchorDigest === plan.job.anchorDigest);
+  const current = await activeSiblingPlanFromTransaction(tx, scope, stored, job, nowMs);
+  return Boolean(current && current.anchor.direct.binding === plan.anchor.direct.binding &&
+    current.anchor.active.sendRevision === plan.anchor.active.sendRevision &&
+    current.anchor.active.receiveRevision === plan.anchor.active.receiveRevision && current.expiresAtMs >= plan.expiresAtMs);
+}
+
 module.exports = { readDirectConsentRoute, stageAcceptedConsentFromTransaction, listPendingAcceptedConsentsFromTransaction,
-  reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction };
+  reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction,
+  prepareSiblingConsentRequestFromTransaction, verifySiblingConsentRequestFromTransaction };

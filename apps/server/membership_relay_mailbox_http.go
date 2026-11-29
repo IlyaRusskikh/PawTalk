@@ -74,6 +74,8 @@ type relayMailboxHTTPRequest struct {
 	requestID, friendCode, codeID        string
 	requesterID                          string
 	includeRouteExpiry                   bool
+	anchorDigest, attemptID, ticket      string
+	siblingDeviceID, replacesDigest      string
 	grantID                              string
 	rosterPublicationProof               json.RawMessage
 }
@@ -90,6 +92,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requesterId": &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
+		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
+		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
 		"objectId": &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
@@ -109,7 +113,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		switch key {
-		case "recipientDeviceId", "knownRevision", "knownHead":
+		case "recipientDeviceId", "knownRevision", "knownHead", "replaceDigest":
 			// The target lookup distinguishes empty/zero from JSON null.
 			var raw json.RawMessage
 			if decoder.Decode(&raw) != nil || json.Unmarshal(raw, target) != nil {
@@ -199,6 +203,18 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		}
 	case "invalidateDirectConsent":
 		expected = []string{"digest", "requestId"}
+	case "requestSiblingConsent":
+		if nullTargetField || !validHexID(request.anchorDigest, 64) || !validHexID(request.attemptID, 64) ||
+			!validHexID(request.siblingDeviceID, 64) || request.replacesDigest != "" && !validHexID(request.replacesDigest, 64) {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"anchorDigest", "attemptId", "siblingDeviceId", "replaceDigest"}
+	case "listSiblingConsentRequests":
+	case "acceptSiblingConsent":
+		if !validHexID(request.attemptID, 64) || !validHexID(request.ticket, 64) {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"attemptId", "ticket"}
 	default:
 		return request, errRelaySessionDenied
 	}
@@ -321,6 +337,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.directConsentIssueHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent-Issue", "1")
 		}
+		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
+			w.Header().Set("PawTalk-Sibling-Consent", "1")
+		}
 		if request.op == "finish" && handler.attachmentHTTPReady() {
 			w.Header().Set("PawTalk-Attachments", "1")
 			w.Header().Set("PawTalk-Attachment-References", "1")
@@ -425,6 +444,10 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "issueDirectConsent" {
 		return mailbox.issueDirectConsentHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	switch request.op {
+	case "requestSiblingConsent", "listSiblingConsentRequests", "acceptSiblingConsent":
+		return mailbox.siblingConsentHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "reserveAttachment" || request.op == "reserveAttachmentV2" {
 		return handler.reserveAttachmentHTTP(ctx, request, binding, credential, reply)

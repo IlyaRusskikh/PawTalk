@@ -7,6 +7,9 @@ import test from 'node:test';
 import revocations from '../electron/friends-consent-revocations.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import siblingRequests from '../electron/friends-sibling-consent-request.cjs';
+import friendsPairs from '../electron/friends-pair-store.cjs';
+import friendsRoot from '../electron/friends-root-public.cjs';
 
 const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
   readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
@@ -14,6 +17,9 @@ const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTr
   retireFriendsDirectRouteFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
 const { readPendingSiblingConsentIntentsFromTransaction, reconcileSiblingConsentIntentsFromTransaction } = acceptedConsent;
+const { createFriendsSiblingConsentRequestWorker } = siblingRequests;
+const { FriendsPairStore } = friendsPairs;
+const { friendsProfileIdForRoot } = friendsRoot;
 const id = number => number.toString(16).padStart(64, '0');
 const localProfileId = id(1);
 const localDeviceId = id(2);
@@ -36,7 +42,7 @@ function siblingFixture() {
 }
 
 async function activeSiblingFixtureConsent(storage, scope, deviceId, { guard, digest = id(24) } = {}) {
-  const { roster } = scope;
+  const { localProfileId, peerProfileId, roster } = scope;
   const job = { peerProfileId, localDeviceId, peerDeviceId: deviceId, requestId: id(20), requestDigest: id(21), acceptanceDigest: id(22),
     returnBinding: id(23), pairRevision: roster.pairRevision, friendSinceMs: roster.friendSinceMs,
     expiresAtMs: scope.nowMs + 20_000, direction: 'outgoing', route: roster.route, selectionRevision: roster.selectionRevision };
@@ -83,6 +89,71 @@ test('sibling consent intent retains one stable operation across reopen under th
   assert.deepEqual(renewed.map(item => item.peerDeviceId), [peerDeviceId, sibling], 'old roster consent cannot authorize a renewed roster');
   assert.notEqual(renewed[1].operationId, first[0].operationId);
   assert.deepEqual(await pending(scope), []);
+});
+
+
+test('sibling request persists its active anchor before network and retries the exact attempt after a lost reply', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const { sibling, scope: preset } = siblingFixture();
+  const peerRoot = Buffer.alloc(32, 1).toString('base64url');
+  const peerProfileId = friendsProfileIdForRoot(peerRoot);
+  const scope = { ...preset, peerProfileId, roster: { ...preset.roster, pairRevision: 1 } };
+  const { roster } = scope;
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: roster.pairRevision,
+    changedAtMs: roster.friendSinceMs, friendSinceMs: roster.friendSinceMs,
+    requests: [{ requestId: id(50), requestDigest: id(51), senderProfileId: localProfileId, recipientProfileId: peerProfileId,
+      issuedAtMs: roster.friendSinceMs - 1, expiresAtMs: nowMs + 20_000, status: 'accepted' }] };
+  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null, {
+    peerRoot, peerTrust: 'tofu', pair,
+  }), true);
+  await activeSiblingFixtureConsent(storage, scope, peerDeviceId);
+  const [intent] = await storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, scope));
+
+  const sent = [];
+  let current = true;
+  let afterSend;
+  let wrongPeer = false;
+  const request = createFriendsSiblingConsentRequestWorker({ clock: () => nowMs, consent: {
+    withTextRoster(input, work) { return input.requireCurrent() ? work(roster) : null; },
+    authorize({ context, binding, expectedAuthority, requireCurrent }) {
+      assert.equal(context.peerDeviceId, peerDeviceId);
+      assert.deepEqual(expectedAuthority, roster.authority);
+      return { binding, requireCurrent, withCurrent: work => work(), mailbox: {
+        supportsSiblingConsent: true,
+        async requestSiblingConsent(fields, { withSend }) {
+          await withSend(() => sent.push(fields));
+          if (sent.length === 1) throw Object.assign(new Error('discarded fixture reply'), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+          await afterSend?.();
+          return { state: 'ready', digest: id(52), peerProfileId: wrongPeer ? id(90) : peerProfileId, peerDeviceId: sibling,
+            challengeExpiresAtMs: nowMs + 1000, routeExpiresAtMs: nowMs + 3000 };
+        },
+      } };
+    },
+  } });
+  const input = { storage, profileId: localProfileId, peerId: peerProfileId, operationId: intent.operationId,
+    signal: new AbortController().signal, requireCurrent: () => current };
+  assert.deepEqual(await request(input), { status: 'retry' });
+  const [pinned] = await storage.transaction(tx => readPendingSiblingConsentIntentsFromTransaction(tx, scope));
+  assert.equal(pinned.operationId, intent.operationId);
+  assert.equal(pinned.anchorDigest, id(24));
+  assert.deepEqual(await request(input), { status: 'ready', digest: id(52), peerProfileId, peerDeviceId: sibling,
+    challengeExpiresAtMs: nowMs + 1000, routeExpiresAtMs: nowMs + 3000, expiresAtMs: nowMs + 1000 });
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  wrongPeer = true;
+  assert.deepEqual(await request(input), { status: 'unavailable' });
+  wrongPeer = false;
+  afterSend = () => { current = false; };
+  assert.deepEqual(await request(input), { status: 'unavailable' });
+  assert.equal(sent.length, 4);
+
+  current = true;
+  const anchor = (await listFriendsDirectRoutes({ storage, localProfileId, nowMs }))[0];
+  assert.equal(await storage.transaction(tx => retireFriendsDirectRouteFromTransaction(tx, { localProfileId,
+    digest: anchor.digest, binding: anchor.direct.binding, nowMs })), true);
+  assert.deepEqual(await request(input), { status: 'unavailable' });
+  assert.equal(sent.length, 4, 'a lost anchor cannot redirect the pinned attempt');
 });
 
 test('sibling intent writer rolls back and current exact consent suppresses queued work', async t => {
