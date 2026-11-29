@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
-const { readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
+const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
 
 const activeInboxPages = new WeakSet();
 
@@ -58,6 +58,42 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' && !signal?.aborted) return { status: 'retry' };
     throw error;
   }
+}
+
+async function processRelayOutboxPage({ storage, local, cursor = null, resolveRoute, signal, mayProceed, now = Date.now }) {
+  if (typeof resolveRoute !== 'function' || typeof mayProceed !== 'function') {
+    throw new TypeError('Trusted DM outbox route authority is required');
+  }
+  function checkCurrent() {
+    signal?.throwIfAborted();
+    if (mayProceed() !== true) throw new OutgoingAuthorityLost();
+  }
+  checkCurrent();
+  const { items, nextCursor } = await listStagedOutgoingDMText({ storage, cursor, nowMs: now(),
+    senderProfileId: local.profileId, senderDeviceId: local.deviceId });
+  checkCurrent();
+  const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor };
+  for (const { address } of items) {
+    try {
+      const route = await resolveRoute({ ...address }, signal);
+      checkCurrent();
+      if (!route) {
+        summary.deferred++;
+        continue;
+      }
+      const result = await submitStagedRelayDMText({ storage, address, mailbox: route.mailbox,
+        withCurrent: callback => route.withCurrent(callback),
+        requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, now });
+      checkCurrent();
+      if (result.status === 'relay-accepted') summary.accepted++;
+      else if (result.status === 'delivered') summary.delivered++;
+      else summary.deferred++;
+    } catch {
+      checkCurrent();
+      summary.failed++;
+    }
+  }
+  return summary;
 }
 
 function fetchAddress(address, reverse = false) {
@@ -222,4 +258,4 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
   return summary;
 }
 
-module.exports = { submitStagedRelayDMText, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage };
+module.exports = { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage };

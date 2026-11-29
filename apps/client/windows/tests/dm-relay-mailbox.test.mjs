@@ -13,7 +13,7 @@ const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
 const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
-const { submitStagedRelayDMText, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
+const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
@@ -779,9 +779,25 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   const submit = (connection, withCurrent = callback => callback(), address = outgoing) => submitStagedRelayDMText({
     storage, mailbox: connection, address, withCurrent, requireCurrent: () => true, now: () => nowMs,
   });
-  assert.deepEqual(await submit(mailbox), { status: 'retry' });
+  const batch = { storage, local, mayProceed: () => true, now: () => nowMs };
+  const observed = [];
+  const resolveRoute = connection => address => {
+    observed.push(address.envelopeId);
+    return address.envelopeId === outgoing.envelopeId
+      ? { mailbox: connection, withCurrent: callback => callback(), requireCurrent: () => true } : null;
+  };
+  assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(mailbox) }),
+    { accepted: 0, delivered: 0, deferred: 2, failed: 0, nextCursor: null });
   const reconnected = await relay.open({ origin: route.origin });
-  assert.deepEqual(await submit(reconnected), { status: 'relay-accepted', sequence: '18' });
+  assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
+    { accepted: 1, delivered: 0, deferred: 1, failed: 0, nextCursor: null });
+  assert.deepEqual(observed.sort(), [outgoing.envelopeId, outgoing.envelopeId, otherOutgoing.envelopeId,
+    otherOutgoing.envelopeId].sort());
+  let active = true;
+  await assert.rejects(processRelayOutboxPage({ ...batch, mayProceed: () => active, resolveRoute() {
+    active = false;
+    return { mailbox: reconnected, withCurrent: callback => callback(), requireCurrent: () => true };
+  } }), { name: 'Error' });
   let receiptChecks = 0;
   assert.deepEqual(await submit(reconnected, async callback => {
     if (++receiptChecks === 2) await storage.transaction(tx => tx.markDelivered(otherOutgoing, digest));

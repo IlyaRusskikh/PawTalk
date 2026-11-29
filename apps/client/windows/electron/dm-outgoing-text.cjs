@@ -10,6 +10,12 @@ const digestOffset = 33;
 const expiryOffset = 65;
 const revisionOffset = 73;
 const markerBytes = 81;
+const queueNamespace = 'dm-outgoing-text-queue';
+const queueVersion = 1;
+const queueEntryBytes = 3 * 32;
+const maxQueueEntries = 128;
+const maxQueuePage = 40;
+const isHexId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isPositiveInteger = value => Number.isSafeInteger(value) && value > 0;
 
 class OutgoingAuthorizationLost extends Error {}
@@ -53,6 +59,75 @@ function encodeMarker(messageId, digest, expiresAtMs, revision) {
   return record;
 }
 
+function queueKey({ senderProfileId, senderDeviceId }) {
+  return senderProfileId + '.' + senderDeviceId;
+}
+
+function queueEntry({ recipientProfileId, recipientDeviceId, envelopeId }) {
+  return recipientProfileId + recipientDeviceId + envelopeId;
+}
+
+function queueAddress(owner, entry) {
+  return { ...owner, recipientProfileId: entry.slice(0, 64), recipientDeviceId: entry.slice(64, 128),
+    envelopeId: entry.slice(128) };
+}
+
+function invalidQueue() {
+  return new Error('Invalid outgoing DM text queue');
+}
+
+async function readQueue(tx, owner) {
+  const record = await tx.getState(queueNamespace, queueKey(owner));
+  if (record === null) return [];
+  if (!Buffer.isBuffer(record)) throw invalidQueue();
+  const count = (record.length - 1) / queueEntryBytes;
+  if (record[0] !== queueVersion || !Number.isInteger(count) ||
+      count < 1 || count > maxQueueEntries) throw invalidQueue();
+  const entries = [];
+  let previous = '';
+  for (let offset = 1; offset < record.length; offset += queueEntryBytes) {
+    const entry = record.toString('hex', offset, offset + queueEntryBytes);
+    if (entry <= previous || entry.startsWith(owner.senderProfileId)) throw invalidQueue();
+    entries.push(entry);
+    previous = entry;
+  }
+  return entries;
+}
+
+async function readPrepared(tx, storage, address, key, nowMs) {
+  const staged = await readMarker(tx, key);
+  if (!staged || staged.expiresAtMs <= nowMs || staged.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
+  const packet = await tx.getOutgoing(address);
+  return packet ? { packet, staged } : null;
+}
+
+async function pendingDescriptor(tx, storage, owner, entry, nowMs) {
+  const { address, key } = addressScope(queueAddress(owner, entry));
+  const prepared = await readPrepared(tx, storage, address, key, nowMs);
+  if (!prepared || prepared.packet.receiptDigest !== null) return null;
+  return { address, messageId: prepared.staged.marker.toString('hex', 1, digestOffset),
+    expiresAtMs: prepared.staged.expiresAtMs };
+}
+
+async function ensureQueued(tx, storage, address, nowMs) {
+  let entries = await readQueue(tx, address);
+  const entry = queueEntry(address);
+  if (entries.includes(entry)) return true;
+  if (entries.length === maxQueueEntries) {
+    const pending = [];
+    const owner = { senderProfileId: address.senderProfileId, senderDeviceId: address.senderDeviceId };
+    for (const existing of entries) {
+      if (await pendingDescriptor(tx, storage, owner, existing, nowMs)) pending.push(existing);
+    }
+    entries = pending;
+    if (entries.length === maxQueueEntries) return false;
+  }
+  entries.push(entry);
+  entries.sort();
+  await tx.putState(queueNamespace, queueKey(address), Buffer.concat([Buffer.of(queueVersion), Buffer.from(entries.join(''), 'hex')]));
+  return true;
+}
+
 // The trusted caller holds its device/route authorization outside this writer.
 // requireCurrent only checks that held authorization and never opens a transaction.
 async function stageOutgoingDMText({ storage, address: input, messageId, text, expiresAtMs, requireCurrent, now = Date.now }) {
@@ -79,11 +154,18 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, e
       const expected = encodeMarker(messageId, digest, expiresAtMs, revision);
       const previous = await readMarker(tx, key);
       const packet = await tx.getOutgoing(address);
-      authorizedTime();
       if (previous || packet) {
-        return { status: previous?.marker.equals(expected) && packet ? 'already-staged' : 'unavailable' };
+        const at = authorizedTime();
+        if (!previous?.marker.equals(expected) || !packet) return { status: 'unavailable' };
+        // Backfill older packets when there is room. A full discovery index
+        // leaves the original keyed retry valid.
+        if (packet.receiptDigest === null) await ensureQueued(tx, storage, address, at);
+        authorizedTime();
+        return { status: 'already-staged' };
       }
       if (typeof tx.encryptMessage !== 'function') return { status: 'unavailable' };
+      if (!await ensureQueued(tx, storage, address, authorizedTime())) return { status: 'unavailable' };
+      authorizedTime();
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
       await tx.saveOutgoing(address, ciphertext);
       await tx.insertState(namespace, key, expected);
@@ -101,10 +183,27 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, e
 async function readStagedOutgoingDMTextFromTransaction(tx, { storage, address: input, nowMs }) {
   if (!isPositiveInteger(nowMs)) return null;
   const { address, key } = addressScope(input);
-  const staged = await readMarker(tx, key);
-  if (!staged || staged.expiresAtMs <= nowMs || staged.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
-  const packet = await tx.getOutgoing(address);
-  return packet ? { ...packet, expiresAtMs: staged.expiresAtMs } : null;
+  const prepared = await readPrepared(tx, storage, address, key, nowMs);
+  return prepared ? { ...prepared.packet, expiresAtMs: prepared.staged.expiresAtMs } : null;
 }
 
-module.exports = { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction };
+// The index carries exact addresses. Ciphertext and authorization are resolved
+// again by the existing submit path so a discovered page cannot authorize a send.
+async function listStagedOutgoingDMText({ storage, senderProfileId, senderDeviceId, nowMs, limit = maxQueuePage, cursor = null }) {
+  if (!isHexId(senderProfileId) || !isHexId(senderDeviceId) || !isPositiveInteger(nowMs) ||
+      !Number.isInteger(limit) || limit < 1 || limit > maxQueuePage ||
+      (cursor !== null && (typeof cursor !== 'string' || !/^[a-f0-9]{192}$/.test(cursor)))) throw invalidQueue();
+  const owner = { senderProfileId, senderDeviceId };
+  return storage.transaction(async tx => {
+    const remaining = (await readQueue(tx, owner)).filter(entry => cursor === null || entry > cursor);
+    const page = remaining.slice(0, limit);
+    const items = [];
+    for (const entry of page) {
+      const descriptor = await pendingDescriptor(tx, storage, owner, entry, nowMs);
+      if (descriptor !== null) items.push(descriptor);
+    }
+    return { items, nextCursor: remaining.length > limit ? page.at(-1) : null };
+  });
+}
+
+module.exports = { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText };
