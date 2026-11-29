@@ -1,9 +1,10 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { decodeDMInteractiveEnvelope } = require('./dm-interactive-envelope.cjs');
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
+const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject, digestDMInteractiveDefinition,
+  hasDMInteractiveWriterFork } = require('./friends-interactive-history.cjs');
 
 const admissionNamespace = 'friends-interactive-admission';
 const maxStateBytes = 1024 * 1024;
@@ -12,7 +13,6 @@ const idPattern = /^[a-f0-9]{64}(?![\s\S])/;
 const isId = value => typeof value === 'string' && idPattern.test(value);
 const invalid = () => Object.assign(new Error('Invalid protected Friends interactive admission'), { code: 'DM_INTERACTIVE_ADMISSION_INVALID' });
 const full = () => Object.assign(new Error('Friends interactive admission budget is exhausted'), { code: 'DM_INTERACTIVE_ADMISSION_CAPACITY' });
-const digest = value => createHash('sha256').update(value).digest('hex');
 const isScope = value => value !== null && typeof value === 'object' && Reflect.ownKeys(value).length === scopeFields.length &&
   scopeFields.every(field => Object.hasOwn(value, field) && isId(value[field]));
 const sameScope = (left, right) => isScope(left) && isScope(right) && scopeFields.every(field => left[field] === right[field]);
@@ -90,7 +90,8 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
     if (requireCurrent(scope) !== true) throw invalid();
   }
 
-  const checkedObject = (tx, scope, event) => checkDMInteractiveObject({ tx, scope, event, resolveObject, check });
+  const checkedObject = (tx, scope, event) => checkDMInteractiveObject({ tx, scope, event, check,
+    resolveObject: query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read) });
 
   async function state(tx, scope, definitionDigest) {
     const previous = await getRecord(tx, admissionNamespace, objectKey(scope), maxAdmissionBytes);
@@ -149,6 +150,8 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
     const body = decodeDMInteractiveEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes });
     const { objectId, rootMessageId, rootEventId, authorProfileId, event, writerSequence, previousWriterEventId } = body;
     const scope = Object.freeze({ ...peer, objectId, rootMessageId, rootEventId, authorProfileId });
+    check(scope);
+    await admitFriendsInteractiveDefinition(tx, scope, body, () => journal.read(tx, scope));
     const definitionDigest = await checkedObject(tx, scope, event);
     const current = await state(tx, scope, definitionDigest);
     if (current.envelopes >= maxEnvelopeRecords) throw full();
@@ -199,7 +202,7 @@ async function checkDMInteractiveObject({ tx, scope, event, resolveObject, check
           event.closeDeviceRef !== definition.closeDeviceRef)) ||
         (event?.type === 'poll.close' && event.deviceRef !== definition.closeDeviceRef) ||
         (event?.type === 'poll.vote' && event.choiceId !== null && !definition.options.includes(event.choiceId))) throw invalid();
-    return digest(JSON.stringify({ kind: definition.kind, options: definition.options, closeDeviceRef: definition.closeDeviceRef }));
+    return digestDMInteractiveDefinition(definition);
   }
   if (!Array.isArray(definition.items) || definition.items.some(item => typeof item?.itemId !== 'string' ||
       typeof item?.text !== 'string')) throw invalid();
@@ -207,14 +210,7 @@ async function checkDMInteractiveObject({ tx, scope, event, resolveObject, check
   if (event?.type === 'checklist.create' && JSON.stringify(event.items) !== JSON.stringify(items)) throw invalid();
   if (event?.itemId && event.type !== 'checklist.add' && !items.some(item => item.itemId === event.itemId) &&
       (!isId(definition.itemBirthEventId) || !event.parents.includes(definition.itemBirthEventId))) throw invalid();
-  return digest(JSON.stringify({ kind: definition.kind, items }));
-}
-
-async function hasDMInteractiveWriterFork(tx, scope, definitionDigest) {
-  const saved = await getRecord(tx, admissionNamespace, objectKey(scope), maxStateBytes);
-  if (saved === null) return false;
-  if (!sameScope(scope, saved.scope) || saved.definitionDigest !== definitionDigest || ![0, 1].includes(saved.fault)) throw invalid();
-  return saved.fault === 1;
+  return digestDMInteractiveDefinition({ kind: definition.kind, items });
 }
 
 module.exports = { createDMInteractiveReceiver, checkDMInteractiveObject, hasDMInteractiveWriterFork };

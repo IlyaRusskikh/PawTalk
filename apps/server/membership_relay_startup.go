@@ -68,14 +68,25 @@ func (authority relayAuthorityDatabase) readStartupHead(ctx context.Context) (re
 
 // Checks one launch without delaying Community readiness. The diagnostic is
 // not cached as permission for Relay requests.
-func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipStore) func() {
+func configuredStandaloneRelayIdentity() (relayHostBinding, string, bool, error) {
 	raw, present := os.LookupEnv(relayStartupBindingEnv)
 	if !present {
-		return func() {}
+		return relayHostBinding{}, "", false, nil
 	}
 	binding, err := parseRelayStartupBinding(raw)
 	operation := os.Getenv(relayStartupGenesisEnv)
 	if err != nil || (operation != "" && !validHexID(operation, 64)) {
+		return relayHostBinding{}, "", true, errRelayHostObservationDenied
+	}
+	return binding, operation, true, nil
+}
+
+func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipStore) func() {
+	binding, operation, present, err := configuredStandaloneRelayIdentity()
+	if !present {
+		return func() {}
+	}
+	if err != nil {
 		log.Print("DM Relay startup authority is unavailable.")
 		return func() {}
 	}

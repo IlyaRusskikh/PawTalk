@@ -2099,11 +2099,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const epoch = revision;
     if (!allowed(epoch)) return null;
     const lease = await acquireAttachmentStore(epoch);
-    return runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent }) => {
+    return runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
       const device = await readDevice(profileId);
       if (!requireCurrent() || device?.profileId !== profileId || typeof device.deviceId !== 'string' ||
           !profilePattern.test(device.deviceId)) return null;
-      return work({ storage: store, profileId, localDeviceId: device.deviceId, requireCurrent });
+      return work({ storage: store, profileId, localDeviceId: device.deviceId, requireCurrent, signal });
     });
   }
 

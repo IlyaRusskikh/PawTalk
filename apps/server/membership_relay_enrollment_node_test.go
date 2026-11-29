@@ -58,6 +58,9 @@ func TestProtectedRelayEnrollmentFromNodeToRosterPublication(t *testing.T) {
 		"communityDevice": hex.EncodeToString(fixture.communityKey.device.Seed()),
 		"serverId":        fixture.runtime.serverID,
 		"cutoverDigest":   fixture.runtime.cutoverDigest,
+		"anchorDigest":    fixture.runtime.anchorDigest,
+		"ownerProfileId":  fixture.member.ProfileID,
+		"ownerDeviceId":   fixture.member.DeviceID,
 		"relayId":         fixture.scope.RelayID,
 		"generationId":    fixture.scope.GenerationID,
 	}

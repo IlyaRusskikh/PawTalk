@@ -21,6 +21,9 @@ const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
+const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
+const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
+const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
@@ -226,8 +229,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     const verifyAccess = access.capture();
     return () => { authorized(event); verifyAccess(); };
   }
+  const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
-    withSelectionAccess: work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work),
+    withSelectionAccess: withRelaySelection,
     async confirmChoice({ operation, peerProfileId, route }) {
       relayPromptForeground = foregroundRevision;
       const remove = operation === 'revoke';
@@ -248,6 +252,31 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       // A blur clears the renderer's preview, so report only generic success.
       void dialog.showMessageBox(win, { type: 'info',
         message: t(status === 'selected' ? 'Выбор Relay сохранён.' : 'Выбор Relay отозван.') }).catch(() => {});
+    },
+  });
+  let enrollmentForeground;
+  registerFriendsRelayEnrollmentIPC({
+    ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
+    identity, devices: relayDevice, rosters: new DMRosterReader(new DMRosterCheckpointStore(credentials)), membership: membershipClient,
+    async confirmEnrollment({ profileId, serverId, route }) {
+      enrollmentForeground = foregroundRevision;
+      const action = t('Запросить допуск к Relay');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action,
+        message: t('Профиль Friends будет связан с вашим членством в этом Community для доступа к Relay.'),
+        detail: [t('Адрес Relay') + ' ' + route.origin, t('ID профиля') + ' ' + profileId, t('ID Community') + ' ' + serverId,
+          t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
+          t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onChanged(status) {
+      if (status !== 'unavailable') void history.resumeOutbox();
+      if (enrollmentForeground === foregroundRevision || !mayRead()) return;
+      const message = status === 'roster-pending' ? 'Допуск к Relay получен. Реестр устройств ещё не опубликован.'
+        : status === 'already-admitted' ? 'Допуск к Relay уже есть.'
+        : status === 'admitted' ? 'Допуск к Relay получен.' : 'Не удалось получить допуск к Relay.';
+      void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
     },
   });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,

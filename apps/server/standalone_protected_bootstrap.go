@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -113,7 +114,8 @@ func readProtectedStandaloneStatus(ctx context.Context, db *sql.DB) (string, *pr
 	return serverID, &ready, nil
 }
 
-func serveFreshProtectedStandalone(ctx context.Context, path string, state serverState, certificate tls.Certificate, fingerprint string, maxBytes int64) error {
+func serveFreshProtectedStandalone(ctx context.Context, path string, state serverState, certificate tls.Certificate,
+	fingerprint string, maxBytes int64, relayOwner standaloneRelayOwner) error {
 	db, err := openMigrationImportDatabase(path)
 	if err != nil {
 		return err
@@ -142,7 +144,7 @@ func serveFreshProtectedStandalone(ctx context.Context, path string, state serve
 	store.protectedBinding = ready.Binding
 	runtime := &protectedRuntime{store: store, serverID: ready.ServerID, cutoverDigest: ready.CutoverDigest,
 		anchorDigest: ready.AnchorDigest, challenges: make(map[string]int64)}
-	return serveStandaloneRuntime(ctx, runtime, state, certificate)
+	return serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, filepath.Dir(path), relayOwner, nil)
 }
 
 func protectedStandaloneBootstrapHandler(store *membershipStore, fingerprint string, activated func()) http.Handler {

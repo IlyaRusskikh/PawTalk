@@ -46,6 +46,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     showFriendsContactCard, copyShownFriendsContactCard,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
+    friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
@@ -65,7 +66,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
       relayChoices: previewFriendsRelayChoices && previewFriendsRelayRevocation && applyFriendsRelayChoice
-        ? { preview: previewFriendsRelayChoices, revoke: previewFriendsRelayRevocation, apply: applyFriendsRelayChoice } : undefined,
+        ? { preview: previewFriendsRelayChoices, revoke: previewFriendsRelayRevocation, apply: applyFriendsRelayChoice,
+          enrollment: friendsRelayEnrollmentPreview && friendsRelayEnrollmentApply
+            ? { preview: friendsRelayEnrollmentPreview, apply: friendsRelayEnrollmentApply } : undefined } : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,

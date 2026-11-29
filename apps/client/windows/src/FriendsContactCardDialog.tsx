@@ -9,7 +9,24 @@ export type FriendsRelayChoiceAccess = {
   preview(text: string): Promise<FriendsRelayChoicePreview>;
   revoke(peerId: string): Promise<FriendsRelayChoicePreview>;
   apply(token: string): Promise<FriendsRelayChoiceResult>;
+  enrollment?: {
+    preview(peerProfileId: string): Promise<FriendsRelayEnrollmentPreview>;
+    apply(token: string): Promise<FriendsRelayEnrollmentResult>;
+  };
 };
+
+function sameRelayRoute(left: FriendsRelayChoice['route'], right: FriendsRelayChoice['route']) {
+  return left.origin === right.origin && left.relayId === right.relayId && left.generationId === right.generationId &&
+    left.tlsFingerprint === right.tlsFingerprint;
+}
+
+const enrollmentMessages = {
+  admitted: 'Допуск к Relay получен.',
+  'roster-pending': 'Допуск к Relay получен. Реестр устройств ещё не опубликован.',
+  'already-admitted': 'Допуск к Relay уже есть.',
+  cancelled: 'Запрос допуска отменён.',
+  unavailable: 'Не удалось получить допуск к Relay.',
+} as const;
 
 export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onClose }: {
   inspect(text: string): Promise<FriendsContactCardPreview>;
@@ -24,6 +41,9 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
   const [relayPeerId, setRelayPeerId] = useState('');
   const [relayPreview, setRelayPreview] = useState<{ action: 'select' | 'revoke'; result: FriendsRelayChoicePreview }>();
   const [relayResult, setRelayResult] = useState<FriendsRelayChoiceResult>();
+  const [enrollment, setEnrollment] = useState<FriendsRelayChoice>();
+  const [enrollmentResult, setEnrollmentResult] = useState<FriendsRelayEnrollmentResult>();
+  const [enrolling, setEnrolling] = useState(false);
   const generation = useRef(0);
   const pending = useRef(false);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -40,6 +60,9 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
       setRelayPeerId('');
       setRelayPreview(undefined);
       setRelayResult(undefined);
+      setEnrollment(undefined);
+      setEnrollmentResult(undefined);
+      setEnrolling(false);
     }
     function visibilityChanged() {
       if (document.hidden) clear();
@@ -69,6 +92,8 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     setPreview(undefined);
     setRelayPreview(undefined);
     setRelayResult(undefined);
+    setEnrollment(undefined);
+    setEnrollmentResult(undefined);
     try {
       const result = await inspect(text);
       if (!isCurrent()) return;
@@ -91,6 +116,16 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     }
   }
 
+  async function reviewEnrollment(peerProfileId: string, route: FriendsRelayChoice['route'], isCurrent: () => boolean) {
+    if (!relayChoices?.enrollment || !isCurrent()) return;
+    try {
+      const result = await relayChoices.enrollment.preview(peerProfileId);
+      if (isCurrent() && result.status === 'ready' && sameRelayRoute(route, result.route)) {
+        setEnrollment({ token: result.token, route });
+      }
+    } catch { /* The current selection remains available for revocation. */ }
+  }
+
   async function relayAction(action: 'revoke' | 'apply', value: string) {
     if (!relayChoices || pending.current || document.hidden || !document.hasFocus()) return;
     const current = generation.current;
@@ -98,15 +133,27 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
     pending.current = true;
     setChecking(true);
     setRelayBusy(true);
+    const candidate = relayPreview?.result.status === 'ready' ? relayPreview.result : undefined;
     setRelayPreview(undefined);
     setRelayResult(undefined);
+    setEnrollment(undefined);
+    setEnrollmentResult(undefined);
     try {
       if (action === 'revoke') {
         const result = await relayChoices.revoke(value);
-        if (isCurrent()) setRelayPreview({ action, result });
+        if (!isCurrent()) return;
+        setRelayPreview({ action, result });
+        if (result.status === 'ready' && result.peerProfileId === value && result.choices.length === 1) {
+          await reviewEnrollment(value, result.choices[0].route, isCurrent);
+        }
       } else {
         const result = await relayChoices.apply(value);
-        if (isCurrent()) setRelayResult(result);
+        if (!isCurrent()) return;
+        setRelayResult(result);
+        if (relayPreview?.action === 'select' && candidate && ['selected', 'unchanged'].includes(result.status)) {
+          const chosen = candidate.choices.find(choice => choice.token === value);
+          if (chosen) await reviewEnrollment(candidate.peerProfileId, chosen.route, isCurrent);
+        }
       }
     } catch {
       if (isCurrent()) setRelayResult({ status: 'unavailable' });
@@ -115,6 +162,31 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
         pending.current = false;
         setChecking(false);
         setRelayBusy(false);
+      }
+    }
+  }
+
+  async function applyEnrollment() {
+    if (!enrollment || !relayChoices?.enrollment || pending.current || document.hidden || !document.hasFocus()) return;
+    const current = generation.current;
+    const isCurrent = () => generation.current === current && !document.hidden && document.hasFocus();
+    pending.current = true;
+    setChecking(true);
+    setRelayBusy(true);
+    setEnrolling(true);
+    setEnrollmentResult(undefined);
+    try {
+      const result = await relayChoices.enrollment.apply(enrollment.token);
+      if (isCurrent()) setEnrollmentResult({ status: Object.hasOwn(enrollmentMessages, result.status) ? result.status : 'unavailable' });
+    } catch {
+      if (isCurrent()) setEnrollmentResult({ status: 'unavailable' });
+    } finally {
+      if (generation.current === current) {
+        pending.current = false;
+        setChecking(false);
+        setRelayBusy(false);
+        setEnrolling(false);
+        setEnrollment(undefined);
       }
     }
   }
@@ -139,6 +211,8 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
             setPreview(tooLong ? { status: 'too-long' } : undefined);
             setRelayPreview(undefined);
             setRelayResult(undefined);
+            setEnrollment(undefined);
+            setEnrollmentResult(undefined);
           }}/>
       </label>
       {checking && !relayBusy && <p role="status">{t('Проверяем подпись карточки…')}</p>}
@@ -167,6 +241,15 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
         <p role="status">{t('Для этого контакта Relay не выбран.')}</p>}
       {relayResult?.status === 'selected' && <p role="status">{t('Выбор Relay сохранён.')}</p>}
       {relayResult?.status === 'revoked' && <p role="status">{t('Выбор Relay отозван.')}</p>}
+      {enrollment && <div className="form-fields">
+        {relayPreview?.action !== 'revoke' && <span>{enrollment.route.origin}</span>}
+        <Button type="button" disabled={checking} onClick={() => void applyEnrollment()}>
+          {t('Запросить допуск к Relay')}
+        </Button>
+      </div>}
+      {enrolling && <p role="status">{t('Запрашиваем допуск к Relay…')}</p>}
+      {enrollmentResult && <p className={enrollmentResult.status === 'unavailable' ? 'text-error' : undefined}
+        role={enrollmentResult.status === 'unavailable' ? 'alert' : 'status'}>{t(enrollmentMessages[enrollmentResult.status])}</p>}
       {(relayResult?.status === 'unavailable' || relayPreview?.result.status === 'unavailable') &&
         <p className="text-error" role="alert">{t('Не удалось открыть или изменить выбор Relay.')}</p>}
       {!modal && verifyButton}
@@ -178,6 +261,8 @@ export function FriendsContactCardVerifier({ inspect, relayChoices, onClear, onC
               setRelayPeerId(event.target.value);
               setRelayPreview(undefined);
               setRelayResult(undefined);
+              setEnrollment(undefined);
+              setEnrollmentResult(undefined);
             }}/>
           </label>
           <Button type="button" disabled={checking || !/^[a-f0-9]{64}$/.test(relayPeerId)}

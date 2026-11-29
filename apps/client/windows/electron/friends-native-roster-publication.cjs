@@ -6,8 +6,10 @@ const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 // The trusted caller supplies the approved route and protected admission
 // store. Both the grant and signed roster must come from protected state.
 async function publishCurrentFriendsRoster({ identity, devices, rosters, admissions, profileId, route,
-  requireCurrent, clock = Date.now, signal, openTLS }) {
-  if (typeof requireCurrent !== 'function' || typeof admissions?.read !== 'function' ||
+  expectedRosterHead, requireCurrent, withCurrentRoute = work => work(), withCurrentCommunity = work => work(),
+  clock = Date.now, signal, openTLS }) {
+  if (typeof requireCurrent !== 'function' || typeof withCurrentRoute !== 'function' || typeof withCurrentCommunity !== 'function' ||
+      typeof admissions?.read !== 'function' ||
       typeof admissions?.acquire !== 'function') throw new TypeError('Current Friends Relay admission is required');
   if (requireCurrent() !== true) return null;
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
@@ -26,23 +28,24 @@ async function publishCurrentFriendsRoster({ identity, devices, rosters, admissi
   const at = clock();
   const roster = await rosters.readStoredProof({ ...scope, nowMs: at });
   const signed = readSignedRosterDevice({ ...scope, proof: roster, nowMs: at });
-  if (!signed || roster.approval.writerDevice !== local.deviceId || signed.deviceKey !== local.deviceKey) return null;
+  if (!signed || roster.approval.writerDevice !== local.deviceId || signed.deviceKey !== local.deviceKey ||
+      (expectedRosterHead !== undefined && expectedRosterHead !== signed.rosterHead)) return null;
 
   const expected = Object.freeze({ profileId, deviceId: local.deviceId, rosterHead: signed.rosterHead,
     relayId, generationId, fingerprint });
   return publishRelayRoster({
     origin, expected, grantId: grant.grantId, roster, clock, signal, openTLS,
     signPublication: input => devices.signRosterPublication({ ...input, rosters, clock }),
-    withSend: handoff => admission.withCurrentGrant(grant, requireGrant => {
+    withSend: handoff => withCurrentRoute(() => admission.withCurrentGrant(grant, requireGrant => {
       const nowMs = clock();
       if (typeof requireGrant !== 'function' || requireGrant() !== true || !Number.isSafeInteger(nowMs) || nowMs < at) return null;
-      return rosters.useCurrentDevice({ ...scope, proof: roster, nowMs }, current => {
+      return rosters.useCurrentDevice({ ...scope, proof: roster, nowMs }, current => withCurrentCommunity(() => {
         const handoffAt = clock();
         if (!signal?.aborted && current.rosterHead === signed.rosterHead && current.deviceKey === local.deviceKey &&
             Number.isSafeInteger(handoffAt) && handoffAt >= nowMs && handoffAt < current.expiresAtMs &&
             requireGrant() === true) handoff();
-      });
-    }),
+      }));
+    })),
   });
 }
 

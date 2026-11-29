@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope } = require('./dm-interactive-envelope.cjs');
 const { checkDMInteractiveObject, hasDMInteractiveWriterFork } = require('./dm-interactive-receive.cjs');
+const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject } = require('./friends-interactive-history.cjs');
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
@@ -91,7 +92,8 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     const authorization = await authorizePeer({ tx, address });
     check();
     if (!isId(authorization?.originAuthorization) || !isId(authorization?.recipientAuthorization)) throw new OutgoingUnavailable();
-    return { originAuthorization: authorization.originAuthorization, recipientAuthorization: authorization.recipientAuthorization };
+    return { originAuthorization: authorization.originAuthorization, recipientAuthorization: authorization.recipientAuthorization,
+      allowDefinitionV2: authorization.allowDefinitionV2 === true };
   }
 
   async function findPrepared(tx, address) {
@@ -180,16 +182,21 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         await tx.readInboxActivityHead({ profileId });
         const revision = await pairRevision(tx, address, check(expiresAtMs));
         if (revision === null) throw new OutgoingUnavailable();
-        const authorization = await verifyTarget(tx, address, () => check(expiresAtMs));
+        const { allowDefinitionV2, ...authorization } = await verifyTarget(tx, address, () => check(expiresAtMs));
+        const requiresDefinitionV2 = Object.hasOwn(bodyInput ?? {}, 'definition');
+        if (requiresDefinitionV2 && !allowDefinitionV2) throw new OutgoingUnavailable();
         const bindings = { ...authorization, maxPayloadBytes };
         const plaintext = encodeDMInteractiveEnvelope(address, bodyInput, bindings);
         try {
           const body = decodeDMInteractiveEnvelope(address, plaintext, bindings);
           const scope = { profileId, peerId: address.recipientProfileId, objectId: body.objectId,
             rootMessageId: body.rootMessageId, rootEventId: body.rootEventId, authorProfileId: body.authorProfileId };
-          const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event, resolveObject, check: () => check(expiresAtMs) });
+          await admitFriendsInteractiveDefinition(tx, scope, body, () => journal.read(tx, scope));
+          const resolve = query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read);
+          const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event, resolveObject: resolve, check: () => check(expiresAtMs) });
           if (await hasDMInteractiveWriterFork(tx, scope, definitionDigest)) throw new OutgoingUnavailable();
-          const marker = { scope, plaintextDigest: digest(plaintext), definitionDigest, expiresAtMs, pairRevision: revision, ...authorization };
+          const marker = { scope, plaintextDigest: digest(plaintext), definitionDigest, expiresAtMs, pairRevision: revision,
+            ...authorization, ...(requiresDefinitionV2 && { requiresDefinitionV2 }) };
           const physicalKey = `${ownerKey}.${queueEntry(address)}`;
           const targetKey = `${ownerKey}.${scope.peerId}.${address.recipientDeviceId}.${scope.objectId}.${body.event.id}`;
           const prior = await findPrepared(tx, address);
@@ -234,9 +241,11 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       const revision = await pairRevision(tx, address, check(expiresAtMs));
       if (revision !== marker.pairRevision || marker.scope?.profileId !== profileId ||
           marker.scope.peerId !== address.recipientProfileId) return null;
-      const authorization = await verifyTarget(tx, address, () => check(expiresAtMs));
+      const { allowDefinitionV2, ...authorization } = await verifyTarget(tx, address, () => check(expiresAtMs));
+      if (marker.requiresDefinitionV2 && !allowDefinitionV2) return null;
       if (Object.entries(authorization).some(([key, value]) => marker[key] !== value)) return null;
-      if (await checkDMInteractiveObject({ tx, scope: marker.scope, resolveObject, check: () => check(expiresAtMs) }) !== marker.definitionDigest ||
+      const resolve = query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read);
+      if (await checkDMInteractiveObject({ tx, scope: marker.scope, resolveObject: resolve, check: () => check(expiresAtMs) }) !== marker.definitionDigest ||
           await hasDMInteractiveWriterFork(tx, marker.scope, marker.definitionDigest)) return null;
       check(expiresAtMs);
       return { ...packet, expiresAtMs };

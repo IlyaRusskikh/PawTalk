@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld('desktop', {
   previewFriendsRelayChoices: text => ipcRenderer.invoke('friends-relay-choice-preview', text),
   previewFriendsRelayRevocation: peerId => ipcRenderer.invoke('friends-relay-revoke-preview', peerId),
   applyFriendsRelayChoice: token => ipcRenderer.invoke('friends-relay-choice-apply', token),
+  friendsRelayEnrollmentPreview: peerId => ipcRenderer.invoke('friends-relay-enrollment-preview', peerId),
+  friendsRelayEnrollmentApply: token => ipcRenderer.invoke('friends-relay-enrollment-apply', token),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   saveFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-save', input),
   previewFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-preview', input),

@@ -95,6 +95,61 @@ func TestStandaloneRelayOwnerRejectsInvalidConsentPolicyBeforeStartup(t *testing
 	}
 }
 
+func TestStandaloneRelayQualifiedOwnerUsesAndReleasesConfiguredWriter(t *testing.T) {
+	ctx := t.Context()
+	store := testMembershipStore(t)
+	store.protectedBinding = strings.Repeat("1", 64)
+	foreign := testMembershipStore(t)
+	room := t.TempDir()
+	makeHandler := func(writer *membershipStore) *relayMailboxHTTPHandler {
+		return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: &relayAuthorityGate{
+			authority: relayAuthorityDatabase{db: writer.db}, runtime: &relaySessionRuntime{store: writer},
+		}}, 1).(*relayMailboxHTTPHandler)
+	}
+	for _, test := range []struct {
+		name   string
+		writer *membershipStore
+		accept bool
+	}{
+		{name: "same writer", writer: store, accept: true},
+		{name: "foreign database", writer: foreign},
+		{name: "same DB but different effect fence", writer: &membershipStore{db: store.db}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			called, closed := 0, 0
+			handler := makeHandler(test.writer)
+			owner := func(ctx context.Context, selected *membershipStore, directory string) (*relayMailboxHTTPHandler, func(), error) {
+				if ctx.Err() != nil || selected != store || directory != room {
+					t.Fatal("configured owner did not receive the loaded permanent runtime")
+				}
+				called++
+				return handler, func() { closed++ }, nil
+			}
+			selected, closeRelay, err := prepareStandaloneRelayForOwner(ctx, store, room, owner)
+			if !test.accept {
+				if selected != nil || closeRelay != nil || !errors.Is(err, errRelayHostObservationDenied) || called != 1 || closed != 1 {
+					t.Fatalf("wrong writer was exposed or leaked: called=%d closed=%d err=%v", called, closed, err)
+				}
+				return
+			}
+			if selected != handler || closeRelay == nil || err != nil || called != 1 || closed != 0 {
+				t.Fatalf("qualified owner was lost: called=%d closed=%d err=%v", called, closed, err)
+			}
+			closeRelay()
+			if closed != 1 {
+				t.Fatal("configured mailbox leaked its owner resources")
+			}
+		})
+	}
+	legacy := testMembershipStore(t)
+	if _, _, err := prepareStandaloneRelayForOwner(ctx, legacy, room, func(context.Context, *membershipStore, string) (*relayMailboxHTTPHandler, func(), error) {
+		t.Fatal("legacy runtime invoked the Relay owner")
+		return nil, nil, nil
+	}); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("legacy runtime reached Relay composition: %v", err)
+	}
+}
+
 func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 	ctx := t.Context()
 	fixture := newRelayRosterTestFixture(t)

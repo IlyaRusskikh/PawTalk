@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"log"
 	"net"
 	"path/filepath"
 
@@ -16,23 +15,29 @@ import (
 // standalone configuration or environment variable selects it.
 func serveStandaloneWindowsRelay(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
 	inherited windows.Handle, binding relayHostBinding, genesis string, policy standaloneRelayPolicy) error {
-	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
-	if err != nil {
-		return serveStandaloneRuntime(ctx, runtime, state, certificate)
-	}
-	return serveStandaloneWindowsRelayFromOwner(ctx, runtime, state, certificate, inherited, system, binding, genesis, policy, nil)
+	return serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, "",
+		configuredStandaloneWindowsRelayOwner(inherited, binding, genesis, policy), nil)
 }
 
 func serveStandaloneWindowsRelayFromOwner(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
 	inherited windows.Handle, owner *windows.SID, binding relayHostBinding, genesis string, policy standaloneRelayPolicy,
 	listener net.Listener) error {
-	relay, closeRelay, err := prepareStandaloneWindowsRelay(ctx, runtime.store, inherited, owner, binding, genesis, policy)
-	if err != nil {
-		log.Print("DM Relay standalone authority is unavailable.")
-	} else {
-		defer closeRelay()
+	return serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, "",
+		func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+			return prepareStandaloneWindowsRelay(ctx, store, inherited, owner, binding, genesis, policy)
+		}, listener)
+}
+
+// Only the trusted process launcher supplies the inherited bootstrap handle.
+func configuredStandaloneWindowsRelayOwner(inherited windows.Handle, binding relayHostBinding, genesis string,
+	policy standaloneRelayPolicy) standaloneRelayOwner {
+	return func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+		system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+		if err != nil {
+			return nil, nil, err
+		}
+		return prepareStandaloneWindowsRelay(ctx, store, inherited, system, binding, genesis, policy)
 	}
-	return serveStandaloneRuntimeWithRelayListener(ctx, runtime, state, certificate, relay, listener)
 }
 
 func prepareStandaloneWindowsRelay(ctx context.Context, store *membershipStore, inherited windows.Handle, owner *windows.SID,

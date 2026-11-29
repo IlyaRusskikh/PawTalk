@@ -4,6 +4,7 @@ const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { normalizeFriendsCausalEvent } = require('./friends-causal-interactive.cjs');
 
 const envelopeVersion = 1;
+const definitionEnvelopeVersion = 2;
 const envelopeKind = 'friends-interactive';
 const packetCeiling = 64 * 1024;
 const identifier = /^[a-f0-9]{64}(?![\s\S])/;
@@ -22,7 +23,9 @@ function readBindings(input) {
 }
 
 function readInteractiveBody(address, input, originAuthorization) {
-  if (!hasFields(input, ['objectId', 'rootMessageId', 'rootEventId', 'authorProfileId', 'writerSequence', 'previousWriterEventId', 'event'])) {
+  const fields = ['objectId', 'rootMessageId', 'rootEventId', 'authorProfileId', 'writerSequence', 'previousWriterEventId', 'event'];
+  if (Object.hasOwn(input ?? {}, 'definition')) fields.push('definition');
+  if (!hasFields(input, fields)) {
     throw invalid();
   }
   const { objectId, rootMessageId, rootEventId, authorProfileId, writerSequence, previousWriterEventId } = input;
@@ -47,12 +50,28 @@ function readInteractiveBody(address, input, originAuthorization) {
     if (reference.length !== 2 || !reference.every(isId)) throw invalid();
   }
   if (event.type === 'poll.close' && event.deviceRef !== deviceRef(senderDeviceId, originAuthorization)) throw invalid();
-  return { objectId, rootMessageId, rootEventId, authorProfileId, writerSequence, previousWriterEventId, event };
+  const body = { objectId, rootMessageId, rootEventId, authorProfileId, writerSequence, previousWriterEventId, event };
+  return fields.includes('definition') ? { ...body, definition: readDMInteractiveRootDefinition(event, input.definition) } : body;
+}
+
+function readDMInteractiveRootDefinition(event, definition) {
+  const title = definition?.title;
+  if (typeof title !== 'string' || !title.trim()) throw invalid();
+  if (event?.type === 'checklist.create' && hasFields(definition, ['title'])) return { title };
+  if (event?.type !== 'poll.create' || !hasFields(definition, ['title', 'labels', 'showInterim']) ||
+      typeof definition.showInterim !== 'boolean' || !Array.isArray(definition.labels) || definition.labels.length !== event.options.length) throw invalid();
+  const labels = event.options.map((optionId, index) => {
+    const value = definition.labels[index];
+    if (!hasFields(value, ['optionId', 'label']) || value.optionId !== optionId || typeof value.label !== 'string' || !value.label.trim()) throw invalid();
+    return { optionId, label: value.label };
+  });
+  return { title, labels, showInterim: definition.showInterim };
 }
 
 function canonicalEnvelope(address, binding, body) {
   const { originAuthorization, recipientAuthorization, maxPayloadBytes } = binding;
-  const bytes = Buffer.from(JSON.stringify({ version: envelopeVersion, kind: envelopeKind, ...address,
+  const version = body.definition ? definitionEnvelopeVersion : envelopeVersion;
+  const bytes = Buffer.from(JSON.stringify({ version, kind: envelopeKind, ...address,
     originAuthorization, recipientAuthorization, body }), 'utf8');
   if (bytes.length > maxPayloadBytes) {
     bytes.fill(0);
@@ -87,4 +106,4 @@ function decodeDMInteractiveEnvelope(inputAddress, bytes, expected) {
   }
 }
 
-module.exports = { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope, interactiveDeviceRef: deviceRef };
+module.exports = { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope, readDMInteractiveRootDefinition, interactiveDeviceRef: deviceRef };

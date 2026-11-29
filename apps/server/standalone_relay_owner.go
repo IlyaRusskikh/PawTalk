@@ -67,6 +67,39 @@ type standaloneRelayHostTransport interface {
 	transition(context.Context, relayHostTransitionRequest) (relayHostObservationResponse, error)
 }
 
+// The permanent API 3 loader calls the configured owner with its live store.
+// The owner independently verifies Manager before opening any Relay routes.
+type standaloneRelayOwner func(context.Context, *membershipStore, string) (*relayMailboxHTTPHandler, func(), error)
+
+func standaloneRelaySharesWriter(store *membershipStore, relay *relayMailboxHTTPHandler) bool {
+	if store == nil || store.db == nil || relay == nil {
+		return false
+	}
+	gate := relay.mailbox.gate
+	return gate != nil && gate.runtime != nil && gate.runtime.store != nil && gate.authority.db == store.db &&
+		gate.runtime.store.db == store.db && gate.runtime.store.relayEffectFence() == store.relayEffectFence()
+}
+
+func prepareStandaloneRelayForOwner(ctx context.Context, store *membershipStore, roomDir string, owner standaloneRelayOwner) (*relayMailboxHTTPHandler, func(), error) {
+	if store == nil || store.db == nil || !validHexID(store.protectedBinding, 64) || owner == nil {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	relay, release, err := owner(ctx, store, roomDir)
+	if err != nil || release == nil || !standaloneRelaySharesWriter(store, relay) || ctx.Err() != nil {
+		if release != nil {
+			release()
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errRelayHostObservationDenied
+	}
+	return relay, release, nil
+}
+
 func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
 	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
 	if policy.broker == nil || transport == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||

@@ -9,8 +9,10 @@ const isTime = value => Number.isSafeInteger(value) && value > 0;
 // obtains a branded pinned Community connection from this MembershipClient.
 // This operation creates neither an identity nor a new roster or trust pin.
 async function enrollCurrentFriendsDevice({ membership, connection, identity, devices, rosters, admissions, profileId, route,
-  maxIntentMs, maxGrantMs, requireCurrent, clock = Date.now, signal }) {
-  if (!route || typeof requireCurrent !== 'function' || typeof clock !== 'function' || ![maxIntentMs, maxGrantMs].every(isTime)) return null;
+  maxIntentMs, maxGrantMs, expectedRosterHead, requireCurrent, withCurrentRoute = work => work(),
+  withCurrentCommunity = work => work(), clock = Date.now, signal }) {
+  if (!route || typeof requireCurrent !== 'function' || typeof withCurrentRoute !== 'function' ||
+      typeof withCurrentCommunity !== 'function' || typeof clock !== 'function' || ![maxIntentMs, maxGrantMs].every(isTime)) return null;
   const selected = Object.freeze({ ...route });
   if (selected.origin !== connection?.base || selected.tlsFingerprint !== connection?.fingerprint) return null;
   let observedAt = 0;
@@ -31,7 +33,8 @@ async function enrollCurrentFriendsDevice({ membership, connection, identity, de
   if (at === null) return null;
   const proof = rosterPublicationWire(await rosters.readStoredProof({ ...rosterScope, nowMs: at }));
   const signedDevice = proof && readSignedRosterDevice({ ...rosterScope, proof, nowMs: at });
-  if (!signedDevice || signedDevice.deviceKey !== local.deviceKey || !live()) return null;
+  if (!signedDevice || signedDevice.deviceKey !== local.deviceKey ||
+      (expectedRosterHead !== undefined && expectedRosterHead !== signedDevice.rosterHead) || !live()) return null;
   const { revision } = await admissions.read({ relayId: selected.relayId, deviceId: local.deviceId });
   if (!live()) return null;
 
@@ -39,18 +42,22 @@ async function enrollCurrentFriendsDevice({ membership, connection, identity, de
     return live() && observedAt < signedDevice.expiresAtMs;
   }
 
-  async function withSend(work) {
+  function withSend(work) {
+    return withCurrentRoute(() => withRoster(work));
+  }
+
+  async function withRoster(work) {
     if (!mayUseRoster()) return null;
     const currentRoot = await identity.get();
     if (currentRoot?.profileId !== profileId || currentRoot.profileKey !== root.profileKey || !mayUseRoster()) return null;
     const currentDevice = await devices.get(profileId);
     if (currentDevice?.deviceId !== local.deviceId || currentDevice.deviceKey !== local.deviceKey || !mayUseRoster()) return null;
-    return rosters.useCurrentDevice({ ...rosterScope, proof, nowMs: observedAt }, current => {
+    return rosters.useCurrentDevice({ ...rosterScope, proof, nowMs: observedAt }, current => withCurrentCommunity(() => {
       if (!mayUseRoster() || current.rosterHead !== signedDevice.rosterHead || current.deviceKey !== local.deviceKey) return null;
       // The transport starts the guarded request synchronously and waits for
       // its reply only once this roster gate has been released.
       return work();
-    });
+    }));
   }
 
   const request = { relayAudience: selected.relayId, relayGeneration: selected.generationId, friendsProfileId: profileId,
@@ -76,9 +83,12 @@ async function enrollCurrentFriendsDevice({ membership, connection, identity, de
   // takes those two gates in the opposite order and revalidates both live.
   const result = { origin: selected.origin, relayId: selected.relayId, generationId: selected.generationId,
     fingerprint: selected.tlsFingerprint, grantId: receipt.grantId, profileId, deviceId: local.deviceId, expiresAtMs: receipt.expiresAtMs };
-  const saved = await admissions.save({ result, expectedRevision: revision,
-    requireCurrent: () => mayUseRoster() && observedAt < receipt.expiresAtMs, signal });
-  return saved.status === 'saved' || saved.status === 'unchanged' ? receipt : null;
+  const saved = await withCurrentRoute(async () => {
+    if (await withCurrentCommunity(mayUseRoster) !== true) return null;
+    return admissions.save({ result, expectedRevision: revision,
+      requireCurrent: () => mayUseRoster() && observedAt < receipt.expiresAtMs, signal });
+  });
+  return saved?.status === 'saved' || saved?.status === 'unchanged' ? receipt : null;
 }
 
 module.exports = { enrollCurrentFriendsDevice };

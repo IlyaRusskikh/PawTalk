@@ -112,6 +112,15 @@ async function enrollmentFixture(onEnrollment) {
       return Response.json({ token, profileId: community.profileId,
         deviceId: community.deviceId, sessionId: expected.communitySessionId, expiresAt: now + 5000 });
     }
+    if (path === '/api/v3/relay/enrollment/policy') {
+      assert.equal(request.method, 'GET');
+      assert.equal(request.body, undefined);
+      assert.deepEqual(request.headers, { Authorization: 'Bearer ' + token });
+      const response = await onEnrollment?.({ path, input: undefined, intent, request });
+      return response instanceof Response ? response : Response.json(response ?? {
+        relayId: expected.relayAudience, generationId: expected.relayGeneration, maxIntentMs: 1000, maxGrantMs: 60_000,
+      });
+    }
     assert.ok(['/api/v3/relay/enrollment/prepare', '/api/v3/relay/enrollment/commit'].includes(path));
     assert.equal(request.method, 'POST');
     assert.equal(request.headers.Authorization, 'Bearer ' + token);
@@ -155,6 +164,51 @@ test('independent Community and Friends signers approve exactly the same existin
   assert.equal(authentic(communitySignature, community.deviceKey), true);
   assert.equal(authentic(friendsSignature, friends.deviceKey), true);
   assert.equal(authentic(friendsSignature, community.deviceKey), false);
+});
+
+test('stored Community must match the exact selected origin and certificate before policy or enrollment', async () => {
+  let policyOverride;
+  const { membership, records, route, expected, input } = await enrollmentFixture(
+    ({ path }) => path.endsWith('/policy') ? policyOverride : undefined);
+  const trust = { serverId: expected.serverId, cutoverDigest: expected.cutoverDigest, anchorDigest: '4'.repeat(64),
+    ownerProfileId: '5'.repeat(64), ownerDeviceId: '6'.repeat(64) };
+  const address = `pawtalk://community.pawtalk.net:443/${route.tlsFingerprint}/v3`;
+  const registry = 'pawtalk:memberships:v2';
+  const record = { serverId: trust.serverId, address, name: 'Fixture Community' };
+  records.set(registry, JSON.stringify([record]));
+  records.set('pawtalk:protected-runtime:v1:' + trust.serverId, JSON.stringify(trust));
+  assert.equal((await membership.findFriendsRelayCommunity(route)).serverId, trust.serverId);
+  assert.equal(await membership.findFriendsRelayCommunity({ ...route, tlsFingerprint: '0'.repeat(64) }), null);
+  membership.discoverMembership = async (savedAddress, serverId, fingerprint, options) => {
+    assert.equal(savedAddress, address);
+    assert.equal(serverId, trust.serverId);
+    assert.equal(fingerprint, route.tlsFingerprint);
+    assert.equal(options.trustAddress, false);
+    return { base: 'https://community.pawtalk.net:443', fingerprint,
+      config: { apiProtocolVersion: 3, cutoverDigest: trust.cutoverDigest, anchorDigest: trust.anchorDigest, binding: '2'.repeat(64) } };
+  };
+  const connection = await membership.openFriendsRelayCommunity({ route, serverId: trust.serverId, requireCurrent: () => true });
+  assert.equal(connection.base, route.origin);
+  const probe = { connection, route, clock: input.clock, requireCurrent: input.requireCurrent, withSend: work => work() };
+  assert.deepEqual(await membership.readFriendsRelayEnrollmentPolicy(probe), { maxIntentMs: 1000, maxGrantMs: 60_000 });
+  assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...probe, withSend() {} }), null);
+  policyOverride = { relayId: route.relayId, generationId: '9'.repeat(64), maxIntentMs: 1000, maxGrantMs: 60_000 };
+  await assert.rejects(membership.readFriendsRelayEnrollmentPolicy(probe), { code: 'INVALID_API_RESPONSE' });
+  let sessionHandoffs = 0;
+  const sessionPaths = [];
+  const request = membership.fetcher;
+  membership.fetcher = (...args) => {
+    sessionPaths.push(new URL(args[0]).pathname);
+    return request(...args);
+  };
+  await assert.rejects(membership.openFriendsRelayCommunity({
+    route, serverId: trust.serverId, requireCurrent: () => true, withSend(work) {
+      if (++sessionHandoffs === 1) work();
+    },
+  }), { code: 'FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE' });
+  assert.deepEqual(sessionPaths, ['/api/v3/session/challenge']);
+  records.set(registry, JSON.stringify([record, { ...record, serverId: '9'.repeat(32) }]));
+  assert.equal(await membership.findFriendsRelayCommunity(route), null);
 });
 
 test('both enrollment signers reject changed scope, unapproved lifetimes and superseded local authority', async () => {

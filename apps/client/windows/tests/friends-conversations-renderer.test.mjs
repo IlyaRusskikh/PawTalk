@@ -2416,6 +2416,8 @@ async function runNavigationBadges() {
   const relayChoices = [];
   const relayRevocations = [];
   const relayApplies = [];
+  const enrollmentPreviews = [];
+  const enrollmentApplies = [];
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -2438,6 +2440,8 @@ async function runNavigationBadges() {
     previewFriendsRelayChoices: (...args) => deferred(relayChoices, args),
     previewFriendsRelayRevocation: (...args) => deferred(relayRevocations, args),
     applyFriendsRelayChoice: (...args) => deferred(relayApplies, args),
+    friendsRelayEnrollmentPreview: (...args) => deferred(enrollmentPreviews, args),
+    friendsRelayEnrollmentApply: (...args) => deferred(enrollmentApplies, args),
     resumeFriendsConversation: async () => ({ status:'none' }),
     capabilities: async () => ({ native:false }),
     configureKeys: async () => ({ failed:[] }),
@@ -2634,13 +2638,32 @@ async function runNavigationBadges() {
     check(candidateInputs.join(' ') === [route.relayId, route.generationId, route.tlsFingerprint].join(' '),
       'The proposed Relay details are incomplete');
     check(relayApplies.length === 0, 'Verified card selected a route without an explicit action');
+    check(enrollmentPreviews.length === 0 && enrollmentApplies.length === 0 && !button('Запросить допуск к Relay'),
+      'A proposed Relay offered enrollment before the route was selected');
     await click('Выбрать Relay');
     (await request(relayApplies, 0, ['4'.repeat(32)])).resolve({ status:'selected' });
     await until(() => shown('Выбор Relay сохранён.'), 'Verified route choice did not show the result');
+    const enrollment = await request(enrollmentPreviews, 0, [secondPeer]);
+    check(enrollmentApplies.length === 0 && !button('Запросить допуск к Relay'), 'The user had not approved an enrollment attempt');
+    enrollment.resolve({ status:'ready', token:'6'.repeat(32), route });
+    await until(() => button('Запросить допуск к Relay') && shown(route.origin), 'The chosen route did not offer its enrollment action');
+    await click('Запросить допуск к Relay');
+    const attemptedEnrollment = await request(enrollmentApplies, 0, ['6'.repeat(32)]);
+    await until(() => shown('Запрашиваем допуск к Relay…') && !button('Запросить допуск к Relay'),
+      'Pending enrollment left the action enabled');
+    attemptedEnrollment.resolve({ status:'roster-pending', grantId:'fixture-private-grant', credential:'fixture-private-token' });
+    await until(() => shown('Допуск к Relay получен. Реестр устройств ещё не опубликован.'), 'A pending roster looked fully published');
+    check(!shown('fixture-private-grant') && !shown('fixture-private-token') && !button('Запросить допуск к Relay'),
+      'The renderer exposed internal enrollment data or retained the used token');
     [...profile().querySelectorAll('summary')].find(control => control.textContent === 'Управление выбранным Relay').click();
     await click('Показать выбранный Relay');
     (await request(relayRevocations, 0, [secondPeer])).resolve({ status:'ready', peerProfileId:secondPeer,
       choices:[{ token:'5'.repeat(32), route }] });
+    (await request(enrollmentPreviews, 1, [secondPeer])).resolve({ status:'ready', token:'7'.repeat(32),
+      route:{ ...route, tlsFingerprint:'8'.repeat(64) } });
+    await until(() => button('Отозвать выбор Relay') && !button('Отозвать выбор Relay').disabled,
+      'Loading enrollment prevented the already selected route from being managed');
+    check(!button('Запросить допуск к Relay'), 'A substituted fingerprint exposed an enrollment action');
     await click('Отозвать выбор Relay');
     (await request(relayApplies, 1, ['5'.repeat(32)])).resolve({ status:'revoked' });
     await until(() => shown('Выбор Relay отозван.'), 'Route revocation did not show its result');

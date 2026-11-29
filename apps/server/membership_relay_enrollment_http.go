@@ -19,6 +19,7 @@ import (
 const (
 	relayEnrollmentPreparePath = "/api/v3/relay/enrollment/prepare"
 	relayEnrollmentCommitPath  = "/api/v3/relay/enrollment/commit"
+	relayEnrollmentPolicyPath  = "/api/v3/relay/enrollment/policy"
 	relayEnrollmentIntentLimit = 2048
 )
 
@@ -62,7 +63,7 @@ func newProtectedRelayEnrollmentHTTP(runtime *protectedRuntime, gate *relayAutho
 }
 
 func relayEnrollmentHTTPPath(value string) bool {
-	return value == relayEnrollmentPreparePath || value == relayEnrollmentCommitPath
+	return value == relayEnrollmentPreparePath || value == relayEnrollmentCommitPath || value == relayEnrollmentPolicyPath
 }
 
 func (handler *protectedRelayEnrollmentHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,8 +73,12 @@ func (handler *protectedRelayEnrollmentHTTP) ServeHTTP(w http.ResponseWriter, r 
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
+	method := http.MethodPost
+	if r.URL.Path == relayEnrollmentPolicyPath {
+		method = http.MethodGet
+	}
+	if r.Method != method {
+		w.Header().Set("Allow", method)
 		memberFail(w, memberError(http.StatusMethodNotAllowed, "RELAY_ENROLLMENT_METHOD"))
 		return
 	}
@@ -83,6 +88,17 @@ func (handler *protectedRelayEnrollmentHTTP) ServeHTTP(w http.ResponseWriter, r 
 	}
 	if len(r.Header.Values("Authorization")) != 1 || len(memberBearer(r)) != 43 {
 		memberFail(w, memberError(http.StatusUnauthorized, "INVALID_PROTECTED_SESSION"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), relayMailboxRequestTimeout)
+	defer cancel()
+	if method == http.MethodGet {
+		if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			w.Header().Set("Connection", "close")
+			memberFail(w, memberError(http.StatusBadRequest, "INVALID_JSON"))
+			return
+		}
+		handler.limited(w, r.WithContext(ctx))
 		return
 	}
 	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" {
@@ -98,8 +114,6 @@ func (handler *protectedRelayEnrollmentHTTP) ServeHTTP(w http.ResponseWriter, r 
 		memberFail(w, memberError(http.StatusBadRequest, "INVALID_JSON"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), relayMailboxRequestTimeout)
-	defer cancel()
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	handler.limited(w, r.WithContext(ctx))
 }
@@ -124,9 +138,12 @@ func relayEnrollmentHTTPNamespace(value string) bool {
 func (handler *protectedRelayEnrollmentHTTP) serve(w http.ResponseWriter, r *http.Request) {
 	var result any
 	var err error
-	if r.URL.Path == relayEnrollmentPreparePath {
+	switch r.URL.Path {
+	case relayEnrollmentPolicyPath:
+		result, err = handler.readPolicy(r.Context(), memberBearer(r))
+	case relayEnrollmentPreparePath:
 		result, err = handler.prepare(r.Context(), memberBearer(r), r.Body)
-	} else {
+	case relayEnrollmentCommitPath:
 		result, err = handler.commit(r.Context(), memberBearer(r), r.Body)
 	}
 	if err == nil {
@@ -144,6 +161,38 @@ func (handler *protectedRelayEnrollmentHTTP) serve(w http.ResponseWriter, r *htt
 	default:
 		memberFail(w, memberError(http.StatusForbidden, "RELAY_ENROLLMENT_DENIED"))
 	}
+}
+
+type relayEnrollmentPolicyReply struct {
+	RelayID      string `json:"relayId"`
+	GenerationID string `json:"generationId"`
+	MaxIntentMS  int64  `json:"maxIntentMs"`
+	MaxGrantMS   int64  `json:"maxGrantMs"`
+}
+
+func (handler *protectedRelayEnrollmentHTTP) readPolicy(ctx context.Context, bearer string) (relayEnrollmentPolicyReply, error) {
+	intent := relayEnrollmentIntent{CommunityAPI: 3, ServerID: handler.community.serverID, CutoverDigest: handler.community.cutoverDigest}
+	if err := handler.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return handler.bindCommunitySession(ctx, tx, bearer, &intent)
+	}); err != nil {
+		return relayEnrollmentPolicyReply{}, errRelayEnrollmentDenied
+	}
+	scope := handler.gate.authority.scope
+	return relayEnrollmentPolicyReply{RelayID: scope.RelayID, GenerationID: scope.GenerationID,
+		MaxIntentMS: handler.policy.intentTTL.Milliseconds(), MaxGrantMS: handler.policy.grantTTL.Milliseconds()}, nil
+}
+
+func (handler *protectedRelayEnrollmentHTTP) bindCommunitySession(ctx context.Context, tx *sql.Tx, bearer string, intent *relayEnrollmentIntent) error {
+	store := handler.community.store
+	member, _, err := store.runtimeIdentityForToken(ctx, tx, bearer)
+	if err != nil || member.ProfileID != member.EffectiveProfileID {
+		return errRelayEnrollmentDenied
+	}
+	intent.CommunityProfileID, intent.CommunityDeviceID, intent.CommunitySessionID = member.ProfileID, member.DeviceID, member.SessionID
+	if err := store.verifyRelayEnrollmentMember(ctx, tx, *intent, bearer); err != nil {
+		return errRelayEnrollmentDenied
+	}
+	return nil
 }
 
 func (handler *protectedRelayEnrollmentHTTP) prepare(ctx context.Context, bearer string, body io.Reader) (any, error) {
@@ -171,17 +220,12 @@ func (handler *protectedRelayEnrollmentHTTP) prepare(ctx context.Context, bearer
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		member, _, err := store.runtimeIdentityForToken(ctx, tx, bearer)
-		if err != nil || member.ProfileID != member.EffectiveProfileID {
-			return errRelayEnrollmentDenied
-		}
-		intent.CommunityProfileID, intent.CommunityDeviceID, intent.CommunitySessionID = member.ProfileID, member.DeviceID, member.SessionID
-		if err := store.verifyRelayEnrollmentMember(ctx, tx, intent, bearer); err != nil {
-			return errRelayEnrollmentDenied
+		if err := handler.bindCommunitySession(ctx, tx, bearer, &intent); err != nil {
+			return err
 		}
 		var sessionExpires int64
 		if err := tx.QueryRowContext(ctx, `SELECT expires_at FROM main.protected_runtime_sessions WHERE session_id=? AND binding=?`,
-			member.SessionID, store.protectedBinding).Scan(&sessionExpires); err != nil {
+			intent.CommunitySessionID, store.protectedBinding).Scan(&sessionExpires); err != nil {
 			return err
 		}
 		now := gate.clock()

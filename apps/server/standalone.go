@@ -210,6 +210,12 @@ func rebindRoom(state *serverState, ip string) error {
 }
 
 func standalone(args []string) error {
+	return standaloneWithRelayOwner(args, nil)
+}
+
+// Only a qualified executable launch owner supplies an already selected Relay
+// policy and transport. Ordinary command-line and environment input select none.
+func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) error {
 	if len(args) == 1 && args[0] == "relay-reset-worker" {
 		return runStandaloneRelayResetWorker()
 	}
@@ -531,14 +537,14 @@ func standalone(args []string) error {
 		}
 	}
 	if fresh {
-		return serveFreshProtectedStandalone(ctx, databasePath, state, certificate, fingerprint, limit)
+		return serveFreshProtectedStandalone(ctx, databasePath, state, certificate, fingerprint, limit, relayOwner)
 	}
 	if migration != nil {
 		if migration.active {
-			return serveStandaloneProtectedRuntime(ctx, dir, databasePath, migration.archiveSHA256, state, certificate)
+			return serveStandaloneProtectedRuntime(ctx, dir, databasePath, migration.archiveSHA256, state, certificate, relayOwner)
 		}
 		if _, err := os.Lstat(filepath.Join(dir, standaloneMigrationBackup)); err == nil {
-			return serveAutomaticMigration(ctx, dir, databasePath, migration, state, certificate)
+			return serveAutomaticMigration(ctx, dir, databasePath, migration, state, certificate, relayOwner)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

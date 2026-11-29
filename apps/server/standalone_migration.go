@@ -63,7 +63,8 @@ func serveStandaloneMigration(ctx context.Context, store *membershipStore, path 
 	return serveStandaloneTLS(ctx, server, "PawTalk migration maintenance ready.", nil)
 }
 
-func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive string, state serverState, certificate tls.Certificate) error {
+func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive string, state serverState, certificate tls.Certificate,
+	relayOwner standaloneRelayOwner) error {
 	db, err := openMigrationImportDatabase(path)
 	if err != nil {
 		return err
@@ -73,27 +74,28 @@ func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive str
 	if err != nil {
 		return err
 	}
-	return serveStandaloneRuntime(ctx, runtime, state, certificate)
+	return serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, dir, relayOwner, nil)
 }
 
-func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate) error {
-	return serveStandaloneRuntimeWithRelay(ctx, runtime, state, certificate, nil)
-}
-
-// Relay composition accepts an already qualified mailbox from its owner.
-// Standalone startup does not create one from environment or diagnostic results.
-func serveStandaloneRuntimeWithRelay(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
-	relay *relayMailboxHTTPHandler) error {
-	return serveStandaloneRuntimeWithRelayListener(ctx, runtime, state, certificate, relay, nil)
-}
-
-func serveStandaloneRuntimeWithRelayListener(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
-	relay *relayMailboxHTTPHandler, listener net.Listener) error {
+func serveStandaloneRuntimeForOwner(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
+	roomDir string, relayOwner standaloneRelayOwner, listener net.Listener) error {
 	if listener != nil {
 		defer listener.Close()
 	}
-	stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
-	defer stopRelayCheck()
+	var relay *relayMailboxHTTPHandler
+	if relayOwner == nil {
+		stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
+		defer stopRelayCheck()
+	} else {
+		var release func()
+		var err error
+		relay, release, err = prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, relayOwner)
+		if err != nil {
+			log.Print("DM Relay standalone authority is unavailable.")
+		} else {
+			defer release()
+		}
+	}
 	media, err := startStandaloneMedia(ctx, state)
 	if errors.Is(err, context.Canceled) {
 		return nil
@@ -122,16 +124,13 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 	if relay == nil {
 		return community
 	}
-	gate := relay.mailbox.gate
-	if runtime.store == nil || runtime.store.db == nil || gate == nil || gate.runtime == nil || gate.runtime.store == nil ||
-		gate.authority.db != runtime.store.db || gate.runtime.store.db != runtime.store.db ||
-		gate.runtime.store.relayEffectFence() != runtime.store.relayEffectFence() {
+	if !standaloneRelaySharesWriter(runtime.store, relay) {
 		// Membership and Relay must observe the same database writer and authority fence.
 		return community
 	}
 	var enrollment *protectedRelayEnrollmentHTTP
 	if relay.enrollment != nil {
-		enrollment, _ = newProtectedRelayEnrollmentHTTP(runtime, gate, *relay.enrollment)
+		enrollment, _ = newProtectedRelayEnrollmentHTTP(runtime, relay.mailbox.gate, *relay.enrollment)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Pass the request unchanged before the Community mux can clean the path.
@@ -151,7 +150,8 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 	})
 }
 
-func serveAutomaticMigration(ctx context.Context, dir, path string, migration *standaloneMigrationStore, state serverState, certificate tls.Certificate) error {
+func serveAutomaticMigration(ctx context.Context, dir, path string, migration *standaloneMigrationStore, state serverState,
+	certificate tls.Certificate, relayOwner standaloneRelayOwner) error {
 	digest, err := migrationFileSHA256(filepath.Join(dir, standaloneMigrationBackup))
 	if err != nil || digest != migration.archiveSHA256 {
 		return errors.New("automatic migration backup does not match the checkpoint")
@@ -190,7 +190,7 @@ func serveAutomaticMigration(ctx context.Context, dir, path string, migration *s
 	if _, err := activateStandaloneProtectedRuntime(ctx, dir, migration.archiveSHA256); err != nil {
 		return err
 	}
-	return serveStandaloneProtectedRuntime(ctx, dir, path, migration.archiveSHA256, state, certificate)
+	return serveStandaloneProtectedRuntime(ctx, dir, path, migration.archiveSHA256, state, certificate, relayOwner)
 }
 
 func serveStandaloneTLS(ctx context.Context, server *http.Server, ready string, mediaDone chan error) error {

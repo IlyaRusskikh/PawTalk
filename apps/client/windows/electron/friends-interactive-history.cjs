@@ -1,0 +1,211 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { normalizeFriendsCausalEvent } = require('./friends-causal-interactive.cjs');
+const { readDMInteractiveRootDefinition } = require('./dm-interactive-envelope.cjs');
+const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
+
+const definitions = 'friends-interactive-definition';
+const locators = 'friends-interactive-history';
+const admissions = 'friends-interactive-admission';
+const maxStateBytes = 1024 * 1024;
+const scopeFields = ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId'];
+const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.test(value);
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const invalid = () => Object.assign(new Error('Invalid protected Friends interactive definition'), { code: 'DM_INTERACTIVE_ADMISSION_INVALID' });
+
+function sameScope(left, right) {
+  return isObject(left) && isObject(right) && Reflect.ownKeys(right).length === scopeFields.length &&
+    scopeFields.every(field => Object.hasOwn(right, field) && isId(left[field]) && left[field] === right[field]);
+}
+
+function readScope(value) {
+  if (!sameScope(value, value) || value.profileId === value.peerId ||
+      ![value.profileId, value.peerId].includes(value.authorProfileId)) throw invalid();
+  return Object.fromEntries(scopeFields.map(field => [field, value[field]]));
+}
+
+function objectKey({ profileId, peerId, objectId }) {
+  if (![profileId, peerId, objectId].every(isId) || profileId === peerId) throw invalid();
+  return `${profileId}.${peerId}.${objectId}`;
+}
+
+function historyKey({ profileId, peerId, messageId, direction }) {
+  if (![profileId, peerId, messageId].every(isId) || profileId === peerId ||
+      (direction !== 'incoming' && direction !== 'outgoing')) throw invalid();
+  return `${profileId}.${peerId}.${direction}.${messageId}`;
+}
+
+function recordLocator(scope) {
+  return historyKey({ ...scope, messageId: scope.rootMessageId,
+    direction: scope.profileId === scope.authorProfileId ? 'outgoing' : 'incoming' });
+}
+
+async function readRecord(tx, namespace, key) {
+  const bytes = await tx.getState(namespace, key);
+  if (bytes === null) return null;
+  try {
+    if (!Buffer.isBuffer(bytes) || bytes.length > maxStateBytes) throw invalid();
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (!isObject(parsed) || parsed.version !== 1 || JSON.stringify(parsed) !== bytes.toString('utf8')) throw invalid();
+    return parsed;
+  } catch {
+    throw invalid();
+  } finally {
+    if (Buffer.isBuffer(bytes)) bytes.fill(0);
+  }
+}
+
+async function insertRecord(tx, namespace, key, record) {
+  const bytes = Buffer.from(JSON.stringify(record), 'utf8');
+  try {
+    if (bytes.length > maxStateBytes) throw invalid();
+    await tx.insertState(namespace, key, bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+function makeRecord(inputScope, inputRoot, inputDefinition) {
+  const scope = readScope(inputScope);
+  const { profileId, peerId, authorProfileId, rootEventId } = scope;
+  const root = normalizeFriendsCausalEvent(inputRoot, { rootEventId, authorProfileId,
+    peerProfileId: authorProfileId === profileId ? peerId : profileId });
+  const definition = readDMInteractiveRootDefinition(root, inputDefinition);
+  return { version: 1, scope, root, definition };
+}
+
+async function storedDefinition(tx, query) {
+  const key = objectKey(query);
+  const saved = await readRecord(tx, definitions, key);
+  if (!saved) return null;
+  const record = makeRecord(saved.scope, saved.root, saved.definition);
+  if (objectKey(record.scope) !== key || JSON.stringify(record) !== JSON.stringify(saved)) throw invalid();
+  return record;
+}
+
+function objectDefinition({ scope, root }) {
+  return root.type === 'poll.create' ? { scope, kind: 'poll', options: root.options, closeDeviceRef: root.closeDeviceRef } :
+    { scope, kind: 'checklist', items: root.items };
+}
+
+function digestDMInteractiveDefinition(definition) {
+  const { kind } = definition;
+  const body = kind === 'poll' ? { kind, options: definition.options, closeDeviceRef: definition.closeDeviceRef } :
+    { kind, items: definition.items };
+  return createHash('sha256').update(JSON.stringify(body)).digest('hex');
+}
+
+async function resolveAdmittedFriendsInteractiveObject(input, resolveLegacy, readJournal) {
+  const { tx, itemId } = input;
+  const record = await storedDefinition(tx, input);
+  if (record === null) return resolveLegacy(input);
+  const definition = objectDefinition(record);
+  // Use the admitted journal for live additions. For a missing or retired
+  // item the provider can supply independent proof of its original birth.
+  if (definition.kind === 'checklist' && itemId !== undefined && !definition.items.some(item => item.itemId === itemId)) {
+    const projection = await readJournal(tx, record.scope);
+    const item = projection?.status === 'ready' && projection.items.find(item => item.itemId === itemId);
+    if (isId(item?.birthEventId)) return { ...definition, itemBirthEventId: item.birthEventId };
+    const known = await resolveLegacy(input);
+    if (sameScope(record.scope, known?.scope) && known.kind === 'checklist' && isId(known.itemBirthEventId)) {
+      return { ...definition, itemBirthEventId: known.itemBirthEventId };
+    }
+  }
+  return definition;
+}
+
+// The caller supplies an exact root body already authenticated by Signal or
+// authorized for local sealing. This is part of its existing writer, not a
+// separate definition-only receipt or visible history insertion.
+async function admitFriendsInteractiveDefinition(tx, scope, body, readJournal) {
+  if (['objectId', 'rootMessageId', 'rootEventId', 'authorProfileId'].some(field => body[field] !== scope[field])) throw invalid();
+  if (body.event.id !== scope.rootEventId) return;
+  const previous = await storedDefinition(tx, scope);
+  if (!body.definition) {
+    if (previous !== null) throw invalid();
+    return;
+  }
+  const record = makeRecord(scope, body.event, body.definition);
+  const locatorKey = recordLocator(scope);
+  const marker = { version: 1, objectId: scope.objectId, rootEventId: scope.rootEventId };
+  const locator = await readRecord(tx, locators, locatorKey);
+  if (previous || locator) {
+    if (!previous || !locator || JSON.stringify(previous) !== JSON.stringify(record) ||
+        JSON.stringify(locator) !== JSON.stringify(marker)) throw invalid();
+    return;
+  }
+  const existing = await readJournal();
+  if (existing && existing.status !== 'pending-root') throw invalid();
+  await insertRecord(tx, definitions, objectKey(scope), record);
+  await insertRecord(tx, locators, locatorKey, marker);
+}
+
+async function hasDMInteractiveWriterFork(tx, scope, definitionDigest) {
+  const saved = await readRecord(tx, admissions, objectKey(scope));
+  if (saved === null) return false;
+  if (!sameScope(scope, saved.scope) || saved.definitionDigest !== definitionDigest || ![0, 1].includes(saved.fault)) throw invalid();
+  return saved.fault === 1;
+}
+
+function pollSnapshot(record, projection, viewer) {
+  const { status } = projection;
+  const options = record.definition.labels.map(({ label }, index) => ({ id: `option-${index}`, label }));
+  const optionIds = new Map(record.definition.labels.map(({ optionId }, index) => [optionId, options[index].id]));
+  const ballot = projection.ballots.find(entry => entry.profileId === viewer);
+  let own;
+  if (ballot?.status === 'conflict') own = { status: 'conflict' };
+  if (ballot?.status === 'value') {
+    const choiceId = optionIds.get(ballot.value);
+    if (ballot.value !== null && choiceId === undefined) throw invalid();
+    own = choiceId === undefined ? { status: 'withdrawn' } : { status: 'choice', choiceId };
+  }
+  const snapshot = { kind: 'poll', status, options, ...(own && { own }),
+    ...(status === 'open' && projection.pendingIds.length > 0 && { partial: true }) };
+  if (status === 'closed' || record.definition.showInterim) {
+    const { votingProfiles, conflictingProfiles, options: tally } = projection.tally;
+    if (tally.length !== options.length || tally.some(({ choiceId }) => !optionIds.has(choiceId))) throw invalid();
+    snapshot.tally = { votingProfiles, conflictingProfiles,
+      options: tally.map(({ choiceId, votes }) => ({ choiceId: optionIds.get(choiceId), votes })) };
+  }
+  return snapshot;
+}
+
+// Input row is the already-authorized directional timeline row in this same
+// transaction. A deleted row is never materialized from a surviving journal.
+async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits, requireCurrent }) {
+  if (typeof requireCurrent !== 'function') throw invalid();
+  if (!row || typeof row.text !== 'string' || row.attachment) return null;
+  const { messageId, direction = 'incoming' } = row;
+  const key = historyKey({ profileId, peerId, messageId, direction });
+  const check = () => { if (requireCurrent() !== true) throw invalid(); };
+  check();
+  await tx.readInboxActivityHead({ profileId });
+  const marker = await readRecord(tx, locators, key);
+  check();
+  if (!marker) return null;
+  const record = await storedDefinition(tx, { profileId, peerId, objectId: marker.objectId });
+  if (!record || recordLocator(record.scope) !== key || record.scope.rootEventId !== marker.rootEventId) throw invalid();
+  if (record.definition.title !== row.text) return null;
+  const definition = objectDefinition(record);
+  const { kind } = definition;
+  const journal = createFriendsInteractiveJournal({ profileId, limits, requireCurrent: () => requireCurrent(),
+    verifyEvent() { throw invalid(); } });
+  const fork = await hasDMInteractiveWriterFork(tx, record.scope, digestDMInteractiveDefinition(definition));
+  const projection = await journal.read(tx, record.scope);
+  check();
+  if (fork || projection?.status === 'history-conflict') return { kind, status: 'history-conflict' };
+  if (projection === null || projection.status === 'pending-root') return { kind, status: 'pending' };
+  if (projection.status === 'capacity-incomplete') return { kind, status: projection.status };
+  if (kind !== projection.kind) throw invalid();
+  if (kind === 'poll') return projection.status === 'closing-pending' ? { kind, status: projection.status } :
+    pollSnapshot(record, projection, profileId);
+  if (projection.status !== 'ready') throw invalid();
+  const items = projection.items.map(({ label, mark }, index) => ({ id: `item-${index}`,
+    label: label.status === 'value' ? { status: 'value', text: label.value } : { status: 'conflict', texts: label.values },
+    mark: mark.status === 'conflict' ? 'conflict' : mark.value === true ? 'checked' : 'unchecked' }));
+  return { kind, status: 'ready', items, ...(projection.pendingIds.length > 0 && { partial: true }) };
+}
+
+module.exports = { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject, digestDMInteractiveDefinition,
+  hasDMInteractiveWriterFork, readFriendsInteractiveHistorySnapshot };

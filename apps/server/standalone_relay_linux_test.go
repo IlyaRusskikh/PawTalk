@@ -126,9 +126,15 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, relayPayloadDirectory)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unverified startup touched the room payload root: %v", err)
 	}
+	bindingJSON, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(relayStartupBindingEnv, string(bindingJSON))
+	t.Setenv(relayStartupGenesisEnv, genesis)
 	ended := make(chan error, 1)
 	go func() {
-		ended <- serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, binding, genesis, dir, policy, listener)
+		ended <- serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, dir, policy, listener)
 	}()
 	var stopOnce sync.Once
 	stop := func() {

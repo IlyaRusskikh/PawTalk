@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"log"
 	"net"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -12,19 +11,25 @@ import (
 // Only the trusted launch owner selects this entry and supplies its qualified
 // policy. The mounted Manager binding alone does not activate a mailbox.
 func serveStandaloneLinuxRelay(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
-	binding relayHostBinding, genesis, roomDir string, policy standaloneRelayPolicy) error {
-	return serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, binding, genesis, roomDir, policy, nil)
+	roomDir string, policy standaloneRelayPolicy) error {
+	return serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, roomDir, policy, nil)
 }
 
 func serveStandaloneLinuxRelayListener(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
-	binding relayHostBinding, genesis, roomDir string, policy standaloneRelayPolicy, listener net.Listener) error {
-	relay, stopRelay, err := prepareStandaloneLinuxRelay(ctx, runtime.store, binding, genesis, roomDir, policy)
-	if err != nil {
-		log.Print("DM Relay standalone authority is unavailable.")
-	} else {
-		defer stopRelay()
+	roomDir string, policy standaloneRelayPolicy, listener net.Listener) error {
+	return serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, roomDir, configuredStandaloneLinuxRelayOwner(policy), listener)
+}
+
+// Manager's canonical runtime binding identifies the private authority mount.
+// A compiled launch owner still supplies the qualified policy and broker.
+func configuredStandaloneLinuxRelayOwner(policy standaloneRelayPolicy) standaloneRelayOwner {
+	return func(ctx context.Context, store *membershipStore, dir string) (*relayMailboxHTTPHandler, func(), error) {
+		binding, operation, present, err := configuredStandaloneRelayIdentity()
+		if err != nil || !present {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		return prepareStandaloneLinuxRelay(ctx, store, binding, operation, dir, policy)
 	}
-	return serveStandaloneRuntimeWithRelayListener(ctx, runtime, state, certificate, relay, listener)
 }
 
 func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, binding relayHostBinding, genesis, roomDir string,

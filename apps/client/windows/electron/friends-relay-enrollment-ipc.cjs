@@ -1,0 +1,138 @@
+'use strict';
+
+const { randomBytes } = require('node:crypto');
+const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
+const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
+const { enrollCurrentFriendsDevice } = require('./friends-native-enrollment.cjs');
+const { publishCurrentFriendsRoster } = require('./friends-native-roster-publication.cjs');
+
+const unavailable = () => ({ status: 'unavailable' });
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+
+function sameSnapshot(left, right) {
+  return right && left.profileId === right.profileId && left.deviceId === right.deviceId &&
+    left.selection.revision === right.selection.revision && left.rosterHead === right.rosterHead &&
+    left.serverId === right.serverId && left.cutoverDigest === right.cutoverDigest && left.anchorDigest === right.anchorDigest &&
+    ['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(field => left.selection.route[field] === right.selection.route[field]);
+}
+
+function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForeground, captureDocument, withSelectionAccess,
+  identity, devices, rosters, membership, confirmEnrollment, onChanged, clock = Date.now,
+  enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster }) {
+  let pending;
+  let revision = 0;
+  let applying = false;
+
+  async function inspect(scope, peerProfileId) {
+    const { storage, profileId, localDeviceId: deviceId, requireCurrent } = scope;
+    if (profileId === peerProfileId || !requireCurrent()) return null;
+    const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
+    const selection = await selections.read({ localDeviceId: deviceId, peerProfileId });
+    if (!selection.route || !requireCurrent()) return null;
+    const community = await membership.findFriendsRelayCommunity(selection.route);
+    const root = await identity.get();
+    if (!community || root?.profileId !== profileId || !requireCurrent()) return null;
+    const proofScope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId };
+    const nowMs = clock();
+    const proof = await rosters.readStoredProof({ ...proofScope, nowMs });
+    if (!proof || proof.approval.writerDevice !== deviceId || !requireCurrent()) return null;
+    const current = await rosters.readCurrentDevice({ ...proofScope, proof, nowMs });
+    if (!current || !requireCurrent()) return null;
+    return { selections, selection, profileId, deviceId, serverId: community.serverId, rosterHead: current.rosterHead,
+      cutoverDigest: community.trust.cutoverDigest, anchorDigest: community.trust.anchorDigest };
+  }
+
+  ipcMain.handle('friends-relay-enrollment-preview', async (event, peerProfileId, ...extra) => {
+    authorized(event);
+    if (applying || extra.length || !isId(peerProfileId)) return unavailable();
+    pending = undefined;
+    const turn = ++revision;
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      const snapshot = await withSelectionAccess(scope => inspect(scope, peerProfileId));
+      foreground();
+      document();
+      authorized(event);
+      if (applying || turn !== revision || !snapshot) return unavailable();
+      const token = randomBytes(16).toString('hex');
+      const { selections: _selections, ...details } = snapshot;
+      pending = { token, peerProfileId, snapshot: details, foreground, document };
+      return { status: 'ready', token, route: snapshot.selection.route };
+    } catch {
+      authorized(event);
+      return unavailable();
+    }
+  });
+
+  ipcMain.handle('friends-relay-enrollment-apply', async (event, token, ...extra) => {
+    authorized(event);
+    if (applying || extra.length || typeof token !== 'string' || !pending || pending.token !== token) return unavailable();
+    const { peerProfileId, snapshot, foreground, document } = pending;
+    pending = undefined;
+    applying = true;
+    try {
+      foreground();
+      document();
+      const confirmDocument = captureDocument(event);
+      const { profileId, serverId, rosterHead, selection: { route } } = snapshot;
+      const rechecked = await withSelectionAccess(scope => inspect(scope, peerProfileId));
+      foreground();
+      confirmDocument();
+      if (!sameSnapshot(snapshot, rechecked)) return unavailable();
+      const approved = await confirmEnrollment({ profileId, serverId, route });
+      authorized(event);
+      document();
+      confirmDocument();
+      if (approved !== true) return { status: 'cancelled' };
+      const result = await withSelectionAccess(async scope => {
+        const current = await inspect(scope, peerProfileId);
+        if (!sameSnapshot(snapshot, current)) return unavailable();
+        const requireCurrent = () => {
+          try { document(); confirmDocument(); } catch { return false; }
+          return scope.requireCurrent();
+        };
+        const withCurrentRoute = work => current.selections.withCurrent(current.selection, work, requireCurrent);
+        const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({
+          route, serverId, cutoverDigest: snapshot.cutoverDigest, anchorDigest: snapshot.anchorDigest,
+        }, () => requireCurrent() ? work() : null);
+        const withSend = work => withCurrentRoute(() => withCurrentCommunity(work));
+        const { signal, storage } = scope;
+        if (!requireCurrent()) return unavailable();
+        const connection = await membership.openFriendsRelayCommunity({ route, serverId, requireCurrent, withSend, signal, clock });
+        if (!connection || connection.cutoverDigest !== snapshot.cutoverDigest ||
+            connection.policyTrust?.anchorDigest !== snapshot.anchorDigest || !requireCurrent()) return unavailable();
+        const policy = await membership.readFriendsRelayEnrollmentPolicy({
+          connection, route, requireCurrent, withSend, signal, clock,
+        });
+        if (!policy || !requireCurrent()) return unavailable();
+        const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+        const common = { identity, devices, rosters, admissions, profileId, route, expectedRosterHead: rosterHead,
+          requireCurrent, withCurrentRoute, withCurrentCommunity, signal, clock };
+        const grant = await enroll({ ...common, ...policy, membership, connection });
+        if (!grant) return unavailable();
+        try {
+          const publication = await publish(common);
+          if (publication?.rosterHead !== rosterHead ||
+              !['accepted', 'unchanged'].includes(publication.decision)) return { status: 'roster-pending' };
+          return { status: grant.reused && publication.decision === 'unchanged' ? 'already-admitted' : 'admitted' };
+        } catch {
+          return { status: 'roster-pending' };
+        }
+      }).catch(unavailable);
+      authorized(event);
+      document();
+      confirmDocument();
+      const outcome = result ?? unavailable();
+      try { onChanged?.(outcome.status); } catch { /* A failed notice cannot change the outcome. */ }
+      return outcome;
+    } catch {
+      authorized(event);
+      return unavailable();
+    } finally {
+      applying = false;
+    }
+  });
+}
+
+module.exports = { registerFriendsRelayEnrollmentIPC };

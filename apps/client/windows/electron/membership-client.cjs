@@ -460,7 +460,7 @@ class MembershipClient {
     const { response, result: proof } = proofResponse ? await readProtectedProofResponse(request, proofResponse === 'claim') :
       { response: await request() };
     if (proof !== undefined) return proof;
-    const enrollment = path === '/api/v3/relay/enrollment/prepare' || path === '/api/v3/relay/enrollment/commit';
+    const enrollment = path.startsWith('/api/v3/relay/enrollment/');
     const data = await readBoundedResponse(response, enrollment ? 4096 : (attachmentBlock ? 2 : path.includes('/attachments/') ? 70 : 16) * 1024 * 1024);
     if (enrollment && response.ok && response.status !== 200) throw failure('INVALID_API_RESPONSE');
     let result;
@@ -495,14 +495,16 @@ class MembershipClient {
     }
     return result;
   }
-  async discoverMembership(address, expectedServerId, expectedFingerprint, { trustAddress = true } = {}) {
+  async discoverMembership(address, expectedServerId, expectedFingerprint, { trustAddress = true, operationSignal } = {}) {
+    operationSignal?.throwIfAborted();
     const clean = address.split('#')[0], base = serverURL(clean, this.allowLoopback);
     let fingerprint;
     try { fingerprint = await this.verify(clean); } // Pin before invitation or session credentials.
     catch(error) { if(error.code==='PAWTALK_CERTIFICATE_PIN')throw failure('SERVER_KEY_CHANGED');throw error; }
     if (expectedFingerprint !== undefined && fingerprint !== expectedFingerprint) throw failure('SERVER_KEY_CHANGED');
+    operationSignal?.throwIfAborted();
     if (trustAddress) await this.trust(clean);
-    const config = await this.fetchJSON(base, '/api/config', { fingerprint });
+    const config = await this.fetchJSON(base, '/api/config', { fingerprint, operationSignal });
     if (![apiProtocolVersion, 3].includes(config?.apiProtocolVersion) || config.e2eeRequired !== true) throw failure('UNSUPPORTED_PROTOCOL');
     if (!hexID(config.serverId, 32) || (expectedServerId && config.serverId !== expectedServerId)) throw failure('SERVER_ID_CHANGED');
     const expectedTLS = hexID(fingerprint, 64) ? 'tls-sha256:' + fingerprint : '';
@@ -945,6 +947,47 @@ class MembershipClient {
     return this.#openRuntimeSession(serverId, cutoverDigest, await this.pinnedMembershipTransport(serverId));
   }
 
+  async findFriendsRelayCommunity(route) {
+    if (!exactRelayFields(route, ['origin', 'relayId', 'generationId', 'tlsFingerprint']) ||
+        ![route.relayId, route.generationId, route.tlsFingerprint].every(relayID)) return null;
+    const matches = (await this.registry()).filter(record => {
+      try {
+        const savedPin = invitation(record.address)?.fingerprint;
+        return new URL(serverURL(record.address)).origin === route.origin && (!savedPin || savedPin === route.tlsFingerprint);
+      } catch {
+        return false;
+      }
+    });
+    if (matches.length !== 1) return null;
+    const { serverId, address } = matches[0];
+    const trust = await this.loadProtectedRuntimeTrust(serverId);
+    return trust ? { serverId, address, trust } : null;
+  }
+
+  withCurrentFriendsRelayCommunity({ route, serverId, cutoverDigest, anchorDigest }, work) {
+    const current = this.registryQueue.catch(() => {}).then(async () => {
+      const match = await this.findFriendsRelayCommunity(route);
+      if (match?.serverId !== serverId || match.trust.cutoverDigest !== cutoverDigest || match.trust.anchorDigest !== anchorDigest) return null;
+      return work();
+    });
+    this.registryQueue = current.catch(() => {});
+    return current;
+  }
+
+  async openFriendsRelayCommunity({ route, serverId, requireCurrent, withSend = work => work(), signal, clock = Date.now }) {
+    signal?.throwIfAborted();
+    if (typeof requireCurrent !== 'function' || typeof withSend !== 'function' || requireCurrent() !== true) return null;
+    const selected = Object.freeze({ ...route });
+    const local = await this.findFriendsRelayCommunity(selected);
+    if (local?.serverId !== serverId || requireCurrent() !== true) return null;
+    const connection = await this.#openTrustedProtectedRuntime(local.address, local.trust, {
+      trustAddress: false, expectedFingerprint: selected.tlsFingerprint, canonicalOrigin: selected.origin, operationSignal: signal,
+      enrollment: { requireCurrent, withSend, signal },
+    });
+    signal?.throwIfAborted();
+    return requireCurrent() === true && this.#enrollmentConnection(connection, selected, clock()) ? connection : null;
+  }
+
   #enrollmentConnection(connection, route, nowMs) {
     const authenticated = this.#relayEnrollmentSessions.get(connection);
     if (!authenticated || !relayTime(nowMs) || nowMs >= authenticated.expiresAt || connection.pendingInvite ||
@@ -968,7 +1011,7 @@ class MembershipClient {
         signal?.throwIfAborted();
         if (requireCurrent() !== true || this.#enrollmentConnection(connection, route, clock()) !== authenticated) return;
         response = this.fetchJSON(authenticated.base, '/api/v3/relay/enrollment/' + operation, {
-          method: 'POST', body, fingerprint: authenticated.fingerprint, operationSignal: signal,
+          method: body === undefined ? 'GET' : 'POST', body, fingerprint: authenticated.fingerprint, operationSignal: signal,
           headers: { Authorization: 'Bearer ' + authenticated.token },
         });
         response.catch(() => {});
@@ -984,6 +1027,23 @@ class MembershipClient {
     const reply = await response;
     signal?.throwIfAborted();
     return requireCurrent() === true && this.#enrollmentConnection(connection, route, clock()) === authenticated ? { reply } : null;
+  }
+
+  async readFriendsRelayEnrollmentPolicy({ connection, route, requireCurrent, withSend, clock = Date.now, signal }) {
+    if (typeof requireCurrent !== 'function' || typeof withSend !== 'function' || requireCurrent() !== true) return null;
+    const selected = Object.freeze({ ...route });
+    const authenticated = this.#enrollmentConnection(connection, selected, clock());
+    if (!authenticated) return null;
+    const received = await this.#sendRelayEnrollment({ connection, route: selected, authenticated, operation: 'policy',
+      requireCurrent, withSend, clock, signal });
+    if (!received) return null;
+    const { reply } = received;
+    if (!exactRelayFields(reply, ['relayId', 'generationId', 'maxIntentMs', 'maxGrantMs']) ||
+        reply.relayId !== selected.relayId || reply.generationId !== selected.generationId ||
+        ![reply.maxIntentMs, reply.maxGrantMs].every(relayTime) || reply.maxGrantMs <= reply.maxIntentMs) {
+      throw failure('INVALID_API_RESPONSE');
+    }
+    return Object.freeze({ maxIntentMs: reply.maxIntentMs, maxGrantMs: reply.maxGrantMs });
   }
 
   async prepareFriendsRelayEnrollment({ connection, route, request, maxIntentMs, maxGrantMs,
@@ -2187,14 +2247,20 @@ class MembershipClient {
   }
   async #openTrustedProtectedRuntime(address, trust, options) {
     const { serverId } = trust;
-    const connection = await this.discoverMembership(address, serverId, undefined, options);
+    const connection = await this.discoverMembership(address, serverId, options?.expectedFingerprint, options);
     const { config } = connection;
     if (config.apiProtocolVersion !== 3) throw failure('PROTECTED_PROTOCOL_DOWNGRADE');
     if (config.cutoverDigest !== trust.cutoverDigest || config.anchorDigest !== trust.anchorDigest) {
       throw failure('PROTECTED_CUTOVER_CHANGED');
     }
-    const session = await this.#openRuntimeSession(serverId, trust.cutoverDigest, connection, config.binding);
-    return { ...connection, ...session, policyTrust: trust };
+    const origin = options?.canonicalOrigin;
+    if (origin !== undefined && new URL(connection.base).origin !== origin) throw failure('SERVER_ID_CHANGED');
+    const transport = origin === undefined ? connection : { ...connection, base: origin };
+    const session = await this.#openRuntimeSession(serverId, trust.cutoverDigest, transport, config.binding, false, options?.enrollment);
+    const result = { ...connection, ...session, policyTrust: trust };
+    const authenticated = this.#relayEnrollmentSessions.get(session);
+    if (authenticated) this.#relayEnrollmentSessions.set(result, authenticated);
+    return result;
   }
   async changeProtectedAddress(serverId, address) {
     const trust = await this.loadProtectedRuntimeTrust(serverId);
@@ -2861,20 +2927,49 @@ class MembershipClient {
     });
     return { bans, next: page.next };
   }
-  async #openRuntimeSession(serverId, cutoverDigest, { base, fingerprint }, expectedBinding, pendingInvite = false) {
-    const challenge = await this.fetchJSON(base, '/api/v3/session/challenge', { fingerprint });
+  async #openRuntimeSession(serverId, cutoverDigest, { base, fingerprint }, expectedBinding, pendingInvite = false, enrollment) {
+    const requireEnrollment = () => {
+      enrollment?.signal?.throwIfAborted();
+      if (enrollment && enrollment.requireCurrent() !== true) throw failure('FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE');
+    };
+    const request = async (target, options) => {
+      if (!enrollment) return this.fetchJSON(base, target, options);
+      let response;
+      let handoffOpen = true;
+      try {
+        await enrollment.withSend(() => {
+          requireEnrollment();
+          if (!handoffOpen || response) throw failure('INVALID_RELAY_ENROLLMENT_HANDOFF');
+          response = this.fetchJSON(base, target, { ...options, operationSignal: enrollment.signal });
+          response.catch(() => {});
+        });
+      } catch (error) {
+        if (response) await response.catch(() => {});
+        throw error;
+      } finally {
+        handoffOpen = false;
+      }
+      if (!response) throw failure('FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE');
+      const result = await response;
+      requireEnrollment();
+      return result;
+    };
+    const challenge = await request('/api/v3/session/challenge', { fingerprint });
     if (challenge?.apiProtocolVersion !== 3 || challenge.serverId !== serverId || challenge.cutoverDigest !== cutoverDigest ||
         expectedBinding !== undefined && challenge.binding !== expectedBinding ||
         !hexID(challenge.binding, 64) || !hexID(challenge.nonce, 64) || !Number.isSafeInteger(challenge.expiresAt)) {
       throw failure('INVALID_PROTECTED_CHALLENGE');
     }
-    const { deviceId, profileId, device } = await this.identity();
+    const local = enrollment ? await this.credentials.load('pawtalk:identity:v2', { required: true }) : null;
+    if (enrollment && !local) throw failure('FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE');
+    requireEnrollment();
+    const { deviceId, profileId, device } = enrollment ? readMembershipIdentity(local) : await this.identity();
     const fields = [serverId, cutoverDigest, challenge.binding, challenge.nonce];
     const frame = pendingInvite ? signatureFrame('pawtalk-protected-pending-session-v1', ...fields, profileId, deviceId) :
       signatureFrame('pawtalk-protected-session-v1', ...fields, deviceId);
     const proof = { deviceId, nonce: challenge.nonce, signature: sign(null, frame, device).toString('base64url') };
     const path = pendingInvite ? '/api/v3/invites/session/open' : '/api/v3/session/open';
-    const result = await this.fetchJSON(base, path, { method: 'POST', body: JSON.stringify(proof), fingerprint });
+    const result = await request(path, { method: 'POST', body: JSON.stringify(proof), fingerprint });
     if (result?.deviceId !== deviceId || !hexID(result.profileId, 64) || !hexID(result.sessionId, 32) || !Number.isSafeInteger(result.expiresAt) ||
         typeof result.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(result.token) ||
         Buffer.from(result.token, 'base64url').toString('base64url') !== result.token ||

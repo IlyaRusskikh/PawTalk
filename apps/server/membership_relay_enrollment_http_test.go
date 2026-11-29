@@ -90,7 +90,23 @@ func TestProtectedRelayEnrollmentHTTPChecksIssuedIntentAndStandaloneRoute(t *tes
 		return response.Intent
 	}
 	post(without, http.MethodPost, relayEnrollmentPreparePath, primary.Token, target, nil, http.StatusNotFound, nil)
+	post(without, http.MethodGet, relayEnrollmentPolicyPath, primary.Token, nil, nil, http.StatusNotFound, nil)
 	post(plain, http.MethodPost, relayEnrollmentPreparePath, primary.Token, target, nil, http.StatusForbidden, nil)
+	post(plain, http.MethodGet, relayEnrollmentPolicyPath, primary.Token, nil, nil, http.StatusForbidden, nil)
+	post(server, http.MethodGet, relayEnrollmentPolicyPath, "", nil, nil, http.StatusUnauthorized, nil)
+	post(server, http.MethodGet, relayEnrollmentPolicyPath, strings.Repeat("a", 43), nil, nil, http.StatusForbidden, nil)
+	post(server, http.MethodPost, relayEnrollmentPolicyPath, primary.Token, nil, nil, http.StatusMethodNotAllowed, nil)
+	post(server, http.MethodGet, relayEnrollmentPolicyPath, primary.Token, `{}`, nil, http.StatusBadRequest, nil)
+	post(server, http.MethodGet, relayEnrollmentPolicyPath+"?friendsProfileId=other", primary.Token, nil, nil, http.StatusNotFound, nil)
+	post(server, http.MethodGet, "/api/v3/relay/enrollment/%70olicy", primary.Token, nil, nil, http.StatusNotFound, nil)
+	post(server, http.MethodGet, relayEnrollmentPolicyPath, primary.Token, nil,
+		http.Header{"Forwarded": {"proto=https"}}, http.StatusForbidden, nil)
+	var policy map[string]any
+	post(server, http.MethodGet, relayEnrollmentPolicyPath, primary.Token, nil, nil, http.StatusOK, &policy)
+	if len(policy) != 4 || policy["relayId"] != fixture.scope.RelayID || policy["generationId"] != fixture.scope.GenerationID ||
+		policy["maxIntentMs"] != float64(time.Minute.Milliseconds()) || policy["maxGrantMs"] != float64(time.Hour.Milliseconds()) {
+		t.Fatalf("authenticated policy did not return only the configured timing and Relay identity: %v", policy)
+	}
 	post(server, http.MethodGet, relayEnrollmentPreparePath, primary.Token, nil, nil, http.StatusMethodNotAllowed, nil)
 	post(server, http.MethodPost, relayEnrollmentPreparePath+"?relay=other", primary.Token, target, nil, http.StatusNotFound, nil)
 	post(server, http.MethodPost, "/api/v3/relay/enrollment/%70repare", primary.Token, target, nil, http.StatusNotFound, nil)
@@ -152,4 +168,6 @@ func TestProtectedRelayEnrollmentHTTPChecksIssuedIntentAndStandaloneRoute(t *tes
 	if _, err := loadRelayRoster(t.Context(), fixture.runtime.store.db, fixture.scope, verified.profileID); err != sql.ErrNoRows {
 		t.Fatalf("enrollment published a roster outside the roster endpoint: %v", err)
 	}
+	fixture.host.confirmed = fixture.initial
+	post(server, http.MethodGet, relayEnrollmentPolicyPath, primary.Token, nil, nil, http.StatusForbidden, nil)
 }

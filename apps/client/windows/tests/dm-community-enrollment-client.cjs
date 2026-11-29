@@ -67,6 +67,8 @@ async function main(input, electron) {
   const signal = AbortSignal.timeout(12_000);
   const clock = () => input.nowMs;
   const requireCurrent = () => !signal.aborted;
+  const trust = { serverId: input.serverId, cutoverDigest: input.cutoverDigest, anchorDigest: input.anchorDigest,
+    ownerProfileId: input.ownerProfileId, ownerDeviceId: input.ownerDeviceId };
   try {
     const credentials = new CredentialStore(input.directory, fixtureProtector(key));
     const identity = new FriendsIdentity(credentials);
@@ -76,6 +78,7 @@ async function main(input, electron) {
       await credentials.save('pawtalk:identity:v2', JSON.stringify({ root: input.communityRoot, device: input.communityDevice }));
       await credentials.save('pawtalk:memberships:v2',
         JSON.stringify([{ serverId: input.serverId, address: approvedOrigin, name: 'Synthetic Community' }]));
+      await credentials.save('pawtalk:protected-runtime:v1:' + input.serverId, JSON.stringify(trust));
       const root = await identity.create();
       const initialized = await identity.initializeLocalRoster({
         expectedProfileId: root.profileId, devices, rosters, clock, requireCurrent,
@@ -103,11 +106,21 @@ async function main(input, electron) {
       verify: async address => { assert.equal(address, approvedOrigin); return input.fingerprint; },
       trust: async address => { assert.equal(address, approvedOrigin); },
     });
-    const connection = await membership.openProtectedRuntimeSession(input.serverId, input.cutoverDigest);
     const route = { origin: approvedOrigin, relayId: input.relayId, generationId: input.generationId, tlsFingerprint: input.fingerprint };
+    const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({
+      route, serverId: input.serverId, cutoverDigest: trust.cutoverDigest, anchorDigest: trust.anchorDigest,
+    }, work);
+    const connection = await membership.openFriendsRelayCommunity({
+      route, serverId: input.serverId, clock, signal, requireCurrent, withSend: withCurrentCommunity,
+    });
+    assert.equal(connection?.policyTrust.anchorDigest, trust.anchorDigest);
     const admissions = new FriendsRelayAdmissions({ storage: fixtureAdmissionStorage(credentials), profileId, clock });
-    const deps = { identity, devices, rosters, admissions, profileId, route, clock, signal, requireCurrent };
-    const enroll = () => enrollCurrentFriendsDevice({ ...deps, membership, connection, maxIntentMs: 15_000, maxGrantMs: 120_000 });
+    const deps = { identity, devices, rosters, admissions, profileId, route, clock, signal, requireCurrent, withCurrentCommunity };
+    const policy = await membership.readFriendsRelayEnrollmentPolicy({
+      connection, route, clock, signal, requireCurrent, withSend: withCurrentCommunity,
+    });
+    assert.deepEqual(policy, { maxIntentMs: 5000, maxGrantMs: 60_000 });
+    const enroll = () => enrollCurrentFriendsDevice({ ...deps, ...policy, membership, connection });
     if (input.mode === 'lost') {
       await assert.rejects(enroll(), { code: 'ECONNRESET' });
       assert.equal((await admissions.read({ relayId: route.relayId, deviceId })).result, null);
