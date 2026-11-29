@@ -69,8 +69,11 @@ func (plan windowsRelayVerifiedLaunchPlan) scopedBootstrap() ([]byte, error) {
 }
 
 func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifiedLaunchPlan) (result error) {
-	if !plan.validInputs() || ctx.Err() != nil {
+	if !plan.validInputs() {
 		return errWindowsRelayLaunchPlan
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	scope, err := plan.scopedBootstrap()
 	if err != nil {
@@ -164,7 +167,10 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 		return err
 	}
 	defer token.Close()
-	if ctx.Err() != nil || !live() {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !live() {
 		return errWindowsRelayPeer
 	}
 	child, err := createWindowsRelaySuspendedChildWithPayload(image.Name(), plan.serverArgs, plan.workDir,
@@ -188,7 +194,7 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	if err := duplicateWindowsRelayParkFence(plan.parked.fence, child.process.Process); err != nil {
 		return err
 	}
-	return runWindowsRelayChild(ctx, child, plan.binding, scope, live, func() (*windowsRelayHostPipe, error) {
+	return serveWindowsRelayChild(ctx, child, plan.binding, scope, live, func() (*windowsRelayHostPipe, error) {
 		return newWindowsRelayHostPipe(root, child.process.Process)
 	}, func(ctx context.Context, handles []string) *exec.Cmd {
 		return python(ctx, script, append([]string{root}, handles...)...)
@@ -196,16 +202,10 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 }
 
 func closeWindowsRelayVerifiedChild(child *windowsRelaySuspendedChild) error {
+	// Release the exact Job handle even on an unproven drain so the kernel's
+	// kill-on-last-close rule remains effective.
 	defer child.close()
-	process := child.process.Process
-	if state, err := windows.WaitForSingleObject(process, 0); err == nil && state == windows.WAIT_OBJECT_0 {
-		return nil
-	}
-	terminateErr := windows.TerminateProcess(process, 1)
-	if state, err := windows.WaitForSingleObject(process, 5000); err != nil || state != windows.WAIT_OBJECT_0 {
-		return errors.Join(errWindowsRelayPeer, terminateErr, err)
-	}
-	return nil
+	return drainWindowsRelayVerifiedChild(child, 9*time.Second)
 }
 
 func windowsRelayLaunchPayloadScope(payload windows.Handle, binding windowsRelayWorkerBinding) bool {
@@ -363,19 +363,22 @@ func openWindowsRelayVerifiedImage(path string, expected [sha256.Size]byte) (*wi
 // This lifecycle also runs with the existing same-account native fixtures.
 // Production uses only its registered, token-verified constructors above.
 func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding, scope []byte,
-	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) (result error) {
-	if ctx.Err() != nil || !sourceLive() {
+	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) error {
+	result := serveWindowsRelayChild(ctx, child, binding, scope, sourceLive, bind, command)
+	if err := drainWindowsRelayVerifiedChild(child, 9*time.Second); err != nil {
+		return errors.Join(result, err)
+	}
+	return result
+}
+
+func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding, scope []byte,
+	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if !sourceLive() {
 		return errWindowsRelayPeer
 	}
-	// The child may have exited before its media processes. Drain its Job
-	// before the caller releases the exclusive launch fence.
-	defer func() {
-		drainErr := drainWindowsServerJob(child.job, 9*time.Second)
-		processErr := (&serviceProcess{handle: child.process.Process}).wait(5 * time.Second)
-		if drainErr != nil || processErr != nil {
-			result = errors.Join(result, drainErr, processErr)
-		}
-	}()
 	host, err := bind()
 	if err != nil {
 		return err
@@ -393,10 +396,16 @@ func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild
 	}
 	worker, err := startWindowsRelayAuthorityWorker(ctx, host.process, binding, secret, command)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return context.Cause(ctx)
+		}
 		return err
 	}
 	defer worker.stop()
-	if ctx.Err() != nil || !sourceLive() || worker.context.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if !sourceLive() || worker.context.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {
 		return errWindowsRelayPeer
 	}
 	serving = true
@@ -421,9 +430,12 @@ func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case err := <-done:
 			serving = false
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return context.Cause(ctx)
+			}
 			if windowsRelayProcessAlive(child.process.Process) {
 				if err != nil {
 					return err

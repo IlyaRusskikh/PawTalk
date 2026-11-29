@@ -110,3 +110,37 @@ func TestWindowsRelayEnrollmentStopStatusUsesOnlyAuthoritativePID(t *testing.T) 
 		})
 	}
 }
+
+func TestWindowsRelayEnrollmentRecoveryNeedsRecordedFenceAndExactIntent(t *testing.T) {
+	journal, err := pinWindowsRelayEnrollmentJournalForOwner(testEnrollmentJournalRoot(t), true, testEnrollmentJournalOwner(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.close()
+	exact := testEnrollmentJournalIdentity()
+	intent := exact
+	intent.WrapperPID, intent.WrapperCreated = 0, 0
+	if _, _, err := readWindowsRelayEnrollmentFinish(journal, intent); !errors.Is(err, errWindowsRelayEnrollmentJournalAbsent) {
+		t.Fatalf("empty journal: %v", err)
+	}
+	for _, phase := range windowsRelayEnrollmentPhases {
+		if err := journal.append(exact, phase, func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		saved, last, err := readWindowsRelayEnrollmentFinish(journal, intent)
+		if saved != exact || last != phase {
+			t.Fatalf("read %s: last=%s, wrapper=%d, err=%v", phase, last, saved.WrapperPID, err)
+		}
+		if phase == windowsRelayEnrollmentFenceCreated || phase == windowsRelayEnrollmentEnrolled {
+			if err != nil {
+				t.Fatalf("recovery point %s: %v", phase, err)
+			}
+		} else if !errors.Is(err, errWindowsRelayEnrollmentJournalUnfinished) {
+			t.Fatalf("unproven recovery point %s: %v", phase, err)
+		}
+	}
+	intent.Generation = exact.RelayID
+	if _, _, err := readWindowsRelayEnrollmentFinish(journal, intent); !errors.Is(err, errWindowsRelayEnrollmentJournalIdentity) {
+		t.Fatalf("journal accepted a different generation: %v", err)
+	}
+}

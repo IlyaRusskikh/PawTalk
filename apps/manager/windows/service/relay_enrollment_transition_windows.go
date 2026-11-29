@@ -17,8 +17,9 @@ var errWindowsRelayEnrollmentAuthority = errors.New("Windows Relay enrollment au
 
 // The resident LocalSystem owner supplies an intent from current installed
 // authority and keeps its authorization valid for the duration of the call.
-// This operation performs initial enrollment only. An incomplete journal
-// requires a separate recovery operation and can never authorize a launch.
+// A repeated intent can finish registration after the drained Job and
+// protected launch fence are both recorded. Earlier interruptions remain
+// closed since the exact previous Job cannot be recovered from its PID.
 func enrollWindowsRelayRegistration(ctx context.Context, root string, intent windowsRelayEnrollmentJournalIdentity, authorized func() bool) (result error) {
 	authorizedNow := func() bool { return ctx.Err() == nil && authorized != nil && authorized() }
 	root, ok := windowsRelayLocalLaunchPath(root)
@@ -35,6 +36,9 @@ func enrollWindowsRelayRegistration(ctx context.Context, root string, intent win
 	defer func() { result = errors.Join(result, lease.close()) }()
 	if !authorizedNow() {
 		return errWindowsRelayEnrollmentAuthority
+	}
+	if err := resumeWindowsRelayEnrollmentFinish(root, intent, authorizedNow); !errors.Is(err, errWindowsRelayEnrollmentJournalAbsent) {
+		return err
 	}
 	if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
 		return err
@@ -73,17 +77,10 @@ func enrollWindowsRelayRegistration(ctx context.Context, root string, intent win
 		return err
 	}
 	defer paths.close()
-	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	service, err := openWindowsRelayEnrollmentService(root, windows.SERVICE_STOP)
 	if err != nil {
 		return err
 	}
-	defer windows.CloseServiceHandle(manager)
-	name := serviceName("server", root)
-	handle, err := windows.OpenService(manager, wide(name), windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS|windows.SERVICE_CHANGE_CONFIG|windows.SERVICE_STOP)
-	if err != nil {
-		return err
-	}
-	service := &mgr.Service{Name: name, Handle: handle}
 	defer service.Close()
 	config, err := service.Config()
 	if err != nil {
@@ -114,6 +111,98 @@ func enrollWindowsRelayRegistration(ctx context.Context, root string, intent win
 	}
 	return runWindowsRelayEnrollmentSteps(steps, authorizedNow, func(phase windowsRelayEnrollmentPhase) error {
 		return journal.append(intent, phase, authorizedNow)
+	})
+}
+
+func openWindowsRelayEnrollmentService(root string, extraAccess uint32) (*mgr.Service, error) {
+	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseServiceHandle(manager)
+	name := serviceName("server", root)
+	handle, err := windows.OpenService(manager, wide(name),
+		windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS|windows.SERVICE_CHANGE_CONFIG|extraAccess)
+	if err != nil {
+		return nil, err
+	}
+	return &mgr.Service{Name: name, Handle: handle}, nil
+}
+
+func readWindowsRelayEnrollmentFinish(journal *windowsRelayEnrollmentJournal,
+	intent windowsRelayEnrollmentJournalIdentity) (windowsRelayEnrollmentJournalIdentity, windowsRelayEnrollmentPhase, error) {
+	first, err := journal.readPhase(windowsRelayEnrollmentPhaseFiles[0], windowsRelayEnrollmentPrepared)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		// The initial path still scans the entire journal before appending.
+		return intent, "", errWindowsRelayEnrollmentJournalAbsent
+	}
+	if err != nil {
+		return intent, "", err
+	}
+	intent.WrapperPID = first.WrapperPID
+	intent.WrapperCreated = first.WrapperCreated
+	phase, err := journal.read(intent)
+	if phase == windowsRelayEnrollmentFenceCreated && errors.Is(err, errWindowsRelayEnrollmentJournalUnfinished) {
+		return intent, phase, nil
+	}
+	return intent, phase, err
+}
+
+// The owner holds the registration interlock and supplies current authority
+// for this same intent. A durable fence is checked separately from the journal
+// and opened exclusively before completing a safely drained registration.
+func resumeWindowsRelayEnrollmentFinish(root string, intent windowsRelayEnrollmentJournalIdentity, authorized func() bool) error {
+	journal, err := pinWindowsRelayEnrollmentJournal(root, false)
+	if err != nil {
+		return err
+	}
+	defer journal.close()
+	intent, phase, err := readWindowsRelayEnrollmentFinish(journal, intent)
+	if err != nil {
+		return err
+	}
+	if !authorized() {
+		return errWindowsRelayEnrollmentAuthority
+	}
+	system, err := localWindowsRelaySystem()
+	if err != nil {
+		return err
+	}
+	serviceSID, err := windowsRelayParkServiceSID(root)
+	if err != nil {
+		return err
+	}
+	marker, fence, err := openWindowsRelayEnrolledPark(root, system, serviceSID)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(marker)
+	defer windows.CloseHandle(fence)
+	launcher := executable()
+	paths, err := pinWindowsRelayLaunchDirectories(filepath.Dir(launcher))
+	if err != nil {
+		return err
+	}
+	defer paths.close()
+	service, err := openWindowsRelayEnrollmentService(root, 0)
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	if phase == windowsRelayEnrollmentEnrolled {
+		if _, err := stoppedWindowsRelayParkConfig(service, launcher, root); err != nil {
+			return err
+		}
+		if !authorized() {
+			return errWindowsRelayEnrollmentAuthority
+		}
+		return verifyWindowsRelayEnrollmentRecoveryDisabled(service)
+	}
+	steps := []windowsRelayEnrollmentStep{{phase: windowsRelayEnrollmentEnrolled, apply: func() error {
+		return finishWindowsRelayEnrollmentRegistration(service, launcher, root, authorized)
+	}}}
+	return runWindowsRelayEnrollmentSteps(steps, authorized, func(phase windowsRelayEnrollmentPhase) error {
+		return journal.append(intent, phase, authorized)
 	})
 }
 
@@ -208,8 +297,17 @@ func finishWindowsRelayEnrollmentRegistration(service *mgr.Service, launcher, ro
 		return err
 	}
 	status, err := service.Query()
-	if err != nil || status.State != svc.Stopped || status.ProcessId != 0 || config.StartType != windows.SERVICE_DISABLED {
+	if err != nil || status.State != svc.Stopped || status.ProcessId != 0 {
 		return errors.Join(errWindowsRelayEnrollmentDrain, err)
+	}
+	if config.StartType == windows.SERVICE_DEMAND_START {
+		if err := verifyWindowsRelayServiceConfig(config, launcher, root); err != nil {
+			return err
+		}
+		return verifyWindowsRelayEnrollmentRecoveryDisabled(service)
+	}
+	if config.StartType != windows.SERVICE_DISABLED {
+		return errWindowsRelayServiceConfiguration
 	}
 	switch config.SidType {
 	case windows.SERVICE_SID_TYPE_NONE:
@@ -230,9 +328,8 @@ func finishWindowsRelayEnrollmentRegistration(service *mgr.Service, launcher, ro
 	if err := service.ResetRecoveryActions(); err != nil {
 		return err
 	}
-	actions, err := service.RecoveryActions()
-	if err != nil || len(actions) != 0 {
-		return errors.Join(errWindowsRelayServiceConfiguration, err)
+	if err := verifyWindowsRelayEnrollmentRecoveryDisabled(service); err != nil {
+		return err
 	}
 	if !authorized() {
 		return errWindowsRelayEnrollmentAuthority
@@ -242,6 +339,14 @@ func finishWindowsRelayEnrollmentRegistration(service *mgr.Service, launcher, ro
 	}
 	_, err = stoppedWindowsRelayParkConfig(service, launcher, root)
 	return err
+}
+
+func verifyWindowsRelayEnrollmentRecoveryDisabled(service *mgr.Service) error {
+	actions, err := service.RecoveryActions()
+	if err != nil || len(actions) != 0 {
+		return errors.Join(errWindowsRelayServiceConfiguration, err)
+	}
+	return nil
 }
 
 func requireWindowsRelayCompletedEnrollment(journal *windowsRelayEnrollmentJournal, project string) error {
