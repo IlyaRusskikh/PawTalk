@@ -22,11 +22,14 @@ const { FriendsIdentity } = require('./friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
+const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
+const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
+const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
@@ -224,11 +227,37 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   const relayDevice = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
+  const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   let relayPromptForeground;
   function captureCurrentDocument(event) {
     const verifyAccess = access.capture();
     return () => { authorized(event); verifyAccess(); };
   }
+  let setupForeground;
+  registerFriendsFirstDeviceSetupIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
+    setup: createFriendsFirstDeviceSetup({ identity, devices: relayDevice, rosters: rosterReader,
+      readPolicy: messaging?.readFirstDeviceRosterPolicy }),
+    async confirmSetup({ profileId, expiresAtMs, writerValidUntilMs }) {
+      setupForeground = foregroundRevision;
+      const action = t('Подготовить это устройство');
+      const formatDate = value => new Date(value).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
+        detail: [t('ID профиля') + ' ' + profileId, t('Реестр устройств действует до') + ' ' + formatDate(expiresAtMs),
+          t('Полномочия автора реестра действуют до') + ' ' + formatDate(writerValidUntilMs)].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onCompleted(status) {
+      if (status === 'ready') void history.resumeOutbox();
+      if (setupForeground === foregroundRevision || !mayRead()) return;
+      const message = status === 'ready' ? 'Устройство Friends подготовлено.'
+        : status === 'roster-expired' ? 'Срок действия реестра устройств истёк.'
+        : status === 'recovery-required' ? 'Для этого профиля требуется восстановление устройства.'
+        : 'Не удалось подготовить устройство Friends.';
+      void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
+    },
+  });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
@@ -257,7 +286,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   let enrollmentForeground;
   registerFriendsRelayEnrollmentIPC({
     ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
-    identity, devices: relayDevice, rosters: new DMRosterReader(new DMRosterCheckpointStore(credentials)), membership: membershipClient,
+    identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,
     async confirmEnrollment({ profileId, serverId, route }) {
       enrollmentForeground = foregroundRevision;
       const action = t('Запросить допуск к Relay');
@@ -517,10 +546,21 @@ module.exports = Object.freeze({
   // provider before Paw starts. The packaged entry and renderer cannot enable it.
   configureDevelopmentFriendsMessaging(messaging) {
     if (app.isPackaged || bootstrapStarted || developmentFriendsMessaging ||
-        (!messaging?.requestActions && !messaging?.inbox && !messaging?.fileOutbox && typeof messaging?.stage !== 'function')) {
+        (!messaging?.requestActions && !messaging?.inbox && !messaging?.fileOutbox && !messaging?.interactiveHistoryLimits &&
+          typeof messaging?.readFirstDeviceRosterPolicy !== 'function' && typeof messaging?.stage !== 'function')) {
       throw new Error('Development Friends messaging cannot be configured');
     }
-    const { outbox, fileOutbox, requestActions, inbox, authorizeReply } = messaging;
+    const { outbox, fileOutbox, requestActions, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
+    if (readFirstDeviceRosterPolicy !== undefined && typeof readFirstDeviceRosterPolicy !== 'function') {
+      throw new Error('Development Friends first-device policy cannot be configured');
+    }
+    const interactiveHistoryLimits = messaging.interactiveHistoryLimits === undefined ? undefined
+      : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
+    if (interactiveOutbox !== undefined && (!interactiveHistoryLimits ||
+        ['getDeviceId', 'openOutbox', 'resolveRoute'].some(method => typeof interactiveOutbox?.[method] !== 'function') ||
+        !Number.isSafeInteger(interactiveOutbox.pageLimit) || interactiveOutbox.pageLimit <= 0)) {
+      throw new Error('Development Friends interactive outbox cannot be configured');
+    }
     if (authorizeReply !== undefined && (typeof messaging.stage !== 'function' || typeof authorizeReply !== 'function')) {
       throw new Error('Development Friends reply authorization cannot be configured');
     }
@@ -544,6 +584,7 @@ module.exports = Object.freeze({
     }
     developmentFriendsMessaging = Object.freeze({
       ...(typeof messaging.stage === 'function' && { stage: messaging.stage.bind(messaging) }),
+      ...(readFirstDeviceRosterPolicy && { readFirstDeviceRosterPolicy: readFirstDeviceRosterPolicy.bind(messaging) }),
       ...(authorizeReply && { authorizeReply: authorizeReply.bind(messaging) }),
       ...(requestActions && { requestActions: Object.freeze({
         resolveRequest: requestActions.resolveRequest.bind(requestActions),
@@ -554,6 +595,11 @@ module.exports = Object.freeze({
         subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),
       ...(outbox && { outbox: Object.freeze({
         getDeviceId: outbox.getDeviceId.bind(outbox), resolveRoute: outbox.resolveRoute.bind(outbox),
+      }) }),
+      ...(interactiveHistoryLimits && { interactiveHistoryLimits }),
+      ...(interactiveOutbox && { interactiveOutbox: Object.freeze({
+        getDeviceId: interactiveOutbox.getDeviceId.bind(interactiveOutbox), openOutbox: interactiveOutbox.openOutbox.bind(interactiveOutbox),
+        resolveRoute: interactiveOutbox.resolveRoute.bind(interactiveOutbox), pageLimit: interactiveOutbox.pageLimit,
       }) }),
       ...(fileOutbox && { fileOutbox: Object.freeze({ authorizeLocal: fileOutbox.authorizeLocal.bind(fileOutbox),
         ...(fileOutbox.resolveTargets && { getDeviceId: fileOutbox.getDeviceId.bind(fileOutbox),

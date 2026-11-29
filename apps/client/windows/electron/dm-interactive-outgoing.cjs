@@ -167,6 +167,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       await writeRecord(tx, authored, eventKey, author, true);
       await writeRecord(tx, writers, writerKey, { sequence: body.writerSequence, eventId: body.event.id });
     }
+    return !known;
   }
 
   async function stage({ address: input, body: inputBody, expiresAtMs }) {
@@ -208,14 +209,23 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
             return { status: 'already-staged' };
           }
           if (typeof tx.encryptMessage !== 'function') throw new OutgoingUnavailable();
-          await recordEvent(tx, scope, body, authorization, definitionDigest);
-          await queueEnvelope(tx, address, check(expiresAtMs));
+          const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest);
+          const sentAtMs = check(expiresAtMs);
+          await queueEnvelope(tx, address, sentAtMs);
           const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
           await tx.saveOutgoing(address, ciphertext);
           await writeRecord(tx, envelopes, physicalKey, { ...marker, packetDigest: digest(ciphertext) }, true);
           await writeRecord(tx, targets, targetKey, { envelopeId: address.envelopeId }, true);
+          let historyChanged;
+          if (body.definition) {
+            historyChanged = await tx.saveOutgoingInteractiveHistory(address, { messageId: body.rootMessageId,
+              text: body.definition.title, sentAtMs, expiresAtMs });
+          } else if (freshEvent) {
+            historyChanged = await tx.markInteractiveHistoryChanged?.({ profileId, peerId: scope.peerId, messageId: body.rootMessageId,
+              direction: body.authorProfileId === profileId ? 'outgoing' : 'incoming' });
+          }
           check(expiresAtMs);
-          return { status: 'staged' };
+          return { status: 'staged', ...(historyChanged && { historyChanged: true }) };
         } finally {
           plaintext.fill(0);
         }

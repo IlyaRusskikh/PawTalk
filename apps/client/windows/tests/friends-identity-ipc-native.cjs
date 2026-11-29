@@ -32,6 +32,12 @@ dialog.showOpenDialog = async () => {
   attachmentChooserOpened = true;
   return { canceled: true };
 };
+let approveSetup = false;
+const setupPrompts = [];
+dialog.showMessageBox = async (_parent, options) => {
+  setupPrompts.push(options);
+  return { response: approveSetup ? 1 : 0 };
+};
 delete process.env.PAWTALK_DEV_URL;
 process.argv.push('--smoke', '--offscreen-smoke');
 
@@ -46,7 +52,11 @@ const client = new Promise(resolve => {
     window.webContents.once('did-finish-load', () => resolve(window));
   });
 });
-require('../electron/main.cjs');
+const main = require('../electron/main.cjs');
+const withSetupPolicy = process.argv.includes('--with-first-device-policy');
+if (withSetupPolicy) main.configureDevelopmentFriendsMessaging({
+  readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }),
+});
 
 async function credentialNames() {
   try {
@@ -75,6 +85,7 @@ client.then(async window => {
       'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard',
       'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
+      'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
       'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
@@ -161,6 +172,28 @@ client.then(async window => {
   assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
   assert.equal(await run(rejected(copy(message + 'x'), 'FRIENDS_MESSAGE_COPY_INVALID_INPUT')), true);
   assert.equal(await run(rejected(`window.desktop.copyChatText(${JSON.stringify(message)})`, 'Invalid chat text')), true);
+  const previewSetup = () => run(`window.desktop.friendsFirstDeviceSetupPreview('${created.profileId}')`);
+  const applySetup = token => run(`window.desktop.friendsFirstDeviceSetupApply(${JSON.stringify(token)})`);
+  const setup = await previewSetup();
+  assert.deepEqual(await credentialNames(), afterCreate, 'preview must leave credentials untouched');
+  if (withSetupPolicy) {
+    assert.equal(setup.status, 'setup-required');
+    assert.deepEqual(Object.keys(setup).sort(), ['status', 'token']);
+    assert.deepEqual(await applySetup(setup.token), { status: 'cancelled' });
+    assert.deepEqual(await credentialNames(), afterCreate, 'cancel must leave credentials untouched');
+    assert.deepEqual(await applySetup(setup.token), { status: 'unavailable' });
+    assert.equal(setupPrompts.length, 1);
+    assert.ok(setupPrompts[0].detail.includes(created.profileId));
+    assert.equal(setupPrompts[0].detail.split('\n').length, 3);
+    approveSetup = true;
+    const nextSetup = await previewSetup();
+    assert.deepEqual(await applySetup(nextSetup.token), { status: 'ready' });
+    assert.deepEqual(await previewSetup(), { status: 'ready' });
+    assert.ok((await credentialNames()).length > afterCreate.length);
+  } else {
+    assert.deepEqual(setup, { status: 'policy-required' });
+    assert.equal(setupPrompts.length, 0);
+  }
   focused = false;
   window.emit('blur');
   assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
@@ -176,10 +209,11 @@ client.then(async window => {
   assert.deepEqual(await run(previewAttachment(attachment)), { status: 'locked' });
   assert.equal(copiedCard, message, 'denied calls must leave the clipboard untouched');
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'locked' });
+  assert.deepEqual(await previewSetup(), { status: 'locked' });
   assert.equal(attachmentDialogOpened, false, 'denied attachment requests do not open Save As');
   assert.equal(attachmentChooserOpened, false, 'denied outgoing attachment requests do not open the native chooser');
 
-  console.log('PASS Friends identity, contact card, guarded message copy and attachment denial IPC with real main and preload');
+  console.log(`PASS Friends identity, contact card, setup ${withSetupPolicy ? 'with policy' : 'without policy'}, guarded message copy and attachment denial IPC with real main and preload`);
   clearTimeout(watchdog);
   app.exit(0);
 }).catch(error => {

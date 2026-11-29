@@ -2366,10 +2366,13 @@ async function run() {
   const regular = history('1', '**Ordinary Markdown still works**').items[0];
   const displayCard = row => [...(messages()?.querySelectorAll('li') ?? [])]
     .find(item => item.id.endsWith(':' + row.messageId))?.querySelector('.friends-interactive-card');
+  const interactiveReads = [];
+  window.desktop.readFriendsConversationUpdates = (...args) => deferred(interactiveReads, args);
   await enterFriends([{ peerId }]);
   const interactiveOpen = opens.length;
   await click(peerId);
   (await request(opens, interactiveOpen, [peerId, null])).resolve({ ...queuePage, outgoingHistory:true,
+    deliveryToken:'interactive-delivery', updateCursor:'interactive-first',
     items:[closedPoll, hiddenPoll, cutoff, fork, checklist, budget, fileItem, regular] });
   await until(() => displayCard(hiddenPoll) && displayCard(checklist) && displayCard(budget), 'Protected interactive rows did not render');
   const hiddenCard = displayCard(hiddenPoll);
@@ -2394,6 +2397,16 @@ async function run() {
     messages().querySelector('.member-message-text strong')?.textContent === 'Ordinary Markdown still works' &&
     attachmentRow(fileItem)?.querySelector('.friends-attachment bdi').textContent === fileName,
     'Checklist states, literal labels, or existing text and attachment rendering changed');
+  const updatedPoll = { ...hiddenPoll, interactive: { ...closedPoll.interactive, own: hiddenPoll.interactive.own } };
+  const unknownCard = { ...cutoff, messageId:'9'.repeat(64), text:'Unloaded interactive row' };
+  const visibleOrder = [...messages().querySelectorAll('li[id]')].map(row => row.id);
+  (await request(interactiveReads, 0, [peerId, 'interactive-delivery', 'interactive-first'])).resolve({
+    status:'ready', items:[], changedItems:[updatedPoll, unknownCard], updateCursor:'interactive-next', hasMore:false,
+  });
+  await until(() => displayCard(hiddenPoll)?.querySelector('.poll-count'), 'Live poll revision did not update the visible card');
+  check(JSON.stringify([...messages().querySelectorAll('li[id]')].map(row => row.id)) === JSON.stringify(visibleOrder) &&
+    !shown(unknownCard.text) && displayCard(closedPoll).closest('li').querySelector('[aria-label="В очереди"]'),
+    'A poll revision inserted an unloaded row, reordered history, or changed a delivery status');
   for (const clear of listeners) clear();
   await until(() => !profile()?.querySelector('.friends-interactive-card'), 'Lock left protected interactive content visible');
 

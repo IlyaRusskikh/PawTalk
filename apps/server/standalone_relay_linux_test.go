@@ -132,9 +132,12 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	}
 	t.Setenv(relayStartupBindingEnv, string(bindingJSON))
 	t.Setenv(relayStartupGenesisEnv, genesis)
+	policy, exchangeDevices := enhancedManagedRelayExchangePolicy(t, policy, scope)
+	ready := make(chan relayDeviceMailbox, 1)
+	relayOwner := provisionedManagedRelayExchangeOwner(configuredStandaloneLinuxRelayOwner(policy), exchangeDevices, ready)
 	ended := make(chan error, 1)
 	go func() {
-		ended <- serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, dir, policy, listener)
+		ended <- serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, dir, relayOwner, listener)
 	}()
 	var stopOnce sync.Once
 	stop := func() {
@@ -245,6 +248,7 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	}
 	request(http.MethodPost, relayMailboxHTTPPath, strings.Replace(challenge, claim.ProfileID, strings.Repeat("8", 64), 1),
 		http.StatusForbidden, nil)
+	verifyManagedStandaloneRelayExchange(t, ctx, listener.Addr().String(), certificate, waitManagedRelayExchangeMailbox(t, ctx, ready), exchangeDevices)
 	t.Log("native read-only Manager mount qualified the mailbox and its private generation attachment store alongside Community API 3 and LiveKit")
 	if err := os.WriteFile(filepath.Join(dir, "mailbox-verified"), nil, 0600); err != nil {
 		t.Fatal(err)

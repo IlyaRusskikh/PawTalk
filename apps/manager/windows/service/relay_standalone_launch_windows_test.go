@@ -279,6 +279,19 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	}
 	request(http.MethodPost, mailbox, strings.Replace(challenge, strings.Repeat("4", 64), strings.Repeat("a", 64), 1),
 		http.StatusForbidden, nil)
+	if err := os.WriteFile(filepath.Join(dir, "fixture-start-exchange"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, err := os.Stat(filepath.Join(dir, "fixture-exchange-verified"))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || ctx.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {
+			t.Fatalf("managed two-profile exchange did not finish: %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
 	worker.stop()
 	select {
 	case err := <-hostDone:

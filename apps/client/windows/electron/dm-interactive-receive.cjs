@@ -159,29 +159,43 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
       sequence: writerSequence, previousId: previousWriterEventId };
     const fault = current.fault || Number(current.claims.some(savedClaim => writerConflict(claim, savedClaim)));
     let projection;
+    let journalStatus;
     if (fault) {
       projection = writerFork();
     } else {
       const proof = {};
       verifiedEvents.set(proof, { tx, content: { scope, event } });
       try {
-        projection = (await journal.append(tx, scope, proof)).projection;
+        const admitted = await journal.append(tx, scope, proof);
+        journalStatus = admitted.status;
+        projection = admitted.projection;
       } finally {
         verifiedEvents.delete(proof);
       }
     }
     const claims = fault || projection.status === 'capacity-incomplete' || current.claims.some(savedClaim => savedClaim.eventId === event.id)
       ? current.claims : [...current.claims, claim].sort((left, right) => compare(left.eventId, right.eventId));
-    await putRecord(tx, admissionNamespace, objectKey(scope), { ...current, fault, claims, envelopes: current.envelopes + 1 }, maxAdmissionBytes);
-    const marker = Buffer.from(JSON.stringify({ version: 1, scope, packetDigest, originAuthorization, recipientAuthorization }), 'utf8');
+    const journalIncomplete = projection.status === 'capacity-incomplete';
+    const historyRoot = !!body.definition && !fault && !journalIncomplete;
+    await putRecord(tx, admissionNamespace, objectKey(scope), { ...current, fault, claims,
+      ...(journalIncomplete && { journalIncomplete }), envelopes: current.envelopes + 1 }, maxAdmissionBytes);
+    const marker = Buffer.from(JSON.stringify({ version: 1, scope, packetDigest, originAuthorization, recipientAuthorization,
+      ...(historyRoot && { historyRoot }) }), 'utf8');
     try {
       if (marker.length > maxAdmissionBytes) throw full();
       await tx.reserveIncomingInteractive(address, marker);
     } finally {
       marker.fill(0);
     }
+    let historyChanged;
+    if (historyRoot) {
+      historyChanged = await tx.publishIncomingInteractiveHistory(address, { messageId: rootMessageId, text: body.definition.title });
+    } else if (journalStatus === 'appended' || (fault && !current.fault) || (journalIncomplete && !current.journalIncomplete)) {
+      historyChanged = await tx.markInteractiveHistoryChanged?.({ profileId, peerId: scope.peerId, messageId: rootMessageId,
+        direction: authorProfileId === profileId ? 'outgoing' : 'incoming' });
+    }
     check(scope);
-    return { duplicate: false, projection };
+    return { duplicate: false, projection, ...(historyChanged && { historyChanged: true }) };
   }
 
   return Object.freeze({ stage, retry, read });

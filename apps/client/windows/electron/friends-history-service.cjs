@@ -15,6 +15,8 @@ const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
 const { readStoredDMOutgoingFile, retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
+const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive-history.cjs');
+const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
@@ -390,6 +392,8 @@ function projectConversations(page) {
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged,
   messaging, attachmentFiles }) {
+  const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
+    : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
   const cursors = new Map();
   const searchCursors = new Map();
   const bookmarkCursors = new Map();
@@ -1510,12 +1514,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return token;
   }
 
-  function updateCursorFor(scope, after, inboxThrough) {
+  function updateCursorFor(scope, after, inboxThrough, interactiveAfter) {
     for (const [cursor, position] of scope.cursors) {
-      if (position.after === after && position.inboxThrough === inboxThrough) return cursor;
+      if (position.after === after && position.inboxThrough === inboxThrough && position.interactiveAfter === interactiveAfter) return cursor;
     }
     const cursor = randomBytes(16).toString('hex');
-    scope.cursors.set(cursor, { after, inboxThrough });
+    scope.cursors.set(cursor, { after, inboxThrough, interactiveAfter });
     if (scope.cursors.size > maxUpdateCursors) scope.cursors.delete(scope.cursors.keys().next().value);
     return cursor;
   }
@@ -1542,7 +1546,25 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           typeof delta.hasMore !== 'boolean' || delta.inboxHead !== head || position.inboxThrough > head) {
         throw new Error('Invalid Friends conversation update');
       }
-      const { payload } = projectPage({ items: delta.items, nextCursor: null }, false, 'delivery');
+      const projected = projectPage({ items: delta.items, nextCursor: null }, false, 'delivery');
+      const { payload } = await includeInteractiveHistory(tx, { profileId, peerId, epoch }, projected);
+      let interactiveAfter = position.interactiveAfter;
+      let interactiveHasMore = false;
+      let changedItems;
+      if (interactiveAfter !== undefined) {
+        const changes = await tx.readConversationInteractiveUpdates({
+          profileId, peerId, after: interactiveAfter, limit: pageSize, nowMs: now(),
+        });
+        if (!Number.isSafeInteger(changes?.through) || changes.through < interactiveAfter ||
+            typeof changes.hasMore !== 'boolean' || (changes.hasMore && changes.through === interactiveAfter)) {
+          throw new Error('Invalid Friends interactive history revision');
+        }
+        const changed = projectPage({ items: changes.items, nextCursor: null }, false, 'delivery');
+        await includeInteractiveHistory(tx, { profileId, peerId, epoch }, changed);
+        changedItems = changed.payload.items;
+        interactiveAfter = changes.through;
+        interactiveHasMore = changes.hasMore;
+      }
       if (!Array.isArray(delta.coverage)) throw new Error('Missing Friends conversation update coverage');
       const coverage = conversationCoverage(delta, payload.items);
 
@@ -1557,7 +1579,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
       const result = { status: 'ready', items: payload.items,
-        updateCursor: updateCursorFor(scope, delta.through, inboxThrough), hasMore: delta.hasMore };
+        updateCursor: updateCursorFor(scope, delta.through, inboxThrough, interactiveAfter),
+        hasMore: delta.hasMore || interactiveHasMore,
+        ...(changedItems?.length > 0 && { changedItems }) };
       if (firstUnread !== null && firstUnread <= inboxThrough && inboxThrough > scope.initialInboxHead) {
         result.unreadFrom = firstUnread;
         if (scope.initialCovered || readThrough >= scope.initialInboxHead || firstUnread > scope.initialInboxHead) {
@@ -1667,6 +1691,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (!Number.isSafeInteger(updateHead?.head) || updateHead.head < 0 || updateHead.inboxHead !== head) {
             throw new Error('Invalid Friends conversation update head');
           }
+          if (interactiveHistoryLimits && typeof tx.readConversationInteractiveHead === 'function' &&
+              typeof tx.readConversationInteractiveUpdates === 'function') {
+            const interactiveHead = await tx.readConversationInteractiveHead({ profileId, peerId });
+            if (!Number.isSafeInteger(interactiveHead) || interactiveHead < 0) {
+              throw new Error('Invalid Friends interactive history head');
+            }
+            updateHead = { ...updateHead, interactiveHead };
+          }
         }
       }
       if (!allowed(epoch)) return { status: 'locked' };
@@ -1675,7 +1707,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now() }) : null;
       if (options.cursor?.phase === 'timeline' && !timeline) throw new Error('Friends conversation timeline is unavailable');
       const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, includeCoverage: true });
-      const { payload, cursor } = projectPage(page, false, timeline === null ? false : 'delivery');
+      const projected = projectPage(page, false, timeline === null ? false : 'delivery');
+      const { payload, cursor } = await includeInteractiveHistory(tx, { profileId, peerId, epoch }, projected);
       if (!allowed(epoch)) return { status: 'locked' };
       const draft = seek ? null : await pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs);
       if (!allowed(epoch)) return { status: 'locked' };
@@ -1724,6 +1757,26 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     if (cursor?.phase === 'timeline') throw new Error('Friends local timeline is unavailable');
     return projectPage(await tx.readIncomingHistory(input), includeReceivedAt, mixed ? 'local' : false);
+  }
+
+  async function includeInteractiveHistory(tx, { profileId, peerId, epoch }, page) {
+    if (!interactiveHistoryLimits || typeof tx.getState !== 'function' || typeof tx.readInboxActivityHead !== 'function') return page;
+    const requireCurrent = () => allowed(epoch);
+    for (const row of page.payload.items) {
+      if (!requireCurrent()) break;
+      try {
+        const interactive = await readFriendsInteractiveHistorySnapshot(tx, {
+          profileId, peerId, row, limits: interactiveHistoryLimits, requireCurrent,
+        });
+        if (interactive && requireCurrent()) row.interactive = interactive;
+      } catch (error) {
+        if (!requireCurrent()) break;
+        if (error?.code !== 'DM_INTERACTIVE_ADMISSION_INVALID' && error?.code !== 'FRIENDS_INTERACTIVE_JOURNAL_INVALID') throw error;
+        // A bad interactive record cannot disclose a partial projection or
+        // make the rest of the already authorized history inaccessible.
+      }
+    }
+    return page;
   }
 
   async function readArchiveList(tx, { profileId, cursor, limit }, epoch) {
@@ -1945,7 +1998,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const input = { ...options, peerId: request.peerId };
         page = await store.transaction?.(async tx => {
           if (typeof tx.readConversationTimeline !== 'function') return null;
-          const archived = await readLocalHistory(tx, input);
+          const archived = await includeInteractiveHistory(tx, { profileId, peerId: request.peerId, epoch },
+            await readLocalHistory(tx, input));
           archived.payload.outgoingHistory = true;
           return archived;
         }) ?? projectPage(await store.readIncomingHistory(input));
@@ -2033,7 +2087,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             deliverySlot.initialInboxHead = inboxHead;
             deliverySlot.initialCovered = projection.unread === null || projection.markThrough !== null;
             deliverySlot.cursors = new Map();
-            payload.updateCursor = updateCursorFor(deliverySlot, head, inboxHead);
+            payload.updateCursor = updateCursorFor(deliverySlot, head, inboxHead, projection.updateHead.interactiveHead);
           }
         }
       }

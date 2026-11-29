@@ -20,6 +20,10 @@ function storageUnavailable(error: unknown) {
 
 type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
+  firstDevice?: {
+    preview(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
+    apply(token: string): Promise<FriendsFirstDeviceSetupResult>;
+  };
   history?: FriendsHistoryAccess;
   directory?: {
     contacts: NonNullable<NonNullable<Window['desktop']>['listFriendsContacts']>;
@@ -44,6 +48,7 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
+    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply,
     showFriendsContactCard, copyShownFriendsContactCard,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
@@ -62,6 +67,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity,
+      firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
+        ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
@@ -98,7 +105,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear, relayChoices,
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, onPrivacyClear, relayChoices, firstDevice,
   history, directory, blocked, page, headingRef, onCreated, onOpenFriends, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -273,6 +280,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           <input ref={profileInput} value={state.profileId} readOnly
             onFocus={event => event.currentTarget.select()}/>
         </label>
+        {firstDevice && <FriendsFirstDeviceControl key={state.profileId} profileId={state.profileId}
+          {...firstDevice} onClear={onPrivacyClear}/>}
         {copy && <Button type="button" aria-disabled={copyStatus.status === 'copying' || undefined}
           onClick={() => void copyProfile(state.profileId, 'id')}>
           {t('Скопировать ID профиля')}
@@ -352,6 +361,101 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         contacts={directory && { list: directory.contacts, onClear: directory.onClear, onChanged: directory.onChanged }}/>
       : <p role="status">{t('Локальная история недоступна.')}</p>)}
   </section>;
+}
+
+const firstDeviceMessages = {
+  ready: 'Устройство Friends подготовлено.',
+  'roster-expired': 'Срок действия реестра устройств истёк.',
+  'recovery-required': 'Для этого профиля требуется восстановление устройства.',
+} as const;
+
+function FriendsFirstDeviceControl({ profileId, preview, apply, onClear }: NonNullable<FriendsProfileAccess['firstDevice']> & {
+  profileId: string;
+  onClear?: FriendsProfileAccess['onPrivacyClear'];
+}) {
+  const [state, setState] = useState<FriendsFirstDeviceSetupPreview | { status: 'apply-error' }>();
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const revision = useRef(0);
+  const mounted = useRef(false);
+  const pending = useRef(false);
+  const foreground = () => !document.hidden && document.hasFocus();
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    function clear() {
+      revision.current++;
+      pending.current = false;
+      setState(undefined);
+      setBusy(false);
+    }
+    function focus() { setAttempt(value => value + 1); }
+    function visibility() { if (document.hidden) clear(); }
+    const unsubscribe = onClear?.(clear);
+    window.addEventListener('blur', clear);
+    window.addEventListener('focus', focus);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      mounted.current = false;
+      revision.current++;
+      unsubscribe?.();
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('focus', focus);
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [onClear]);
+
+  useEffect(() => {
+    if (!foreground() || pending.current) return;
+    const current = ++revision.current;
+    void preview(profileId).then(result => {
+      if (revision.current !== current || !foreground()) return;
+      setState(result.status === 'setup-required' ? { status: result.status, token: result.token } : { status: result.status });
+    }, () => {
+      if (revision.current === current && foreground()) setState(undefined);
+    });
+    return () => { if (revision.current === current) revision.current++; };
+  }, [attempt, preview, profileId]);
+
+  async function prepareDevice() {
+    if (state?.status !== 'setup-required' || pending.current || !foreground()) return;
+    const current = ++revision.current;
+    const isCurrent = () => revision.current === current && foreground();
+    pending.current = true;
+    setBusy(true);
+    try {
+      const { status } = await apply(state.token);
+      if (!isCurrent()) {
+        // Refocus can precede settlement of the native modal. Read a fresh
+        // status once setup finishes, without displaying the retired reply.
+        if (mounted.current && foreground()) setAttempt(value => value + 1);
+        return;
+      }
+      if (status === 'cancelled') {
+        setState(undefined);
+        setAttempt(value => value + 1);
+      } else if (status === 'ready' || status === 'roster-expired' || status === 'recovery-required' || status === 'locked') {
+        setState({ status });
+      } else {
+        setState({ status: 'apply-error' });
+      }
+    } catch {
+      if (isCurrent()) setState({ status: 'apply-error' });
+    } finally {
+      if (isCurrent()) {
+        pending.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
+  if (state?.status === 'setup-required') return <Button type="button" disabled={busy}
+    onClick={() => void prepareDevice()}>{t(busy ? 'Подготавливаем устройство…' : 'Подготовить это устройство')}</Button>;
+  if (state?.status === 'ready' || state?.status === 'roster-expired' || state?.status === 'recovery-required') {
+    return <p role="status">{t(firstDeviceMessages[state.status])}</p>;
+  }
+  if (state?.status === 'apply-error') return <p role="alert" className="text-error">{t('Не удалось подготовить устройство Friends.')}</p>;
+  return null;
 }
 
 function FriendsBlocked({ list, onClear, get, change }: NonNullable<FriendsProfileAccess['blocked']>) {

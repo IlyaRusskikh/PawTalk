@@ -585,6 +585,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           waitingForCommit = reply.updateCursor === cursor ? undefined : { cursor, epoch };
           wanted ||= reply.hasMore && reply.updateCursor !== cursor;
           const updatedItems = new Map(reply.items.map(item => [historyKey(item), item]));
+          const changedItems = new Map(reply.changedItems?.map(item => [historyKey(item), item.interactive]));
           const container = updatedItems.size ? archive.current?.closest<HTMLElement>('.friends-workspace, .home-screen') : null;
           if (container && container.scrollHeight - container.clientHeight - container.scrollTop <= nearLatestPixels) {
             liveScroll.current = { container, epoch, token, cursor: reply.updateCursor };
@@ -594,14 +595,18 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 request.current !== epoch || liveEpoch.current !== scopeEpoch) return previous;
             const readProgress = { unreadFrom: reply.unreadFrom ?? previous.unreadFrom,
               readToken: reply.readToken ?? previous.readToken, liveReadToken: reply.readToken ?? previous.liveReadToken };
-            if (updatedItems.size === 0) return { ...previous, updateCursor: reply.updateCursor, ...readProgress };
+            const items = changedItems.size ? previous.items.map(item => {
+              const key = historyKey(item);
+              return changedItems.has(key) ? { ...item, interactive: changedItems.get(key) } : item;
+            }) : previous.items;
+            if (updatedItems.size === 0) return { ...previous, items, updateCursor: reply.updateCursor, ...readProgress };
             const optimistic = new Set(previous.awaitingTimeline);
-            const known = new Set(previous.items.map(historyKey));
+            const known = new Set(items.map(historyKey));
             const additions = new Map([...updatedItems].filter(([key]) => optimistic.has(key) || !known.has(key)));
             const ahead = [...optimistic].filter(key => !additions.has(key));
-            const remaining = previous.items.filter(item => !additions.has(historyKey(item)));
+            const remaining = items.filter(item => !additions.has(historyKey(item)));
             const aheadKeys = new Set(ahead);
-            const delivered = new Set(previous.items.filter(item => item.direction === 'outgoing' && item.deliveryStatus === 'device-delivered')
+            const delivered = new Set(items.filter(item => item.direction === 'outgoing' && item.deliveryStatus === 'device-delivered')
               .map(historyKey));
             const reconciled = [...additions].map(([key, item]) => item.direction === 'outgoing' && delivered.has(key)
               ? { ...item, deliveryStatus: 'device-delivered' as const } : item);

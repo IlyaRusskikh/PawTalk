@@ -81,7 +81,7 @@ function canonicalEvent(input, scope, maxEventBytes) {
   return { normalized, serialized };
 }
 
-function limitsFor(limits) {
+function validateFriendsInteractiveJournalLimits(limits) {
   const fields = ['maxEventBytes', 'maxEvents', 'maxJournalBytes'];
   if (!exactFields(limits, fields) || fields.some(field => !Number.isSafeInteger(limits[field]) || limits[field] <= 0) ||
       limits.maxJournalBytes > storageValueCeiling || limits.maxEventBytes > limits.maxJournalBytes) {
@@ -105,7 +105,7 @@ function byJournalOrder(left, right) {
 function createFriendsInteractiveJournal({ profileId, limits: rawLimits, requireCurrent, verifyEvent }) {
   if (typeof profileId !== 'string' || !idPattern.test(profileId) || typeof requireCurrent !== 'function' ||
       typeof verifyEvent !== 'function') throw new TypeError('Friends interactive journal authority is required');
-  const limits = limitsFor(rawLimits);
+  const limits = validateFriendsInteractiveJournalLimits(rawLimits);
 
   function check(scope) {
     if (requireCurrent(scope) !== true) throw unauthorized();
@@ -197,4 +197,4 @@ function createFriendsInteractiveJournal({ profileId, limits: rawLimits, require
   return Object.freeze({ append, read });
 }
 
-module.exports = { createFriendsInteractiveJournal };
+module.exports = { createFriendsInteractiveJournal, validateFriendsInteractiveJournalLimits };

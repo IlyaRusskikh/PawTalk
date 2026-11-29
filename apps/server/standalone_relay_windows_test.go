@@ -123,8 +123,25 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 			}
 		}
 	}()
-	if err := serveStandaloneWindowsRelayFromOwner(ctx, runtime, state, certificate, windows.Handle(handle),
-		user.User.Sid, binding, genesis, policy, listener); err != nil {
+	policy, exchangeDevices := enhancedManagedRelayExchangePolicy(t, policy, scope)
+	ready := make(chan relayDeviceMailbox, 1)
+	relayOwner := provisionedManagedRelayExchangeOwner(func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+		return prepareStandaloneWindowsRelay(ctx, store, windows.Handle(handle), user.User.Sid, binding, genesis, policy)
+	}, exchangeDevices, ready)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, directory, relayOwner, listener)
+	}()
+	defer func() {
+		cancel()
+		if err := <-ended; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitManagedRelayFixtureMarker(t, ctx, filepath.Join(directory, "fixture-start-exchange"))
+	verifyManagedStandaloneRelayExchange(t, ctx, listener.Addr().String(), certificate, waitManagedRelayExchangeMailbox(t, ctx, ready), exchangeDevices)
+	if err := os.WriteFile(filepath.Join(directory, "fixture-exchange-verified"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	<-ctx.Done()
 }

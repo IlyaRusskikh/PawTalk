@@ -3,6 +3,9 @@ interface UpdateState { status: 'idle' | 'checking' | 'check-failed' | 'availabl
 interface AudioContext { setSinkId(sinkId: string): Promise<void>; }
 interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?: 2 | 3; e2ee?: boolean; name?: string; port?: number; mapped?: boolean; internet?: boolean; localAddress?: string; invitations?: string[]; message?: string; }
 interface PublicFriendsIdentity { profileId: string; }
+type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
+type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
+type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsRelayChoice = { token: string; route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string } };
@@ -108,6 +111,7 @@ type FriendsConversationSendResult = { status: 'queued' | 'recovered'; messageId
 type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
+  changedItems?: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   updateCursor: string;
   hasMore: boolean;
   readToken?: string;
@@ -145,6 +149,8 @@ interface Window {
     changeFriendsRelationship?(peerId: string, action: FriendsRelationshipAction, token: string): Promise<FriendsRelationshipChangeResult>;
     listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
+    friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
+    friendsFirstDeviceSetupApply?(token: string): Promise<FriendsFirstDeviceSetupResult>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
     showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number }>;
     copyShownFriendsContactCard?(profileId: string, text: string): Promise<void>;

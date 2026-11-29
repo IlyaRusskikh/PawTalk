@@ -70,6 +70,16 @@ class FriendsIdentity {
     return saved === null ? null : rootPublicIdentity(readRootCredential(saved).privateKey);
   }
 
+  // Main-only classification for the explicit first-device setup. This must
+  // never attempt to initialize a key or repair a missing checkpoint.
+  async readLocalRosterSetup(expectedProfileId) {
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (root.status) return { status: root.status };
+    const { profileId, profileKey, legacy, genesis } = root;
+    if (legacy) return { status: 'existing-profile', profileId, profileKey };
+    return genesis ? { status: 'genesis', profileId, profileKey, genesis } : { status: 'fresh', profileId, profileKey };
+  }
+
   // An enrollment policy explicitly supplies deadlines. Store the exact
   // signed genesis alongside the fresh root before publishing its checkpoint.
   // Older or recovered root-only credentials cannot sign a new genesis here.

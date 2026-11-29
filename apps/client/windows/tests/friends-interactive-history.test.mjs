@@ -12,12 +12,14 @@ import history from '../electron/friends-interactive-history.cjs';
 import storeModule from '../electron/dm-transactional-state.cjs';
 import pairsModule from '../electron/friends-pair-store.cjs';
 import rootModule from '../electron/friends-root-public.cjs';
+import historyService from '../electron/friends-history-service.cjs';
 
 const { acceptDiscoveredDMEnvelope, encodeDMText } = delivery;
 const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope, interactiveDeviceRef } = frame;
 const { createDMInteractiveReceiver } = incoming;
 const { createDMInteractiveOutbox } = outgoing;
 const { readFriendsInteractiveHistorySnapshot } = history;
+const { createFriendsHistoryService } = historyService;
 const { DMTransactionalState } = storeModule;
 const { FriendsPairStore } = pairsModule;
 const id = value => value.toString(16).padStart(64, '0');
@@ -66,6 +68,9 @@ test('the root definition is canonical v2, with exact mapped option IDs and byte
 
 function memoryConnection(committed) {
   let pending;
+  const list = (prefix, before, limit) => [...pending].filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
+    .sort(([left], [right]) => (right > left) - (right < left)).slice(0, limit)
+    .map(([key, bytes]) => [key.slice(prefix.length), Buffer.from(bytes)]);
   return {
     begin() { pending = new Map(committed); },
     commit() { committed.clear(); for (const entry of pending) committed.set(...entry); },
@@ -77,10 +82,9 @@ function memoryConnection(committed) {
     },
     remove(key) { pending.delete(key); },
     listInbox(prefix, before, limit) {
-      return [...pending].filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
-        .sort(([left], [right]) => (right > left) - (right < left)).slice(0, limit)
-        .map(([key, bytes]) => [key.slice(prefix.length), Buffer.from(bytes)]);
+      return list(prefix, before, limit);
     },
+    listConversationTimeline(owner, peer, before, limit) { return list(`timeline.${owner}.${peer}.`, before, limit); },
     countIncomingUnread(owner, peer, after) {
       const prefix = `history.${owner}.${peer}.`;
       const visible = [...pending].filter(([key, bytes]) => key.startsWith(prefix) && Number(key.slice(prefix.length)) > after &&
@@ -98,9 +102,10 @@ async function fixture(t, native) {
   const rows = new Map();
   const open = mode => new DMTransactionalState(native ? native.open(database, dbKey, mode) : memoryConnection(rows), profileId);
   let raw = open('initialize');
-  let failReservation = false;
+  let failPublication = false;
   let allowDefinitionV2 = false;
   let encrypted = 0;
+  const authorizedTarget = new Map([[toPeer.recipientDeviceId, binding.originAuthorization]]);
   const storage = { transaction: callback => raw.transaction(tx => callback(Object.freeze({ ...tx,
     async decryptMessage(address, bytes) {
       assert.deepEqual(address, { ...fromPeer, envelopeId: address.envelopeId });
@@ -110,9 +115,10 @@ async function fixture(t, native) {
     },
     async encryptReceipt() { return Buffer.from([2, 3]); },
     async encryptMessage() { encrypted++; return Buffer.from([2, 4]); },
-    async reserveIncomingInteractive(...input) {
-      if (failReservation) throw new Error('fixture reservation failure');
-      await tx.reserveIncomingInteractive(...input);
+    async publishIncomingInteractiveHistory(...input) {
+      const saved = await tx.publishIncomingInteractiveHistory(...input);
+      if (failPublication) throw new Error('fixture history write failure');
+      return saved;
     },
   }))) };
   const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
@@ -126,8 +132,8 @@ async function fixture(t, native) {
     limits: { maxPayloadBytes: 4096, maxEnvelopeRecords: 20, maxAdmissionBytes: 8192, journal }, authorizePeer: () => binding });
   const outbox = createDMInteractiveOutbox({ ...settings, deviceId: toPeer.senderDeviceId, now: () => 100,
     limits: { maxPayloadBytes: 4096, maxPendingEnvelopes: 8, journal },
-    authorizePeer: () => ({ originAuthorization: binding.recipientAuthorization,
-      recipientAuthorization: binding.originAuthorization, allowDefinitionV2 }) });
+    authorizePeer: ({ address }) => ({ originAuthorization: binding.recipientAuthorization,
+      recipientAuthorization: authorizedTarget.get(address.recipientDeviceId), allowDefinitionV2 }) });
   t.after(async () => {
     await raw.close();
     dbKey.fill(0);
@@ -140,6 +146,7 @@ async function fixture(t, native) {
     saveText: (text, messageId = rootScope.rootMessageId) => receive(incomingAddress(70), encodeDMText(incomingAddress(70), messageId, text)),
     stage: (body, address = toPeer) => outbox.stage({ address, body, expiresAtMs: 200 }),
     prepared: (address = toPeer) => raw.transaction(tx => outbox.readPrepared(tx, address)),
+    timeline: () => raw.transaction(tx => tx.readConversationTimeline({ profileId, peerId, cursor: null, limit: 20, nowMs: 100 })),
     async snapshot(messageId = rootScope.rootMessageId, transform = item => item) {
       return raw.transaction(async tx => {
         const real = (await row(tx)).items.find(item => item.messageId === messageId);
@@ -148,8 +155,16 @@ async function fixture(t, native) {
     },
     remove: () => raw.transaction(tx => tx.removeIncomingHistory({ profileId, peerId, messageId: rootScope.rootMessageId })),
     raw: callback => raw.transaction(callback),
-    failWrite: value => { failReservation = value; },
+    failWrite: value => { failPublication = value; },
+    historyService() {
+      const service = createFriendsHistoryService({ readIdentity: async () => ({ profileId }),
+        openStore: async () => ({ transaction: callback => raw.transaction(callback), close: async () => {} }),
+        mayRead: () => true, now: () => 100, messaging: { interactiveHistoryLimits: journal } });
+      t.after(() => service.close());
+      return service;
+    },
     setCapability: value => { allowDefinitionV2 = value; },
+    authorizeTarget: (deviceId, authorization) => authorizedTarget.set(deviceId, authorization),
     encryptions: () => encrypted,
     async reopen() { await raw.close(); raw = open('open'); },
   };
@@ -158,21 +173,30 @@ async function fixture(t, native) {
 async function assertScopedProjection(t, native) {
   const f = await fixture(t, native);
   const body = { ...eventBody(poll), definition };
-  await f.saveText(title);
   assert.equal(await f.snapshot(), null);
   f.failWrite(true);
-  await assert.rejects(f.append(71, body), /fixture reservation failure/);
+  await assert.rejects(f.append(71, body), /fixture history write failure/);
   assert.equal(await f.snapshot(), null);
+  assert.deepEqual(await f.raw(tx => tx.readConversationTimelineHead({ profileId, peerId })), { head: 0, inboxHead: 0 });
   assert.equal(await f.raw(tx => tx.getState('test-ratchet', id(71))), null);
   assert.equal(await f.raw(tx => tx.getState('friends-interactive-definition', `${profileId}.${peerId}.${rootScope.objectId}`)), null);
   f.failWrite(false);
-  await f.append(71, body);
+  assert.equal((await f.append(71, body)).historyChanged, true);
   await f.reopen();
+  assert.equal((await f.append(71, body)).duplicate, true);
+  assert.equal((await f.append(93, body)).historyChanged, undefined, 'the same root from another envelope has only one logical row');
+  assert.deepEqual((await f.timeline()).items, [{ messageId: rootScope.rootMessageId, text: title, sequence: 1 }]);
 
   const peerVote = { id: id(72), type: 'poll.vote', parents: [poll.id], actorProfileId: peerId, choiceId: optionB };
-  await f.append(73, eventBody(peerVote, 2, poll.id));
+  assert.equal((await f.append(73, eventBody(peerVote, 2, poll.id))).historyChanged, true);
   const ownVote = { id: id(74), type: 'poll.vote', parents: [poll.id], actorProfileId: profileId, choiceId: optionA };
-  assert.deepEqual(await f.stage(eventBody(ownVote)), { status: 'staged' });
+  assert.deepEqual(await f.stage(eventBody(ownVote)), { status: 'staged', historyChanged: true });
+  assert.deepEqual(await f.raw(tx => tx.readConversationTimelineHead({ profileId, peerId })), { head: 1, inboxHead: 1 });
+  assert.equal(await f.raw(tx => tx.readConversationInteractiveHead({ profileId, peerId })), 2);
+  const changes = after => f.raw(tx => tx.readConversationInteractiveUpdates({ profileId, peerId, after, limit: 1, nowMs: 100 }));
+  const row = { messageId: rootScope.rootMessageId, text: title, sequence: 1 };
+  assert.deepEqual(await changes(0), { items: [row], through: 1, hasMore: true });
+  assert.deepEqual(await changes(1), { items: [row], through: 2, hasMore: false });
   const viewOptions = labels.map(({ label }, index) => ({ id: `option-${index}`, label }));
   const visible = { kind: 'poll', status: 'open', options: viewOptions, own: { status: 'choice', choiceId: 'option-0' } };
   assert.deepEqual(await f.snapshot(), visible);
@@ -182,6 +206,7 @@ async function assertScopedProjection(t, native) {
   await assert.rejects(f.append(77, { ...eventBody({ ...poll, id: collisionScope.rootEventId }, 1, null, collisionScope), definition }), definitionError);
   await assert.rejects(f.append(78, { ...body, definition: { ...definition, showInterim: true } }), definitionError);
   await assert.rejects(f.append(79, eventBody(poll)), definitionError);
+  await assert.rejects(f.saveText(title), /reserved for an interactive event/);
   assert.deepEqual(await f.snapshot(), visible);
 
   const closed = { id: id(80), type: 'poll.close', actorProfileId: peerId, deviceRef: closeDeviceRef, parents: [peerVote.id, ownVote.id] };
@@ -190,12 +215,42 @@ async function assertScopedProjection(t, native) {
     options: [{ choiceId: 'option-0', votes: 1 }, { choiceId: 'option-1', votes: 1 }] } });
   assert.equal(await f.remove(), true);
   assert.equal(await f.snapshot(), null);
+  assert.deepEqual(await changes(2), { items: [], through: 3, hasMore: false });
+  assert.equal((await f.append(94, body)).historyChanged, undefined);
+  assert.deepEqual((await f.timeline()).items, []);
 }
 
 test('authenticated root, admitted journal and exact directional history row produce only visible fields', t => assertScopedProjection(t));
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('Windows SQLCipher reopens the admitted definition, exact row locator and own ballot', { skip: !nativePath },
   t => assertScopedProjection(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('the protected conversation service updates the exact live poll without appending another message', async t => {
+  const f = await fixture(t, nativePath && createRequire(import.meta.url)(path.resolve(nativePath)));
+  await f.append(90, { ...eventBody(poll), definition: { ...definition, showInterim: true } });
+  const service = f.historyService();
+  const initial = await service.conversation({ peerId });
+  assert.equal(initial.status, 'ready');
+  assert.equal(initial.items.length, 1);
+  assert.equal(initial.items[0].messageId, rootScope.rootMessageId);
+  assert.equal(initial.items[0].interactive.tally.votingProfiles, 0);
+  assert.equal(typeof initial.updateCursor, 'string');
+
+  const vote = { id: id(91), type: 'poll.vote', parents: [poll.id], actorProfileId: peerId, choiceId: optionA };
+  await f.append(92, eventBody(vote, 2, poll.id));
+  const read = cursor => service.readConversationUpdates({ peerId, token: initial.deliveryToken, cursor });
+  const delta = await read(initial.updateCursor);
+  assert.equal(delta.status, 'ready');
+  assert.deepEqual(delta.items, []);
+  assert.equal(delta.changedItems.length, 1);
+  assert.equal(delta.changedItems[0].messageId, rootScope.rootMessageId);
+  assert.equal(delta.changedItems[0].interactive.tally.votingProfiles, 1);
+  assert.equal(delta.hasMore, false);
+  assert.equal(delta.unreadFrom, undefined);
+  const drained = await read(delta.updateCursor);
+  assert.equal(drained.status, 'ready');
+  assert.equal(drained.changedItems, undefined);
+});
 
 test('outgoing definition v2 requires an exact recipient capability both at stage and retry', async t => {
   const f = await fixture(t);
@@ -206,14 +261,25 @@ test('outgoing definition v2 requires an exact recipient capability both at stag
   assert.equal(f.encryptions(), 0);
   assert.equal(await f.raw(tx => tx.getOutgoing(toPeer)), null);
   f.setCapability(true);
-  assert.deepEqual(await f.stage(body), { status: 'staged' });
+  assert.deepEqual(await f.stage(body), { status: 'staged', historyChanged: true });
   assert.deepEqual(await f.stage(body), { status: 'already-staged' });
   assert.equal(f.encryptions(), 1);
   assert.ok(await f.prepared());
+  const second = { ...toPeer, envelopeId: id(98), recipientDeviceId: id(99) };
+  f.authorizeTarget(second.recipientDeviceId, id(101));
+  assert.deepEqual(await f.stage(body, second), { status: 'staged' });
+  assert.deepEqual((await f.timeline()).items, [{ messageId: rootScope.rootMessageId, text: title,
+    direction: 'outgoing', sentAtMs: 100, sequence: null, deliveryStatus: 'queued' }]);
+  assert.equal((await f.timeline()).items.some(item => item.messageId === toPeer.envelopeId), false);
+  assert.equal(await f.raw(tx => tx.removeOutgoingHistory({ profileId, peerId, messageId: rootScope.rootMessageId })), true);
+  const third = { ...toPeer, envelopeId: id(102), recipientDeviceId: id(103) };
+  f.authorizeTarget(third.recipientDeviceId, id(104));
+  assert.deepEqual(await f.stage(body, third), { status: 'staged' });
+  assert.deepEqual((await f.timeline()).items, []);
   f.setCapability(false);
   assert.equal(await f.prepared(), null);
   assert.deepEqual(await f.stage(body), { status: 'unavailable' });
-  assert.equal(f.encryptions(), 1);
+  assert.equal(f.encryptions(), 3);
 });
 
 test('authenticated checklist labels and a shared mark conflict project without item or event IDs', async t => {
@@ -222,12 +288,11 @@ test('authenticated checklist labels and a shared mark conflict project without 
   const itemId = peerId;
   const create = { id: rootScope.rootEventId, type: 'checklist.create', parents: [], actorProfileId: peerId,
     items: [{ itemId, text: '<b>Checklist label</b>' }] };
-  await f.saveText(text);
   await f.append(82, { ...eventBody(create), definition: { title: text } });
   const theirs = { id: id(83), type: 'checklist.mark', parents: [create.id], actorProfileId: peerId, itemId, checked: true };
   await f.append(84, eventBody(theirs, 2, create.id));
   const ours = { id: id(85), type: 'checklist.mark', parents: [create.id], actorProfileId: profileId, itemId, checked: false };
-  assert.deepEqual(await f.stage(eventBody(ours)), { status: 'staged' });
+  assert.deepEqual(await f.stage(eventBody(ours)), { status: 'staged', historyChanged: true });
   const added = { id: id(86), type: 'checklist.add', parents: [theirs.id], actorProfileId: peerId, itemId: 'zz-fixture-live', text: 'New item' };
   await f.append(87, eventBody(added, 3, theirs.id));
   const checked = { id: id(88), type: 'checklist.mark', parents: [added.id], actorProfileId: peerId, itemId: added.itemId, checked: true };
@@ -240,7 +305,6 @@ test('authenticated checklist labels and a shared mark conflict project without 
 
 test('only the admitted immutable interim-result policy permits an open tally', async t => {
   const f = await fixture(t);
-  await f.saveText(title);
   await f.append(90, { ...eventBody(poll), definition: { ...definition, showInterim: true } });
   const vote = { id: id(91), type: 'poll.vote', parents: [poll.id], actorProfileId: peerId, choiceId: optionA };
   await f.append(92, eventBody(vote, 2, poll.id));

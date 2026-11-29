@@ -27,6 +27,7 @@ const maxDateMs = 8_640_000_000_000_000;
 const hexId = /^[a-f0-9]{64}$/;
 const bookmarkMarker = Buffer.from([1]);
 const interactiveEnvelopeNamespace = 'friends-interactive-envelope';
+const interactiveHistoryNamespace = 'friends-interactive-history-row';
 
 function identifier(value) {
   if (typeof value !== 'string' || !hexId.test(value)) throw new Error('Invalid DM storage identifier');
@@ -209,7 +210,20 @@ function openTransaction(connection, profileId) {
       outgoingFileExpired: 'outgoing-file-expired.' + pair + '.',
       outgoingFileRetried: 'outgoing-file-retried.' + pair + '.',
       outgoingMedia: 'friends-media-locator.' + pair + '.outgoing.',
+      interactiveRevision: 'interactive-history-revision.' + pair,
+      interactiveChanges: 'interactive-history-change.' + pair + '.',
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
+  }
+
+  function interactiveHistoryKey(owner, peerId, direction, messageId) {
+    if (direction !== 'incoming' && direction !== 'outgoing') throw new Error('Invalid interactive DM history direction');
+    return stateKey(interactiveHistoryNamespace, [identifier(owner), identifier(peerId), direction, identifier(messageId)].join('.'));
+  }
+
+  async function hasInteractiveHistory(key) {
+    const marker = await read(key, 1, 1);
+    if (marker !== null && !marker.equals(bookmarkMarker)) throw new Error('Invalid interactive DM history marker');
+    return marker !== null;
   }
 
   async function retainReplyReference(address, messageId, reply, logicalExists) {
@@ -353,6 +367,62 @@ function openTransaction(connection, profileId) {
 
   function outgoingTextDigest(text) {
     return contentDigest(Buffer.from(JSON.stringify(text)));
+  }
+
+  async function readInteractiveTimelineItem(timeline, owner, peerId, messageId, direction, nowMs) {
+    const outgoing = direction === 'outgoing';
+    const deleted = outgoing ? timeline.outgoingDeleted : timeline.incoming.deleted;
+    if (!await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, direction, messageId))) {
+      throw new Error('Missing interactive DM history marker');
+    }
+    if (await read(deleted + messageId, 32, 32) !== null) return null;
+    if (outgoing) {
+      const item = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs);
+      if (!item || item.attachment) throw new Error('Missing outgoing interactive history');
+      return item;
+    }
+    const address = { senderProfileId: peerId, recipientProfileId: owner };
+    const content = await read(logicalMessageKey(address, messageId), maxTextBytes);
+    if (content === null) throw new Error('Missing incoming interactive history');
+    const body = historyBody(content);
+    if (body.attachment) throw new Error('Invalid incoming interactive history');
+    const sequence = await readSequence(timeline.incoming.order + messageId);
+    const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...body, sequence: sequence || null });
+    return projectReply(timeline, owner, peerId, item);
+  }
+
+  function saveOutgoingTextHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo }, interactive) {
+    const owner = address.senderProfileId;
+    const peerId = address.recipientProfileId;
+    const timeline = timelineKeys(owner, peerId);
+    const key = timeline.outgoing + identifier(messageId);
+    const packet = addressKey(address);
+    const marker = interactiveHistoryKey(owner, peerId, 'outgoing', messageId);
+    const reply = encodeStoredReplyReference(replyTo, messageId);
+    return run(async () => {
+      if (await read('out.' + packet, maxEnvelopeBytes) === null) throw new Error('Missing outgoing DM history packet');
+      const raw = await read(key, maxOutgoingHistoryRecordBytes);
+      const deleted = await read(timeline.outgoingDeleted + messageId, 32, 32);
+      const marked = await hasInteractiveHistory(marker);
+      if ((marked || raw !== null || deleted !== null) && interactive !== marked) throw new Error('Conflicting interactive DM history kind');
+      await retainReplyReference(address, messageId, reply, raw !== null || deleted !== null);
+      if (deleted !== null) {
+        if (raw !== null || !deleted.equals(outgoingTextDigest(text))) throw new Error('Conflicting outgoing DM history');
+        return interactive ? false : undefined;
+      }
+      const current = raw === null ? null : readOutgoingHistoryRecord(raw, owner, peerId);
+      if (marked && current === null) throw new Error('Missing outgoing interactive history');
+      const record = addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresAtMs });
+      if (record !== null) {
+        await connection.put(key, record, current === null);
+        if (current === null) {
+          if (interactive) await connection.put(marker, Buffer.from(bookmarkMarker), true);
+          await appendTimeline(timeline, 1, messageId, await readSequence(timeline.incoming.head));
+          await advanceActivity(timeline.incoming);
+        }
+      }
+      if (interactive) return current === null;
+    });
   }
 
   async function removeOutgoingHistoryBody(timeline, owner, peerId, messageId) {
@@ -621,6 +691,39 @@ function openTransaction(connection, profileId) {
         await connection.put(key, bytes, true);
       }, () => bytes.fill(0));
     },
+    publishIncomingInteractiveHistory(input, { messageId, text }) {
+      const address = copyDMAddress(input);
+      const { recipientProfileId: owner, senderProfileId: peerId } = address;
+      if (!hasInboxHistory || profileId === null || owner !== profileId) throw new Error('Incoming interactive DM history unavailable');
+      const history = unreadKeys(owner, peerId);
+      const logical = logicalMessageKey(address, messageId);
+      const physical = interactiveEnvelopeKey(address);
+      const marker = interactiveHistoryKey(owner, peerId, 'incoming', messageId);
+      if (typeof text !== 'string' || !text.length || Buffer.byteLength(text) > maxTextBytes) throw new Error('Invalid interactive DM caption');
+      const content = blob(Buffer.from(JSON.stringify(text)), maxTextBytes);
+      return run(async () => {
+        const assigned = await read(physical, maxStateBytes);
+        if (assigned === null) throw new Error('Missing incoming interactive DM root envelope');
+        const reserved = JSON.parse(assigned.toString('utf8'));
+        if (reserved?.historyRoot !== true || reserved.scope?.profileId !== owner || reserved.scope?.peerId !== peerId ||
+            reserved.scope?.authorProfileId !== peerId || reserved.scope?.rootMessageId !== messageId) {
+          throw new Error('Wrong incoming interactive DM root envelope');
+        }
+        const existing = await read(logical, maxTextBytes);
+        const deleted = await read(history.deleted + messageId, 32, 32);
+        const marked = await hasInteractiveHistory(marker);
+        if (await read('file.' + logical, 32, 32) !== null || (!marked && (existing || deleted)) ||
+            (marked && (existing === null) === (deleted === null))) throw new Error('Conflicting interactive DM history kind');
+        if (marked) {
+          if (existing ? !existing.equals(content) : !deleted.equals(contentDigest(content))) throw new Error('Conflicting interactive DM caption');
+          return false;
+        }
+        await retainReplyReference(address, messageId, null, false);
+        await insertIncomingBody(address, messageId, content);
+        await connection.put(marker, Buffer.from(bookmarkMarker), true);
+        return true;
+      });
+    },
     getIncomingFile(address) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const key = 'in-file.' + addressKey(address);
@@ -635,11 +738,12 @@ function openTransaction(connection, profileId) {
       const reverse = reverseAddressKey(address);
       const interactive = interactiveEnvelopeKey(address);
       const logical = logicalMessageKey(address, messageId);
+      const interactiveHistory = interactiveHistoryKey(address.recipientProfileId, address.senderProfileId, 'incoming', messageId);
       const manifest = Buffer.from(identifier(manifestDigest), 'hex');
       const bytes = Buffer.from(blob(record, maxStateBytes));
       return run(async () => {
         if (await connection.get('in.' + key) !== null || await connection.get('out.' + reverse) !== null ||
-            await hasInteractiveEnvelope(interactive) ||
+            await hasInteractiveEnvelope(interactive) || await hasInteractiveHistory(interactiveHistory) ||
             await connection.get(inboxKeys(address).deleted + messageId) !== null) {
           throw new Error('Conflicting incoming DM file');
         }
@@ -801,6 +905,7 @@ function openTransaction(connection, profileId) {
       const logical = logicalMessageKey(address, messageId);
       const reverse = reverseAddressKey(address);
       const interactive = interactiveEnvelopeKey(address);
+      const interactiveHistory = interactiveHistoryKey(address.recipientProfileId, address.senderProfileId, 'incoming', messageId);
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const history = inboxKeys(address);
       if (typeof text !== 'string' || !text.length || Buffer.byteLength(text) > maxTextBytes) {
@@ -812,7 +917,9 @@ function openTransaction(connection, profileId) {
         Buffer.from(identifier(digest), 'hex'), blob(receipt, maxEnvelopeBytes)]);
       return run(async () => {
         if (await connection.get('out.' + reverse) !== null) throw new Error('DM incoming envelope reserved for a receipt');
-        if (await hasInteractiveEnvelope(interactive)) throw new Error('DM incoming envelope reserved for an interactive event');
+        if (await hasInteractiveEnvelope(interactive) || await hasInteractiveHistory(interactiveHistory)) {
+          throw new Error('DM incoming envelope reserved for an interactive event');
+        }
         if (await hasIncomingFile(physical) || await connection.get('file.' + logical) !== null) {
           throw new Error('DM incoming envelope reserved for a file');
         }
@@ -904,6 +1011,53 @@ function openTransaction(connection, profileId) {
         return { items, coverage, through, inboxHead, hasMore: through < head };
       });
     },
+    markInteractiveHistoryChanged({ profileId: owner, peerId, messageId, direction }) {
+      const timeline = timelineKeys(owner, peerId);
+      const marker = interactiveHistoryKey(owner, peerId, direction, messageId);
+      return run(async () => {
+        if (!await hasInteractiveHistory(marker)) return false;
+        const outgoing = direction === 'outgoing';
+        const deleted = outgoing ? timeline.outgoingDeleted : timeline.incoming.deleted;
+        if (await read(deleted + messageId, 32, 32) !== null) return false;
+        const body = outgoing ? timeline.outgoing + messageId : timeline.incoming.legacy + messageId;
+        if (await connection.get(body) === null) throw new Error('Missing interactive DM history body');
+        const revision = sequenceNumber((await readSequence(timeline.interactiveRevision)) + 1);
+        const head = Buffer.alloc(8);
+        head.writeBigUInt64BE(BigInt(revision));
+        await connection.put(timeline.interactiveChanges + sequenceSuffix(revision),
+          Buffer.concat([Buffer.of(outgoing ? 1 : 0), Buffer.from(messageId, 'hex')]), true);
+        await connection.put(timeline.interactiveRevision, head, false);
+        await advanceActivity(timeline.incoming);
+        return true;
+      });
+    },
+    readConversationInteractiveHead({ profileId: owner, peerId }) {
+      const timeline = timelineKeys(owner, peerId);
+      return run(() => readSequence(timeline.interactiveRevision));
+    },
+    readConversationInteractiveUpdates({ profileId: owner, peerId, after, limit = 25, nowMs }) {
+      if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
+          !Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid interactive DM history cursor');
+      const timeline = timelineKeys(owner, peerId);
+      return run(async () => {
+        const head = await readSequence(timeline.interactiveRevision);
+        if (after > head) throw new Error('Invalid interactive DM history revision');
+        const through = after + Math.min(limit, head - after);
+        const seen = new Set();
+        const items = [];
+        for (let revision = through; revision > after; revision--) {
+          const record = await read(timeline.interactiveChanges + sequenceSuffix(revision), 33, 33);
+          if (!record || record[0] > 1) throw new Error('Invalid interactive DM history change');
+          const identity = record.toString('hex');
+          if (seen.has(identity)) continue;
+          seen.add(identity);
+          const direction = record[0] === 1 ? 'outgoing' : 'incoming';
+          const item = await readInteractiveTimelineItem(timeline, owner, peerId, record.toString('hex', 1), direction, nowMs);
+          if (item) items.push(item);
+        }
+        return { items, through, hasMore: through < head };
+      });
+    },
     scanArchivedOutgoing({ profileId: owner, peerId, cursor = null, limit = 8 }) {
       const timeline = timelineKeys(owner, peerId);
       const before = cursor ?? '';
@@ -984,6 +1138,9 @@ function openTransaction(connection, profileId) {
       const expectedReply = encodeStoredReplyReference(replyTo, messageId);
       const scope = { senderProfileId: owner, recipientProfileId: peerId };
       return run(async () => {
+        if (await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) {
+          throw new Error('Conflicting committed DM intent');
+        }
         const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
         const deleted = await read(timeline.outgoingDeleted + messageId, 32, 32);
         const savedReply = await read(replyKey(scope, messageId), 33, 33);
@@ -1005,32 +1162,11 @@ function openTransaction(connection, profileId) {
       const reference = decodeStoredReplyReference(encodeStoredReplyReference(replyTo, messageId), messageId, true);
       return run(async () => await replyTargetBody(timeline, owner, peerId, reference) !== null);
     },
-    saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo }) {
-      const owner = address.senderProfileId;
-      const peerId = address.recipientProfileId;
-      const timeline = timelineKeys(owner, peerId);
-      const key = timeline.outgoing + identifier(messageId);
-      const packet = addressKey(address);
-      const reply = encodeStoredReplyReference(replyTo, messageId);
-      return run(async () => {
-        if (await read('out.' + packet, maxEnvelopeBytes) === null) throw new Error('Missing outgoing DM history packet');
-        const raw = await read(key, maxOutgoingHistoryRecordBytes);
-        const deleted = await read(timeline.outgoingDeleted + messageId, 32, 32);
-        await retainReplyReference(address, messageId, reply, raw !== null || deleted !== null);
-        if (deleted !== null) {
-          if (raw !== null || !deleted.equals(outgoingTextDigest(text))) throw new Error('Conflicting outgoing DM history');
-          return;
-        }
-        const current = raw === null ? null : readOutgoingHistoryRecord(raw, owner, peerId);
-        const record = addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresAtMs });
-        if (record !== null) {
-          await connection.put(key, record, current === null);
-          if (current === null) {
-            await appendTimeline(timeline, 1, messageId, await readSequence(timeline.incoming.head));
-            await advanceActivity(timeline.incoming);
-          }
-        }
-      });
+    saveOutgoingHistory(address, input) {
+      return saveOutgoingTextHistory(address, input, false);
+    },
+    saveOutgoingInteractiveHistory(address, { messageId, text, sentAtMs, expiresAtMs }) {
+      return saveOutgoingTextHistory(copyDMAddress(address), { messageId, text, sentAtMs, expiresAtMs }, true);
     },
     saveOutgoingFileHistory({ profileId: owner, peerId, messageId, sentAtMs, metadata }) {
       const timeline = timelineKeys(owner, peerId);
@@ -1040,6 +1176,9 @@ function openTransaction(connection, profileId) {
       const record = createOutgoingFileHistoryRecord({ metadata: attachment, sentAtMs });
       const body = outgoingHistoryBody({ attachment });
       return run(async () => {
+        if (await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) {
+          throw new Error('Conflicting interactive DM history kind');
+        }
         const deleted = await read(timeline.outgoingDeleted + messageId, 32, 32);
         if (deleted !== null) throw new Error('Outgoing DM file history has been deleted');
         const raw = await read(key, maxOutgoingHistoryRecordBytes);
@@ -1387,19 +1526,25 @@ function openTransaction(connection, profileId) {
       });
     },
     putState(namespace, key, value) {
-      if (namespace === interactiveEnvelopeNamespace) throw new Error('DM interactive envelope state requires addressed reservation');
+      if (namespace === interactiveEnvelopeNamespace || namespace === interactiveHistoryNamespace) {
+        throw new Error('DM interactive state requires addressed reservation');
+      }
       const record = stateKey(namespace, key);
       const bytes = Buffer.from(blob(value, maxStateBytes));
       return run(() => connection.put(record, bytes, false), () => bytes.fill(0));
     },
     insertState(namespace, key, value) {
-      if (namespace === interactiveEnvelopeNamespace) throw new Error('DM interactive envelope state requires addressed reservation');
+      if (namespace === interactiveEnvelopeNamespace || namespace === interactiveHistoryNamespace) {
+        throw new Error('DM interactive state requires addressed reservation');
+      }
       const record = stateKey(namespace, key);
       const bytes = Buffer.from(blob(value, maxStateBytes));
       return run(() => connection.put(record, bytes, true), () => bytes.fill(0));
     },
     removeState(namespace, key) {
-      if (namespace === interactiveEnvelopeNamespace) throw new Error('DM interactive envelope state requires addressed reservation');
+      if (namespace === interactiveEnvelopeNamespace || namespace === interactiveHistoryNamespace) {
+        throw new Error('DM interactive state requires addressed reservation');
+      }
       const record = stateKey(namespace, key);
       return run(() => connection.remove(record));
     },
@@ -1409,10 +1554,14 @@ function openTransaction(connection, profileId) {
     delete operations.readConversationTimeline;
     delete operations.readConversationTimelineHead;
     delete operations.readConversationTimelineUpdates;
+    delete operations.markInteractiveHistoryChanged;
+    delete operations.readConversationInteractiveHead;
+    delete operations.readConversationInteractiveUpdates;
     delete operations.scanArchivedOutgoing;
     delete operations.readOutgoingHistory;
     delete operations.readOutgoingHistoryDelivery;
     delete operations.saveOutgoingHistory;
+    delete operations.saveOutgoingInteractiveHistory;
     delete operations.saveOutgoingFileHistory;
     delete operations.linkOutgoingFileHistoryTransfer;
     delete operations.isOutgoingFileHistoryDeleted;
