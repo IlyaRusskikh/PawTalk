@@ -61,6 +61,17 @@ func readWindowsRelayEnrollment(root string, expectedSIDs func(string) (*windows
 	}
 	defer windows.CloseHandle(handle)
 
+	system, service, err := expectedSIDs(root)
+	if err != nil {
+		return false, errors.Join(errWindowsRelayEnrollmentInvalid, err)
+	}
+	if err := verifyWindowsRelayEnrollmentRecord(handle, system, service); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func verifyWindowsRelayEnrollmentRecord(handle windows.Handle, system, service *windows.SID) error {
 	var info windows.ByHandleFileInformation
 	var fs [16]uint16
 	kind, err := windows.GetFileType(handle)
@@ -69,19 +80,38 @@ func readWindowsRelayEnrollment(root string, expectedSIDs func(string) (*windows
 		windows.UTF16ToString(fs[:]) != "NTFS" || windows.GetFileInformationByHandle(handle, &info) != nil ||
 		info.NumberOfLinks != 1 || info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
 		info.FileSizeHigh != 0 || info.FileSizeLow != uint32(len(windowsRelayEnrollmentRecord)) {
-		return false, errWindowsRelayEnrollmentInvalid
+		return errWindowsRelayEnrollmentInvalid
 	}
-	system, service, err := expectedSIDs(root)
-	if err != nil || system == nil || service == nil || !windowsRelaySCMFenceSecurity(handle, system, service) {
-		return false, errors.Join(errWindowsRelayEnrollmentInvalid, err)
+	if system == nil || service == nil || !windowsRelaySCMFenceSecurity(handle, system, service) {
+		return errWindowsRelayEnrollmentInvalid
 	}
 	var record [len(windowsRelayEnrollmentRecord)]byte
 	var count uint32
 	if err := windows.ReadFile(handle, record[:], &count, nil); err != nil ||
 		count != uint32(len(record)) || string(record[:]) != windowsRelayEnrollmentRecord {
-		return false, errors.Join(errWindowsRelayEnrollmentInvalid, err)
+		return errors.Join(errWindowsRelayEnrollmentInvalid, err)
 	}
-	return true, nil
+	return nil
+}
+
+// Keep the authenticated marker read-locked for the lifetime of the operation
+// using it. A legacy absence never qualifies for a protected launch.
+func openWindowsRelayEnrollmentLease(root string, system, service *windows.SID) (windows.Handle, error) {
+	path := windowsRelayEnrollmentPath(root)
+	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return 0, errors.Join(errWindowsRelayEnrollmentInvalid, err)
+	}
+	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact {
+		windows.CloseHandle(handle)
+		return 0, errWindowsRelayEnrollmentInvalid
+	}
+	if err := verifyWindowsRelayEnrollmentRecord(handle, system, service); err != nil {
+		windows.CloseHandle(handle)
+		return 0, err
+	}
+	return handle, nil
 }
 
 func windowsRelayEnrollmentSIDs(root string) (*windows.SID, *windows.SID, error) {

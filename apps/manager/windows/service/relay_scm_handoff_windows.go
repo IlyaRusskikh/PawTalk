@@ -24,6 +24,7 @@ type windowsRelayParkedSource struct {
 	server     windows.Handle
 	pipe       windows.Handle
 	fence      windows.Handle
+	enrollment windows.Handle
 	cancel     context.CancelFunc
 	done       chan struct{}
 	ready      atomic.Bool
@@ -44,6 +45,9 @@ func (source *windowsRelayParkedSource) close() error {
 		source.cancel()
 		<-source.done
 		source.closeErr = finishWindowsRelayPark(source.registered, source.server, source.pipe, source.fence)
+		if source.enrollment != 0 {
+			source.closeErr = errors.Join(source.closeErr, windows.CloseHandle(source.enrollment))
+		}
 	})
 	return source.closeErr
 }
@@ -161,7 +165,7 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 	if err != nil {
 		return nil, err
 	}
-	fence, err := openWindowsRelaySCMFence(root, system, service)
+	enrollment, fence, err := openWindowsRelayEnrolledPark(root, system, service)
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +175,7 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 	defer func() {
 		if parked == nil {
 			result = errors.Join(result, finishWindowsRelayPark(registered, process, pipe, fence))
+			result = errors.Join(result, windows.CloseHandle(enrollment))
 		}
 	}()
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
@@ -212,7 +217,21 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 		return nil, err
 	}
 	parked.registered = registered
+	parked.enrollment = enrollment
 	return parked, nil
+}
+
+func openWindowsRelayEnrolledPark(root string, system, service *windows.SID) (windows.Handle, windows.Handle, error) {
+	enrollment, err := openWindowsRelayEnrollmentLease(root, system, service)
+	if err != nil {
+		return 0, 0, err
+	}
+	fence, err := openWindowsRelaySCMFence(root, system, service)
+	if err != nil {
+		windows.CloseHandle(enrollment)
+		return 0, 0, err
+	}
+	return enrollment, fence, nil
 }
 
 func windowsRelayExistingParkRoot(root string) bool {
