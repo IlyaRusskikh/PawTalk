@@ -10,6 +10,7 @@ const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const namespace = 'friends-resolution-inbox';
+const acknowledgedNamespace = 'friends-resolution-inbox-ack';
 const maxCiphertextBytes = 256 * 1024;
 const maxPlaintextBytes = 1024;
 const proofFields = ['kind', 'actorProfileId', 'actorRoot', 'requestId', 'requestDigest', 'issuedAtMs', 'signature'];
@@ -23,6 +24,8 @@ class RejectedResolutionPacket extends Error {
     this.result = result;
   }
 }
+
+class StaleResolutionSettlement extends Error {}
 
 function encodeFirstContactResolutionPacket(proof) {
   if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.keys(proof).length !== proofFields.length ||
@@ -88,6 +91,35 @@ function sameReceiptScope(receipt, input) {
     receipt.envelopeId === input.envelopeId && receipt.expiresAtMs === input.expiresAtMs && receipt.routeDigest === input.routeDigest;
 }
 
+async function readFirstContactResolutionPair(tx, pairs, locator, now) {
+  const { localProfileId, peerProfileId, peerRoot, requestId, requestDigest } = locator;
+  const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId);
+  const at = now();
+  if (!snapshot || snapshot.pair.blocked || snapshot.peerRoot !== peerRoot || !isTime(at)) return null;
+  const request = snapshot.pair.requests.find(row => row.requestId === requestId && row.requestDigest === requestDigest &&
+    row.senderProfileId === localProfileId && row.recipientProfileId === peerProfileId && row.expiresAtMs > at);
+  return request ? { snapshot, request } : null;
+}
+
+async function readStoredReceipt(tx, key) {
+  const raw = await tx.getState(namespace, key);
+  try { return readReceipt(raw); }
+  finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+}
+
+async function readAcknowledged(tx, key, receipt) {
+  const marker = await tx.getState(acknowledgedNamespace, key);
+  if (marker === null) return false;
+  const exact = encodeReceipt(receipt);
+  try {
+    if (!Buffer.isBuffer(marker) || !marker.equals(exact)) throw new Error('Invalid first-contact resolution acknowledgement');
+    return true;
+  } finally {
+    if (Buffer.isBuffer(marker)) marker.fill(0);
+    exact.fill(0);
+  }
+}
+
 // The return locator contains the Signal identity verified during the original
 // request. The caller holds the fresh roster and matching transport lease.
 function createFirstContactResolutionOpener({ api, local }) {
@@ -132,7 +164,7 @@ async function commitFirstContactResolutionPacket({
   try {
     requireLive();
     return await storage.transaction(async tx => {
-      const receipt = readReceipt(await tx.getState(namespace, key));
+      const receipt = await readStoredReceipt(tx, key);
       requireLive();
       if (receipt) return { status: sameReceiptScope(receipt, scope) && receipt.digest === digest ? 'duplicate' : 'packet-conflict' };
 
@@ -143,14 +175,11 @@ async function commitFirstContactResolutionPacket({
           exactRouteDigest(locator.route) !== routeDigest) {
         return { status: 'resolution-unavailable' };
       }
-      const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId);
-      requireLive();
-      const request = snapshot?.pair.requests.find(row => row.requestId === requestId);
-      if (!request || snapshot.pair.blocked || snapshot.peerRoot !== locator.peerRoot ||
-          request.senderProfileId !== localProfileId || request.recipientProfileId !== peerProfileId ||
-          request.status !== 'pending' || request.requestDigest !== locator.requestDigest || expiresAtMs > request.expiresAtMs) {
+      const current = await readFirstContactResolutionPair(tx, pairs, locator, requireLive);
+      if (!current || current.request.status !== 'pending' || expiresAtMs > current.request.expiresAtMs) {
         return { status: 'resolution-unavailable' };
       }
+      const { snapshot, request } = current;
       const address = Object.freeze({ senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
         recipientProfileId: localProfileId, recipientDeviceId: localDeviceId, envelopeId });
       let proof;
@@ -193,24 +222,67 @@ async function commitFirstContactResolutionPacket({
   }
 }
 
-// A durable receipt supports a retry, with live authorization required again
-// at the transport handoff.
-async function loadFirstContactResolutionReceipt({ storage, route, now = Date.now, ...input }) {
-  const routeDigest = exactRouteDigest(route);
-  const scope = { ...input, routeDigest };
+function readScope({ route, ...input }) {
+  const scope = { ...input, routeDigest: exactRouteDigest(route) };
+  return scope.routeDigest && validScope(scope) && (scope.expiresAtMs === undefined || isTime(scope.expiresAtMs)) ? scope : null;
+}
+
+async function readResolutionState(tx, scope, nowMs) {
+  if (!scope || !isTime(nowMs)) return null;
   const { expiresAtMs } = scope;
-  if (!routeDigest || !validScope(scope) || (expiresAtMs !== undefined && !isTime(expiresAtMs))) return null;
-  return storage.transaction(async tx => {
-    const at = now();
-    if (!isTime(at)) return null;
-    const receipt = readReceipt(await tx.getState(namespace, receiptKey(scope)));
-    if (!receipt || at >= receipt.expiresAtMs ||
-        !sameReceiptScope(receipt, { ...scope, expiresAtMs: expiresAtMs ?? receipt.expiresAtMs })) return null;
-    // If the relay has already settled the response, fetch can no longer
-    // recover its accepted expiry. Only the protected exact receipt can.
-    return expiresAtMs === undefined ? { digest: receipt.digest, expiresAtMs: receipt.expiresAtMs } : { digest: receipt.digest };
-  });
+  const key = receiptKey(scope);
+  const receipt = await readStoredReceipt(tx, key);
+  if (!receipt || nowMs >= receipt.expiresAtMs ||
+      !sameReceiptScope(receipt, { ...scope, expiresAtMs: expiresAtMs ?? receipt.expiresAtMs })) return null;
+  return { digest: receipt.digest, expiresAtMs: receipt.expiresAtMs, acknowledged: await readAcknowledged(tx, key, receipt) };
+}
+
+async function readFirstContactResolutionStateFromTransaction(tx, { nowMs, ...input }) {
+  return readResolutionState(tx, readScope(input), nowMs);
+}
+
+async function loadFirstContactResolutionState({ storage, now = Date.now, ...input }) {
+  const scope = readScope(input);
+  return scope ? storage.transaction(tx => readResolutionState(tx, scope, now())) : null;
+}
+
+// Keep the receipt available to its existing callers even after settling it.
+async function loadFirstContactResolutionReceipt(input) {
+  const state = await loadFirstContactResolutionState(input);
+  if (!state) return null;
+  return input.expiresAtMs === undefined ? { digest: state.digest, expiresAtMs: state.expiresAtMs } : { digest: state.digest };
+}
+
+// The caller has received the authenticated Relay ACK for this exact local
+// receipt. This is a historical fact and does not require a fresh fetch.
+async function markFirstContactResolutionAcknowledged({ storage, route, requireCurrent, ...input }) {
+  const scope = { ...input, routeDigest: exactRouteDigest(route) };
+  if (!scope.routeDigest || !validScope(scope) || !isTime(scope.expiresAtMs) || !isId(scope.digest) ||
+      typeof requireCurrent !== 'function') return false;
+  function fence() {
+    if (requireCurrent() !== true) throw new StaleResolutionSettlement();
+  }
+  try {
+    fence();
+    return await storage.transaction(async tx => {
+      fence();
+      const key = receiptKey(scope);
+      const receipt = await readStoredReceipt(tx, key);
+      if (!sameReceiptScope(receipt, scope) || receipt.digest !== scope.digest) return false;
+      if (!await readAcknowledged(tx, key, receipt)) {
+        const marker = encodeReceipt(receipt);
+        try { await tx.insertState(acknowledgedNamespace, key, marker); }
+        finally { marker.fill(0); }
+      }
+      fence();
+      return true;
+    }, fence);
+  } catch (error) {
+    if (error instanceof StaleResolutionSettlement) return false;
+    throw error;
+  }
 }
 
 module.exports = { commitFirstContactResolutionPacket, createFirstContactResolutionOpener,
-  encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt };
+  encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt, loadFirstContactResolutionState,
+  readFirstContactResolutionStateFromTransaction, readFirstContactResolutionPair, markFirstContactResolutionAcknowledged };

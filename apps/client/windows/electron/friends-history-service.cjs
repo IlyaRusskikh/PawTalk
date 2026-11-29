@@ -1293,8 +1293,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (now() >= intent.expiresAtMs) continue;
         try {
           const result = await worker.resume({ requestId: intent.requestId, signal });
-          if (result?.status === 'relay-accepted' && requireCurrent() && onTimelineChanged) {
-            void Promise.resolve().then(() => { if (requireCurrent()) return onTimelineChanged(); }).catch(() => {});
+          if (result?.status === 'relay-accepted' && requireCurrent()) {
+            lease.requestResponseReceiver?.wake();
+            if (onTimelineChanged) {
+              void Promise.resolve().then(() => { if (requireCurrent()) return onTimelineChanged(); }).catch(() => {});
+            }
           }
           if (!['relay-accepted', 'intent-unavailable', 'intent-expired', 'device-mismatch', 'pair-unavailable'].includes(result?.status)) retry = true;
         } catch { retry = true; }
@@ -1337,11 +1340,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     wake();
   }
 
-  function startFirstContactReceiver(lease, epoch) {
-    const provider = messaging?.firstContactRequests;
-    if (typeof provider?.openReceiver !== 'function' || lease.firstContactReceiver) return;
+  function startRequestReceiver(lease, epoch, slot, openReceiver) {
+    if (lease[slot]) return;
     let wakeIdle;
-    lease.firstContactReceiver = { wake() { wakeIdle?.(); } };
+    lease[slot] = { wake() { wakeIdle?.(); } };
 
     function waitForPoll(signal, delay, canWake) {
       if (signal.aborted) return Promise.resolve();
@@ -1359,9 +1361,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
     }
 
-    // Receiver cursors belong to its open mailbox. Keep the receiver, scoped
-    // writer and abort signal in one tracked request job until retirement.
-    void runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+    // Each receive path owns its cursor and retry schedule. Keep the receiver,
+    // scoped writer and abort signal in one tracked job until retirement.
+    void runOutsideWriter(() => runRequestJob(lease, epoch, async scope => {
+      const { signal, requireCurrent } = scope;
       let receiver;
       let failures = 0;
       function closeReceiver() {
@@ -1369,6 +1372,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         receiver = undefined;
         try { opened?.close?.(); } catch { /* Continue draining the tracked job. */ }
       }
+
       signal.addEventListener('abort', closeReceiver, { once: true });
       try {
         while (requireCurrent()) {
@@ -1376,23 +1380,23 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           let delay;
           try {
             if (!receiver) {
-              receiver = await provider.openReceiver({ storage: store, profileId, signal, requireCurrent });
+              receiver = await openReceiver(scope);
               if (!requireCurrent()) break;
               if (typeof receiver?.poll !== 'function' || typeof receiver.close !== 'function') {
                 closeReceiver();
                 throw new Error('Friends receiver is unavailable');
               }
             }
-            const result = await receiver.poll();
-            if (!Number.isSafeInteger(result?.committed) || result.committed < 0 ||
-                (result.more !== undefined && typeof result.more !== 'boolean')) throw new Error('Invalid Friends receive result');
+            const { committed, more: hasMore } = await receiver.poll();
+            if (!Number.isSafeInteger(committed) || committed < 0 ||
+                (hasMore !== undefined && typeof hasMore !== 'boolean')) throw new Error('Invalid Friends receive result');
             if (!requireCurrent()) break;
-            if (result.committed > 0) {
+            if (committed > 0) {
               for (const notify of [onTimelineChanged, onBadgeChanged]) {
                 if (notify) void Promise.resolve().then(() => { if (requireCurrent()) return notify(); }).catch(() => {});
               }
             }
-            more = result.more === true;
+            more = hasMore === true;
             delay = more ? 100 + randomInt(151) : 5000 + randomInt(501);
             failures = 0;
           } catch {
@@ -1409,6 +1413,43 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         closeReceiver();
       }
     })).catch(() => {});
+  }
+
+  function startRequestReceivers(lease, epoch) {
+    const firstContact = messaging?.firstContactRequests;
+    if (typeof firstContact?.openReceiver === 'function') {
+      startRequestReceiver(lease, epoch, 'firstContactReceiver', ({ store, ...scope }) =>
+        firstContact.openReceiver({ ...scope, storage: store }));
+    }
+
+    const actions = messaging?.requestActions;
+    if (typeof actions?.listIncomingResolutions !== 'function' || typeof actions.receiveResolution !== 'function') return;
+    startRequestReceiver(lease, epoch, 'requestResponseReceiver', scope => {
+      const { requireCurrent } = scope;
+      let cursor = null;
+      return {
+        close() {},
+        async poll() {
+          const page = await actions.listIncomingResolutions({ ...scope, cursor });
+          if (!requireCurrent()) return { committed: 0 };
+          cursor = page.nextCursor;
+          let committed = 0;
+          for (const { peerProfileId, requestId } of page.items) {
+            if (!requireCurrent()) break;
+            try {
+              const result = await actions.receiveResolution({ ...scope, peerId: peerProfileId, requestId });
+              if (result?.status !== 'committed' || !requireCurrent()) continue;
+              invalidateRelationship(peerProfileId);
+              if (result.decision === 'friends') lease.acceptedConsent?.wake();
+              committed++;
+            } catch {
+              // A single unavailable return route cannot delay other responses.
+            }
+          }
+          return { committed, more: cursor !== null };
+        },
+      };
+    });
   }
 
   function acceptedConsentProvider() {
@@ -2147,7 +2188,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
       startFirstContactOutbox(current, epoch);
-      startFirstContactReceiver(current, epoch);
+      startRequestReceivers(current, epoch);
       startAcceptedConsent(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
@@ -2155,6 +2196,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current.interactiveOutbox?.worker?.wake();
         current.firstContactOutbox?.wake();
         current.firstContactReceiver?.wake();
+        current.requestResponseReceiver?.wake();
         current.acceptedConsent?.wake();
         return { status: 'ready' };
       }

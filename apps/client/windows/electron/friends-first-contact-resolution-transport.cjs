@@ -1,11 +1,13 @@
 'use strict';
 
 const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
-const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
+const { loadFirstContactReturn, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { markStagedFirstContactResolutionRelayAccepted, readStagedFirstContactResolution,
   readStagedFirstContactResolutionFromTransaction } =
   require('./friends-first-contact-resolution-send.cjs');
-const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener, loadFirstContactResolutionReceipt } =
+const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener, loadFirstContactResolutionState,
+  readFirstContactResolutionPair, readFirstContactResolutionStateFromTransaction, markFirstContactResolutionAcknowledged } =
   require('./friends-first-contact-resolution-inbox.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -60,17 +62,31 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
         return readTime() < locator.expiresAtMs && requireCurrent(locator) === true;
       }
 
-      async function fenced(work) {
+      async function withinLease(work) {
         const result = await withCurrent(locator, async () => {
-          if (!live() || !sameRoute(readAuthenticatedFriendResolutionRoute(mailbox, identity, operation), route) ||
-              !sameLocator(await load(), locator) || !live()) throw new ResolutionAuthorizationLost();
+          if (!live() || !sameRoute(readAuthenticatedFriendResolutionRoute(mailbox, identity, operation), route)) {
+            throw new ResolutionAuthorizationLost();
+          }
           return { value: await work() };
         });
         if (!result) throw new ResolutionAuthorizationLost();
         return result.value;
       }
 
-      return await task({ locator, route, fenced, live, signal, peerProfileId, requestId });
+      function requireLocator(current) {
+        if (!sameLocator(current, locator) || !live()) throw new ResolutionAuthorizationLost();
+      }
+
+      const fenced = work => withinLease(async () => {
+        requireLocator(await load());
+        return work();
+      });
+      const fencedTransaction = work => withinLease(() => storage.transaction(async tx => {
+        requireLocator(await readFirstContactReturnFromTransaction(tx, scope, readTime()));
+        return work(tx);
+      }));
+
+      return await task({ locator, route, fenced, fencedTransaction, live, signal, peerProfileId, requestId });
     } catch (error) {
       if (error instanceof ResolutionAuthorizationLost) return { status: 'authority-expired' };
       if (error?.code === 'DM_RELAY_MAILBOX_DENIED') return { status: route ? 'unavailable' : 'route-unavailable' };
@@ -103,25 +119,33 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
   }
 
   async function receive(input) {
-    return run('receive', input, async ({ locator, route, fenced, live, signal, peerProfileId, requestId }) => {
+    return run('receive', input, async ({ locator, route, fenced, fencedTransaction, live, signal, peerProfileId, requestId }) => {
+      const pairs = new FriendsPairStore({ storage, localProfileId: identity.profileId });
       const exactScope = { storage, localProfileId: identity.profileId, localDeviceId: identity.deviceId,
         peerProfileId, peerDeviceId: locator.peerDeviceId, requestId, envelopeId: requestId, route, now: readTime };
-      const loadReceipt = () => loadFirstContactResolutionReceipt(exactScope);
+      const loadReceipt = () => loadFirstContactResolutionState(exactScope);
 
-      async function settle(outcome) {
+      async function settle(outcome, existing) {
         try {
-          const receipt = await fenced(loadReceipt);
+          const receipt = existing ?? await fenced(loadReceipt);
           if (!receipt) return { ...outcome, acknowledged: false };
+          if (receipt.acknowledged) return { ...outcome, acknowledged: true };
           await mailbox.acknowledgeFriendResolution({ requestId, digest: receipt.digest }, { signal,
-            withSend: start => fenced(async () => {
-              const exact = await loadReceipt();
+            withSend: start => fencedTransaction(async tx => {
+              const current = await readFirstContactResolutionPair(tx, pairs, locator, readTime);
+              if (!current || !['accepted', 'declined'].includes(current.request.status)) throw new ResolutionAuthorizationLost();
+              const exact = await readFirstContactResolutionStateFromTransaction(tx, { ...exactScope, nowMs: readTime() });
               if (!exact || exact.digest !== receipt.digest || exact.expiresAtMs !== receipt.expiresAtMs ||
-                  !live() || readTime() >= receipt.expiresAtMs) throw new ResolutionAuthorizationLost();
+                  !live() || readTime() >= Math.min(receipt.expiresAtMs, current.request.expiresAtMs)) throw new ResolutionAuthorizationLost();
               start();
             }) });
-          return { ...outcome, acknowledged: true };
+          const acknowledged = await fenced(() => markFirstContactResolutionAcknowledged({ ...exactScope,
+            digest: receipt.digest, expiresAtMs: receipt.expiresAtMs, requireCurrent: live }));
+          return { ...outcome, acknowledged };
         } catch (error) {
-          if (error instanceof ResolutionAuthorizationLost || signal?.aborted ||
+          // Once the response has committed, a receipt lookup or local ACK
+          // write failure must not hide the relationship change from callers.
+          if (outcome.status === 'committed' || error instanceof ResolutionAuthorizationLost || error?.status === 'locked' || signal?.aborted ||
               ['DM_RELAY_MAILBOX_DENIED', 'DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_PROTOCOL'].includes(error?.code)) {
             return { ...outcome, acknowledged: false };
           }
@@ -129,8 +153,13 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
         }
       }
 
-      if (await fenced(loadReceipt)) return settle({ status: 'duplicate' });
-      const packet = await mailbox.fetchFriendResolution({ requestId }, { signal, withSend: start => fenced(() => start()) });
+      const existing = await fenced(loadReceipt);
+      if (existing) return settle({ status: 'duplicate' }, existing);
+      const packet = await mailbox.fetchFriendResolution({ requestId }, { signal, withSend: start => fencedTransaction(async tx => {
+        const current = await readFirstContactResolutionPair(tx, pairs, locator, readTime);
+        if (!current || current.request.status !== 'pending' || !live() || readTime() >= current.request.expiresAtMs) throw new ResolutionAuthorizationLost();
+        start();
+      }) });
       const result = await fenced(() => commitFirstContactResolutionPacket({ ...exactScope, localRoot,
         expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext, policy, maximumRequests, authorizePending,
         directConsentRoute, requireCurrent: live, openPacket: openPacket ?? createFirstContactResolutionOpener({ api, local: identity }),

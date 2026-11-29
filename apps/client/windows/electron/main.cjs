@@ -29,6 +29,7 @@ const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
 const { createNativeFriendsFirstContactWorker } = require('./friends-native-first-contact-worker.cjs');
 const { createNativeFriendsFirstContactReceiver } = require('./friends-native-first-contact-receiver.cjs');
+const { createNativeFriendsRequestActions } = require('./friends-native-request-actions.cjs');
 const { ensureFriendsSignalIdentity, inspectFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
 const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
@@ -124,12 +125,15 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const firstContact = messaging?.firstContactRequests;
   const nativeSignal = firstContact?.nativeSignal;
-  const protectedMessaging = nativeSignal ? { ...messaging, firstContactRequests: {
-    openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeSignal, ...scope,
-      identity, devices: relayDevice, rosters: rosterReader }),
-    openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeSignal, ...scope,
-      identity, devices: relayDevice, rosters: rosterReader }),
-  } } : messaging;
+  const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
+  const protectedMessaging = nativeSignal ? {
+    ...messaging,
+    requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
+    firstContactRequests: {
+      openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope }),
+      openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope }),
+    },
+  } : messaging;
   let documentReady = false;
   let foregroundRevision = 0;
   function isBound() {
@@ -682,7 +686,9 @@ module.exports = Object.freeze({
     }
     if (requestActions !== undefined &&
         (typeof requestActions?.resolveRequest !== 'function' || typeof requestActions.submitResolution !== 'function' ||
-          typeof requestActions.listPendingResolutions !== 'function')) {
+          typeof requestActions.listPendingResolutions !== 'function' ||
+          ((requestActions.listIncomingResolutions !== undefined || requestActions.receiveResolution !== undefined) &&
+            (typeof requestActions.listIncomingResolutions !== 'function' || typeof requestActions.receiveResolution !== 'function')))) {
       throw new Error('Development Friends request actions cannot be configured');
     }
     if (outbox !== undefined &&
@@ -704,6 +710,8 @@ module.exports = Object.freeze({
         resolveRequest: requestActions.resolveRequest.bind(requestActions),
         submitResolution: requestActions.submitResolution.bind(requestActions),
         listPendingResolutions: requestActions.listPendingResolutions.bind(requestActions),
+        listIncomingResolutions: requestActions.listIncomingResolutions?.bind(requestActions),
+        receiveResolution: requestActions.receiveResolution?.bind(requestActions),
       }) }),
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,

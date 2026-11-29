@@ -384,6 +384,8 @@ The Friends page reads confirmed relationships and Requests reads active incomin
 
 With trusted request actions provisioned, the Requests page receives an opaque action token for an exact incoming request and pair revision. Accept and decline return queued after saving the signed response and its ciphertext. After acceptance, Paw uses the usual protected read to open that exact conversation and shows the queued response notice. Declining keeps the Requests page open. Main reopens that queue with the profile and retries the same packet under fresh route authority. Authenticated Relay acceptance stops queue retries. An authenticated response still has to reach the requester for its local relationship state to change.
 
+The native Signal development provider sends the response through the exact protected return route. The requester polls a bounded page of eligible outgoing requests and retries outstanding acknowledgements using the saved receipt. A pending or unacknowledged response remains eligible on the next foreground session. Once the Relay acknowledges settlement, the requester records that result locally. Friendship and ordinary message delivery still require their respective checks, including bilateral consent on the selected Relay.
+
 For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
 
 ### Linux Manager DM Relay overview

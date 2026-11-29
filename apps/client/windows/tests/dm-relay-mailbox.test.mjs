@@ -1953,7 +1953,7 @@ async function seedResolution(t, local, peer, route, direction, nowMs, requestId
   return { request, locator, storage, pairs };
 }
 
-test('response transport commits a signed result before ACK and retries after socket loss without fetching again', async t => {
+for (const loss of ['socket loss', 'local acknowledgement write failure']) test(`response transport commits a signed result before ACK and retries after ${loss} without fetching again`, async t => {
   const local = resolutionProfile(hexId('1'));
   const peer = resolutionProfile(hexId('2'));
   const requestId = hexId('b');
@@ -1972,7 +1972,7 @@ test('response transport commits a signed result before ACK and retries after so
       const saved = await pairs.readPair(local.profileId, peer.profileId);
       assert.equal(saved.pair.requests[0].status, 'accepted');
       assert.deepEqual(await storage.transaction(tx => tx.getState('response-test', 'ratchet')), Buffer.of(1));
-      if (++acks === 1) response.destroy();
+      if (++acks === 1 && loss === 'socket loss') response.destroy();
       else reply(response, 200, { ok: true });
     }
     return true;
@@ -1987,7 +1987,14 @@ test('response transport commits a signed result before ACK and retries after so
   let opened = 0;
   let held = false;
   let authorized = true;
-  const worker = connection => createFirstContactResolutionTransport({ storage, mailbox: connection, local, localRoot: local.root,
+  let failMarker = loss === 'local acknowledgement write failure';
+  const workerStorage = { transaction(work, beforeCommit) {
+    return storage.transaction(tx => work({ ...tx, async insertState(space, key, value) {
+      await tx.insertState(space, key, value);
+      if (failMarker && space === 'friends-resolution-inbox-ack') { failMarker = false; throw new Error('Fixture ACK marker write failed'); }
+    } }), beforeCommit);
+  } };
+  const worker = connection => createFirstContactResolutionTransport({ storage: workerStorage, mailbox: connection, local, localRoot: local.root,
     now: () => nowMs, policy: 'community-members', maximumRequests: 8, directConsentRoute: route,
     authorizePending: actual => held && actual.requestDigest === request.requestDigest,
     async withCurrent(expected, callback) {
@@ -2021,6 +2028,7 @@ test('response transport commits a signed result before ACK and retries after so
   assert.deepEqual(await worker(reconnected).receive(selection), { status: 'authority-expired' });
   authorized = true;
   assert.deepEqual(await worker(reconnected).receive(selection), { status: 'duplicate', acknowledged: true });
+  assert.deepEqual(await worker(reconnected).receive(selection), { status: 'duplicate', acknowledged: true });
   assert.deepEqual(await readConsentJobs(), [consent]);
   assert.equal(fetches, 1);
   assert.equal(opened, 1);
@@ -2028,6 +2036,69 @@ test('response transport commits a signed result before ACK and retries after so
   const alternate = await relay.open({ origin: 'https://other.pawtalk.net' });
   assert.deepEqual(await worker(alternate).receive(selection), { status: 'route-unavailable' });
   assert.equal(acks, 2);
+});
+
+for (const when of ['before fetch handoff', 'before ACK handoff', 'after ACK handoff']) test(`incoming response honors a local block ${when}`, async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 30_000;
+  let fetches = 0;
+  let acks = 0;
+  const relay = await fixture(t, async (input, response, reply) => {
+    if (input.op === 'fetchFriendResolution') {
+      fetches++;
+      reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    } else {
+      assert.equal(input.op, 'acknowledgeFriendResolution');
+      acks++;
+      if (when === 'after ACK handoff') await block();
+      reply(response, 200, { ok: true });
+    }
+    return true;
+  }, undefined, { scopes: 1, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
+  const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'receive');
+  const { request, storage, pairs } = await seedResolution(t, local, peer, route, 'outgoing', nowMs, requestId);
+  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: peer.profileId,
+    actorRoot: peer.root, issuedAtMs: nowMs - 1000 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, peer.privateKey).toString('base64url') };
+  async function block() {
+    const previous = await pairs.readPair(local.profileId, peer.profileId);
+    assert.equal(previous.pair.blocked, false);
+    assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, previous, { ...previous, pair: { ...previous.pair,
+      blocked: true, closedThroughMs: nowMs, revision: previous.pair.revision + 1, changedAtMs: nowMs, friendSinceMs: null,
+      requests: previous.pair.requests.map(row => ({ ...row, status: 'closed' })) } }), true);
+  }
+  let fences = 0;
+  let opens = 0;
+  const worker = createFirstContactResolutionTransport({ storage, mailbox, local, localRoot: local.root, policy: 'community-members',
+    maximumRequests: 8, now: () => nowMs, requireCurrent: () => true, authorizePending: () => true,
+    async withCurrent(_locator, work) {
+      fences++;
+      if ((when === 'before fetch handoff' && fences === 2) || (when === 'before ACK handoff' && fences === 5)) await block();
+      return work();
+    },
+    async openPacket() { opens++; return encodeFirstContactResolutionPacket(proof); } });
+  const selection = { peerProfileId: peer.profileId, requestId };
+  const result = await worker.receive(selection);
+  if (when === 'before fetch handoff') {
+    assert.deepEqual(result, { status: 'authority-expired' });
+    assert.equal(fetches, 0);
+    assert.equal(opens, 0);
+    assert.equal(acks, 0);
+  } else {
+    const alreadySent = when === 'after ACK handoff';
+    assert.deepEqual(result, { status: 'committed', decision: 'friends', acknowledged: alreadySent });
+    assert.deepEqual(await worker.receive(selection), { status: 'duplicate', acknowledged: alreadySent });
+    assert.equal(fetches, 1);
+    assert.equal(opens, 1);
+    assert.equal(acks, alreadySent ? 1 : 0);
+  }
+  const pair = await pairs.readPair(local.profileId, peer.profileId);
+  assert.equal(pair.pair.blocked, true);
+  assert.equal(pair.pair.requests[0].status, 'closed');
 });
 
 test('response transport retries the exact packet and fences handoff against a local block', async t => {

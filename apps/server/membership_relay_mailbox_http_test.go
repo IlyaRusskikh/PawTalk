@@ -228,7 +228,7 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	if friendRequest {
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 		mailbox.friendRequests = &relayFriendRequestPolicy{
-			limits: mailbox.limits, maxTTL: time.Minute,
+			limits: mailbox.limits, maxTTL: time.Minute, resolutions: electron != "",
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 7 * 24 * time.Hour},
 		}
 		broker.beforePut = func() error {
@@ -301,23 +301,26 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 			},
 			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
 		})
-		if len(transitions) != 8 || runtime.authorityUncertain {
+		if len(transitions) != 10 || runtime.authorityUncertain {
 			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
 				len(transitions), runtime.authorityUncertain)
 		}
-		var uses, reservations, addresses, preKeys, claims, settled int
+		var uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes int
 		err = fixture.store.db.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM relay_friend_code_uses),
 			(SELECT count(*) FROM relay_friend_request_reservations),
 			(SELECT count(*) FROM relay_friend_request_addresses),
 			(SELECT count(*) FROM relay_signal_prekey_publications WHERE profile_id=? AND device_id=? AND grant_id=?),
 			(SELECT count(*) FROM relay_signal_prekey_claims),
-			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1)`,
+			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1),
+			(SELECT count(*) FROM relay_friend_resolutions WHERE acknowledged=1 AND broker_sequence>0),
+			(SELECT count(*) FROM relay_direct_route_permissions)`,
 			recipientRoster.profileID, recipientProof.Approval.WriterDevice, recipientGrantID).
-			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled)
-		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != 1 || claims != 1 || settled != 1 {
-			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d, %v",
-				uses, reservations, addresses, preKeys, claims, settled, err)
+			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled, &acceptedResponses, &directRoutes)
+		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != 1 || claims != 1 || settled != 1 ||
+			acceptedResponses != 1 || directRoutes != 0 {
+			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d, %v",
+				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, err)
 		}
 		return
 	}

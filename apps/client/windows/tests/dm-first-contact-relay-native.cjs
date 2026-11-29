@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
+const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const { app, safeStorage } = require('electron');
 const { CredentialStore } = require('../electron/credentials.cjs');
@@ -16,10 +17,13 @@ const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.c
 const { createFriendsFirstContactDispatch } = require('../electron/friends-first-contact-dispatch.cjs');
 const { loadFirstContactReceipt } = require('../electron/friends-first-contact-inbox.cjs');
 const { listFirstContactIntents } = require('../electron/friends-first-contact-intent.cjs');
+const { loadFirstContactResolutionState } = require('../electron/friends-first-contact-resolution-inbox.cjs');
 const { loadFirstContactReturn } = require('../electron/friends-first-contact-return.cjs');
+const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { createNativeFriendsFirstContactReceiver } = require('../electron/friends-native-first-contact-receiver.cjs');
 const { createNativeFriendsFirstContactWorker } = require('../electron/friends-native-first-contact-worker.cjs');
+const { createNativeFriendsRequestActions } = require('../electron/friends-native-request-actions.cjs');
 const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
@@ -93,6 +97,60 @@ async function assertProtectedSignalIdentity(api, party) {
   const { profileId, deviceId } = party.local;
   const current = await ensureFriendsSignalIdentity({ api, storage: party.storage, profileId, deviceId, requireCurrent, allowCreate: false });
   assert.deepEqual(current, party.signal);
+}
+
+async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS }) {
+  const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
+    rosters: party.rosters, api, policy, maximumRequests, clock, openTLS });
+  const createHistory = (party, requestActions) => createFriendsHistoryService({
+    readIdentity: () => party.identity.get(),
+    openStore: async profileId => {
+      assert.equal(profileId, party.local.profileId);
+      return party.storage;
+    },
+    mayRead: requireCurrent,
+    messaging: { requestActions },
+  });
+  const senderActions = createActions(sender);
+  let received;
+  const senderHistory = createHistory(sender, { ...senderActions,
+    async receiveResolution(input) {
+      const result = await senderActions.receiveResolution(input);
+      if (result?.acknowledged) received = result;
+      return result;
+    },
+  });
+  const recipientHistory = createHistory(recipient, createActions(recipient));
+  try {
+    const page = await recipientHistory.requests({ cursor: null });
+    assert.equal(page.status, 'ready');
+    const row = page.rows.find(item => item.peerId === sender.local.profileId);
+    assert.ok(row?.actionToken, 'pending inbound request must offer a scoped accept action');
+    assert.deepEqual(await recipientHistory.resolveRequest({ peerId: row.peerId, token: row.actionToken, kind: 'accept' }),
+      { status: 'queued' });
+    assert.equal((await senderHistory.requests({ cursor: null })).status, 'ready');
+    while (!received) await delay(50, undefined, { signal });
+    assert.equal(received.status, 'committed');
+    assert.equal(received.decision, 'friends');
+  } finally {
+    await Promise.all([senderHistory.close(), recipientHistory.close()]);
+  }
+
+  for (const [party, peer] of [[sender, recipient], [recipient, sender]]) {
+    party.storage = party.open('open');
+    const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: party.local.profileId });
+    const snapshot = await pairs.readPair(party.local.profileId, peer.local.profileId);
+    assert.equal(snapshot.peerRoot, peer.root.profileKey);
+    assert.ok(snapshot.pair.friendSinceMs > 0, 'accepted friendship must survive closing and reopening storage');
+    assert.equal(snapshot.pair.blocked, false);
+    assert.deepEqual(snapshot.pair.requests.map(row => [row.requestId, row.status]), [[requestId, 'accepted']]);
+  }
+  const receipt = await loadFirstContactResolutionState({ storage: sender.storage, localProfileId: sender.local.profileId,
+    localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId, peerDeviceId: recipient.local.deviceId,
+    requestId, envelopeId: requestId, route, now: clock });
+  assert.match(receipt?.digest ?? '', /^[a-f0-9]{64}$/);
+  assert.equal(receipt.acknowledged, true);
+  return receipt.digest;
 }
 
 async function exercise(fixture, api, native) {
@@ -194,7 +252,12 @@ async function exercise(fixture, api, native) {
     assert.equal(accepted.pair.requests[0].requestId, requestId);
     assert.equal(accepted.pair.requests[0].status, 'pending');
     assert.deepEqual(await mailbox.pendingFriendRequests(), { items: [], nextCursor: null });
-    return { requestId, receiptDigest: receipt.digest };
+    await receiver.close();
+    receiver = undefined;
+    mailbox.close();
+    mailbox = undefined;
+    const resolutionDigest = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS });
+    return { requestId, receiptDigest: receipt.digest, resolutionDigest };
   } finally {
     mailbox?.close();
     try { await receiver?.close(); } finally {

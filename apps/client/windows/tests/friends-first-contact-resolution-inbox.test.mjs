@@ -9,6 +9,7 @@ import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import signalBinding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import resolutionInbox from '../electron/friends-first-contact-resolution-inbox.cjs';
+import resolutionScanner from '../electron/friends-resolution-inbox-worker.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
@@ -17,7 +18,8 @@ import proofProtocol from '../electron/friends-request-proof.cjs';
 const { DMTransactionalState } = transactional;
 const { DMSignalPacketRejected } = signalBinding;
 const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener,
-  encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt } = resolutionInbox;
+  encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt, markFirstContactResolutionAcknowledged } = resolutionInbox;
+const { listIncomingFriendResolutions } = resolutionScanner;
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnStore;
 const { listPendingAcceptedConsentsFromTransaction } = acceptedConsent;
 const { FriendsPairStore } = pairs;
@@ -63,6 +65,7 @@ function openStore(t, profileId, path = ':memory:') {
   const insert = sqlite.prepare('INSERT INTO records VALUES (?, ?)');
   const put = sqlite.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   const remove = sqlite.prepare('DELETE FROM records WHERE key = ?');
+  const listPairs = sqlite.prepare('SELECT key FROM records WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?');
   let failReceipt = false;
   let failConsent = false;
   const storage = new DMTransactionalState({
@@ -76,6 +79,10 @@ function openStore(t, profileId, path = ':memory:') {
       if (failConsent && key.startsWith('state.friends-accepted-consent.')) throw new Error('Accepted consent write failed');
     },
     remove(key) { remove.run(key); },
+    listFriendsPairPeers(owner, before, limit) {
+      const prefix = `state.friends-pair.${owner}.`;
+      return listPairs.all(prefix, prefix + (before || 'g'), limit).map(({ key }) => key.slice(prefix.length));
+    },
     close() { sqlite.close(); },
   }, profileId);
   t.after(() => storage.close());
@@ -123,8 +130,12 @@ test('acceptance advances the exact pair and acknowledges one Signal open across
   const path = join(directory, 'test.sqlite');
   const first = openStore(t, input.localProfileId, path);
   let reopened;
+  const list = (store, extra) => listIncomingFriendResolutions({ store, profileId: input.localProfileId,
+    localDeviceId: input.localDeviceId, now: input.now, requireCurrent: input.requireCurrent, ...extra });
+  const candidate = expiresAtMs => ({ peerProfileId: input.peerProfileId, requestId: input.requestId, expiresAtMs });
   try {
     await seed(first.storage, data);
+    assert.deepEqual(await list(first.storage), { items: [{ ...candidate(data.locator.expiresAtMs), pendingAck: false }], nextCursor: null });
     const opened = openPacketFixture(data, encodeFirstContactResolutionPacket(proof));
     const directConsentRoute = { ...input.route };
     assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, directConsentRoute,
@@ -152,6 +163,18 @@ test('acceptance advances the exact pair and acknowledges one Signal open across
       .readPair(input.localProfileId, input.peerProfileId);
     assert.equal(pair.pair.revision, 2);
     assert.equal(pair.pair.requests[0].status, 'accepted');
+    assert.deepEqual(await list(storage), { items: [{ ...candidate(input.expiresAtMs), pendingAck: true }], nextCursor: null });
+    assert.deepEqual(await list(storage, { localDeviceId: id(20) }), { items: [], nextCursor: null });
+    assert.equal(await markFirstContactResolutionAcknowledged({ ...replay, digest: id(21) }), false);
+    assert.equal(await markFirstContactResolutionAcknowledged({ ...replay, digest, route: { ...input.route, tlsFingerprint: id(22) } }), false);
+    const revoked = { transaction: (work, beforeCommit) => storage.transaction(work, () => { current = false; beforeCommit(); }) };
+    let current = true;
+    assert.equal(await markFirstContactResolutionAcknowledged({ ...replay, storage: revoked, digest, requireCurrent: () => current }), false);
+    assert.deepEqual(await list(storage), { items: [{ ...candidate(input.expiresAtMs), pendingAck: true }], nextCursor: null });
+    assert.equal(await markFirstContactResolutionAcknowledged({ ...replay, digest }), true);
+    assert.equal(await markFirstContactResolutionAcknowledged({ ...replay, digest }), true);
+    assert.deepEqual(await list(storage), { items: [], nextCursor: null });
+    assert.deepEqual(await loadFirstContactResolutionReceipt(replay), { digest }, 'existing callers retain the durable receipt');
     const readJobs = time => storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
       { storage, localProfileId: input.localProfileId, nowMs: time }));
     assert.deepEqual(await readJobs(nowMs), [{ peerProfileId: input.peerProfileId, localDeviceId: input.localDeviceId,
@@ -161,6 +184,9 @@ test('acceptance advances the exact pair and acknowledges one Signal open across
       pairRevision: 2, friendSinceMs: nowMs,
       expiresAtMs: input.expiresAtMs, direction: 'outgoing', route: input.route }]);
     assert.deepEqual(await readJobs(input.expiresAtMs), []);
+    await storage.close();
+    reopened = openStore(t, input.localProfileId, path);
+    assert.deepEqual(await list(reopened.storage), { items: [], nextCursor: null }, 'a reopen does not bring back settled work');
   } finally {
     await first.storage.close();
     await reopened?.storage.close();
@@ -192,6 +218,32 @@ test('decline does not establish friendship and requires an exact outgoing locat
   assert.equal(pair.pair.friendSinceMs, null);
   assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
     { storage, localProfileId: input.localProfileId, nowMs })), []);
+});
+
+test('incoming response scanning bounds skipped rows and preserves exact device and expiry across pages', async t => {
+  const data = setup();
+  const { input, snapshot, locator } = data;
+  const { storage: store } = openStore(t, input.localProfileId);
+  const pending = { ...snapshot.pair.requests[0], requestId: id(1000) };
+  snapshot.pair.requests = [...Array.from({ length: 70 }, (_, index) => ({ ...pending, requestId: id(index + 10), status: 'withdrawn' })), pending];
+  locator.requestId = pending.requestId;
+  await seed(store, data);
+  const query = { store, profileId: input.localProfileId, localDeviceId: input.localDeviceId, now: input.now, requireCurrent: input.requireCurrent };
+  const first = await listIncomingFriendResolutions(query);
+  assert.deepEqual(first.items, []);
+  assert.ok(first.nextCursor, 'scan should pause on a bounded run of non-actionable request rows');
+  assert(Object.isFrozen(first.nextCursor));
+  await assert.rejects(listIncomingFriendResolutions({ ...query, cursor: first.nextCursor, localDeviceId: id(50) }), /Invalid incoming Friends resolution scope/);
+  const second = await listIncomingFriendResolutions({ ...query, cursor: first.nextCursor });
+  assert.deepEqual(second, { items: [{ peerProfileId: input.peerProfileId, requestId: pending.requestId,
+    expiresAtMs: pending.expiresAtMs, pendingAck: false }], nextCursor: null });
+  assert.deepEqual(await listIncomingFriendResolutions({ ...query, cursor: first.nextCursor, now: () => pending.expiresAtMs }),
+    { items: [], nextCursor: null });
+  const controller = new AbortController();
+  let turns = 0;
+  const revoked = await listIncomingFriendResolutions({ ...query, cursor: first.nextCursor, signal: controller.signal,
+    requireCurrent() { if (++turns === 5) controller.abort(); return !controller.signal.aborted; } });
+  assert.deepEqual(revoked, { items: [], nextCursor: null });
 });
 
 test('accepting a signed reverse resolution does not select the authenticated Relay implicitly', async t => {

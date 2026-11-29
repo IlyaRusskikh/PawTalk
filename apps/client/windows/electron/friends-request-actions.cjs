@@ -41,39 +41,43 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     if (!live()) return { status: 'locked' };
     if (!locator) return { status: 'unavailable' };
 
-    const route = await acquireRoute(locator, signal);
-    if (!live()) return { status: 'locked' };
-    if (!route || !isTime(route.expiresAtMs) || typeof route.requireCurrent !== 'function' ||
-        typeof route.withCurrent !== 'function') return { status: 'unavailable' };
+    const route = await acquireRoute(locator, signal, operation);
+    try {
+      if (!live()) return { status: 'locked' };
+      if (!route || !isTime(route.expiresAtMs) || typeof route.requireCurrent !== 'function' ||
+          typeof route.withCurrent !== 'function') return { status: 'unavailable' };
 
-    const expectedLocator = JSON.stringify(locator);
-    const current = candidate => {
-      if (!live() || JSON.stringify(candidate) !== expectedLocator || now() >= route.expiresAtMs ||
-          route.requireCurrent(locator) !== true) return false;
-      try {
-        const authenticated = readAuthenticatedFriendResolutionRoute(route.mailbox, local, operation);
-        const { origin, relayId, generationId, tlsFingerprint } = locator.route;
-        return authenticated.origin === origin && authenticated.relayId === relayId &&
-          authenticated.generationId === generationId && authenticated.tlsFingerprint === tlsFingerprint;
-      } catch (error) {
-        if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
-        return false;
-      }
-    };
-    const withCurrent = (candidate, work) => {
-      if (!current(candidate)) return null;
-      return route.withCurrent(locator, () => current(candidate) ? work() : null);
-    };
-    if (!current(locator)) return { status: 'unavailable' };
+      const expectedLocator = JSON.stringify(locator);
+      const current = candidate => {
+        if (!live() || JSON.stringify(candidate) !== expectedLocator || now() >= route.expiresAtMs ||
+            route.requireCurrent(locator) !== true) return false;
+        try {
+          const authenticated = readAuthenticatedFriendResolutionRoute(route.mailbox, local, operation);
+          const { origin, relayId, generationId, tlsFingerprint } = locator.route;
+          return authenticated.origin === origin && authenticated.relayId === relayId &&
+            authenticated.generationId === generationId && authenticated.tlsFingerprint === tlsFingerprint;
+        } catch (error) {
+          if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
+          return false;
+        }
+      };
+      const withCurrent = (candidate, work) => {
+        if (!current(candidate)) return null;
+        return route.withCurrent(locator, () => current(candidate) ? work() : null);
+      };
+      if (!current(locator)) return { status: 'unavailable' };
 
-    const [requesterId, recipientId] = operation === 'receive' ? [profileId, peerId] : [peerId, profileId];
-    const authorizePending = request => request.requestId === requestId &&
-      request.requestDigest === locator.requestDigest && request.senderProfileId === requesterId &&
-      request.recipientProfileId === recipientId && request.expiresAtMs > now();
-    return action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
-      now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
-      directConsentRoute: route.directConsentRoute,
-      peerProfileId: peerId, requestId, signal });
+      const [requesterId, recipientId] = operation === 'receive' ? [profileId, peerId] : [peerId, profileId];
+      const authorizePending = request => request.requestId === requestId &&
+        request.requestDigest === locator.requestDigest && request.senderProfileId === requesterId &&
+        request.recipientProfileId === recipientId && request.expiresAtMs > now();
+      return await action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
+        now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
+        directConsentRoute: route.directConsentRoute,
+        peerProfileId: peerId, requestId, signal });
+    } finally {
+      route?.release?.();
+    }
   }
 
   async function resolveRequest(input) {

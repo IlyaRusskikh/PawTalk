@@ -63,7 +63,7 @@ test('even an exact protected return locator cannot authorize an unauthenticated
   assert.deepEqual(await f.actions.resolveRequest(f.input), { status: 'unavailable' });
   assert.deepEqual(await f.actions.submitResolution(f.input), { status: 'unavailable' });
   assert.equal(f.acquireRoute.mock.callCount(), 2);
-  assert.deepEqual(f.acquireRoute.mock.calls[0].arguments, [f.locator, f.controller.signal]);
+  assert.deepEqual(f.acquireRoute.mock.calls[0].arguments, [f.locator, f.controller.signal, 'send']);
   assert.equal(f.issueResolution.mock.callCount(), 0);
   assert.equal(withCurrent.mock.callCount(), 0);
 });
@@ -71,13 +71,15 @@ test('even an exact protected return locator cannot authorize an unauthenticated
 test('request actions discard an acquired route if authorization was withdrawn during lookup', async t => {
   const pending = Promise.withResolvers();
   const lookedUp = Promise.withResolvers();
+  const release = t.mock.fn();
   const f = await fixture(t, { acquireRoute: () => { lookedUp.resolve(); return pending.promise; } });
   const action = f.actions.resolveRequest(f.input);
   await lookedUp.promise;
   f.controller.abort();
-  pending.resolve({});
+  pending.resolve({ release });
   assert.deepEqual(await action, { status: 'locked' });
   assert.equal(f.issueResolution.mock.callCount(), 0);
+  assert.equal(release.mock.callCount(), 1);
 });
 
 test('receiving a signed resolution uses only the outbound request locator and an authenticated receive connection', async t => {
@@ -91,6 +93,6 @@ test('receiving a signed resolution uses only the outbound request locator and a
   assert.deepEqual(await f.actions.submitResolution(f.input), { status: 'unavailable' });
   assert.equal(f.acquireRoute.mock.callCount(), 0);
   assert.deepEqual(await f.actions.receiveResolution(f.input), { status: 'unavailable' });
-  assert.deepEqual(f.acquireRoute.mock.calls[0].arguments, [f.locator, f.controller.signal]);
+  assert.deepEqual(f.acquireRoute.mock.calls[0].arguments, [f.locator, f.controller.signal, 'receive']);
   assert.equal(f.issueResolution.mock.callCount(), 0);
 });

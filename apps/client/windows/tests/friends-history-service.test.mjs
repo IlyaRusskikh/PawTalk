@@ -1006,6 +1006,68 @@ test('first-contact provider is dormant when absent and closes a late receiver b
   assert.equal(poll.mock.callCount(), 0);
 });
 
+test('foreground response polling advances a bounded sweep and joins a late result on lock', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const badge = t.mock.fn();
+  const timeline = t.mock.fn();
+  const setup = conversationFixture(t, badge);
+  const badPeer = setup.peer();
+  const acceptedPeer = setup.peer();
+  const latePeer = setup.peer();
+  const requestId = 'e'.repeat(64);
+  const nextCursor = Object.freeze({ test: 'next page' });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+
+  const list = t.mock.fn(async ({ cursor, store, requireCurrent }) => {
+    assert.equal(requireCurrent(), true);
+    assert.notEqual(store, setup.store);
+    return cursor === null
+      ? { items: [badPeer, acceptedPeer].map(peer => ({ peerProfileId: peer.id, requestId })), nextCursor }
+      : { items: [{ peerProfileId: latePeer.id, requestId }], nextCursor: null };
+  });
+  const receive = t.mock.fn(async ({ peerId, signal }) => {
+    if (peerId === badPeer.id) throw new Error('route temporarily unavailable');
+    if (peerId === latePeer.id) {
+      entered.resolve(signal);
+      await release.promise;
+    }
+    return { status: 'committed', decision: 'friends' };
+  });
+  const pollIncoming = t.mock.fn(async () => ({ committed: 0 }));
+  const service = setup.start({
+    firstContactRequests: { openReceiver: () => ({ poll: pollIncoming, close() {} }) },
+    requestActions: {
+      resolveRequest() { assert.fail('polling cannot resolve a request locally'); },
+      submitResolution() { assert.fail('empty response outbox cannot send'); },
+      listPendingResolutions: async () => ({ items: [], nextCursor: null }),
+      listIncomingResolutions: list,
+      receiveResolution: receive,
+    },
+  }, undefined, timeline);
+
+  await service.resumeOutbox();
+  await nextTurn();
+  assert.deepEqual(receive.mock.calls.map(call => call.arguments[0].peerId), [badPeer.id, acceptedPeer.id]);
+  assert.equal(timeline.mock.callCount(), 1);
+  assert.equal(badge.mock.callCount(), 1);
+  t.mock.timers.tick(250);
+  const signal = await entered.promise;
+  assert.equal(list.mock.calls[1].arguments[0].cursor, nextCursor);
+  const incomingBeforeWake = pollIncoming.mock.callCount();
+  await service.resumeOutbox();
+  await nextTurn();
+  assert.equal(pollIncoming.mock.callCount(), incomingBeforeWake + 1, 'a slow response route must not delay incoming requests');
+  setup.setForeground(false);
+  const retired = service.invalidate();
+  assert.equal(signal.aborted, true);
+  release.resolve();
+  await retired;
+  assert.equal(timeline.mock.callCount(), 1);
+  assert.equal(badge.mock.callCount(), 1);
+});
+
 test('a receiver that cannot open yet retries within the same foreground lease', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const setup = conversationFixture(t);

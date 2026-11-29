@@ -29,6 +29,8 @@ type relayFirstContactLostReply struct {
 	mu               sync.Mutex
 	attempts         []relayNativeFirstContactAttempt
 	acknowledgements []relayNativeFirstContactAttempt
+	resolved         []relayNativeFirstContactAttempt
+	resolutionACKs   []relayNativeFirstContactAttempt
 	fetches          int
 	identityReads    int
 }
@@ -48,6 +50,10 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		return
 	}
 	switch request.op {
+	case "acknowledgeFriendResolution":
+		fixture.mu.Lock()
+		fixture.resolutionACKs = append(fixture.resolutionACKs, relayNativeFirstContactAttempt{request.requestID, request.digest})
+		fixture.mu.Unlock()
 	case "acknowledgeFriend":
 		fixture.mu.Lock()
 		drop := len(fixture.acknowledgements) == 0
@@ -65,7 +71,7 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		}
 		fixture.mu.Unlock()
 	}
-	if request.op != "submitDeviceFriend" {
+	if request.op != "submitDeviceFriend" && request.op != "submitFriendResolution" {
 		fixture.next.ServeHTTP(w, r)
 		return
 	}
@@ -76,9 +82,16 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	}
 	digest := sha256.Sum256(packet)
 	clear(packet)
+	attempt := relayNativeFirstContactAttempt{request.requestID, hex.EncodeToString(digest[:])}
 	fixture.mu.Lock()
+	if request.op == "submitFriendResolution" {
+		fixture.resolved = append(fixture.resolved, attempt)
+		fixture.mu.Unlock()
+		fixture.next.ServeHTTP(w, r)
+		return
+	}
 	drop := len(fixture.attempts) == 0
-	fixture.attempts = append(fixture.attempts, relayNativeFirstContactAttempt{request.requestID, hex.EncodeToString(digest[:])})
+	fixture.attempts = append(fixture.attempts, attempt)
 	fixture.mu.Unlock()
 	reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
 	fixture.next.ServeHTTP(reply, r)
@@ -141,16 +154,20 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Fatalf("native first-contact Relay sender failed: %v\n%s", err, diagnostics.String())
 	}
 	var result struct {
-		RequestID     string `json:"requestId"`
-		ReceiptDigest string `json:"receiptDigest"`
+		RequestID        string `json:"requestId"`
+		ReceiptDigest    string `json:"receiptDigest"`
+		ResolutionDigest string `json:"resolutionDigest"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.RequestID, 64) ||
-		!validHexID(result.ReceiptDigest, 64) {
+		!validHexID(result.ReceiptDigest, 64) || !validHexID(result.ResolutionDigest, 64) ||
+		result.ReceiptDigest == result.ResolutionDigest {
 		t.Fatal("native first-contact receipt did not bind the committed ciphertext")
 	}
 	lost.mu.Lock()
 	attempts := append([]relayNativeFirstContactAttempt(nil), lost.attempts...)
 	acknowledgements := append([]relayNativeFirstContactAttempt(nil), lost.acknowledgements...)
+	resolutions := append([]relayNativeFirstContactAttempt(nil), lost.resolved...)
+	resolutionACKs := append([]relayNativeFirstContactAttempt(nil), lost.resolutionACKs...)
 	fetches, identityReads := lost.fetches, lost.identityReads
 	lost.mu.Unlock()
 	for _, attempt := range attempts {
@@ -170,9 +187,20 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			t.Fatal("native first-contact receipt replay changed its request ID or digest")
 		}
 	}
+	wantResolution := relayNativeFirstContactAttempt{result.RequestID, result.ResolutionDigest}
+	if len(resolutions) != 1 || resolutions[0] != wantResolution || len(resolutionACKs) == 0 {
+		t.Fatalf("acceptance responses=%d, acknowledgements=%d", len(resolutions), len(resolutionACKs))
+	}
+	for _, acknowledgement := range resolutionACKs {
+		if acknowledgement != wantResolution {
+			t.Fatal("native acceptance acknowledgement did not match the addressed encrypted response")
+		}
+	}
 	packets, err := broker.verifiedPackets(ctx)
-	if err != nil || len(packets) != 1 || countRelayPacketDigest(packets, result.ReceiptDigest) != 1 {
-		t.Fatalf("expected one committed copy of the original request, got %d broker packets: %v", len(packets), err)
+	if err != nil || len(packets) != 2 || countRelayPacketDigest(packets, result.ReceiptDigest) != 1 ||
+		countRelayPacketDigest(packets, result.ResolutionDigest) != 1 {
+		t.Fatalf("expected one committed copy of the request and acceptance, got %d broker packets: %v", len(packets), err)
 	}
 	t.Log("native sender retransmitted the original Signal packet after a lost reply; native receiver reopened SQLCipher and retried its exact durable receipt without refetching")
+	t.Log("native history accepted the request, sender committed and acknowledged the encrypted acceptance, and both profiles retained it after reopening")
 }
