@@ -74,23 +74,11 @@ func (mailbox *relayAttachmentMailbox) produceAttachmentCheckpoint(ctx context.C
 	if !ok || !mailbox.files.matchesAttachmentScope(mailbox.gate.authority.scope) {
 		return zero, errRelayAttachmentCheckpointInvalid
 	}
-	// Ordinary uploads and cleanup already hold one object stripe before the
-	// room fence. Take all stripes first so an in-flight effect can finish its
-	// writer transaction and new effects cannot begin through this mailbox.
-	acquired := 0
-	defer func() {
-		for index := acquired - 1; index >= 0; index-- {
-			<-mailbox.effects[index]
-		}
-	}()
-	for _, stripe := range mailbox.effects {
-		select {
-		case stripe <- struct{}{}:
-			acquired++
-		case <-ctx.Done():
-			return zero, ctx.Err()
-		}
+	unlock, err := mailbox.holdAttachmentCheckpointEffects(ctx)
+	if err != nil {
+		return zero, err
 	}
+	defer unlock()
 	gate := mailbox.gate
 	held, observed, release, err := gate.holdCurrent(ctx)
 	if err != nil {
@@ -100,6 +88,36 @@ func (mailbox *relayAttachmentMailbox) produceAttachmentCheckpoint(ctx context.C
 	if observed.binding != request.Binding || observed.head != request.Head {
 		return zero, errRelayAttachmentCheckpointInvalid
 	}
+	return mailbox.stageAttachmentCheckpoint(held, observed, store, staging, request)
+}
+
+func (mailbox *relayAttachmentMailbox) holdAttachmentCheckpointEffects(ctx context.Context) (func(), error) {
+	// Ordinary uploads and cleanup already hold one object stripe before the
+	// room fence. Take all stripes first so an in-flight effect can finish its
+	// writer transaction and new effects cannot begin through this mailbox.
+	acquired := 0
+	unlock := func() {
+		for index := acquired - 1; index >= 0; index-- {
+			<-mailbox.effects[index]
+		}
+	}
+	for _, stripe := range mailbox.effects {
+		select {
+		case stripe <- struct{}{}:
+			acquired++
+		case <-ctx.Done():
+			unlock()
+			return nil, ctx.Err()
+		}
+	}
+	return unlock, nil
+}
+
+// The caller holds all attachment stripes and the authenticated room fence.
+func (mailbox *relayAttachmentMailbox) stageAttachmentCheckpoint(held context.Context, observed verifiedRelayHostObservation,
+	store relayAttachmentCheckpointStore, staging *os.Root, request relaySQLiteCheckpointRequest) (relayAttachmentCheckpoint, error) {
+	var zero relayAttachmentCheckpoint
+	gate := mailbox.gate
 	scope := gate.authority.scope
 	var manifest []relayAttachmentCheckpointEntry
 	if err := gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {

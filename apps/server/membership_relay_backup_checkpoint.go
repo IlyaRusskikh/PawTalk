@@ -66,6 +66,14 @@ func (gate *relayAuthorityGate) produceSQLiteCheckpoint(ctx context.Context, sta
 	if observed.binding != request.Binding || observed.head != request.Head {
 		return zero, errRelaySQLiteCheckpointInvalid
 	}
+	return gate.stageSQLiteCheckpoint(held, observed, staging, request)
+}
+
+// The caller keeps the single authenticated room fence until all outputs
+// from its operation have been staged and checked.
+func (gate *relayAuthorityGate) stageSQLiteCheckpoint(held context.Context, observed verifiedRelayHostObservation,
+	staging *os.Root, request relaySQLiteCheckpointRequest) (relaySQLiteCheckpoint, error) {
+	var zero relaySQLiteCheckpoint
 	// An operation always gets a fresh private subdirectory. A reused ID never
 	// overwrites an earlier candidate or enters an existing caller-owned path.
 	if err := staging.Mkdir(request.OperationID, 0700); err != nil {
@@ -161,11 +169,15 @@ func checkRelaySQLiteCheckpointDirectory(root *os.Root) error {
 }
 
 func openRegularRelaySQLiteCheckpoint(root *os.Root, flags int) (*os.File, error) {
-	info, err := root.Lstat(relaySQLiteCheckpointFile)
+	return openRegularRelayCheckpointFile(root, relaySQLiteCheckpointFile, flags)
+}
+
+func openRegularRelayCheckpointFile(root *os.Root, name string, flags int) (*os.File, error) {
+	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 		return nil, errRelaySQLiteCheckpointInvalid
 	}
-	file, err := root.OpenFile(relaySQLiteCheckpointFile, flags, 0)
+	file, err := root.OpenFile(name, flags, 0)
 	if err != nil {
 		return nil, err
 	}
