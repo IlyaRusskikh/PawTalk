@@ -37,7 +37,7 @@ export type FriendsHistoryAccess = {
 };
 
 type Page = { cursor: string | null; status: 'loading' | 'ready' | 'error' | 'uninitialized' };
-type ListView = Page & { kind: 'list'; peers: string[] };
+type ListView = Page & { kind: 'list'; peers: string[]; outgoingHistory?: true };
 type HistoryView = Page & {
   kind: 'history' | 'conversation';
   peerId: string;
@@ -94,7 +94,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
-    outgoingHistory: confirmed?.outgoingHistory ?? previous.outgoingHistory,
+    outgoingHistory: page.outgoingHistory ?? previous.outgoingHistory,
     draft: firstPage ? (confirmed?.draftToken ? confirmed.draft : undefined) : previous.draft,
     unreadFrom: firstPage ? confirmed?.unreadFrom : previous.unreadFrom ?? confirmed?.unreadFrom,
     readToken: firstPage ? confirmed?.readToken : confirmed?.readToken ?? previous.readToken,
@@ -150,21 +150,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const deliveryInFlight = useRef(false);
   const mounted = useRef(false);
   const id = useId();
-  const timelineKeys = view?.kind === 'conversation' ? new Set(view.items.map(historyKey)) : undefined;
+  const timelineKeys = view && view.kind !== 'list' ? new Set(view.items.map(historyKey)) : undefined;
   const screen = view?.kind;
   const editingAlias = aliasEditor !== null;
   const searchOpen = searchDialog !== null;
   const removalOpen = removal !== null;
   const listContacts = contacts?.list;
   const deliveryMessage = view?.kind === 'conversation' && view.items.find(
-    (item): item is FriendsOutgoingMessage => item.direction === 'outgoing' && item.messageId === deliveryId,
+    (item): item is FriendsOutgoingMessage => item.direction === 'outgoing' && !!item.deliveryStatus && item.messageId === deliveryId,
   );
   const deliveryPeer = view?.kind === 'conversation' && view.status === 'ready' ? view.peerId : undefined;
   const deliveryToken = deliveryPeer && view?.kind === 'conversation' ? view.deliveryToken : undefined;
   const pendingDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' &&
         (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
-  const clearMixed = view?.kind === 'conversation' && view.outgoingHistory === true;
+  const clearMixed = !!view && view.kind !== 'list' && view.outgoingHistory === true;
   const clearHistoryLabel = view?.kind === 'conversation' && !clearMixed && view.items.some(item => item.direction === 'outgoing')
     ? 'Очистить входящие сообщения' : 'Очистить историю';
 
@@ -458,7 +458,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           showFailure(page.status);
           return;
         }
-        setView({ kind: 'list', peers: [...new Set([...next.peers, ...page.peers])],
+        setView({ kind: 'list', peers: [...new Set([...next.peers, ...page.peers])], outgoingHistory: page.outgoingHistory,
           cursor: page.nextCursor, status: 'ready' });
       } else {
         const confirmedPage = next.kind === 'conversation' ? await open?.(next.peerId, next.cursor) : undefined;
@@ -756,7 +756,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         <h3 id={id + '-title'} ref={heading} tabIndex={-1}>
           {view.kind === 'conversation' && view.alias
             ? <bdi className="friends-conversation-alias">{view.alias}</bdi>
-            : t(view.kind === 'list' ? 'Диалоги с входящими сообщениями' : 'Входящие сообщения')}
+            : t(view.kind === 'list' ? (view.outgoingHistory ? 'Диалоги с сохранёнными сообщениями' : 'Диалоги с входящими сообщениями')
+              : view.outgoingHistory ? 'История сообщений' : 'Входящие сообщения')}
         </h3>
         <div className="friends-conversations-actions">
           {view.kind === 'history' && <Button type="button" aria-disabled={view.status === 'loading' || undefined}
@@ -777,7 +778,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 setNotificationsOpen(true);
               }}>{t('Уведомления диалога')}</Button>}
           {view.kind !== 'list' && view.status === 'ready' && clearHistory &&
-            (view.items.some(item => item.direction !== 'outgoing') || view.cursor !== null) &&
+            (view.items.some(item => clearMixed || item.direction !== 'outgoing') || view.cursor !== null) &&
             <Button type="button" className="friends-history-clear" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => confirmRemoval(event.currentTarget, null)}>{t(clearHistoryLabel)}</Button>}
@@ -827,20 +828,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 referenceKey && timelineKeys?.has(referenceKey) ? `${id}-${referenceKey}` : undefined;
               const quote = reference && <FriendsReplyQuote reply={reference} targetId={targetId}/>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} tabIndex={-1} className="friends-outgoing-message">
+                {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
-                <div className="friends-outgoing-actions">
-                  <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
+                {view.kind === 'conversation' && <div className="friends-outgoing-actions">
+                  {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
-                  }}/>
+                  }}/>}
                   {view.outgoingHistory && removeMessage && view.status === 'ready' && <button type="button"
                     className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
                     aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
                     onClick={event => confirmRemoval(event.currentTarget, { messageId: item.messageId, text: item.text, direction: 'outgoing' })}>
                     <Icon name="trash" size={16}/>
                   </button>}
-                </div>
+                </div>}
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={key} id={rowId} tabIndex={-1} dir="auto">

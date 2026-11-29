@@ -18,12 +18,14 @@ type FriendsOutgoingMessage = {
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
   replyTo?: FriendsReplyPreview;
 };
+type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus'> & { deliveryStatus?: never };
 type FriendsHistoryPage = {
   status: 'ready';
   items: ({ messageId: string; text: string; sequence: number | null; bookmarked?: true; direction?: never;
     replyTo?: FriendsReplyPreview }
-    | FriendsOutgoingMessage)[];
+    | FriendsOutgoingMessage | FriendsArchivedOutgoingMessage)[];
   nextCursor: string | null;
+  outgoingHistory?: true;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 type FriendsHistorySearchPage = {
   status: 'ready';
@@ -85,10 +87,11 @@ type FriendsConversationSendResult = { status: 'queued'; messageId: string; send
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage, 'messageId' | 'deliveryStatus'>[] }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
+type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true }
-  | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number };
+  | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string };
+type FriendsRequestResolution = { status: 'queued' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -135,6 +138,7 @@ interface Window {
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null): Promise<FriendsDirectoryPage>;
+    resolveFriendsRequest?(peerId: string, token: string, kind: 'accept' | 'decline'): Promise<FriendsRequestResolution>;
     initializeFriendsStorage?(): Promise<FriendsStorageInitialization>;
     onFriendsHistoryCleared?(callback: () => void): () => void;
     onFriendsDirectoryChanged?(callback: () => void): () => void;

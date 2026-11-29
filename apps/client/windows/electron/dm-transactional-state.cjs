@@ -263,10 +263,12 @@ function openTransaction(connection, profileId) {
     ensurePermission();
   }
 
-  async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true) {
+  async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true, localOnly = false) {
     const record = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
     if (record === null) return null;
     const outgoing = readOutgoingHistoryRecord(record, owner, peerId, includeText);
+    const textItem = { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs };
+    if (localOnly) return projectReply(timeline, owner, peerId, textItem);
     const transfers = [];
     for (const { address, expiresAtMs } of outgoing.transfers) {
       const key = addressKey(address);
@@ -277,9 +279,7 @@ function openTransaction(connection, profileId) {
       transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null });
     }
     const deliveryStatus = projectOutgoingDelivery(transfers, nowMs);
-    return includeText ? projectReply(timeline, owner, peerId, {
-      messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs, deliveryStatus,
-    }) : { messageId, deliveryStatus };
+    return includeText ? projectReply(timeline, owner, peerId, { ...textItem, deliveryStatus }) : { messageId, deliveryStatus };
   }
 
   async function readInboxProgress(history) {
@@ -433,7 +433,8 @@ function openTransaction(connection, profileId) {
         await connection.put(key, record, true);
       });
     },
-    readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false }) {
+    readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false,
+      localOnly = false }) {
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
           !Number.isSafeInteger(nowMs) || nowMs <= 0 || typeof includeReceivedAt !== 'boolean') {
         throw new Error('Invalid DM timeline options');
@@ -465,7 +466,7 @@ function openTransaction(connection, profileId) {
         for (const [, row] of rows.slice(0, limit)) {
           const messageId = row.toString('hex', 1);
           if (row[0] === 1) {
-            const outgoing = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs);
+            const outgoing = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, true, localOnly);
             if (outgoing === null && await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) continue;
             if (outgoing === null) throw new Error('Missing outgoing DM timeline reference');
             items.push(outgoing);
@@ -485,6 +486,30 @@ function openTransaction(connection, profileId) {
           : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
           : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
         return { items, coverage, nextCursor };
+      });
+    },
+    scanArchivedOutgoing({ profileId: owner, peerId, cursor = null, limit = 8 }) {
+      const timeline = timelineKeys(owner, peerId);
+      const before = cursor ?? '';
+      if (typeof before !== 'string' || (before !== '' && !/^\d{16}$/.test(before)) ||
+          !Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM archive scan');
+      return run(async () => {
+        const head = await readSequence(timeline.head);
+        const cleared = await readSequence(timeline.cleared);
+        const highest = before === '' ? head : sequenceNumber(before) - 1;
+        if (highest < cleared || highest > head) throw new Error('Invalid DM archive range');
+        if (highest === cleared) return { found: false, nextCursor: null };
+        const count = Math.min(limit, highest - cleared);
+        const rows = await listTimelineRows(owner, peerId, before, highest, count);
+        for (const [, row] of rows) {
+          if (row[0] !== 1) continue;
+          const messageId = row.toString('hex', 1);
+          if (await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes) !== null) {
+            return { found: true, nextCursor: null };
+          }
+          if (await read(timeline.outgoingDeleted + messageId, 32, 32) === null) throw new Error('Missing outgoing DM timeline reference');
+        }
+        return { found: false, nextCursor: highest - count > cleared ? rows.at(-1)[0] : null };
       });
     },
     readOutgoingHistory({ profileId: owner, peerId, messageId, nowMs }) {
@@ -837,6 +862,7 @@ function openTransaction(connection, profileId) {
   };
   if (!hasTimeline) {
     delete operations.readConversationTimeline;
+    delete operations.scanArchivedOutgoing;
     delete operations.readOutgoingHistory;
     delete operations.readOutgoingHistoryDelivery;
     delete operations.saveOutgoingHistory;

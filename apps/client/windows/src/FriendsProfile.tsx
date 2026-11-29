@@ -23,6 +23,7 @@ type FriendsProfileAccess = {
   directory?: {
     contacts: NonNullable<NonNullable<Window['desktop']>['listFriendsContacts']>;
     requests: NonNullable<NonNullable<Window['desktop']>['listFriendsRequests']>;
+    resolveRequest?: NonNullable<NonNullable<Window['desktop']>['resolveFriendsRequest']>;
     onClear(callback: () => void): () => void;
     onChanged?(callback: () => void): () => void;
   };
@@ -45,7 +46,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
     getFriendsRelationship, changeFriendsRelationship, listFriendsBlocked,
-    listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
+    listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, resolveFriendsRequest,
+    initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   const relationship = getFriendsRelationship && changeFriendsRelationship
     ? { get: getFriendsRelationship, change: changeFriendsRelationship } : undefined;
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
@@ -54,7 +56,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
-        ? { contacts: listFriendsContacts, requests: listFriendsRequests, onClear: onFriendsHistoryCleared,
+        ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
           onChanged: onFriendsDirectoryChanged } : undefined,
       blocked: relationship && listFriendsBlocked && onFriendsHistoryCleared
         ? { ...relationship, list: listFriendsBlocked, onClear: onFriendsHistoryCleared } : undefined,
@@ -275,7 +277,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     {state.status === 'ready' && !waitForConversation && directory && (page === 'requests' || page === 'friends' && !history) && <FriendsDirectory
       key={state.profileId + ':' + page} kind={page}
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}
-      onChanged={page === 'friends' ? directory.onChanged : undefined}/>}
+      onChanged={page === 'friends' || directory.resolveRequest ? directory.onChanged : undefined}
+      onResolve={page === 'requests' ? directory.resolveRequest : undefined}/>}
     {state.status === 'ready' && !waitForConversation && page === 'blocked' && blocked &&
       <FriendsBlocked key={state.profileId} {...blocked}/>}
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history

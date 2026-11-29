@@ -13,10 +13,11 @@ type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
 
 export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unreadOnly, onUnreadOnlyChange,
-  hiddenOnly, refreshPaused = false, onUnblock }: FriendsDirectoryAccess & {
+  hiddenOnly, refreshPaused = false, onUnblock, onResolve }: FriendsDirectoryAccess & {
   kind: 'friends' | 'requests' | 'blocked';
   onOpen?(peerId: string): void;
   onUnblock?(peerId: string, trigger: HTMLButtonElement): void;
+  onResolve?(peerId: string, token: string, kind: 'accept' | 'decline'): Promise<FriendsRequestResolution>;
   unreadOnly?: boolean;
   onUnreadOnlyChange?(value: boolean): void;
   hiddenOnly?: boolean;
@@ -24,9 +25,13 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 }) {
   const [view, setView] = useState<View>({ status: 'locked' });
   const [loadingMore, setLoadingMore] = useState(false);
+  const [resolving, setResolving] = useState(false);
+  const [notice, setNotice] = useState<'queued' | 'failed' | 'stale' | null>(null);
   const [now, setNow] = useState(Date.now);
   const generation = useRef(0);
   const pending = useRef(false);
+  const resolvingRequest = useRef(false);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
   const refreshQueued = useRef(false);
   const refreshBlocked = useRef(refreshPaused);
   const refreshForeground = useRef(false);
@@ -34,7 +39,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const foreground = () => !document.hidden && document.hasFocus();
 
   const load = useCallback(async function load(previous?: DirectoryPage, refresh = false): Promise<void> {
-    if (!foreground() || pending.current) return;
+    if (!foreground() || pending.current || resolvingRequest.current) return;
     const current = ++generation.current;
     pending.current = true;
     if (previous || refresh) setLoadingMore(true);
@@ -69,8 +74,11 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     function clear() {
       generation.current++;
       pending.current = false;
+      resolvingRequest.current = false;
       refreshQueued.current = false;
       setLoadingMore(false);
+      setResolving(false);
+      setNotice(null);
       setView({ status: 'locked' });
     }
     function focus() {
@@ -105,7 +113,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 
   useLayoutEffect(() => onChanged?.(() => {
     if (!refreshForeground.current || !foreground()) return;
-    if (pending.current || refreshBlocked.current) {
+    if (pending.current || resolvingRequest.current || refreshBlocked.current) {
       refreshQueued.current = true;
       return;
     }
@@ -114,11 +122,46 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 
   useLayoutEffect(() => {
     refreshBlocked.current = refreshPaused;
-    if (!refreshPaused && refreshQueued.current && !pending.current && refreshForeground.current && foreground()) {
+    if (!refreshPaused && refreshQueued.current && !pending.current && !resolvingRequest.current &&
+        refreshForeground.current && foreground()) {
       refreshQueued.current = false;
       void load(undefined, true);
     }
   }, [load, refreshPaused]);
+
+  async function resolve(peerId: string, token: string, kind: 'accept' | 'decline') {
+    if (!onResolve || pending.current || resolvingRequest.current || !foreground()) return;
+    const current = generation.current;
+    const mayDisplay = () => current === generation.current && foreground();
+    resolvingRequest.current = true;
+    setResolving(true);
+    setNotice(null);
+    let refresh = false;
+    try {
+      const result = await onResolve(peerId, token, kind);
+      if (!mayDisplay()) return;
+      if (result.status === 'locked' || result.status === 'identity-required') setView({ status: 'locked' });
+      else if (result.status === 'queued' || result.status === 'none') {
+        setNotice(result.status === 'queued' ? 'queued' : 'stale');
+        refresh = true;
+      } else setNotice('failed');
+    } catch {
+      if (mayDisplay()) setNotice('failed');
+    } finally {
+      if (mayDisplay()) {
+        resolvingRequest.current = false;
+        setResolving(false);
+        if (refresh || refreshQueued.current) {
+          refreshQueued.current = false;
+          void load(undefined, true);
+        }
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (notice === 'queued' && foreground()) noticeRef.current?.focus();
+  }, [notice]);
 
   const rows = view.status === 'ready' ? view.rows.filter(row => !('expiresAtMs' in row) || row.expiresAtMs > now) : [];
   const visibleRows = unreadOnly ? rows.filter(row => 'unread' in row && (row.unread ?? 0) > 0) : rows;
@@ -137,6 +180,9 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   }, [deadline]);
 
   return <div className="friends-directory">
+    {notice === 'queued' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Ответ на запрос добавлен в очередь.')}</p>}
+    {notice === 'stale' && <p role="status">{t('Запрос больше недоступен.')}</p>}
+    {notice === 'failed' && <p className="text-error" role="alert">{t('Не удалось ответить на запрос.')}</p>}
     {view.status === 'locked' && <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>}
     {view.status === 'loading' && <p role="status">{t('Загружаем список…')}</p>}
     {view.status === 'unavailable' && <>
@@ -157,6 +203,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         const favoriteId = kind === 'friends' && 'favorite' in row && row.favorite ? id + '-favorite-' + row.peerId : undefined;
         const description = [favoriteId, countId].filter(Boolean).join(' ') || undefined;
         const blockedId = kind === 'blocked' ? id + '-blocked-' + row.peerId : undefined;
+        const actionToken = 'direction' in row && row.direction === 'incoming' ? row.actionToken : undefined;
         const publicId = <bdi dir="ltr" id={blockedId}>{row.peerId}</bdi>;
         const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
         return <li key={row.peerId}>
@@ -171,6 +218,13 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           {countId && <span id={countId} className="friends-directory-unread" role="img"
             aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>}
           {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
+          {kind === 'requests' && onResolve && actionToken &&
+            <div className="friends-request-actions">
+              <Button type="button" disabled={resolving || loadingMore}
+                onClick={() => void resolve(row.peerId, actionToken, 'accept')}>{t('Принять запрос')}</Button>
+              <Button type="button" disabled={resolving || loadingMore}
+                onClick={() => void resolve(row.peerId, actionToken, 'decline')}>{t('Отклонить запрос')}</Button>
+            </div>}
           {kind === 'blocked' && onUnblock && <Button type="button" disabled={loadingMore}
             aria-haspopup="dialog" aria-describedby={blockedId} onClick={event => onUnblock(row.peerId, event.currentTarget)}>
             {t('Разблокировать контакт')}

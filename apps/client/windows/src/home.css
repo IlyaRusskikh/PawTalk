@@ -75,6 +75,7 @@
 .friends-hidden-toggle { margin-block-end: 12px; }
 .friends-hidden-toggle[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
 .friends-directory-rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+.friends-request-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .friends-directory-rows button { min-width: 0; max-width: 100%; white-space: normal; }
 .friends-directory-rows bdi { min-width: 0; overflow-wrap: anywhere; font-family: monospace; }
 .friends-directory-rows .friends-directory-alias { font-family: inherit; }

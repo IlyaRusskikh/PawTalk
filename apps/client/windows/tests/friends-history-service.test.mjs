@@ -861,12 +861,13 @@ test('explicit outgoing removal and mixed clear preserve the legacy incoming req
   assert.equal(outgoingRemove.mock.callCount(), 1);
 });
 
-test('global search merges outgoing-only friends with the incoming archive and respects sender and dates', async t => {
+test('global search includes outgoing-only former and blocked relationships and respects sender and dates', async t => {
   const dated = { messageId: id('7'), sequence: null, text: 'Private outgoing message', sentAtMs: 500,
     deliveryStatus: 'queued', direction: 'outgoing' };
   const readConversationTimeline = t.mock.fn(async input => {
     assert.equal(input.includeReceivedAt, true);
-    return { items: [dated], nextCursor: null };
+    assert.equal(input.localOnly, true);
+    return input.peerId === friend.id ? { items: [dated], nextCursor: null } : null;
   });
   const setup = conversationFixture(t, undefined, undefined, { readConversationTimeline });
   const friend = setup.peer();
@@ -881,14 +882,66 @@ test('global search merges outgoing-only friends with the incoming archive and r
     peerId: friend.id, messageId: dated.messageId, sequence: null, direction: 'outgoing', sentAtMs: 500, text: dated.text,
   });
   assert.equal(result.items.filter(item => item.peerId === former.id).length, 1);
-  assert.equal(readConversationTimeline.mock.callCount(), 1);
+  assert.equal(readConversationTimeline.mock.callCount(), 2);
   const filters = { fromMs: 499, toMs: 501, linksOnly: false };
   assert.deepEqual((await service.search({ ...global, filters })).items.map(item => item.peerId), [friend.id]);
   assert.deepEqual((await service.search({ ...global, peerId: friend.id, filters: { ...filters, incomingOnly: true } })).items, []);
   assert.deepEqual(await service.search({ ...global, filters: { ...filters, incomingOnly: true } }), { status: 'invalid-request' });
+  await setup.setFriend(friend, null);
+  assert.deepEqual((await service.search({ ...global, filters })).items.map(item => item.peerId), [friend.id]);
   await setup.setFriend(friend, null, true);
-  assert.deepEqual((await service.search({ ...global, filters })).items, []);
-  assert.equal(readConversationTimeline.mock.callCount(), 2);
+  assert.deepEqual((await service.search({ ...global, filters })).items.map(item => item.peerId), [friend.id]);
+  assert.deepEqual(await service.conversation({ peerId: friend.id }), { status: 'none' });
+});
+
+test('archive list resumes a bounded scan and includes outgoing-only peers without exposing status', async t => {
+  const setup = fixture(t);
+  const outgoingPeer = id('f');
+  const legacyPeer = id('d');
+  const tombstonedPeer = id('c');
+  const privateRow = { messageId, text: 'Archived outgoing text', sequence: null, direction: 'outgoing', sentAtMs: 500 };
+  const probes = [];
+  const tx = {
+    async listIncomingConversations({ cursor }) {
+      const peers = cursor === null || legacyPeer < cursor ? [legacyPeer] : [];
+      return { peers, nextCursor: null };
+    },
+    async listFriendsPairPeers(owner, before, limit) {
+      assert.equal(owner, profileId);
+      return [outgoingPeer, tombstonedPeer].filter(peer => !before || peer < before).slice(0, limit);
+    },
+    async scanArchivedOutgoing({ peerId, cursor }) {
+      probes.push({ peerId, cursor });
+      if (peerId === tombstonedPeer) return { found: false, nextCursor: null };
+      return probes.length > 25 ? { found: true, nextCursor: null }
+        : { found: false, nextCursor: (100 - probes.length).toString().padStart(16, '0') };
+    },
+    async readConversationTimeline({ peerId, cursor, localOnly }) {
+      assert.equal(localOnly, true);
+      if (peerId !== outgoingPeer) return null;
+      return cursor === null ? { items: [privateRow], nextCursor: { phase: 'timeline', before: '0000000000000002' } }
+        : { items: [], nextCursor: null };
+    },
+    async readIncomingHistory() { return { items: [item], nextCursor: null }; },
+  };
+  setup.store.transaction = async callback => callback(tx);
+  const first = await setup.service.list({ cursor: null });
+  assert.deepEqual(first, { status: 'ready', peers: [], outgoingHistory: true, nextCursor: first.nextCursor });
+  assert.equal(probes.length, 25);
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await setup.service.read({ peerId: outgoingPeer, cursor: first.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await setup.service.list({ cursor: first.nextCursor }), {
+    status: 'ready', peers: [outgoingPeer, legacyPeer], outgoingHistory: true, nextCursor: null,
+  });
+  assert.deepEqual(probes.slice(25), [{ peerId: outgoingPeer, cursor: '0000000000000075' }, { peerId: tombstonedPeer, cursor: null }]);
+  const addressed = await setup.service.read({ peerId: outgoingPeer, cursor: null });
+  assert.deepEqual(addressed, { status: 'ready', items: [privateRow], outgoingHistory: true, nextCursor: addressed.nextCursor });
+  assert.deepEqual(await setup.service.read({ peerId: outgoingPeer, cursor: addressed.nextCursor }), {
+    status: 'ready', items: [], outgoingHistory: true, nextCursor: null,
+  });
+  assert.deepEqual(await setup.service.read({ peerId: legacyPeer, cursor: null }), {
+    status: 'ready', items: [item], outgoingHistory: true, nextCursor: null,
+  });
 });
 
 test('confirmed history returns the scoped reply preview and omits storage-only fields', async t => {

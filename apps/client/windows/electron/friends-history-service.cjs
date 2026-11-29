@@ -166,7 +166,7 @@ function encodeLastConversation(peerId, friendSinceMs) {
   return record;
 }
 
-function projectPage(page, includeReceivedAt = false, includeOutgoing = false) {
+function projectPage(page, includeReceivedAt = false, outgoingMode = false) {
   if (!Array.isArray(page?.items) || page.items.length > pageSize) throw new Error('Invalid Friends history page');
   const items = page.items.map(item => {
     const { messageId, text, sequence, receivedAtMs, bookmarked } = item ?? {};
@@ -177,7 +177,7 @@ function projectPage(page, includeReceivedAt = false, includeOutgoing = false) {
       throw new Error('Invalid Friends history item');
     }
     const projection = { messageId, text, sequence };
-    if (includeOutgoing && item.replyTo !== undefined) {
+    if (outgoingMode && item.replyTo !== undefined) {
       const reply = item.replyTo;
       if (!reply || typeof reply.messageId !== 'string' || !profilePattern.test(reply.messageId) ||
           !['incoming', 'outgoing'].includes(reply.direction) ||
@@ -188,13 +188,13 @@ function projectPage(page, includeReceivedAt = false, includeOutgoing = false) {
       projection.replyTo = { messageId: reply.messageId, direction: reply.direction, status: reply.status,
         ...(reply.status === 'available' && { preview: reply.preview }) };
     }
-    if (includeOutgoing && item.direction === 'outgoing') {
+    if (outgoingMode && item.direction === 'outgoing') {
       const { sentAtMs, deliveryStatus } = item;
       if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
-          !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(deliveryStatus)) {
+          (outgoingMode === 'delivery' && !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(deliveryStatus))) {
         throw new Error('Invalid outgoing Friends history item');
       }
-      return { ...projection, direction: 'outgoing', sentAtMs, deliveryStatus };
+      return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && { deliveryStatus }) };
     }
     if (bookmarked) projection.bookmarked = true;
     if (includeReceivedAt && receivedAtMs !== undefined) {
@@ -206,7 +206,7 @@ function projectPage(page, includeReceivedAt = false, includeOutgoing = false) {
   const cursor = page.nextCursor;
   if (cursor === null) return { payload: { items }, cursor };
   if (typeof cursor?.before !== 'string' ||
-      !(((cursor.phase === 'recent' || (includeOutgoing && cursor.phase === 'timeline')) && /^\d{16}$/.test(cursor.before)) ||
+      !(((cursor.phase === 'recent' || (outgoingMode && cursor.phase === 'timeline')) && /^\d{16}$/.test(cursor.before)) ||
         (cursor.phase === 'legacy' && (cursor.before === '' || profilePattern.test(cursor.before))))) {
     throw new Error('Invalid Friends history cursor');
   }
@@ -576,7 +576,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const outgoing = await scopedStore.transaction(tx => tx.readOutgoingHistory?.({ profileId, peerId: slot.peerId,
           messageId: intent.messageId, nowMs: now() }));
         if (outgoing?.direction === 'outgoing' && outgoing.messageId === intent.messageId) {
-          [item] = projectPage({ items: [outgoing], nextCursor: null }, false, true).payload.items;
+          [item] = projectPage({ items: [outgoing], nextCursor: null }, false, 'delivery').payload.items;
         }
       } catch (error) {
         if (error instanceof ConversationSendRevoked) throw error;
@@ -724,7 +724,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now() }) : null;
       if (options.cursor?.phase === 'timeline' && !timeline) throw new Error('Friends conversation timeline is unavailable');
       const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, includeCoverage: true });
-      const { payload, cursor } = projectPage(page, false, timeline !== null);
+      const { payload, cursor } = projectPage(page, false, timeline === null ? false : 'delivery');
       if (!allowed(epoch)) return { status: 'locked' };
       const draft = seek ? null : await pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs);
       if (!allowed(epoch)) return { status: 'locked' };
@@ -746,7 +746,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
-  async function readSearchPeers(tx, profileId, cursor, incomingOnly) {
+  async function readLocalPeers(tx, profileId, cursor, incomingOnly) {
     const archive = projectConversations(await tx.listIncomingConversations({ profileId, cursor, limit: 1 }));
     if (incomingOnly || typeof tx.readConversationTimeline !== 'function' || typeof tx.listFriendsPairPeers !== 'function') return archive;
     // Merge the two descending scans. An empty archive page can still mark a
@@ -760,20 +760,45 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const peers = next === archivedPeer || next === firstPair ? [next] : [];
     const hasMore = archive.cursor !== null || (!!archiveBoundary && archiveBoundary < next) ||
       (!!firstPair && firstPair < next) || pairs.length > 1;
-    return { payload: { peers }, cursor: hasMore ? next : null };
+    return { payload: { peers }, cursor: hasMore ? next : null, fromInbox: next === archivedPeer };
   }
 
-  async function readSearchHistory(tx, store, profileId, peerId, cursor, limit, incomingOnly) {
-    const input = { profileId, peerId, cursor, limit, includeReceivedAt: true };
-    if (!incomingOnly && (cursor === null || cursor.phase === 'timeline') && typeof tx.readConversationTimeline === 'function') {
-      const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
-      if (await readCurrentFriend(tx, pairs, profileId, peerId)) {
-        const timeline = await tx.readConversationTimeline({ ...input, nowMs: now() });
-        if (timeline) return projectPage(timeline, true, true);
-      }
+  async function readLocalHistory(tx, input, incomingOnly = false) {
+    const { profileId, peerId, cursor, includeReceivedAt } = input;
+    const mixed = !incomingOnly && peerId !== profileId && typeof tx.readConversationTimeline === 'function';
+    if (mixed && (cursor === null || cursor.phase === 'timeline')) {
+      const timeline = await tx.readConversationTimeline({ ...input, nowMs: now(), localOnly: true });
+      if (timeline) return projectPage(timeline, includeReceivedAt, 'local');
     }
-    if (cursor?.phase === 'timeline') throw new Error('Friends search timeline is unavailable');
-    return projectPage(await tx.readIncomingHistory(input), true);
+    if (cursor?.phase === 'timeline') throw new Error('Friends local timeline is unavailable');
+    return projectPage(await tx.readIncomingHistory(input), includeReceivedAt, mixed ? 'local' : false);
+  }
+
+  async function readArchiveList(tx, { profileId, cursor, limit }, epoch) {
+    if (typeof tx.scanArchivedOutgoing !== 'function' || typeof tx.listFriendsPairPeers !== 'function') return null;
+    const position = cursor && typeof cursor === 'object' ? { ...cursor }
+      : { before: cursor, candidate: null, historyBefore: null, exhausted: false };
+    const peers = [];
+    for (let checks = 0; checks < limit && allowed(epoch); checks++) {
+      if (position.candidate === null) {
+        if (position.exhausted) break;
+        const page = await readLocalPeers(tx, profileId, position.before, false);
+        position.before = page.cursor;
+        position.exhausted = page.cursor === null;
+        const candidate = page.payload.peers[0];
+        if (candidate === undefined) continue;
+        if (page.fromInbox) {
+          peers.push(candidate);
+          continue;
+        }
+        position.candidate = candidate;
+      }
+      const evidence = await tx.scanArchivedOutgoing({ profileId, peerId: position.candidate, cursor: position.historyBefore });
+      if (evidence.found) peers.push(position.candidate);
+      position.historyBefore = evidence.nextCursor;
+      if (evidence.nextCursor === null) position.candidate = null;
+    }
+    return { payload: { peers, outgoingHistory: true }, cursor: position.exhausted && position.candidate === null ? null : position };
   }
 
   async function readPage(request, epoch, operation) {
@@ -918,8 +943,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         page = await store.transaction(tx => scanHistory({
           peerId: request.peerId, query: request.query, filters: request.filters,
           cursor: options.cursor, mayRead: () => allowed(epoch),
-          listPeers: cursor => readSearchPeers(tx, profileId, cursor, request.filters.incomingOnly),
-          readHistory: (peerId, cursor, limit) => readSearchHistory(tx, store, profileId, peerId, cursor, limit, request.filters.incomingOnly),
+          listPeers: cursor => readLocalPeers(tx, profileId, cursor, request.filters.incomingOnly),
+          readHistory: (peerId, cursor, limit) => readLocalHistory(tx, {
+            profileId, peerId, cursor, limit, includeReceivedAt: true,
+          }, request.filters.incomingOnly),
         }));
       } else if (directory) {
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
@@ -927,9 +954,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch), hiddenOnly: request.hiddenOnly,
         });
       } else if (operation === 'list') {
-        page = await current.store.listIncomingConversations(options);
+        const store = current.store;
+        page = await store.transaction?.(tx => readArchiveList(tx, options, epoch)) ??
+          projectConversations(await store.listIncomingConversations(options));
       } else {
-        page = await current.store.readIncomingHistory({ ...options, peerId: request.peerId });
+        const store = current.store;
+        const input = { ...options, peerId: request.peerId };
+        page = await store.transaction?.(async tx => {
+          if (typeof tx.readConversationTimeline !== 'function') return null;
+          const archived = await readLocalHistory(tx, input);
+          archived.payload.outgoingHistory = true;
+          return archived;
+        }) ?? projectPage(await store.readIncomingHistory(input));
       }
       if (!allowed(epoch) || ((directory || search) && page === null)) return revokedStatus(epoch);
       const confirmed = await readIdentity();
@@ -956,8 +992,6 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         projection = { payload: { rows }, cursor: page.nextCursor };
       } else if (bookmarkList) {
         projection = projectBookmarkPage(page);
-      } else if (!conversation && !search) {
-        projection = operation === 'list' ? projectConversations(page) : projectPage(page);
       }
       const { payload, cursor } = projection;
       let nextCursor = null;

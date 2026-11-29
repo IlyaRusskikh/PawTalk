@@ -132,13 +132,16 @@ test('ordinary text stages a unique physical packet and retries without another 
 });
 
 test('blocking invalidates the staged revision without deleting its durable packet', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { history: true });
   assert.deepEqual(await f.stage(), { status: 'staged' });
   await f.block();
   assert.equal(await f.read(), null);
   assert.deepEqual(await list(f.raw), { items: [], nextCursor: null });
   assert.deepEqual(await f.stage(), { status: 'unavailable' });
   assert.deepEqual(await f.raw.transaction(tx => tx.getOutgoing(address)), { ciphertext, receiptDigest: null });
+  assert.deepEqual(await f.raw.transaction(tx => tx.scanArchivedOutgoing(historyScope)), { found: true, nextCursor: null });
+  const archive = await f.raw.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now, localOnly: true }));
+  assert.deepEqual(archive.items, [{ messageId, text: f.options.text, sequence: null, direction: 'outgoing', sentAtMs: now }]);
   assert.equal(f.attempts(), 1);
 });
 
@@ -259,6 +262,7 @@ test('local outgoing removal preserves the matching incoming ID, queued packet a
   assert.equal(await f.raw.transaction(tx => tx.removeOutgoingHistory(opts)), true);
   assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistory(opts)), null);
   assert.equal(await f.raw.transaction(tx => tx.readOutgoingHistoryDelivery(opts)), null);
+  assert.deepEqual(await f.raw.transaction(tx => tx.scanArchivedOutgoing(historyScope)), { found: false, nextCursor: null });
   assert.deepEqual((await f.raw.transaction(tx => tx.readConversationTimeline(opts))).items,
     [{ messageId, text: 'Same incoming ID', sequence: 1 }]);
   assert.deepEqual(await list(f.raw), { items: [{ address, messageId, expiresAtMs }], nextCursor: null });
@@ -299,6 +303,7 @@ test('mixed clear rolls both directions back on revocation and keeps newer recor
   await clear();
   await clear();
   assert.deepEqual(await f.raw.transaction(tx => tx.readConversationTimeline(opts)), { items: [], coverage: [], nextCursor: null });
+  assert.deepEqual(await f.raw.transaction(tx => tx.scanArchivedOutgoing(historyScope)), { found: false, nextCursor: null });
   assert.deepEqual(await f.read(), { ciphertext, receiptDigest: null, expiresAtMs });
   assert.deepEqual(await f.stage(), { status: 'already-staged' });
   await f.raw.transaction(tx => tx.saveIncoming(incoming(id('6')), packet));

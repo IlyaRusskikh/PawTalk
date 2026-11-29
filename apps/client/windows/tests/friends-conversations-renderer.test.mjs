@@ -1546,6 +1546,60 @@ async function run() {
   afterClear.resolve({ ...clearedPage(peerId), outgoingHistory:true });
   await until(() => !clearingDialog() && shown('Сохранённых сообщений пока нет.'), 'Mixed clear did not render its empty history');
 
+  for (const listener of listeners) listener();
+  const archiveIndex = lists.length;
+  await click(labels.open);
+  (await request(lists, archiveIndex, [null])).resolve({ ...ready([secondPeer]), outgoingHistory:true });
+  await until(() => shown('Диалоги с сохранёнными сообщениями'), 'Readonly archive retained the incoming-only heading');
+  const mixedArchiveRead = reads.length;
+  const beforeArchiveOpens = opens.length;
+  const archivedText = 'Разговор остался в локальном архиве';
+  await click(secondPeer);
+  (await request(reads, mixedArchiveRead, [secondPeer, null])).resolve({ status:'ready', outgoingHistory:true, nextCursor:null,
+    items:[{ messageId: '9'.repeat(64), text: archivedText, sequence:null, direction:'outgoing', sentAtMs:500 }] });
+  await until(() => shown(archivedText) && shown('Исходящее') && shown('История сообщений'), 'The outgoing-only archive did not open');
+  check(!draftEditor() && !profile().querySelector('.friends-delivery-indicator, .friends-outgoing-actions') && opens.length === beforeArchiveOpens,
+    'The archive exposed live delivery or send controls');
+  await click(clearHistoryLabel);
+  (await until(() => clearDialogButton(clearHistoryLabel), 'Outgoing-only archive could not be cleared')).click();
+  (await request(clearCalls, nextClear + 1, [secondPeer, 'conversation'])).resolve({ status:'cleared' });
+  (await request(reads, mixedArchiveRead + 1, [secondPeer, null])).resolve({ status:'ready', outgoingHistory:true, nextCursor:null, items:[] });
+  await until(() => !shown(archivedText) && shown('Сохранённых сообщений пока нет.'), 'Archive clear did not remove the outgoing row');
+
+  const requestResolutions = [];
+  window.desktop.resolveFriendsRequest = (...args) => deferred(requestResolutions, args);
+  const incomingRequest = { peerId, direction:'incoming', expiresAtMs:Date.now() + 60_000, actionToken:'request-proof-capability' };
+  const outgoingRequest = { ...incomingRequest, peerId:secondPeer, direction:'outgoing' };
+  const actionPage = requests.length;
+  showPage('requests');
+  (await request(requests, actionPage, [null])).resolve(favoritePage([incomingRequest, outgoingRequest]));
+  await until(() => button('Принять запрос') && button('Отклонить запрос'), 'Authorized incoming request actions are missing');
+  check(profile().querySelectorAll('.friends-request-actions').length === 1,
+    'An outgoing request was presented with incoming actions');
+  await click('Принять запрос');
+  const rejectedAction = await request(requestResolutions, 0, [peerId, incomingRequest.actionToken, 'accept']);
+  check(!button('Отклонить запрос') || button('Отклонить запрос').disabled,
+    'Request resolution allowed concurrent actions');
+  rejectedAction.resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось ответить на запрос.') && !button('Отклонить запрос')?.disabled,
+    'A temporary failure discarded the request instead of allowing a retry');
+  await click('Отклонить запрос');
+  (await request(requestResolutions, 1, [peerId, incomingRequest.actionToken, 'decline'])).resolve({ status:'queued' });
+  (await request(requests, actionPage + 1, [null])).resolve(favoritePage([outgoingRequest]));
+  await until(() => shown('Ответ на запрос добавлен в очередь.') && !button('Принять запрос'),
+    'A durable answer did not refresh the request list or show its queue state');
+
+  for (const listener of directoryListeners) listener();
+  (await request(requests, actionPage + 2, [null])).resolve(favoritePage([incomingRequest]));
+  await click('Принять запрос');
+  const lateResolution = await request(requestResolutions, 2, [peerId, incomingRequest.actionToken, 'accept']);
+  for (const listener of listeners) listener();
+  await until(() => !button('Отклонить запрос'), 'Lock retained request actions');
+  lateResolution.resolve({ status:'queued' });
+  await delay(30);
+  check(!shown('Ответ на запрос добавлен в очередь.') && requests.length === actionPage + 3,
+    'A late reply exposed request state after lock');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();
