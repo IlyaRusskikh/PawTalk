@@ -4,6 +4,8 @@ const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMReceipt } = require('./dm-message-delivery.cjs');
 const { decodeDMFileEnvelope, readDMFileEnvelopeCandidate } = require('./dm-file-envelope.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
+const { receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
+const { commitFriendsMediaPublication } = require('./friends-media-publication.cjs');
 
 const maxPacketBytes = 8 * 1024;
 const maxReceiptBytes = 256 * 1024;
@@ -150,10 +152,15 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         const reference = await resolveReference(saved.candidate.reference.objectId);
         ensureCurrent();
         const { manifest } = decodeDMFileEnvelope(address, saved.envelope, { originAuthorization, recipientAuthorization, reference });
-        await persist({ address, manifest, reference, signal, requireCurrent: () => { ensureCurrent(); return true; } });
-        ensureCurrent();
-
-        return await storage.transaction(async tx => {
+        const { messageId } = manifest.file;
+        // Media writers call this again under their directory lock before
+        // publishing. A history deletion wins over a stale download retry.
+        const confirmVisible = () => storage.transaction(async tx => {
+          ensureCurrent();
+          if (await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
+          ensureCurrent();
+        });
+        const finalize = publication => storage.transaction(async tx => {
           const current = await read(tx);
           let parsed;
           let next;
@@ -162,6 +169,9 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
             ensureCurrent();
             await tx.publishIncomingFileHistory(address, { messageId: manifest.file.messageId,
               manifestDigest: manifestDigest(manifest), metadata: projectFileManifest(manifest) });
+            if (await tx.rememberFriendsMedia({ profileId: address.recipientProfileId, peerId: address.senderProfileId,
+              messageId, direction: 'incoming', ...receivedFriendsMediaDescriptor(address, manifest) }) !== true) throw invalid();
+            if (publication) await commitFriendsMediaPublication(tx, address.recipientProfileId, publication);
             ensureCurrent();
             if (parsed.receipt) return { receipt: parsed.receipt, duplicate: true };
             if (!current.equals(original)) throw invalid();
@@ -178,6 +188,18 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
             next?.fill(0);
           }
         });
+        let finalization;
+        await persist({ address, manifest, reference, storage, signal, confirmVisible,
+          requireCurrent: () => { ensureCurrent(); return true; },
+          finalize(publication) {
+            if (finalization) throw invalid();
+            finalization = finalize(publication);
+            return finalization;
+          },
+        });
+        // In-memory and test adapters that do not own physical media can
+        // commit receipt metadata after their persistence callback returns.
+        return await (finalization ?? finalize());
       } finally {
         original.fill(0);
         saved?.envelope.fill(0);

@@ -180,7 +180,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         await new Promise(resolve => setImmediate(resolve));
         return result.filePaths[0];
       },
-      save: saveReceivedFriendsFile,
+      save: input => saveReceivedFriendsFile({ ...input, protectedRoot: messengerRoot }),
       queue: queueFriendsFileIntent,
     },
   });

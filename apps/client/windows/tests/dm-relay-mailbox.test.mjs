@@ -23,6 +23,7 @@ const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction } = require('../electron/friends-sealed-file-store.cjs');
 const { queueFriendsFileIntent, listFriendsFileIntents } = require('../electron/dm-outgoing-file-intent.cjs');
 const { processFriendsFileOutboxPage } = require('../electron/dm-relay-file-intent-worker.cjs');
+const { processFriendsMediaDeletions } = require('../electron/friends-media-cleanup.cjs');
 const { decodeDMFileEnvelope, encodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
@@ -1167,6 +1168,12 @@ test('inbox verifies an independent attachment reference and saves the file befo
   assert.equal(referenceReads, 4);
   assert.equal(downloads, 3);
   assert.equal(receipts, 2);
+  await raw.transaction(tx => tx.removeIncomingHistory({ profileId: recipient.profileId, peerId: sender.profileId,
+    messageId: manifest.file.messageId }));
+  assert.equal((await fs.readdir(incomingDirectory)).length, 1);
+  assert.deepEqual(await processFriendsMediaDeletions({ storage: raw, directory: incomingDirectory,
+    profileId: recipient.profileId, requireCurrent: () => true }), { removed: 1, more: false });
+  assert.deepEqual(await fs.readdir(incomingDirectory), []);
 });
 
 test('sealed outbox reserves, resumes and submits exact bytes through authenticated TLS across lost replies', async t => {

@@ -1,12 +1,15 @@
 'use strict';
 
-const { createHash, randomBytes } = require('node:crypto');
+const { randomBytes } = require('node:crypto');
 const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readVerifiedFriendsFile } = require('./friends-file-crypto.cjs');
 const { friendsFileReadOptions, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
+const { receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
+const { withFriendsMediaDirectory } = require('./friends-media-quota.cjs');
+const { beginFriendsMediaPublication, reconcileFriendsMediaPublication, requireAbsentFriendsMediaNames,
+  syncFriendsMediaDirectory } = require('./friends-media-publication.cjs');
 
 const exportBlockBytes = 1024 * 1024;
 
@@ -87,52 +90,58 @@ async function writeBytes(handle, bytes, position, check) {
   }
 }
 
-function receivedName(directory, input, manifest) {
-  const address = copyDMAddress(input);
-  const { file } = manifest;
-  if (file.originProfileId !== address.senderProfileId || file.originDeviceId !== address.senderDeviceId ||
-      file.peerProfileId !== address.recipientProfileId) throw integrityError();
-  const name = createHash('sha256').update('pawtalk-friends-received-file-v1\0')
-    .update(address.recipientProfileId + address.recipientDeviceId + address.senderProfileId + address.senderDeviceId +
-      file.messageId + file.fileId).digest('hex');
-  return path.join(directory, `received-${name}.sealed`);
-}
-
-async function syncDirectory(directory) {
-  // Linux can sync the publication directory. NTFS directory-entry
-  // durability needs validation in a production storage adapter.
-  if (process.platform !== 'linux') return;
-  const handle = await fs.open(directory, 'r');
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
 // The caller owns the profile media lease, protects the directory and its
 // ancestors, and supplies an already authenticated address and manifest.
 // download awaits each consume call. It resolves only after a complete stream.
 // Publication retains ciphertext alone. The caller records its own durable
 // inbox state and receipt after this function returns successfully.
 async function persistReceivedFriendsFile({ directory, address: input, manifest: rawManifest,
-  signal, requireCurrent, download }) {
+  signal, requireCurrent, download, confirmVisible, storage, finalize, maxMediaBytes }) {
   if (!path.isAbsolute(directory) || typeof requireCurrent !== 'function' || typeof download !== 'function') {
     throw new TypeError('Invalid received Friends file storage inputs');
   }
   const manifest = readFriendsFileManifest(rawManifest);
-  const { ciphertextBytes } = manifest;
-  const final = receivedName(directory, input, manifest);
+  const descriptor = receivedFriendsMediaDescriptor(input, manifest);
+  return withFriendsMediaDirectory(directory, async ({ requireCapacity }) => {
+    const profileId = input.recipientProfileId;
+    const publicationScope = storage && { storage, directory, profileId, requireCurrent, signal };
+    if (publicationScope) {
+      if (typeof finalize !== 'function') throw integrityError();
+      await reconcileFriendsMediaPublication(publicationScope);
+    }
+    try {
+      await confirmVisible?.();
+      const publication = await publishReceivedFriendsFile({ directory, descriptor, manifest, requireCurrent, signal, download,
+        requireCapacity, confirmVisible, publicationScope });
+      return await finalize?.(publication);
+    } finally {
+      if (publicationScope) await reconcileFriendsMediaPublication(publicationScope).catch(() => {});
+    }
+  }, { requireCurrent, signal, maxBytes: maxMediaBytes });
+}
+
+async function publishReceivedFriendsFile({ directory, descriptor, manifest, requireCurrent, signal, download,
+  requireCapacity, confirmVisible, publicationScope }) {
+  const { ciphertextBytes, name } = descriptor;
+  const final = path.join(directory, name);
   checkCurrent(requireCurrent, signal);
   if (!(await fs.lstat(directory)).isDirectory()) throw integrityError();
   const verify = handle => verifyFile(handle, manifest, requireCurrent, signal);
   if (await useExistingFile(final, verify)) {
-    await syncDirectory(directory);
+    await syncFriendsMediaDirectory(directory);
     checkCurrent(requireCurrent, signal);
     return;
   }
+  await requireCapacity(ciphertextBytes);
   checkCurrent(requireCurrent, signal);
-  const staging = path.join(directory, `received-${randomBytes(32).toString('hex')}.pending`);
+  const publication = { stage: `received-${randomBytes(32).toString('hex')}.pending`, final: name };
+  const staging = path.join(directory, publication.stage);
+  if (publicationScope) {
+    await requireAbsentFriendsMediaNames(directory, publication);
+    checkCurrent(requireCurrent, signal);
+    await beginFriendsMediaPublication(publicationScope.storage, publicationScope.profileId, publication);
+  }
+  checkCurrent(requireCurrent, signal);
   const stage = await fs.open(staging, 'wx+', 0o600);
   try {
     let received = 0;
@@ -151,36 +160,44 @@ async function persistReceivedFriendsFile({ directory, address: input, manifest:
     if (received !== ciphertextBytes) throw integrityError();
     await verifyFile(stage, manifest, requireCurrent, signal);
     await stage.sync();
+    await confirmVisible?.();
     checkCurrent(requireCurrent, signal);
     try {
       await fs.link(staging, final);
     } catch (error) {
-      if (error.code !== 'EEXIST' || !await useExistingFile(final, verify)) throw error;
+      if (publicationScope || error.code !== 'EEXIST' || !await useExistingFile(final, verify)) throw error;
     }
-    await syncDirectory(directory);
+    await syncFriendsMediaDirectory(directory);
   } finally {
     try {
       await stage.close();
     } finally {
-      // A completed link is never removed here, even if sync or the caller's
-      // subsequent inbox transaction fails. An exact retry verifies it.
-      await fs.unlink(staging).catch(() => {});
+      // Keep the hard-link witness for the durable journal after publication.
+      if (!publicationScope) await fs.unlink(staging).catch(() => {});
     }
   }
   checkCurrent(requireCurrent, signal);
+  return publicationScope ? publication : undefined;
 }
 
 // Read the verified content into bounded main-process memory before creating
 // an explicit user destination. No plaintext staging file is created.
 async function saveReceivedFriendsFile({ directory, address, manifest: rawManifest, destination,
-  requireCurrent, withCurrent, signal }) {
+  requireCurrent, withCurrent, signal, protectedRoot = directory }) {
   if (!path.isAbsolute(directory) || !path.isAbsolute(destination) || typeof requireCurrent !== 'function' ||
       typeof withCurrent !== 'function') throw new TypeError('Invalid received Friends file export inputs');
   const manifest = readFriendsFileManifest(rawManifest);
-  const file = receivedName(directory, address, manifest);
+  const file = path.join(directory, receivedFriendsMediaDescriptor(address, manifest).name);
   const check = () => checkCurrent(requireCurrent, signal);
   check();
   if (!(await fs.lstat(directory)).isDirectory()) throw integrityError();
+  const mediaRoot = await fs.realpath(protectedRoot);
+  const parent = await fs.realpath(path.dirname(destination));
+  const relative = path.relative(mediaRoot, parent);
+  if (relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))) {
+    throw integrityError();
+  }
+  check();
   const bytes = Buffer.alloc(manifest.file.plaintextBytes);
   try {
     const found = await useExistingFile(file, handle => verifyFile(handle, manifest, requireCurrent, signal,
@@ -190,6 +207,8 @@ async function saveReceivedFriendsFile({ directory, address, manifest: rawManife
     let saved = false;
     await withCurrent(async () => {
       if (saved) throw integrityError();
+      check();
+      if (await fs.realpath(path.dirname(destination)) !== parent) throw integrityError();
       check();
       const target = await fs.open(destination, 'wx', 0o600);
       let identity;

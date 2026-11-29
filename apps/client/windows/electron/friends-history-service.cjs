@@ -1,6 +1,7 @@
 'use strict';
 
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { setImmediate: nextTurn } = require('node:timers/promises');
 const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
@@ -9,6 +10,7 @@ const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.c
 const { createHash, randomBytes } = require('node:crypto');
 const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
 const { retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
+const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
@@ -425,7 +427,60 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       for (const job of jobs) job.controller.abort();
       closure = closure.then(() => Promise.allSettled(jobs.map(job => job.task)));
     }
+    if (lease?.mediaCleanup) {
+      const { controller, running } = lease.mediaCleanup;
+      controller.abort();
+      closure = closure.then(() => running);
+    }
     return closeStore(lease?.store);
+  }
+
+  function mediaCleanupEnabled(lease) {
+    return typeof attachmentFiles?.directory === 'function' &&
+      (typeof attachmentFiles.clean === 'function' || lease?.store instanceof DMTransactionalState);
+  }
+
+  function wakeMediaCleanup(lease, epoch) {
+    if (!lease || !mediaCleanupEnabled(lease) || current !== lease || !allowed(epoch)) return;
+    const job = lease.mediaCleanup ??= { controller: new AbortController(), pending: false };
+    job.pending = true;
+    if (job.running) return;
+
+    const { signal } = job.controller;
+    const { profileId, store } = lease;
+    const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch);
+    async function requireIdentity() {
+      if (!requireCurrent()) throw new Error('Friends media cleanup lease ended');
+      const identity = await readIdentity();
+      if (!requireCurrent() || identity?.profileId !== profileId) throw new Error('Friends media cleanup lease ended');
+    }
+    const storage = { transaction: callback => store.transaction(async tx => {
+      await requireIdentity();
+      const result = await callback(tx);
+      await requireIdentity();
+      return result;
+    }) };
+    job.running = runOutsideWriter(async () => {
+      try {
+        while (job.pending && requireCurrent()) {
+          job.pending = false;
+          await nextTurn(undefined, { signal });
+          await requireIdentity();
+          try {
+            const process = attachmentFiles.clean ?? require('./friends-media-cleanup.cjs').processFriendsMediaDeletions;
+            const result = await process({ storage, directory: attachmentFiles.directory(profileId), profileId,
+              requireCurrent, signal, limit: 16 });
+            if (result?.more === true && result.removed > 0) job.pending = true;
+          } catch {
+            // File and journal work can be retried on the next maintenance wake.
+          }
+        }
+      } catch {
+        // The foreground lease ended while maintenance was waiting.
+      } finally {
+        job.running = undefined;
+      }
+    });
   }
 
   function startOutbox(lease, epoch, file = false) {
@@ -1572,12 +1627,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current = { profileId, store };
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
+        wakeMediaCleanup(current, epoch);
       }
       startOutbox(current, epoch);
       startOutbox(current, epoch, true);
       startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
       if (operation === 'outbox-resume') {
+        wakeMediaCleanup(current, epoch);
         current.fileOutbox?.worker?.wake();
         return { status: 'ready' };
       }
@@ -1629,6 +1686,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else if (removal || operation === 'bookmark') {
         page = await changeHistory(current.store, profileId, request, epoch, operation);
         if (page.status === 'removed' || page.status === 'cleared') {
+          wakeMediaCleanup(current, epoch);
           for (const [token, item] of cursors) {
             if (item.operation === 'conversation' || item.operation === 'read' || item.operation === 'list') cursors.delete(token);
           }
@@ -1829,7 +1887,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function resumeOutbox() {
-    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox && !attachmentWorkerEnabled()) return;
+    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox && !attachmentWorkerEnabled() &&
+        (!current || !mediaCleanupEnabled(current))) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');

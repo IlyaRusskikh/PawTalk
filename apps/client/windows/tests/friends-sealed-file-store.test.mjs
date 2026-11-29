@@ -36,7 +36,7 @@ async function fixture(t, native, payload = plaintext) {
     native.open(database, Buffer.alloc(32, 23), mode) : {
     begin() { staged = new Map(committed); },
     commit() {
-      if (rejectCommit) throw new Error('fixture commit failed');
+      if (rejectCommit && staged.has(`state.friends-sealed-file.${context.fileId}`)) throw new Error('fixture commit failed');
       committed = staged;
     },
     rollback() { staged = undefined; },
@@ -143,10 +143,10 @@ test('denied publication and failed commit keep protected metadata and ciphertex
   await assert.rejects(f.persist(), /fixture commit failed/);
   await f.reopen();
   const orphan = await fs.readFile(f.final);
-  await assert.rejects(f.persist(), { code: 'EEXIST' });
-  assert.deepEqual(await fs.readFile(f.final), orphan);
-  await fs.unlink(f.final);
+  assert.equal((await fs.readdir(f.directory)).length, 2, 'failed commit retains the hard-link witness');
   assert.equal(await f.verify(await f.persist()), true);
+  assert.notDeepEqual(await fs.readFile(f.final), orphan);
+  assert.deepEqual(await fs.readdir(f.directory), [path.basename(f.final)]);
 });
 
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;

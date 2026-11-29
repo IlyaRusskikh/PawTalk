@@ -9,6 +9,7 @@ const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanc
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
+const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
 
 const previewHistoryLimit = 8;
 
@@ -19,6 +20,9 @@ const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const historyPageLimit = 40;
 const historyClearBatchSize = 25;
+const maxManagedMedia = 4096;
+const maxMediaPerMessage = 100;
+const maxMediaDescriptorBytes = 512;
 const maxDateMs = 8_640_000_000_000_000;
 const hexId = /^[a-f0-9]{64}$/;
 const bookmarkMarker = Buffer.from([1]);
@@ -66,7 +70,25 @@ function inboxKeys({ recipientProfileId, senderProfileId }) {
     legacy: 'message.' + senderProfileId + '.' + recipientProfileId + '.', readThrough: 'history-read.' + pair,
     activityHead: activityHeadKey(recipientProfileId), activity: 'history-activity.' + pair,
     receivedAt: 'history-received-at.' + pair + '.', deleted: 'history-deleted.' + pair + '.',
-    indexedDeletion: 'history-deleted-index.' + pair, bookmark: 'bookmark.' + pair + '.' };
+    indexedDeletion: 'history-deleted-index.' + pair, bookmark: 'bookmark.' + pair + '.',
+    media: 'friends-media-locator.' + pair + '.incoming.' };
+}
+
+function mediaDescriptor({ name, ciphertextBytes, ciphertextDigest }) {
+  if (typeof name !== 'string' || !/^(?:received-)?[a-f0-9]{64}\.sealed$/.test(name) ||
+      !name.endsWith('.sealed') || typeof ciphertextDigest !== 'string' || ciphertextDigest.length !== 64 ||
+      !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes < fileTagBytes ||
+      ciphertextBytes > maxFileBytes + fileTagBytes) throw new Error('Invalid Friends media descriptor');
+  return { name, ciphertextBytes, ciphertextDigest: identifier(ciphertextDigest) };
+}
+
+function encodeMediaRecord(value) {
+  return Buffer.from(JSON.stringify(value));
+}
+
+function exactMediaDescriptor(left, right) {
+  return left.name === right.name && left.ciphertextBytes === right.ciphertextBytes &&
+    left.ciphertextDigest === right.ciphertextDigest;
 }
 
 function contentDigest(content) {
@@ -121,6 +143,13 @@ function openTransaction(connection, profileId) {
   let commands = Promise.resolve();
   const hasInboxHistory = profileId !== null && typeof connection.listInbox === 'function';
   const hasTimeline = hasInboxHistory && typeof connection.listConversationTimeline === 'function';
+  const media = profileId === null ? null : {
+    owner: 'friends-media-owner.' + profileId + '.',
+    queue: 'friends-media-delete.' + profileId + '.',
+    count: 'friends-media-count.' + profileId,
+    head: 'friends-media-head.' + profileId,
+    through: 'friends-media-through.' + profileId,
+  };
 
   function run(operation, cleanup) {
     let result = commands.then(operation);
@@ -159,6 +188,7 @@ function openTransaction(connection, profileId) {
       outgoingDeleted: 'outgoing-history-deleted.' + pair + '.',
       outgoingFileExpired: 'outgoing-file-expired.' + pair + '.',
       outgoingFileRetried: 'outgoing-file-retried.' + pair + '.',
+      outgoingMedia: 'friends-media-locator.' + pair + '.outgoing.',
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
   }
 
@@ -315,6 +345,7 @@ function openTransaction(connection, profileId) {
     const outgoing = readOutgoingHistoryRecord(raw, owner, peerId);
     await connection.put(deletedKey, contentDigest(outgoingHistoryBody(outgoing)), true);
     if (outgoing.attachment) {
+      await queueMediaDeletion(timeline.outgoingMedia + messageId, outgoing.attachment.bytes);
       await connection.remove(timeline.outgoingFileExpired + messageId);
       await connection.remove(timeline.outgoingFileRetried + messageId);
     }
@@ -413,6 +444,73 @@ function openTransaction(connection, profileId) {
     return record === null ? 0 : sequenceNumber(record.readBigUInt64BE());
   }
 
+  function requireMediaProfile(owner) {
+    if (media === null || identifier(owner) !== profileId) throw new Error('Wrong Friends media profile');
+  }
+
+  function mediaSequenceBytes(value) {
+    const number = Buffer.alloc(8);
+    number.writeBigUInt64BE(BigInt(sequenceNumber(value)));
+    return number;
+  }
+
+  async function readMediaJournal() {
+    const tracked = await readSequence(media.count);
+    const head = await readSequence(media.head);
+    const through = await readSequence(media.through);
+    if (through > head || head - through > tracked || tracked > maxManagedMedia) {
+      throw new Error('Invalid Friends media journal');
+    }
+    return { tracked, head, through };
+  }
+
+  async function readMediaLocator(key) {
+    const raw = await read(key, maxMediaPerMessage * maxMediaDescriptorBytes);
+    if (raw === null) return [];
+    const decoded = JSON.parse(raw.toString());
+    if (!Array.isArray(decoded) || decoded.length < 1 || decoded.length > maxMediaPerMessage) {
+      throw new Error('Invalid Friends media locator');
+    }
+    const descriptors = decoded.map(mediaDescriptor);
+    if (new Set(descriptors.map(value => value.name)).size !== descriptors.length ||
+        !raw.equals(encodeMediaRecord(descriptors))) throw new Error('Invalid Friends media locator');
+    return descriptors;
+  }
+
+  async function queueMediaDeletion(key, plaintextBytes) {
+    const descriptors = await readMediaLocator(key);
+    if (descriptors.length === 0) return;
+    const { tracked, head, through } = await readMediaJournal();
+    // Publication accounts for both live and pending files. Moving a live
+    // descriptor to the journal leaves the total unchanged, even on Clear.
+    if (tracked - (head - through) < descriptors.length) throw new Error('Invalid Friends media journal capacity');
+    const owner = Buffer.from(key, 'ascii');
+    let sequence = head;
+    for (const descriptor of descriptors) {
+      const claim = media.owner + descriptor.name;
+      if (descriptor.ciphertextBytes !== plaintextBytes + fileTagBytes ||
+          !(await read(claim, maxMediaDescriptorBytes))?.equals(owner)) throw new Error('Conflicting Friends media owner');
+      sequence = sequenceNumber(sequence + 1);
+      await connection.put(media.queue + sequenceSuffix(sequence), encodeMediaRecord(descriptor), true);
+      await connection.put(claim, mediaSequenceBytes(sequence), false);
+    }
+    await connection.put(media.head, mediaSequenceBytes(sequence), false);
+    await connection.remove(key);
+  }
+
+  async function mediaDeletionHead({ head, through }) {
+    if (head === through) return null;
+    const sequence = through + 1;
+    const raw = await read(media.queue + sequenceSuffix(sequence), maxMediaDescriptorBytes);
+    if (raw === null) throw new Error('Missing Friends media deletion entry');
+    const descriptor = mediaDescriptor(JSON.parse(raw.toString()));
+    const owner = await read(media.owner + descriptor.name, 8, 8);
+    if (!raw.equals(encodeMediaRecord(descriptor)) || !owner?.equals(mediaSequenceBytes(sequence))) {
+      throw new Error('Invalid Friends media deletion entry');
+    }
+    return { sequence, ...descriptor };
+  }
+
   async function readHistoryReceivedAt(history, messageId, item) {
     const receivedAtMs = await readSequence(history.receivedAt + messageId);
     if (receivedAtMs > maxDateMs) throw new Error('Invalid DM history date');
@@ -458,7 +556,11 @@ function openTransaction(connection, profileId) {
       if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
     }
     await connection.put(deletedKey, contentDigest(content), true);
-    if (historyBody(content).attachment) await connection.remove('file-source.' + history.legacy + messageId);
+    const { attachment } = historyBody(content);
+    if (attachment) {
+      await queueMediaDeletion(history.media + messageId, attachment.bytes);
+      await connection.remove('file-source.' + history.legacy + messageId);
+    }
     await connection.remove(history.legacy + messageId);
     await connection.remove(history.receivedAt + messageId);
     await connection.remove(history.bookmark + messageId);
@@ -567,6 +669,66 @@ function openTransaction(connection, profileId) {
         const manifestDigest = await read('file.' + logical, 32, 32);
         if (!manifestDigest) throw new Error('Missing DM attachment digest');
         return { address, metadata: attachment, manifestDigest: manifestDigest.toString('hex') };
+      });
+    },
+    rememberFriendsMedia({ profileId: owner, peerId, messageId, direction, name, ciphertextBytes, ciphertextDigest }) {
+      requireMediaProfile(owner);
+      identifier(messageId);
+      if (direction !== 'incoming' && direction !== 'outgoing') throw new Error('Invalid Friends media direction');
+      const incoming = direction === 'incoming';
+      const timeline = timelineKeys(owner, peerId);
+      const key = (incoming ? timeline.incoming.media : timeline.outgoingMedia) + messageId;
+      const descriptor = mediaDescriptor({ name, ciphertextBytes, ciphertextDigest });
+      return run(async () => {
+        const tombstone = incoming ? timeline.incoming.deleted : timeline.outgoingDeleted;
+        if (await read(tombstone + messageId, 32, 32) !== null) return false;
+        const history = incoming ? timeline.incoming.legacy : timeline.outgoing;
+        const raw = await read(history + messageId, incoming ? maxTextBytes : maxOutgoingHistoryRecordBytes);
+        if (raw === null) return false;
+        const { attachment } = incoming ? historyBody(raw) : readOutgoingHistoryRecord(raw, owner, peerId);
+        if (!attachment) return false;
+        if (descriptor.ciphertextBytes !== attachment.bytes + fileTagBytes) throw new Error('Conflicting Friends media size');
+        const locator = await readMediaLocator(key);
+        const previous = locator.find(item => item.name === name);
+        const claim = media.owner + name;
+        const selected = await read(claim, maxMediaDescriptorBytes);
+        const ownerRecord = Buffer.from(key, 'ascii');
+        if (previous) {
+          if (!exactMediaDescriptor(previous, descriptor) || !selected?.equals(ownerRecord)) {
+            throw new Error('Conflicting Friends media descriptor');
+          }
+          return true;
+        }
+        if (selected !== null) throw new Error('Conflicting Friends media owner');
+        const { tracked } = await readMediaJournal();
+        if (tracked === maxManagedMedia || locator.length === maxMediaPerMessage) {
+          throw Object.assign(new Error('Friends media capacity reached'), { code: 'DM_FRIENDS_MEDIA_CAPACITY' });
+        }
+        await connection.put(claim, ownerRecord, true);
+        await connection.put(key, encodeMediaRecord([...locator, descriptor]), locator.length === 0);
+        await connection.put(media.count, mediaSequenceBytes(tracked + 1), false);
+        return true;
+      });
+    },
+    readFriendsMediaDeletion({ profileId: owner }) {
+      requireMediaProfile(owner);
+      return run(async () => mediaDeletionHead(await readMediaJournal()));
+    },
+    confirmFriendsMediaDeletion({ profileId: owner, sequence, name, ciphertextBytes, ciphertextDigest }) {
+      requireMediaProfile(owner);
+      if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error('Invalid Friends media deletion sequence');
+      const descriptor = mediaDescriptor({ name, ciphertextBytes, ciphertextDigest });
+      return run(async () => {
+        const journal = await readMediaJournal();
+        const first = await mediaDeletionHead(journal);
+        if (first?.sequence !== sequence || !exactMediaDescriptor(first, descriptor)) return false;
+        await connection.remove(media.queue + sequenceSuffix(sequence));
+        await connection.remove(media.owner + name);
+        await connection.put(media.through, mediaSequenceBytes(sequence), false);
+        const remaining = journal.tracked - 1;
+        if (remaining === 0) await connection.remove(media.count);
+        else await connection.put(media.count, mediaSequenceBytes(remaining), false);
+        return true;
       });
     },
     getIncoming(address) {

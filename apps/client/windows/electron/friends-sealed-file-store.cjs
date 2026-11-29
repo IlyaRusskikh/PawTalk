@@ -4,8 +4,11 @@ const { createHash, randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { sealFriendsFile } = require('./friends-file-crypto.cjs');
+const { sealFriendsFile, fileTagBytes } = require('./friends-file-crypto.cjs');
 const { buildFriendsFileManifest, friendsFileAAD, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
+const { withFriendsMediaDirectory } = require('./friends-media-quota.cjs');
+const { beginFriendsMediaPublication, commitFriendsMediaPublication, reconcileFriendsMediaPublication,
+  requireAbsentFriendsMediaNames, syncFriendsMediaDirectory } = require('./friends-media-publication.cjs');
 
 const namespace = 'friends-sealed-file';
 const uploadBlockBytes = 1024 * 1024;
@@ -28,28 +31,43 @@ function checkCurrent(requireCurrent, signal) {
   }
 }
 
-async function syncPublication(directory) {
-  // Node can flush the containing directory on supported Linux filesystems.
-  // NTFS directory-entry durability needs validation in the production adapter.
-  if (process.platform !== 'linux') return;
-  const handle = await fs.open(directory, 'r');
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
 // The caller owns the immutable source snapshot. Publication has two phases:
 // a complete file with an exclusive final name, then a protected manifest.
 // If the latter fails, keep the ciphertext isolated for later reconciliation.
-async function persistFriendsSealedFile({ directory, storage, ownerProfileId, source, context, requireCurrent, commit, signal }) {
+async function persistFriendsSealedFile({ directory, storage, ownerProfileId, source, context, requireCurrent, commit, signal, maxMediaBytes }) {
   checkCurrent(requireCurrent, signal);
   const file = { ...context };
   const aad = friendsFileAAD(file);
   if (file.originProfileId !== ownerProfileId) throw new TypeError('Wrong Friends file storage owner');
+  return withFriendsMediaDirectory(directory, async ({ requireCapacity }) => {
+    const publicationScope = { storage, directory, profileId: ownerProfileId, requireCurrent, signal };
+    await reconcileFriendsMediaPublication(publicationScope);
+    await requireCapacity(file.plaintextBytes + fileTagBytes);
+    try {
+      return await publishFriendsSealedFile({ directory, storage, source, file, aad, requireCurrent, commit, signal });
+    } finally {
+      // An unavailable writer may hide the commit outcome. Leave the slot
+      // and its hard-link witness for the next authorized storage open.
+      await reconcileFriendsMediaPublication(publicationScope).catch(() => {});
+    }
+  }, { requireCurrent, signal, maxBytes: maxMediaBytes });
+}
+
+async function publishFriendsSealedFile({ directory, storage, source, file, aad, requireCurrent, commit, signal }) {
   const finalPath = await sealedPath(directory, file.fileId);
-  const stagingPath = path.join(directory, `${randomBytes(32).toString('hex')}.pending`);
+  const publication = { stage: `${randomBytes(32).toString('hex')}.pending`, final: path.basename(finalPath) };
+  const stagingPath = path.join(directory, publication.stage);
+  await storage.transaction(async tx => {
+    const existing = await tx.getState(namespace, file.fileId);
+    if (existing !== null) {
+      existing.fill(0);
+      throw Object.assign(new Error('Friends file already exists'), { code: 'DM_FILE_ALREADY_EXISTS' });
+    }
+  });
+  await requireAbsentFriendsMediaNames(directory, publication);
+  checkCurrent(requireCurrent, signal);
+  await beginFriendsMediaPublication(storage, file.originProfileId, publication);
+  checkCurrent(requireCurrent, signal);
   const stage = await fs.open(stagingPath, 'wx+', 0o600);
   let sealed;
   try {
@@ -74,9 +92,10 @@ async function persistFriendsSealedFile({ directory, storage, ownerProfileId, so
         await commit?.(tx, manifest);
         checkCurrent(requireCurrent, signal);
         await fs.link(stagingPath, finalPath);
-        await syncPublication(directory);
+        await syncFriendsMediaDirectory(directory);
         checkCurrent(requireCurrent, signal);
         await tx.insertState(namespace, file.fileId, bytes);
+        await commitFriendsMediaPublication(tx, file.originProfileId, publication);
         checkCurrent(requireCurrent, signal);
         return manifest;
       });
@@ -85,9 +104,7 @@ async function persistFriendsSealedFile({ directory, storage, ownerProfileId, so
     }
   } finally {
     sealed?.key.fill(0);
-    // The final link is never removed here. In particular, an I/O failure
-    // can leave the outcome of COMMIT uncertain.
-    await fs.unlink(stagingPath).catch(() => {});
+    // Keep the staging name until the journal resolves uncertain COMMIT.
   }
 }
 

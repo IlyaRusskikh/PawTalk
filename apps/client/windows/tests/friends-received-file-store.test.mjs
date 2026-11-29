@@ -134,17 +134,15 @@ test('a concurrent publication cannot overwrite a different settled ciphertext',
   let resume;
   const began = new Promise(resolve => { entered = resolve; });
   const resumeDownload = new Promise(resolve => { resume = resolve; });
-  const late = f.persist({ manifest: other.manifest, async download({ consume }) {
+  const first = f.persist({ async download({ consume }) {
     entered();
     await resumeDownload;
-    await consume(other.blob);
+    await consume(f.blob);
   } });
-  try {
-    await began;
-    await f.persist();
-  } finally {
-    resume();
-  }
+  await began;
+  const late = f.persist({ manifest: other.manifest, download() { assert.fail('blocked conflicting download'); } });
+  resume();
+  await first;
   await assert.rejects(late, { code: 'FRIENDS_FILE_INTEGRITY' });
   const [published] = await fs.readdir(f.directory);
   assert.deepEqual(await fs.readFile(path.join(f.directory, published)), f.blob);
@@ -152,6 +150,32 @@ test('a concurrent publication cannot overwrite a different settled ciphertext',
   await assert.rejects(f.persist({ manifest: other.manifest,
     download() { assert.fail('a conflicting existing file should fail before downloading'); } }),
   { code: 'FRIENDS_FILE_INTEGRITY' });
+});
+
+test('a full media budget blocks download, but exact existing ciphertext can be verified', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.persist({ maxMediaBytes: f.blob.length - 1,
+    download() { assert.fail('do not download without capacity'); } }), { code: 'DM_FILE_STORAGE_QUOTA' });
+  assert.deepEqual(await fs.readdir(f.directory), []);
+  await f.persist({ maxMediaBytes: f.blob.length });
+  await f.persist({ maxMediaBytes: f.blob.length, download() { assert.fail('verified existing ciphertext should be reused'); } });
+  assert.equal((await fs.readdir(f.directory)).length, 1);
+});
+
+test('a receiver that rolls back the history commit can reclaim its two publication names', async t => {
+  const f = await fixture(t);
+  const records = new Map();
+  const storage = { transaction: use => use({
+    getState(namespace, key) { return records.get(namespace + key) ?? null; },
+    putState(namespace, key, value) { records.set(namespace + key, Buffer.from(value)); },
+    removeState(namespace, key) { records.delete(namespace + key); },
+  }) };
+  await assert.rejects(f.persist({ storage, async finalize() {
+    assert.equal((await fs.readdir(f.directory)).length, 2);
+    throw new Error('fixture inbox commit refused');
+  } }), /fixture inbox commit refused/);
+  assert.deepEqual(await fs.readdir(f.directory), []);
+  assert.equal(records.size, 0);
 });
 
 test('explicit export waits for the final scope check and never overwrites an existing destination', async t => {
@@ -170,6 +194,13 @@ test('explicit export waits for the final scope check and never overwrites an ex
   assert.deepEqual(await fs.readFile(destination), plaintext);
   await assert.rejects(f.save('user-output.txt'), { code: 'EEXIST' });
   assert.deepEqual(await fs.readFile(destination), plaintext);
+  const unsafe = path.join(f.directory, 'plaintext.txt');
+  await assert.rejects(f.save('plaintext.txt', { destination: unsafe }), { code: 'DM_FILE_RECEIVED_INTEGRITY' });
+  assert.equal(existsSync(unsafe), false);
+  const sibling = path.join(f.root, 'sibling-profile.txt');
+  await assert.rejects(f.save('sibling-profile.txt', { destination: sibling, protectedRoot: f.root }),
+    { code: 'DM_FILE_RECEIVED_INTEGRITY' });
+  assert.equal(existsSync(sibling), false);
 });
 
 test('export drops corrupt bytes and loses its destination on denied or revoked scope', async t => {

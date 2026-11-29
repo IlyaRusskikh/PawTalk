@@ -7,6 +7,7 @@ const path = require('node:path');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
 const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
+const { outgoingFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const namespace = 'dm-outgoing-file-intent';
@@ -171,6 +172,8 @@ async function queueFriendsFileIntent({ storage, directory, sourcePath, profileI
         await tx.insertState(locatorNamespace, locatorKey(profileId, intent), Buffer.from(fileId, 'hex'));
         await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, fileId].sort())));
         await tx.saveOutgoingFileHistory({ profileId, peerId, messageId, sentAtMs, metadata: projectFileManifest(manifest) });
+        if (await tx.rememberFriendsMedia({ profileId, peerId, messageId, direction: 'outgoing',
+          ...outgoingFriendsMediaDescriptor(manifest) }) !== true) throw unavailable();
       },
     });
     return { status: 'queued', messageId };
@@ -225,6 +228,9 @@ async function retryFriendsFileIntent({ storage, directory, profileId, peerId, m
         !await verifyFriendsSealedFile({ directory, tx, manifest, signal })) return { status: 'unavailable' };
     const index = await fittingIndex(tx, profileId, fileId);
     if (!await tx.requeueOutgoingFileHistory({ ...logical, nowMs: check() })) return { status: 'none' };
+    if (await tx.rememberFriendsMedia({ ...logical, direction: 'outgoing', ...outgoingFriendsMediaDescriptor(manifest) }) !== true) {
+      throw unavailable();
+    }
     const next = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId,
       sentAtMs: history.sentAtMs, attempts: [], cycleId: newId() };
     await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(next)));

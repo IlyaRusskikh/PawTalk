@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 import history from '../electron/friends-history-service.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
@@ -1332,6 +1333,100 @@ test('the optional file worker starts only with both provider methods and reread
   await delayed.invalidate();
   assert.equal(duringOpen.aborted, true, 'retiring the foreground store aborts and joins file worker startup');
 });
+
+test('local media cleanup coalesces committed delete and clear and drains bounded batches outside the history writer',
+  { timeout: 5000 }, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 40);
+    setup.setMailbox(contact.id, 2);
+    const startup = Promise.withResolvers();
+    const releaseStartup = Promise.withResolvers();
+    const drained = Promise.withResolvers();
+    t.after(() => releaseStartup.resolve());
+    let calls = 0;
+    const service = setup.start(undefined, {
+      directory: scope => 'media for ' + scope,
+      async clean(options) {
+        assert.equal(options.directory, 'media for ' + profileId);
+        assert.equal(options.profileId, profileId);
+        assert.equal(options.limit, 16);
+        assert.equal(options.requireCurrent(), true);
+        calls++;
+        if (calls === 1) {
+          startup.resolve();
+          await releaseStartup.promise;
+          return { removed: 0, more: false };
+        }
+        assert.equal(setup.removalWrite.mock.callCount(), 1, 'the delete was committed with cleanup queued for later');
+        assert.equal(setup.clearWrite.mock.callCount(), 1, 'the clear was committed with cleanup queued for later');
+        if (calls === 2) return { removed: 16, more: true };
+        drained.resolve();
+        return { removed: 1, more: false };
+      },
+    });
+    assert.equal((await service.conversation({ peerId: contact.id })).status, 'ready');
+    await startup.promise;
+    assert.deepEqual(await service.remove({ peerId: contact.id, messageId: setup.indexedMessageId(2) }), { status: 'removed' });
+    assert.deepEqual(await service.clear({ peerId: contact.id }), { status: 'cleared' });
+    assert.equal(calls, 1, 'history mutations do not wait for file cleanup or start competing workers');
+    releaseStartup.resolve();
+    await drained.promise;
+    await nextTurn();
+    assert.equal(calls, 3, 'coalesced wake followed by one bounded continuation');
+  });
+
+test('failed media maintenance waits for another wake and profile replacement cancels and joins the retired worker',
+  { timeout: 5000 }, async t => {
+    const setup = conversationFixture(t);
+    const contact = setup.peer();
+    await setup.setFriend(contact, 40);
+    setup.setMailbox(contact.id, 1);
+    const failedBatch = Promise.withResolvers();
+    const woken = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    const releaseOld = Promise.withResolvers();
+    const newLease = Promise.withResolvers();
+    t.after(() => releaseOld.resolve());
+    const calls = [];
+    const service = setup.start(undefined, {
+      directory: scope => 'media for ' + scope,
+      async clean(options) {
+        calls.push(options.profileId);
+        assert.equal(options.directory, 'media for ' + options.profileId);
+        if (calls.length === 1) {
+          failedBatch.resolve();
+          throw new Error('simulated transient filesystem failure');
+        }
+        if (options.profileId === profileId) {
+          woken.resolve();
+          await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+          assert.equal(options.requireCurrent(), false);
+          await assert.rejects(options.storage.transaction(() => assert.fail('old profile cannot use the writer')), /cleanup lease ended/);
+          aborted.resolve();
+          await releaseOld.promise;
+          return { removed: 1, more: true };
+        }
+        newLease.resolve();
+        return { removed: 0, more: false };
+      },
+    });
+    const archive = { peerId: contact.id, cursor: null };
+    assert.equal((await service.read(archive)).status, 'ready');
+    await failedBatch.promise;
+    await nextTurn();
+    assert.deepEqual(calls, [profileId], 'no repeated wake after maintenance failure');
+    assert.deepEqual(await service.remove({ peerId: contact.id, messageId: setup.indexedMessageId(1) }), { status: 'removed' });
+    await woken.promise;
+    setup.switchProfile();
+    const replacement = service.read(archive);
+    await aborted.promise;
+    assert.equal(setup.openStore.mock.callCount(), 1, 'new profile waits for old cleanup to exit');
+    releaseOld.resolve();
+    assert.equal((await replacement).status, 'ready');
+    await newLease.promise;
+    assert.deepEqual(calls, [profileId, profileId, otherProfileId]);
+  });
 
 test('delivery status reads are bounded and scoped without rotating the conversation credentials', async t => {
   const existing = id('9');

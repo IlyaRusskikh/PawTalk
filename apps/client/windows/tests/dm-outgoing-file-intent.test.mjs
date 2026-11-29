@@ -9,6 +9,8 @@ import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents } from '../electron/dm-outgoing-file-intent.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
+import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
+import { beginFriendsMediaPublication, readFriendsMediaPublication } from '../electron/friends-media-publication.cjs';
 
 const id = digit => digit.repeat(64);
 const profileId = id('a');
@@ -63,6 +65,7 @@ async function fixture(t, native) {
   assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair }), true);
   const getPage = overrides => listFriendsFileIntents({ storage, ...local, ...overrides });
   return { directory, sourcePath, getPage, tx: use => storage.transaction(use),
+    cleanup: () => processFriendsMediaDeletions({ storage, directory, profileId, requireCurrent: () => true }),
     queue: opts => queueFriendsFileIntent({ storage, directory, sourcePath, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     retry: opts => retryFriendsFileIntent({ storage, directory, ...local, peerId, now,
@@ -238,3 +241,32 @@ async function retryExpired(t, native, lateReceipt) {
 test('manual retry retains the authenticated file and uses only newly verified devices', t => retryExpired(t));
 test('native retry recovers a retired legacy locator and suppresses a send after a late receipt', { skip: !nativePath }, t =>
   retryExpired(t, createRequire(import.meta.url)(path.resolve(nativePath)), true));
+
+test('native outgoing history removal journals exact media deletion across reopen', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  const { messageId } = await f.queue();
+  const { items: [queued] } = await f.getPage();
+  const name = `${queued.fileId}.sealed`;
+  assert.equal(await f.tx(tx => tx.removeOutgoingHistory({ profileId, peerId, messageId })), true);
+  assert.deepEqual(await fs.readdir(f.directory), [name]);
+  await f.reopen();
+  assert.equal((await f.tx(tx => tx.readFriendsMediaDeletion({ profileId }))).name, name);
+  assert.deepEqual(await f.cleanup(), { removed: 1, more: false });
+  assert.deepEqual(await fs.readdir(f.directory), []);
+  assert.equal(await f.tx(tx => tx.readFriendsMediaDeletion({ profileId })), null);
+});
+
+test('native maintenance reconciles an interrupted publication with no history deletion pending', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  await fs.mkdir(f.directory);
+  const names = { stage: `${id('d')}.pending`, final: `${id('e')}.sealed` };
+  await beginFriendsMediaPublication({ transaction: f.tx }, profileId, names);
+  const stage = path.join(f.directory, names.stage);
+  await fs.writeFile(stage, Buffer.alloc(32, 1), { flag: 'wx' });
+  await fs.link(stage, path.join(f.directory, names.final));
+  await f.reopen();
+  assert.equal(await f.tx(tx => tx.readFriendsMediaDeletion({ profileId })), null);
+  assert.deepEqual(await f.cleanup(), { removed: 0, more: false });
+  assert.deepEqual(await fs.readdir(f.directory), []);
+  assert.equal(await f.tx(tx => readFriendsMediaPublication(tx, profileId)), null);
+});
