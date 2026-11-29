@@ -1,0 +1,436 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+var errWindowsRelayLaunchPlan = errors.New("Windows Relay qualified launch plan was rejected")
+
+// Supplied only by the LocalSystem lease owner after qualifying the installed
+// release. A nil source lets the runner park the exact LocalService wrapper.
+// The trusted argument builder receives the inherited bootstrap handle.
+type windowsRelayVerifiedLaunchPlan struct {
+	root, serverImage, workDir string
+	imageSHA256                [sha256.Size]byte
+	parked                     *windowsRelayParkedSource
+	serverArgs                 func(windows.Handle) []string
+	environment                *uint16
+	binding                    windowsRelayWorkerBinding
+	payload                    windows.Handle
+}
+
+func (plan windowsRelayVerifiedLaunchPlan) validInputs() bool {
+	canonicalHex := func(value string, size int) bool {
+		if len(value) != size {
+			return false
+		}
+		bytes, err := hex.DecodeString(value)
+		return err == nil && hex.EncodeToString(bytes) == value
+	}
+	return filepath.IsAbs(plan.root) && filepath.IsAbs(plan.serverImage) && filepath.IsAbs(plan.workDir) &&
+		plan.imageSHA256 != ([sha256.Size]byte{}) &&
+		plan.serverArgs != nil && plan.environment != nil && strings.HasPrefix(plan.binding.Project, "pawtalk-") &&
+		canonicalHex(strings.TrimPrefix(plan.binding.Project, "pawtalk-"), 12) &&
+		canonicalHex(plan.binding.RelayID, 64) && canonicalHex(plan.binding.Generation, 64) &&
+		canonicalHex(plan.binding.RuntimeID, 32)
+}
+
+func (plan windowsRelayVerifiedLaunchPlan) valid() bool {
+	return plan.validInputs() && plan.parked != nil && plan.parked.alive() &&
+		strings.EqualFold(filepath.Clean(plan.root), plan.parked.root)
+}
+
+func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifiedLaunchPlan) (result error) {
+	if !plan.validInputs() || ctx.Err() != nil {
+		return errWindowsRelayLaunchPlan
+	}
+	if _, err := localWindowsRelaySystem(); err != nil {
+		return errWindowsRelayPeer
+	}
+	root := filepath.Clean(plan.root)
+	account, err := windowsRelayParkServiceSID(root)
+	if err != nil {
+		return errWindowsRelayPeer
+	}
+	image, err := openWindowsRelayVerifiedImage(plan.serverImage, plan.imageSHA256)
+	if err != nil {
+		return err
+	}
+	defer image.Close()
+	workDirectories, err := pinWindowsRelayLaunchDirectories(plan.workDir)
+	if err != nil {
+		return err
+	}
+	defer workDirectories.close()
+	script, err := shippedWindowsRelayWorker(base())
+	if err != nil {
+		return err
+	}
+	descriptor, err := windows.SecurityDescriptorFromString("O:SYD:P(A;;GA;;;SY)")
+	if err != nil {
+		return err
+	}
+	if plan.payload != 0 && (!windowsRelayLaunchPayloadScope(plan.payload, plan.binding) ||
+		!windowsRelayLaunchPayloadMatches(plan.payload, descriptor, account)) {
+		return errWindowsRelayLaunchPlan
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if plan.parked == nil {
+		plan.parked, err = parkWindowsRelaySCMSource(ctx, root)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if parkErr := plan.parked.close(); parkErr != nil {
+				result = errors.Join(result, parkErr)
+			}
+		}()
+	}
+	if !plan.valid() || !plan.parked.claimed.CompareAndSwap(false, true) {
+		return errWindowsRelayPeer
+	}
+	serviceName := serviceName("server", root)
+	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseServiceHandle(manager)
+	handle, err := windows.OpenService(manager, wide(serviceName), windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return err
+	}
+	registered := &mgr.Service{Name: serviceName, Handle: handle}
+	defer registered.Close()
+	config, err := registered.Config()
+	if err != nil {
+		return err
+	}
+	if err := verifyWindowsRelayServiceConfig(config, executable(), root); err != nil {
+		return err
+	}
+	sourceMatches := func() bool {
+		status, err := registered.Query()
+		return err == nil && (status.State == svc.Running || status.State == svc.StartPending) &&
+			status.ProcessId == plan.parked.pid && plan.parked.alive()
+	}
+	if !sourceMatches() {
+		return errWindowsRelayPeer
+	}
+	source := plan.parked.server
+	live := func() bool { return windowsRelayProcessAlive(source) && sourceMatches() }
+	if !windowsRelayMatchesImage(source, executable()) || !live() {
+		return errWindowsRelayPeer
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(source, windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &token); err != nil {
+		return err
+	}
+	defer token.Close()
+	if ctx.Err() != nil || !live() {
+		return errWindowsRelayPeer
+	}
+	child, err := createWindowsRelaySuspendedChildWithPayload(image.Name(), plan.serverArgs, plan.workDir,
+		plan.environment, token, descriptor, plan.payload, account)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if stopErr := closeWindowsRelayVerifiedChild(child); stopErr != nil {
+			result = errors.Join(result, stopErr)
+		}
+	}()
+	if !windowsRelayMatchesImage(child.process.Process, image.Name()) {
+		return errWindowsRelayPeer
+	}
+	// The expected image has been mapped into the suspended child. Keep its
+	// content pinned throughout the run and release the startup directory locks.
+	image.directories.close()
+	workDirectories.close()
+	if err := duplicateWindowsRelayParkFence(plan.parked.fence, child.process.Process); err != nil {
+		return err
+	}
+	return runWindowsRelayChild(ctx, child, plan.binding, live, func() (*windowsRelayHostPipe, error) {
+		return newWindowsRelayHostPipe(root, child.process.Process)
+	}, func(ctx context.Context, handles []string) *exec.Cmd {
+		return python(ctx, script, append([]string{root}, handles...)...)
+	})
+}
+
+func closeWindowsRelayVerifiedChild(child *windowsRelaySuspendedChild) error {
+	defer child.close()
+	process := child.process.Process
+	if state, err := windows.WaitForSingleObject(process, 0); err == nil && state == windows.WAIT_OBJECT_0 {
+		return nil
+	}
+	terminateErr := windows.TerminateProcess(process, 1)
+	if state, err := windows.WaitForSingleObject(process, 5000); err != nil || state != windows.WAIT_OBJECT_0 {
+		return errors.Join(errWindowsRelayPeer, terminateErr, err)
+	}
+	return nil
+}
+
+func windowsRelayLaunchPayloadScope(payload windows.Handle, binding windowsRelayWorkerBinding) bool {
+	var path [32768]uint16
+	n, err := windows.GetFinalPathNameByHandle(payload, &path[0], uint32(len(path)), 0)
+	return err == nil && n != 0 && n < uint32(len(path)) &&
+		filepath.Base(windows.UTF16ToString(path[:n])) == "relay-payload-"+binding.RelayID+"-"+binding.Generation
+}
+
+func windowsRelayMatchesImage(process windows.Handle, expected string) bool {
+	var path [32768]uint16
+	n := uint32(len(path))
+	return windows.QueryFullProcessImageName(process, 0, &path[0], &n) == nil && n != 0 && n < uint32(len(path)) &&
+		strings.EqualFold(windows.UTF16ToString(path[:n]), filepath.Clean(expected))
+}
+
+type windowsRelayLaunchDirectories []windows.Handle
+
+func (directories *windowsRelayLaunchDirectories) close() {
+	for index := len(*directories) - 1; index >= 0; index-- {
+		_ = windows.CloseHandle((*directories)[index])
+	}
+	*directories = nil
+}
+
+func windowsRelayLocalLaunchPath(path string) (string, bool) {
+	if !filepath.IsAbs(path) || len(filepath.VolumeName(path)) != 2 {
+		return "", false
+	}
+	path = filepath.Clean(path)
+	return path, windows.GetDriveType(wide(filepath.VolumeName(path)+`\`)) == windows.DRIVE_FIXED
+}
+
+func windowsRelayFinalLaunchPath(handle windows.Handle, expected string, directory bool) (string, bool) {
+	var info windows.ByHandleFileInformation
+	var resolved [32768]uint16
+	n, err := windows.GetFinalPathNameByHandle(handle, &resolved[0], uint32(len(resolved)), 0)
+	if err != nil || n < 7 || n >= uint32(len(resolved)) ||
+		windows.GetFileInformationByHandle(handle, &info) != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		(info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != directory || (!directory && info.NumberOfLinks != 1) {
+		return "", false
+	}
+	canonical, local := strings.CutPrefix(windows.UTF16ToString(resolved[:n]), `\\?\`)
+	return canonical, local && strings.EqualFold(canonical, expected)
+}
+
+// Open each ordinary directory from the volume root down, without sharing
+// deletion or writes during path qualification and suspended process creation.
+func pinWindowsRelayLaunchDirectories(path string) (windowsRelayLaunchDirectories, error) {
+	path, local := windowsRelayLocalLaunchPath(path)
+	if !local {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	var components []string
+	for current := path; ; current = filepath.Dir(current) {
+		components = append(components, current)
+		if filepath.Dir(current) == current {
+			break
+		}
+	}
+	var directories windowsRelayLaunchDirectories
+	qualified := false
+	defer func() {
+		if !qualified {
+			directories.close()
+		}
+	}()
+	for index := len(components) - 1; index >= 0; index-- {
+		name, err := windows.UTF16PtrFromString(components[index])
+		if err != nil {
+			return nil, errWindowsRelayLaunchPlan
+		}
+		handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil,
+			windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			return nil, err
+		}
+		directories = append(directories, handle)
+		if _, exact := windowsRelayFinalLaunchPath(handle, components[index], true); !exact {
+			return nil, errWindowsRelayLaunchPlan
+		}
+	}
+	qualified = true
+	return directories, nil
+}
+
+type windowsRelayVerifiedImage struct {
+	*os.File
+	directories windowsRelayLaunchDirectories
+}
+
+func (image *windowsRelayVerifiedImage) Close() error {
+	defer image.directories.close()
+	return image.File.Close()
+}
+
+// Retain the verified file with read sharing until the child has stopped.
+func openWindowsRelayVerifiedImage(path string, expected [sha256.Size]byte) (*windowsRelayVerifiedImage, error) {
+	path, local := windowsRelayLocalLaunchPath(path)
+	if !local {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	directories, err := pinWindowsRelayLaunchDirectories(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	owned := false
+	defer func() {
+		if !owned {
+			directories.close()
+		}
+	}()
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	var file *os.File
+	defer func() {
+		if !owned {
+			if file == nil {
+				_ = windows.CloseHandle(handle)
+			} else {
+				_ = file.Close()
+			}
+		}
+	}()
+	canonical, exact := windowsRelayFinalLaunchPath(handle, path, false)
+	var filesystem [16]uint16
+	kind, kindErr := windows.GetFileType(handle)
+	if !exact || kindErr != nil || kind != windows.FILE_TYPE_DISK ||
+		windows.GetVolumeInformationByHandle(handle, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))) != nil ||
+		windows.UTF16ToString(filesystem[:]) != "NTFS" {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	file = os.NewFile(uintptr(handle), canonical)
+	if file == nil {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return nil, err
+	}
+	if [sha256.Size]byte(hash.Sum(nil)) != expected {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	owned = true
+	return &windowsRelayVerifiedImage{File: file, directories: directories}, nil
+}
+
+// This lifecycle also runs with the existing same-account native fixtures.
+// Production uses only its registered, token-verified constructors above.
+func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding,
+	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) error {
+	if ctx.Err() != nil || !sourceLive() {
+		return errWindowsRelayPeer
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(job)
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		return err
+	}
+	if err := windows.AssignProcessToJobObject(job, child.process.Process); err != nil {
+		return err
+	}
+	// Stop the job before releasing the pinned process handle. Cancellation
+	// can end the broker while a child is still blocked in startup.
+	defer func() {
+		if windowsRelayProcessAlive(child.process.Process) {
+			_ = windows.TerminateJobObject(job, 1)
+			_, _ = windows.WaitForSingleObject(child.process.Process, 5000)
+		}
+	}()
+	host, err := bind()
+	if err != nil {
+		return err
+	}
+	serving := false
+	defer func() {
+		if !serving {
+			host.close()
+		}
+	}()
+	var secret [32]byte
+	defer clear(secret[:])
+	if _, err := rand.Read(secret[:]); err != nil {
+		return err
+	}
+	worker, err := startWindowsRelayAuthorityWorker(ctx, host.process, binding, secret, command)
+	if err != nil {
+		return err
+	}
+	defer worker.stop()
+	if ctx.Err() != nil || !sourceLive() || worker.context.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {
+		return errWindowsRelayPeer
+	}
+	serving = true
+	done := make(chan error, 1)
+	go func() {
+		done <- host.serve(worker.context, func(call context.Context, request []byte, peerLive func() bool) ([]byte, error) {
+			return worker.exchange(call, request, func() bool { return sourceLive() && peerLive() })
+		})
+	}()
+	defer func() {
+		worker.cancel()
+		if serving {
+			<-done
+		}
+	}()
+	if err := child.resume(host.name, secret); err != nil {
+		return err
+	}
+	clear(secret[:])
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-done:
+			serving = false
+			if windowsRelayProcessAlive(child.process.Process) {
+				if err != nil {
+					return err
+				}
+				return errWindowsRelayPeer
+			}
+			var code uint32
+			if windows.GetExitCodeProcess(child.process.Process, &code) != nil || code != 0 {
+				return fmt.Errorf("Windows Relay Server exited with code %d", code)
+			}
+			return nil
+		case <-ticker.C:
+			if !sourceLive() {
+				return errWindowsRelayPeer
+			}
+		}
+	}
+}

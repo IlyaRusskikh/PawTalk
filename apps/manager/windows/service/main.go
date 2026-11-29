@@ -148,6 +148,9 @@ func launch(ctx context.Context, root string, args []string, job windows.Handle,
 	if !stdio {
 		command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	}
+	if !stdio && job != 0 && len(args) == 1 && args[0] == "run-server" {
+		return runWindowsServerJobCommand(ctx, command, job)
+	}
 	if e = command.Start(); e != nil {
 		return e
 	}
@@ -177,7 +180,7 @@ func (s *service) Execute(args []string, requests <-chan svc.ChangeRequest, stat
 func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
 	runServer func(context.Context, string, windows.Handle) error,
 	park func(context.Context, string, string, func()) error,
-) (bool, uint32) {
+) (specific bool, code uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 	if s.kind == "server" {
 		name, err := windowsRelayRequestedPark(s.root, args)
@@ -205,6 +208,13 @@ func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, stat
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, e = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); e != nil {
 		return false, 1
+	}
+	if s.kind == "server" {
+		defer func() {
+			if err := drainWindowsServerJob(job, 9*time.Second); err != nil {
+				code = 1
+			}
+		}()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -261,9 +271,16 @@ func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, stat
 					cancel()
 				}
 				select {
-				case <-done:
+				case err := <-done:
+					if s.kind == "server" && err != nil {
+						return false, 1
+					}
 				case <-time.After(20 * time.Second):
 					cancel()
+					if s.kind == "server" {
+						// A timeout shuts down the Job but is not a positive drain acknowledgement.
+						return false, 1
+					}
 				}
 				return false, 0
 			}
