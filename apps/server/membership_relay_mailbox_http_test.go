@@ -210,9 +210,9 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 		limits:    relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		authorize: authorizeStoredRelayDirectRoute,
 	}
-	var nativeBroker *relaySignalElectronTestBroker
+	var nativeBroker relaySignalQualificationBroker
 	if electron != "" {
-		nativeBroker = &relaySignalElectronTestBroker{slots: make(map[string]*relayFriendRequestTestBroker)}
+		nativeBroker = newRelaySignalQualificationBroker(t, ctx)
 		mailbox.broker = nativeBroker
 		mailbox.limits = relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 8}
 	}

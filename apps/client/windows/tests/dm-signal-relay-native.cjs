@@ -15,7 +15,7 @@ const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-i
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { createDMSignalBinding, createVerifiedFriendsSignalDelivery, provisionDMSignalIdentity,
-  provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
+  provisionDMSignalPreKeys, readDMLocalSignalPublicKey } = require('../electron/dm-signal-binding.cjs');
 const { encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { processRelayInboxPage, submitStagedRelayDMText } = require('../electron/dm-relay-delivery.cjs');
@@ -29,19 +29,19 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const newId = () => randomBytes(32).toString('hex');
 const same = (left, right, fields) => fields.every(field => left[field] === right[field]);
 
-function fixtureParty(name, source, peerRoot, api, native) {
+function fixtureParty(name, source, peerRoot, inputKey, mode, api, native) {
   const deviceKey = fixtureDeviceKey(source);
   const publicKey = createPublicKey(deviceKey).export({ type: 'spki', format: 'der' }).subarray(-32);
   const { profileId, deviceId } = source.expected;
   assert.equal(digest(publicKey), deviceId);
-  const identity = api.PrivateKey.generate();
   const database = path.join(temporary, `${name}.db`);
-  const storageKey = randomBytes(32);
+  const storageKey = Buffer.from(inputKey, 'base64url');
+  assert.equal(storageKey.length, 32);
   const open = mode => new DMTransactionalState(native.open(database, storageKey, mode), profileId);
-  const party = { name, source, peerRoot, identity, deviceKey, local: { profileId, deviceId, registrationId: name === 'sender' ? 42 : 43 },
-    devicePublicKey: publicKey.toString('base64url'), storage: open('initialize'), storageKey };
+  const party = { source, peerRoot, deviceKey, local: { profileId, deviceId, registrationId: name === 'sender' ? 42 : 43 },
+    devicePublicKey: publicKey.toString('base64url'), storage: open(mode), storageKey };
   party.reopen = async () => { await party.storage.close(); party.storage = open('open'); };
-  party.pin = peer => createDMSignalBinding({ api, local: party.local, peer: { ...peer.local, publicKey: peer.identity.getPublicKey() } });
+  party.pin = peer => createDMSignalBinding({ api, local: party.local, peer: { ...peer.local, publicKey: peer.signalPublicKey } });
   return party;
 }
 
@@ -51,19 +51,19 @@ function fixtureDeviceKey(source) {
   finally { key.fill(0); }
 }
 
-function preKeys(api, recipient, now) {
+function preKeys(api, recipient, identity, now) {
   const ecKey = api.PrivateKey.generate();
   const signedKey = api.PrivateKey.generate();
   const kyberKey = api.KEMKeyPair.generate();
   const signedPublic = signedKey.getPublicKey();
   const pqPublic = kyberKey.getPublicKey();
-  const signedSignature = recipient.identity.sign(signedPublic.serialize());
-  const pqSignature = recipient.identity.sign(pqPublic.serialize());
+  const signedSignature = identity.sign(signedPublic.serialize());
+  const pqSignature = identity.sign(pqPublic.serialize());
   const ec = api.PreKeyRecord.new(21, ecKey.getPublicKey(), ecKey);
   const signed = api.SignedPreKeyRecord.new(22, now, signedPublic, signedKey, signedSignature);
   const kyber = api.KyberPreKeyRecord.new(23, now, kyberKey, pqSignature);
   const bundle = api.PreKeyBundle.new(recipient.local.registrationId, 1, 21, ecKey.getPublicKey(), 22, signedPublic,
-    signedSignature, recipient.identity.getPublicKey(), 23, pqPublic, pqSignature);
+    signedSignature, identity.getPublicKey(), 23, pqPublic, pqSignature);
   return { ec, signed, kyber, bundle };
 }
 
@@ -91,7 +91,9 @@ async function verifyFixturePair(local, remote) {
 }
 
 async function exercise(fixture, api, native) {
-  const { origin, certPem, expiresAtMs } = fixture;
+  const { phase, origin, certPem, expiresAtMs, checkpoint } = fixture;
+  assert.ok(phase === 'checkpoint' || phase === 'resume');
+  const initialize = phase === 'checkpoint';
   const endpoint = new URL(origin);
   assert.equal(endpoint.protocol, 'https:');
   assert.equal(endpoint.hostname, '127.0.0.1');
@@ -158,99 +160,120 @@ async function exercise(fixture, api, native) {
   const outgoing = (party, address) => party.storage.transaction(tx => tx.getOutgoing(address));
   const incoming = (party, address) => party.storage.transaction(tx => tx.getIncoming(address));
   const inboxSummary = ({ processed = 0, deferred = 0, skipped = 0 } = {}) => ({ processed, deferred, skipped, failed: 0, nextCursor: null });
+  const empty = { items: [], nextCursor: null };
+  const text = 'Qualification established Whisper';
 
   try {
-    const sender = fixtureParty('sender', fixture.sender, fixture.recipientRoot, api, native);
+    const mode = initialize ? 'initialize' : 'open';
+    const sender = fixtureParty('sender', fixture.sender, fixture.recipientRoot, fixture.senderStorageKey, mode, api, native);
     parties.push(sender);
-    const recipient = fixtureParty('recipient', fixture.recipient, fixture.senderRoot, api, native);
+    const recipient = fixtureParty('recipient', fixture.recipient, fixture.senderRoot, fixture.recipientStorageKey, mode, api, native);
     parties.push(recipient);
-    const outsider = { source: fixture.sibling, local: fixture.sibling.expected,
-      deviceKey: fixtureDeviceKey(fixture.sibling) };
-    const keys = preKeys(api, recipient, Date.now());
-    for (const [party, remote] of [[sender, recipient], [recipient, sender]]) {
-      await stageFixturePair(party, remote);
-      await party.storage.transaction(async tx => {
-        await provisionDMSignalIdentity(tx, party.local, party.identity);
-        if (party === recipient) await provisionDMSignalPreKeys(tx, party.local, keys);
-      });
-      await openMailbox(party);
-      await party.mailbox.publishSignalIdentity(signFriendsSignalIdentityProof({ ...party.local,
-        rosterHead: party.source.expected.rosterHead, devicePrivateKey: party.deviceKey,
-        signalPublicKey: Buffer.from(party.identity.getPublicKey().serialize()).toString('base64url') }));
-    }
-    await openMailbox(outsider);
-
     const address = { senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId,
       recipientProfileId: recipient.local.profileId, recipientDeviceId: recipient.local.deviceId, envelopeId: fixture.envelopeId };
     const reference = { senderId: address.senderProfileId, senderDeviceId: address.senderDeviceId, envelopeId: address.envelopeId };
     const reverse = { envelopeId: address.envelopeId, senderId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId };
-    const messageId = newId();
-    const boot = { ...address, envelopeId: newId() };
-    const bootMessageId = newId();
-    const bootPacket = await sender.storage.transaction(async tx => {
-      const crypto = sender.pin(recipient)(tx);
-      await crypto.prepareSession(keys.bundle);
-      const bytes = await crypto.encryptMessage(boot, encodeDMText(boot, bootMessageId, 'Qualification prekey exchange'));
-      await tx.saveOutgoing(boot, bytes);
-      return bytes;
-    });
-    assert.equal(bootPacket[0], api.CiphertextMessageType.PreKey);
-    await sender.mailbox.submit({ recipientId: boot.recipientProfileId, recipientDeviceId: boot.recipientDeviceId,
-      envelopeId: boot.envelopeId, expiresAtMs, ciphertext: bootPacket });
-    assert.deepEqual(await processInbox(recipient, sender), inboxSummary({ processed: 1 }));
-    assert.deepEqual(await processInbox(sender, recipient), inboxSummary({ processed: 1 }));
-    assert.ok((await outgoing(sender, boot)).receiptDigest);
-    for (const [namespace, id] of [['prekey-ec', 21], ['prekey-pq', 23]]) {
-      const lookup = `${recipient.local.profileId}.${recipient.local.deviceId}:${id}`;
-      assert.equal(await recipient.storage.transaction(tx => tx.getState(namespace, lookup)), null);
-      assert.deepEqual(await recipient.storage.transaction(tx => tx.getState(`${namespace}-spent`, lookup)), Buffer.of(1));
-    }
-    await sender.reopen();
-    await recipient.reopen();
 
-    const text = 'Qualification established Whisper';
-    let delivery = sender.storage.delivery(sender.pin(recipient));
+    let keys;
+    if (initialize) {
+      const senderIdentity = api.PrivateKey.generate();
+      const recipientIdentity = api.PrivateKey.generate();
+      keys = preKeys(api, recipient, recipientIdentity, Date.now());
+      for (const [party, remote, identity] of [[sender, recipient, senderIdentity], [recipient, sender, recipientIdentity]]) {
+        await stageFixturePair(party, remote);
+        await party.storage.transaction(async tx => {
+          await provisionDMSignalIdentity(tx, party.local, identity);
+          if (party === recipient) await provisionDMSignalPreKeys(tx, party.local, keys);
+        });
+      }
+    }
+    for (const party of parties) {
+      const signalPublicKey = await party.storage.transaction(tx => readDMLocalSignalPublicKey(api, tx, party.local));
+      party.signalPublicKey = api.PublicKey.deserialize(Buffer.from(signalPublicKey, 'base64url'));
+      await openMailbox(party);
+      if (initialize) await party.mailbox.publishSignalIdentity(signFriendsSignalIdentityProof({ ...party.local,
+        rosterHead: party.source.expected.rosterHead, devicePrivateKey: party.deviceKey, signalPublicKey }));
+    }
+    const delivery = sender.storage.delivery(sender.pin(recipient));
     const send = () => submitStagedRelayDMText({ storage: delivery, mailbox: sender.mailbox, address,
       requireCurrent: () => current(sender, 'send'), withCurrent: callback => callback(), signal });
-    assert.deepEqual(await stageOutgoingDMText({ storage: delivery, address, messageId, text, expiresAtMs,
-      requireCurrent: () => current(sender, 'send') }), { status: 'staged' });
-    const original = (await outgoing(sender, address)).ciphertext;
-    assert.equal(original[0], api.CiphertextMessageType.Whisper);
-    const first = await send();
-    assert.equal(first.status, 'relay-accepted');
-    assert.equal((await outgoing(sender, address)).receiptDigest, null);
-    await sender.reopen();
-    await openMailbox(sender);
-    delivery = sender.storage.delivery(sender.pin(recipient));
-    assert.deepEqual(await send(), first);
-    assert.deepEqual((await outgoing(sender, address)).ciphertext, original);
-    assert.deepEqual(await outsider.mailbox.pending(), { items: [], nextCursor: null });
-    await assert.rejects(outsider.mailbox.fetch(reference), { code: 'DM_RELAY_MAILBOX_DENIED' });
-    assert.deepEqual((await recipient.mailbox.fetch(reference)).ciphertext, original);
-
     let committed = 0;
     const onTextCommitted = () => { committed++; };
-    assert.deepEqual(await processInbox(recipient, sender, { publishReceipt: false, onTextCommitted }), inboxSummary({ deferred: 1 }));
+
+    if (initialize) {
+      const boot = { ...address, envelopeId: newId() };
+      const bootPacket = await sender.storage.transaction(async tx => {
+        const crypto = sender.pin(recipient)(tx);
+        await crypto.prepareSession(keys.bundle);
+        const bytes = await crypto.encryptMessage(boot, encodeDMText(boot, newId(), 'Qualification prekey exchange'));
+        await tx.saveOutgoing(boot, bytes);
+        return bytes;
+      });
+      assert.equal(bootPacket[0], api.CiphertextMessageType.PreKey);
+      await sender.mailbox.submit({ recipientId: boot.recipientProfileId, recipientDeviceId: boot.recipientDeviceId,
+        envelopeId: boot.envelopeId, expiresAtMs, ciphertext: bootPacket });
+      assert.deepEqual(await processInbox(recipient, sender), inboxSummary({ processed: 1 }));
+      assert.deepEqual(await processInbox(sender, recipient), inboxSummary({ processed: 1 }));
+      assert.ok((await outgoing(sender, boot)).receiptDigest);
+      for (const [namespace, id] of [['prekey-ec', 21], ['prekey-pq', 23]]) {
+        const lookup = `${recipient.local.profileId}.${recipient.local.deviceId}:${id}`;
+        assert.equal(await recipient.storage.transaction(tx => tx.getState(namespace, lookup)), null);
+        assert.deepEqual(await recipient.storage.transaction(tx => tx.getState(`${namespace}-spent`, lookup)), Buffer.of(1));
+      }
+      const messageId = newId();
+      assert.deepEqual(await stageOutgoingDMText({ storage: delivery, address, messageId, text, expiresAtMs,
+        requireCurrent: () => current(sender, 'send') }), { status: 'staged' });
+      const original = (await outgoing(sender, address)).ciphertext;
+      assert.equal(original[0], api.CiphertextMessageType.Whisper);
+      const first = await send();
+      assert.equal(first.status, 'relay-accepted');
+      assert.equal((await outgoing(sender, address)).receiptDigest, null);
+      assert.deepEqual(await processInbox(recipient, sender, { publishReceipt: false, onTextCommitted }), inboxSummary({ deferred: 1 }));
+      const saved = await incoming(recipient, address);
+      assert.equal(saved.digest, digest(original));
+      assert.ok(saved.receipt.length > 1);
+      assert.equal(committed, 1);
+      assert.deepEqual(await recipient.mailbox.pending(), { items: [{ ...reference, expiresAtMs }], nextCursor: null });
+      assert.deepEqual(await sender.mailbox.pending(), empty);
+
+      // Keep both stores and sockets open. The Go test validates this exact
+      // child PID, kills it, and resumes with the same encrypted profiles.
+      const record = { pid: process.pid, messageId, sequence: first.sequence, ciphertextDigest: digest(original),
+        encryptedReceiptDigest: digest(saved.receipt) };
+      await new Promise((resolve, reject) => process.stdout.write(`${JSON.stringify(record)}\n`, error => error ? reject(error) : resolve()));
+      await new Promise((_, reject) => setTimeout(() => reject(new Error('Go did not terminate the checkpoint process')), 20_000));
+    }
+
+    assert.notEqual(process.pid, checkpoint.pid);
+    const prepared = await outgoing(sender, address);
+    assert.equal(prepared.receiptDigest, null);
+    assert.equal(digest(prepared.ciphertext), checkpoint.ciphertextDigest);
+    assert.deepEqual(await send(), { status: 'relay-accepted', sequence: checkpoint.sequence });
+    assert.deepEqual(await outgoing(sender, address), prepared);
+    const outsider = { source: fixture.sibling, local: fixture.sibling.expected, deviceKey: fixtureDeviceKey(fixture.sibling) };
+    await openMailbox(outsider);
+    assert.deepEqual(await outsider.mailbox.pending(), empty);
+    await assert.rejects(outsider.mailbox.fetch(reference), { code: 'DM_RELAY_MAILBOX_DENIED' });
+    assert.deepEqual((await recipient.mailbox.fetch(reference)).ciphertext, prepared.ciphertext);
     const saved = await incoming(recipient, address);
-    assert.equal(saved.digest, digest(original));
-    assert.ok(saved.receipt.length > 1);
-    assert.equal(committed, 1);
-    await recipient.reopen();
-    await openMailbox(recipient);
+    assert.equal(saved.digest, checkpoint.ciphertextDigest);
+    assert.equal(digest(saved.receipt), checkpoint.encryptedReceiptDigest);
     assert.deepEqual(await processInbox(recipient, sender, { onTextCommitted }), inboxSummary({ processed: 1 }));
     assert.deepEqual(await incoming(recipient, address), saved);
-    assert.equal(committed, 1);
+    assert.equal(committed, 0);
     const history = await recipient.storage.readIncomingHistory({ profileId: recipient.local.profileId,
       peerId: sender.local.profileId, limit: 20 });
-    assert.deepEqual(history.items.filter(item => item.messageId === messageId).map(item => item.text), [text]);
+    const received = history.items.map(item => item.text).sort();
+    assert.deepEqual(received, [text, 'Qualification prekey exchange'].sort());
+    assert.deepEqual(history.items.filter(item => item.messageId === checkpoint.messageId).map(item => item.text), [text]);
     const encryptedReceipt = (await sender.mailbox.fetch(reverse)).ciphertext;
     assert.deepEqual(encryptedReceipt, saved.receipt);
     assert.deepEqual(await processInbox(sender, recipient), inboxSummary({ processed: 1 }));
     await sender.reopen();
-    assert.deepEqual(await outgoing(sender, address), { ciphertext: original, receiptDigest: digest(encryptedReceipt) });
-    assert.deepEqual(await sender.mailbox.pending(), { items: [], nextCursor: null });
-    assert.deepEqual(await recipient.mailbox.pending(), { items: [], nextCursor: null });
-    return { ciphertextDigest: digest(original), encryptedReceiptDigest: digest(encryptedReceipt) };
+    assert.deepEqual(await outgoing(sender, address), { ciphertext: prepared.ciphertext, receiptDigest: digest(encryptedReceipt) });
+    assert.deepEqual(await sender.mailbox.pending(), empty);
+    assert.deepEqual(await recipient.mailbox.pending(), empty);
+    return { pid: process.pid, ciphertextDigest: digest(prepared.ciphertext), encryptedReceiptDigest: digest(encryptedReceipt) };
   } finally {
     await Promise.allSettled(sessions.map(mailbox => mailbox.close()));
     await Promise.allSettled(parties.map(async party => { await party.storage.close(); party.storageKey.fill(0); }));
