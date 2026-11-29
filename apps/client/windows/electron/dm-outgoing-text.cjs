@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMText } = require('./dm-message-delivery.cjs');
+const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const namespace = 'dm-outgoing-text';
@@ -130,12 +131,15 @@ async function ensureQueued(tx, storage, address, nowMs) {
 
 // The trusted caller holds its device/route authorization outside this writer.
 // requireCurrent only checks that held authorization and never opens a transaction.
-async function stageOutgoingDMText({ storage, address: input, messageId, text, expiresAtMs, requireCurrent, now = Date.now }) {
+async function stageOutgoingDMText({ storage, address: input, messageId, text, replyTo, allowReplyV2, expiresAtMs, requireCurrent,
+  now = Date.now }) {
   if (!isPositiveInteger(expiresAtMs) || typeof requireCurrent !== 'function' || typeof now !== 'function') {
     throw new Error('Invalid outgoing DM text authorization');
   }
+  if (replyTo !== undefined && allowReplyV2 !== true) return { status: 'unavailable' };
   const { address, key } = addressScope(input);
-  const plaintext = encodeDMText(address, messageId, text);
+  const reply = replyTo === undefined ? undefined : readDMReplyReference(replyTo, messageId);
+  const plaintext = encodeDMText(address, messageId, text, reply);
   const digest = createHash('sha256').update(plaintext).digest();
   let observedAt = 0;
   function authorizedTime() {
@@ -164,12 +168,14 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, e
         return { status: 'already-staged' };
       }
       if (typeof tx.encryptMessage !== 'function') return { status: 'unavailable' };
+      if (reply !== undefined && (typeof tx.hasOutgoingReplyTarget !== 'function' ||
+          !await tx.hasOutgoingReplyTarget(address, messageId, reply))) return { status: 'unavailable' };
       if (!await ensureQueued(tx, storage, address, authorizedTime())) return { status: 'unavailable' };
       const sentAtMs = authorizedTime();
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
       await tx.saveOutgoing(address, ciphertext);
       await tx.insertState(namespace, key, expected);
-      if (tx.saveOutgoingHistory) await tx.saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs });
+      if (tx.saveOutgoingHistory) await tx.saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo: reply });
       authorizedTime();
       return { status: 'staged' };
     });

@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
+const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
 
 const activeStore = new AsyncLocalStorage();
 const ownedConnections = new WeakSet();
@@ -44,6 +45,10 @@ function reverseAddressKey(address) {
 
 function logicalMessageKey(address, messageId) {
   return 'message.' + [address.senderProfileId, address.recipientProfileId, messageId].map(identifier).join('.');
+}
+
+function replyKey(address, messageId) {
+  return stateKey('dm-text-reply', logicalMessageKey(address, messageId));
 }
 
 function activityHeadKey(profileId) {
@@ -137,6 +142,41 @@ function openTransaction(connection, profileId) {
       inboxHead: 'timeline-inbox-head.' + pair, cleared: 'timeline-cleared.' + pair,
       outgoingDeleted: 'outgoing-history-deleted.' + pair + '.',
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
+  }
+
+  async function retainReplyReference(address, messageId, reply, logicalExists) {
+    const key = replyKey(address, messageId);
+    const saved = await read(key, 33, 33);
+    if (logicalExists) {
+      if (saved === null ? reply !== null : reply === null || !saved.equals(reply)) throw new Error('Conflicting DM logical reply');
+    } else {
+      if (saved !== null) throw new Error('Orphaned DM logical reply');
+      if (reply !== null) await connection.put(key, reply, true);
+    }
+  }
+
+  async function replyTargetText(timeline, owner, peerId, { direction, messageId }) {
+    if (direction === 'outgoing') {
+      const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
+      if (raw === null || await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return null;
+      return readOutgoingHistoryRecord(raw, owner, peerId).text;
+    }
+    const raw = await read(timeline.incoming.legacy + messageId, maxTextBytes);
+    if (raw === null || await read(timeline.incoming.deleted + messageId, 32, 32) !== null) return null;
+    return historyText(raw);
+  }
+
+  async function projectReply(timeline, owner, peerId, item) {
+    const outgoing = item.direction === 'outgoing';
+    const scope = outgoing ? { senderProfileId: owner, recipientProfileId: peerId }
+      : { senderProfileId: peerId, recipientProfileId: owner };
+    const raw = await read(replyKey(scope, item.messageId), 33, 33);
+    if (raw === null) return item;
+    const reference = decodeStoredReplyReference(raw, item.messageId, outgoing);
+    const text = await replyTargetText(timeline ?? timelineKeys(owner, peerId), owner, peerId, reference);
+    const replyTo = text === null ? { ...reference, status: 'unavailable' }
+      : { ...reference, status: 'available', preview: Array.from(text.slice(0, 480)).slice(0, 240).join('') };
+    return { ...item, replyTo };
   }
 
   async function appendTimeline(timeline, direction, messageId, inboxHead) {
@@ -237,8 +277,9 @@ function openTransaction(connection, profileId) {
       transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null });
     }
     const deliveryStatus = projectOutgoingDelivery(transfers, nowMs);
-    return includeText ? { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
-      deliveryStatus } : { messageId, deliveryStatus };
+    return includeText ? projectReply(timeline, owner, peerId, {
+      messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs, deliveryStatus,
+    }) : { messageId, deliveryStatus };
   }
 
   async function readInboxProgress(history) {
@@ -335,7 +376,7 @@ function openTransaction(connection, profileId) {
         };
       });
     },
-    saveIncoming(address, { messageId, text, digest, receipt }) {
+    saveIncoming(address, { messageId, text, digest, receipt, replyTo }) {
       const key = 'in.' + addressKey(address);
       const logical = logicalMessageKey(address, messageId);
       const reverse = reverseAddressKey(address);
@@ -345,12 +386,14 @@ function openTransaction(connection, profileId) {
         throw new Error('Invalid DM message text');
       }
       const content = blob(Buffer.from(JSON.stringify(text)), maxTextBytes);
+      const reply = encodeStoredReplyReference(replyTo, messageId);
       const record = Buffer.concat([Buffer.from(identifier(messageId), 'hex'),
         Buffer.from(identifier(digest), 'hex'), blob(receipt, maxEnvelopeBytes)]);
       return run(async () => {
         if (await connection.get('out.' + reverse) !== null) throw new Error('DM incoming envelope reserved for a receipt');
         const existing = await read(logical, maxTextBytes);
         const deleted = await read(history.deleted + messageId, 32, 32);
+        await retainReplyReference(address, messageId, reply, existing !== null || deleted !== null);
         if (deleted !== null) {
           if (existing !== null || !deleted.equals(contentDigest(content))) throw new Error('Conflicting DM logical message');
         } else if (existing !== null) {
@@ -426,7 +469,8 @@ function openTransaction(connection, profileId) {
           if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
           const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
           if (content === null) throw new Error('Missing incoming DM timeline reference');
-          items.push(await projectBookmark(timeline.incoming, messageId, { messageId, text: historyText(content), sequence }));
+          const item = await projectBookmark(timeline.incoming, messageId, { messageId, text: historyText(content), sequence });
+          items.push(await projectReply(timeline, owner, peerId, item));
         }
         const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
           : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
@@ -483,16 +527,26 @@ function openTransaction(connection, profileId) {
         ensurePermission();
       });
     },
-    saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs }) {
+    hasOutgoingReplyTarget(address, messageId, replyTo) {
+      const owner = address.senderProfileId;
+      const peerId = address.recipientProfileId;
+      const timeline = timelineKeys(owner, peerId);
+      identifier(messageId);
+      const reference = decodeStoredReplyReference(encodeStoredReplyReference(replyTo, messageId), messageId, true);
+      return run(async () => await replyTargetText(timeline, owner, peerId, reference) !== null);
+    },
+    saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo }) {
       const owner = address.senderProfileId;
       const peerId = address.recipientProfileId;
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
       const packet = addressKey(address);
+      const reply = encodeStoredReplyReference(replyTo, messageId);
       return run(async () => {
         if (await read('out.' + packet, maxEnvelopeBytes) === null) throw new Error('Missing outgoing DM history packet');
         const raw = await read(key, maxOutgoingHistoryRecordBytes);
         const deleted = await read(timeline.outgoingDeleted + messageId, 32, 32);
+        await retainReplyReference(address, messageId, reply, raw !== null || deleted !== null);
         if (deleted !== null) {
           if (raw !== null || !deleted.equals(outgoingTextDigest(text))) throw new Error('Conflicting outgoing DM history');
           return;
@@ -541,7 +595,7 @@ function openTransaction(connection, profileId) {
               if (receivedAtMs > maxDateMs) throw new Error('Invalid DM history date');
               if (receivedAtMs > 0) item.receivedAtMs = receivedAtMs;
             }
-            items.push(await projectBookmark(history, messageId, item));
+            items.push(await projectReply(null, owner, peerId, await projectBookmark(history, messageId, item)));
           }
           if (recent.length > limit) {
             page.nextCursor = { phase: 'recent', before: recent[limit - 1][0] };
@@ -555,7 +609,8 @@ function openTransaction(connection, profileId) {
           if (await read(history.deleted + messageId, 32, 32)) continue;
           const order = await read(history.order + messageId, 8, 8);
           if (order === null) {
-            items.push(await projectBookmark(history, messageId, { messageId, text: historyText(content), sequence: null }));
+            const item = await projectBookmark(history, messageId, { messageId, text: historyText(content), sequence: null });
+            items.push(await projectReply(null, owner, peerId, item));
           } else {
             const sequence = sequenceNumber(order.readBigUInt64BE());
             const indexed = await read(history.recent + sequenceSuffix(sequence), 32, 32);
@@ -782,6 +837,7 @@ function openTransaction(connection, profileId) {
     delete operations.saveOutgoingHistory;
     delete operations.removeOutgoingHistory;
     delete operations.clearConversationHistory;
+    delete operations.hasOutgoingReplyTarget;
   }
   const api = Object.fromEntries(Object.entries(operations).map(([name, operation]) => [name, (...args) => {
     if (!accepting) return Promise.reject(new Error('DM transaction is closed'));

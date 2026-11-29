@@ -1406,10 +1406,13 @@ async function run() {
   await click(peerId);
   const firstMessage = history('c', 'Incoming message with send available');
   const privateGif = 'https://media.example.invalid/private.gif';
-  const formattedIncoming = history('8', ['**Private bold** and \`literal code\`', privateGif, '<img alt="raw input">'].join(String.fromCharCode(10))).items[0];
+  const formattedIncoming = { ...history('8', ['**Private bold** and \`literal code\`', privateGif, '<img alt="raw input">'].join(String.fromCharCode(10))).items[0],
+    replyTo:{ messageId:'6'.repeat(64), direction:'outgoing', status:'unavailable', preview:'Removed text must remain private' } };
   const confirmedOutgoing = { messageId: firstMessage.items[0].messageId, text: 'Previously delivered text', direction:'outgoing',
     deliveryStatus:'device-delivered', sequence:null, sentAtMs: Date.now() - 5000 };
-  const pendingOutgoing = { ...confirmedOutgoing, messageId: oldPendingId, text: 'Waiting for a device', deliveryStatus:'queued' };
+  const pendingOutgoing = { ...confirmedOutgoing, messageId: oldPendingId, text: 'Waiting for a device', deliveryStatus:'queued',
+    replyTo:{ messageId:firstMessage.items[0].messageId, direction:'incoming', status:'available',
+      preview:'Incoming message ||hidden quote||' } };
   (await request(opens, sendOpen, [peerId, null])).resolve({
     ...firstMessage, items: [pendingOutgoing, confirmedOutgoing, ...firstMessage.items, formattedIncoming], peerId,
     draft:c2Original, draftToken:c2DraftToken, sendToken:c2SendToken, deliveryToken,
@@ -1423,6 +1426,15 @@ async function run() {
     formattedRow.querySelector('a')?.rel.includes('noreferrer') &&
     !formattedRow.querySelector('img,video') && formattedRow.textContent.includes('<img alt="raw input">'),
     'Personal history did not reuse formatting safely or tried to load remote media');
+  const jumpToQuote = messages().querySelector('button[aria-label="К исходному сообщению"]');
+  check(jumpToQuote && !jumpToQuote.textContent.includes('hidden quote') &&
+    formattedRow.textContent.includes('Исходное сообщение уже недоступно.') &&
+    !formattedRow.textContent.includes('Removed text must remain private'),
+    'The private quote exposed hidden text or enabled a missing target');
+  jumpToQuote.click();
+  check(document.activeElement.textContent.includes(firstMessage.items[0].text) &&
+    !document.activeElement.classList.contains('friends-outgoing-message'),
+    'Reply navigation followed a colliding message from the wrong direction');
   const deliveredButton = messages().querySelector('[aria-label="Доставлено"]');
   check(deliveredButton && messages().textContent.includes(firstMessage.items[0].text) &&
     messages().querySelectorAll('.friends-outgoing-message').length === 2 &&

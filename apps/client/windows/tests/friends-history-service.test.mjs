@@ -861,6 +861,27 @@ test('explicit outgoing removal and mixed clear preserve the legacy incoming req
   assert.equal(outgoingRemove.mock.callCount(), 1);
 });
 
+test('confirmed history returns the scoped reply preview and omits storage-only fields', async t => {
+  const original = id('8');
+  const reply = { messageId: original, direction: 'outgoing', status: 'available', preview: 'Verified quote' };
+  const incoming = { messageId: id('9'), text: 'Reply text', sequence: null };
+  const missing = { ...incoming, messageId: id('7') };
+  const readConversationTimeline = t.mock.fn(async () => ({ items: [
+    { ...incoming, replyTo: { ...reply, privateKey: 'storage only' } },
+    { ...missing, replyTo: { ...reply, status: 'unavailable', preview: 'Deleted original' } },
+  ], nextCursor: null }));
+  const setup = conversationFixture(t, undefined, undefined, { readConversationTimeline });
+  const peer = setup.peer();
+  await setup.setFriend(peer, 40);
+  const history = await setup.start().conversation({ peerId: peer.id });
+  assert.equal(history.status, 'ready');
+  assert.deepEqual(history.items, [
+    { ...incoming, replyTo: reply },
+    { ...missing, replyTo: { messageId: original, direction: 'outgoing', status: 'unavailable' } },
+  ]);
+  assert.equal(readConversationTimeline.mock.callCount(), 1);
+});
+
 test('delivery status reads are bounded and scoped without rotating the conversation credentials', async t => {
   const existing = id('9');
   const delay = Promise.withResolvers();

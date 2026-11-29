@@ -5,6 +5,10 @@ interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?:
 interface PublicFriendsIdentity { profileId: string; }
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
+type FriendsReplyPreview = {
+  messageId: string;
+  direction: 'incoming' | 'outgoing';
+} & ({ status: 'available'; preview: string } | { status: 'unavailable' });
 type FriendsOutgoingMessage = {
   messageId: string;
   text: string;
@@ -12,10 +16,12 @@ type FriendsOutgoingMessage = {
   direction: 'outgoing';
   sentAtMs: number;
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
+  replyTo?: FriendsReplyPreview;
 };
 type FriendsHistoryPage = {
   status: 'ready';
-  items: ({ messageId: string; text: string; sequence: number | null; bookmarked?: true; direction?: never }
+  items: ({ messageId: string; text: string; sequence: number | null; bookmarked?: true; direction?: never;
+    replyTo?: FriendsReplyPreview }
     | FriendsOutgoingMessage)[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { Icon } from './Controls';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
@@ -63,8 +64,20 @@ type Removal = {
 };
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
 
-function historyKey(item: HistoryView['items'][number]) {
-  return `${item.direction ?? 'incoming'}:${item.messageId}`;
+function historyKey({ messageId, direction = 'incoming' }: { messageId: string; direction?: 'incoming' | 'outgoing' }) {
+  return `${direction}:${messageId}`;
+}
+
+function FriendsReplyQuote({ reply, targetId }: { reply: FriendsReplyPreview; targetId?: string }) {
+  const text = reply.status === 'available'
+    ? messagePreview(reply.preview, t('Спойлер')) : t('Исходное сообщение уже недоступно.');
+  const content = <><Icon name="reply" size={13}/><span className="chat-reply-text" dir="auto">{text}</span></>;
+  return targetId ? <button type="button" className="member-reply chat-reply-quote" aria-label={t('К исходному сообщению')}
+    onClick={() => {
+      const target = document.getElementById(targetId);
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: 'nearest' });
+    }}>{content}</button> : <div className="chat-reply-quote">{content}</div>;
 }
 
 function listView(status: Page['status']): ListView {
@@ -137,6 +150,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const deliveryInFlight = useRef(false);
   const mounted = useRef(false);
   const id = useId();
+  const timelineKeys = view?.kind === 'conversation' ? new Set(view.items.map(historyKey)) : undefined;
   const screen = view?.kind;
   const editingAlias = aliasEditor !== null;
   const searchOpen = searchDialog !== null;
@@ -805,7 +819,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <p className="friends-conversations-peer" dir="ltr">{view.peerId}</p>
           {view.items.length > 0 && <ol className="friends-conversations-messages">
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
-              if (item.direction === 'outgoing') return <li key={historyKey(item)} className="friends-outgoing-message">
+              const key = historyKey(item);
+              const rowId = `${id}-${key}`;
+              const reference = item.replyTo;
+              const referenceKey = reference && historyKey(reference);
+              const targetId = reference?.status === 'available' && referenceKey !== key &&
+                referenceKey && timelineKeys?.has(referenceKey) ? `${id}-${referenceKey}` : undefined;
+              const quote = reference && <FriendsReplyQuote reply={reference} targetId={targetId}/>;
+              if (item.direction === 'outgoing') return <li key={key} id={rowId} tabIndex={-1} className="friends-outgoing-message">
+                {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
                 <div className="friends-outgoing-actions">
                   <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
@@ -821,8 +843,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 </div>
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
-              return <li key={historyKey(item)} dir="auto">
+              return <li key={key} id={rowId} tabIndex={-1} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
+                {quote}
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>
                 {setBookmark && view.status === 'ready' && <button type="button"
                   className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}

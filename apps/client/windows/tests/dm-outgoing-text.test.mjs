@@ -12,7 +12,7 @@ const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStaged
 const { DMTransactionalState } = storage;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
-const { acceptDMReceipt, encodeDMReceipt } = dmDelivery;
+const { acceptDMReceipt, acceptDiscoveredDMEnvelope, copyDMAddress, encodeDMReceipt, encodeDMText } = dmDelivery;
 const id = digit => digit.repeat(64);
 const peerRoot = Buffer.alloc(32, 7).toString('base64url');
 const address = { senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: friendsProfileIdForRoot(peerRoot),
@@ -68,12 +68,14 @@ async function fixture(t, { mayEncrypt, history = false, onRemove } = {}) {
   let accepted = true;
   let attempts = 0;
   let plaintext;
+  let packetContent;
   const bound = raw.delivery(tx => ({
     async encryptMessage(selected, payload, options) {
       plaintext = payload;
       assert.notEqual(selected, address);
       assert.deepEqual({ ...selected, envelopeId: address.envelopeId }, address);
-      assert.equal(JSON.parse(payload.toString()).text, 'synthetic outgoing text');
+      packetContent = JSON.parse(payload.toString());
+      assert.equal(packetContent.text, 'synthetic outgoing text');
       assert.deepEqual(options, { requireWhisper: true });
       attempts++;
       await tx.putState('test-ratchet', 'current', Buffer.of(attempts));
@@ -98,6 +100,7 @@ async function fixture(t, { mayEncrypt, history = false, onRemove } = {}) {
     deny() { accepted = false; },
     attempts: () => attempts,
     wiped: () => plaintext?.every(byte => byte === 0),
+    packetContent: () => packetContent,
     async block() {
       const { decision, nextState } = applyFriendshipEvent({
         localProfileId: address.senderProfileId, peerProfileId: address.recipientProfileId, previous: pair,
@@ -163,6 +166,88 @@ function incoming(envelopeId) {
   return { senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
     recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId, envelopeId };
 }
+
+test('reply send uses explicit v2 opt-in, exact pair-local direction and no preview text on the wire', async t => {
+  const f = await fixture(t, { history: true });
+  const targetId = id('8');
+  const targetAddress = incoming(id('9'));
+  const target = { messageId: targetId, author: 'recipient' };
+  const legacy = { version: 1, kind: 'text', ...copyDMAddress(address), messageId, text: f.options.text };
+  assert.deepEqual(encodeDMText(address, messageId, f.options.text), Buffer.from(JSON.stringify(legacy)));
+  assert.deepEqual(await f.stage({ replyTo: target }), { status: 'unavailable' });
+  // A matching message ID in a different pair cannot supply a reply preview.
+  await f.raw.transaction(tx => tx.saveIncoming({ ...targetAddress, senderProfileId: id('7') }, {
+    messageId: targetId, text: 'Foreign preview', digest: id('1'), receipt: Buffer.of(1),
+  }));
+  assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'unavailable' });
+  assert.equal(f.attempts(), 0);
+  assert.deepEqual(await list(f.raw), { items: [], nextCursor: null });
+  const quoteText = '😀'.repeat(250) + 'private ending';
+  await f.raw.transaction(tx => tx.saveIncoming(targetAddress, { messageId: targetId, text: quoteText,
+    digest: id('1'), receipt: Buffer.of(1) }));
+  await assert.rejects(f.stage({ replyTo: { messageId, author: 'sender' }, allowReplyV2: true }), /Invalid DM reply reference/);
+  assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'staged' });
+  assert.deepEqual(f.packetContent(), { ...legacy, version: 2, replyTo: target });
+  assert.equal(JSON.stringify(f.packetContent()).includes('private ending'), false);
+  assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'already-staged' });
+  assert.deepEqual(await f.stage(), { status: 'unavailable' });
+  const options = { ...historyScope, messageId, nowMs: now };
+  const read = () => f.raw.transaction(tx => tx.readOutgoingHistory(options));
+  assert.deepEqual((await read()).replyTo, { messageId: targetId, direction: 'incoming', status: 'available', preview: '😀'.repeat(240) });
+  assert.equal(await f.raw.transaction(tx => tx.removeIncomingHistory({ ...historyScope, messageId: targetId })), true);
+  assert.deepEqual((await read()).replyTo, { messageId: targetId, direction: 'incoming', status: 'unavailable' });
+  assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'already-staged' });
+  assert.equal(f.attempts(), 1);
+});
+
+test('an authenticated v2 reply commits once, binds its author role and rejects modified logical replays', async t => {
+  const f = await fixture(t, { history: true });
+  await f.stage();
+  const replyId = id('5');
+  const quotes = { messageId, author: 'recipient' };
+  const replyAddress = incoming(id('3'));
+  const replyBody = 'Reply back to the locally authored message.';
+  let plaintext = encodeDMText(replyAddress, replyId, replyBody, quotes);
+  const receipt = Buffer.of(1);
+  let forged = true;
+  const bound = f.raw.delivery(tx => ({
+    async decryptMessage() {
+      await tx.putState('test-ratchet', 'receive', Buffer.of(1));
+      return plaintext;
+    },
+    encryptReceipt() { assert.equal(forged, false); return receipt; },
+  }));
+  const receive = (address, bytes = Buffer.of(8)) => acceptDiscoveredDMEnvelope({ storage: bound, address, ciphertext: bytes });
+  const canonical = plaintext;
+  for (const mutation of [value => { value.version = 1; }, value => { value.replyTo.preview = 'forged'; },
+    value => { value.replyTo.author = 'other'; }, value => { value.recipientProfileId = id('6'); }]) {
+    const packet = JSON.parse(canonical.toString());
+    mutation(packet);
+    plaintext = Buffer.from(JSON.stringify(packet));
+    await assert.rejects(receive(replyAddress), /Invalid DM reply reference|DM text address or format mismatch/);
+    assert.equal(await f.raw.transaction(tx => tx.getState('test-ratchet', 'receive')), null);
+    assert.equal(await f.raw.transaction(tx => tx.getIncoming(replyAddress)), null);
+  }
+  plaintext = canonical;
+  forged = false;
+  const accepted = { kind: 'text', duplicate: false, receipt };
+  assert.deepEqual(await receive(replyAddress), accepted);
+  const second = incoming(id('4'));
+  plaintext = encodeDMText(second, replyId, replyBody, { messageId: id('1'), author: 'sender' });
+  await assert.rejects(receive(second), /Conflicting DM logical reply/);
+  assert.equal(await f.raw.transaction(tx => tx.getIncoming(second)), null);
+  plaintext = encodeDMText(second, replyId, replyBody, quotes);
+  assert.deepEqual(await receive(second), accepted);
+  const options = { ...historyScope, nowMs: now };
+  const item = { messageId: replyId, text: replyBody, sequence: 1, replyTo: { messageId, direction: 'outgoing',
+    status: 'available', preview: f.options.text } };
+  assert.deepEqual((await f.raw.transaction(tx => tx.readConversationTimeline(options))).items[0], item);
+  await f.raw.transaction(tx => tx.removeOutgoingHistory({ ...historyScope, messageId }));
+  const reopened = await f.reopen();
+  assert.deepEqual((await reopened.transaction(tx => tx.readConversationTimeline(options))).items, [
+    { ...item, replyTo: { messageId, direction: 'outgoing', status: 'unavailable' } },
+  ]);
+});
 
 test('local outgoing removal preserves the matching incoming ID, queued packet and late authenticated receipt', async t => {
   const f = await fixture(t, { history: true });

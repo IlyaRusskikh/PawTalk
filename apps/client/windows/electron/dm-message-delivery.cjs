@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 
 const maxPlaintextBytes = 64 * 1024;
 const maxCiphertextBytes = 256 * 1024;
@@ -24,11 +25,13 @@ function checkBytes(value, max = maxCiphertextBytes) {
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const encode = payload => checkBytes(Buffer.from(JSON.stringify(payload)), maxPlaintextBytes);
 
-function encodeDMText(address, messageId, text) {
+function encodeDMText(address, messageId, text, replyTo) {
   if (typeof text !== 'string' || text.length === 0 || Buffer.byteLength(text) > maxPlaintextBytes) {
     throw new Error('Invalid DM text');
   }
-  return encode({ version: 1, kind: 'text', ...copyAddress(address), messageId: requireId(messageId), text });
+  const reply = replyTo === undefined ? undefined : readDMReplyReference(replyTo, messageId);
+  const content = { version: reply ? 2 : 1, kind: 'text', ...copyAddress(address), messageId: requireId(messageId), text };
+  return encode(reply ? { ...content, replyTo: reply } : content);
 }
 
 function encodeDMReceipt(address, digestOfMessage) {
@@ -37,9 +40,10 @@ function encodeDMReceipt(address, digestOfMessage) {
 
 function decodeDMText(address, plaintext) {
   const bytes = checkBytes(plaintext, maxPlaintextBytes);
-  const { messageId, text } = JSON.parse(bytes.toString('utf8'));
-  if (!bytes.equals(encodeDMText(address, messageId, text))) throw new Error('DM text address or format mismatch');
-  return { messageId, text };
+  const { version, messageId, text, replyTo } = JSON.parse(bytes.toString('utf8'));
+  const reply = version === 2 ? readDMReplyReference(replyTo, messageId) : undefined;
+  if (!bytes.equals(encodeDMText(address, messageId, text, reply))) throw new Error('DM text address or format mismatch');
+  return reply ? { messageId, text, replyTo: reply } : { messageId, text };
 }
 
 async function saveDMText(tx, target, plaintext, digestOfMessage) {

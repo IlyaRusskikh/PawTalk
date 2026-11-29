@@ -177,6 +177,17 @@ function projectPage(page, includeReceivedAt = false, includeOutgoing = false) {
       throw new Error('Invalid Friends history item');
     }
     const projection = { messageId, text, sequence };
+    if (includeOutgoing && item.replyTo !== undefined) {
+      const reply = item.replyTo;
+      if (!reply || typeof reply.messageId !== 'string' || !profilePattern.test(reply.messageId) ||
+          !['incoming', 'outgoing'].includes(reply.direction) ||
+          !['available', 'unavailable'].includes(reply.status) ||
+          (reply.status === 'available' && (typeof reply.preview !== 'string' || Buffer.byteLength(reply.preview) > 1024))) {
+        throw new Error('Invalid Friends reply preview');
+      }
+      projection.replyTo = { messageId: reply.messageId, direction: reply.direction, status: reply.status,
+        ...(reply.status === 'available' && { preview: reply.preview }) };
+    }
     if (includeOutgoing && item.direction === 'outgoing') {
       const { sentAtMs, deliveryStatus } = item;
       if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
