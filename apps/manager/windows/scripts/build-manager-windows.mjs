@@ -31,7 +31,7 @@ if(nativeGo){
  const commands=['go build -trimpath -o /out/pawtalkctl.exe .'];
  if(!tuiOnly)commands.push(`go build ${trayArgs.join(' ')} /out/pawtalk-server-tray.exe .`);
  commands.push('cp /usr/local/go/LICENSE /out/GO-LICENSE','cp /go/pkg/mod/golang.org/x/sys@v0.49.0/LICENSE /out/X-SYS-LICENSE');
- run('docker',['run','--rm','--mount',`type=bind,source=${path.join(root,'apps/manager/windows/service')},target=/src,readonly`,'--mount',`type=bind,source=${stage},target=/out`,'--mount','type=volume,source=pawtalk-go-mod,target=/go/pkg/mod','--mount','type=volume,source=pawtalk-go-build,target=/root/.cache/go-build','-w','/src','-e','GOOS=windows','-e','GOARCH=amd64','-e','CGO_ENABLED=0','golang:1.27.3-alpine','sh','-c',commands.join(' && ')]);
+ run('docker',['run','--rm','--mount',`type=bind,source=${path.join(root,'apps/manager/windows/service')},target=/src,readonly`,'--mount',`type=bind,source=${stage},target=/out`,'--mount','type=volume,source=pawtalk-go-mod,target=/go/pkg/mod','--mount','type=volume,source=pawtalk-go-build,target=/root/.cache/go-build','-w','/src','-e','GOOS=windows','-e','GOARCH=amd64','-e','CGO_ENABLED=0','golang:1.27.4-alpine','sh','-c',commands.join(' && ')]);
 }
 await cp(path.join(root,'apps/client/windows/assets/server.ico'),path.join(stage,'server.ico'));
 const pythonVersion='3.14.10';

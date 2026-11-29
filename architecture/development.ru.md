@@ -2,7 +2,7 @@
 
 [English](development.en.md) · [Индекс](README.ru.md)
 
-Работающий код из `main` **не доказывает** доступность функции в опубликованном теге. Перед изменениями прочитайте [AGENTS.md](../AGENTS.md) и [правила агентов](../agents/README.md). Работайте в отдельной ветке, без прямого push в `main`. Для сборки Desktop нужны **Windows x64**, Node.js 24.22.1+, Go 1.27.3+ и Visual Studio Build Tools с C++/Windows SDK. `PAWTALK_GO` может указывать на исполняемый Go.
+Работающий код из `main` **не доказывает** доступность функции в опубликованном теге. Перед изменениями прочитайте [AGENTS.md](../AGENTS.md) и [правила агентов](../agents/README.md). Работайте в отдельной ветке, без прямого push в `main`. Для сборки Desktop нужны **Windows x64**, Node.js 24.22.1+, Go 1.27.4+ и Visual Studio Build Tools с C++/Windows SDK. `PAWTALK_GO` может указывать на исполняемый Go.
 
 ~~~powershell
 npm ci

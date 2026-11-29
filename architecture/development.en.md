@@ -2,7 +2,7 @@
 
 [Русский](development.ru.md) · [Index](README.md)
 
-Development from `main` is **not** proof of availability in a tagged release. Read [AGENTS.md](../AGENTS.md) and the specific [agent rules](../agents/README.md) before editing. Work in a separate branch; no direct pushes to `main`. Building a desktop app requires **Windows x64**, Node.js 24.22.1+, Go 1.27.3+, and Visual Studio Build Tools with C++/Windows SDK. `PAWTALK_GO` can point to a Go executable.
+Development from `main` is **not** proof of availability in a tagged release. Read [AGENTS.md](../AGENTS.md) and the specific [agent rules](../agents/README.md) before editing. Work in a separate branch; no direct pushes to `main`. Building a desktop app requires **Windows x64**, Node.js 24.22.1+, Go 1.27.4+, and Visual Studio Build Tools with C++/Windows SDK. `PAWTALK_GO` can point to a Go executable.
 
 ~~~powershell
 npm ci

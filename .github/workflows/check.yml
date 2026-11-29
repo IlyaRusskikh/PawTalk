@@ -64,7 +64,7 @@ jobs:
       - uses: actions/setup-go@v6
         if: steps.scope.outputs.server == 'true'
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
       - run: go test -race ./... && go vet ./...
         if: steps.scope.outputs.server == 'true'
@@ -140,7 +140,7 @@ jobs:
       - uses: actions/setup-go@v6
         if: steps.scope.outputs.host == 'true'
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
       - name: Prepare LiveKit for Windows Server
         if: steps.scope.outputs.host == 'true'
@@ -180,7 +180,7 @@ jobs:
       - uses: actions/setup-go@v6
         if: steps.scope.outputs.host == 'true'
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
       - run: npm ci
         if: steps.scope.outputs.host == 'true'
@@ -290,7 +290,7 @@ jobs:
           python-version: '3.13'
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
       - run: npm ci
       - name: Cache Electron binary
