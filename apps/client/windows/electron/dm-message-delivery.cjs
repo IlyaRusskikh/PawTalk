@@ -67,6 +67,13 @@ function reverseAddress(target) {
   };
 }
 
+async function rejectInteractiveReservation(tx, target) {
+  const marker = await tx.getIncomingInteractive?.(target);
+  if (marker == null) return;
+  marker.fill(0);
+  throw new Error('DM envelope reserved for an interactive event');
+}
+
 // The trusted main process supplies an address derived from its own receiving
 // device and the verified sender/session. All ratchet and prekey callbacks
 // participate in storage.transaction. Its promise resolves after durable commit.
@@ -79,6 +86,7 @@ async function receiveDMText({ address, ciphertext, storage, relay }) {
   const packet = Buffer.from(checkBytes(ciphertext));
   const digestOfMessage = digest(packet);
   const { duplicate, receipt } = await storage.transaction(async tx => {
+    await rejectInteractiveReservation(tx, target);
     const previous = await tx.getIncoming(target);
     if (previous !== null) {
       if (previous.digest !== digestOfMessage) throw new Error('DM envelope ciphertext conflict');
@@ -86,7 +94,11 @@ async function receiveDMText({ address, ciphertext, storage, relay }) {
     }
 
     const plaintext = await tx.decryptMessage(target, packet);
-    return { duplicate: false, receipt: await saveDMText(tx, target, plaintext, digestOfMessage) };
+    try {
+      return { duplicate: false, receipt: await saveDMText(tx, target, plaintext, digestOfMessage) };
+    } finally {
+      if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
+    }
   });
 
   // A lost receipt submission leaves this copy available for an exact retry.
@@ -101,6 +113,7 @@ async function receiveDMText({ address, ciphertext, storage, relay }) {
 async function retryDMReceipt({ address, storage, relay }) {
   const target = copyAddress(address);
   const receipt = await storage.transaction(async tx => {
+    await rejectInteractiveReservation(tx, target);
     const saved = await tx.getIncoming(target);
     if (saved === null) throw new Error('DM receipt has no matching inbox envelope');
     return Buffer.from(checkBytes(saved.receipt));
@@ -115,6 +128,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
   const receipt = Buffer.from(checkBytes(ciphertext));
   const receiptDigest = digest(receipt);
   return storage.transaction(async tx => {
+    await rejectInteractiveReservation(tx, reverseAddress(target));
     const pending = await tx.getOutgoing(target);
     if (pending === null) throw new Error('DM receipt has no matching outbox envelope');
     if (pending.receiptDigest !== null) {
@@ -123,15 +137,19 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
     }
 
     const plaintext = await tx.decryptReceipt(target, receipt);
-    await saveDMReceipt(tx, target, plaintext, receiptDigest, pending);
-    return { duplicate: false };
+    try {
+      await saveDMReceipt(tx, target, plaintext, receiptDigest, pending);
+      return { duplicate: false };
+    } finally {
+      if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
+    }
   });
 }
 
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, signal,
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, signal,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
   const original = reverseAddress(target);
@@ -141,16 +159,26 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     requireCurrent();
     const previous = await tx.getIncoming(target);
     const pending = await tx.getOutgoing(original);
-    const file = await tx.getIncomingFile?.(target) ?? null;
-    if (file !== null) {
-      try {
+    let file;
+    let interactiveRecord;
+    try {
+      file = await tx.getIncomingFile?.(target) ?? null;
+      interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
+      if (interactiveRecord !== null) {
+        if (previous || pending || file || !interactive) throw new Error('Conflicting or unavailable incoming DM interactive envelope');
+        const result = await interactive.retry(tx, target, interactiveRecord, packetDigest);
+        requireCurrent();
+        return { ...result, kind: 'friends-interactive' };
+      }
+      if (file !== null) {
         if (previous || pending || !attachment) throw new Error('Conflicting incoming DM file envelope');
         const result = attachment.retry(target, file, packetDigest);
         requireCurrent();
         return result;
-      } finally {
-        file.fill(0);
       }
+    } finally {
+      file?.fill(0);
+      interactiveRecord?.fill(0);
     }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
@@ -163,9 +191,10 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       return { kind: 'receipt', duplicate: true };
     }
     requireCurrent();
-    const plaintext = checkBytes(await tx.decryptMessage(target, packet), maxPlaintextBytes);
+    const plaintext = await tx.decryptMessage(target, packet);
     try {
       requireCurrent();
+      checkBytes(plaintext, maxPlaintextBytes);
       const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
       if (kind === 'text' && pending === null) {
         const receipt = await saveDMText(tx, target, plaintext, packetDigest);
@@ -182,9 +211,14 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
         requireCurrent();
         return result;
       }
+      if (kind === 'friends-interactive' && pending === null && interactive) {
+        const result = await interactive.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return { ...result, kind };
+      }
       throw new Error('DM envelope has no matching message or outgoing receipt');
     } finally {
-      plaintext.fill(0);
+      if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
     }
   });
 }

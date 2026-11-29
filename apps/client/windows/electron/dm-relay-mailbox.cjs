@@ -436,7 +436,7 @@ async function writeAttachmentBytes(request, { source, ciphertextBytes }, transf
 
 // Trusted main-process callers choose the verified route, exact local device
 // and roster. The credential is private to this socket and lives in memory.
-async function openRelayMailbox({ origin, expected, signChallenge, signal, openTLS = openAutomaticRelayTLS }) {
+async function openRelayMailbox({ origin, expected, signChallenge, signal, openTLS = openAutomaticRelayTLS, withHandshakeSend }) {
   const selected = Object.freeze({ ...expected });
   let target;
   try {
@@ -444,7 +444,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (typeof origin !== 'string' || target.protocol !== 'https:' || target.username || target.password || target.pathname !== '/'
       || target.search || target.hash || !hex(selected.fingerprint) || !claimFields.every(field => hex(selected[field]))
       || !Number.isInteger(selected.scopes) || selected.scopes < 1 || selected.scopes > 15
-      || typeof signChallenge !== 'function' || typeof openTLS !== 'function') throw mailboxError('INVALID');
+      || typeof signChallenge !== 'function' || typeof openTLS !== 'function' ||
+      (withHandshakeSend !== undefined && typeof withHandshakeSend !== 'function')) throw mailboxError('INVALID');
   } catch {
     throw mailboxError('INVALID');
   }
@@ -679,14 +680,20 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return current;
   }
 
+  function exchangeHandshake(payload, parse) {
+    return guardedSend(() => exchange(payload, parse, maxControlBytes, false), undefined, withHandshakeSend, () => {
+      if (lifetime.signal.aborted) throw mailboxError('CLOSED');
+    });
+  }
+
   try {
-    const challenge = await exchange({ op: 'begin', profileId: selected.profileId, deviceId: selected.deviceId,
-      rosterHead: selected.rosterHead, scopes: selected.scopes }, reply => challengeFrom(reply, selected), maxControlBytes, false);
+    const challenge = await exchangeHandshake({ op: 'begin', profileId: selected.profileId, deviceId: selected.deviceId,
+      rosterHead: selected.rosterHead, scopes: selected.scopes }, reply => challengeFrom(reply, selected));
     const proof = await signChallenge({ socket, expected: selected, challenge });
     if (!isShape(proof, ['nonce', 'signature']) || proof.nonce !== challenge.nonce || !base64url(proof.signature, 64)) {
       throw mailboxError('PROTOCOL');
     }
-    credential = await exchange({ op: 'finish', nonce: proof.nonce, signature: proof.signature }, credentialFrom, maxControlBytes, false);
+    credential = await exchangeHandshake({ op: 'finish', nonce: proof.nonce, signature: proof.signature }, credentialFrom);
     if (lifetime.signal.aborted) throw mailboxError('CLOSED');
   } catch (error) {
     close();

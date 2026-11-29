@@ -1,0 +1,157 @@
+'use strict';
+
+const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
+
+const namespace = 'friends-relay-selection';
+const maxRecordBytes = 1024;
+const runningByScope = new Map();
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+
+class SelectionRevoked extends Error {}
+
+function normalizeRoute(input) {
+  const route = readPrivateContactCardRoutes([input])?.[0];
+  return route && isId(route.generationId) ? route : null;
+}
+
+function sameRoute(left, right) {
+  return left === right || Boolean(left && right && left.relayId === right.relayId && left.generationId === right.generationId &&
+    left.origin === right.origin && left.tlsFingerprint === right.tlsFingerprint);
+}
+
+function scopeFor(localProfileId, { localDeviceId, peerProfileId } = {}) {
+  if (!isId(localDeviceId) || !isId(peerProfileId) || localProfileId === peerProfileId) throw new Error('Invalid Relay selection scope');
+  return { localProfileId, localDeviceId, peerProfileId };
+}
+
+function keyFor({ localProfileId, localDeviceId, peerProfileId }) {
+  return [localProfileId, localDeviceId, peerProfileId].join('.');
+}
+
+function encode(record) {
+  return Buffer.from(JSON.stringify({ version: 1, ...record }));
+}
+
+async function readSelection(tx, scope) {
+  const raw = await tx.getState(namespace, keyFor(scope));
+  if (raw === null) return Object.freeze({ ...scope, revision: 0, route: null });
+  let encoded;
+  try {
+    if (raw.length > maxRecordBytes) throw new Error('Invalid protected Relay selection');
+    const input = JSON.parse(raw.toString('utf8'));
+    const route = input?.route === null ? null : normalizeRoute(input?.route);
+    if ((input?.route !== null && route === null) || !Number.isSafeInteger(input?.revision) || input.revision < 1) {
+      throw new Error('Invalid protected Relay selection');
+    }
+    const record = Object.freeze({ ...scope, revision: input.revision, route });
+    encoded = encode(record);
+    if (!raw.equals(encoded)) throw new Error('Invalid protected Relay selection');
+    return record;
+  } catch {
+    throw new Error('Invalid protected Relay selection');
+  } finally {
+    raw.fill(0);
+    encoded?.fill(0);
+  }
+}
+
+function withSelectionGate(scope, operation) {
+  const key = keyFor(scope);
+  const previous = runningByScope.get(key) ?? Promise.resolve();
+  const running = previous.catch(() => {}).then(operation);
+  runningByScope.set(key, running);
+  return running.finally(() => {
+    if (runningByScope.get(key) === running) runningByScope.delete(key);
+  });
+}
+
+// This is a user preference, kept in the protected profile. Neither a signed
+// contact card nor a discovered/available Relay may create it. Main calls select
+// only for a current explicit selection independently of any card import.
+// Main supplies the protected storage capability already bound to localProfileId.
+class FriendsRelaySelections {
+  #storage;
+  #localProfileId;
+
+  constructor({ storage, localProfileId }) {
+    if (typeof storage?.transaction !== 'function' || !isId(localProfileId)) throw new Error('Invalid Relay selection store');
+    this.#storage = storage;
+    this.#localProfileId = localProfileId;
+  }
+
+  read(input) {
+    const scope = scopeFor(this.#localProfileId, input);
+    return this.#storage.transaction(tx => readSelection(tx, scope));
+  }
+
+  select(input) {
+    const route = normalizeRoute(input?.route);
+    if (!route) throw new Error('Invalid selected Relay route');
+    return this.#change(input, route);
+  }
+
+  revoke(input) {
+    return this.#change(input, null);
+  }
+
+  #change(input, route) {
+    const scope = scopeFor(this.#localProfileId, input);
+    const { expectedRevision, requireCurrent } = input;
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || typeof requireCurrent !== 'function') {
+      throw new Error('Invalid Relay selection change');
+    }
+    const requireLive = () => {
+      if (requireCurrent() !== true) throw new SelectionRevoked();
+    };
+    return withSelectionGate(scope, () => this.#storage.transaction(async tx => {
+      requireLive();
+      const current = await readSelection(tx, scope);
+      requireLive();
+      if (expectedRevision !== current.revision) return { status: 'conflict' };
+      if (current.revision !== 0 && sameRoute(current.route, route)) return { status: 'unchanged', selection: current };
+      if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Relay selection revision exhausted');
+      const selection = Object.freeze({ ...scope, revision: current.revision + 1, route });
+      const raw = encode(selection);
+      try {
+        await tx.putState(namespace, keyFor(scope), raw);
+        requireLive();
+        return { status: route === null ? 'revoked' : 'selected', selection };
+      } finally {
+        raw.fill(0);
+      }
+    })).catch(error => {
+      if (error instanceof SelectionRevoked) return { status: 'locked' };
+      throw error;
+    });
+  }
+
+  // Acquire only when the caller independently supplies the exact expected
+  // route. The lease guards local selection and does not validate admission,
+  // the TLS session, possession of device keys or current roster membership.
+  async acquire({ route: expected, requireCurrent, ...input }) {
+    const route = normalizeRoute(expected);
+    if (!route || typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+    const selection = await this.read(input);
+    if (!sameRoute(selection.route, route) || requireCurrent() !== true) return null;
+    return Object.freeze({ selection, withCurrent: work => this.withCurrent(selection, work, requireCurrent) });
+  }
+
+  withCurrent(snapshot, work, requireCurrent) {
+    const scope = scopeFor(this.#localProfileId, snapshot);
+    const route = normalizeRoute(snapshot?.route);
+    const { revision } = snapshot;
+    if (snapshot.localProfileId !== this.#localProfileId || !route || !Number.isSafeInteger(revision) || revision < 1 ||
+        typeof work !== 'function' || typeof requireCurrent !== 'function') return Promise.resolve(null);
+    return withSelectionGate(scope, async () => {
+      if (requireCurrent() !== true) return null;
+      const current = await this.#storage.transaction(tx => readSelection(tx, scope));
+      if (current.revision !== revision || !sameRoute(current.route, route) || requireCurrent() !== true) return null;
+      // Hold the selection gate, with no writer open, just through the final
+      // protected handoff. Work may open its own transaction. It must not wait
+      // for a network reply or call another selection operation on this slot.
+      return work(current);
+    });
+  }
+}
+
+module.exports = { FriendsRelaySelections };

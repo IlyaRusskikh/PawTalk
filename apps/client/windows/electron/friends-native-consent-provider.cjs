@@ -1,0 +1,133 @@
+'use strict';
+
+const { openRelayMailbox, readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
+const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
+const { DMRosterReader } = require('./dm-roster-reader.cjs');
+const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
+
+const directScopes = 4 | 8;
+
+function sameRoute(left, right) {
+  return left.relayId === right.relayId && left.generationId === right.generationId &&
+    left.origin === right.origin && left.tlsFingerprint === right.tlsFingerprint;
+}
+
+function mailboxMatches(mailbox, local, route) {
+  try {
+    return mailbox.supportsDirectConsentIssue &&
+      sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'send'), route) &&
+      sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'receive'), route);
+  } catch (error) {
+    if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
+    return false;
+  }
+}
+
+// This provider handles the Relay consent control plane. E2EE session keys
+// and authority to use an observed active route are separate concerns.
+function createFriendsNativeConsentProvider({ credentials, friendsIdentity, now = Date.now, openTLS }) {
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+  const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity });
+  const sessionPools = new WeakMap();
+
+  async function authorize({ context, binding, storage, signal, requireCurrent }) {
+    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, route } = context;
+    let observedAt = 0;
+    function readTime() {
+      const time = now();
+      if (!Number.isSafeInteger(time) || time <= 0 || time < observedAt) return null;
+      observedAt = time;
+      return time;
+    }
+    const live = () => !signal.aborted && requireCurrent() === true;
+    if (!live()) return null;
+    const identity = await friendsIdentity.get();
+    if (!live() || identity?.profileId !== localProfileId) return null;
+    const local = await devices.get(localProfileId);
+    if (!live() || local?.deviceId !== localDeviceId) return null;
+    const picks = new FriendsRelaySelections({ storage, localProfileId });
+    const picked = await picks.acquire({ localDeviceId, peerProfileId, route, requireCurrent: live });
+    if (!picked) return null;
+    const pairs = new FriendsPairStore({ storage, localProfileId });
+    const peer = await pairs.readPair(localProfileId, peerProfileId);
+    const at = readTime();
+    if (!live() || at === null || !peer || peer.pair.blocked || peer.pair.friendSinceMs !== friendSinceMs ||
+        peer.pair.revision !== pairRevision || peer.pair.changedAtMs > at) return null;
+
+    const localInput = { localProfileId, pinnedRoot: identity.profileKey, deviceId: localDeviceId };
+    const peerInput = { localProfileId, pinnedRoot: peer.peerRoot, deviceId: peerDeviceId };
+    const proofs = await Promise.all([localInput, peerInput].map(input => rosters.readStoredProof({ ...input, nowMs: at })));
+    if (proofs.some(proof => !proof) || !live()) return null;
+    const [localScope, peerScope] = [localInput, peerInput].map((input, index) => ({ ...input, proof: proofs[index] }));
+    const [localRoster, peerRoster] = await Promise.all([localScope, peerScope].map(input => rosters.readCurrentDevice({ ...input, nowMs: at })));
+    if (!localRoster || !peerRoster || localRoster.deviceKey !== local.deviceKey || !live()) return null;
+    const expiresAtMs = Math.min(localRoster.expiresAtMs, peerRoster.expiresAtMs, context.expiresAtMs);
+    function current() {
+      const time = readTime();
+      return time !== null && time < expiresAtMs && live();
+    }
+
+    function pairCurrent(latest) {
+      return latest?.peerRoot === peer.peerRoot && !latest.pair.blocked && latest.pair.revision === pairRevision &&
+        latest.pair.friendSinceMs === friendSinceMs && current();
+    }
+
+    async function withCurrent(work) {
+      if (!current()) return null;
+      return picked.withCurrent(async () => {
+        const checkedAt = readTime();
+        if (checkedAt === null || !current()) return null;
+        return rosters.useCurrentDevice({ ...localScope, nowMs: checkedAt }, left => {
+          if (left.rosterHead !== localRoster.rosterHead || !current()) return null;
+          return rosters.useCurrentDevice({ ...peerScope, nowMs: checkedAt }, async right => {
+            if (right.rosterHead !== peerRoster.rosterHead || !current()) return null;
+            const latest = await pairs.readPair(localProfileId, peerProfileId);
+            if (!pairCurrent(latest)) return null;
+            return work();
+          });
+        });
+      });
+    }
+
+    if (!current()) return null;
+    let pool = sessionPools.get(signal);
+    if (!pool) {
+      pool = new Map();
+      sessionPools.set(signal, pool);
+    }
+    const key = JSON.stringify([route.origin, route.tlsFingerprint, route.relayId, route.generationId,
+      localProfileId, localDeviceId, localRoster.rosterHead]);
+    let mailbox = pool.get(key);
+    if (mailbox && !mailboxMatches(mailbox, local, route)) {
+      mailbox.close();
+      pool.delete(key);
+      mailbox = undefined;
+    }
+    if (!mailbox) {
+      mailbox = await openRelayMailbox({ origin: route.origin, signal, ...(openTLS && { openTLS }),
+        withHandshakeSend: start => withCurrent(() => storage.transaction(async tx => {
+          if (pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId))) start();
+        })),
+        expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId, generationId: route.generationId,
+          profileId: localProfileId, deviceId: localDeviceId, rosterHead: localRoster.rosterHead, scopes: directScopes },
+        async signChallenge(challenge) {
+          const proof = await devices.signRelayChallenge({ ...challenge, clock: now, withCurrent });
+          if (!proof || !current()) throw new Error('Friends Relay authority expired before challenge');
+          return proof;
+        },
+      });
+      if (!current() || !mailboxMatches(mailbox, local, route)) {
+        mailbox.close();
+        return null;
+      }
+      pool.set(key, mailbox);
+    }
+    return current() ? Object.freeze({ mailbox, binding, expiresAtMs, requireCurrent: current, withCurrent }) : null;
+  }
+
+  return Object.freeze({ authorize });
+}
+
+module.exports = { createFriendsNativeConsentProvider };

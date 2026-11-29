@@ -84,16 +84,17 @@ class FriendsDeviceIdentity {
     });
   }
 
-  async signRelayChallenge({ socket, expected, challenge, maxChallengeMs, maxClockSkewMs, clock }) {
+  async signRelayChallenge({ socket, expected, challenge, maxChallengeMs, maxClockSkewMs, clock, withCurrent }) {
     // Snapshot the caller's authorization and received wire facts across the
     // protected storage read. The transcript signer checks both snapshots.
     const selected = { ...expected };
     const received = { ...challenge };
     return this.#use(selected.profileId, (_slot, key) => {
       if (key === null) throw failure('FRIENDS_DEVICE_REQUIRED', 'Friends device key is missing');
-      return signRelayDeviceChallenge({
+      const signCurrent = () => signRelayDeviceChallenge({
         socket, expected: selected, challenge: received, deviceKey: key, maxChallengeMs, maxClockSkewMs, clock,
       });
+      return withCurrent ? withCurrent(signCurrent) : signCurrent();
     });
   }
 

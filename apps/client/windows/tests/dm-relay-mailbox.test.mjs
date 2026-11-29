@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import https from 'node:https';
@@ -12,6 +12,8 @@ import test from 'node:test';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
+import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../shared/friends-device-roster.mjs';
+import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
@@ -38,6 +40,11 @@ const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
+const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
+const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
+const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 
 const hexId = digit => digit.repeat(64);
 const bytes = Buffer.from([0, 0x80, 0xff, 0x0a]);
@@ -76,7 +83,7 @@ function fixtureCertificate() {
 }
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
-  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader) {
+  friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader, verifyFinish) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -127,7 +134,8 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           break;
         case 'finish':
           assert.equal(request.headers.authorization, undefined);
-          assert.deepEqual(input, { op: 'finish', nonce, signature });
+          if (verifyFinish) verifyFinish(input, request.socket, challenge);
+          else assert.deepEqual(input, { op: 'finish', nonce, signature });
           reply(response, 200, { credential: token }, {
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
@@ -217,6 +225,19 @@ test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', a
   mailbox.close();
   await assert.rejects(mailbox.fetch(address), closed);
   assert.equal(relay.seen.length, 5);
+});
+
+test('local handshake authority fences both identity and signed proof handoffs', async t => {
+  for (const stopOn of [1, 2]) {
+    const relay = await fixture(t);
+    let writes = 0;
+    await assert.rejects(relay.open({ withHandshakeSend(start) {
+      if (++writes === stopOn) return;
+      start();
+    } }), invalid);
+    assert.deepEqual(relay.seen.map(({ op }) => op), stopOn === 1 ? [] : ['begin']);
+    assert.equal(relay.counts().signingCalls, stopOn - 1);
+  }
 });
 
 const attachmentReservation = {
@@ -1280,6 +1301,86 @@ test('foreground consent obtains the durable offer before confirmation and activ
   } finally {
     await service.close();
   }
+});
+
+test('native consent provider opens TLS with a stored device and signed rosters only for the explicit current Relay', async t => {
+  const at = 1_800_000_000_001;
+  function participant() {
+    const root = generateKeyPairSync('ed25519');
+    const device = generateKeyPairSync('ed25519');
+    const rootKey = root.publicKey.export({ format: 'jwk' }).x;
+    const deviceKey = device.publicKey.export({ format: 'jwk' }).x;
+    const profileId = friendsProfileIdForRoot(rootKey);
+    const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+    const approval = { writerDevice: deviceId, writerKey: deviceKey, afterRevision: 0, afterDigest: null,
+      formerAuthority: null, validUntilMs: at + 60_000 };
+    const authorization = friendsRosterWriterFrame(rootKey, approval);
+    approval.signature = sign(null, authorization, root.privateKey).toString('base64url');
+    const authorityId = createHash('sha256').update(authorization).update(Buffer.from(approval.signature, 'base64url')).digest('hex');
+    const record = { revision: 1, predecessor: null, expiresAtMs: at + 30_000, devices: [{ deviceId, deviceKey }] };
+    const roster = friendsRosterRecordFrame(rootKey, authorityId, record);
+    record.signature = sign(null, roster, device.privateKey).toString('base64url');
+    const rosterHead = createHash('sha256').update(roster).update(Buffer.from(record.signature, 'base64url')).digest('hex');
+    return { profileId, deviceId, device, root, rosterHead, proof: { version: 2, root: rootKey, approval, record } };
+  }
+  const local = participant();
+  const peer = participant();
+  const fixtureKeys = new Map([
+    ['pawtalk:friends:root:v1', local.root.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url')],
+    [`pawtalk:friends:device:v1:${local.profileId}`, JSON.stringify({ version: 1, profileId: local.profileId,
+      privateKey: local.device.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url') })],
+  ]);
+  const credentials = { async load(slot) { return fixtureKeys.get(slot) ?? null; }, async save(slot, value) { fixtureKeys.set(slot, value); } };
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+  for (const participant of [local, peer]) {
+    assert.equal((await rosters.observe({ localProfileId: local.profileId, pinnedRoot: participant.proof.root,
+      proof: participant.proof, nowMs: at })).decision, 'accepted');
+  }
+  const storage = resolutionStorage(t, local.profileId);
+  const pairStore = new FriendsPairStore({ storage, localProfileId: local.profileId });
+  const friendSinceMs = at - 100;
+  const request = { requestId: hexId('a'), requestDigest: hexId('b'), senderProfileId: local.profileId,
+    recipientProfileId: peer.profileId, issuedAtMs: friendSinceMs - 1, expiresAtMs: at + 30_000, status: 'accepted' };
+  await storage.transaction(tx => pairStore.compareAndSetPairFromTransaction(tx, local.profileId, peer.profileId, null, {
+    peerRoot: peer.proof.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: peer.profileId,
+      blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: friendSinceMs, friendSinceMs, requests: [request] },
+  }));
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'lookupDirectConsent', digest });
+    reply(response, 200, { active: false });
+    return true;
+  }, undefined, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: local.rosterHead },
+  true, false, undefined, undefined, undefined, undefined, '1', '1', (input, socket, challenge) => {
+    const binding = socket.exportKeyingMaterial(32, 'EXPORTER-PawTalk-Relay-Session-v1').toString('hex');
+    const bytes = signatureFrame('pawtalk-relay-device-session-prototype-v1', challenge.relayId, challenge.generationId,
+      challenge.runtimeId, challenge.profileId, challenge.deviceId, challenge.rosterHead, String(challenge.scopes),
+      challenge.nonce, String(challenge.issuedMs), String(challenge.expiresMs), binding);
+    assert.equal(input.nonce, challenge.nonce);
+    assert.equal(verify(null, bytes, local.device.publicKey, Buffer.from(input.signature, 'base64url')), true);
+  });
+  const route = { origin: 'https://relay.pawtalk.net', relayId: relay.expected.relayId, generationId: relay.expected.generationId,
+    tlsFingerprint: relay.expected.fingerprint };
+  const provider = createFriendsNativeConsentProvider({ credentials, friendsIdentity: new FriendsIdentity(credentials),
+    now: () => at, openTLS: relay.options({ origin: route.origin }).openTLS });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const requireCurrent = () => !controller.signal.aborted;
+  const input = { context: { localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId,
+    peerDeviceId: peer.deviceId, pairRevision: 1, friendSinceMs, expiresAtMs: at + 60_000, route },
+  binding: hexId('6'), storage, signal: controller.signal, requireCurrent };
+  assert.equal(await provider.authorize(input), null);
+  assert.equal(relay.counts().connects, 0);
+  const store = new FriendsRelaySelections({ storage, localProfileId: local.profileId });
+  const selection = { localDeviceId: local.deviceId, peerProfileId: peer.profileId };
+  await store.select({ ...selection, route, expectedRevision: 0, requireCurrent });
+  const lease = await provider.authorize(input);
+  assert.equal(lease.expiresAtMs, at + 30_000);
+  assert.equal((await provider.authorize(input)).mailbox, lease.mailbox);
+  assert.deepEqual(await lease.mailbox.lookupDirectConsent({ digest }, { withSend: lease.withCurrent }), { active: false });
+  await store.revoke({ ...selection, expectedRevision: 1, requireCurrent });
+  assert.equal(await lease.withCurrent(() => assert.fail('revoked route reached handoff')), null);
+  assert.equal(await provider.authorize(input), null);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupDirectConsent']);
 });
 
 test('accepted consent offers reject a replaced peer or selected route and a revoked local binding', async t => {

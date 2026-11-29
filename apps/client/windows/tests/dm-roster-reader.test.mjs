@@ -128,6 +128,25 @@ test('records a real signed observation and reopens the exact proof without asse
   assert.equal(Object.isFrozen(reobservation.deviceIds), true);
 });
 
+test('retains only the current signed v2 proof across protected credential reopen and quarantine', async t => {
+  const f = await fixture(t);
+  const authority = authorizeV2(f.root, deviceEntry(f.first));
+  const initial = rosterV2(f.root, f.first, authority);
+  const next = rosterV2(f.root, f.first, authority, initial, [deviceEntry(f.first)], 1200);
+  const fork = rosterV2(f.root, f.first, authority, initial, [deviceEntry(f.first)], 1199);
+  const scope = { ...f.scope, nowMs: 100 };
+  assert.equal((await f.observe({ ...initial, unrelated: 'not signed' })).decision, 'accepted');
+  const reopened = new DMRosterReader(f.makeStore());
+  const saved = await reopened.readStoredProof(scope);
+  assert.deepEqual(Object.keys(saved), ['version', 'root', 'approval', 'record']);
+  assert.deepEqual(saved.record, initial.record);
+  assert.equal(await reopened.readStoredProof({ ...scope, nowMs: initial.record.expiresAtMs }), null);
+  assert.equal((await reopened.observe({ ...scope, proof: next, headProof: saved })).decision, 'accepted');
+  assert.deepEqual((await new DMRosterReader(f.makeStore()).readStoredProof(scope)).record, next.record);
+  assert.equal((await reopened.observe({ ...scope, proof: fork, headProof: next })).decision, 'conflict');
+  assert.equal(await new DMRosterReader(f.makeStore()).readStoredProof(scope), null);
+});
+
 test('rejects unsigned or tampered proofs and any wrong root without anchoring them', async t => {
   const f = await fixture(t);
   const replacementRoot = keys();

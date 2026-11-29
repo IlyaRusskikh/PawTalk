@@ -137,6 +137,22 @@ function verifiedV2Proof(pinnedRoot, proof) {
   return proof?.version === 2 && proof.root === pinnedRoot ? readVerifiedProof(pinnedRoot, proof) : null;
 }
 
+// Capture only fields covered by the existing root and writer signatures.
+// Retaining this proof with the checkpoint allows a fresh TLS session to use
+// the exact previously verified roster after the Client restarts.
+function snapshotV2Proof(pinnedRoot, proof) {
+  if (proof?.version !== 2 || proof.root !== pinnedRoot || !proof.approval || !Array.isArray(proof.record?.devices) ||
+      proof.record.devices.length > 10) return null;
+  const { writerDevice, writerKey, afterRevision, afterDigest, formerAuthority, validUntilMs, signature } = proof.approval;
+  const { revision, predecessor, expiresAtMs, devices } = proof.record;
+  return Object.freeze({ version: 2, root: pinnedRoot,
+    approval: Object.freeze({ writerDevice, writerKey, afterRevision, afterDigest, formerAuthority, validUntilMs, signature }),
+    record: Object.freeze({ revision, predecessor, expiresAtMs,
+      devices: Object.freeze(Array.from(devices, item => Object.freeze({ deviceId: item?.deviceId, deviceKey: item?.deviceKey }))),
+      signature: proof.record.signature }),
+  });
+}
+
 function observation(candidate, previous, result) {
   if (result.decision !== 'accepted' && result.decision !== 'unchanged') return { decision: result.decision };
   // v1 IDs remain available for inspection; only v2 binds device keys.
@@ -163,6 +179,16 @@ class DMRosterReader {
 
   async readCheckpoint({ localProfileId, pinnedRoot }) {
     return this.#checkpoints.load({ localProfileId, pinnedRoot });
+  }
+
+  async readStoredProof({ localProfileId, pinnedRoot, nowMs }) {
+    if (!positiveTime(nowMs)) return null;
+    return this.#checkpoints.useCurrentProof({ localProfileId, pinnedRoot }, (state, saved) => {
+      if (!state || state.quarantined || !saved) return null;
+      const proof = snapshotV2Proof(pinnedRoot, saved);
+      const verified = verifiedV2Proof(pinnedRoot, proof);
+      return namesHead(verified, state.head.revision, state.head.digest) && verified.expiresAtMs > nowMs ? proof : null;
+    });
   }
 
   async readCurrentDevice(input) {
@@ -198,7 +224,8 @@ class DMRosterReader {
   async observe({ localProfileId, pinnedRoot, proof, headProof, predecessorProof, nowMs }) {
     if (!positiveTime(nowMs)) return { decision: 'invalid-time' };
     const scope = { localProfileId, pinnedRoot };
-    const candidate = readVerifiedProof(pinnedRoot, proof);
+    const verifiedProof = snapshotV2Proof(pinnedRoot, proof);
+    const candidate = readVerifiedProof(pinnedRoot, proof?.version === 2 ? verifiedProof : proof);
     const known = readVerifiedProof(pinnedRoot, headProof);
     const predecessor = readVerifiedProof(pinnedRoot, predecessorProof);
     const previous = await this.#checkpoints.load(scope);
@@ -218,14 +245,15 @@ class DMRosterReader {
     if (expired && evaluateDMRosterCheckpoint({ pinnedRoot, previous, checkpoint }).decision !== 'conflict') {
       return { decision: 'expired' };
     }
-    const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint });
+    const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint, verifiedProof });
     return observation(candidate, previous, result);
   }
 
   async observeChain({ localProfileId, pinnedRoot, proof, chain, nowMs }) {
     if (!positiveTime(nowMs)) return { decision: 'invalid-time' };
     const scope = { localProfileId, pinnedRoot };
-    const candidate = verifiedV2Proof(pinnedRoot, proof);
+    const verifiedProof = snapshotV2Proof(pinnedRoot, proof);
+    const candidate = verifiedV2Proof(pinnedRoot, verifiedProof);
     if (!candidate) return { decision: 'invalid-proof' };
     const previous = await this.#checkpoints.load(scope);
     if (previous?.quarantined) return { decision: 'quarantined' };
@@ -238,7 +266,7 @@ class DMRosterReader {
     if (checkpoint.revision < head.revision) return { decision: 'rollback' };
     if (namesHead(candidate, head.revision, head.digest)) {
       if (candidate.expiresAtMs <= nowMs) return { decision: 'expired' };
-      const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint });
+      const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint, verifiedProof });
       return observation(candidate, previous, result);
     }
     if (checkpoint.revision - head.revision !== chain.length) return { decision: 'missing-ancestry' };
@@ -264,7 +292,7 @@ class DMRosterReader {
     }
     if (!conflict && candidate.expiresAtMs <= nowMs) return { decision: 'expired' };
     const result = await this.#checkpoints.observeVerifiedChain({
-      ...scope, expectedPrevious: previous, checkpoints,
+      ...scope, expectedPrevious: previous, checkpoints, verifiedProof,
     });
     return observation(candidate, previous, result);
   }

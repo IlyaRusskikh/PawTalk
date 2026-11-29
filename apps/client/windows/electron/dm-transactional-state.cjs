@@ -26,6 +26,7 @@ const maxMediaDescriptorBytes = 512;
 const maxDateMs = 8_640_000_000_000_000;
 const hexId = /^[a-f0-9]{64}$/;
 const bookmarkMarker = Buffer.from([1]);
+const interactiveEnvelopeNamespace = 'friends-interactive-envelope';
 
 function identifier(value) {
   if (typeof value !== 'string' || !hexId.test(value)) throw new Error('Invalid DM storage identifier');
@@ -44,12 +45,24 @@ function addressKey(address) {
     address.recipientDeviceId, address.envelopeId].map(identifier).join('.');
 }
 
-function reverseAddressKey(address) {
-  return addressKey({
+function reverseAddress(address) {
+  return {
     envelopeId: address.envelopeId,
     senderProfileId: address.recipientProfileId, senderDeviceId: address.recipientDeviceId,
     recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId,
-  });
+  };
+}
+
+function reverseAddressKey(address) {
+  return addressKey(reverseAddress(address));
+}
+
+function interactiveEnvelopeKey(address) {
+  // Preserve the addressed record's existing local key layout.
+  const key = [address.envelopeId, address.senderProfileId, address.senderDeviceId,
+    address.recipientProfileId, address.recipientDeviceId].map(identifier).join('.');
+  if (key.length !== 324) throw new Error('Invalid DM interactive address');
+  return stateKey(interactiveEnvelopeNamespace, key);
 }
 
 function logicalMessageKey(address, messageId) {
@@ -168,6 +181,13 @@ function openTransaction(connection, profileId) {
 
   async function hasIncomingFile(key) {
     const value = await connection.get('in-file.' + key);
+    if (value === null) return false;
+    blob(value, maxStateBytes).fill(0);
+    return true;
+  }
+
+  async function hasInteractiveEnvelope(key) {
+    const value = await connection.get(key);
     if (value === null) return false;
     blob(value, maxStateBytes).fill(0);
     return true;
@@ -581,6 +601,26 @@ function openTransaction(connection, profileId) {
   }
 
   const operations = {
+    getIncomingInteractive(address) {
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const key = interactiveEnvelopeKey(address);
+      return run(async () => {
+        const value = await connection.get(key);
+        return value === null ? null : blob(value, maxStateBytes);
+      });
+    },
+    reserveIncomingInteractive(address, record) {
+      if (profileId === null || address.recipientProfileId !== profileId) throw new Error('Wrong DM interactive profile');
+      const key = interactiveEnvelopeKey(address);
+      const physical = addressKey(address);
+      const reverse = reverseAddressKey(address);
+      const bytes = Buffer.from(blob(record, maxStateBytes));
+      return run(async () => {
+        if (await connection.get('in.' + physical) !== null || await hasIncomingFile(physical) ||
+            await connection.get('out.' + reverse) !== null) throw new Error('Conflicting incoming DM interactive envelope');
+        await connection.put(key, bytes, true);
+      }, () => bytes.fill(0));
+    },
     getIncomingFile(address) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const key = 'in-file.' + addressKey(address);
@@ -593,11 +633,13 @@ function openTransaction(connection, profileId) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const key = addressKey(address);
       const reverse = reverseAddressKey(address);
+      const interactive = interactiveEnvelopeKey(address);
       const logical = logicalMessageKey(address, messageId);
       const manifest = Buffer.from(identifier(manifestDigest), 'hex');
       const bytes = Buffer.from(blob(record, maxStateBytes));
       return run(async () => {
         if (await connection.get('in.' + key) !== null || await connection.get('out.' + reverse) !== null ||
+            await hasInteractiveEnvelope(interactive) ||
             await connection.get(inboxKeys(address).deleted + messageId) !== null) {
           throw new Error('Conflicting incoming DM file');
         }
@@ -614,12 +656,15 @@ function openTransaction(connection, profileId) {
     updateIncomingFile(address, expected, record) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const key = 'in-file.' + addressKey(address);
+      const interactive = interactiveEnvelopeKey(address);
       const previous = Buffer.from(blob(expected, maxStateBytes));
       const bytes = Buffer.from(blob(record, maxStateBytes));
       return run(async () => {
         const current = await connection.get(key);
         try {
-          if (current === null || !blob(current, maxStateBytes).equals(previous)) throw new Error('Incoming DM file state changed');
+          if (current === null || !blob(current, maxStateBytes).equals(previous) || await hasInteractiveEnvelope(interactive)) {
+            throw new Error('Incoming DM file state changed');
+          }
           await connection.put(key, bytes, false);
         } finally {
           current?.fill(0);
@@ -635,10 +680,12 @@ function openTransaction(connection, profileId) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const logical = logicalMessageKey(address, messageId);
       const physical = addressKey(address);
+      const interactive = interactiveEnvelopeKey(address);
       const manifest = Buffer.from(identifier(manifestDigest), 'hex');
       const content = Buffer.from(JSON.stringify({ attachment: projectHistoryAttachment(metadata) }));
       return run(async () => {
         if (!(await read('file.' + logical, 32, 32))?.equals(manifest) || !await hasIncomingFile(physical) ||
+            await hasInteractiveEnvelope(interactive) ||
             await read(inboxKeys(address).deleted + messageId, 32, 32) !== null) throw new Error('Incoming DM file unavailable');
         const previous = await read(logical, maxTextBytes);
         if (previous !== null) {
@@ -753,6 +800,7 @@ function openTransaction(connection, profileId) {
       const key = 'in.' + physical;
       const logical = logicalMessageKey(address, messageId);
       const reverse = reverseAddressKey(address);
+      const interactive = interactiveEnvelopeKey(address);
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const history = inboxKeys(address);
       if (typeof text !== 'string' || !text.length || Buffer.byteLength(text) > maxTextBytes) {
@@ -764,6 +812,7 @@ function openTransaction(connection, profileId) {
         Buffer.from(identifier(digest), 'hex'), blob(receipt, maxEnvelopeBytes)]);
       return run(async () => {
         if (await connection.get('out.' + reverse) !== null) throw new Error('DM incoming envelope reserved for a receipt');
+        if (await hasInteractiveEnvelope(interactive)) throw new Error('DM incoming envelope reserved for an interactive event');
         if (await hasIncomingFile(physical) || await connection.get('file.' + logical) !== null) {
           throw new Error('DM incoming envelope reserved for a file');
         }
@@ -1286,9 +1335,10 @@ function openTransaction(connection, profileId) {
     saveOutgoing(address, ciphertext) {
       const key = 'out.' + addressKey(address);
       const reverse = reverseAddressKey(address);
+      const interactive = interactiveEnvelopeKey(reverseAddress(address));
       const packet = Buffer.from(blob(ciphertext, maxEnvelopeBytes));
       return run(async () => {
-        if (await connection.get('in.' + reverse) !== null || await hasIncomingFile(reverse)) {
+        if (await connection.get('in.' + reverse) !== null || await hasIncomingFile(reverse) || await hasInteractiveEnvelope(interactive)) {
           throw new Error('DM outgoing envelope already used by peer');
         }
         await connection.put(key, packet, true);
@@ -1296,8 +1346,10 @@ function openTransaction(connection, profileId) {
     },
     markDelivered(address, digest) {
       const key = addressKey(address);
+      const interactive = interactiveEnvelopeKey(reverseAddress(address));
       const receipt = Buffer.from(identifier(digest), 'hex');
       return run(async () => {
+        if (await hasInteractiveEnvelope(interactive)) throw new Error('DM receipt envelope reserved for an interactive event');
         if (await read('out.' + key, maxEnvelopeBytes) === null) throw new Error('DM outbox envelope is missing');
         const existing = await read('delivered.' + key, 32, 32);
         if (existing === null) await connection.put('delivered.' + key, receipt, true);
@@ -1335,16 +1387,19 @@ function openTransaction(connection, profileId) {
       });
     },
     putState(namespace, key, value) {
+      if (namespace === interactiveEnvelopeNamespace) throw new Error('DM interactive envelope state requires addressed reservation');
       const record = stateKey(namespace, key);
       const bytes = Buffer.from(blob(value, maxStateBytes));
       return run(() => connection.put(record, bytes, false), () => bytes.fill(0));
     },
     insertState(namespace, key, value) {
+      if (namespace === interactiveEnvelopeNamespace) throw new Error('DM interactive envelope state requires addressed reservation');
       const record = stateKey(namespace, key);
       const bytes = Buffer.from(blob(value, maxStateBytes));
       return run(() => connection.put(record, bytes, true), () => bytes.fill(0));
     },
     removeState(namespace, key) {
+      if (namespace === interactiveEnvelopeNamespace) throw new Error('DM interactive envelope state requires addressed reservation');
       const record = stateKey(namespace, key);
       return run(() => connection.remove(record));
     },

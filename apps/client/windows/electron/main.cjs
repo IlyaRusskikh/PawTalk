@@ -19,6 +19,7 @@ const { HostCheck } = require('./host-check.cjs');
 const { HostError, hostResult } = require('./host-errors.cjs');
 const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
+const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile } = require('./friends-received-file-store.cjs');
@@ -582,7 +583,7 @@ else {
     const friendsIdentity = new FriendsIdentity(credentials);
     const appDocument = path.join(__dirname, '../dist/index.html');
     friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
-      developmentFriendsMessaging);
+      developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) });
     registerIPC();
     if (showOnLaunch) win.show();
     membershipIPC.start();

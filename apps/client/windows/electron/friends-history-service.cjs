@@ -664,8 +664,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             recipientAuthorization: file.recipientAuthorization,
             mayReceive: () => requireCurrent() && file.mayReceive() === true,
           }) : undefined;
+          const events = peer.interactive;
+          const interactive = events && typeof events.stage === 'function' && typeof events.retry === 'function' ? Object.freeze({
+            stage: events.stage.bind(events),
+            retry: events.retry.bind(events),
+          }) : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute,
             ...(attachment && { attachment }),
+            ...(interactive && { interactive }),
             withCurrent: work => lookup.transaction(async () => {
               await checkPeer();
               work();
@@ -1151,30 +1157,36 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
 
     async function run({ store, signal, requireCurrent }) {
+      const pass = new AbortController();
+      const passSignal = AbortSignal.any([signal, pass.signal]);
       const acquire = input => provider.authorize({ ...input, storage: store, requireCurrent });
-      const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal,
-        requireCurrent, now,
-        async authorize(input) {
-          if (!await profileIsCurrent(requireCurrent)) return null;
-          const authority = await acquire(input);
-          if (!authority || authority.digest !== undefined || authority.binding !== input.binding ||
-              !authority.mailbox?.supportsDirectConsentIssue || !requireCurrent()) return authority;
-          if (input.operation === 'lookup') return { ...authority, digest: input.expectedDigest };
-          const offer = await issueAcceptedConsentOffer({ storage: store, localProfileId: profileId,
-            peerProfileId: input.context.peerProfileId, authorize: acquire, requireCurrent, signal, now });
-          if (!offer || offer.binding !== input.binding || !requireCurrent()) return null;
-          return { ...authority, digest: offer.digest, expiresAtMs: Math.min(authority.expiresAtMs, offer.expiresAtMs) };
-        },
-      });
-      if (typeof provider.onActiveSnapshot === 'function') {
-        for (const snapshot of result.activeSnapshots) {
-          if (!await profileIsCurrent(requireCurrent)) break;
-          if (now() >= snapshot.expiresAtMs) continue;
-          // Private observation only. The consumer reauthorizes any use.
-          try { await provider.onActiveSnapshot({ snapshot, signal, requireCurrent }); } catch { /* A consumer may cancel. */ }
+      try {
+        const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal: passSignal,
+          requireCurrent, now,
+          async authorize(input) {
+            if (!await profileIsCurrent(requireCurrent)) return null;
+            const authority = await acquire(input);
+            if (!authority || authority.digest !== undefined || authority.binding !== input.binding ||
+                !authority.mailbox?.supportsDirectConsentIssue || !requireCurrent()) return authority;
+            if (input.operation === 'lookup') return { ...authority, digest: input.expectedDigest };
+            const offer = await issueAcceptedConsentOffer({ storage: store, localProfileId: profileId,
+              peerProfileId: input.context.peerProfileId, authorize: acquire, requireCurrent, signal: passSignal, now });
+            if (!offer || offer.binding !== input.binding || !requireCurrent()) return null;
+            return { ...authority, digest: offer.digest, expiresAtMs: Math.min(authority.expiresAtMs, offer.expiresAtMs) };
+          },
+        });
+        if (typeof provider.onActiveSnapshot === 'function') {
+          for (const snapshot of result.activeSnapshots) {
+            if (!await profileIsCurrent(requireCurrent)) break;
+            if (now() >= snapshot.expiresAtMs) continue;
+            // Private observation only. The consumer reauthorizes any use.
+            try { await provider.onActiveSnapshot({ snapshot, signal: passSignal, requireCurrent }); } catch { /* A consumer may cancel. */ }
+          }
         }
+        return result.pending > 0 || result.awaitingActiveLookup.length > 0;
+      } finally {
+        pass.abort();
       }
-      return result.pending > 0 || result.awaitingActiveLookup.length > 0;
     }
 
     function schedule(delay) {

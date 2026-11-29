@@ -6,8 +6,6 @@ const { decodeDMInteractiveEnvelope } = require('./dm-interactive-envelope.cjs')
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
 
 const admissionNamespace = 'friends-interactive-admission';
-const envelopeNamespace = 'friends-interactive-envelope';
-const maxWireBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const scopeFields = ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId'];
 const idPattern = /^[a-f0-9]{64}(?![\s\S])/;
@@ -19,7 +17,6 @@ const isScope = value => value !== null && typeof value === 'object' && Reflect.
   scopeFields.every(field => Object.hasOwn(value, field) && isId(value[field]));
 const sameScope = (left, right) => isScope(left) && isScope(right) && scopeFields.every(field => left[field] === right[field]);
 const objectKey = ({ profileId, peerId, objectId }) => `${profileId}.${peerId}.${objectId}`;
-const physicalKey = address => Object.values(address).join('.');
 const compare = (left, right) => left < right ? -1 : Number(left > right);
 
 function sameWriter(left, right) {
@@ -38,9 +35,7 @@ function writerConflict(claim, previous) {
   return same && Math.abs(claim.sequence - previous.sequence) <= 1;
 }
 
-async function getRecord(tx, namespace, key, maximum) {
-  const bytes = await tx.getState(namespace, key);
-  if (bytes === null) return null;
+function readRecord(bytes, maximum) {
   try {
     if (!Buffer.isBuffer(bytes) || bytes.length > maximum) throw invalid();
     const record = JSON.parse(bytes.toString('utf8'));
@@ -48,27 +43,34 @@ async function getRecord(tx, namespace, key, maximum) {
     return record;
   } catch {
     throw invalid();
+  }
+}
+
+async function getRecord(tx, namespace, key, maximum) {
+  const bytes = await tx.getState(namespace, key);
+  if (bytes === null) return null;
+  try {
+    return readRecord(bytes, maximum);
   } finally {
     if (Buffer.isBuffer(bytes)) bytes.fill(0);
   }
 }
 
-async function putRecord(tx, namespace, key, record, maximum, insert = false) {
+async function putRecord(tx, namespace, key, record, maximum) {
   const bytes = Buffer.from(JSON.stringify(record), 'utf8');
   try {
     if (bytes.length > maximum) throw full();
-    if (insert) await tx.insertState(namespace, key, bytes);
-    else await tx.putState(namespace, key, bytes);
+    await tx.putState(namespace, key, bytes);
   } finally {
     bytes.fill(0);
   }
 }
 
-// Internal addressed receive path. `storage` is the protected DM transaction
-// owner bound to the independently pinned Signal identities. `authorizePeer`
+// The discovered-envelope dispatcher supplies the same transaction that
+// authenticated the plaintext with the pinned Signal identities. `authorizePeer`
 // verifies current authorization for both physical devices. `resolveObject`
 // returns the verified protected definition, never one synthesized from the
-// ciphertext claim. The same transaction owns decryption, journal and replay.
+// ciphertext claim. The supplied storage owns protected projection reads.
 function createDMInteractiveReceiver({ profileId, storage, limits, requireCurrent, authorizePeer, resolveObject }) {
   const { maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, journal: journalLimits } = limits ?? {};
   if (!isId(profileId) || typeof storage?.transaction !== 'function' ||
@@ -138,75 +140,70 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
     });
   }
 
-  async function receive(inputAddress, ciphertext) {
+  async function verifiedAddress(tx, inputAddress, packetDigest) {
     const address = copyDMAddress(inputAddress);
     if (address.recipientProfileId !== profileId || !Object.values(address).every(isId) ||
-        !Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxWireBytes) throw invalid();
-    const packet = Buffer.from(ciphertext);
-    const packetDigest = digest(packet);
-    const key = physicalKey(address);
-    return storage.transaction(async tx => {
-      const peer = { profileId, peerId: address.senderProfileId };
-      check(peer);
-      await tx.readInboxActivityHead({ profileId });
-      const binding = await authorizePeer({ tx, address });
-      if (!isId(binding?.originAuthorization) || !isId(binding?.recipientAuthorization)) throw invalid();
-      const { originAuthorization, recipientAuthorization } = binding;
-      check(peer);
-      const original = { ...address, senderProfileId: profileId, senderDeviceId: address.recipientDeviceId,
-        recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId };
-      const file = await tx.getIncomingFile(address);
-      if (file !== null) { file.fill(0); throw invalid(); }
-      if (await tx.getIncoming(address) !== null || await tx.getOutgoing(original) !== null) throw invalid();
-      const saved = await getRecord(tx, envelopeNamespace, key, maxAdmissionBytes);
-      if (saved) {
-        if (saved.packetDigest !== packetDigest || saved.originAuthorization !== originAuthorization ||
-            saved.recipientAuthorization !== recipientAuthorization || saved.scope?.profileId !== profileId ||
-            saved.scope?.peerId !== peer.peerId) throw invalid();
-        const definitionDigest = await checkedObject(tx, saved.scope);
-        const current = await state(tx, saved.scope, definitionDigest);
-        const projection = await journal.read(tx, saved.scope);
-        return { duplicate: true, projection: current.fault ? writerFork() : projection };
-      }
-
-      check(peer);
-      const plaintext = await tx.decryptMessage(address, packet);
-      let body;
-      try {
-        body = decodeDMInteractiveEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes });
-      } finally {
-        if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
-      }
-      const { objectId, rootMessageId, rootEventId, authorProfileId, event, writerSequence, previousWriterEventId } = body;
-      const scope = Object.freeze({ ...peer, objectId, rootMessageId, rootEventId, authorProfileId });
-      const definitionDigest = await checkedObject(tx, scope, event);
-      const current = await state(tx, scope, definitionDigest);
-      if (current.envelopes >= maxEnvelopeRecords) throw full();
-      const claim = { eventId: event.id, deviceId: address.senderDeviceId, authorization: originAuthorization,
-        sequence: writerSequence, previousId: previousWriterEventId };
-      const fault = current.fault || Number(current.claims.some(savedClaim => writerConflict(claim, savedClaim)));
-      let projection;
-      if (fault) {
-        projection = writerFork();
-      } else {
-        const proof = {};
-        verifiedEvents.set(proof, { tx, content: { scope, event } });
-        try {
-          projection = (await journal.append(tx, scope, proof)).projection;
-        } finally {
-          verifiedEvents.delete(proof);
-        }
-      }
-      const claims = fault || projection.status === 'capacity-incomplete' || current.claims.some(savedClaim => savedClaim.eventId === event.id)
-        ? current.claims : [...current.claims, claim].sort((left, right) => compare(left.eventId, right.eventId));
-      await putRecord(tx, admissionNamespace, objectKey(scope), { ...current, fault, claims, envelopes: current.envelopes + 1 }, maxAdmissionBytes);
-      await putRecord(tx, envelopeNamespace, key, { version: 1, scope, packetDigest, originAuthorization, recipientAuthorization }, maxAdmissionBytes, true);
-      check(scope);
-      return { duplicate: false, projection };
-    });
+        !isId(packetDigest)) throw invalid();
+    const peer = { profileId, peerId: address.senderProfileId };
+    check(peer);
+    await tx.readInboxActivityHead({ profileId });
+    const binding = await authorizePeer({ tx, address });
+    if (!isId(binding?.originAuthorization) || !isId(binding?.recipientAuthorization)) throw invalid();
+    check(peer);
+    return { address, peer, originAuthorization: binding.originAuthorization, recipientAuthorization: binding.recipientAuthorization };
   }
 
-  return Object.freeze({ receive, read });
+  async function retry(tx, inputAddress, record, packetDigest) {
+    const { peer, originAuthorization, recipientAuthorization } = await verifiedAddress(tx, inputAddress, packetDigest);
+    const saved = readRecord(record, maxAdmissionBytes);
+    if (saved.packetDigest !== packetDigest || saved.originAuthorization !== originAuthorization ||
+        saved.recipientAuthorization !== recipientAuthorization || saved.scope?.profileId !== profileId ||
+        saved.scope?.peerId !== peer.peerId) throw invalid();
+    const definitionDigest = await checkedObject(tx, saved.scope);
+    const current = await state(tx, saved.scope, definitionDigest);
+    const projection = await journal.read(tx, saved.scope);
+    if (!current.envelopes || projection === null) throw invalid();
+    return { duplicate: true, projection: current.fault ? writerFork() : projection };
+  }
+
+  async function stage(tx, inputAddress, plaintext, packetDigest) {
+    const { address, peer, originAuthorization, recipientAuthorization } = await verifiedAddress(tx, inputAddress, packetDigest);
+    const body = decodeDMInteractiveEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes });
+    const { objectId, rootMessageId, rootEventId, authorProfileId, event, writerSequence, previousWriterEventId } = body;
+    const scope = Object.freeze({ ...peer, objectId, rootMessageId, rootEventId, authorProfileId });
+    const definitionDigest = await checkedObject(tx, scope, event);
+    const current = await state(tx, scope, definitionDigest);
+    if (current.envelopes >= maxEnvelopeRecords) throw full();
+    const claim = { eventId: event.id, deviceId: address.senderDeviceId, authorization: originAuthorization,
+      sequence: writerSequence, previousId: previousWriterEventId };
+    const fault = current.fault || Number(current.claims.some(savedClaim => writerConflict(claim, savedClaim)));
+    let projection;
+    if (fault) {
+      projection = writerFork();
+    } else {
+      const proof = {};
+      verifiedEvents.set(proof, { tx, content: { scope, event } });
+      try {
+        projection = (await journal.append(tx, scope, proof)).projection;
+      } finally {
+        verifiedEvents.delete(proof);
+      }
+    }
+    const claims = fault || projection.status === 'capacity-incomplete' || current.claims.some(savedClaim => savedClaim.eventId === event.id)
+      ? current.claims : [...current.claims, claim].sort((left, right) => compare(left.eventId, right.eventId));
+    await putRecord(tx, admissionNamespace, objectKey(scope), { ...current, fault, claims, envelopes: current.envelopes + 1 }, maxAdmissionBytes);
+    const marker = Buffer.from(JSON.stringify({ version: 1, scope, packetDigest, originAuthorization, recipientAuthorization }), 'utf8');
+    try {
+      if (marker.length > maxAdmissionBytes) throw full();
+      await tx.reserveIncomingInteractive(address, marker);
+    } finally {
+      marker.fill(0);
+    }
+    check(scope);
+    return { duplicate: false, projection };
+  }
+
+  return Object.freeze({ stage, retry, read });
 }
 
 module.exports = { createDMInteractiveReceiver };

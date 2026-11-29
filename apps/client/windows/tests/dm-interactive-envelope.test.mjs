@@ -7,10 +7,12 @@ import test from 'node:test';
 import envelope from '../electron/dm-interactive-envelope.cjs';
 import admission from '../electron/dm-interactive-receive.cjs';
 import transaction from '../electron/dm-transactional-state.cjs';
+import delivery from '../electron/dm-message-delivery.cjs';
 
 const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope, interactiveDeviceRef } = envelope;
 const { createDMInteractiveReceiver } = admission;
 const { DMTransactionalState } = transaction;
+const { acceptDiscoveredDMEnvelope, encodeDMText, receiveDMText, acceptDMReceipt } = delivery;
 const id = value => value.toString(16).padStart(64, '0');
 const profileId = id(1);
 const peerId = id(2);
@@ -93,6 +95,18 @@ async function fixture(t, native, caps = limits) {
   let current = true;
   let failWrite = false;
   let definition = { scope, kind: 'poll', options: root.options, closeDeviceRef };
+  const storage = { transaction: work => store.transaction(tx => work(Object.freeze({ ...tx,
+    async decryptMessage(target, bytes) {
+      if (target.senderProfileId !== peerId || bytes[0] !== 0x7a) throw new Error('fixture authenticated session rejected wire');
+      await tx.putState('test-ratchet', target.envelopeId, Buffer.of(1));
+      decryptions++;
+      return Buffer.from(bytes.subarray(1));
+    },
+    async reserveIncomingInteractive(target, marker) {
+      if (failWrite) throw new Error('fixture envelope write failed');
+      await tx.reserveIncomingInteractive(target, marker);
+    },
+  }))) };
   const receiver = createDMInteractiveReceiver({ profileId, limits: caps, requireCurrent: () => current,
     authorizePeer: async ({ address: target }) => {
       if (!validPeer || target.senderProfileId !== peerId || target.recipientDeviceId !== address.recipientDeviceId) return null;
@@ -102,30 +116,21 @@ async function fixture(t, native, caps = limits) {
     },
     resolveObject: async ({ profileId, peerId, objectId }) => profileId === scope.profileId && peerId === scope.peerId &&
       objectId === scope.objectId ? definition : null,
-    storage: { transaction: work => store.transaction(tx => work(Object.freeze({ ...tx,
-      async decryptMessage(target, bytes) {
-        if (target.senderProfileId !== peerId || bytes[0] !== 0x7a) throw new Error('fixture authenticated session rejected wire');
-        await tx.putState('test-ratchet', target.envelopeId, Buffer.of(1));
-        decryptions++;
-        return Buffer.from(bytes.subarray(1));
-      },
-      async insertState(namespace, recordKey, data) {
-        if (failWrite && namespace === 'friends-interactive-envelope') throw new Error('fixture envelope write failed');
-        await tx.insertState(namespace, recordKey, data);
-      },
-    }))) },
+    storage,
   });
+  const receive = (target, ciphertext, handlers = { interactive: receiver }) =>
+    acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, ...handlers });
   t.after(async () => {
     await store.close();
     key.fill(0);
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
-  return { ...receiver, decryptions: () => decryptions, transaction: work => store.transaction(work),
+  return { ...receiver, receive, storage, decryptions: () => decryptions, transaction: work => store.transaction(work),
     revoke: () => { current = false; }, denyPeer: () => { validPeer = false; }, setFailWrite: value => { failWrite = value; },
     setDefinition: value => { definition = value; },
     async reopen() { await store.close(); store = open('open'); },
     ratchet: target => store.transaction(tx => tx.getState('test-ratchet', target.envelopeId)),
-    append: (target, input, authorization = binding) => receiver.receive(target, wrap(encode(target, input, authorization))),
+    append: (target, input, authorization = binding) => receive(target, wrap(encode(target, input, authorization))),
   };
 }
 
@@ -133,6 +138,8 @@ async function atomicAndReopen(t, native) {
   const f = await fixture(t, native);
   const first = addressed(30);
   const packet = wrap(encode(first, body(root)));
+  await assert.rejects(f.receive(first, packet, {}), /no matching message or outgoing receipt/);
+  assert.equal(await f.ratchet(first), null);
   f.setFailWrite(true);
   await assert.rejects(f.receive(first, packet), /fixture envelope write failed/);
   assert.equal(await f.read(scope), null);
@@ -142,9 +149,26 @@ async function atomicAndReopen(t, native) {
   assert.deepEqual(await f.ratchet(first), Buffer.of(1));
   await f.reopen();
   assert.equal((await f.receive(first, packet)).duplicate, true);
-  assert.equal(f.decryptions(), 2);
+  await assert.rejects(f.receive(first, packet, {}), /interactive envelope/);
+  assert.equal(f.decryptions(), 3);
   await assert.rejects(f.receive(first, Buffer.concat([packet, Buffer.of(1)])), admissionError);
-  assert.equal(f.decryptions(), 2);
+  assert.equal(f.decryptions(), 3);
+  const text = wrap(encodeDMText(first, id(35), 'conflicting text'));
+  const attachment = wrap(Buffer.from('{"kind":"attachment"}'));
+  await assert.rejects(f.receive(first, text), admissionError);
+  await assert.rejects(f.receive(first, attachment), admissionError);
+  await assert.rejects(receiveDMText({ address: first, ciphertext: text, storage: f.storage }), /interactive event/);
+  const reverse = { envelopeId: first.envelopeId, senderProfileId: profileId, senderDeviceId: first.recipientDeviceId,
+    recipientProfileId: peerId, recipientDeviceId: first.senderDeviceId };
+  await assert.rejects(acceptDMReceipt({ address: reverse, ciphertext: packet, storage: f.storage }), /interactive event/);
+  await assert.rejects(f.transaction(tx => tx.saveOutgoing(reverse, Buffer.of(1))), /already used by peer/);
+  await assert.rejects(f.transaction(tx => tx.reserveIncomingFile(first, {
+    messageId: id(36), manifestDigest: id(37), record: Buffer.of(1),
+  })), /Conflicting incoming DM file/);
+  await assert.rejects(f.transaction(tx => tx.saveIncoming(first, {
+    messageId: id(36), digest: id(37), receipt: Buffer.of(1), text: 'collision',
+  })), /interactive event/);
+  assert.equal(f.decryptions(), 3);
   assert.equal((await f.append(addressed(31), body(root))).projection.status, 'open');
   f.denyPeer();
   await assert.rejects(f.receive(first, packet), admissionError);
@@ -189,7 +213,7 @@ test('writer gaps remain pending and an authentic incompatible predecessor persi
   assert.deepEqual((await f.append(addressed(65), body(vote(id(66), 'x'), 2, root.id))).projection, fork);
   await f.reopen();
   assert.deepEqual(await f.read(scope), fork);
-  assert.deepEqual(await f.append(addressed(63), body(next, 3, predecessor.id)), { duplicate: true, projection: fork });
+  assert.deepEqual(await f.append(addressed(63), body(next, 3, predecessor.id)), { duplicate: true, projection: fork, kind: 'friends-interactive' });
 
   const other = await fixture(t);
   await other.append(addressed(70), body(root));
@@ -197,16 +221,22 @@ test('writer gaps remain pending and an authentic incompatible predecessor persi
   assert.deepEqual((await other.append(addressed(72, alternate), body(predecessor), alternateBinding)).projection, fork);
 });
 
-test('known reverse outbox or received file ownership refuses interactive decryption', async t => {
+test('known received text, file and reverse outbox ownership refuse interactive admission', async t => {
   const f = await fixture(t);
+  const text = addressed(79);
+  await f.transaction(tx => tx.saveIncoming(text, { messageId: id(78), digest: id(77), receipt: Buffer.of(1), text: 'existing' }));
+  await assert.rejects(f.append(text, body(root)), /DM envelope ciphertext conflict/);
   const file = addressed(80);
   await f.transaction(tx => tx.reserveIncomingFile(file, { messageId: id(81), manifestDigest: id(82), record: Buffer.of(1) }));
-  await assert.rejects(f.append(file, body(root)), admissionError);
+  await assert.rejects(f.append(file, body(root)), /Conflicting incoming DM file envelope/);
+  assert.equal(f.decryptions(), 0);
   const receipt = addressed(83);
   await f.transaction(tx => tx.saveOutgoing({ envelopeId: receipt.envelopeId, senderProfileId: profileId,
     senderDeviceId: receipt.recipientDeviceId, recipientProfileId: peerId, recipientDeviceId: receipt.senderDeviceId }, Buffer.of(1)));
-  await assert.rejects(f.append(receipt, body(root)), admissionError);
-  assert.equal(f.decryptions(), 0);
+  await assert.rejects(f.append(receipt, body(root)), /no matching message or outgoing receipt/);
+  assert.equal(f.decryptions(), 1);
+  assert.equal(await f.ratchet(receipt), null);
+  assert.equal(await f.read(scope), null);
 });
 
 test('checklist admission waits on the exact authenticated birth and definition', async t => {

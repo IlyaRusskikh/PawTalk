@@ -1,6 +1,8 @@
 const { evaluateDMRosterCheckpoint, maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
 
-const version = 1;
+const checkpointVersion = 1;
+const signedCheckpointVersion = 2;
+const maxCredentialBytes = 8192;
 const scopesByCredentials = new WeakMap();
 
 function failure(code, message) {
@@ -18,13 +20,15 @@ function rosterScope(input) {
   return { localProfileId, pinnedRoot, slot };
 }
 
-function encode(scope, state) {
-  return JSON.stringify({ version, localProfileId: scope.localProfileId, pinnedRoot: scope.pinnedRoot, state });
+function encode(scope, state, proof = null) {
+  const version = proof === null ? checkpointVersion : signedCheckpointVersion;
+  return JSON.stringify({ version, localProfileId: scope.localProfileId, pinnedRoot: scope.pinnedRoot, state,
+    ...(proof !== null && { proof }) });
 }
 
 function decode(scope, raw) {
   const invalid = () => failure('DM_ROSTER_STATE_INVALID', 'Invalid stored Friends roster checkpoint');
-  if (typeof raw !== 'string' || raw.length > 1024) throw invalid();
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > maxCredentialBytes) throw invalid();
   let record;
   try {
     record = JSON.parse(raw);
@@ -32,19 +36,21 @@ function decode(scope, raw) {
     throw invalid();
   }
   const { head, quarantined } = record?.state ?? {};
-  if (record?.version !== version || record.localProfileId !== scope.localProfileId
+  const proof = record?.version === signedCheckpointVersion ? record.proof : null;
+  if (![checkpointVersion, signedCheckpointVersion].includes(record?.version) || record.localProfileId !== scope.localProfileId
     || record.pinnedRoot !== scope.pinnedRoot || head?.root !== scope.pinnedRoot
     || !Number.isSafeInteger(head.revision) || head.revision < 0 || typeof head.digest !== 'string'
     || !head.digest.length || head.digest.length > 256 || /[^\x21-\x7e]/.test(head.digest)
-    || typeof quarantined !== 'boolean') {
+    || typeof quarantined !== 'boolean' || (record.version === signedCheckpointVersion &&
+      (quarantined || proof?.version !== 2 || proof.root !== scope.pinnedRoot || proof.record?.revision !== head.revision))) {
     throw invalid();
   }
   const state = Object.freeze({
     head: Object.freeze({ root: head.root, revision: head.revision, digest: head.digest }),
     quarantined,
   });
-  if (encode(scope, state) !== raw) throw invalid();
-  return state;
+  if (encode(scope, state, proof) !== raw) throw invalid();
+  return { state, proof };
 }
 
 // Main-process registry for already verified observations. The caller supplies
@@ -73,6 +79,14 @@ class DMRosterCheckpointStore {
   async useCurrent(input, action) {
     const scope = rosterScope(input);
     return this.#run(scope, async () => action((await this.#read(scope)).state));
+  }
+
+  async useCurrentProof(input, action) {
+    const scope = rosterScope(input);
+    return this.#run(scope, async () => {
+      const { state, proof } = await this.#read(scope);
+      return action(state, proof);
+    });
   }
 
   async observeVerified(input) {
@@ -120,10 +134,16 @@ class DMRosterCheckpointStore {
     }) : null;
     return this.#run(scope, async () => {
       const current = await this.#read(scope);
-      if (hasExpected && current.raw !== expectedRaw) return { decision: 'stale-base' };
+      const currentHead = current.state === null ? null : encode(scope, current.state);
+      if (hasExpected && currentHead !== expectedRaw) return { decision: 'stale-base' };
       const result = evaluate(scope, current.state);
-      if (result.nextState) {
-        const change = { previous: current.raw, next: encode(scope, result.nextState), state: result.nextState };
+      const state = result.nextState ?? current.state;
+      const keepProof = result.decision === 'accepted' || result.decision === 'unchanged';
+      const proof = keepProof ? input.verifiedProof ?? (result.nextState ? null : current.proof) : null;
+      if (result.nextState || keepProof && proof !== null && current.proof === null) {
+        const next = encode(scope, state, proof);
+        if (Buffer.byteLength(next) > maxCredentialBytes) throw failure('DM_ROSTER_STATE_INVALID', 'Stored Friends roster proof is too large');
+        const change = { previous: current.raw, next, state, proof };
         // A failed save must not make a previously observed advance or fork
         // disappear for subsequent readers in this process.
         this.#scopes.uncommitted.set(scope.slot, change);
@@ -144,18 +164,18 @@ class DMRosterCheckpointStore {
 
   async #read(scope) {
     const raw = await this.#credentials.load(scope.slot, { required: true });
-    const state = raw === null ? null : decode(scope, raw);
+    const decoded = raw === null ? { state: null, proof: null } : decode(scope, raw);
     const change = this.#scopes.uncommitted.get(scope.slot);
-    if (!change) return { raw, state };
+    if (!change) return { raw, ...decoded };
     if (raw === change.next) {
       this.#scopes.uncommitted.delete(scope.slot);
-      return { raw, state };
+      return { raw, ...decoded };
     }
     if (raw !== change.previous) {
       throw failure('DM_ROSTER_STATE_CHANGED', 'Stored Friends roster changed during a failed update');
     }
     await this.#commit(scope, change);
-    return { raw: change.next, state: change.state };
+    return { raw: change.next, state: change.state, proof: change.proof };
   }
 
   async #commit(scope, change) {
