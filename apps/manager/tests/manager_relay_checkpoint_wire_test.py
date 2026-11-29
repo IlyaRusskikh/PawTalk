@@ -7,18 +7,23 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager_relay_checkpoint_receiver_test as fixture
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
-from pawtalk_manager.relay_checkpoint_wire import capture_relay_checkpoint_receipt
+from pawtalk_manager.relay_checkpoint_wire import (
+    accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, relay_compose_checkpoint_listener,
+)
 from pawtalk_manager.relay_final_checkpoint import (
     _RelayFinalCheckpointPublisher, _STATE_FILE, _checkpoint_transaction, _read_record,
 )
@@ -129,6 +134,69 @@ class CheckpointWireTests(unittest.TestCase):
         self.queue_challenge()
         with self.assertRaisesRegex(ValueError, 'pause lost'):
             self.capture()
+
+
+@unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd required')
+class CheckpointPeerTests(unittest.TestCase):
+    def test_socket_uses_pinned_runtime_directory_and_never_replaces_existing_endpoint(self):
+        if os.geteuid() != 0:
+            self.skipTest('Host root ownership required')
+        with TemporaryDirectory() as root:
+            run = Path(root) / ('authority-' + 'a' * 32)
+            run.mkdir()
+            os.chown(run, 0, 65532)
+            run.chmod(0o750)
+            endpoint = run / 'checkpoint.sock'
+            with relay_compose_checkpoint_listener(run) as listener:
+                info = endpoint.lstat()
+                self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (0, 65532, 0o660))
+                self.assertTrue(stat.S_ISSOCK(info.st_mode))
+                self.assertFalse(listener.getblocking())
+                with self.assertRaises(OSError), relay_compose_checkpoint_listener(run):
+                    pass
+                self.assertEqual(endpoint.lstat().st_ino, info.st_ino)
+            self.assertFalse(endpoint.exists())
+            run.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'runtime owner'), relay_compose_checkpoint_listener(run):
+                pass
+
+    def test_accept_discards_wrong_process_then_admits_the_pinned_peer(self):
+        with TemporaryDirectory() as root, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            address = str(Path(root) / 'listener.sock')
+            listener.bind(address)
+            listener.listen()
+            listener.setblocking(False)
+            subprocess.run([sys.executable, '-c', 'import socket,sys; c=socket.socket(socket.AF_UNIX); c.connect(sys.argv[1])',
+                            address], check=True, timeout=4)
+            pidfd = os.pidfd_open(os.getpid())
+            self.addCleanup(os.close, pidfd)
+            process = SimpleNamespace(fileno=lambda: pidfd, require_live=lambda: None,
+                                      peer=(os.getpid(), os.geteuid(), os.getegid()))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as expected:
+                expected.connect(address)
+                expected.sendall(b'ok')
+                with accept_relay_checkpoint_peer(listener, process, time.monotonic()+2) as channel:
+                    channel.settimeout(1)
+                    self.assertEqual(channel.recv(2), b'ok')
+            with self.assertRaisesRegex(ValueError, 'expired'), accept_relay_checkpoint_peer(listener, process, time.monotonic()+.02):
+                pass
+
+    def test_exit_of_the_pinned_process_denies_even_with_an_accepted_peer_waiting(self):
+        with TemporaryDirectory() as root, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            address = str(Path(root) / 'listener.sock')
+            listener.bind(address)
+            listener.listen()
+            listener.setblocking(False)
+            with subprocess.Popen([sys.executable, '-c', 'import socket,sys; c=socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); sys.stdin.read()',
+                                   address], stdin=subprocess.PIPE) as peer:
+                pidfd = os.pidfd_open(peer.pid)
+                self.addCleanup(os.close, pidfd)
+                peer.stdin.close()
+                self.assertEqual(peer.wait(timeout=4), 0)
+                process = SimpleNamespace(fileno=lambda: pidfd, require_live=lambda: None,
+                                          peer=(peer.pid, os.geteuid(), os.getegid()))
+                with self.assertRaisesRegex(ValueError, 'owner closed'), accept_relay_checkpoint_peer(listener, process, time.monotonic()+1):
+                    pass
 
 
 def interop(address, raw_expected, root):

@@ -20,9 +20,11 @@ type standaloneConsentFixtureHost struct {
 	t                   *testing.T
 	secret              [32]byte
 	confirmed, prepared relayHostAuthorityHead
+	observations        int
 }
 
 func (host *standaloneConsentFixtureHost) observe(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+	host.observations++
 	if request.Head != host.confirmed {
 		return relayHostObservationResponse{}, errRelayHostObservationDenied
 	}
@@ -195,7 +197,7 @@ func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 		t.Cleanup(stop)
 		return handler, stop
 	}
-	open := func(handler *relayMailboxHTTPHandler, actor relayDirectRoutePairParticipant, keys ed25519.PrivateKey, capability string) *relayAttachmentHTTPTestPeer {
+	open := func(handler *relayMailboxHTTPHandler, actor relayDirectRoutePairParticipant, keys ed25519.PrivateKey, capability, siblingCapability string) *relayAttachmentHTTPTestPeer {
 		t.Helper()
 		peer := startRelayAttachmentHTTPTestServer(t, handler)(ctx)
 		base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture}
@@ -203,15 +205,38 @@ func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 		if headers.Get("PawTalk-Direct-Consent") != capability || headers.Get("PawTalk-Direct-Consent-Issue") != capability {
 			t.Fatalf("unexpected standalone consent capabilities: %v", headers)
 		}
+		for _, name := range [...]string{"PawTalk-Sibling-Consent", "PawTalk-Consent-Signal-Identity", "PawTalk-Consent-PreKey", "PawTalk-Consent-Receipt"} {
+			if got := headers.Get(name); got != siblingCapability {
+				t.Fatalf("standalone capability %s = %q, want %q", name, got, siblingCapability)
+			}
+		}
 		return peer
+	}
+	siblingPolicy := func(sibling relaySiblingConsentHTTPPolicy) standaloneRelayPolicy {
+		selected := policy
+		consent := *policy.directConsent
+		consent.sibling = &sibling
+		selected.directConsent = &consent
+		return selected
+	}
+	for _, sibling := range [...]relaySiblingConsentHTTPPolicy{
+		{collectionTTL: time.Second},
+		{maxCollections: relaySiblingCollectionMaximum + 1, collectionTTL: time.Second},
+		{maxCollections: 2, collectionTTL: time.Microsecond},
+		{maxCollections: 2, collectionTTL: policy.directConsent.limits.maxLease + time.Millisecond},
+	} {
+		handler, stop, err := prepareStandaloneRelay(ctx, fixture.store, binding, "", secret, host, siblingPolicy(sibling))
+		if handler != nil || stop != nil || !errors.Is(err, errRelayHostObservationDenied) || host.observations != 0 {
+			t.Fatalf("partial sibling policy reached the host: %+v, %v", sibling, err)
+		}
 	}
 	disabled := policy
 	disabled.directConsent, disabled.directRoute = nil, authorizeStoredRelayDirectRoute
 	old, stopOld := start(disabled)
-	open(old, first, firstKeys.device, "")
+	open(old, first, firstKeys.device, "", "")
 	stopOld()
 	handler, stop := start(policy)
-	open(handler, first, firstKeys.device, "1")
+	open(handler, first, firstKeys.device, "1", "")
 	terms := relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{Scope: fixture.scope, First: first, Second: second,
 		ExpiresAtMS: fixture.now.Add(time.Minute).UnixMilli(), PolicyExpiresAtMS: fixture.now.Add(time.Minute).UnixMilli()},
 		challenge: strings.Repeat("9", 64), challengeExpires: fixture.now.Add(25 * time.Second).UnixMilli()}
@@ -228,8 +253,9 @@ func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 	}
 	stop()
 	binding.RuntimeID = strings.Repeat("4", 32)
-	reopened, _ := start(policy)
-	peer := open(reopened, first, firstKeys.device, "1")
+	qualified := siblingPolicy(relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 5 * time.Second})
+	reopened, stopReopened := start(qualified)
+	peer := open(reopened, first, firstKeys.device, "1", "1")
 	var response relayDirectConsentIssueReply
 	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
 		"op": "issueDirectConsent", "requesterId": offer.Key.RequesterID, "requestId": offer.Key.RequestID,
@@ -237,4 +263,14 @@ func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 	if response.Digest != offer.Digest || response.PeerProfileID != second.Device.ProfileID || response.PeerDeviceID != second.Device.DeviceID {
 		t.Fatalf("restarted standalone owner changed the durable offer: %+v", response)
 	}
+	stopReopened()
+	if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main.relay_consent_signal_receipts"); err != nil {
+		t.Fatal(err)
+	}
+	if handler, stop, err := prepareStandaloneRelay(ctx, fixture.store, binding, "", secret, host, qualified); handler != nil || stop != nil ||
+		!errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("owner accepted sibling bootstrap without the receipt table: %v", err)
+	}
+	legacy, _ := start(policy)
+	open(legacy, first, firstKeys.device, "1", "")
 }

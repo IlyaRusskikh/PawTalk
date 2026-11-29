@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -28,6 +29,8 @@ type standaloneRelayPolicy struct {
 type standaloneRelayDirectConsentPolicy struct {
 	limits    relayDirectConsentLimits
 	maxOffers int
+	// A qualified owner can enable the complete sibling bootstrap together.
+	sibling *relaySiblingConsentHTTPPolicy
 }
 
 // The durable issuer uses the same stored bilateral permissions that guard
@@ -49,7 +52,15 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 		signal.maxPerDevice <= 0 || signal.maxTotal < signal.maxPerDevice || signal.maxTotal > relayStartupMaxAuthorityRows {
 		return nil, errRelayHostObservationDenied
 	}
-	return &relayDirectConsentHTTPPolicy{limits: consent.limits, maxOffers: consent.maxOffers}, nil
+	mailbox := &relayDirectConsentHTTPPolicy{limits: consent.limits, maxOffers: consent.maxOffers}
+	if consent.sibling != nil {
+		sibling := *consent.sibling
+		mailbox.sibling = &sibling
+		mailbox.signalIdentity = true
+		mailbox.consentPreKey = true
+		mailbox.consentReceipt = true
+	}
+	return mailbox, nil
 }
 
 // A qualified launch owner opens the trusted generation store and keeps it
@@ -127,11 +138,6 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
-		time.Now, transport.observe, transport.genesis); err != nil {
-		sessions.stop()
-		return nil, nil, err
-	}
 	gate := &relayAuthorityGate{
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition,
@@ -139,6 +145,23 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys, directConsent: consent,
+	}
+	if consent != nil && consent.sibling != nil &&
+		(!mailbox.siblingConsentHTTPEnabled() || !mailbox.consentSignalIdentityHTTPEnabled() ||
+			!mailbox.consentPreKeyHTTPEnabled() || !mailbox.consentReceiptHTTPEnabled()) {
+		sessions.stop()
+		return nil, nil, errRelayHostObservationDenied
+	}
+	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
+		time.Now, transport.observe, transport.genesis); err != nil {
+		sessions.stop()
+		return nil, nil, err
+	}
+	if consent != nil && consent.sibling != nil {
+		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {
+			sessions.stop()
+			return nil, nil, err
+		}
 	}
 	if policy.rosterPublication != nil {
 		mailbox.rosterPublisher = &relayRosterPublisher{gate: gate, policy: *policy.rosterPublication}
@@ -174,4 +197,18 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		stopMaintenance()
 		stop()
 	}, nil
+}
+
+func requireStandaloneSiblingBootstrapSchema(ctx context.Context, tx *sql.Tx) error {
+	for _, table := range [...]string{relaySignalIdentityTable, relaypolicy.SignalPreKeyPublicationTable, relaypolicy.SignalPreKeyClaimTable,
+		relaypolicy.ConsentSignalPreKeyClaimTable, relaypolicy.ConsentSignalReceiptTable} {
+		present, err := relayStrictRouteTablePresent(ctx, tx, table)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return errRelayHostObservationDenied
+		}
+	}
+	return nil
 }

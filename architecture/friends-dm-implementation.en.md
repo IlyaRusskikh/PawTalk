@@ -422,6 +422,10 @@ Server and Manager can exchange an aggregate checkpoint receipt over a supplied,
 
 The integration runs against the Go Server, Python Manager and SQLite on Windows and Linux with a test broker and a controlled pause. The installed service channel and backup export still require integration.
 
+For a qualified Linux Compose launch, Manager can create a separate checkpoint socket in the protected runtime directory after Compose verifies its initial contents. It checks the Server process descriptor and kernel peer credentials before accepting the exchange. Server connects through the pinned read-only runtime directory and checks the launcher key and Manager credentials before sending a challenge. The authority socket stays available for the fresh checks required during capture. The supervisor must keep checking process liveness during the write pause and provide a verified broker snapshot.
+
+A qualified standalone owner can opt into the sibling-device bootstrap capabilities together. The owner validates the collection limits, signed Signal identity and prekey capabilities, and the durable receipt schema before it exposes the signed TLS capabilities. Ordinary standalone configurations leave the capability set disabled.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

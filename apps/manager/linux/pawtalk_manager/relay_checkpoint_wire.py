@@ -4,12 +4,19 @@ import hashlib
 import hmac
 import json
 import math
+import os
+import select
+import socket
+import stat
+import sys
 import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 from .controller import (
     _relay_host_mac, _relay_observation_integer, _remaining_relay_host_window,
     _reject_relay_socket_json_constant, _require_relay_host_mac,
-    _require_relay_host_secret, _unique_relay_socket_json_object,
+    _require_relay_host_secret, _require_relay_socket_peer, _unique_relay_socket_json_object,
 )
 from .relay_checkpoint import _check_owner, _exact, _hex, _receipt_context
 
@@ -18,6 +25,80 @@ _CONTROL_LIMIT = 4096
 _WIRE_FRAME_LIMIT = 1 << 20
 _MAC_SIZE = 32
 _CALL_MS = 5000
+_COMPOSE_CHECKPOINT_SOCKET = 'checkpoint.sock'
+_COMPOSE_SERVER_GID = 65532
+
+
+@contextmanager
+def relay_compose_checkpoint_listener(run_directory):
+    """Own the private endpoint after Compose has verified its initial runtime files."""
+    directory = Path(run_directory)
+    if (sys.platform != 'linux' or os.geteuid() != 0 or not directory.is_absolute()
+            or not directory.name.startswith('authority-') or not _hex(directory.name[10:], 32)):
+        raise ValueError('Invalid Relay checkpoint runtime directory')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as cleanup:
+        parent = os.open(directory.parent, flags)
+        cleanup.callback(os.close, parent)
+        root = os.fstat(parent)
+        if root.st_uid != 0 or stat.S_IMODE(root.st_mode) != 0o700:
+            raise ValueError('Invalid Relay checkpoint runtime root')
+        run = os.open(directory.name, flags, dir_fd=parent)
+        cleanup.callback(os.close, run)
+        info = os.fstat(run)
+        if info.st_uid != 0 or info.st_gid != _COMPOSE_SERVER_GID or stat.S_IMODE(info.st_mode) != 0o750:
+            raise ValueError('Invalid Relay checkpoint runtime owner')
+        listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        listener.bind(f'/proc/self/fd/{run}/{_COMPOSE_CHECKPOINT_SOCKET}')
+        cleanup.callback(os.unlink, _COMPOSE_CHECKPOINT_SOCKET, dir_fd=run)
+        endpoint = os.open(_COMPOSE_CHECKPOINT_SOCKET, os.O_PATH | os.O_NOFOLLOW, dir_fd=run)
+        cleanup.callback(os.close, endpoint)
+        if not stat.S_ISSOCK(os.fstat(endpoint).st_mode):
+            raise ValueError('Invalid Relay checkpoint socket entry')
+        pinned = f'/proc/self/fd/{endpoint}'
+        os.chown(pinned, 0, _COMPOSE_SERVER_GID)
+        os.chmod(pinned, 0o660)
+        listener.listen()
+        listener.setblocking(False)
+        yield listener
+
+
+@contextmanager
+def accept_relay_checkpoint_peer(listener, process, deadline):
+    """Accept the existing Server; the caller also checks it during the pause."""
+    if (sys.platform != 'linux' or listener.family != socket.AF_UNIX
+            or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            or listener.getblocking() or type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise ValueError('Invalid Relay checkpoint listener')
+    process.require_live()
+    socket_fd, process_fd = listener.fileno(), process.fileno()
+    if min(socket_fd, process_fd) < 0 or socket_fd == process_fd:
+        raise ValueError('Invalid Relay checkpoint owner descriptors')
+    watcher = select.poll()
+    watcher.register(socket_fd, select.POLLIN)
+    watcher.register(process_fd, select.POLLIN)
+    while True:
+        remaining = _remaining_relay_host_window(deadline, 'checkpoint peer')
+        ready = dict(watcher.poll(min(5000, math.ceil(remaining * 1000))))
+        if process_fd in ready or ready.get(socket_fd, 0) & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            raise ValueError('Relay checkpoint owner closed')
+        if not ready.get(socket_fd, 0) & select.POLLIN:
+            continue
+        try:
+            channel, _ = listener.accept()
+        except BlockingIOError:
+            continue
+        with channel:
+            try:
+                _require_relay_socket_peer(channel, process.peer)
+            except (OSError, ValueError):
+                continue
+            process.require_live()
+            _remaining_relay_host_window(deadline, 'checkpoint peer')
+            yield channel
+            process.require_live()
+            _remaining_relay_host_window(deadline, 'checkpoint peer')
+            return
 
 
 def _compact(value):

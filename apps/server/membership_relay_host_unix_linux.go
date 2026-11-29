@@ -59,17 +59,11 @@ func (transport relayHostUnixTransport) exchange(ctx context.Context, operation 
 
 	callCtx, cancel := context.WithTimeout(ctx, relayHostObservationMaxMillis*time.Millisecond)
 	defer cancel()
-	deadline, _ := callCtx.Deadline()
-	stream, err := (&net.Dialer{}).DialContext(callCtx, "unix", transport.path)
+	connection, err := transport.open(callCtx)
 	if err != nil {
 		return denied, errRelayHostObservationDenied
 	}
-	connection := stream.(*net.UnixConn)
 	defer connection.Close()
-	if connection.SetDeadline(deadline) != nil ||
-		!transport.matchesPeer(connection) || callCtx.Err() != nil {
-		return denied, errRelayHostObservationDenied
-	}
 	stop := context.AfterFunc(callCtx, func() { _ = connection.SetDeadline(time.Now()) })
 	defer stop()
 
@@ -96,6 +90,23 @@ func (transport relayHostUnixTransport) exchange(ctx context.Context, operation 
 		return denied, errRelayHostObservationDenied
 	}
 	return decodeRelayHostReply(reply)
+}
+
+func (transport relayHostUnixTransport) open(ctx context.Context) (*net.UnixConn, error) {
+	deadline, bounded := ctx.Deadline()
+	if !bounded || !filepath.IsAbs(transport.path) || !transport.validPeerPolicy() {
+		return nil, errRelayHostObservationDenied
+	}
+	stream, err := (&net.Dialer{}).DialContext(ctx, "unix", transport.path)
+	if err != nil {
+		return nil, errRelayHostObservationDenied
+	}
+	connection := stream.(*net.UnixConn)
+	if connection.SetDeadline(deadline) != nil || !transport.matchesPeer(connection) || ctx.Err() != nil {
+		_ = connection.Close()
+		return nil, errRelayHostObservationDenied
+	}
+	return connection, nil
 }
 
 func (transport relayHostUnixTransport) validPeerPolicy() bool {

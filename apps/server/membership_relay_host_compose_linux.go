@@ -11,6 +11,7 @@ import (
 const (
 	relayComposeServerID   = 65532
 	relayHostMountReadOnly = 1 // Linux statfs(2) ST_RDONLY
+	relayCheckpointSocket  = "checkpoint.sock"
 )
 
 // Compose runs Server as a non-root user in an isolated PID namespace. The
@@ -19,35 +20,53 @@ const (
 // queryRelayHostObservation and queryRelayHostTransition. The Manager checks
 // the exact positive host PID of Server in its own namespace.
 func newRelayComposeHostTransport(directory string) (relayHostUnixTransport, [32]byte, error) {
-	var empty [32]byte
-	denied := relayHostUnixTransport{}
+	dir, err := openRelayComposeHostDirectory(directory)
+	if err != nil {
+		return relayHostUnixTransport{}, [32]byte{}, err
+	}
+	defer syscall.Close(dir)
+	transport, secret, err := relayComposeHostEndpoint(dir, "authority.sock")
+	if err != nil {
+		return relayHostUnixTransport{}, [32]byte{}, err
+	}
+	// The authority transport lives for the duration of the read-only mount.
+	transport.path = filepath.Join(directory, "authority.sock")
+	return transport, secret, nil
+}
+
+func openRelayComposeHostDirectory(directory string) (int, error) {
 	if !filepath.IsAbs(directory) || os.Geteuid() != relayComposeServerID || os.Getegid() != relayComposeServerID {
-		return denied, empty, errRelayHostObservationDenied
+		return -1, errRelayHostObservationDenied
 	}
 	dir, err := syscall.Open(directory, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return denied, empty, errRelayHostObservationDenied
+		return -1, errRelayHostObservationDenied
 	}
-	defer syscall.Close(dir)
 	var root syscall.Stat_t
 	var mount syscall.Statfs_t
 	if syscall.Fstat(dir, &root) != nil || !relayComposeNodeMatches(root, syscall.S_IFDIR|0750) ||
 		syscall.Fstatfs(dir, &mount) != nil || mount.Flags&relayHostMountReadOnly == 0 {
-		return denied, empty, errRelayHostObservationDenied
+		_ = syscall.Close(dir)
+		return -1, errRelayHostObservationDenied
 	}
+	return dir, nil
+}
+
+// The caller owns dir and keeps it open while dialing the returned transport.
+func relayComposeHostEndpoint(dir int, socketName string) (relayHostUnixTransport, [32]byte, error) {
+	path := filepath.Join("/proc/self/fd", strconv.Itoa(dir), socketName)
 	var endpoint syscall.Stat_t
-	socketName := "authority.sock"
 	// The directory is read-only to Server and controlled by the host launcher.
 	// Resolve endpoint metadata through the same directory opened for the key.
-	if syscall.Lstat(filepath.Join("/proc/self/fd", strconv.Itoa(dir), socketName), &endpoint) != nil ||
+	if syscall.Lstat(path, &endpoint) != nil ||
 		!relayComposeNodeMatches(endpoint, syscall.S_IFSOCK|0660) {
-		return denied, empty, errRelayHostObservationDenied
+		return relayHostUnixTransport{}, [32]byte{}, errRelayHostObservationDenied
 	}
 	secret, err := readRelayComposeHostKey(dir)
 	if err != nil {
-		return denied, empty, err
+		return relayHostUnixTransport{}, [32]byte{}, err
 	}
-	return relayHostUnixTransport{path: filepath.Join(directory, socketName), composeHost: true}, secret, nil
+	return relayHostUnixTransport{path: path, composeHost: true}, secret, nil
 }
 
 func relayComposeNodeMatches(node syscall.Stat_t, mode uint32) bool {
