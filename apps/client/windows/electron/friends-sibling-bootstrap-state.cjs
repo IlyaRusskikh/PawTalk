@@ -1,6 +1,8 @@
 'use strict';
 
 const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
+const { readOutgoingDMTextEvidenceFromTransaction } = require('./dm-outgoing-text.cjs');
+const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
 
 const namespace = 'friends-sibling-bootstrap';
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -17,12 +19,28 @@ async function saveSiblingBootstrap(tx, profileId, verified) {
   return true;
 }
 
-async function readSiblingBootstrap(tx, { api, profileId, digest, route, peerProfileId, peerDeviceId, peerRosterHead, pin, nowMs }) {
+async function readState(tx, profileId, digest) {
   const raw = await tx.getState(namespace, keyFor(profileId, digest));
   if (raw === null) return null;
   if (!Buffer.isBuffer(raw) || raw.length > 8192) throw new Error('Invalid protected Friends Signal bootstrap');
-  const saved = JSON.parse(raw.toString('utf8'));
-  if (isId(saved?.messageId) && Object.keys(saved).length === 1) return { messageId: saved.messageId };
+  return JSON.parse(raw.toString('utf8'));
+}
+
+function readStagedState(saved) {
+  if (!isId(saved?.messageId)) return null;
+  const { messageId, expiresAtMs, expiredAtMs } = saved;
+  if (Object.keys(saved).length === 1) return { messageId };
+  if (!validTime(expiresAtMs) || (expiredAtMs !== undefined && (!validTime(expiredAtMs) || expiredAtMs < expiresAtMs)) ||
+      Object.keys(saved).length !== (expiredAtMs === undefined ? 2 : 3)) {
+    throw new Error('Invalid protected Friends Signal bootstrap evidence');
+  }
+  return { messageId, expiresAtMs, ...(expiredAtMs !== undefined && { expiredAtMs }) };
+}
+
+async function readSiblingBootstrap(tx, { api, profileId, digest, route, peerProfileId, peerDeviceId, peerRosterHead, pin, nowMs }) {
+  const saved = await readState(tx, profileId, digest);
+  const staged = readStagedState(saved);
+  if (staged) return staged;
   const { expiresAtMs, identityProof, preKeyProof, peerDevice } = saved ?? {};
   if (!validTime(expiresAtMs) || expiresAtMs <= nowMs || peerDevice?.deviceId !== peerDeviceId ||
       peerDevice?.peerProfileId !== peerProfileId || peerDevice?.rosterHead !== peerRosterHead) return null;
@@ -33,8 +51,31 @@ async function readSiblingBootstrap(tx, { api, profileId, digest, route, peerPro
   return { bundle: verified.bundle, expiresAtMs };
 }
 
-function settleSiblingBootstrap(tx, profileId, digest, messageId) {
-  return tx.putState(namespace, keyFor(profileId, digest), Buffer.from(JSON.stringify({ messageId })));
+function writeStagedState(tx, profileId, digest, staged) {
+  return tx.putState(namespace, keyFor(profileId, digest), Buffer.from(JSON.stringify(staged)));
 }
 
-module.exports = { saveSiblingBootstrap, readSiblingBootstrap, settleSiblingBootstrap };
+function settleSiblingBootstrap(tx, profileId, digest, messageId, expiresAtMs) {
+  if (!isId(messageId) || !validTime(expiresAtMs)) throw new Error('Invalid Friends Signal bootstrap deadline');
+  return writeStagedState(tx, profileId, digest, { messageId, expiresAtMs });
+}
+
+async function readSiblingBootstrapProgress(tx, { profileId, deviceId, peerProfileId, peerDeviceId, digest, generationId, nowMs }) {
+  if (!validTime(nowMs)) throw new Error('Invalid Friends Signal bootstrap time');
+  const staged = readStagedState(await readState(tx, profileId, digest));
+  if (!staged) return null;
+  const address = { senderProfileId: profileId, senderDeviceId: deviceId,
+    recipientProfileId: peerProfileId, recipientDeviceId: peerDeviceId };
+  const envelopeId = siblingBootstrapEnvelopeId({ digest, generationId, ...address });
+  const evidence = await readOutgoingDMTextEvidenceFromTransaction(tx, { ...address, envelopeId });
+  if (!evidence || evidence.messageId !== staged.messageId ||
+      (staged.expiresAtMs !== undefined && staged.expiresAtMs !== evidence.expiresAtMs)) return 'signal-recovery-required';
+  if (evidence.acknowledged) return 'confirmed';
+  if (staged.expiredAtMs !== undefined) return 'signal-recovery-required';
+  if (nowMs < evidence.expiresAtMs) return 'awaiting-receipt';
+  await writeStagedState(tx, profileId, digest, { messageId: staged.messageId,
+    expiresAtMs: evidence.expiresAtMs, expiredAtMs: nowMs });
+  return 'signal-recovery-required';
+}
+
+module.exports = { saveSiblingBootstrap, readSiblingBootstrap, settleSiblingBootstrap, readSiblingBootstrapProgress };

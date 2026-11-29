@@ -214,4 +214,16 @@ async function listStagedOutgoingDMText({ storage, senderProfileId, senderDevice
   });
 }
 
-module.exports = { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText };
+// This is historical evidence. It does not authorize sending an expired
+// ciphertext or advancing its ratchet.
+async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
+  const { address, key } = addressScope(input);
+  const stored = await readMarker(tx, key);
+  const packet = stored && await tx.getOutgoing(address);
+  if (!packet) return null;
+  return { messageId: stored.marker.toString('hex', 1, digestOffset), expiresAtMs: stored.expiresAtMs,
+    acknowledged: isHexId(packet.receiptDigest) };
+}
+
+module.exports = { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
+  readOutgoingDMTextEvidenceFromTransaction };

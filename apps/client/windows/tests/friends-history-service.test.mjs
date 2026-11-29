@@ -2012,6 +2012,25 @@ test('queueing text requires the current conversation and returns only a durable
   assert.equal(stage.mock.callCount(), 2);
 });
 
+test('an expired initial Signal packet keeps the draft and does not acknowledge a new send', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const stage = t.mock.fn(async () => ({ status: 'signal-recovery-required' }));
+  const service = setup.start({ stage });
+  const peer = { peerId: contact.id };
+  const initial = await service.conversation(peer);
+  assert.deepEqual(await service.saveConversationDraft({ ...peer, token: initial.draftToken, text: 'private draft' }),
+    { status: 'saved' });
+  assert.deepEqual(await service.sendConversation({ ...peer, token: initial.sendToken, text: 'private draft' }),
+    { status: 'signal-recovery-required' });
+  const reopened = await service.conversation(peer);
+  assert.equal(reopened.draft, 'private draft');
+  assert.deepEqual(await service.sendConversation({ ...peer, token: reopened.sendToken, text: 'changed draft' }),
+    { status: 'signal-recovery-required' });
+  assert.equal(stage.mock.callCount(), 2);
+});
+
 test('reply sends require the current conversation, a protected target and an authorized v2 audience', async t => {
   const targetId = id('b');
   let targetVisible = true;

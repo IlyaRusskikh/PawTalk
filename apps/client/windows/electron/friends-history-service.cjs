@@ -1898,6 +1898,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const committed = await observeIntent(intent);
           if (committed === true) markQueued(intent, true);
           else {
+            if (result?.status === 'signal-recovery-required') {
+              forgetIntent(intent);
+              return { status: 'signal-recovery-required' };
+            }
             if (result?.status === 'unavailable' && acceptedConsentProvider()?.trackSiblingConsentRequests === true) {
               current?.acceptedConsent?.wake();
             }

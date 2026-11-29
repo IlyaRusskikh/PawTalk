@@ -1054,6 +1054,7 @@
   "Не удалось изменить состояние контакта.": "Could not update the contact.",
   "Сохраняем сообщение в очереди…": "Adding message to the queue…",
   "Сообщение добавлено в очередь.": "Message added to the queue.",
+  "Клиент не получил квитанцию первого защищённого сообщения. Для отправки нужно заново подтвердить защищённое соединение. Текст остался в редакторе.": "The client did not receive a receipt for the first encrypted message. Reconfirm the secure session before sending. Your text is still in the composer.",
   "Не удалось добавить сообщение в очередь.": "Could not add the message to the queue.",
   "Принять запрос": "Accept request",
   "Отклонить запрос": "Decline request",

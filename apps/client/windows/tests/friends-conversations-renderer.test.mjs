@@ -1695,7 +1695,15 @@ async function run() {
   check(draftSaves.length === draftCountBeforeSend, 'A rejected send changed the persisted draft');
 
   await click('Отправить');
-  const firstQueued = await request(conversationSends, 1, [peerId, c2Original, c2SendToken]);
+  (await request(conversationSends, 1, [peerId, c2Original, c2SendToken])).resolve({ status:'signal-recovery-required' });
+  const recoveryNotice = 'Клиент не получил квитанцию первого защищённого сообщения.';
+  await until(() => exactDraft(c2Original) && draftEditor().closest('form').querySelector('[role="alert"]')
+    ?.textContent.includes(recoveryNotice), 'Expired initial packet did not announce recovery or preserve the composer text');
+  check(conversationSends.length === 2 && draftSaves.length === draftCountBeforeSend && !shown(queuedNotice),
+    'Required Signal recovery retried automatically, changed the stored draft, or reported a queued send');
+
+  await click('Отправить');
+  const firstQueued = await request(conversationSends, 2, [peerId, c2Original, c2SendToken]);
   (await saveDraft(c2Replacement, c2DraftToken)).resolve({ status:'saved' });
   firstQueued.resolve({ status:'queued', messageId:'e'.repeat(64), sendToken:c2NextToken });
   await until(() => shown(queuedNotice) && exactDraft(c2Replacement), 'Queue acknowledgement erased newer editor input');
@@ -1704,7 +1712,7 @@ async function run() {
     'A queued message appeared as an authoritative timeline entry');
 
   check(sendEnter(), 'Composer lost Enter after send token renewal');
-  (await request(conversationSends, 2, [peerId, c2Replacement, c2NextToken])).resolve({
+  (await request(conversationSends, 3, [peerId, c2Replacement, c2NextToken])).resolve({
     status:'queued', messageId:'f'.repeat(64), sendToken:c2ThirdToken,
     item:{ messageId:'f'.repeat(64), text:c2Replacement, direction:'outgoing', sequence:null, sentAtMs:Date.now(), deliveryStatus:'queued' },
   });
@@ -1717,7 +1725,7 @@ async function run() {
   const staleDelivery = await request(deliveryReads, 2, [peerId, deliveryToken, ['f'.repeat(64)]]);
   (await saveDraft(hiddenText, c2DraftToken)).resolve({ status:'saved' });
   check(sendEnter(), 'Composer did not send after clearing an acknowledged draft');
-  const staleSend = await request(conversationSends, 3, [peerId, hiddenText, c2ThirdToken]);
+  const staleSend = await request(conversationSends, 4, [peerId, hiddenText, c2ThirdToken]);
   for (const listener of listeners) listener();
   await until(() => !draftEditor(), 'Revocation left the active composer visible');
   staleSend.resolve({ status:'queued', messageId:'b'.repeat(64), sendToken:'stale-c2-token' });

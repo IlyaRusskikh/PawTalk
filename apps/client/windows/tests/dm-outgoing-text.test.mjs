@@ -8,6 +8,8 @@ import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import dmDelivery from '../electron/dm-message-delivery.cjs';
 import historyCodec from '../electron/dm-outgoing-history.cjs';
+import siblingState from '../electron/friends-sibling-bootstrap-state.cjs';
+import siblingAddress from '../electron/friends-sibling-bootstrap-id.cjs';
 
 const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText } = outgoing;
 const { DMTransactionalState } = storage;
@@ -26,6 +28,31 @@ const now = 100;
 const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
 const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
+
+test('expired first Signal packet stays unknown across reopen and clock rollback until its exact receipt', async t => {
+  const fixtureState = await fixture(t);
+  const digest = id('8');
+  const generationId = id('9');
+  const first = { ...address, envelopeId: siblingAddress.siblingBootstrapEnvelopeId({ ...address, digest, generationId }) };
+  const input = { profileId: first.senderProfileId, deviceId: first.senderDeviceId, peerProfileId: first.recipientProfileId,
+    peerDeviceId: first.recipientDeviceId, digest, generationId };
+  assert.deepEqual(await fixtureState.stage({ address: first }), { status: 'staged' });
+  await fixtureState.raw.transaction(tx => tx.putState('friends-sibling-bootstrap', `${input.profileId}.${digest}`,
+    Buffer.from(JSON.stringify({ messageId }))));
+  const progress = (storage, nowMs) => storage.transaction(tx =>
+    siblingState.readSiblingBootstrapProgress(tx, { ...input, nowMs }));
+  assert.equal(await progress(fixtureState.raw, now), 'awaiting-receipt');
+  assert.equal(await progress(fixtureState.raw, expiresAtMs), 'signal-recovery-required');
+  const reopened = await fixtureState.reopen();
+  assert.equal(await progress(reopened, now), 'signal-recovery-required');
+  const packet = await reopened.transaction(tx => tx.getOutgoing(first));
+  assert.deepEqual(packet.ciphertext, ciphertext);
+  const validReceipt = encodeDMReceipt(first, createHash('sha256').update(ciphertext).digest('hex'));
+  const binding = reopened.delivery(() => ({ async decryptReceipt() { return validReceipt; } }));
+  await acceptDMReceipt({ address: first, ciphertext: Buffer.from([2, 8, 9]), storage: binding });
+  assert.equal(await progress(reopened, expiresAtMs + 1), 'confirmed');
+  assert.equal(fixtureState.attempts(), 1);
+});
 
 test('keeps the v1 text history representation byte-for-byte compatible', () => {
   const text = 'existing outgoing text';

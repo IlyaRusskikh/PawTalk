@@ -27,7 +27,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
 }) {
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(initialText ? 'saved' : 'idle');
-  const [sendStatus, setSendStatus] = useState<'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'error'>('idle');
+  const [sendStatus, setSendStatus] = useState<
+    'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'signal-recovery-required' | 'error'
+  >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
   const [showPreview, setShowPreview] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -123,7 +125,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       if (result.status === 'queued') {
         setSendStatus('queued');
         if (draft.current.revision === submitted.revision) void persist('');
-      } else if (result.status === 'recovered' || result.status === 'retry-ready') setSendStatus(result.status);
+      } else if (result.status === 'recovered' || result.status === 'retry-ready' || result.status === 'signal-recovery-required') {
+        setSendStatus(result.status);
+      }
       else if (result.status === 'locked' || result.status === 'identity-required') onUnavailable();
       else setSendStatus('error');
     } catch {
@@ -228,6 +232,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
     {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}
     {sendStatus === 'retry-ready' && <p role="status">{t('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.')}</p>}
+    {sendStatus === 'signal-recovery-required' && <p className="text-error" role="alert">
+      {t('Клиент не получил квитанцию первого защищённого сообщения. Для отправки нужно заново подтвердить защищённое соединение. Текст остался в редакторе.')}
+    </p>}
     {sendStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить сообщение в очередь.')}</p>}
     {attachmentStatus === 'queued' && <p role="status">{t('Файл добавлен в очередь.')}</p>}
     {attachmentStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить файл в очередь.')}</p>}

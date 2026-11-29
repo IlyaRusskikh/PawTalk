@@ -287,7 +287,10 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       // The protected peer resolver can opt in with verified roster and
       // object authority. Relay discovery itself grants no interactive access.
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment,
-        interactive: peer.interactive, signal, requireCurrent });
+        interactive: peer.interactive, signal, requireCurrent() {
+          requireCurrent();
+          requireLiveExpiry(reference.expiresAtMs);
+        } });
       committed = true;
       requireCurrent();
       const packetDigest = createHash('sha256').update(ciphertext).digest('hex');

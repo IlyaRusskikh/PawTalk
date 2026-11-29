@@ -8,12 +8,15 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction,
   consumePendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
-const { readSiblingBootstrap, settleSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
+const { readSiblingBootstrap, settleSiblingBootstrap, readSiblingBootstrapProgress } = require('./friends-sibling-bootstrap-state.cjs');
+const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
+const { matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
 const pendingDevices = Object.freeze({ status: 'waiting-for-devices' });
+const recoveryRequired = Object.freeze({ status: 'signal-recovery-required' });
 const bindingNamespace = 'dm-native-text-consent';
 const recipientSetNamespace = 'dm-native-text-recipients';
 const maxRecipientDevices = 10;
@@ -184,6 +187,12 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       for (const packet of packets) {
         if (packet.bootstrapRole !== 'initiator' || !scope.route) continue;
         const { digest } = packet.routeBinding;
+        const progress = await readSiblingBootstrapProgress(tx, { profileId, deviceId: localDeviceId, peerProfileId: peerId,
+          peerDeviceId: packet.peerDeviceId, digest, generationId: scope.route.generationId, nowMs: now });
+        if (progress === recoveryRequired.status) {
+          commitBefore = packet.expiresAtMs;
+          return recoveryRequired;
+        }
         const bootstrap = await readSiblingBootstrap(tx, { api, profileId, digest, route: scope.route, peerProfileId: peerId,
           peerDeviceId: packet.peerDeviceId, peerRosterHead: rosterHead, pin: packet.pin, nowMs: now });
         if (!bootstrap || (!bootstrap.bundle && bootstrap.messageId !== messageId)) continue;
@@ -221,7 +230,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         const staged = await stageBoundText(tx, { address, routeBinding, messageId, text, expiresAtMs, requireCurrent,
           allowInitialPreKey: Boolean(bootstrap?.bundle), now: readClock });
         if (staged.status !== expectedStatus) throw new DirectOutboxAuthorityLost();
-        if (bootstrap?.bundle) await settleSiblingBootstrap(tx, profileId, routeBinding.digest, messageId);
+        if (bootstrap?.bundle) await settleSiblingBootstrap(tx, profileId, routeBinding.digest, messageId, expiresAtMs);
       }
       if (savedSet === null) {
         const record = Buffer.alloc(40);
@@ -265,6 +274,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         if (!roster.requireCurrent() || !await roster.verifyPair(tx)) return null;
         const nowMs = clock();
         if (!isTime(nowMs) || nowMs >= roster.expiresAtMs) return null;
+        const scope = { ...roster, localProfileId: profileId, peerProfileId: peerId };
+        const routes = await listFriendsDirectRoutesFromTransaction(tx, { localProfileId: profileId, nowMs });
+        for (const active of routes) {
+          if (!active.active || active.direct.bootstrapRole !== 'initiator' || !matchesSiblingConsent(scope, active)) continue;
+          const progress = await readSiblingBootstrapProgress(tx, { profileId, deviceId: roster.localDeviceId, peerProfileId: peerId,
+            peerDeviceId: active.peerDeviceId, digest: active.digest, generationId: roster.route.generationId, nowMs });
+          if (progress === recoveryRequired.status) return recoveryRequired;
+        }
         return enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs,
           intent: { ...pendingScope(roster, peerId), messageId, text, createdAtMs: nowMs, expiresAtMs: roster.expiresAtMs } });
       }, () => {
@@ -313,9 +330,13 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       const request = { store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, text, signal, requireCurrent };
       if (withPendingTextRoster) {
         const saved = await savePending(request);
+        if (saved?.status === recoveryRequired.status) return recoveryRequired;
         if (!['queued', 'already-queued'].includes(saved?.status)) return unavailable;
         try {
-          return await strictStage(request, saved.intent) ?? pendingDevices;
+          const result = await strictStage(request, saved.intent);
+          // The text is already durable. A concurrently discovered expired
+          // first packet must not turn its queue acknowledgement into a retry.
+          return result?.status === recoveryRequired.status ? pendingDevices : result ?? pendingDevices;
         } catch {
           // The queue writer committed before any ratchet was attempted.
           return pendingDevices;

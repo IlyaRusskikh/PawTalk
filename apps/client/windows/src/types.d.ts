@@ -115,7 +115,7 @@ type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationSendResult = { status: 'queued' | 'recovered'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
   | { status: 'retry-ready'; sendToken: string }
-  | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+  | { status: 'none' | 'signal-recovery-required' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];

@@ -3488,7 +3488,7 @@ function deliveryStore(side, events, { discoveredText = false } = {}) {
   return {
     failCommit: false,
     durable: () => durable,
-    async transaction(callback) {
+    async transaction(callback, beforeCommit) {
       const staged = { ...durable, outgoing: durable.outgoing && { ...durable.outgoing } };
       const result = await callback({
         getIncoming(target) {
@@ -3529,6 +3529,8 @@ function deliveryStore(side, events, { discoveredText = false } = {}) {
         },
       });
       if (this.failCommit) throw new Error('synthetic commit failure');
+      this.onBeforeCommit?.();
+      beforeCommit?.();
       durable = staged;
       events.push(side + ' commit');
       return result;
@@ -3883,6 +3885,31 @@ test('the page lease is rechecked before fetching even if its abort timer has no
   }), /lease expired/);
   assert.equal(controller.signal.aborted, false);
   assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }]);
+});
+
+test('the discovered packet deadline is checked again immediately before durable inbox commit', async t => {
+  let time = Date.now();
+  t.mock.method(Date, 'now', () => time);
+  const expiresAtMs = time + 60_000;
+  const events = [];
+  const storage = deliveryStore('recipient', events, { discoveredText: true });
+  storage.onBeforeCommit = () => { time = expiresAtMs; };
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    if (input.op === 'pending') reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+    else {
+      assert.deepEqual(input, { op: 'fetch', ...address });
+      reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    }
+    return true;
+  });
+  const receipt = await deliveryMailbox(t, { ...recipientClaims, scopes: 4 });
+  assert.deepEqual(await processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims,
+    resolvePeer: () => ({ storage, receiptRoute: receipt.mailbox }),
+  }), { processed: 0, deferred: 0, skipped: 0, failed: 1, nextCursor: null });
+  assert.deepEqual(events, ['decrypt message']);
+  assert.equal(storage.durable().incoming, null);
+  assert.deepEqual(inbox.requests(), [{ op: 'pending', cursor: null }, { op: 'fetch', ...address }]);
+  assert.deepEqual(receipt.requests(), []);
 });
 
 test('pair revocation or worker lease loss stops the next Relay effect', async t => {

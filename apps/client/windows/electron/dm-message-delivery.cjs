@@ -275,7 +275,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     } finally {
       if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
     }
-  });
+  }, () => requireCurrent());
 }
 
 module.exports = { copyDMAddress: copyAddress, encodeDMText, encodeDMReceipt, receiveDMText,
