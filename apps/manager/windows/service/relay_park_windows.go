@@ -51,6 +51,9 @@ func windowsRelayParkFencePath(root string) string {
 // Older Community installations have no launch fence. An existing fence
 // must open as an ordinary single-link file on NTFS or the launch is denied.
 func openWindowsRelayCommunityFence(root string) (windows.Handle, error) {
+	if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
+		return 0, err
+	}
 	path, err := filepath.Abs(windowsRelayParkFencePath(root))
 	if err != nil {
 		return 0, err

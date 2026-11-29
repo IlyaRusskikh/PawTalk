@@ -294,6 +294,11 @@ func control(action, root string) error {
 		return errors.New("invalid service operation")
 	}
 	kind := pieces[1]
+	if kind == "server" && (pieces[0] == "install" || pieces[0] == "start") {
+		if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
+			return err
+		}
+	}
 	if pieces[0] == "install" {
 		programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 		if err != nil {
