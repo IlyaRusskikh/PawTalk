@@ -60,13 +60,14 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 
 func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, electron string) {
 	t.Helper()
-	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, false, "")
+	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, "", "")
 }
 
 func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string,
-	bilateralConsent, revokeConsent bool, nativeHistoryMode string,
+	bilateralConsent bool, revocationMode, nativeHistoryMode string,
 ) {
 	t.Helper()
+	revokeConsent := revocationMode != ""
 	historyDirect := nativeHistoryMode != ""
 	historyRecovery := nativeHistoryMode == "recover"
 	var node string
@@ -301,7 +302,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
-			historyDirect: historyDirect, historyRecovery: historyRecovery, directory: directory}
+			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery, directory: directory}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -347,11 +348,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
 			},
 			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
-			"bilateralConsent": bilateralConsent,
-			"revokeConsent":    revokeConsent,
-			"historyDirect":    historyDirect,
-			"historyRecovery":  historyRecovery,
-			"clockAdvanceMs":   clockAdvance.Milliseconds(),
+			"bilateralConsent":    bilateralConsent,
+			"revokeConsent":       revokeConsent,
+			"selectionRevocation": revocationMode == "selection",
+			"historyDirect":       historyDirect,
+			"historyRecovery":     historyRecovery,
+			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})
 		wantTransitions, wantRoutes := 10, 0
 		if bilateralConsent {

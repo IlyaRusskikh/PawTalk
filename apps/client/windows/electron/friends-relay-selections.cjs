@@ -1,6 +1,7 @@
 'use strict';
 
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
+const { queueFriendsConsentRevocationsFromTransaction } = require('./friends-consent-revocations.cjs');
 
 const namespace = 'friends-relay-selection';
 const maxRecordBytes = 1024;
@@ -77,11 +78,15 @@ function readFriendsRelaySelectionFromTransaction(tx, { localProfileId, localDev
 class FriendsRelaySelections {
   #storage;
   #localProfileId;
+  #clock;
 
-  constructor({ storage, localProfileId }) {
-    if (typeof storage?.transaction !== 'function' || !isId(localProfileId)) throw new Error('Invalid Relay selection store');
+  constructor({ storage, localProfileId, clock = Date.now }) {
+    if (typeof storage?.transaction !== 'function' || !isId(localProfileId) || typeof clock !== 'function') {
+      throw new Error('Invalid Relay selection store');
+    }
     this.#storage = storage;
     this.#localProfileId = localProfileId;
+    this.#clock = clock;
   }
 
   read(input) {
@@ -121,6 +126,9 @@ class FriendsRelaySelections {
       const raw = encode(selection);
       try {
         await tx.putState(namespace, keyFor(scope), raw);
+        if (current.route) {
+          await queueFriendsConsentRevocationsFromTransaction(tx, { ...scope, route: current.route, nowMs: this.#clock() });
+        }
         requireLive();
         return { status: route === null ? 'revoked' : 'selected', selection };
       } finally {

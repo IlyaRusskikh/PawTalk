@@ -3,6 +3,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import cardModule from '../electron/friends-contact-card.cjs';
 import contactExchange from '../electron/friends-contact-exchange.cjs';
+import revocations from '../electron/friends-consent-revocations.cjs';
 import identities from '../electron/friends-root-public.cjs';
 import selectionIPC from '../electron/friends-relay-selection-ipc.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
@@ -11,6 +12,7 @@ import transactional from '../electron/dm-transactional-state.cjs';
 
 const { preparePrivateContactCard } = cardModule;
 const { inspectContactCard, serializeContactCard } = contactExchange;
+const { listFriendsConsentRevocations, trackFriendsConsentFromTransaction } = revocations;
 const { friendsProfileIdForRoot } = identities;
 const { registerFriendsRelaySelectionIPC } = selectionIPC;
 const { FriendsRelaySelections } = selections;
@@ -79,7 +81,7 @@ function fixture(t) {
     },
     withSelectionAccess, confirmChoice: show, onChanged: () => { changes++; }, now: () => currentTime,
   });
-  return { issuer, show, event, scope, choices, withSelectionAccess, changes: () => changes,
+  return { issuer, show, event, scope, choices, storage, withSelectionAccess, changes: () => changes,
     preview: (...args) => handlers.get('friends-relay-choice-preview')(event, ...args),
     reviewRevoke: (...args) => handlers.get('friends-relay-revoke-preview')(event, ...args),
     apply: (...args) => handlers.get('friends-relay-choice-apply')(event, ...args),
@@ -138,6 +140,31 @@ test('identity-only cards, raw endpoints, literal IP routes and unauthorized fra
   f.event.authorized = false;
   await assert.rejects(f.preview(card(f.issuer, [firstRoute])), /Unauthorized IPC/);
   await assert.rejects(f.reviewRevoke(f.issuer.profileId), /Unauthorized IPC/);
+});
+
+test('confirmed Relay replacement and opt-out notify the outbox with the previous consent already queued', async t => {
+  const f = fixture(t);
+  const preview = () => f.preview(card(f.issuer, [firstRoute, secondRoute]));
+  assert.deepEqual(await f.apply((await preview()).choices[0].token), { status: 'selected' });
+  const offers = [firstRoute, secondRoute].map((route, index) => ({ localProfileId,
+    job: { ...f.scope, route, peerDeviceId: id('c'), requestId: id('d') },
+    digest: id(String(7 + index)), nowMs: at, routeExpiresAtMs: at + 20_000 }));
+  for (const offer of offers) assert.equal(await f.storage.transaction(tx => trackFriendsConsentFromTransaction(tx, offer)), true);
+  const pending = () => listFriendsConsentRevocations({ storage: f.storage, localProfileId, nowMs: at });
+
+  assert.deepEqual(await f.apply((await preview()).choices[0].token), { status: 'unchanged' });
+  f.confirmWith(() => false);
+  assert.deepEqual(await f.apply((await f.reviewRevoke(f.issuer.profileId)).choices[0].token), { status: 'cancelled' });
+  assert.deepEqual(await pending(), []);
+  assert.equal(f.changes(), 1);
+
+  f.confirmWith(() => true);
+  assert.deepEqual(await f.apply((await preview()).choices[1].token), { status: 'selected' });
+  assert.equal(f.changes(), 2);
+  assert.deepEqual((await pending()).map(item => item.digest), [offers[0].digest]);
+  assert.deepEqual(await f.apply((await f.reviewRevoke(f.issuer.profileId)).choices[0].token), { status: 'revoked' });
+  assert.equal(f.changes(), 3);
+  assert.deepEqual((await pending()).map(item => item.digest), offers.map(item => item.digest));
 });
 
 test('cancelled or stale confirmations never write the protected Relay preference', async t => {

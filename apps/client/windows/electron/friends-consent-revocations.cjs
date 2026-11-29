@@ -153,15 +153,23 @@ async function trackFriendsConsentFromTransaction(tx, { localProfileId, job, dig
   return tracked === true;
 }
 
-// Called by the same protected transaction that removes or blocks the peer.
-async function queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId, peerProfileId, nowMs }) {
+// A relationship change closes all offers for the peer. A selection change
+// supplies the exact previous route and local device from its writer.
+async function queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId, peerProfileId, localDeviceId, route, nowMs }) {
   checkScope(localProfileId, nowMs);
   if (!isId(peerProfileId) || peerProfileId === localProfileId) throw new TypeError('Invalid Friends consent revocation peer');
+  const scoped = localDeviceId !== undefined || route !== undefined;
+  const previous = scoped ? readPrivateContactCardRoutes([route])?.[0] : null;
+  if (scoped && (!isId(localDeviceId) || !previous || !isId(previous.generationId))) {
+    throw new TypeError('Invalid Friends consent revocation route or device');
+  }
+  const routeBinding = scoped ? JSON.stringify(previous) : null;
   const stored = await readEntries(tx, localProfileId);
   const entries = stored.filter(item => item.routeExpiresAtMs > nowMs);
   let queued = 0;
   for (const entry of entries) {
-    if (entry.peerProfileId === peerProfileId && !entry.pending) {
+    if (entry.peerProfileId === peerProfileId && !entry.pending &&
+        (!scoped || (entry.localDeviceId === localDeviceId && JSON.stringify(entry.route) === routeBinding))) {
       entry.pending = true;
       queued++;
     }

@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
+import revocations from '../electron/friends-consent-revocations.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { FriendsRelaySelections } = selections;
+const { listFriendsConsentRevocations, trackFriendsConsentFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
 const id = value => value.repeat(64);
 const localProfileId = id('a');
@@ -127,4 +129,51 @@ test('the selection fence orders revoke after an existing writer handoff across 
   assert.equal((await optOut).status, 'revoked');
   assert.equal(await late, null);
   assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-handoff', 'record')), Buffer.of(1));
+});
+
+test('changing a selection durably revokes only the exact previous route and keeps stale leases fenced', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-selection-revocations-'));
+  const path = join(directory, 'protected-fixture.sqlite');
+  let storage = openStorage(localProfileId, path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const nowMs = 1_800_000_000_000;
+  let choices = new FriendsRelaySelections({ storage, localProfileId, clock: () => nowMs });
+  const replacing = { ...route, generationId: id('4') };
+  const offer = (digest, override) => ({ localProfileId, nowMs, routeExpiresAtMs: nowMs + 30_000, digest,
+    job: { ...scope, peerDeviceId: id('d'), route, requestId: id('e'), ...override } });
+  const original = offer(id('1'));
+  const replacement = offer(id('2'), { route: replacing });
+  const otherPin = offer(id('3'), { route: { ...route, tlsFingerprint: id('5') } });
+  const otherOrigin = offer(id('4'), { route: { ...route, origin: 'https://other.pawtalk.net' } });
+  const otherDevice = offer(id('5'), { localDeviceId: id('f') });
+  const otherPeer = offer(id('6'), { peerProfileId: id('f') });
+  const change = expectedRevision => ({ ...scope, expectedRevision, requireCurrent });
+  const pending = () => listFriendsConsentRevocations({ storage, localProfileId, nowMs });
+  assert.equal((await choices.select({ ...change(0), route })).status, 'selected');
+  for (const item of [original, replacement, otherPin, otherOrigin, otherDevice, otherPeer]) {
+    assert.equal(await storage.transaction(tx => trackFriendsConsentFromTransaction(tx, item)), true);
+  }
+  const lease = await choices.acquire({ ...scope, route, requireCurrent });
+  assert.equal((await choices.select({ ...change(1), route })).status, 'unchanged');
+  assert.deepEqual(await pending(), []);
+  assert.equal((await choices.select({ ...change(0), route: replacing })).status, 'conflict');
+  assert.deepEqual(await pending(), []);
+
+  let checks = 0;
+  assert.equal((await choices.select({ ...change(1), route: replacing, requireCurrent: () => ++checks < 3 })).status, 'locked');
+  assert.deepEqual(await pending(), [], 'a stale selection writer must roll back its queued revocation too');
+  assert.deepEqual((await choices.read(scope)).route, route);
+  assert.equal((await choices.select({ ...change(1), route: replacing })).status, 'selected');
+  const operations = await pending();
+  assert.deepEqual(operations.map(item => item.digest), [original.digest]);
+
+  await storage.close();
+  storage = openStorage(localProfileId, path);
+  choices = new FriendsRelaySelections({ storage, localProfileId, clock: () => nowMs });
+  assert.deepEqual(await pending(), operations);
+  assert.equal((await choices.revoke(change(2))).status, 'revoked');
+  assert.equal((await choices.select({ ...change(3), route })).status, 'selected');
+  assert.equal(await choices.withCurrent(lease.selection, () => assert.fail('reselection must not revive the old consent'), requireCurrent), null);
+  assert.equal(await storage.transaction(tx => trackFriendsConsentFromTransaction(tx, original)), false);
+  assert.deepEqual((await pending()).map(item => item.digest), [original.digest, replacement.digest]);
 });

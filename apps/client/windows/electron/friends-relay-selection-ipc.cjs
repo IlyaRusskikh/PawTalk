@@ -8,8 +8,8 @@ const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
-function selectedChoices(scope) {
-  return new FriendsRelaySelections({ storage: scope.storage, localProfileId: scope.profileId });
+function selectedChoices(scope, clock) {
+  return new FriendsRelaySelections({ storage: scope.storage, localProfileId: scope.profileId, clock });
 }
 
 async function canChoose(scope, peerProfileId, peerRoot, tx) {
@@ -108,7 +108,7 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
           return scope.requireCurrent() && (expiresAtMs === undefined || now() < expiresAtMs);
         };
         if (scope.profileId !== profileId || scope.localDeviceId !== localDeviceId || !requireCurrent()) return null;
-        const selections = selectedChoices(scope);
+        const selections = selectedChoices(scope, now);
         const input = { localDeviceId, peerProfileId, expectedRevision: revision, requireCurrent };
         return operation === 'select'
           ? selections.select({ ...input, route, authorizeInTransaction: tx => canChoose(scope, peerProfileId, peerRoot, tx) })

@@ -30,29 +30,30 @@ type relayNativeHistoryPacket struct {
 // first successful submit reply after publication and the first receipt
 // acknowledgement before that request can enter the mailbox.
 type relayFirstContactLostReply struct {
-	next             http.Handler
-	bilateralConsent bool
-	revokeConsent    bool
-	historyDirect    bool
-	historyRecovery  bool
-	directory        string
-	mu               sync.Mutex
-	attempts         []relayNativeFirstContactAttempt
-	acknowledgements []relayNativeFirstContactAttempt
-	resolved         []relayNativeFirstContactAttempt
-	resolutionACKs   []relayNativeFirstContactAttempt
-	fetches          int
-	identityReads    int
-	halfConfirmed    string
-	consentReplies   []bool
-	confirmedDigest  string
-	recoveryLookups  []string
-	recoveryIssuance int
-	offlineRequests  int
-	directSubmits    []int
-	historyPackets   []relayNativeHistoryPacket
-	invalidations    []relayNativeFirstContactAttempt
-	invalidateStatus []int
+	next                http.Handler
+	bilateralConsent    bool
+	revokeConsent       bool
+	selectionRevocation bool
+	historyDirect       bool
+	historyRecovery     bool
+	directory           string
+	mu                  sync.Mutex
+	attempts            []relayNativeFirstContactAttempt
+	acknowledgements    []relayNativeFirstContactAttempt
+	resolved            []relayNativeFirstContactAttempt
+	resolutionACKs      []relayNativeFirstContactAttempt
+	fetches             int
+	identityReads       int
+	halfConfirmed       string
+	consentReplies      []bool
+	confirmedDigest     string
+	recoveryLookups     []string
+	recoveryIssuance    int
+	offlineRequests     int
+	directSubmits       []int
+	historyPackets      []relayNativeHistoryPacket
+	invalidations       []relayNativeFirstContactAttempt
+	invalidateStatus    []int
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +379,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			invalidateStatus[0] != http.StatusOK || invalidateStatus[1] != http.StatusOK {
 			t.Fatalf("expected an exact successful revocation retry, attempts=%d statuses=%v", len(invalidations), invalidateStatus)
 		}
-		t.Log("native block revoked both Relay directions; after a lost reply and storage reopen the exact invalidation settled and prior direct traffic was denied")
+		if lost.selectionRevocation {
+			t.Log("native selection opt-out revoked both Relay directions; reselecting the route did not revive it and the exact invalidation settled after reopen")
+		} else {
+			t.Log("native block revoked both Relay directions; after a lost reply and storage reopen the exact invalidation settled and prior direct traffic was denied")
+		}
 	}
 	if lost.historyRecovery {
 		if !validHexID(confirmedDigest, 64) || len(recoveryLookups) < 2 || recoveryIssuance != 0 || offlineRequests == 0 {

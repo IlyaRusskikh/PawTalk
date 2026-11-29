@@ -103,7 +103,7 @@ async function assertProtectedSignalIdentity(api, party) {
   assert.deepEqual(current, party.signal);
 }
 
-async function directNativeExchange({ api, sender, recipient, route, signal, openTLS, activate, block }) {
+async function directNativeExchange({ api, sender, recipient, route, signal, openTLS, activate, revoke }) {
   const sessions = [];
   try {
     for (const party of [sender, recipient]) {
@@ -128,8 +128,8 @@ async function directNativeExchange({ api, sender, recipient, route, signal, ope
     assert.deepEqual(fetched.ciphertext, ciphertext);
     const decrypted = await recipient.storage.transaction(tx => binding(recipient, sender)(tx).decryptMessage(address, fetched.ciphertext));
     assert.deepEqual(decrypted, plain);
-    if (block) {
-      await block();
+    if (revoke) {
+      await revoke();
       await assert.rejects(() => incoming.fetch(reference), { code: 'DM_RELAY_MAILBOX_DENIED' });
       await assert.rejects(() => outgoing.submit(envelope), { code: 'DM_RELAY_MAILBOX_DENIED' });
     }
@@ -209,7 +209,7 @@ async function sendThroughHistory({ sender, recipient, senderHistory, recipientH
 }
 
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
-  historyDirect, historyRecovery, clockAdvanceMs }) {
+  selectionRevocation, historyDirect, historyRecovery, clockAdvanceMs }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
   let allowRecipientConsent = false;
@@ -282,12 +282,27 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       const halfConfirmed = path.join(temporary, 'half-confirmed');
       while (!existsSync(halfConfirmed)) await delay(50, undefined, { signal });
       assert.equal(observations.size, 0);
-      const block = revokeConsent ? async () => {
+      const revoke = revokeConsent ? async () => {
         const peerId = sender.local.profileId;
-        const inspected = await recipientHistory.getRelationship({ peerId });
-        assert.equal(inspected.relationship, 'friends');
-        assert.deepEqual(await recipientHistory.changeRelationship({ peerId, token: inspected.token, action: 'block' }),
-          { status: 'updated' });
+        if (selectionRevocation) {
+          await recipientHistory.withRelaySelectionAccess(profileId => recipient.devices.get(profileId), async scope => {
+            const choices = new FriendsRelaySelections({ storage: scope.storage, localProfileId: scope.profileId, clock });
+            const slot = { localDeviceId: scope.localDeviceId, peerProfileId: peerId };
+            const previous = await choices.read(slot);
+            assert.deepEqual(previous.route, route);
+            const revoked = await choices.revoke({ ...slot, expectedRevision: previous.revision, requireCurrent: scope.requireCurrent });
+            assert.equal(revoked.status, 'revoked');
+            const selected = await choices.select({ ...slot, route, expectedRevision: revoked.selection.revision,
+              requireCurrent: scope.requireCurrent });
+            assert.equal(selected.status, 'selected');
+          });
+          await recipientHistory.resumeOutbox();
+        } else {
+          const inspected = await recipientHistory.getRelationship({ peerId });
+          assert.equal(inspected.relationship, 'friends');
+          assert.deepEqual(await recipientHistory.changeRelationship({ peerId, token: inspected.token, action: 'block' }),
+            { status: 'updated' });
+        }
         while (revocations === 0) await delay(50, undefined, { signal });
         assert.equal(revocationSettled, false, 'lost authenticated reply must leave the revocation pending');
         await recipientHistory.close();
@@ -295,7 +310,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         assert.equal((await listFriendsConsentRevocations({ storage: recipient.storage, localProfileId: recipient.local.profileId,
           nowMs: clock() })).length, 1, 'the pending invalidation must survive reopen');
         recipientHistory = createHistory(recipient, createActions(recipient));
-        assert.equal((await recipientHistory.getRelationship({ peerId })).relationship, 'blocked');
+        assert.equal((await recipientHistory.getRelationship({ peerId })).relationship, selectionRevocation ? 'friends' : 'blocked');
         try {
           while (!revocationSettled) await delay(50, undefined, { signal });
         } catch (error) {
@@ -356,7 +371,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         }
         historyMessage = await sendThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, restoreOnline });
       } else {
-        directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, block, activate });
+        directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, revoke, activate });
       }
     }
   } finally {
@@ -368,7 +383,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: party.local.profileId });
     const snapshot = await pairs.readPair(party.local.profileId, peer.local.profileId);
     assert.equal(snapshot.peerRoot, peer.root.profileKey);
-    if (revokeConsent && party === recipient) {
+    if (revokeConsent && !selectionRevocation && party === recipient) {
       assert.equal(snapshot.pair.friendSinceMs, null);
       assert.equal(snapshot.pair.blocked, true);
     } else {
@@ -506,7 +521,7 @@ async function exercise(fixture, api, native) {
     mailbox = undefined;
     const exchange = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS,
       bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent, historyDirect: fixture.historyDirect,
-      historyRecovery: fixture.historyRecovery, clockAdvanceMs: fixture.clockAdvanceMs });
+      selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, clockAdvanceMs: fixture.clockAdvanceMs });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
