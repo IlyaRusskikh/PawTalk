@@ -2812,6 +2812,26 @@ test('a framed denial stays generic and does not prevent a following operation',
   mailbox.close();
 });
 
+test('pending friend request listing supports a single guarded receive handoff', async t => {
+  const page = { items: [], nextCursor: null };
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'pendingFriend', cursor: null });
+    reply(response, 200, page);
+    return true;
+  }, undefined, { scopes: 2 });
+  const mailbox = await relay.open();
+  let late;
+  await assert.rejects(mailbox.pendingFriendRequests(null, { withSend(start) { late = start; } }), invalid);
+  assert.throws(() => late(), invalid);
+  await assert.rejects(mailbox.pendingFriendRequests(null, { beforeSend() {}, withSend() {} }), invalid);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  assert.deepEqual(await mailbox.pendingFriendRequests(null, { withSend(start) {
+    start();
+    assert.throws(() => start(), invalid);
+  } }), page);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'pendingFriend']);
+});
+
 test('fails closed for redirects, unsolicited response shape, oversized replies and interrupted streams', async t => {
   const scenarios = [
     ['redirect', protocol, (response, reply) => reply(response, 302, {}, { Location: 'https://127.0.0.1:1/' })],

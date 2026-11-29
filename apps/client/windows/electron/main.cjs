@@ -28,6 +28,7 @@ const { createFriendsFirstContactDispatch } = require('./friends-first-contact-d
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
 const { createNativeFriendsFirstContactWorker } = require('./friends-native-first-contact-worker.cjs');
+const { createNativeFriendsFirstContactReceiver } = require('./friends-native-first-contact-receiver.cjs');
 const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
 const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
@@ -124,6 +125,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeSignal = firstContact?.nativeSignal;
   const protectedMessaging = nativeSignal ? { ...messaging, firstContactRequests: {
     openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeSignal, ...scope,
+      identity, devices: relayDevice, rosters: rosterReader }),
+    openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeSignal, ...scope,
       identity, devices: relayDevice, rosters: rosterReader }),
   } } : messaging;
   let documentReady = false;
@@ -601,13 +604,19 @@ module.exports = Object.freeze({
     const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
     const nativeSignal = firstContactRequests?.nativeSignal;
     const openFirstContactWorker = firstContactRequests?.openWorker;
+    const openFirstContactReceiver = firstContactRequests?.openReceiver;
     const validNativeSignal = nativeSignal && typeof nativeSignal.api?.PrivateKey?.deserialize === 'function' &&
-      typeof nativeSignal.api.signalEncrypt === 'function' && ['community-members', 'codes-only'].includes(nativeSignal.policy) &&
+      typeof nativeSignal.api.signalEncrypt === 'function' && typeof nativeSignal.api.signalDecryptPreKey === 'function' &&
+      ['community-members', 'codes-only'].includes(nativeSignal.policy) &&
       Number.isSafeInteger(nativeSignal.maximumRequests) && nativeSignal.maximumRequests > 0 &&
-      (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function');
+      (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function') &&
+      (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function');
     if (firstContactRequests !== undefined &&
         (nativeSignal === undefined ? typeof openFirstContactWorker !== 'function' : !validNativeSignal || openFirstContactWorker !== undefined)) {
       throw new Error('Development Friends first-contact requests cannot be configured');
+    }
+    if (openFirstContactReceiver !== undefined && (nativeSignal !== undefined || typeof openFirstContactReceiver !== 'function')) {
+      throw new Error('Development Friends first-contact receiver cannot be configured');
     }
     if (firstContactRequests?.resolveAdmission !== undefined && typeof firstContactRequests.resolveAdmission !== 'function') {
       throw new Error('Development Friends first-contact requests cannot be configured');
@@ -656,8 +665,10 @@ module.exports = Object.freeze({
       }) }),
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
-          maximumRequests: nativeSignal.maximumRequests, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal) }) }
-          : { openWorker: openFirstContactWorker.bind(firstContactRequests) }) }) }),
+          maximumRequests: nativeSignal.maximumRequests, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
+          authorizePending: nativeSignal.authorizePending?.bind(nativeSignal) }) }
+          : { openWorker: openFirstContactWorker.bind(firstContactRequests),
+            openReceiver: openFirstContactReceiver?.bind(firstContactRequests) }) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),
         subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),
       ...(outbox && { outbox: Object.freeze({

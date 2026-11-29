@@ -895,6 +895,142 @@ test('the first-contact outbox resumes the saved intent and aborts before closin
   assert.deepEqual(events, ['worker stopped', 'closed']);
 });
 
+test('first-contact polling keeps one foreground receiver and publishes only committed changes', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const badge = t.mock.fn();
+  const timeline = t.mock.fn();
+  const setup = conversationFixture(t, badge);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const events = [];
+  const scopes = [];
+  const polls = [];
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({ firstContactRequests: { async openReceiver(scope) {
+    scopes.push(scope);
+    const pollCount = () => polls.filter(item => item === scope).length;
+    return {
+      async poll() {
+        polls.push(scope);
+        await scope.storage.transaction(tx => tx.getState('fixture-receiver', profileId));
+        if (scopes.length > 1) return { committed: 0 };
+        if (pollCount() === 1) return { committed: 0, more: true };
+        if (pollCount() === 2) return { committed: 1 };
+        entered.resolve();
+        await release.promise;
+        events.push('poll released');
+        return { committed: 1, more: true };
+      },
+      close() { events.push('receiver closed'); },
+    };
+  } } }, undefined, timeline);
+
+  await service.resumeOutbox();
+  await nextTurn();
+  assert.equal(scopes.length, 1);
+  assert.equal(scopes[0].profileId, profileId);
+  assert.equal(scopes[0].requireCurrent(), true);
+  assert.notEqual(scopes[0].storage, setup.store, 'receiver must retain the scoped writer');
+  assert.deepEqual(polls, [scopes[0]]);
+  assert.equal(timeline.mock.callCount(), 0);
+
+  await service.resumeOutbox();
+  t.mock.timers.tick(99);
+  await nextTurn();
+  assert.equal(polls.length, 1, 'foreground wake cannot skip the bounded next-page delay');
+  t.mock.timers.tick(151);
+  await nextTurn();
+  assert.deepEqual(polls, [scopes[0], scopes[0]]);
+  assert.equal(badge.mock.callCount(), 1);
+  assert.equal(timeline.mock.callCount(), 1);
+
+  t.mock.timers.tick(4999);
+  await nextTurn();
+  assert.equal(polls.length, 2, 'a completed sweep waits for normal polling');
+  await service.resumeOutbox();
+  await entered.promise;
+  assert.deepEqual(polls, [scopes[0], scopes[0], scopes[0]]);
+  setup.setForeground(false);
+  const retired = service.invalidate();
+  assert.equal(scopes[0].signal.aborted, true);
+  assert.deepEqual(events, ['receiver closed'], 'lock stops the mailbox but joins its pending poll');
+  assert.throws(() => scopes[0].storage.transaction(() => assert.fail('revoked writer')), { status: 'locked' });
+  release.resolve();
+  await retired;
+  t.mock.timers.tick(60_000);
+  await nextTurn();
+  assert.deepEqual(events, ['receiver closed', 'poll released', 'store closed']);
+  assert.equal(polls.length, 3);
+  assert.equal(badge.mock.callCount(), 1);
+  assert.equal(timeline.mock.callCount(), 1, 'late results cannot notify after lock');
+
+  setup.setForeground(true);
+  await service.resumeOutbox();
+  await nextTurn();
+  assert.equal(scopes.length, 2);
+  assert.equal(scopes[1].signal.aborted, false);
+  assert.notEqual(scopes[1].storage, scopes[0].storage);
+  assert.equal(polls.at(-1), scopes[1]);
+  await service.close();
+  assert.deepEqual(events.slice(-2), ['receiver closed', 'store closed'], 'cancel an idle wait before closing its store');
+});
+
+test('first-contact provider is dormant when absent and closes a late receiver before the store', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const dormant = setup.start({ firstContactRequests: {} });
+  await dormant.resumeOutbox();
+  assert.equal(setup.openStore.mock.callCount(), 0);
+  await dormant.close();
+  const opening = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const events = [];
+  const poll = t.mock.fn(async () => ({ committed: 1 }));
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({ firstContactRequests: { async openReceiver(scope) {
+    opening.resolve(scope);
+    await release.promise;
+    events.push('factory returned');
+    return { poll, close() { events.push('receiver closed'); } };
+  } } });
+  await service.resumeOutbox();
+  const scope = await opening.promise;
+  setup.setForeground(false);
+  const retired = service.invalidate();
+  assert.equal(scope.signal.aborted, true);
+  assert.deepEqual(events, []);
+  release.resolve();
+  await retired;
+  assert.deepEqual(events, ['factory returned', 'receiver closed', 'store closed']);
+  assert.equal(poll.mock.callCount(), 0);
+});
+
+test('a receiver that cannot open yet retries within the same foreground lease', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setup = conversationFixture(t);
+  const scopes = [];
+  const poll = t.mock.fn(async () => ({ committed: 0, more: false }));
+  const close = t.mock.fn();
+  const service = setup.start({ firstContactRequests: { async openReceiver(scope) {
+    scopes.push(scope);
+    if (scopes.length === 1) throw new Error('Signal state not ready');
+    return { poll, close };
+  } } });
+  await service.resumeOutbox();
+  await nextTurn();
+  assert.equal(scopes.length, 1);
+  assert.equal(poll.mock.callCount(), 0);
+  await service.resumeOutbox();
+  await nextTurn();
+  assert.equal(scopes.length, 2);
+  assert.equal(scopes[1].signal, scopes[0].signal);
+  assert.equal(scopes[1].storage, scopes[0].storage);
+  assert.equal(poll.mock.callCount(), 1);
+  await service.close();
+  assert.equal(close.mock.callCount(), 1);
+});
+
 test('explicit outgoing removal and mixed clear preserve the legacy incoming request scope', async t => {
   const outgoingRemove = t.mock.fn(async () => true);
   const mixedClear = t.mock.fn(async ({ mayContinue }) => { assert.equal(mayContinue(), true); });

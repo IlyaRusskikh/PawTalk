@@ -272,8 +272,9 @@ test('crossed consent needs local authorization before any new state can commit'
     return true;
   } }), { status: 'authority-expired' });
   assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
-  assert.deepEqual(await commitFirstContactPacket({ ...args, authorizePending(pending) {
+  assert.deepEqual(await commitFirstContactPacket({ ...args, async authorizePending(pending, tx) {
     assert.deepEqual(pending, outgoing);
+    assert.ok(await tx.getState('fixture-native', 'ec-spent'));
     return true;
   } }), { status: 'committed', decision: 'friends' });
   const pair = await store.readPair(input.localProfileId, input.senderProfileId);

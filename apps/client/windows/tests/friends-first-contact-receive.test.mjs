@@ -118,7 +118,7 @@ function openStorage(profileId, path) {
   }, profileId);
 }
 
-function receiver(setup) {
+function receiver(setup, guarded = false) {
   const { local, localRoot, sender, senderDevice, reference, plaintext, signalPublicKey, initial, updated } = setup;
   const rosterSlots = new Map();
   const checkpointCredentials = {
@@ -139,6 +139,13 @@ function receiver(setup) {
   const badCiphertext = Buffer.of(3, 41, 93);
   const returnedCursor = keyId(23);
   let firstOpenError;
+  let failAfterValid;
+  let localHeld = false;
+  let peerHeld = false;
+  let localLive = true;
+  let retireBefore;
+  let beforeAck;
+  const notices = [];
   class FixturePublicKey {
     static deserialize(bytes) { return new FixturePublicKey(bytes); }
     constructor(bytes) { this.bytes = Buffer.from(bytes); }
@@ -146,36 +153,85 @@ function receiver(setup) {
   }
   const api = { PublicKey: FixturePublicKey, CiphertextMessageType: { PreKey: 3 } };
 
-  async function advanceRoster(rosters) {
-    const observation = await rosters.observe({ ...scope, proof: updated.proof, headProof: initial.proof, nowMs: now });
+  async function advanceRoster() {
+    const observation = await observe({ ...scope, proof: updated.proof, headProof: initial.proof, nowMs: now });
     assert.equal(observation.decision, 'accepted');
   }
 
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(checkpointCredentials));
+  const observe = rosters.observe.bind(rosters);
+  if (guarded) {
+    const use = rosters.useCurrentDevice.bind(rosters);
+    const observeChain = rosters.observeChain.bind(rosters);
+    rosters.observe = input => {
+      assert.equal(localHeld && !peerHeld, true);
+      return observe(input);
+    };
+    rosters.observeChain = input => {
+      assert.equal(localHeld && !peerHeld, true);
+      return observeChain(input);
+    };
+    rosters.useCurrentDevice = (input, callback) => use(input, async device => {
+      assert.equal(localHeld, true);
+      assert.equal(peerHeld, false);
+      peerHeld = true;
+      try { return await callback(device); }
+      finally { peerHeld = false; }
+    });
+  }
+
+  async function withLocal(work) {
+    if (!localLive) return null;
+    assert.equal(localHeld || peerHeld, false);
+    localHeld = true;
+    try { return await work(() => localHeld && localLive); }
+    finally { localHeld = false; }
+  }
+
+  async function metadataHandoff(phase, { withSend, beforeSend }) {
+    if (phase === retireBefore) localLive = false;
+    if (guarded) {
+      assert.equal(beforeSend, undefined);
+      await withSend(() => {
+        assert.equal(localHeld, true);
+        assert.equal(peerHeld, false);
+        relayCalls.push(phase);
+      });
+      assert.equal(localHeld || peerHeld, false);
+    } else {
+      assert.equal(withSend, undefined);
+      await beforeSend();
+      relayCalls.push(phase);
+    }
+  }
 
   async function process(storage) {
     const expectedTarget = { senderId: sender.profileId, requestId: reference.requestId };
     const mailbox = {
-      async pendingFriendRequests(cursor, { beforeSend }) {
+      async pendingFriendRequests(cursor, guard) {
         assert.equal(cursor, null);
-        await beforeSend();
-        relayCalls.push('list');
+        await metadataHandoff('list', guard);
+        if (failAfterValid) return { items: [reference, badReference], nextCursor: returnedCursor };
         return firstOpenError ? { items: [badReference, reference], nextCursor: returnedCursor }
           : { items: [reference], nextCursor: null };
       },
-      async fetchFriendRequestSender(target, { beforeSend }) {
+      async fetchFriendRequestSender(target, guard) {
         assert.deepEqual(target, firstOpenError && target.requestId === badReference.requestId
           ? { ...expectedTarget, requestId: badReference.requestId } : expectedTarget);
-        await beforeSend();
-        relayCalls.push('sender-proof');
+        await metadataHandoff('sender-proof', guard);
+        if (retireBefore === 'observe') localLive = false;
         return metadata;
       },
       async fetchFriendRequest(target, { withSend }) {
         const badPacket = firstOpenError && target.requestId === badReference.requestId;
         assert.deepEqual(target, badPacket ? { ...expectedTarget, requestId: badReference.requestId } : expectedTarget);
-        if (rotateWhen === 'before') await advanceRoster(rosters);
-        await withSend(() => { relayCalls.push('ciphertext'); });
-        if (rotateWhen === 'after') await advanceRoster(rosters);
+        if (rotateWhen === 'before') await advanceRoster();
+        await withSend(() => {
+          if (guarded) assert.equal(localHeld && peerHeld, true);
+          relayCalls.push('ciphertext');
+        });
+        assert.equal(localHeld || peerHeld, false);
+        if (rotateWhen === 'after') await advanceRoster();
         return { ciphertext: badPacket ? badCiphertext : ciphertext, expiresAtMs: packetExpiry };
       },
       async acknowledgeFriendRequest(target, { withSend }) {
@@ -185,8 +241,17 @@ function receiver(setup) {
         const pair = await new FriendsPairStore({ storage, localProfileId: local.profileId })
           .readPair(local.profileId, sender.profileId);
         assert.equal(pair?.pair.requests[0]?.requestId, reference.requestId);
-        if (rotateWhen === 'ack') await advanceRoster(rosters);
-        await withSend(() => { relayCalls.push('acknowledge'); });
+        if (rotateWhen === 'ack') await advanceRoster();
+        await beforeAck?.();
+        await withSend(() => {
+          if (guarded) {
+            assert.equal(localHeld, true);
+            assert.equal(peerHeld, false);
+            assert.equal(notices.length, 1);
+          }
+          relayCalls.push('acknowledge');
+        });
+        assert.equal(localHeld || peerHeld, false);
         if (loseNextAck) {
           loseNextAck = false;
           throw Object.assign(new Error('Relay mailbox closed'), { code: 'DM_RELAY_MAILBOX_CLOSED' });
@@ -198,15 +263,19 @@ function receiver(setup) {
     };
     if (chainResponse) {
       mailbox.supportsFriendRosterChain = true;
-      mailbox.fetchFriendRequestRosterChain = async (target, { beforeSend }) => {
-        await beforeSend();
-        relayCalls.push('roster-chain');
+      mailbox.fetchFriendRequestRosterChain = async (target, guard) => {
+        await metadataHandoff('roster-chain', guard);
         return chainResponse(target);
       };
     }
     return processFirstContactInboxPage({
       mailbox, local, localRoot, storage, rosters, api, leaseExpiresAtMs: at + 120_000,
       requireCurrent: () => true, policy: 'community-members', maximumRequests: 8, now: () => now,
+      ...(guarded && { withLocal, onCommitted(...args) {
+        assert.deepEqual(args, []);
+        assert.equal(localHeld || peerHeld, false);
+        notices.push('committed');
+      } }),
       readRosterHistory: () => knownHead && { headProof: knownHead },
       bindSignal({ api: supplied, local: recipient, peer }) {
         assert.equal(supplied, api);
@@ -216,6 +285,7 @@ function receiver(setup) {
         assert.equal(peer.publicKey.serialize().toString('base64url'), signalPublicKey);
         return tx => ({
           async decryptMessage(address, bytes) {
+            if (guarded) assert.equal(localHeld && peerHeld, true);
             opens++;
             const badPacket = firstOpenError && address.envelopeId === badReference.requestId;
             assert.deepEqual(address, {
@@ -232,9 +302,13 @@ function receiver(setup) {
       },
     });
   }
-  return { process, relayCalls, badReference, returnedCursor, openCount: () => opens, checkpointCount: () => rosterSlots.size,
+  return { process, relayCalls, notices, badReference, returnedCursor, openCount: () => opens, checkpointCount: () => rosterSlots.size,
     failFirstOpen: error => { firstOpenError = error; },
-    seedRoster: (proof, nowMs, headProof) => rosters.observe({ ...scope, proof, nowMs, headProof }),
+    failLaterOpen(error) { firstOpenError = error; failAfterValid = true; },
+    retire() { localLive = false; },
+    retireBefore(phase) { retireBefore = phase; },
+    beforeAck(callback) { beforeAck = callback; },
+    seedRoster: (proof, nowMs, headProof) => observe({ ...scope, proof, nowMs, headProof }),
     withKnownHead: value => { knownHead = value; },
     withChain: value => { chainResponse = value; },
     withCiphertext: value => { ciphertext = value; },
@@ -424,6 +498,95 @@ test('first contact obtains the exact missing signed chain without using expired
       }
     });
   }
+});
+
+test('native receive fences metadata and both rosters, then ACKs an exact replay without a peer fence', async t => {
+  const setup = example({ initialExpiry: at + 15_000, renewedExpiry: at + 20_000 });
+  const fixture = receiver(setup, true);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  t.after(() => storage.close());
+  assert.equal((await fixture.seedRoster(setup.initial.proof, at + 10_000)).decision, 'accepted');
+  fixture.withMetadata({ ...setup.metadata, roster: setup.newest.proof, previousRoster: setup.initial.proof, verifiedAtMs: at + 5_000 });
+  fixture.withChain(() => [setup.initial.proof, setup.renewed.proof]);
+  fixture.loseAcknowledgement();
+  assert.deepEqual(await fixture.process(storage), counts({ committed: 1, ackDeferred: 1 }));
+  assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'roster-chain', 'ciphertext', 'acknowledge']);
+  assert.deepEqual(fixture.notices, ['committed']);
+  assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1, settled: 1 }));
+  assert.deepEqual(fixture.relayCalls.slice(-2), ['list', 'acknowledge']);
+  assert.deepEqual(fixture.notices, ['committed']);
+  assert.equal(fixture.openCount(), 1);
+});
+
+test('native receive withholds sender metadata on local retirement', async t => {
+  const setup = example();
+  const fixture = receiver(setup, true);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  t.after(() => storage.close());
+  fixture.retireBefore('sender-proof');
+  assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+  assert.deepEqual(fixture.relayCalls, ['list']);
+  assert.equal(fixture.openCount(), 0);
+});
+
+test('native receive does not cache sender roster metadata after the local fence is retired', async t => {
+  const setup = example();
+  const fixture = receiver(setup, true);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  t.after(() => storage.close());
+  fixture.retireBefore('observe');
+  assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+  assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof']);
+  assert.equal(fixture.openCount(), 0);
+  assert.equal(fixture.checkpointCount(), 0);
+});
+
+test('native receive rolls back Signal, pair and receipt after losing local authority at commit', async t => {
+  const setup = example();
+  const { local, sender, reference } = setup;
+  const fixture = receiver(setup, true);
+  const raw = openStorage(local.profileId, ':memory:');
+  t.after(() => raw.close());
+  const storage = { transaction: (work, beforeCommit) => raw.transaction(work, beforeCommit && (() => {
+    fixture.retire();
+    beforeCommit();
+  })) };
+  assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+  assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'ciphertext']);
+  assert.equal(fixture.openCount(), 1);
+  assert.deepEqual(fixture.notices, []);
+  assert.equal(await raw.transaction(tx => tx.getState('fixture-native', reference.requestId)), null);
+  assert.equal(await new FriendsPairStore({ storage: raw, localProfileId: local.profileId }).readPair(local.profileId, sender.profileId), null);
+  assert.equal(await loadFirstContactReceipt({ storage: raw, localProfileId: local.profileId, localDeviceId: local.deviceId,
+    senderProfileId: sender.profileId, requestId: reference.requestId }), null);
+});
+
+test('a committed item has already been reported when a later page item fails', async t => {
+  const setup = example();
+  const fixture = receiver(setup, true);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  t.after(() => storage.close());
+  const failure = new Error('fixture failed on second item');
+  fixture.failLaterOpen(failure);
+  await assert.rejects(fixture.process(storage), error => error === failure);
+  assert.deepEqual(fixture.notices, ['committed']);
+  assert.deepEqual(fixture.relayCalls,
+    ['list', 'sender-proof', 'ciphertext', 'acknowledge', 'sender-proof', 'ciphertext']);
+  assert.ok(await loadFirstContactReceipt({ storage, localProfileId: setup.local.profileId, localDeviceId: setup.local.deviceId,
+    senderProfileId: setup.sender.profileId, requestId: setup.reference.requestId }));
+});
+
+test('native ACK re-reads the exact durable receipt immediately before sending', async t => {
+  const setup = example();
+  const { local, sender, reference } = setup;
+  const fixture = receiver(setup, true);
+  const storage = openStorage(local.profileId, ':memory:');
+  t.after(() => storage.close());
+  fixture.beforeAck(() => storage.transaction(tx => tx.removeState('friends-first-contact-inbox',
+    `${local.profileId}.${sender.profileId}.${reference.requestId}`)));
+  assert.deepEqual(await fixture.process(storage), counts({ committed: 1, ackDeferred: 1 }));
+  assert.deepEqual(fixture.relayCalls, ['list', 'sender-proof', 'ciphertext']);
+  assert.deepEqual(fixture.notices, ['committed']);
 });
 
 test('known signed roster update fences fetch and commit', async t => {

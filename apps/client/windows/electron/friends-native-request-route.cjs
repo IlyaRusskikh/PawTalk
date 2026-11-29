@@ -6,7 +6,7 @@ const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 // Selection is the outer gate for transport. Signing owns the device key
 // gate and may only take the inner admission and roster gates.
 async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage, route, profileId,
-  localDeviceId, peerProfileId, requireCurrent, signal, clock }) {
+  localDeviceId, peerProfileId, receive = false, requireCurrent, signal, clock }) {
   let lastTime = 0;
   let released = false;
   function readTime() {
@@ -23,9 +23,12 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
   const local = await devices.get(profileId);
   if (local?.profileId !== profileId || local.deviceId !== localDeviceId || !live()) return null;
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
-  const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
-  const selection = await selections.acquire({ route, localDeviceId, peerProfileId, requireCurrent: live });
-  if (!selection) return null;
+  let selection;
+  if (!receive) {
+    const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
+    selection = await selections.acquire({ route, localDeviceId, peerProfileId, requireCurrent: live });
+    if (!selection) return null;
+  }
   const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
   const { result: saved } = await admissions.read({ relayId, deviceId: localDeviceId });
   if (!saved) return null;
@@ -64,7 +67,7 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
     requireCurrent: requireLive,
     readTime,
     withAuthority,
-    withCurrent: work => selection.withCurrent(() => withAuthority(work)),
+    withCurrent: work => selection ? selection.withCurrent(() => withAuthority(work)) : withAuthority(work),
     signChallenge: challenge => devices.signRelayChallenge({ ...challenge, clock,
       withCurrent: work => withAuthority(current => current() ? work() : null) }),
     release() { released = true; },

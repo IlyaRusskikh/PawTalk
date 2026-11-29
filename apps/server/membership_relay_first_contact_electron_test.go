@@ -21,12 +21,16 @@ type relayNativeFirstContactAttempt struct {
 	digest    string
 }
 
-// The real mailbox processes both requests. The fixture discards only the
-// first successful application reply after durable reservation/publication.
+// The real mailbox processes both submissions. The fixture discards only the
+// first successful submit reply after publication and the first receipt
+// acknowledgement before that request can enter the mailbox.
 type relayFirstContactLostReply struct {
-	next     http.Handler
-	mu       sync.Mutex
-	attempts []relayNativeFirstContactAttempt
+	next             http.Handler
+	mu               sync.Mutex
+	attempts         []relayNativeFirstContactAttempt
+	acknowledgements []relayNativeFirstContactAttempt
+	fetches          int
+	identityReads    int
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +43,29 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	request, err := readRelayMailboxHTTPRequest(bytes.NewReader(raw))
-	if err != nil || request.op != "submitDeviceFriend" {
+	if err != nil {
+		fixture.next.ServeHTTP(w, r)
+		return
+	}
+	switch request.op {
+	case "acknowledgeFriend":
+		fixture.mu.Lock()
+		drop := len(fixture.acknowledgements) == 0
+		fixture.acknowledgements = append(fixture.acknowledgements, relayNativeFirstContactAttempt{request.requestID, request.digest})
+		fixture.mu.Unlock()
+		if drop {
+			panic(http.ErrAbortHandler)
+		}
+	case "fetchFriend", "getFriendIdentity":
+		fixture.mu.Lock()
+		if request.op == "fetchFriend" {
+			fixture.fetches++
+		} else {
+			fixture.identityReads++
+		}
+		fixture.mu.Unlock()
+	}
+	if request.op != "submitDeviceFriend" {
 		fixture.next.ServeHTTP(w, r)
 		return
 	}
@@ -115,28 +141,38 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Fatalf("native first-contact Relay sender failed: %v\n%s", err, diagnostics.String())
 	}
 	var result struct {
-		RequestID        string `json:"requestId"`
-		CiphertextDigest string `json:"ciphertextDigest"`
-		ReceiptDigest    string `json:"receiptDigest"`
+		RequestID     string `json:"requestId"`
+		ReceiptDigest string `json:"receiptDigest"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.RequestID, 64) ||
-		!validHexID(result.CiphertextDigest, 64) || result.ReceiptDigest != result.CiphertextDigest {
+		!validHexID(result.ReceiptDigest, 64) {
 		t.Fatal("native first-contact receipt did not bind the committed ciphertext")
 	}
 	lost.mu.Lock()
 	attempts := append([]relayNativeFirstContactAttempt(nil), lost.attempts...)
+	acknowledgements := append([]relayNativeFirstContactAttempt(nil), lost.acknowledgements...)
+	fetches, identityReads := lost.fetches, lost.identityReads
 	lost.mu.Unlock()
 	for _, attempt := range attempts {
-		if attempt.requestID != result.RequestID || attempt.digest != result.CiphertextDigest {
+		if attempt.requestID != result.RequestID || attempt.digest != result.ReceiptDigest {
 			t.Fatal("native first-contact retry changed its request ID or ciphertext")
 		}
 	}
 	if len(attempts) != 2 {
 		t.Fatalf("expected one retry after the missing acknowledgement, got %d attempts", len(attempts))
 	}
+	if len(acknowledgements) != 2 || fetches != 1 || identityReads != 1 {
+		t.Fatalf("recipient receipt replay changed inbox work: acknowledgements=%d fetches=%d identity=%d",
+			len(acknowledgements), fetches, identityReads)
+	}
+	for _, acknowledgement := range acknowledgements {
+		if acknowledgement.requestID != result.RequestID || acknowledgement.digest != result.ReceiptDigest {
+			t.Fatal("native first-contact receipt replay changed its request ID or digest")
+		}
+	}
 	packets, err := broker.verifiedPackets(ctx)
-	if err != nil || len(packets) != 1 || countRelayPacketDigest(packets, result.CiphertextDigest) != 1 {
+	if err != nil || len(packets) != 1 || countRelayPacketDigest(packets, result.ReceiptDigest) != 1 {
 		t.Fatalf("expected one committed copy of the original request, got %d broker packets: %v", len(packets), err)
 	}
-	t.Log("native SQLCipher reopened after a lost Relay response: same Signal first-contact packet and one durable recipient receipt")
+	t.Log("native sender retransmitted the original Signal packet after a lost reply; native receiver reopened SQLCipher and retried its exact durable receipt without refetching")
 }

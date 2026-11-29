@@ -1337,6 +1337,80 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     wake();
   }
 
+  function startFirstContactReceiver(lease, epoch) {
+    const provider = messaging?.firstContactRequests;
+    if (typeof provider?.openReceiver !== 'function' || lease.firstContactReceiver) return;
+    let wakeIdle;
+    lease.firstContactReceiver = { wake() { wakeIdle?.(); } };
+
+    function waitForPoll(signal, delay, canWake) {
+      if (signal.aborted) return Promise.resolve();
+      return new Promise(resolve => {
+        function finish() {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          if (wakeIdle === finish) wakeIdle = undefined;
+          resolve();
+        }
+        const timer = setTimeout(finish, delay);
+        timer.unref();
+        if (canWake) wakeIdle = finish;
+        signal.addEventListener('abort', finish, { once: true });
+      });
+    }
+
+    // Receiver cursors belong to its open mailbox. Keep the receiver, scoped
+    // writer and abort signal in one tracked request job until retirement.
+    void runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+      let receiver;
+      let failures = 0;
+      function closeReceiver() {
+        const opened = receiver;
+        receiver = undefined;
+        try { opened?.close?.(); } catch { /* Continue draining the tracked job. */ }
+      }
+      signal.addEventListener('abort', closeReceiver, { once: true });
+      try {
+        while (requireCurrent()) {
+          let more = false;
+          let delay;
+          try {
+            if (!receiver) {
+              receiver = await provider.openReceiver({ storage: store, profileId, signal, requireCurrent });
+              if (!requireCurrent()) break;
+              if (typeof receiver?.poll !== 'function' || typeof receiver.close !== 'function') {
+                closeReceiver();
+                throw new Error('Friends receiver is unavailable');
+              }
+            }
+            const result = await receiver.poll();
+            if (!Number.isSafeInteger(result?.committed) || result.committed < 0 ||
+                (result.more !== undefined && typeof result.more !== 'boolean')) throw new Error('Invalid Friends receive result');
+            if (!requireCurrent()) break;
+            if (result.committed > 0) {
+              for (const notify of [onTimelineChanged, onBadgeChanged]) {
+                if (notify) void Promise.resolve().then(() => { if (requireCurrent()) return notify(); }).catch(() => {});
+              }
+            }
+            more = result.more === true;
+            delay = more ? 100 + randomInt(151) : 5000 + randomInt(501);
+            failures = 0;
+          } catch {
+            if (!requireCurrent()) break;
+            const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5, baseDelayMs: 5000,
+              maxDelayMs: 30000, nowMs: 0, expiresAtMs: 30001, random: randomInt(1_000_000) / 1_000_000, retryable: true });
+            failures = Math.min(4, failures + 1);
+            delay = plan.state === 'scheduled' ? plan.delayMs : 30000;
+          }
+          if (requireCurrent()) await waitForPoll(signal, delay, !more);
+        }
+      } finally {
+        signal.removeEventListener('abort', closeReceiver);
+        closeReceiver();
+      }
+    })).catch(() => {});
+  }
+
   function acceptedConsentProvider() {
     const provider = messaging?.acceptedConsent;
     return typeof provider?.authorize === 'function' ? provider : null;
@@ -2072,12 +2146,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       startInbox(current, epoch);
       if (!current.requestOutbox) wakeRequestOutbox(current, epoch);
       startFirstContactOutbox(current, epoch);
+      startFirstContactReceiver(current, epoch);
       startAcceptedConsent(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
         current.fileOutbox?.worker?.wake();
         current.interactiveOutbox?.worker?.wake();
         current.firstContactOutbox?.wake();
+        current.firstContactReceiver?.wake();
         current.acceptedConsent?.wake();
         return { status: 'ready' };
       }
@@ -2340,7 +2416,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function resumeOutbox() {
-    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.firstContactRequests && !messaging?.inbox &&
+    const firstContact = messaging?.firstContactRequests;
+    if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox &&
+        typeof firstContact?.openWorker !== 'function' && typeof firstContact?.openReceiver !== 'function' &&
         !attachmentWorkerEnabled() && !interactiveOutboxProvider() &&
         !acceptedConsentProvider() && (!current || !mediaCleanupEnabled(current))) return;
     const epoch = revision;

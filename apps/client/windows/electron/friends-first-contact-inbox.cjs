@@ -71,8 +71,9 @@ function readReceipt(raw) {
 }
 
 // The caller holds the verified sender roster and local receive authority
-// through storage completion. openPacket and authorizePending use only local
-// state. The receipt is a replay guard in protected storage.
+// through storage completion. openPacket and authorizePending receive the
+// same transaction. They may read local state, but must not open a nested
+// writer or await network I/O. The receipt is a replay guard in protected storage.
 async function commitFirstContactPacket({
   storage, localProfileId, localRoot, localDeviceId, senderProfileId, senderDeviceId, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
@@ -88,9 +89,10 @@ async function commitFirstContactPacket({
   }
 
   let observedAt = 0;
+  let commitDeadline = expiresAtMs;
   function requireLive() {
     const time = now();
-    if (requireCurrent() !== true || !isTime(time) || time < observedAt || time >= expiresAtMs) {
+    if (requireCurrent() !== true || !isTime(time) || time < observedAt || time >= commitDeadline) {
       throw new RejectedFirstContactPacket({ status: 'authority-expired' });
     }
     observedAt = time;
@@ -133,7 +135,9 @@ async function commitFirstContactPacket({
       const { status, transition } = await planPrivateFriendProof({
         store: { readPair: () => snapshot }, localProfileId, localRoot, peerProfileId: senderProfileId,
         peerCard: packet.senderCard, maxCardLifetimeMs: contactCardLifetimeMs, actorProfileId: senderProfileId,
-        nowMs: observedAt, policy, maximumRequests, authorizePending, type: 'request', proof: packet.proof,
+        nowMs: observedAt, policy, maximumRequests,
+        authorizePending: typeof authorizePending === 'function' ? pending => authorizePending(pending, tx) : undefined,
+        type: 'request', proof: packet.proof,
         historicalIdentityCard: true, admission: { proofKind: 'targeted-friend-code', senderProfileId,
           recipientProfileId: localProfileId, issuedNotBeforeMs: 1, expiresAtMs },
       });
@@ -144,21 +148,21 @@ async function commitFirstContactPacket({
       const request = transition.next.pair.requests.find(row => row.requestId === requestId);
       const priorConsent = status === 'friends' ? transition.previous?.pair.requests.find(row => row.status === 'pending') : null;
       if (!request || (status === 'friends' && !priorConsent)) throw new Error('Invalid first-contact transition');
-      const consentExpiry = Math.min(request.expiresAtMs, priorConsent?.expiresAtMs ?? expiresAtMs);
-      if (consentExpiry <= observedAt) throw new RejectedFirstContactPacket({ status: 'authority-expired' });
+      commitDeadline = Math.min(request.expiresAtMs, priorConsent?.expiresAtMs ?? expiresAtMs);
+      requireLive();
       if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, senderProfileId,
         transition.previous, transition.next)) {
         throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       }
       if (returnRoute !== undefined && !await saveFirstContactReturnFromTransaction(tx, {
         direction: 'incoming', localProfileId, localDeviceId, peerProfileId: senderProfileId, peerDeviceId: senderDeviceId,
-        requestId, requestDigest: request.requestDigest, expiresAtMs: consentExpiry, peerRoot: senderRoot,
+        requestId, requestDigest: request.requestDigest, expiresAtMs: commitDeadline, peerRoot: senderRoot,
         peerSignalPublicKey, route: returnRoute,
       })) throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest }));
-      if (consentExpiry <= requireLive()) throw new RejectedFirstContactPacket({ status: 'authority-expired' });
+      requireLive();
       return { status: 'committed', decision: status };
-    });
+    }, requireLive);
   } catch (error) {
     if (error instanceof RejectedFirstContactPacket) return error.result;
     if (error instanceof DMSignalPacketRejected) {
@@ -168,17 +172,28 @@ async function commitFirstContactPacket({
   }
 }
 
-// A durable local receipt suffices to retry the Relay ACK. It grants no
-// actor trust or sender delivery status. No ciphertext or keys are loaded.
-async function loadFirstContactReceipt({ storage, localProfileId, localDeviceId, senderProfileId, requestId }) {
+function receiptScope({ localProfileId, localDeviceId, senderProfileId, requestId }) {
   if (![localProfileId, localDeviceId, senderProfileId, requestId].every(isId) || localProfileId === senderProfileId) {
     return null;
   }
-  const key = [localProfileId, senderProfileId, requestId].join('.');
-  return storage.transaction(async tx => {
-    const receipt = readReceipt(await tx.getState(namespace, key));
-    return receipt?.localDeviceId === localDeviceId ? { digest: receipt.digest } : null;
-  });
+  return { localDeviceId, key: [localProfileId, senderProfileId, requestId].join('.') };
 }
 
-module.exports = { commitFirstContactPacket, loadFirstContactReceipt };
+async function readReceiptFromScope(tx, { key, localDeviceId }) {
+  const receipt = readReceipt(await tx.getState(namespace, key));
+  return receipt?.localDeviceId === localDeviceId ? { digest: receipt.digest } : null;
+}
+
+// A durable local receipt suffices to retry the Relay ACK. It grants no
+// actor trust or sender delivery status. No ciphertext or keys are loaded.
+async function readFirstContactReceiptFromTransaction(tx, input) {
+  const scope = receiptScope(input);
+  return scope ? readReceiptFromScope(tx, scope) : null;
+}
+
+async function loadFirstContactReceipt({ storage, ...input }) {
+  const scope = receiptScope(input);
+  return scope ? storage.transaction(tx => readReceiptFromScope(tx, scope)) : null;
+}
+
+module.exports = { commitFirstContactPacket, loadFirstContactReceipt, readFirstContactReceiptFromTransaction };

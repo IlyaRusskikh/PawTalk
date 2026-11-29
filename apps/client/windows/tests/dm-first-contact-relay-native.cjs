@@ -2,7 +2,7 @@
 
 // Opt-in native Windows Electron qualification driven by disposable Go TLS.
 const assert = require('node:assert/strict');
-const { createHash, createPrivateKey, randomBytes } = require('node:crypto');
+const { createPrivateKey, randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { app, safeStorage } = require('electron');
@@ -17,9 +17,9 @@ const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.c
 const { createFriendsFirstContactDispatch } = require('../electron/friends-first-contact-dispatch.cjs');
 const { loadFirstContactReceipt } = require('../electron/friends-first-contact-inbox.cjs');
 const { listFirstContactIntents } = require('../electron/friends-first-contact-intent.cjs');
-const { processFirstContactInboxPage } = require('../electron/friends-first-contact-receive.cjs');
 const { loadFirstContactReturn } = require('../electron/friends-first-contact-return.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { createNativeFriendsFirstContactReceiver } = require('../electron/friends-native-first-contact-receiver.cjs');
 const { createNativeFriendsFirstContactWorker } = require('../electron/friends-native-first-contact-worker.cjs');
 const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
@@ -115,6 +115,7 @@ async function exercise(fixture, api, native) {
   const signal = AbortSignal.timeout(20_000);
   const parties = [];
   let mailbox;
+  let receiver;
   try {
     const sender = await firstContactParty(fixture, 'sender', 42, native);
     parties.push(sender);
@@ -174,16 +175,29 @@ async function exercise(fixture, api, native) {
     const address = { senderId: sender.local.profileId, requestId };
     const pending = { items: [{ ...address, expiresAtMs: resend.expiresAtMs }], nextCursor: null };
     assert.deepEqual(await mailbox.pendingFriendRequests(), pending);
-    const packet = await mailbox.fetchFriendRequest(address, { withSend: start => start() });
-    const ciphertextDigest = createHash('sha256').update(packet.ciphertext).digest('hex');
-    const received = await processFirstContactInboxPage({ mailbox, local: recipient.local, localRoot: recipient.root.profileKey,
-      storage: recipient.storage, rosters: recipient.rosters, api, signal, leaseExpiresAtMs: expiresAtMs, requireCurrent, policy, maximumRequests });
-    assert.deepEqual(received, { committed: 1, duplicate: 0, rejected: 0, deferred: 0, settled: 1, ackDeferred: 0, nextCursor: null });
+    const createReceiver = () => createNativeFriendsFirstContactReceiver({
+      identity: recipient.identity, devices: recipient.devices, rosters: recipient.rosters,
+      storage: recipient.storage, profileId: recipient.local.profileId, api, signal, requireCurrent, policy, maximumRequests,
+      authorizePending: () => true, clock, openTLS,
+    });
+    receiver = await createReceiver();
+    assert.ok(receiver);
+    assert.equal((await receiver.poll()).committed, 1);
+    // The fixture dropped the first acknowledgement before the server saw it.
+    assert.deepEqual(await mailbox.pendingFriendRequests(), pending);
+    const readReceipt = () => loadFirstContactReceipt({ storage: recipient.storage, localProfileId: recipient.local.profileId,
+      localDeviceId: recipient.local.deviceId, senderProfileId: sender.local.profileId, requestId });
+    const receipt = await readReceipt();
+    assert.match(receipt?.digest ?? '', /^[a-f0-9]{64}$/);
+    await receiver.close();
+    receiver = undefined;
     await recipient.storage.close();
     recipient.storage = recipient.open('open');
-    const receipt = await loadFirstContactReceipt({ storage: recipient.storage, localProfileId: recipient.local.profileId,
-      localDeviceId: recipient.local.deviceId, senderProfileId: sender.local.profileId, requestId });
-    assert.equal(receipt?.digest, ciphertextDigest);
+    assert.deepEqual(await readReceipt(), receipt);
+    receiver = await createReceiver();
+    assert.ok(receiver);
+    assert.equal((await receiver.poll()).committed, 0);
+    assert.deepEqual(await readReceipt(), receipt);
     const pairs = new FriendsPairStore({ storage: recipient.storage, localProfileId: recipient.local.profileId });
     const accepted = await pairs.readPair(recipient.local.profileId, sender.local.profileId);
     assert.equal(accepted.peerRoot, sender.root.profileKey);
@@ -191,12 +205,14 @@ async function exercise(fixture, api, native) {
     assert.equal(accepted.pair.requests[0].requestId, requestId);
     assert.equal(accepted.pair.requests[0].status, 'pending');
     assert.deepEqual(await mailbox.pendingFriendRequests(), { items: [], nextCursor: null });
-    return { requestId, ciphertextDigest, receiptDigest: receipt.digest };
+    return { requestId, receiptDigest: receipt.digest };
   } finally {
     mailbox?.close();
-    await Promise.allSettled(parties.map(async party => {
-      try { await party.storage.close(); } finally { party.storageKey.fill(0); }
-    }));
+    try { await receiver?.close(); } finally {
+      await Promise.allSettled(parties.map(async party => {
+        try { await party.storage.close(); } finally { party.storageKey.fill(0); }
+      }));
+    }
   }
 }
 

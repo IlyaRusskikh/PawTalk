@@ -1059,13 +1059,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     async invalidateDirectConsent(input, guard) {
       await directConsentControl('invalidateDirectConsent', input, ['digest', 'requestId'], guard, acknowledgementFrom);
     },
-    async pendingFriendRequests(cursor = null, { signal: operationSignal, beforeSend } = {}) {
+    async pendingFriendRequests(cursor = null, guard) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
-      if ((cursor !== null && !hex(cursor)) || (beforeSend !== undefined && typeof beforeSend !== 'function')) {
-        throw mailboxError('INVALID');
-      }
+      if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
       return serial(() => ({ op: 'pendingFriend', cursor }), reply => pendingFriendRequestsFrom(reply, cursor),
-        maxPendingPageBytes, beforeSend, operationSignal);
+        maxPendingPageBytes, ...sendGuard(guard));
     },
     async pending(cursor = null, guard) {
       if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
