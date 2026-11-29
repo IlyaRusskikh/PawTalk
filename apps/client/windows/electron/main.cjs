@@ -27,6 +27,7 @@ const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-s
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
+const { createNativeFriendsFirstContactWorker } = require('./friends-native-first-contact-worker.cjs');
 const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
 const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
@@ -117,6 +118,14 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
     : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
   const contents = win.webContents;
+  const relayDevice = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
+  const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+  const firstContact = messaging?.firstContactRequests;
+  const nativeSignal = firstContact?.nativeSignal;
+  const protectedMessaging = nativeSignal ? { ...messaging, firstContactRequests: {
+    openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeSignal, ...scope,
+      identity, devices: relayDevice, rosters: rosterReader }),
+  } } : messaging;
   let documentReady = false;
   let foregroundRevision = 0;
   function isBound() {
@@ -175,7 +184,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     mayRead,
     onBadgeChanged: badges.refresh,
     onTimelineChanged: publishFriendsActivity,
-    messaging,
+    messaging: protectedMessaging,
     attachmentFiles: {
       directory: profileId => path.join(messengerRoot, profileId, 'media'),
       async pick(originalName) {
@@ -235,13 +244,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     revokeDocument();
     access.dispose();
   });
-  const firstContact = messaging?.firstContactRequests;
   const ownInviteCodes = messaging?.enableOwnInvites === true;
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
-  const relayDevice = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
-  const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   let relayPromptForeground;
   function captureCurrentDocument(event) {
     const verifyAccess = access.capture();
@@ -593,8 +599,17 @@ module.exports = Object.freeze({
       throw new Error('Development Friends messaging cannot be configured');
     }
     const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
-    if (firstContactRequests !== undefined && (typeof firstContactRequests?.openWorker !== 'function' ||
-        (firstContactRequests.resolveAdmission !== undefined && typeof firstContactRequests.resolveAdmission !== 'function'))) {
+    const nativeSignal = firstContactRequests?.nativeSignal;
+    const openFirstContactWorker = firstContactRequests?.openWorker;
+    const validNativeSignal = nativeSignal && typeof nativeSignal.api?.PrivateKey?.deserialize === 'function' &&
+      typeof nativeSignal.api.signalEncrypt === 'function' && ['community-members', 'codes-only'].includes(nativeSignal.policy) &&
+      Number.isSafeInteger(nativeSignal.maximumRequests) && nativeSignal.maximumRequests > 0 &&
+      (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function');
+    if (firstContactRequests !== undefined &&
+        (nativeSignal === undefined ? typeof openFirstContactWorker !== 'function' : !validNativeSignal || openFirstContactWorker !== undefined)) {
+      throw new Error('Development Friends first-contact requests cannot be configured');
+    }
+    if (firstContactRequests?.resolveAdmission !== undefined && typeof firstContactRequests.resolveAdmission !== 'function') {
       throw new Error('Development Friends first-contact requests cannot be configured');
     }
     if (readFirstDeviceRosterPolicy !== undefined && typeof readFirstDeviceRosterPolicy !== 'function') {
@@ -640,7 +655,9 @@ module.exports = Object.freeze({
         listPendingResolutions: requestActions.listPendingResolutions.bind(requestActions),
       }) }),
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
-        openWorker: firstContactRequests.openWorker.bind(firstContactRequests) }) }),
+        ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
+          maximumRequests: nativeSignal.maximumRequests, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal) }) }
+          : { openWorker: openFirstContactWorker.bind(firstContactRequests) }) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),
         subscribeRoutes: inbox.subscribeRoutes.bind(inbox), resolvePeer: inbox.resolvePeer.bind(inbox) }) }),
       ...(outbox && { outbox: Object.freeze({

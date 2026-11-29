@@ -55,11 +55,14 @@ const client = new Promise(resolve => {
 const main = require('../electron/main.cjs');
 const withSetupPolicy = process.argv.includes('--with-first-device-policy');
 const withOwnInvites = process.argv.includes('--with-own-invites');
-const withNativeTarget = process.argv.includes('--with-native-target');
+const withNativeWorker = process.argv.includes('--with-native-first-contact');
+const withNativeTarget = withNativeWorker || process.argv.includes('--with-native-target');
 if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelopmentFriendsMessaging({
   ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
   ...(withOwnInvites && { enableOwnInvites: true }),
-  ...(withNativeTarget && { firstContactRequests: { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
+  ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
+    api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
+  } } : { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
 });
 const verifiedCard = profileId => ({ status: 'verified-card', profileId,
   ...(withNativeTarget && { canQueueFirstContact: true }) });

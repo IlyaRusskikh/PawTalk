@@ -251,7 +251,13 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	}
 	pin := sha256.Sum256(certificate.Certificate[0])
 	fingerprint := hex.EncodeToString(pin[:])
-	testServer := httptest.NewUnstartedServer(newRelayMailboxHTTPHandler(mailbox, 2))
+	handler := newRelayMailboxHTTPHandler(mailbox, 2)
+	var lostFirstContact *relayFirstContactLostReply
+	if friendRequest && electron != "" {
+		lostFirstContact = &relayFirstContactLostReply{next: handler}
+		handler = lostFirstContact
+	}
+	testServer := httptest.NewUnstartedServer(handler)
 	testServer.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, SessionTicketsDisabled: true}
 	testServer.StartTLS()
 	defer testServer.Close()
@@ -273,6 +279,46 @@ func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, el
 	}
 	const envelopeID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	expires := time.Now().Add(45 * time.Second).Truncate(time.Millisecond)
+	if lostFirstContact != nil {
+		senderRootKey, err := x509.MarshalPKCS8PrivateKey(sender.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(senderRootKey)
+		recipientRootKey, err := x509.MarshalPKCS8PrivateKey(recipient.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(recipientRootKey)
+		runRelayFirstContactElectronNativeHTTPS(t, ctx, electron, nativeBroker, lostFirstContact, map[string]any{
+			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
+			"sender": device(senderRoster, sender.device, senderScopes), "recipient": device(recipientRoster, recipient.device, recipientScopes),
+			"senderAuthority": relayFriendCodeClientAuthority{
+				GrantID: senderGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: senderProof, RootKey: senderRootKey,
+			},
+			"recipientAuthority": relayFriendCodeClientAuthority{
+				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
+			},
+			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
+		})
+		if len(transitions) != 8 || runtime.authorityUncertain {
+			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
+				len(transitions), runtime.authorityUncertain)
+		}
+		var uses, reservations, addresses, claims, settled int
+		err = fixture.store.db.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM relay_friend_code_uses),
+			(SELECT count(*) FROM relay_friend_request_reservations),
+			(SELECT count(*) FROM relay_friend_request_addresses),
+			(SELECT count(*) FROM relay_signal_prekey_claims),
+			(SELECT count(*) FROM relay_friend_request_settlements WHERE acknowledged=1)`).
+			Scan(&uses, &reservations, &addresses, &claims, &settled)
+		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || claims != 1 || settled != 1 {
+			t.Fatalf("first-contact restart left unexpected Relay journals: %d/%d/%d/%d/%d, %v",
+				uses, reservations, addresses, claims, settled, err)
+		}
+		return
+	}
 	if electron != "" {
 		runRelaySignalElectronNativeHTTPS(t, ctx, electron, nativeBroker, map[string]any{
 			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),

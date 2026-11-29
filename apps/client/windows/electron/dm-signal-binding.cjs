@@ -127,6 +127,27 @@ async function readDMLocalSignalPublicKey(api, tx, local) {
   return Buffer.from(privateKey.getPublicKey().serialize()).toString('base64url');
 }
 
+async function readStoredRegistration(tx, name) {
+  const bytes = await requireState(tx, 'identity-registration', name);
+  try {
+    if (!Buffer.isBuffer(bytes) || bytes.length !== 4) throw new Error('Invalid Signal registration record');
+    return registrationId({ registrationId: bytes.readUInt32BE() });
+  } finally {
+    if (Buffer.isBuffer(bytes)) bytes.fill(0);
+  }
+}
+
+async function readDMLocalSignalRegistration(tx, local) {
+  const name = deviceName(local);
+  const key = await requireState(tx, 'identity-local', name);
+  try {
+    if (!Buffer.isBuffer(key) || key.length === 0) throw new Error('Invalid local Signal identity record');
+  } finally {
+    if (Buffer.isBuffer(key)) key.fill(0);
+  }
+  return readStoredRegistration(tx, name);
+}
+
 async function provisionDMSignalIdentity(tx, local, privateKey) {
   const name = deviceName(local);
   const registration = registrationId(local);
@@ -236,8 +257,7 @@ function createDMSignalBinding({ api, local, peer }) {
         return readRecord(tx, 'identity-local', localName, api.PrivateKey, true);
       }
       async getLocalRegistrationId() {
-        const bytes = await requireState(tx, 'identity-registration', localName);
-        if (bytes.length !== 4 || bytes.readUInt32BE() !== localRegistration) throw new Error('Signal registration changed');
+        if (await readStoredRegistration(tx, localName) !== localRegistration) throw new Error('Signal registration changed');
         return localRegistration;
       }
       async getIdentity(address) {
@@ -368,4 +388,4 @@ async function createVerifiedFriendsSignalDelivery({ api, local, storage, device
 }
 
 module.exports = { DMSignalPacketRejected, createDMSignalBinding, createVerifiedFriendsSignalDelivery,
-  provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey };
+  provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey, readDMLocalSignalRegistration };

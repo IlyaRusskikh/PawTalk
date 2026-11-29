@@ -28,6 +28,15 @@ import (
 // PAWTALK_TEST_DM_STORAGE_NATIVE points to a qualified PawTalk SQLCipher .node addon.
 // This opt-in fixture exercises the real HTTP mailbox with an in-memory broker.
 func TestRelaySignalElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPS(t, false, "", nativeRelayElectron(t))
+}
+
+func TestRelayFirstContactElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPS(t, true, "", nativeRelayElectron(t))
+}
+
+func nativeRelayElectron(t *testing.T) string {
+	t.Helper()
 	electron := os.Getenv("PAWTALK_TEST_SIGNAL_RELAY_ELECTRON")
 	if electron == "" {
 		t.Skip("Set PAWTALK_TEST_SIGNAL_RELAY_ELECTRON to opt in to the native Windows Relay qualification")
@@ -44,7 +53,7 @@ func TestRelaySignalElectronNativeHTTPS(t *testing.T) {
 			t.Fatalf("%s: %v", key, err)
 		}
 	}
-	testRelayMailboxClientHTTPS(t, false, "", electron)
+	return electron
 }
 
 type relaySignalQualificationBroker interface {

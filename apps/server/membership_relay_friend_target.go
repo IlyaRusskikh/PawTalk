@@ -24,7 +24,8 @@ type relayFriendTargetReply struct {
 }
 
 func (mailbox relayDeviceMailbox) friendTargetHTTPEnabled() bool {
-	return mailbox.gate != nil && mailbox.friendRequests != nil && mailbox.friendRequests.issuance != nil && mailbox.signalPreKeys != nil
+	return mailbox.gate != nil && mailbox.friendRequests != nil && mailbox.friendRequests.issuance != nil &&
+		mailbox.friendRequests.maxTTL > 0 && mailbox.signalPreKeys != nil
 }
 
 func (mailbox relayDeviceMailbox) friendTarget(ctx context.Context, binding [32]byte, credential string,
@@ -91,7 +92,7 @@ func (mailbox relayDeviceMailbox) friendTarget(ctx context.Context, binding [32]
 		if err != nil {
 			return err
 		}
-		expiresMS := min(window.ExpiresAtMS, roster.proof.Record.ExpiresMS)
+		expiresMS := min(window.ExpiresAtMS, roster.proof.Record.ExpiresMS, mailbox.friendRequests.requestDeadline(started).UnixMilli())
 		reply = relayFriendTargetReply{PeerDeviceID: device, IssuedNotBeforeMS: window.IssuedNotBeforeMS,
 			ExpiresAtMS: expiresMS, Roster: roster.proof, Chain: chain}
 		handoffUntil = time.UnixMilli(min(session.ExpiresMS, expiresMS))

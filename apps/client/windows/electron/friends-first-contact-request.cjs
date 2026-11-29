@@ -102,10 +102,35 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       lease = await acquireRoute({ route, local: sender, peerProfileId, signal });
       if (!id(lease?.rosterHead) || !time(lease.expiresAtMs) ||
           typeof lease.requireCurrent !== 'function' || typeof lease.signChallenge !== 'function' ||
+          (lease.withCurrent !== undefined && typeof lease.withCurrent !== 'function') ||
           typeof lease.release !== 'function') return { status: 'route-unavailable' };
       const localRosterHead = lease.rosterHead;
       const routeDeadline = Math.min(expiresAtMs, lease.expiresAtMs);
       const live = deadline => readTime() < deadline && lease.requireCurrent() === true;
+      function withLocal(deadline, work) {
+        if (!live(deadline)) return null;
+        const authorized = requireAuthority => {
+          if (typeof requireAuthority !== 'function') return null;
+          const current = () => live(deadline) && requireAuthority() === true;
+          return current() ? work(current) : null;
+        };
+        return lease.withCurrent ? lease.withCurrent(authorized) : authorized(() => true);
+      }
+      const withRoute = work => withLocal(routeDeadline, work);
+      async function expectedPair(tx, revision) {
+        const pair = await pairs.readPairFromTransaction(tx, sender.profileId, peerProfileId);
+        return !pair?.pair.blocked && (!pair || pair.peerRoot === pinnedRoot) && (pair?.pair.revision ?? 0) === revision;
+      }
+      async function handoff(fence, start, check) {
+        const valid = await fence(requireAuthority => storage.transaction(async tx => {
+          if (!matchesIntent(await readFirstContactIntentFromTransaction(tx, intentKey)) ||
+              !(await check(tx)) || !requireAuthority()) return false;
+          start();
+          return true;
+        }));
+        if (valid !== true) throw staleAuthority();
+      }
+      const beforeLookup = start => handoff(withRoute, start, tx => expectedPair(tx, snapshot?.pair.revision ?? 0));
       if (!live(routeDeadline)) return { status: 'authority-expired' };
       mailbox = await openMailbox({ origin: route.origin, expected: {
         relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
@@ -115,82 +140,92 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         const signed = await lease.signChallenge(input);
         if (!live(routeDeadline)) throw staleAuthority();
         return signed;
-      }, signal });
+      }, ...(lease.withCurrent && { withHandshakeSend: beforeLookup }), signal });
       if (!live(routeDeadline)) return { status: 'authority-expired' };
 
-      const record = await readRosterProof({ route, mailbox, pinnedRoot, localProfileId: sender.profileId, peerProfileId, signal });
-      if (!record?.proof || !live(routeDeadline)) return { status: 'roster-unavailable' };
+      const record = await readRosterProof({ route, mailbox, pinnedRoot, localProfileId: sender.profileId, peerProfileId, peerDeviceId,
+        requestId, friendCode: intent.friendCode, issuedNotBeforeMs: intent.issuedNotBeforeMs, signal, withSend: beforeLookup });
+      if (!record?.proof || (record.chain !== undefined && !Array.isArray(record.chain)) ||
+          (record.expiresAtMs !== undefined && !time(record.expiresAtMs)) || !live(routeDeadline)) return { status: 'roster-unavailable' };
+      const lookupDeadline = Math.min(routeDeadline, record.expiresAtMs ?? Infinity);
+      if (!live(lookupDeadline)) return { status: 'authority-expired' };
       const rosterInput = { localProfileId: sender.profileId, pinnedRoot, proof: record.proof, deviceId: peerDeviceId };
-      const observed = await rosters.observe({ ...rosterInput, headProof: record.headProof,
-        predecessorProof: record.predecessorProof, nowMs: readTime() });
+      const observed = record.chain?.length
+        ? await rosters.observeChain({ ...rosterInput, chain: record.chain, nowMs: readTime() })
+        : await rosters.observe({ ...rosterInput, headProof: record.headProof,
+          predecessorProof: record.predecessorProof, nowMs: readTime() });
       if (!['accepted', 'unchanged'].includes(observed.decision)) return { status: 'roster-unavailable' };
       const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });
       if (!device || device.deviceId !== peerDeviceId) {
         return { status: 'device-unavailable' };
       }
-      const deadline = Math.min(routeDeadline, device.expiresAtMs);
+      const deadline = Math.min(lookupDeadline, device.expiresAtMs);
       const routeBinding = bindRoute(intent, route, localRosterHead, device);
       const packetArgs = { storage, scope, envelopeId: requestId, routeBinding, now: readTime };
 
       const sameDevice = current => current?.deviceId === device.deviceId && current.deviceKey === device.deviceKey && current.rosterHead === device.rosterHead;
-      async function handoff(start, check) {
-        const valid = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, current => {
-          if (!sameDevice(current) || !live(deadline)) return false;
-          return storage.transaction(async tx => {
-            if (!matchesIntent(await readFirstContactIntentFromTransaction(tx, intentKey)) ||
-                !(await check(tx)) || !live(deadline)) return false;
-            start();
-            return true;
-          });
-        });
-        if (valid !== true) throw staleAuthority();
+      function withPeer(work) {
+        return withLocal(deadline, requireLocal => rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, current => {
+          const requireBoth = () => requireLocal() && readTime() < current.expiresAtMs;
+          return sameDevice(current) && requireBoth() ? work(requireBoth) : null;
+        }));
       }
 
       let packet = await readOutgoingFriendPacket(packetArgs);
       if (!packet) {
-        const beforeClaim = start => handoff(start, async tx => {
-          const pair = await pairs.readPairFromTransaction(tx, sender.profileId, peerProfileId);
-          return !pair?.pair.blocked && (!pair || pair.peerRoot === pinnedRoot) &&
-            (pair?.pair.revision ?? 0) === intent.expectedPairRevision;
-        });
+        const beforeClaim = start => handoff(withPeer, start, tx => expectedPair(tx, intent.expectedPairRevision));
         const preKeyProof = await mailbox.claimSignalPreKey({ recipientId: peerProfileId,
           recipientDeviceId: peerDeviceId, requestId, friendCode: intent.friendCode }, { withSend: beforeClaim, signal });
         if (!live(deadline)) return { status: 'authority-expired' };
         if (preKeyProof === null) return { status: 'waiting-for-prekeys', requestId };
         const senderCard = await readSenderCard({ local: sender, signal });
-        const prepared = await rosters.useCurrentDevice({ ...rosterInput, nowMs: readTime() }, async current => {
-          if (!sameDevice(current) || !live(deadline)) return { status: 'device-unavailable' };
-          const sealer = createSealer({ api, local: sender, device: { ...current, peerProfileId },
-            route, preKeyProof, senderCard, nowMs: readTime() });
-          if (!sealer) return { status: 'prekey-proof-unavailable' };
-          return stageOutgoingFriendProof({ ...packetArgs, expectedPairRevision: intent.expectedPairRevision,
-            authorityExpiresAtMs: Math.min(deadline, preKeyProof.expiresAtMs, senderCard.expiresAtMs),
-            requireCurrent: () => live(deadline), async sealPacket(info) {
-              if (!matchesIntent(await readFirstContactIntentFromTransaction(info.tx, intentKey)) || !live(deadline)) {
-                throw staleAuthority();
-              }
-              const ciphertext = await sealer(info);
-              const saved = await saveFirstContactReturnFromTransaction(info.tx, {
-                direction: 'outgoing', localProfileId: sender.profileId, localDeviceId: sender.deviceId,
-                peerProfileId, peerDeviceId, peerRoot: pinnedRoot, peerSignalPublicKey: sealer.peerSignalPublicKey,
-                route, requestId, requestDigest: info.requestDigest, expiresAtMs: info.expiresAtMs,
-              });
-              if (!saved) throw new Error('Conflicting first-contact response route');
-              return ciphertext;
-            }, input: {
-              ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,
-              maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: verifyPending,
-              admission: { proofKind: 'targeted-friend-code', senderProfileId: sender.profileId,
-                recipientProfileId: peerProfileId, issuedNotBeforeMs: intent.issuedNotBeforeMs,
-                expiresAtMs: intent.admissionExpiresAtMs },
-            } });
-        });
-        if (prepared === null) return { status: 'device-unavailable' };
+        if (!live(deadline)) return { status: 'authority-expired' };
+        const sealer = createSealer({ api, local: sender, device: { ...device, peerProfileId },
+          route, preKeyProof, senderCard, nowMs: readTime() });
+        if (!sealer) return { status: 'prekey-proof-unavailable' };
+        const commitDeadline = Math.min(deadline, preKeyProof.expiresAtMs, senderCard.expiresAtMs);
+        // The proof planner can make higher-level local calls. Hold both
+        // rosters only for its protected reads and the actual staging writer.
+        const protectedStorage = { async transaction(work, beforeCommit) {
+          const guarded = await withPeer(async requireAuthority => {
+            const fence = () => {
+              if (!requireAuthority() || !live(commitDeadline)) throw staleAuthority();
+            };
+            const result = await storage.transaction(async tx => {
+              fence();
+              if (!matchesIntent(await readFirstContactIntentFromTransaction(tx, intentKey))) throw staleAuthority();
+              const result = await work(tx);
+              fence();
+              return result;
+            }, () => { fence(); beforeCommit?.(); });
+            return { result };
+          });
+          if (!guarded) throw staleAuthority();
+          return guarded.result;
+        } };
+        const prepared = await stageOutgoingFriendProof({ ...packetArgs, storage: protectedStorage,
+          expectedPairRevision: intent.expectedPairRevision, authorityExpiresAtMs: commitDeadline,
+          requireCurrent: () => live(commitDeadline), async sealPacket(info) {
+            const ciphertext = await sealer(info);
+            const saved = await saveFirstContactReturnFromTransaction(info.tx, {
+              direction: 'outgoing', localProfileId: sender.profileId, localDeviceId: sender.deviceId,
+              peerProfileId, peerDeviceId, peerRoot: pinnedRoot, peerSignalPublicKey: sealer.peerSignalPublicKey,
+              route, requestId, requestDigest: info.requestDigest, expiresAtMs: info.expiresAtMs,
+            });
+            if (!saved) throw new Error('Conflicting first-contact response route');
+            return ciphertext;
+          }, input: {
+            ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,
+            maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: verifyPending,
+            admission: { proofKind: 'targeted-friend-code', senderProfileId: sender.profileId,
+              recipientProfileId: peerProfileId, issuedNotBeforeMs: intent.issuedNotBeforeMs,
+              expiresAtMs: intent.admissionExpiresAtMs },
+          } });
         if (!['staged', 'already-staged'].includes(prepared.status)) return { status: prepared.status };
         packet = await readOutgoingFriendPacket(packetArgs);
         if (!packet) return { status: 'outbox-unavailable' };
       }
-      const beforeSend = start => handoff(start, async tx => {
+      const beforeSend = start => handoff(withPeer, start, async tx => {
         const current = await readOutgoingFriendPacketFromTransaction(tx, packetArgs);
         return current !== null && current.expiresAtMs === packet.expiresAtMs &&
           current.ciphertext.equals(packet.ciphertext);

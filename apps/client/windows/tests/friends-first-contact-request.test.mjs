@@ -87,7 +87,7 @@ function openStorage(profileId, path) {
   }, profileId);
 }
 
-function transport(setup) {
+function transport(setup, native = false) {
   const { route, local, device, senderCard, intent } = setup;
   const { peerProfileId: _scope, ...rosterDevice } = device;
   const counts = { claim: 0, seal: 0, submit: 0, close: 0, release: 0 };
@@ -99,30 +99,70 @@ function transport(setup) {
   let rosterAdvanced = false;
   let failSeal = false;
   let beforeClaim;
+  let beforeLookup;
+  let beforeLocalCommit;
+  let beforeSenderProof;
+  let time = now + 1;
+  let lookupExpiry = now + 40_000;
+  let leaseAuthority = true;
+  let localHeld = false;
+  let peerHeld = false;
+  const trace = [];
   const rosterProof = Object.freeze({ fixture: 'signed roster verification is exercised in its own suite' });
   const signedPreKey = Object.freeze({ expiresAtMs: now + 25_000 });
 
   function worker(storage) {
     return createFirstContactRequestWorker({
-      api: {}, local, storage, policy: 'community-members', maximumRequests: 8, now: () => now + 1,
+      api: {}, local, storage, policy: 'community-members', maximumRequests: 8, now: () => time,
       acquireRoute({ route: selected, local: acting, peerProfileId }) {
         assert.deepEqual(selected, route);
         assert.deepEqual(acting, local);
         assert.equal(peerProfileId, intent.peerProfileId);
-        return { rosterHead: id(8), expiresAtMs: now + 50_000, requireCurrent: () => !revoked, signChallenge() {},
+        return { rosterHead: id(8), expiresAtMs: now + 50_000, requireCurrent: () => !revoked,
+          signChallenge() { assert.equal(localHeld || peerHeld, false); },
+          ...(native && { async withCurrent(work) {
+            if (!leaseAuthority) return null;
+            assert.equal(localHeld || peerHeld, false);
+            localHeld = true;
+            try { return await work(() => leaseAuthority && localHeld); }
+            finally { localHeld = false; }
+          } }),
           release() { counts.release++; } };
       },
-      readRosterProof({ route: selected, pinnedRoot, mailbox }) {
+      async readRosterProof({ route: selected, pinnedRoot, mailbox, peerDeviceId, requestId, friendCode, issuedNotBeforeMs, withSend }) {
         assert.deepEqual(selected, route);
         assert.equal(pinnedRoot, intent.peerCard.profileRoot);
         assert.equal(typeof mailbox.claimSignalPreKey, 'function');
-        return { proof: rosterProof };
+        assert.equal(peerDeviceId, intent.peerDeviceId);
+        assert.equal(requestId, intent.proof.requestId);
+        assert.equal(friendCode, intent.friendCode);
+        assert.equal(issuedNotBeforeMs, intent.issuedNotBeforeMs);
+        if (!native) return { proof: rosterProof };
+        await beforeLookup?.();
+        await withSend(() => {
+          assert.equal(localHeld, true);
+          assert.equal(peerHeld, false);
+          trace.push('lookup');
+        });
+        assert.equal(localHeld, false);
+        return { proof: rosterProof, chain: ['fixture ancestry'], expiresAtMs: lookupExpiry };
       },
       rosters: {
         async observe({ proof, pinnedRoot, deviceId }) {
+          assert.equal(native, false);
           assert.equal(proof, rosterProof);
           assert.equal(pinnedRoot, intent.peerCard.profileRoot);
           assert.equal(deviceId, intent.peerDeviceId);
+          return { decision: 'accepted' };
+        },
+        async observeChain({ proof, pinnedRoot, deviceId, chain }) {
+          assert.equal(native, true);
+          assert.equal(proof, rosterProof);
+          assert.equal(pinnedRoot, intent.peerCard.profileRoot);
+          assert.equal(deviceId, intent.peerDeviceId);
+          assert.deepEqual(chain, ['fixture ancestry']);
+          assert.equal(localHeld || peerHeld, false);
+          trace.push('chain');
           return { decision: 'accepted' };
         },
         async readCurrentDevice({ proof }) {
@@ -132,40 +172,79 @@ function transport(setup) {
         },
         async useCurrentDevice({ proof }, action) {
           assert.equal(proof, rosterProof);
-          return action(rosterDevice);
+          if (!native) return action(rosterDevice);
+          assert.equal(localHeld, true);
+          assert.equal(peerHeld, false);
+          peerHeld = true;
+          try { return await action(rosterDevice); }
+          finally { peerHeld = false; }
         },
       },
-      readSenderCard() { return senderCard; },
+      readSenderCard() { assert.equal(localHeld || peerHeld, false); return senderCard; },
+      verifyPending(request) {
+        assert.equal(request.senderProfileId, intent.peerProfileId);
+        assert.equal(localHeld || peerHeld, false);
+        trace.push('verify-pending');
+        return true;
+      },
       readSenderSignalProof({ local: sender, rosterHead }) {
+        assert.equal(localHeld || peerHeld, false);
+        beforeSenderProof?.();
         return { profileId: sender.profileId, deviceId: sender.deviceId, rosterHead };
       },
       createSealer({ preKeyProof, device: selected, route: selectedRoute }) {
+        assert.equal(localHeld || peerHeld, false);
         assert.equal(preKeyProof, signedPreKey);
         assert.deepEqual(selected, device);
         assert.deepEqual(selectedRoute, route);
         const seal = async ({ tx, envelopeId }) => {
+          if (native) {
+            assert.equal(localHeld && peerHeld, true);
+            trace.push('seal');
+          }
           counts.seal++;
           assert.equal(envelopeId, intent.proof.requestId);
           await tx.insertState('fixture-signal', 'prepared', Buffer.from('staged session'));
+          beforeLocalCommit?.();
           if (failSeal) throw new Error('fixture sealer interrupted');
           return Buffer.from('exact fixture ciphertext');
         };
         return Object.assign(seal, { peerSignalPublicKey });
       },
-      async openMailbox({ origin, expected }) {
+      async openMailbox({ origin, expected, signChallenge, withHandshakeSend }) {
         assert.equal(origin, route.origin);
         assert.deepEqual(expected, { relayId: route.relayId, generationId: route.generationId,
           fingerprint: route.tlsFingerprint, profileId: local.profileId, deviceId: local.deviceId, rosterHead: id(8), scopes: 1 });
+        if (native) {
+          const write = phase => withHandshakeSend(() => {
+            assert.equal(localHeld, true);
+            assert.equal(peerHeld, false);
+            trace.push(phase);
+          });
+          await write('begin');
+          assert.equal(localHeld, false);
+          await signChallenge({});
+          await write('finish');
+          assert.equal(localHeld, false);
+        } else assert.equal(withHandshakeSend, undefined);
         return {
           async claimSignalPreKey(args, { withSend }) {
             await beforeClaim?.(storage);
-            await withSend(() => { counts.claim++; });
+            await withSend(() => {
+              if (native) { assert.equal(localHeld && peerHeld, true); trace.push('claim'); }
+              counts.claim++;
+            });
+            assert.equal(localHeld || peerHeld, false);
             assert.deepEqual(args, { recipientId: intent.peerProfileId, recipientDeviceId: intent.peerDeviceId,
               requestId: intent.proof.requestId, friendCode: intent.friendCode });
             return hasPreKey ? signedPreKey : null;
           },
           async submitDeviceFriendRequest(args, { withSend }) {
-            await withSend(() => { counts.submit++; });
+            await withSend(() => {
+              if (native) { assert.equal(localHeld && peerHeld, true); trace.push('submit'); }
+              counts.submit++;
+            });
+            assert.equal(localHeld || peerHeld, false);
             assert.equal(args.recipientId, intent.peerProfileId);
             assert.equal(args.recipientDeviceId, intent.peerDeviceId);
             assert.deepEqual(args.senderProof, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: id(8) });
@@ -181,12 +260,18 @@ function transport(setup) {
       },
     });
   }
-  return { worker, counts, packets, publish: () => { hasPreKey = true; },
+  return { worker, counts, packets, trace, publish: () => { hasPreKey = true; },
     loseAck: () => { lostAck = true; }, restoreAck: () => { lostAck = false; },
     revoke: () => { revoked = true; }, resumeRoute: () => { revoked = false; },
     mismatchRoster: () => { rosterMismatch = true; }, advanceRoster: () => { rosterAdvanced = true; },
     failSeal: () => { failSeal = true; },
-    clearBeforeClaim: () => { beforeClaim = storage => clearFirstContactIntent({ storage, intent }); } };
+    clearBeforeClaim: () => { beforeClaim = storage => clearFirstContactIntent({ storage, intent }); },
+    clearBeforeLookup(storage) { beforeLookup = () => clearFirstContactIntent({ storage, intent }); },
+    setLookupExpiry(value) { lookupExpiry = value; },
+    retireBeforeCommit(callback) { beforeLocalCommit = callback; },
+    retireAuthority() { leaseAuthority = false; },
+    beforeSenderProof(callback) { beforeSenderProof = callback; },
+    setTime(value) { time = value; } };
 }
 
 test('persisted waiting can resume and retries a lost Relay ACK with the exact saved ciphertext', async () => {
@@ -323,4 +408,94 @@ test('clearing a loaded request before handoff prevents reserving any keys', asy
   } finally {
     await storage.close();
   }
+});
+
+test('native worker fences lookups before peer proof and exact claim, stage and submit under both authorities', async t => {
+  const setup = example();
+  const { intent } = setup;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  t.after(() => storage.close());
+  const relay = transport(setup, true);
+  relay.publish();
+  await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+  const outcome = await relay.worker(storage).resume({ requestId: intent.proof.requestId });
+  assert.deepEqual(outcome, { status: 'relay-accepted', requestId: intent.proof.requestId, expiresAtMs: intent.admissionExpiresAtMs });
+  assert.deepEqual(relay.trace, ['begin', 'finish', 'lookup', 'chain', 'claim', 'seal', 'submit']);
+  assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
+});
+
+test('native crossing checks prior admission outside both gates before a guarded write', async t => {
+  const setup = example();
+  const { intent } = setup;
+  intent.expectedPairRevision = 1;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  t.after(() => storage.close());
+  const pairs = new FriendsPairStore({ storage, localProfileId: intent.localProfileId });
+  const snapshot = { peerRoot: intent.peerCard.profileRoot, peerTrust: 'tofu', pair: {
+    localProfileId: intent.localProfileId, peerProfileId: intent.peerProfileId, blocked: false,
+    friendSinceMs: null, closedThroughMs: 0, revision: 1, changedAtMs: now,
+    requests: [{ requestId: id(73), requestDigest: id(74), senderProfileId: intent.peerProfileId,
+      recipientProfileId: intent.localProfileId, issuedAtMs: now - 400, expiresAtMs: now + 500_000, status: 'pending' }],
+  } };
+  assert.equal(await pairs.compareAndSetPair(intent.localProfileId, intent.peerProfileId, null, snapshot), true);
+  const relay = transport(setup, true);
+  relay.publish();
+  await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+  assert.equal((await relay.worker(storage).resume({ requestId: intent.proof.requestId })).status, 'relay-accepted');
+  assert.deepEqual(relay.trace, ['begin', 'finish', 'lookup', 'chain', 'claim', 'verify-pending', 'seal', 'submit']);
+  assert.ok((await pairs.readPair(intent.localProfileId, intent.peerProfileId)).pair.friendSinceMs);
+});
+
+test('native lookup cannot send a code for an intent cleared after handshake', async t => {
+  const setup = example();
+  const { intent } = setup;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  t.after(() => storage.close());
+  const relay = transport(setup, true);
+  await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+  relay.clearBeforeLookup(storage);
+  assert.deepEqual(await relay.worker(storage).resume({ requestId: intent.proof.requestId }), { status: 'authority-expired' });
+  assert.deepEqual(relay.trace, ['begin', 'finish']);
+});
+
+test('native target deadline fences proof admission and a later ciphertext submit', async t => {
+  for (const [label, advanceAfterSeal, expected] of [
+    ['already expired at lookup', false, ['begin', 'finish', 'lookup']],
+    ['expires before submit', true, ['begin', 'finish', 'lookup', 'chain', 'claim', 'seal']],
+  ]) await t.test(label, async sub => {
+    const setup = example();
+    const { intent } = setup;
+    const storage = openStorage(intent.localProfileId, ':memory:');
+    sub.after(() => storage.close());
+    const relay = transport(setup, true);
+    relay.publish();
+    const deadline = now + (advanceAfterSeal ? 100 : 1);
+    relay.setLookupExpiry(deadline);
+    if (advanceAfterSeal) relay.beforeSenderProof(() => relay.setTime(deadline));
+    await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+    assert.deepEqual(await relay.worker(storage).resume({ requestId: intent.proof.requestId }), { status: 'authority-expired' });
+    assert.deepEqual(relay.trace, expected);
+    assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
+  });
+});
+
+test('native authority loss at protected commit rolls back the ratchet and pair before submission', async t => {
+  const setup = example();
+  const { intent } = setup;
+  const raw = openStorage(intent.localProfileId, ':memory:');
+  t.after(() => raw.close());
+  const relay = transport(setup, true);
+  relay.publish();
+  let staged = false;
+  relay.retireBeforeCommit(() => { staged = true; });
+  const storage = { transaction: (work, beforeCommit) => raw.transaction(work, beforeCommit && (() => {
+    if (staged) relay.retireAuthority();
+    beforeCommit();
+  })) };
+  await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+  assert.deepEqual(await relay.worker(storage).resume({ requestId: intent.proof.requestId }), { status: 'authority-expired' });
+  assert.deepEqual(relay.trace, ['begin', 'finish', 'lookup', 'chain', 'claim', 'seal']);
+  assert.equal(await raw.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+  assert.equal(await new FriendsPairStore({ storage, localProfileId: intent.localProfileId }).readPair(intent.localProfileId, intent.peerProfileId), null);
+  assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
 });

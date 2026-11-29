@@ -3,7 +3,8 @@ import test from 'node:test';
 import signal from '../electron/dm-signal-binding.cjs';
 import storage from '../electron/dm-transactional-state.cjs';
 
-const { DMSignalPacketRejected, createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys } = signal;
+const { DMSignalPacketRejected, createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
+  readDMLocalSignalRegistration } = signal;
 const { DMTransactionalState } = storage;
 const local = { profileId: '1'.repeat(64), deviceId: '2'.repeat(64), registrationId: 40 };
 const remote = { profileId: '3'.repeat(64), deviceId: '4'.repeat(64) };
@@ -13,6 +14,29 @@ const address = {
 };
 const wire = Buffer.from([3, 9]);
 const plaintext = Buffer.from('decoded fixture');
+
+test('Signal registration needs a local key and exact stored bytes which are wiped after use', async () => {
+  const name = `${local.profileId}.${local.deviceId}`;
+  for (const value of [0, 40, 0x3fff, 0x4000, null]) {
+    const key = Buffer.from('fixture private identity');
+    const registration = value === null ? Buffer.from([1, 2, 3]) : Buffer.alloc(4);
+    if (value !== null) registration.writeUInt32BE(value);
+    const seen = [];
+    const tx = { async getState(namespace, keyName) {
+      assert.equal(keyName, name);
+      seen.push(namespace);
+      return namespace === 'identity-local' ? key : registration;
+    } };
+    const read = readDMLocalSignalRegistration(tx, local);
+    if (value === null || value > 0x3fff) await assert.rejects(read, /Invalid Signal registration/);
+    else assert.equal(await read, value);
+    assert.deepEqual(seen, ['identity-local', 'identity-registration']);
+    assert.ok(key.every(byte => byte === 0));
+    assert.ok(registration.every(byte => byte === 0));
+  }
+  const missing = { async getState(namespace) { assert.equal(namespace, 'identity-local'); return null; } };
+  await assert.rejects(readDMLocalSignalRegistration(missing, local), /Required Signal state is missing/);
+});
 
 class Record {
   constructor(value) { this.value = value; }

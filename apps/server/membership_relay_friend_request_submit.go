@@ -20,6 +20,10 @@ type relayFriendRequestPolicy struct {
 	resolutions bool
 }
 
+func (policy *relayFriendRequestPolicy) requestDeadline(now time.Time) time.Time {
+	return now.Add(min(policy.maxTTL, relaypolicy.MaxFriendRequestLifetime))
+}
+
 type relayFriendRequestSubmission struct {
 	RecipientID, RecipientDeviceID, RequestID, FriendCode string
 	RosterHead, SignalPublicKey, Signature                string
@@ -56,7 +60,7 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 	var admitted relaypolicy.FriendRequestAdmission
 	var publishUntil time.Time
 	started := gate.clock()
-	if input.ExpiresAt.After(started.Add(min(policy.maxTTL, relaypolicy.MaxFriendRequestLifetime))) {
+	if input.ExpiresAt.After(policy.requestDeadline(started)) {
 		return relayFriendRequestAccepted{}, relaypolicy.ErrFriendCodeUnavailable
 	}
 	operation, err := randomHex(32)

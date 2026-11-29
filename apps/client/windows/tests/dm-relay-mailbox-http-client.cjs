@@ -137,8 +137,12 @@ async function prepareFriendTargetResolver(fixture, deviceKey, signal, lookup) {
     assert.equal(await resolve({ ...input, route: { ...route, tlsFingerprint: '4'.repeat(64) } }), null);
     assert.equal(handoffs, 0, 'a route outside the current selection cannot send an invitation code');
     const target = await resolve(input);
-    assert.deepEqual(target, { peerDeviceId: expected.peerDeviceId, issuedNotBeforeMs: expected.issuedNotBeforeMs,
-      expiresAtMs: expected.expiresAtMs });
+    assert.equal(target?.peerDeviceId, expected.peerDeviceId);
+    assert.equal(target.issuedNotBeforeMs, expected.issuedNotBeforeMs);
+    // Before submission, each lookup may get a fresh queue deadline. The
+    // consumed reply is still capped by the original accepted request.
+    assert.ok(target.expiresAtMs >= expected.expiresAtMs &&
+      target.expiresAtMs <= Math.min(grantExpiresAtMs, roster.record.expiresAtMs, expected.roster.record.expiresAtMs));
     assert.equal(handoffs, 1);
     const checkpoint = await rosters.readCheckpoint(remoteScope);
     assert.equal(checkpoint?.head.digest, fixture.recipient.expected.rosterHead);
