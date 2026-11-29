@@ -75,7 +75,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 	// Only this synthetic account and exact challenge can reach the fixture
 	// session policy. There is no send policy or production admission here.
-	policy := windowsStandaloneRelayPolicy{
+	policy := standaloneRelayPolicy{
 		sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2, ChallengeTTL: 10 * time.Second, SessionTTL: 20 * time.Second},
 		authorize: func(_ context.Context, _ membershipIdentityQuery, candidate relaypolicy.FriendCodeScope,
 			asked relaySessionClaim, operations relayRequestScope, now time.Time) (relaySessionAuthority, error) {

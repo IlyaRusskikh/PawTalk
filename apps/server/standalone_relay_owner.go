@@ -1,0 +1,54 @@
+package main
+
+import (
+	"context"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+// The verified launcher supplies the qualified policies and broker. Proving
+// the current host authority does not grant mailbox use.
+type standaloneRelayPolicy struct {
+	sessions      relaySessionLimits
+	authorize     authorizeRelaySession
+	directRoute   authorizeRelayDirectRoute
+	broker        relayDeviceBroker
+	queue         relaypolicy.FriendRequestQueueLimits
+	maxTTL        time.Duration
+	maxInFlight   int
+	friendRequest *relayFriendRequestPolicy
+	signalPreKeys *relaySignalPreKeyPolicy
+}
+
+type standaloneRelayHostTransport interface {
+	observe(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error)
+	genesis(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error)
+	transition(context.Context, relayHostTransitionRequest) (relayHostObservationResponse, error)
+}
+
+func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
+	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
+	if policy.broker == nil || policy.directRoute == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
+		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	sessions, err := newManagedRelaySessionRuntime(store, binding, policy.sessions, time.Now, policy.authorize)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
+		time.Now, transport.observe, transport.genesis); err != nil {
+		sessions.stop()
+		return nil, nil, err
+	}
+	gate := &relayAuthorityGate{
+		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
+		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition,
+	}
+	mailbox := relayDeviceMailbox{
+		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: policy.directRoute,
+		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys,
+	}
+	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), sessions.stop, nil
+}
