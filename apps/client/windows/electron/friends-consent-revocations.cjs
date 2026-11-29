@@ -11,6 +11,8 @@ const maxEntries = 128;
 const maxRecordBytes = 512 * 1024;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
+const siblingContextFields = ['kind', 'localProfileId', 'peerProfileId', 'localDeviceId', 'peerDeviceId',
+  'requestId', 'pairRevision', 'friendSinceMs', 'expiresAtMs', 'route', 'selectionRevision'];
 
 function invalid() { return new Error('Invalid protected Friends consent revocation index'); }
 
@@ -29,30 +31,58 @@ function acceptedConsentBinding(localProfileId, job) {
     .update(JSON.stringify({ localProfileId, ...job })).digest('hex');
 }
 
+function normalizeSiblingContext(input) {
+  const { kind, localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, pairRevision,
+    friendSinceMs, expiresAtMs, selectionRevision } = input ?? {};
+  const route = readPrivateContactCardRoutes([input?.route])?.[0];
+  if (kind !== 'sibling' || Object.keys(input).length !== siblingContextFields.length ||
+      !siblingContextFields.every(key => Object.hasOwn(input, key)) || localProfileId === peerProfileId ||
+      ![localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId].every(isId) ||
+      !route || !isId(route.generationId) ||
+      ![pairRevision, friendSinceMs, expiresAtMs, selectionRevision].every(isTime) || expiresAtMs <= friendSinceMs) throw invalid();
+  return Object.freeze({ kind, localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId,
+    pairRevision, friendSinceMs, expiresAtMs, route, selectionRevision });
+}
+
+function siblingConsentBinding(input, bootstrapRole) {
+  if (bootstrapRole !== 'initiator' && bootstrapRole !== 'receiver') throw invalid();
+  const context = normalizeSiblingContext(input);
+  return createHash('sha256').update(signatureFrame('pawtalk-friends-sibling-consent-binding-v1',
+    JSON.stringify(context), bootstrapRole)).digest('hex');
+}
+
 function normalizeContext(entry, input) {
   const { localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest,
     returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, selectionRevision } = input ?? {};
   const route = readPrivateContactCardRoutes([input?.route])?.[0];
   if (localProfileId !== entry.localProfileId || peerProfileId !== entry.peerProfileId ||
       localDeviceId !== entry.localDeviceId || peerDeviceId !== entry.peerDeviceId || requestId !== entry.offerRequestId ||
-      !route || JSON.stringify(route) !== JSON.stringify(entry.route) ||
-      ![requestDigest, acceptanceDigest, returnBinding].every(isId) ||
+      !route || JSON.stringify(route) !== JSON.stringify(entry.route)) throw invalid();
+  if (input.kind === 'sibling') return normalizeSiblingContext(input);
+  if (input.kind !== undefined || ![requestDigest, acceptanceDigest, returnBinding].every(isId) ||
       ![pairRevision, friendSinceMs, expiresAtMs, selectionRevision].every(isTime) || expiresAtMs <= friendSinceMs ||
       !['incoming', 'outgoing'].includes(direction)) throw invalid();
   return Object.freeze({ localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest,
     acceptanceDigest, returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, route, selectionRevision });
 }
 
+function directBinding(context, bootstrapRole) {
+  if (context.kind === 'sibling') return siblingConsentBinding(context, bootstrapRole);
+  if (bootstrapRole !== undefined) throw invalid();
+  return acceptedConsentBinding(context.localProfileId, context);
+}
+
 function normalizeDirect(entry, input) {
   const context = normalizeContext(entry, input?.context);
-  const { binding, pin } = input ?? {};
+  const { binding, pin, bootstrapRole } = input ?? {};
   const { grantId, grantRevision, localRosterHead, peerRosterHead } = input?.authority ?? {};
-  if (!isId(binding) || acceptedConsentBinding(entry.localProfileId, context) !== binding ||
+  if (!isId(binding) || directBinding(context, bootstrapRole) !== binding ||
       typeof pin !== 'string' || pin.length !== 44 || !validRelayPublicationGrant(grantId) || !isTime(grantRevision) ||
       ![localRosterHead, peerRosterHead].every(isId)) throw invalid();
   const bytes = Buffer.from(pin, 'base64url');
   if (bytes.length !== 33 || bytes[0] !== 5 || bytes.toString('base64url') !== pin) throw invalid();
-  return Object.freeze({ context, binding, pin, authority: Object.freeze({ grantId, grantRevision, localRosterHead, peerRosterHead }) });
+  return Object.freeze({ context, binding, pin, authority: Object.freeze({ grantId, grantRevision, localRosterHead, peerRosterHead }),
+    ...(bootstrapRole !== undefined && { bootstrapRole }) });
 }
 
 function normalizeActive(entry, input) {
@@ -133,7 +163,7 @@ async function trackFriendsConsentFromTransaction(tx, { localProfileId, job, dig
     offerRequestId: job.requestId, pending: false, direct });
   if (entry.direct) {
     const context = normalizeContext(entry, { localProfileId, ...job });
-    if (entry.direct.binding !== acceptedConsentBinding(localProfileId, context) ||
+    if (entry.direct.binding !== directBinding(context, entry.direct.bootstrapRole) ||
         nowMs < context.friendSinceMs || nowMs >= context.expiresAtMs) return false;
   }
   const stored = await readEntries(tx, localProfileId);
@@ -216,7 +246,9 @@ async function settleFriendsConsentRevocationFromTransaction(tx, { localProfileI
 
 function canReadDirect(entry, nowMs) {
   return entry?.direct && !entry.pending && !entry.retired && entry.routeExpiresAtMs > nowMs &&
-    entry.direct.context.friendSinceMs <= nowMs && (!entry.active || entry.active.observedAtMs <= nowMs);
+    entry.direct.context.friendSinceMs <= nowMs &&
+    (entry.direct.context.kind !== 'sibling' || entry.direct.context.expiresAtMs > nowMs) &&
+    (!entry.active || entry.active.observedAtMs <= nowMs);
 }
 
 function directItem(entry, nowMs) {
@@ -275,7 +307,7 @@ async function retireFriendsDirectRouteFromTransaction(tx, { localProfileId, dig
   return true;
 }
 
-module.exports = { acceptedConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
+module.exports = { acceptedConsentBinding, siblingConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
   listFriendsConsentRevocations, readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes, listFriendsDirectRoutesFromTransaction,
   retireFriendsDirectRouteFromTransaction };

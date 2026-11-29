@@ -132,8 +132,9 @@ async function ensureQueued(tx, storage, address, nowMs) {
 // The trusted caller holds its device/route authorization outside this writer.
 // requireCurrent only checks that held authorization and never opens a transaction.
 async function stageOutgoingDMText({ storage, address: input, messageId, text, replyTo, allowReplyV2, expiresAtMs, requireCurrent,
-  now = Date.now }) {
-  if (!isPositiveInteger(expiresAtMs) || typeof requireCurrent !== 'function' || typeof now !== 'function') {
+  allowInitialPreKey = false, now = Date.now }) {
+  if (!isPositiveInteger(expiresAtMs) || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
+      typeof allowInitialPreKey !== 'boolean') {
     throw new Error('Invalid outgoing DM text authorization');
   }
   if (replyTo !== undefined && allowReplyV2 !== true) return { status: 'unavailable' };
@@ -172,7 +173,7 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, r
           !await tx.hasOutgoingReplyTarget(address, messageId, reply))) return { status: 'unavailable' };
       if (!await ensureQueued(tx, storage, address, authorizedTime())) return { status: 'unavailable' };
       const sentAtMs = authorizedTime();
-      const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
+      const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: !allowInitialPreKey });
       await tx.saveOutgoing(address, ciphertext);
       await tx.insertState(namespace, key, expected);
       if (tx.saveOutgoingHistory) await tx.saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo: reply });

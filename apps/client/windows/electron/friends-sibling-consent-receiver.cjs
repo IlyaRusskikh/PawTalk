@@ -1,10 +1,12 @@
 'use strict';
 
-const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
+const { openRelayMailbox, readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { readDirectConsentRoute } = require('./friends-sibling-consent-intent-store.cjs');
-const { trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
+const { noteFriendsDirectRouteFromTransaction, siblingConsentBinding,
+  trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
+const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -15,6 +17,7 @@ const retryable = new Set(['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY']);
 const namespace = 'friends-sibling-consent-receive';
 const maxRecoveryItems = 16;
 const maxRecoveryBytes = 16 * 1024;
+const deniedSessionRenewalMs = 30_000;
 
 class SiblingReceiverAuthorityLost extends Error {}
 
@@ -114,15 +117,18 @@ async function saveRecovery(tx, input, snapshot, items) {
 // This receiver is called by trusted main code with current protected profile
 // access. It discovers and accepts a collector invitation for an existing
 // friend. Acceptance yields a peer-bound offer hint, never a delivery grant.
-function createFriendsSiblingConsentReceiver({ identity, devices, rosters, consent, clock = Date.now, openTLS }) {
+function createFriendsSiblingConsentReceiver({ identity, devices, rosters, consent, api, clock = Date.now, openTLS }) {
   if (typeof identity?.get !== 'function' || typeof devices?.get !== 'function' || typeof rosters?.readStoredProof !== 'function' ||
       typeof consent?.withTextRoster !== 'function' || typeof clock !== 'function') {
     throw new TypeError('Trusted sibling consent receipt authority is required');
   }
   let tokens = new WeakMap();
+  const sessions = new Map();
 
   function invalidate() {
     tokens = new WeakMap();
+    for (const { mailbox } of sessions.values()) mailbox.close();
+    sessions.clear();
   }
 
   async function withMailbox(input, startAt, stillOwned, expected, work) {
@@ -139,7 +145,7 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
 
     // Keep the roster gates only around local verification and synchronous
     // network handoff. Neither signing nor a network reply runs inside them.
-    function underRoster(snapshot, action) {
+    function underRoster(snapshot, action, commitCurrent) {
       return consent.withTextRoster(args, roster => {
         if (snapshot && !sameSnapshot(snapshot, snapshotOf(roster))) return null;
         return storage.transaction(async tx => {
@@ -148,7 +154,9 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
               !live() || !roster.requireCurrent()) return null;
           return action(roster, at, tx);
         }, () => {
-          if (!live() || !roster.requireCurrent()) throw new SiblingReceiverAuthorityLost();
+          const at = readTime();
+          if (at === null || (expected && at >= expected.deadline) || !roster.requireCurrent() ||
+              (commitCurrent && !commitCurrent(at))) throw new SiblingReceiverAuthorityLost();
         });
       });
     }
@@ -156,6 +164,8 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
     if (!live()) return unavailable;
     let lease;
     let mailbox;
+    let sessionKey;
+    let cached;
     try {
       const initial = await underRoster(expected?.snapshot, async (roster, at, tx) => {
         const snapshot = snapshotOf(roster);
@@ -179,21 +189,56 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
         if (handedOff !== true) throw new SiblingReceiverAuthorityLost();
       };
       const { origin, relayId, generationId, tlsFingerprint: fingerprint } = initial.route;
-      mailbox = await openRelayMailbox({ origin, signal, ...(openTLS && { openTLS }),
-        expected: { profileId, deviceId: initial.localDeviceId, rosterHead: lease.rosterHead,
-          relayId, generationId, fingerprint, scopes: directScopes },
-        signChallenge: lease.signChallenge, withHandshakeSend: withSend });
+      sessionKey = JSON.stringify([origin, relayId, generationId, fingerprint, profileId, initial.localDeviceId,
+        lease.rosterHead, initial.authority.grantId, initial.authority.grantRevision]);
+      cached = sessions.get(sessionKey);
+      mailbox = cached?.mailbox;
+      if (mailbox) {
+        try {
+          readAuthenticatedDirectMailboxRoute(mailbox, profileId, initial.localDeviceId, 'send');
+        } catch {
+          sessions.delete(sessionKey);
+          mailbox.close();
+          mailbox = undefined;
+        }
+      }
+      if (!mailbox) {
+        mailbox = await openRelayMailbox({ origin, signal, ...(openTLS && { openTLS }),
+          expected: { profileId, deviceId: initial.localDeviceId, rosterHead: lease.rosterHead,
+            relayId, generationId, fingerprint, scopes: directScopes },
+          signChallenge: lease.signChallenge, withHandshakeSend: withSend });
+        if (!live()) {
+          mailbox.close();
+          return unavailable;
+        }
+        if (!sessions.has(sessionKey) && sessions.size >= 8) {
+          const [oldest, old] = sessions.entries().next().value;
+          sessions.delete(oldest);
+          old.mailbox.close();
+        }
+        sessions.get(sessionKey)?.mailbox.close();
+        cached = { mailbox, acceptedAtMs: readTime() };
+        sessions.set(sessionKey, cached);
+      }
       if (!mailbox.supportsSiblingConsent || !lease.requireCurrent()) return unavailable;
 
-      return await work({ mailbox, withSend, inspect: action => underRoster(initial, (roster, at, tx) =>
-        lease.requireCurrent() && checkPeer(roster, at) ? action(initial, roster, at, tx) : unavailable) }) ?? unavailable;
+      const result = await work({ mailbox, withSend, inspect: (action, commitCurrent) => underRoster(initial, (roster, at, tx) =>
+        lease.requireCurrent() && checkPeer(roster, at) ? action(initial, roster, at, tx) : unavailable, commitCurrent) }) ?? unavailable;
+      if (result !== unavailable && live()) cached.acceptedAtMs = previousTime;
+      return result;
     } catch (error) {
+      const reusableDenial = error?.code === 'DM_RELAY_MAILBOX_DENIED' &&
+        clock() - cached?.acceptedAtMs < deniedSessionRenewalMs;
+      if (mailbox && sessions.get(sessionKey) === cached && !reusableDenial &&
+          ['DM_RELAY_MAILBOX_DENIED', 'DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_PROTOCOL'].includes(error?.code)) {
+        sessions.delete(sessionKey);
+        mailbox.close();
+      }
       if (!live() || error instanceof SiblingReceiverAuthorityLost ||
           error?.code === 'DM_RELAY_MAILBOX_DENIED' || error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') return unavailable;
       if (retryable.has(error?.code)) return retry;
       throw error;
     } finally {
-      mailbox?.close();
       lease?.release();
     }
   }
@@ -282,8 +327,11 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
     }
   }
 
-  async function offerOperation(input, confirming) {
+  async function offerOperation(input, operation) {
     if (!validInput(input)) return unavailable;
+    const confirming = operation === 'confirm';
+    const promoting = operation === 'promote';
+    if (promoting && (typeof api?.PublicKey?.deserialize !== 'function' || typeof consent.authorize !== 'function')) return unavailable;
     const hint = input.offer;
     const offer = readOffer(hint);
     if (!offer || hint.status !== 'ready' || !isId(hint.attemptId) || !isId(hint.peerDeviceId) ||
@@ -302,7 +350,9 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
       item.authorizedAtMs <= at && at < item.recoverUntilMs && sameOffer(item.offer, offer));
     const expected = { snapshot, peerDeviceId: hint.peerDeviceId, verify,
       deadline: confirming ? offer.challengeExpiresAtMs : offer.routeExpiresAtMs };
-    return withMailbox(input, 0, () => tokens === current, expected, async ({ mailbox, withSend, inspect }) => {
+    const stillOwned = () => tokens === current;
+    return withMailbox(input, 0, stillOwned, expected, async ({ mailbox, withSend, inspect }) => {
+      if (promoting && !mailbox.supportsConsentPreKey) return unavailable;
       const track = async (tx, authority, at) => {
         if (!await verify(tx, authority, at)) return false;
         // Consent may need revocation as soon as this device confirms. Without
@@ -313,8 +363,42 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
       };
       if (confirming && await inspect((authority, _roster, at, tx) => track(tx, authority, at)) !== true) return unavailable;
       const method = confirming ? 'confirmDirectConsent' : 'lookupDirectConsent';
-      const reply = await mailbox[method]({ digest: offer.digest }, { signal: input.signal,
-        withSend: start => withSend(start, confirming ? track : verify) });
+      const guard = { signal: input.signal, withSend: start => withSend(start, confirming ? track : verify) };
+      const reply = await mailbox[method]({ digest: offer.digest }, guard);
+      if (promoting && reply.active) {
+        const context = Object.freeze({ kind: 'sibling', localProfileId: input.profileId, peerProfileId: input.peerId,
+          localDeviceId: snapshot.localDeviceId, peerDeviceId: hint.peerDeviceId, requestId: hint.attemptId,
+          pairRevision: snapshot.pairRevision, friendSinceMs: snapshot.friendSinceMs,
+          expiresAtMs: offer.routeExpiresAtMs, route: snapshot.route, selectionRevision: snapshot.selectionRevision });
+        const binding = siblingConsentBinding(context, 'receiver');
+        const peer = await consent.authorize({ context, binding, storage: input.storage, signal: input.signal,
+          expectedAuthority: snapshot.authority, localOnly: true,
+          requireCurrent: () => stillOwned() && !input.signal.aborted && input.requireCurrent() === true });
+        const peerRosterHead = snapshot.authority.peerRosterHead;
+        const peerDevice = peer?.peerDevice;
+        if (peer?.binding !== binding || !peer.requireCurrent() || peerDevice?.peerProfileId !== input.peerId ||
+            peerDevice.deviceId !== hint.peerDeviceId || peerDevice.rosterHead !== peerRosterHead) return unavailable;
+        const proof = await mailbox.fetchConsentSignalIdentity({ digest: offer.digest, peerProfileId: input.peerId,
+          peerDeviceId: hint.peerDeviceId, peerRosterHead }, guard);
+        let expiresAtMs;
+        return inspect(async (authority, roster, at, tx) => {
+          expiresAtMs = Math.min(reply.expiresAtMs, context.expiresAtMs, roster.expiresAtMs, peer.expiresAtMs);
+          if (expiresAtMs <= at || !peer.requireCurrent() || !await verify(tx, authority, at)) return unavailable;
+          const key = verifyFriendsSignalIdentityProof({ api, proof, device: peerDevice, peerProfileId: input.peerId, nowMs: at });
+          if (!key) return unavailable;
+          const pin = Buffer.from(key.publicKey.serialize()).toString('base64url');
+          const { sendRevision, receiveRevision } = reply;
+          const tracked = await trackFriendsConsentFromTransaction(tx, { localProfileId: input.profileId, job: context,
+            digest: offer.digest, routeExpiresAtMs: offer.routeExpiresAtMs, nowMs: at,
+            direct: { context, binding, pin, authority: authority.authority, bootstrapRole: 'receiver' } });
+          if (!tracked) return unavailable;
+          const observed = await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: input.profileId,
+            digest: offer.digest, binding, sendRevision, receiveRevision, expiresAtMs, observedAtMs: at });
+          if (!observed) throw new SiblingReceiverAuthorityLost();
+          return Object.freeze({ status: 'active-snapshot', context, binding, digest: offer.digest,
+            sendRevision, receiveRevision, expiresAtMs, observedAtMs: at });
+        }, at => (expiresAtMs === undefined || at < expiresAtMs) && peer.requireCurrent());
+      }
       return inspect(async (authority, roster, at, tx) => {
         if (!await verify(tx, authority, at)) return unavailable;
         if (confirming) return Object.freeze({ status: 'confirmed', committed: reply.committed });
@@ -326,8 +410,8 @@ function createFriendsSiblingConsentReceiver({ identity, devices, rosters, conse
     });
   }
 
-  return Object.freeze({ list, accept, confirm: input => offerOperation(input, true),
-    lookup: input => offerOperation(input, false), invalidate });
+  return Object.freeze({ list, accept, confirm: input => offerOperation(input, 'confirm'),
+    lookup: input => offerOperation(input, 'lookup'), promote: input => offerOperation(input, 'promote'), invalidate });
 }
 
 module.exports = { createFriendsSiblingConsentReceiver };

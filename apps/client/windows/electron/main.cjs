@@ -136,6 +136,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
     enablePendingText: nativeSignal.requireCompleteTextRoster === true,
+    enableSiblingBootstrap: nativeSignal.requireCompleteTextRoster === true,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
   });
@@ -144,7 +145,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...messaging,
     acceptedConsent: direct?.acceptedConsent ?? consent,
     ...(nativeSignal.requireCompleteTextRoster && { openSiblingConsentReceiver: () =>
-      createFriendsSiblingConsentReceiver({ identity, devices: relayDevice, rosters: rosterReader, consent }) }),
+      createFriendsSiblingConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent }) }),
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope }),

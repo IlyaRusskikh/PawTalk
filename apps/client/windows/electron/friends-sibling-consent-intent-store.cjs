@@ -100,9 +100,11 @@ function matchesSiblingConsent(scope, entry) {
 // is acquired here: the caller already validated and owns the route writer.
 async function consumeSiblingIntentFromTransaction(tx, entry, observation) {
   const { observedAtMs } = observation;
-  const stored = await readSiblingJobs(tx, entry.direct.context);
+  const { context } = entry.direct;
+  const stored = await readSiblingJobs(tx, context);
   if (!stored || observedAtMs < stored.createdAtMs || !matchesSiblingConsent(stored.scope, entry)) return;
-  const jobs = stored.jobs.filter(job => job.peerDeviceId !== entry.peerDeviceId);
+  const jobs = stored.jobs.filter(job => job.peerDeviceId !== entry.peerDeviceId ||
+    (context.kind === 'sibling' && job.operationId !== context.requestId));
   if (jobs.length !== stored.jobs.length) await saveSiblingJobs(tx, stored, jobs);
 }
 

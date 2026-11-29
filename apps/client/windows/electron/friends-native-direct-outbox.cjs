@@ -7,6 +7,8 @@ const { readStagedOutgoingDMTextFromTransaction, stageOutgoingDMText } = require
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction,
   consumePendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
+const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
+const { readSiblingBootstrap, settleSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -121,8 +123,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof verifyTargets !== 'function' || !requireCurrent()) return unavailable;
 
     const local = { profileId, deviceId: localDeviceId };
-    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs }) => ({
-      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs,
+    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole }) => ({
+      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole,
     }));
     if (targets.some(({ peerDeviceId, publicKey, routeBinding, expiresAtMs }) =>
       !isId(peerDeviceId) || !publicKey || !routeBinding || !isTime(expiresAtMs)) ||
@@ -154,7 +156,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           registration ??= readDMLocalSignalRegistration(tx, local);
           const bind = createDMSignalBinding({ api, local: { ...local, registrationId: await registration },
             peer: { profileId: peerId, deviceId: packet.peerDeviceId, publicKey: packet.publicKey } });
-          return bind(tx).encryptMessage(address, plaintext, options);
+          const signal = bind(tx);
+          if (packet.bootstrap?.bundle) {
+            await signal.prepareSession(packet.bootstrap.bundle);
+            const wire = await signal.encryptMessage(address, plaintext, options);
+            if (wire[0] !== api.CiphertextMessageType.PreKey) throw new DirectOutboxAuthorityLost();
+            return wire;
+          }
+          return signal.encryptMessage(address, plaintext, options);
         },
       };
     });
@@ -172,7 +181,17 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       if (!await verifyTargets(tx) || !requireCurrent()) throw new DirectOutboxAuthorityLost();
       const now = readClock();
       if (pending && now < pending.createdAtMs) throw new DirectOutboxAuthorityLost();
-      const upperExpiry = Math.min(now + textTTL, pending?.expiresAtMs ?? Infinity, ...packets.map(packet => packet.expiresAtMs));
+      for (const packet of packets) {
+        if (packet.bootstrapRole !== 'initiator' || !scope.route) continue;
+        const { digest } = packet.routeBinding;
+        const bootstrap = await readSiblingBootstrap(tx, { api, profileId, digest, route: scope.route, peerProfileId: peerId,
+          peerDeviceId: packet.peerDeviceId, peerRosterHead: rosterHead, pin: packet.pin, nowMs: now });
+        if (!bootstrap || (!bootstrap.bundle && bootstrap.messageId !== messageId)) continue;
+        packet.bootstrap = bootstrap;
+        packet.address.envelopeId = siblingBootstrapEnvelopeId({ digest, generationId: scope.route.generationId, ...packet.address });
+      }
+      const upperExpiry = Math.min(now + textTTL, pending?.expiresAtMs ?? Infinity,
+        ...packets.map(packet => Math.min(packet.expiresAtMs, packet.bootstrap?.expiresAtMs ?? Infinity)));
       if (!isTime(upperExpiry) || upperExpiry <= now) throw new DirectOutboxAuthorityLost();
       const savedSet = await tx.getState(recipientSetNamespace, key);
       let expiresAtMs = upperExpiry;
@@ -198,9 +217,11 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         throw new DirectOutboxAuthorityLost();
       }
       commitBefore = expiresAtMs;
-      for (const { address, routeBinding } of packets) {
-        const staged = await stageBoundText(tx, { address, routeBinding, messageId, text, expiresAtMs, requireCurrent, now: readClock });
+      for (const { address, routeBinding, bootstrap } of packets) {
+        const staged = await stageBoundText(tx, { address, routeBinding, messageId, text, expiresAtMs, requireCurrent,
+          allowInitialPreKey: Boolean(bootstrap?.bundle), now: readClock });
         if (staged.status !== expectedStatus) throw new DirectOutboxAuthorityLost();
+        if (bootstrap?.bundle) await settleSiblingBootstrap(tx, profileId, routeBinding.digest, messageId);
       }
       if (savedSet === null) {
         const record = Buffer.alloc(40);

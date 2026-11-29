@@ -1501,8 +1501,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                   const offer = await receiver.accept({ ...scope, token });
                   if (offer.status !== 'ready' || !requireCurrent()) continue;
                   const operation = { ...scope, offer };
-                  if ((await receiver.lookup(operation)).status === 'inactive' && now() < offer.challengeExpiresAtMs) {
+                  let observed = await receiver.lookup(operation);
+                  if (observed.status === 'inactive' && now() < offer.challengeExpiresAtMs) {
                     await receiver.confirm(operation);
+                    observed = await receiver.lookup(operation);
+                  }
+                  if (observed.status === 'active' && typeof receiver.promote === 'function' && requireCurrent()) {
+                    const snapshot = await receiver.promote(operation);
+                    if (snapshot?.status === 'active-snapshot' && requireCurrent()) {
+                      await acceptedConsentProvider()?.onActiveSnapshot?.({
+                        snapshot, storage: store, signal, leaseSignal: signal, requireCurrent,
+                      });
+                    }
                   }
                 }
               } catch {

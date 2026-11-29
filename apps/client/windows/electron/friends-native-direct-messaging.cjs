@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
-  retireFriendsDirectRouteFromTransaction } = require('./friends-consent-revocations.cjs');
+  retireFriendsDirectRouteFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
@@ -10,6 +10,8 @@ const { createNativeFriendsInteractiveOutbox } = require('./friends-native-inter
 const { reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
 const { matchesSiblingConsent, readSiblingJobs } = require('./friends-sibling-consent-intent-store.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('./friends-sibling-consent-request.cjs');
+const { createFriendsSiblingSignalClaim } = require('./friends-sibling-signal-claim.cjs');
+const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -29,7 +31,7 @@ class SiblingIntentAuthorityLost extends Error {}
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive,
-  requireCompleteTextRoster = false, enablePendingText = false, clock = Date.now }) {
+  requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false, clock = Date.now }) {
   const entries = new Map();
   const preferred = new Map();
   const subscribers = new Set();
@@ -37,6 +39,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const recovery = new WeakMap();
   const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
     ? createFriendsSiblingConsentRequestWorker({ consent, clock, confirmTransport: consent.trackRevocations === true }) : null;
+  const withSiblingBundle = enableSiblingBootstrap && requestSiblingConsent && consent.trackRevocations === true
+    ? createFriendsSiblingSignalClaim({ api, consent, clock }) : null;
 
   function isCurrent(entry) {
     const now = clock();
@@ -125,7 +129,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const current = () => live() && clock() < expiresAtMs && authority.requireCurrent() === true;
       transferred = true;
       return { context, mailbox: authority.mailbox, transferOptions: authority.transferOptions,
-        pin: record.direct.pin, routeBinding, expiresAtMs, requireCurrent: current,
+        pin: record.direct.pin, bootstrapRole: record.direct.bootstrapRole, routeBinding, expiresAtMs, requireCurrent: current,
         withCurrent: work => authority.withCurrent(async () => {
           if (!current()) return null;
           const stored = await storage.transaction(tx => readExact(tx, record));
@@ -198,7 +202,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const key = entryKey(snapshot.context);
     preferred.set(peerKey(snapshot.context.localProfileId, snapshot.context.peerProfileId), key);
     const previous = entries.get(key);
-    if (previous?.leaseSignal === leaseSignal && previous.snapshot.digest === snapshot.digest && previous.snapshot.binding === snapshot.binding &&
+    if (previous?.leaseSignal === leaseSignal && isCurrent(previous) &&
+        previous.snapshot.digest === snapshot.digest && previous.snapshot.binding === snapshot.binding &&
         previous.snapshot.sendRevision === snapshot.sendRevision && previous.snapshot.receiveRevision === snapshot.receiveRevision &&
         previous.snapshot.expiresAtMs === snapshot.expiresAtMs) return previous.snapshot;
     if (!boundSignals.has(leaseSignal)) {
@@ -272,6 +277,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       }
       const targets = Object.freeze(candidates.map(({ snapshot, record }) => Object.freeze({
         peerDeviceId: snapshot.context.peerDeviceId, pin: record.direct.pin,
+        ...(record.direct.bootstrapRole && { bootstrapRole: record.direct.bootstrapRole }),
         routeBinding: Object.freeze({ digest: record.digest,
           sendRevision: snapshot.sendRevision, receiveRevision: snapshot.receiveRevision }),
         expiresAtMs: Math.min(snapshot.expiresAtMs, roster.expiresAtMs),
@@ -280,7 +286,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const requireCurrent = () => open && roster.requireCurrent() && candidates.every(isCurrent);
       if (!requireCurrent()) return null;
       try {
-        return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, targets, requireCurrent,
+        return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, route: roster.route, targets, requireCurrent,
           async verifyTargets(tx) {
             if (!requireCurrent() || !await roster.verifyPair(tx)) return false;
             for (const [index, entry] of candidates.entries()) {
@@ -320,7 +326,26 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     recoveryState(leaseSignal).verified.add(record.digest);
   }
 
-  async function refreshSiblingRequests(input, state, records) {
+  async function promoteSiblingInitiator(input) {
+    return withSiblingBundle(input, async (tx, verified) => {
+      const { scope, digest, peerDeviceId, sendRevision, receiveRevision, routeExpiresAtMs, activeExpiresAtMs } = verified;
+      const context = Object.freeze({ kind: 'sibling', localProfileId: input.profileId, localDeviceId: scope.localDeviceId,
+        peerProfileId: input.peerId, peerDeviceId, requestId: input.operationId, pairRevision: scope.pairRevision,
+        friendSinceMs: scope.friendSinceMs, expiresAtMs: activeExpiresAtMs, route: scope.route, selectionRevision: scope.selectionRevision });
+      const bootstrapRole = 'initiator';
+      const binding = siblingConsentBinding(context, bootstrapRole);
+      const pin = Buffer.from(verified.publicKey.serialize()).toString('base64url');
+      const observedAtMs = clock();
+      if (!await trackFriendsConsentFromTransaction(tx, { localProfileId: input.profileId, job: context, digest, routeExpiresAtMs,
+        nowMs: observedAtMs, direct: { context, binding, pin, authority: scope.authority, bootstrapRole } }) ||
+        !await saveSiblingBootstrap(tx, input.profileId, verified) ||
+        !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: input.profileId, digest, binding,
+          sendRevision, receiveRevision, expiresAtMs: activeExpiresAtMs, observedAtMs })) throw new SiblingIntentAuthorityLost();
+      return { status: 'active-snapshot', context, binding, digest, sendRevision, receiveRevision, observedAtMs, expiresAtMs: activeExpiresAtMs };
+    });
+  }
+
+  async function refreshSiblingRequests(input, state, records, leaseCurrent) {
     const { storage, profileId, requireCurrent } = input;
     const nowMs = clock();
     const pending = await storage.transaction(async tx => {
@@ -360,8 +385,15 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         const next = (jobs.findIndex(job => job.operationId === state.siblingJobAfter.get(peerId)) + 1) % jobs.length;
         const { operationId } = jobs[next];
         state.siblingJobAfter.set(peerId, operationId);
-        const result = await requestSiblingConsent({ ...scope, operationId });
-        retry ||= jobs.length > 1 || ['pending', 'retry', 'awaiting-peer'].includes(result.status);
+        const request = { ...scope, operationId };
+        let result = await requestSiblingConsent(request);
+        if (withSiblingBundle && result.status === 'transport-active') {
+          result = await promoteSiblingInitiator(request);
+          if (result.status === 'active-snapshot') {
+            await onActiveSnapshot({ snapshot: result, storage, leaseSignal: input.leaseSignal, requireCurrent: leaseCurrent });
+          }
+        }
+        retry ||= jobs.length > 1 || ['pending', 'retry', 'awaiting-peer', 'waiting-for-prekeys'].includes(result.status);
       } catch {
         if (requireCurrent()) retry = true;
       }
@@ -396,7 +428,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     let retrySibling = false;
     if (requestSiblingConsent && live()) {
       try {
-        retrySibling = await refreshSiblingRequests({ storage, profileId, signal, requireCurrent: live }, state, records);
+        retrySibling = await refreshSiblingRequests({ storage, profileId, signal, leaseSignal, requireCurrent: live },
+          state, records, requireCurrent);
       } catch {
         // A failed sibling scan must not interrupt ordinary friendship consent.
         retrySibling = live();

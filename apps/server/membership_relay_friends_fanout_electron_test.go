@@ -175,15 +175,17 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	}
 	var result relayFanoutNativeResult
 	runRelayFanoutElectron(t, ctx, electron, input, &result)
-	verifyRelayFanoutNativeResult(t, ctx, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
+	var bootstrapDigest string
 	if collectSibling {
-		verifyRelayFanoutCollectedConsent(t, ctx, fixture, siblingDevice.Device, observed, consents[0].Digest)
+		bootstrapDigest = verifyRelayFanoutCollectedConsent(t, ctx, fixture, siblingDevice.Device, observed, consents[0].Digest)
 	}
+	verifyRelayFanoutNativeResult(t, ctx, sending.Device, receiving.Device, siblingDevice.Device,
+		fixture.scope.GenerationID, bootstrapDigest, observed, broker, result)
 }
 
 func verifyRelayFanoutCollectedConsent(t *testing.T, ctx context.Context, fixture *relaySessionTestFixture,
 	sibling relayDirectRoutePairDevice, observed *relayFirstContactLostReply, anchorDigest string,
-) {
+) string {
 	t.Helper()
 	observed.mu.Lock()
 	replies := append([]bool(nil), observed.consentReplies...)
@@ -206,6 +208,7 @@ func verifyRelayFanoutCollectedConsent(t *testing.T, ctx context.Context, fixtur
 		collected != 1 || offers != 1 || directions != 2 {
 		t.Fatalf("unexpected collected sibling authority: collection=%d offer=%d directions=%d, %v", collected, offers, directions, err)
 	}
+	return digest
 }
 
 type relayFanoutNativeReceipt struct {
@@ -247,7 +250,7 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 }
 
 func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, recipient, sibling relayDirectRoutePairDevice,
-	observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
+	generation, bootstrapDigest string, observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
 ) {
 	t.Helper()
 	observed.mu.Lock()
@@ -269,11 +272,17 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 			!brokerDigests[receipt.CiphertextDigest] || !brokerDigests[receipt.ReceiptDigest] {
 			t.Fatal("native Relay fanout returned a foreign, repeated or uncommitted device receipt")
 		}
-		rawAddress, err := hex.DecodeString(sender.ProfileID + sender.DeviceID + recipient.ProfileID + device + result.MessageID)
+		domain := "pawtalk-friends-text-recipient-v1\x00"
+		address := sender.ProfileID + sender.DeviceID + recipient.ProfileID + device + result.MessageID
+		if bootstrapDigest != "" && device == sibling.DeviceID {
+			domain = "pawtalk-friends-sibling-bootstrap-envelope-v1\x00"
+			address = bootstrapDigest + generation + sender.ProfileID + sender.DeviceID + sibling.ProfileID + sibling.DeviceID
+		}
+		rawAddress, err := hex.DecodeString(address)
 		if err != nil {
 			t.Fatal(err)
 		}
-		physicalID := sha256.Sum256(append([]byte("pawtalk-friends-text-recipient-v1\x00"), rawAddress...))
+		physicalID := sha256.Sum256(append([]byte(domain), rawAddress...))
 		if receipt.EnvelopeID != hex.EncodeToString(physicalID[:]) || receipt.EnvelopeID == result.MessageID {
 			t.Fatal("native Relay fanout did not use the exact device-bound physical envelope ID")
 		}

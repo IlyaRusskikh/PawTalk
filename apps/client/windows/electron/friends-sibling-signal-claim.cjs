@@ -91,6 +91,7 @@ function createFriendsSiblingSignalClaim({ api, consent, clock = Date.now }) {
       return await held.withCurrent(() => storage.transaction(async tx => {
         if (!await verify(tx)) return null;
         const value = await write(tx, Object.freeze({ ...verifiedBundle, expiresAtMs: deadline, digest, scope, peerDeviceId,
+          routeExpiresAtMs, activeExpiresAtMs: route.expiresAtMs, identityProof, preKeyProof, peerDevice,
           sendRevision: route.sendRevision, receiveRevision: route.receiveRevision, requireCurrent: current }));
         checkCommit();
         return value;

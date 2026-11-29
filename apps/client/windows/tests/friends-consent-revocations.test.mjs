@@ -8,11 +8,13 @@ import revocations from '../electron/friends-consent-revocations.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import siblingRequests from '../electron/friends-sibling-consent-request.cjs';
+import siblingIntents from '../electron/friends-sibling-consent-intent-store.cjs';
 import friendsPairs from '../electron/friends-pair-store.cjs';
 import friendsRoot from '../electron/friends-root-public.cjs';
 
 const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
   readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
+  siblingConsentBinding,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
   retireFriendsDirectRouteFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
@@ -447,4 +449,89 @@ test('direct route provenance refuses another job, noncanonical pin, and changed
     await tx.putState(namespace, localProfileId, Buffer.from(JSON.stringify(value)));
   });
   await assert.rejects(directRoutes(storage), /Invalid protected Friends consent revocation index/);
+});
+
+function siblingOffer(number, bootstrapRole, requestId = id(number + 1000), overrides = {}) {
+  const legacy = directOffer(number);
+  const job = { kind: 'sibling', localProfileId, peerProfileId, localDeviceId, peerDeviceId,
+    requestId, pairRevision: 3, friendSinceMs: nowMs - 100, expiresAtMs: nowMs + 6000,
+    route: legacy.job.route, selectionRevision: 7, ...overrides };
+  const direct = { context: job, pin: legacy.direct.pin, authority: legacy.direct.authority, bootstrapRole,
+    binding: siblingConsentBinding(job, bootstrapRole) };
+  return { ...legacy, job, direct };
+}
+
+test('sibling promotion retains an exact durable role and attempt alongside unchanged first-contact provenance', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-sibling-direct-'));
+  const path = join(directory, 'direct.sqlite');
+  let storage = openSQLite(path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const legacy = directOffer(40);
+  const sibling = siblingOffer(41, 'receiver');
+  const { direct, ...unqualified } = sibling;
+  const readRaw = () => storage.transaction(async tx => JSON.parse((await tx.getState(namespace, localProfileId)).toString('utf8')));
+  assert.equal(await track(storage, legacy), true);
+  const previous = (await readRaw()).entries[0];
+  assert.equal(await track(storage, unqualified), true);
+  assert.equal(await observe(storage, sibling), false);
+  assert.equal(await track(storage, sibling), true);
+  assert.equal(await observe(storage, sibling), true);
+  assert.deepEqual((await readRaw()).entries[0], previous);
+  assert.equal(await track(storage, siblingOffer(41, 'initiator')), false);
+
+  await storage.close();
+  storage = openSQLite(path);
+  const restored = await directRoute(storage, sibling, nowMs + 2);
+  assert.deepEqual(restored.direct, direct);
+  assert.equal(restored.active.receiveRevision, 13);
+  assert.equal(await directRoute(storage, sibling, sibling.job.expiresAtMs), null);
+  assert.equal(await queue(storage, { nowMs: sibling.job.expiresAtMs }), 2);
+  const revoked = await list(storage, { nowMs: sibling.job.expiresAtMs });
+  assert.deepEqual(revoked.map(item => item.digest), [legacy.digest, sibling.digest]);
+  assert.ok(revoked.every(item => !Object.hasOwn(item, 'direct')));
+});
+
+test('sibling provenance rejects a different exact attempt and detects persisted role changes', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const sibling = siblingOffer(42, 'initiator');
+  assert.throws(() => siblingConsentBinding({ ...sibling.job, requestDigest: id(70) }, 'initiator'),
+    /Invalid protected Friends consent revocation index/);
+  assert.throws(() => siblingConsentBinding(sibling.job, undefined), /Invalid protected Friends consent revocation index/);
+  const reordered = { ...sibling.job, route };
+  assert.equal(siblingConsentBinding(reordered, 'initiator'), sibling.direct.binding);
+  assert.equal(await track(storage, { ...sibling, job: { ...sibling.job, selectionRevision: 8 } }), false);
+  assert.equal(await track(storage, sibling), true);
+  assert.equal(await track(storage, siblingOffer(42, 'initiator', id(100))), false);
+  await storage.transaction(async tx => {
+    const raw = await tx.getState(namespace, localProfileId);
+    const value = JSON.parse(raw.toString('utf8'));
+    value.entries[0].direct.bootstrapRole = 'receiver';
+    await tx.putState(namespace, localProfileId, Buffer.from(JSON.stringify(value)));
+  });
+  await assert.rejects(directRoutes(storage), /Invalid protected Friends consent revocation index/);
+});
+
+test('a sibling observation consumes its exact operation and preserves a newer same-device attempt', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const { scope } = siblingFixture();
+  const { roster } = scope;
+  const [pending] = await storage.transaction(tx => reconcileSiblingConsentIntentsFromTransaction(tx, scope));
+  assert.equal(pending.peerDeviceId, peerDeviceId);
+  const observeAttempt = async (number, attemptId) => {
+    const offer = siblingOffer(number, 'initiator', attemptId, { route: roster.route, pairRevision: roster.pairRevision,
+      friendSinceMs: roster.friendSinceMs, selectionRevision: roster.selectionRevision });
+    offer.direct.authority = roster.authority;
+    assert.equal(await track(storage, offer), true);
+    assert.equal(await observe(storage, offer), true);
+  };
+  const storedOperations = () => storage.transaction(async tx => {
+    const stored = await siblingIntents.readSiblingJobs(tx, { localProfileId, localDeviceId, peerProfileId });
+    return stored.jobs.map(job => job.operationId);
+  });
+  await observeAttempt(43, id(43));
+  assert.ok((await storedOperations()).includes(pending.operationId));
+  await observeAttempt(44, pending.operationId);
+  assert.equal((await storedOperations()).includes(pending.operationId), false);
 });

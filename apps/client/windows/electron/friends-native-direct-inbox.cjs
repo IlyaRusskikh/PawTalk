@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { DMSignalPacketRejected, createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
@@ -7,10 +8,59 @@ const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs'
 const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
+const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const stale = () => new Error('Friends direct inbox authority is no longer current');
+const siblingIngressNamespace = 'friends-sibling-signal-ingress';
+
+function bindDirectCrypto(tx, binding, { types, bootstrap, current }) {
+  if (!bootstrap) return Object.freeze({ ...binding, decryptMessage(target, packet) {
+    if (!Buffer.isBuffer(packet) || packet[0] !== types.Whisper) {
+      throw new DMSignalPacketRejected('Friends direct inbox requires an established Signal session');
+    }
+    return binding.decryptMessage(target, packet);
+  } });
+  return Object.freeze({ ...binding, async decryptMessage(target, packet) {
+    if (!current() || !Buffer.isBuffer(packet) || packet[0] !== types.PreKey ||
+        !Object.keys(bootstrap.address).every(field => target[field] === bootstrap.address[field])) {
+      throw new DMSignalPacketRejected('Invalid Friends sibling bootstrap packet');
+    }
+    const previous = await tx.getState(siblingIngressNamespace, bootstrap.consentDigest);
+    if (previous !== null) {
+      previous.fill(0);
+      // The normal delivery transaction has already returned exact duplicates
+      // with their saved receipt. Never decrypt a second packet for this consent.
+      throw new DMSignalPacketRejected('Friends sibling Signal bootstrap was already saved');
+    }
+    const plaintext = await binding.decryptMessage(target, packet);
+    let accepted = false;
+    try {
+      if (!current() || !Buffer.isBuffer(plaintext) || plaintext.length > 64 * 1024 ||
+          JSON.parse(plaintext.toString('utf8'))?.kind !== 'text') {
+        throw new DMSignalPacketRejected('Friends sibling bootstrap requires a text message');
+      }
+      const marker = Buffer.concat([Buffer.from(target.envelopeId, 'hex'), createHash('sha256').update(packet).digest()]);
+      try {
+        await tx.putState(siblingIngressNamespace, bootstrap.consentDigest, marker);
+      } finally {
+        marker.fill(0);
+      }
+      accepted = true;
+      return plaintext;
+    } finally {
+      if (!accepted && Buffer.isBuffer(plaintext)) plaintext.fill(0);
+    }
+  }, async encryptReceipt(target, plaintext) {
+    const receipt = await binding.encryptReceipt(target, plaintext);
+    if (!current() || receipt[0] !== types.Whisper) {
+      receipt.fill(0);
+      throw new DMSignalPacketRejected('Friends sibling bootstrap receipt requires the new Signal session');
+    }
+    return receipt;
+  } });
+}
 
 function sameRoute(left, right) {
   return left?.origin === right.origin && left.relayId === right.relayId &&
@@ -144,18 +194,23 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       if (!local || !current()) return null;
       const bind = createDMSignalBinding({ api, local: { profileId, deviceId, registrationId: local.registrationId },
         peer: { profileId: peerProfileId, deviceId: peerDeviceId, publicKey } });
-      const storage = store.delivery(tx => {
-        const binding = bind(tx);
-        return Object.freeze({ ...binding, decryptMessage(target, packet) {
-          if (!Buffer.isBuffer(packet) || packet[0] !== api.CiphertextMessageType.Whisper) {
-            throw new DMSignalPacketRejected('Friends direct inbox requires an established Signal session');
-          }
-          return binding.decryptMessage(target, packet);
-        } });
-      });
-      const attachment = attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
+      const types = api.CiphertextMessageType;
+      let bootstrap;
+      if (context.kind === 'sibling' && lease.bootstrapRole === 'receiver' && isId(route.generationId) &&
+          isId(lease.routeBinding?.digest)) {
+        const exactAddress = { senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
+          recipientProfileId: profileId, recipientDeviceId: deviceId };
+        const consentDigest = lease.routeBinding.digest;
+        const expectedId = siblingBootstrapEnvelopeId({ ...exactAddress, digest: consentDigest, generationId: route.generationId });
+        if (envelopeId === expectedId) {
+          if (mailbox.supportsConsentPreKey !== true || !Number.isSafeInteger(types.PreKey)) return null;
+          bootstrap = { consentDigest, address: { ...exactAddress, envelopeId } };
+        }
+      }
+      const storage = store.delivery(tx => bindDirectCrypto(tx, bind(tx), { types, bootstrap, current }));
+      const attachment = !bootstrap && attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
         requireCurrent: current });
-      const events = bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
+      const events = bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true);
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,

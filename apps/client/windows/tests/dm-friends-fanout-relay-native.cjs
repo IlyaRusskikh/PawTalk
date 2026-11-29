@@ -71,24 +71,19 @@ async function prepareFixtureBundle({ api, recipient, clock }) {
   return bundle;
 }
 
-async function exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock, withClaim }) {
-  const bundle = withClaim ? null : await prepareFixtureBundle({ api, recipient, clock });
+async function exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock }) {
+  const bundle = await prepareFixtureBundle({ api, recipient, clock });
   const bind = (party, peer, pin) => createDMSignalBinding({ api, local: party.local,
     peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(pin, 'base64url')) } });
   const outgoing = bind(sender, recipient, recipientPin);
   const incoming = bind(recipient, sender, senderPin);
   const address = addressOf(sender, recipient);
   const forward = Buffer.from('Native fixture authenticated prekey bootstrap');
-  const prepare = async (tx, bundle) => {
+  const packet = await sender.storage.transaction(async tx => {
     const crypto = outgoing(tx);
     await crypto.prepareSession(bundle);
-    const ciphertext = await crypto.encryptMessage(address, forward);
-    await tx.putState('fixture-signal-bootstrap', address.envelopeId, ciphertext);
-    return ciphertext;
-  };
-  const packet = withClaim
-    ? await withClaim((tx, { bundle }) => prepare(tx, bundle))
-    : await sender.storage.transaction(async tx => prepare(tx, bundle));
+    return crypto.encryptMessage(address, forward);
+  });
   assert.equal(packet[0], api.CiphertextMessageType.PreKey);
   assert.deepEqual(await recipient.storage.transaction(tx => incoming(tx).decryptMessage(address, packet)), forward);
 
@@ -164,15 +159,16 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     return party.storage.transaction(tx => tx.getIncoming(address));
   }
 
-  async function startHistory(party, receiveSibling = false) {
+  async function startHistory(party, receiveSibling = fixture.fanoutCollectSibling === true && party === recipients[1]) {
     const lease = new AbortController();
     const foreground = AbortSignal.any([signal, lease.signal]);
     const consent = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: true });
     const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
-      requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true, clock });
+      requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true,
+      enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true, clock });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
-      createFriendsSiblingConsentReceiver({ identity: party.identity, devices: party.devices, rosters: party.rosters,
+      createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
         consent, clock, openTLS }) } : direct;
     for (const snapshot of snapshots.get(party)) {
       await messaging.acceptedConsent.onActiveSnapshot({ snapshot, storage: party.storage, leaseSignal: foreground, requireCurrent });
@@ -311,8 +307,9 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
         const proof = await peerIdentity(mailbox, peer);
         assert.equal(await fixturePin(api, owner, peer, proof, clock), proofByParty.get(peer).signalPublicKey);
       }
-      assert.equal((await listFriendsDirectRoutes({ storage: sibling.storage,
-        localProfileId: sibling.local.profileId, nowMs: clock() })).length, 0);
+      const siblingRoutes = await listFriendsDirectRoutes({ storage: sibling.storage,
+        localProfileId: sibling.local.profileId, nowMs: clock() });
+      assert.ok(siblingRoutes.every(item => item.direct.bootstrapRole === 'receiver'));
       const rollback = new Error('Discard test revocation probe');
       for (const [owner, peer, expected] of [[sender, sibling, 2], [sibling, sender, 1]]) {
         await assert.rejects(owner.storage.transaction(async tx => {
@@ -341,15 +338,21 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   }
 
   async function waitForReceipt(party, address, history) {
+    const deadline = Date.now() + 18_000;
     let saved;
     let outgoing;
     do {
       [saved, outgoing] = await Promise.all([readReceived(party, address), readOutgoing(address)]);
       if (saved && outgoing?.receiptDigest) break;
+      if (Date.now() >= deadline) {
+        const records = await listFriendsDirectRoutes({ storage: party.storage, localProfileId: party.local.profileId, nowMs: clock() });
+        assert.fail(`Relay receipt did not settle (incoming=${Boolean(saved)}, receipt=${Boolean(outgoing?.receiptDigest)}, routes=${records.map(row => row.direct.bootstrapRole ?? 'original').join(',')})`);
+      }
       await delay(35, undefined, { signal });
     } while (true);
     assert.equal(saved.digest, digest(outgoing.ciphertext));
     assert.equal(outgoing.receiptDigest, digest(saved.receipt));
+    assert.equal(saved.receipt[0], api.CiphertextMessageType.Whisper);
     const page = await history.conversation({ peerId: sender.local.profileId });
     assert.equal(page.status, 'ready');
     assert.deepEqual(page.items.map(item => [item.messageId, item.text]), [[messageId, text]]);
@@ -411,7 +414,6 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal((await observe(recipient, sender, fixture.senderAuthority.roster)).decision, 'accepted');
       const senderPin = await fixturePin(api, recipient, sender, proofByParty.get(sender), clock);
       const recipientPin = await fixturePin(api, sender, recipient, proofByParty.get(recipient), clock);
-      let withClaim;
       if (collect) {
         authorization = await collectSiblingConsent(recipient);
         const consent = createFriendsNativeConsentProvider({ credentials: sender.credentials, friendsIdentity: sender.identity,
@@ -421,11 +423,11 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
           operationId: authorization.requestId, signal, requireCurrent };
         assert.deepEqual(await claim(input, () => assert.fail('an empty pool must keep waiting')), { status: 'waiting-for-prekeys' });
         await publishSiblingPreKey(recipient);
-        withClaim = write => claim(input, write);
       }
-      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock, withClaim });
       const otherMailbox = setupMailboxes[index === 0 ? 2 : 1];
       await assert.rejects(() => lookupFixtureConsent(otherMailbox, authorization.digest, signal), { code: 'DM_RELAY_MAILBOX_DENIED' });
+      if (collect) continue;
+      await exchangeFixturePreKeys({ api, sender, recipient, senderPin, recipientPin, clock });
       snapshots.get(sender).push(await seedConsent({ party: sender, peer: recipient, peerPin: recipientPin,
         mailbox: setupMailboxes[0], consent: authorization, friendSinceMs, route, clock, signal }));
       snapshots.get(recipient).push(await seedConsent({ party: recipient, peer: sender, peerPin: senderPin,
@@ -445,10 +447,15 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     }
     let items;
     let nextCursor;
+    const stageDeadline = Date.now() + 14_000;
     do {
       ({ items, nextCursor } = await listStagedOutgoingDMText({ storage: sender.storage,
         senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId, nowMs: clock() }));
       if (!fixture.fanoutCollectSibling || items.length === 2) break;
+      if (Date.now() >= stageDeadline) {
+        const records = await listFriendsDirectRoutes({ storage: sender.storage, localProfileId: sender.local.profileId, nowMs: clock() });
+        assert.fail(`Queued fanout did not stage (packets=${items.length}, routes=${records.map(row => row.direct.bootstrapRole ?? 'original').join(',')})`);
+      }
       await delay(50, undefined, { signal });
     } while (true);
     assert.equal(nextCursor, null);
@@ -464,9 +471,10 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     });
     assert.equal(new Set(addresses.map(address => address.envelopeId)).size, 2);
     const initialPackets = await Promise.all(addresses.map(readOutgoing));
-    for (const packet of initialPackets) {
+    for (const [index, packet] of initialPackets.entries()) {
       assert.equal(packet.receiptDigest, null);
-      assert.equal(packet.ciphertext[0], api.CiphertextMessageType.Whisper);
+      const type = fixture.fanoutCollectSibling && index === 1 ? 'PreKey' : 'Whisper';
+      assert.equal(packet.ciphertext[0], api.CiphertextMessageType[type]);
     }
     assert.notEqual(digest(initialPackets[0].ciphertext), digest(initialPackets[1].ciphertext));
 
@@ -489,6 +497,18 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     assert.notEqual(firstDelivered.receiptDigest, secondDelivered.receiptDigest);
     await Promise.all([stopHistory(sender), stopHistory(second), first.storage.close()]);
     for (const party of parties) party.storage = party.open('open');
+    if (fixture.fanoutCollectSibling) {
+      const pinned = await fixturePin(api, sender, second, proofByParty.get(second), clock);
+      const bind = createDMSignalBinding({ api, local: sender.local, peer: { ...second.local,
+        publicKey: api.PublicKey.deserialize(Buffer.from(pinned, 'base64url')) } });
+      const rollback = new Error('Discard next-message fixture probe');
+      await assert.rejects(sender.storage.transaction(async tx => {
+        const next = await bind(tx).encryptMessage(addressOf(sender, second), Buffer.from('Signal session after device receipt'),
+          { requireWhisper: true });
+        assert.equal(next[0], api.CiphertextMessageType.Whisper);
+        throw rollback;
+      }), error => error === rollback);
+    }
 
     const transfers = await Promise.all(addresses.map(async (address, index) => {
       const [persisted, received] = await Promise.all([readOutgoing(address), readReceived(recipients[index], address)]);
