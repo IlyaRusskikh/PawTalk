@@ -7,6 +7,7 @@ const { readFileSync } = require('node:fs');
 const { Readable } = require('node:stream');
 const { connect } = require('node:tls');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
+const { uploadResumableRelayAttachment } = require('../electron/dm-relay-attachment-upload.cjs');
 const { signRelayDeviceChallenge } = require('../electron/dm-relay-session.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
@@ -14,7 +15,7 @@ const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-pre
 const deny = error => error.code === 'DM_RELAY_MAILBOX_DENIED';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
-async function exerciseAttachmentTransport({ sender, recipient, reopenSender, reopenRecipient, submission, key }) {
+async function exerciseAttachmentTransport({ sender, recipient, reopenSender, reopenRecipient, submission, key, resumeRelay }) {
   assert.equal(sender.supportsAttachments, true);
   assert.equal(recipient.supportsAttachments, true);
   const bytes = Buffer.alloc(1024 * 1024 + 13);
@@ -35,9 +36,33 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
       yield bytes.subarray(offset, offset + 48 * 1024);
     }
   }
-  const uploaded = await sender.uploadAttachment({
-    objectId: reserved.objectId, ciphertextBytes: bytes.length, source: Readable.from(blocks()),
-  }, fence);
+  const { objectId } = reserved;
+  const uploaded = { objectId, state: 'published' };
+  if (resumeRelay) {
+    sender.close();
+    const opened = [];
+    let guarded = 0;
+    const inheritedFence = Object.create({ withSend(start) { guarded++; start(); } });
+    const upload = {
+      relay: resumeRelay, objectId, ciphertextBytes: bytes.length, guard: inheritedFence,
+      openSource(offset, length) {
+        opened.push([offset, length]);
+        return Readable.from([bytes.subarray(offset, offset + length)]);
+      },
+    };
+    const progress = { ...uploaded, offset: bytes.length };
+    assert.deepEqual(await uploadResumableRelayAttachment(upload), progress);
+    assert.deepEqual(opened, [[0, 1024 * 1024], [1024 * 1024, 13]], 'reconnect must skip the committed ciphertext prefix');
+    assert.deepEqual(await uploadResumableRelayAttachment({ ...upload, openSource() {
+      assert.fail('published attachment opened its local source');
+    } }), progress);
+    assert.equal(guarded, 6, 'each attachment operation passes the local send fence');
+    sender = await reopenSender();
+  } else {
+    assert.deepEqual(await sender.uploadAttachment({
+      objectId, ciphertextBytes: bytes.length, source: Readable.from(blocks()),
+    }, fence), uploaded);
+  }
   assert.deepEqual(uploaded, { objectId: reserved.objectId, state: 'published' });
   const sequence = await sender.submitWithAttachments(attached, fence);
   assert.equal(await sender.submitWithAttachments(attached, fence), sequence);
@@ -113,13 +138,17 @@ async function main() {
     }
   }
 
-  async function open(device, deviceKey = decodeKey(device)) {
-    const client = await openRelayMailbox({
+  function mailboxOptions(device, deviceKey) {
+    return {
       origin, expected: device.expected, signal, openTLS,
       signChallenge: input => signRelayDeviceChallenge({
         ...input, deviceKey, clock: fixture.attachments ? () => fixture.fixtureClockMs : Date.now,
       })
-    });
+    };
+  }
+
+  async function open(device, deviceKey = decodeKey(device)) {
+    const client = await openRelayMailbox(mailboxOptions(device, deviceKey));
     sessions.push(client);
     return client;
   }
@@ -139,6 +168,7 @@ async function main() {
       await exerciseAttachmentTransport({
         sender, recipient, reopenSender: () => open(fixture.sender, senderKey),
         reopenRecipient: () => open(fixture.recipient), submission, key,
+        resumeRelay: fixture.resumeUpload ? mailboxOptions(fixture.sender, senderKey) : null,
       });
       return;
     }

@@ -64,7 +64,7 @@ function fixtureCertificate() {
 }
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
-  friendResolution = false, attachmentHeader, onUpload) {
+  friendResolution = false, attachmentHeader, onUpload, resumeHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claims };
@@ -91,12 +91,13 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
       maxActive = Math.max(active, maxActive);
       assert.equal(request.httpVersion, '1.1');
       assert.equal(request.url, '/api/dm/v1/mailbox');
-      if (request.method === 'PUT' && onUpload) {
+      if ((request.method === 'PUT' || request.method === 'PATCH') && onUpload) {
         assert.equal(request.headers.authorization, 'Bearer ' + token);
         assert.equal(request.headers['content-type'], 'application/octet-stream');
         assert.equal(request.headers.expect, '100-continue');
-        seen.push({ op: 'uploadAttachment', objectId: request.headers['pawtalk-attachment-id'],
-          length: request.headers['content-length'] });
+        const chunk = request.method === 'PATCH';
+        seen.push({ op: chunk ? 'uploadAttachmentChunk' : 'uploadAttachment', objectId: request.headers['pawtalk-attachment-id'],
+          length: request.headers['content-length'], ...(chunk && { offset: request.headers['pawtalk-attachment-offset'] }) });
         await onUpload(request, response, reply);
         return;
       }
@@ -119,6 +120,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
+            ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
           });
           break;
         default:
@@ -358,6 +360,112 @@ test('raw upload and byte-offset download share the pinned socket and serialize 
   assert.deepEqual(Buffer.concat(chunks), ciphertext.subarray(offset));
   assert.deepEqual(relay.seen.slice(2).map(operation => operation.op), ['uploadAttachment', 'fetchAttachment', 'submit']);
   assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('attachment progress, PATCH chunks and publication use one pinned authenticated connection', async t => {
+  let offset = 0;
+  let state = 'reserved';
+  const progress = () => ({ objectId, state, offset });
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: input.op, objectId });
+    if (input.op === 'finishAttachmentUpload') {
+      assert.equal(offset, bytes.length);
+      state = 'published';
+    } else {
+      assert.equal(input.op, 'attachmentUploadOffset');
+    }
+    reply(response, 200, progress());
+    return true;
+  }, undefined, {}, true, false, '1', async (request, response, reply) => {
+    assert.equal(request.method, 'PATCH');
+    assert.equal(request.headers['pawtalk-attachment-offset'], String(offset));
+    assert.equal(request.headers['content-length'], '2');
+    assert.equal(request.headers['transfer-encoding'], undefined);
+    response.writeContinue();
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    assert.deepEqual(Buffer.concat(chunks), bytes.subarray(offset, offset + 2));
+    offset += 2;
+    reply(response, 200, progress());
+  }, '1');
+  const mailbox = await relay.open();
+  const input = { objectId, ciphertextBytes: bytes.length };
+  assert.equal(mailbox.supportsAttachmentResume, true);
+  assert.deepEqual(await mailbox.attachmentUploadOffset(input), { objectId, state: 'reserved', offset: 0 });
+  for (const start of [0, 2]) {
+    assert.deepEqual(await mailbox.uploadAttachmentChunk({
+      ...input, offset: start, length: 2, source: Readable.from([bytes.subarray(start, start + 2)]),
+    }), { objectId, state: 'reserved', offset: start + 2 });
+  }
+  let handoffs = 0;
+  assert.deepEqual(await mailbox.finishAttachmentUpload(input, {
+    withSend(handoff) { handoffs++; handoff(); },
+  }), { objectId, state: 'published', offset: bytes.length });
+  assert.equal(handoffs, 1);
+  assert.deepEqual(await mailbox.attachmentUploadOffset(input), { objectId, state: 'published', offset: bytes.length });
+  assert.deepEqual(relay.seen.map(operation => operation.op), [
+    'begin', 'finish', 'attachmentUploadOffset', 'uploadAttachmentChunk', 'uploadAttachmentChunk',
+    'finishAttachmentUpload', 'attachmentUploadOffset',
+  ]);
+  assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
+});
+
+test('attachment resume needs both exact headers, send scope and locally valid inputs', async t => {
+  const input = { objectId, ciphertextBytes: bytes.length };
+  const source = new Readable({ read() { assert.fail('local rejection must not read ciphertext'); } });
+  const chunk = { ...input, offset: 0, length: bytes.length, source };
+  for (const [attachment, resume, scopes] of [
+    [undefined, '1', 12], ['1', undefined, 12], ['1', '01', 12], ['1', ['1', '1'], 12], ['1', '1', 8],
+  ]) {
+    const relay = await fixture(t, undefined, undefined, { scopes }, true, false, attachment, undefined, resume);
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsAttachmentResume, scopes === 8);
+    await assert.rejects(mailbox.attachmentUploadOffset(input), denied);
+    await assert.rejects(mailbox.uploadAttachmentChunk(chunk), denied);
+    await assert.rejects(mailbox.finishAttachmentUpload(input), denied);
+    assert.deepEqual(relay.seen.map(operation => operation.op), ['begin', 'finish']);
+  }
+  const relay = await fixture(t, undefined, undefined, {}, true, false, '1', undefined, '1');
+  const mailbox = await relay.open();
+  for (const change of [
+    { offset: -1 }, { offset: 0.1 }, { offset: bytes.length }, { length: 0 },
+    { length: bytes.length + 1 }, { ciphertextBytes: 2 ** 21, length: 2 ** 20 + 1 }, { source: bytes },
+  ]) {
+    await assert.rejects(mailbox.uploadAttachmentChunk({ ...chunk, ...change }), invalid);
+  }
+  await assert.rejects(mailbox.attachmentUploadOffset({ ...input, offset: 0 }), invalid);
+  await assert.rejects(mailbox.finishAttachmentUpload({ ...input, ciphertextBytes: 0 }), invalid);
+  await assert.rejects(mailbox.uploadAttachmentChunk(chunk, { signal: AbortSignal.abort() }), closed);
+  assert.deepEqual(relay.seen.map(operation => operation.op), ['begin', 'finish']);
+});
+
+test('attachment resume rejects mismatched progress and closes the pinned connection', async t => {
+  const input = { objectId, ciphertextBytes: bytes.length };
+  for (const [op, result] of [
+    ['attachmentUploadOffset', { objectId, state: 'published', offset: 2 }],
+    ['attachmentUploadOffset', { objectId: hexId('3'), state: 'reserved', offset: 0 }],
+    ['attachmentUploadOffset', { objectId, state: 'reserved', offset: bytes.length + 1 }],
+    ['attachmentUploadOffset', { objectId, state: 'reserved', offset: 0, unexpected: true }],
+    ['finishAttachmentUpload', { objectId, state: 'reserved', offset: bytes.length }],
+    ['uploadAttachmentChunk', { objectId, state: 'reserved', offset: bytes.length - 1 }],
+    ['uploadAttachmentChunk', { objectId, state: 'published', offset: bytes.length }],
+  ]) {
+    const relay = await fixture(t, (_input, response, reply) => {
+      reply(response, 200, result);
+      return true;
+    }, undefined, {}, true, false, '1', async (request, response, reply) => {
+      response.writeContinue();
+      request.resume();
+      await once(request, 'end');
+      reply(response, 200, result);
+    }, '1');
+    const mailbox = await relay.open();
+    const argument = op === 'uploadAttachmentChunk'
+      ? { ...input, offset: 0, length: bytes.length, source: Readable.from([bytes]) } : input;
+    await assert.rejects(mailbox[op](argument), protocol);
+    await assert.rejects(mailbox.submit(destination), closed);
+    assert.deepEqual(relay.seen.map(operation => operation.op), ['begin', 'finish', op]);
+  }
 });
 
 test('an upload replay or early denial never opens the ciphertext source', async t => {

@@ -25,8 +25,10 @@ type standaloneRelayPolicy struct {
 // A qualified launch owner opens the trusted generation store and keeps it
 // alive until the Relay server has shut down and joined its requests.
 type standaloneRelayAttachmentPolicy struct {
-	files  relayAttachmentStore
-	limits relaypolicy.AttachmentLimits
+	files relayAttachmentStore
+	// Open a runtime-owned store only once the exact Manager binding is verified.
+	openFiles func(relaypolicy.FriendCodeScope) (relayAttachmentStore, func(), error)
+	limits    relaypolicy.AttachmentLimits
 }
 
 type standaloneRelayHostTransport interface {
@@ -58,12 +60,26 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: policy.directRoute,
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys,
 	}
+	stop := sessions.stop
 	if policy.attachments != nil {
-		mailbox.attachments, err = newRelayAttachmentMailbox(gate, policy.attachments.files, policy.directRoute, policy.attachments.limits)
+		files := policy.attachments.files
+		if open := policy.attachments.openFiles; open != nil {
+			var closeFiles func()
+			files, closeFiles, err = open(gate.authority.scope)
+			if err != nil {
+				stop()
+				return nil, nil, err
+			}
+			stop = func() {
+				sessions.stop()
+				closeFiles()
+			}
+		}
+		mailbox.attachments, err = newRelayAttachmentMailbox(gate, files, policy.directRoute, policy.attachments.limits)
 		if err != nil {
-			sessions.stop()
+			stop()
 			return nil, nil, err
 		}
 	}
-	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), sessions.stop, nil
+	return newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler), stop, nil
 }

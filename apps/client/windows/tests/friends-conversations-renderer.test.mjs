@@ -17,6 +17,9 @@ import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
+import '/src/home.css';
+import '/src/style.css';
+import '/src/interface.css';
 
 const profileId = 'a'.repeat(64);
 const peerId = 'b'.repeat(64);
@@ -65,7 +68,7 @@ const labels = { open:'Личные диалоги', more:'Показать ещ
   close:'Закрыть', retry:'Повторить', setup:'Создать хранилище' };
 const profile = () => document.querySelector('.home-friends-profile');
 const button = label => [...(profile()?.querySelectorAll('button') ?? [])]
-  .find(element => element.textContent.trim() === label && !element.disabled
+  .find(element => (element.querySelector('.friends-directory-name') ?? element).textContent.trim() === label && !element.disabled
     && element.getAttribute('aria-disabled') !== 'true');
 const shown = text => (profile()?.textContent ?? '').includes(text);
 const ready = (peers, nextCursor = null) => ({ status:'ready', peers, nextCursor });
@@ -402,10 +405,31 @@ async function run() {
     items:[message('c',3,'First unread'), message('b',2,'Previously read'), message('a',null,'Legacy message')],
   };
 
-  await enterFriends([{ peerId, alias:originalAlias, unread:3 }, { peerId:secondPeer, unread:0 }]);
+  const wideAlias = 'Очень длинный псевдоним '.repeat(5).trim();
+  await enterFriends([{ peerId, alias:originalAlias, unread:3 }, { peerId:secondPeer, unread:0 },
+    { peerId:'9'.repeat(64), alias:wideAlias, favorite:true, unread:103 }]);
   const badge = await until(unreadBadge, 'Confirmed Friends unread count was not visible');
   check(badge.textContent.trim() === '3' && badge.getAttribute('aria-label') === 'Непрочитанных сообщений: 3'
-    && profile().querySelectorAll('.friends-directory-unread').length === 1 && button(secondPeer), 'Unread badge was missing, inaccessible, or shown for zero');
+    && profile().querySelectorAll('.friends-directory-unread').length === 2 && button(secondPeer) &&
+    !button(secondPeer)?.querySelector('.friends-directory-unread'), 'Unread badge was missing, inaccessible, or shown for zero');
+  const wideRow = button(wideAlias);
+  const name = wideRow.querySelector('.friends-directory-name');
+  const publicId = wideRow.querySelector('.friends-directory-profile');
+  const unread = wideRow.querySelector('.friends-directory-unread');
+  const favorite = wideRow.querySelector('.friends-directory-favorite');
+  check(wideRow.getAttribute('aria-labelledby') === name.id &&
+    wideRow.getAttribute('aria-describedby').split(' ').join(',') === [publicId.id, favorite.id, unread.id].join(',') &&
+    unread.getAttribute('aria-label') === 'Непрочитанных сообщений: 103' && unread.textContent.trim() === '99+' &&
+    wideRow.querySelector('.avatar[aria-hidden=true]'), 'Compact list row lost accessible identity, favorite, or the full unread count');
+  const narrowList = wideRow.closest('ul');
+  narrowList.style.inlineSize = '180px';
+  check(name.scrollWidth > name.clientWidth && publicId.scrollWidth > publicId.clientWidth &&
+    getComputedStyle(name).textOverflow === 'ellipsis' && getComputedStyle(publicId).textOverflow === 'ellipsis' &&
+    name.getBoundingClientRect().right <= unread.getBoundingClientRect().left &&
+    name.getBoundingClientRect().width === button(secondPeer).querySelector('.friends-directory-name').getBoundingClientRect().width &&
+    favorite.getBoundingClientRect().right === unread.getBoundingClientRect().right,
+    'Narrow conversation rows did not reserve a right column and truncate both labels');
+  narrowList.style.removeProperty('inline-size');
   await click('Только непрочитанные');
   await until(() => !button(secondPeer) && button('Только непрочитанные')?.getAttribute('aria-pressed') === 'true',
     'Unread filter did not hide the read friend');

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { Avatar } from './Avatar';
 import { Icon } from './Controls';
 import { t } from './i18n';
 import { Button } from './ui/Button';
@@ -216,22 +217,37 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         const unread = kind === 'friends' && 'unread' in row ? row.unread ?? 0 : 0;
         const countId = unread > 0 ? id + '-unread-' + row.peerId : undefined;
         const favoriteId = kind === 'friends' && 'favorite' in row && row.favorite ? id + '-favorite-' + row.peerId : undefined;
-        const description = [favoriteId, countId].filter(Boolean).join(' ') || undefined;
         const blockedId = kind === 'blocked' ? id + '-blocked-' + row.peerId : undefined;
         const actionToken = 'direction' in row && row.direction === 'incoming' ? row.actionToken : undefined;
+        const favoriteBadge = favoriteId && <span id={favoriteId} className="friends-directory-favorite" role="img" aria-label={t('Избранное')}>
+          <Icon name="star" size={14}/>
+        </span>;
+        const unreadBadge = countId && <span id={countId} className="friends-directory-unread" role="img"
+          aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>;
+        if (kind === 'friends' && onOpen) {
+          const nameId = id + '-name-' + row.peerId;
+          const profileId = alias ? id + '-profile-' + row.peerId : undefined;
+          const description = [profileId, favoriteId, countId].filter(Boolean).join(' ') || undefined;
+          return <li key={row.peerId}>
+            <Button type="button" className="friends-directory-conversation" disabled={loadingMore}
+              aria-labelledby={nameId} aria-describedby={description} data-friends-conversation
+              onClick={() => onOpen(row.peerId)}>
+              <Avatar name={alias || row.peerId}/>
+              <bdi id={nameId} dir={alias ? 'auto' : 'ltr'} title={alias || row.peerId}
+                className={alias ? 'friends-directory-name friends-directory-alias' : 'friends-directory-name'}>{alias || row.peerId}</bdi>
+              {alias && <bdi id={profileId} dir="ltr" title={row.peerId} className="friends-directory-profile">{row.peerId}</bdi>}
+              {favoriteBadge}
+              {unreadBadge}
+            </Button>
+          </li>;
+        }
         const publicId = <bdi dir="ltr" id={blockedId}>{row.peerId}</bdi>;
         const label = alias ? <bdi className="friends-directory-alias">{alias}</bdi> : publicId;
         return <li key={row.peerId}>
-          {kind === 'friends' && onOpen
-            ? <Button type="button" disabled={loadingMore} aria-describedby={description} data-friends-conversation
-              onClick={() => onOpen(row.peerId)}>{label}</Button>
-            : label}
+          {label}
           {alias && publicId}
-          {favoriteId && <span id={favoriteId} className="friends-directory-favorite" role="img" aria-label={t('Избранное')}>
-            <Icon name="star" size={14}/>
-          </span>}
-          {countId && <span id={countId} className="friends-directory-unread" role="img"
-            aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>}
+          {favoriteBadge}
+          {unreadBadge}
           {'direction' in row && <span>{t(row.direction === 'incoming' ? 'Входящий запрос' : 'Исходящий запрос')}</span>}
           {kind === 'requests' && onResolve && actionToken &&
             <div className="friends-request-actions">

@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,17 +114,34 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 		broker: &relayFriendRequestTestBroker{},
 		queue:  relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		maxTTL: time.Minute, maxInFlight: 2,
+		attachments: &standaloneRelayAttachmentPolicy{limits: relaypolicy.AttachmentLimits{
+			MaxAttachmentBytes: 64, MaxReservedBytes: 128, MaxReservations: 2, MaxRetainedReservations: 4,
+			MaxSenderReservedBytes: 64, MaxSenderReservations: 1, MaxSenderRetained: 2, MaxTTL: time.Minute,
+		}},
+	}
+	wrongBinding := binding
+	wrongBinding.RuntimeID = strings.Repeat("9", len(binding.RuntimeID))
+	if relay, stop, err := prepareStandaloneLinuxRelay(ctx, store, wrongBinding, genesis, dir, policy); err == nil {
+		stop()
+		t.Fatalf("wrong Manager binding composed a mailbox: %v", relay != nil)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, relayPayloadDirectory)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unverified startup touched the room payload root: %v", err)
 	}
 	ended := make(chan error, 1)
 	go func() {
-		ended <- serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, binding, genesis, policy, listener)
+		ended <- serveStandaloneLinuxRelayListener(ctx, runtime, state, certificate, binding, genesis, dir, policy, listener)
 	}()
-	defer func() {
-		cancel()
-		if err := <-ended; err != nil {
-			t.Error(err)
-		}
-	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			if err := <-ended; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	defer stop()
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM([]byte(state.Certificate)) {
 		t.Fatal("invalid loopback standalone certificate")
@@ -144,9 +164,13 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	if err := ctx.Err(); err != nil {
 		t.Fatal("protected standalone did not become healthy", err)
 	}
-	request := func(method, path, body string, expected int, output any) {
+	request := func(method, path, body string, expected int, output any) (http.Header, *tls.Conn) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
+		var connection *tls.Conn
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			connection, _ = info.Conn.(*tls.Conn)
+		}}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, base+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -166,6 +190,10 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if _, err := io.Copy(io.Discard, reply.Body); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Header, connection
 	}
 	var protected protectedSessionChallenge
 	request(http.MethodGet, "/api/v3/session/challenge", "", http.StatusOK, &protected)
@@ -176,14 +204,40 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	challenge := fmt.Sprintf(`{"op":"begin","profileId":"%s","deviceId":"%s","rosterHead":"%s","scopes":%d}`,
 		claim.ProfileID, claim.DeviceID, claim.RosterHead, claim.Scopes)
 	var reply struct{ Challenge relayDeviceChallenge }
-	request(http.MethodPost, relayMailboxHTTPPath, challenge, http.StatusOK, &reply)
+	beginHeaders, connection := request(http.MethodPost, relayMailboxHTTPPath, challenge, http.StatusOK, &reply)
 	if reply.Challenge.RuntimeID != binding.RuntimeID || reply.Challenge.RelayID != binding.RelayID ||
 		reply.Challenge.GenerationID != binding.Generation {
 		t.Fatalf("mailbox challenge was not bound to the Manager launch: %+v", reply.Challenge)
 	}
+	if beginHeaders.Get("PawTalk-Attachments") != "" || beginHeaders.Get("PawTalk-Attachment-Resume") != "" {
+		t.Fatal("mailbox advertised attachment capabilities before session authentication")
+	}
+	connectionBinding, err := relayConnectionBinding(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := signRelaySessionTestChallenge(t, relaySessionChallenge{
+		Scope: scope, RuntimeID: binding.RuntimeID, Claim: claim, Nonce: reply.Challenge.Nonce,
+		IssuedMS: reply.Challenge.IssuedMS, ExpiresMS: reply.Challenge.ExpiresMS, binding: connectionBinding,
+	}, member.device)
+	finish := fmt.Sprintf(`{"op":"finish","nonce":"%s","signature":"%s"}`, reply.Challenge.Nonce, proof)
+	var signedIn struct{ Credential string }
+	headers, finishConnection := request(http.MethodPost, relayMailboxHTTPPath, finish, http.StatusOK, &signedIn)
+	if finishConnection != connection || signedIn.Credential == "" ||
+		headers.Get("PawTalk-Attachments") != "1" || headers.Get("PawTalk-Attachment-Resume") != "1" {
+		t.Fatal("authenticated mailbox did not advertise its Linux generation attachment store")
+	}
+	name, err := relayPayloadScopeName(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := os.Lstat(filepath.Join(dir, relayPayloadDirectory, name, "active", "attachments"))
+	if err != nil || !privateRelayPayloadDir(status) {
+		t.Fatalf("attachment directory must be private to the fixture Server in the pinned generation: %v", err)
+	}
 	request(http.MethodPost, relayMailboxHTTPPath, strings.Replace(challenge, claim.ProfileID, strings.Repeat("8", 64), 1),
 		http.StatusForbidden, nil)
-	t.Log("native read-only Manager mount qualified the exact mailbox launch with Community API 3 and LiveKit")
+	t.Log("native read-only Manager mount qualified the mailbox and its private generation attachment store alongside Community API 3 and LiveKit")
 	if err := os.WriteFile(filepath.Join(dir, "mailbox-verified"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +246,21 @@ func TestLinuxManagedStandaloneRelayAcrossPIDNamespaces(t *testing.T) {
 	request(http.MethodGet, "/healthz", "", http.StatusOK, nil)
 	request(http.MethodGet, "/api/v3/session/challenge", "", http.StatusOK, &protected)
 	request(http.MethodGet, "/rtc/", "", http.StatusOK, nil)
-	t.Log("mailbox denied after Manager withdrawal while standalone Community and LiveKit remained healthy")
+	if lease, err := acquireRelayPayloadLease(dir); !errors.Is(err, errRelayPayloadBusy) {
+		if lease != nil {
+			_ = lease.close()
+		}
+		t.Fatalf("running Server must retain its lease after authority withdrawal: %v", err)
+	}
+	stop()
+	lease, err := acquireRelayPayloadLease(dir)
+	if err != nil {
+		t.Fatal("the stopped runtime did not release its generation lease", err)
+	}
+	if err := lease.close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("withdrawal denied the mailbox while Community and LiveKit remained healthy, and shutdown released the generation lease")
 }
 
 func waitLinuxRelayFixtureFile(t *testing.T, ctx context.Context, path string) {

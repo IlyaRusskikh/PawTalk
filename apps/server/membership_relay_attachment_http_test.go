@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,6 +145,39 @@ func startRelayAttachmentHTTPTestServer(t *testing.T, handler http.Handler) func
 }
 
 func TestRelayAttachmentHTTPNodeBinaryTransport(t *testing.T) {
+	t.Run("whole-upload", func(t *testing.T) { testRelayAttachmentHTTPNodeBinaryTransport(t, false) })
+	t.Run("lost-upload-ack", func(t *testing.T) { testRelayAttachmentHTTPNodeBinaryTransport(t, true) })
+}
+
+type dropAttachmentAcknowledgement struct {
+	http.ResponseWriter
+	dropped *atomic.Bool
+	closed  bool
+}
+
+func (w *dropAttachmentAcknowledgement) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *dropAttachmentAcknowledgement) WriteHeader(status int) {
+	if status == http.StatusOK && !w.dropped.Load() {
+		connection, _, err := http.NewResponseController(w.ResponseWriter).Hijack()
+		if err == nil {
+			w.closed = true
+			w.dropped.Store(true)
+			_ = connection.Close()
+			return
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *dropAttachmentAcknowledgement) Write(body []byte) (int, error) {
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func testRelayAttachmentHTTPNodeBinaryTransport(t *testing.T, resumeUpload bool) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("The Windows Client mailbox fixture requires Node.js")
@@ -153,6 +187,10 @@ func TestRelayAttachmentHTTPNodeBinaryTransport(t *testing.T) {
 	fixture := newManagedAttachmentTestFixture(t, ctx)
 	fixture.gate.runtime.discardCredential(fixture.senderToken)
 	fixture.gate.runtime.discardCredential(fixture.readerToken)
+	if resumeUpload {
+		// The fixture clock is fixed, so closed TLS sessions do not age out.
+		fixture.gate.runtime.limits.MaxActive = 8
+	}
 	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
 	limits := relaypolicy.AttachmentLimits{MaxAttachmentBytes: 2 << 20, MaxReservedBytes: 2 << 20,
 		MaxReservations: 2, MaxRetainedReservations: 4, MaxSenderReservedBytes: 2 << 20,
@@ -164,7 +202,18 @@ func TestRelayAttachmentHTTPNodeBinaryTransport(t *testing.T) {
 	mailbox := relayDeviceMailbox{gate: fixture.gate, authorize: authorizeStoredRelayDirectRoute,
 		broker: &relayDeviceMailboxTestBroker{}, maxTTL: time.Minute, attachments: attachments,
 		limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 4}}
-	server, cert := newRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+	var handler http.Handler = newRelayMailboxHTTPHandler(mailbox, 4)
+	var dropped atomic.Bool
+	if resumeUpload {
+		original := handler
+		handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.Method == http.MethodPatch {
+				writer = &dropAttachmentAcknowledgement{ResponseWriter: writer, dropped: &dropped}
+			}
+			original.ServeHTTP(writer, request)
+		})
+	}
+	server, cert := newRelayAttachmentHTTPTestServer(t, handler)
 	certificate := cert.Certificate[0]
 	pin := sha256.Sum256(certificate)
 	device := func(profileID, deviceID string, scopes relayRequestScope, key ed25519.PrivateKey) relayMailboxHTTPClientDevice {
@@ -188,7 +237,7 @@ func TestRelayAttachmentHTTPNodeBinaryTransport(t *testing.T) {
 	}
 	permission := fixture.permission
 	clientInput, err := json.Marshal(map[string]any{
-		"attachments": true, "origin": server.URL, "fixtureClockMs": fixture.now.UnixMilli(),
+		"attachments": true, "resumeUpload": resumeUpload, "origin": server.URL, "fixtureClockMs": fixture.now.UnixMilli(),
 		"certPem":    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
 		"sender":     device(permission.SenderID, permission.SenderDeviceID, relayDirectSend, newTestMemberSigner(71).device),
 		"recipient":  device(permission.RecipientID, permission.RecipientDeviceID, relayDirectReceive, newTestMemberSigner(72).device),
@@ -205,6 +254,9 @@ func TestRelayAttachmentHTTPNodeBinaryTransport(t *testing.T) {
 	output, err := command.CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("PASS Relay attachment binary transport and offset recovery")) {
 		t.Fatalf("Node attachment transport: %v\n%s", err, output)
+	}
+	if resumeUpload && !dropped.Load() {
+		t.Fatal("first committed PATCH acknowledgement was not interrupted")
 	}
 	t.Log(strings.TrimSpace(string(output)))
 }
