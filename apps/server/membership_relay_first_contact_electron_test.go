@@ -21,6 +21,10 @@ type relayNativeFirstContactAttempt struct {
 	digest    string
 }
 
+type relayNativeHistoryPacket struct {
+	envelopeID, recipientID, recipientDeviceID, digest string
+}
+
 // The real mailbox processes both submissions. The fixture discards only the
 // first successful submit reply after publication and the first receipt
 // acknowledgement before that request can enter the mailbox.
@@ -28,6 +32,7 @@ type relayFirstContactLostReply struct {
 	next             http.Handler
 	bilateralConsent bool
 	revokeConsent    bool
+	historyDirect    bool
 	mu               sync.Mutex
 	attempts         []relayNativeFirstContactAttempt
 	acknowledgements []relayNativeFirstContactAttempt
@@ -38,6 +43,7 @@ type relayFirstContactLostReply struct {
 	halfConfirmed    string
 	consentReplies   []bool
 	directSubmits    []int
+	historyPackets   []relayNativeHistoryPacket
 	invalidations    []relayNativeFirstContactAttempt
 	invalidateStatus []int
 }
@@ -64,7 +70,7 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		}
 	case "confirmDirectConsent", "submit":
 		if fixture.bilateralConsent {
-			fixture.observeConsentTraffic(w, r, request.op)
+			fixture.observeConsentTraffic(w, r, request)
 			return
 		}
 	case "acknowledgeFriendResolution":
@@ -132,13 +138,22 @@ func (fixture *relayFirstContactLostReply) observeInvalidation(w http.ResponseWr
 	}
 }
 
-func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.ResponseWriter, r *http.Request, op string) {
+func (fixture *relayFirstContactLostReply) observeConsentTraffic(w http.ResponseWriter, r *http.Request, request relayMailboxHTTPRequest) {
 	reply := &relayFirstContactFixtureResponse{ResponseWriter: w}
 	fixture.next.ServeHTTP(reply, r)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
-	if op == "submit" {
+	if request.op == "submit" {
 		fixture.directSubmits = append(fixture.directSubmits, reply.status)
+		if fixture.historyDirect && reply.status == http.StatusOK {
+			packet, err := decodeRelayMailboxCiphertext(request.ciphertext)
+			if err == nil {
+				digest := sha256.Sum256(packet)
+				clear(packet)
+				fixture.historyPackets = append(fixture.historyPackets, relayNativeHistoryPacket{request.envelopeID,
+					request.recipientID, request.recipientDeviceID, hex.EncodeToString(digest[:])})
+			}
+		}
 		return
 	}
 	var body struct{ Committed *bool }
@@ -238,6 +253,7 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	fetches, identityReads := lost.fetches, lost.identityReads
 	consentReplies := append([]bool(nil), lost.consentReplies...)
 	directSubmits := append([]int(nil), lost.directSubmits...)
+	historyPackets := append([]relayNativeHistoryPacket(nil), lost.historyPackets...)
 	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
 	invalidateStatus := append([]int(nil), lost.invalidateStatus...)
 	lost.mu.Unlock()
@@ -269,7 +285,24 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	}
 	packets, err := broker.verifiedPackets(ctx)
 	wantPackets := 2
-	if lost.bilateralConsent {
+	if lost.historyDirect {
+		wantPackets += 2
+		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected
+		recipient := fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
+		if len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] || len(directSubmits) != 2 ||
+			directSubmits[0] != http.StatusOK || directSubmits[1] != http.StatusOK || len(historyPackets) != 2 {
+			t.Fatalf("expected two-sided history traffic after consent: confirmations=%v, submits=%v, packets=%d",
+				consentReplies, directSubmits, len(historyPackets))
+		}
+		message, receipt := historyPackets[0], historyPackets[1]
+		if !validHexID(message.envelopeID, 64) || receipt.envelopeID != message.envelopeID || message.digest == receipt.digest ||
+			message.recipientID != recipient.ProfileID || message.recipientDeviceID != recipient.DeviceID ||
+			receipt.recipientID != sender.ProfileID || receipt.recipientDeviceID != sender.DeviceID ||
+			countRelayPacketDigest(packets, message.digest) != 1 || countRelayPacketDigest(packets, receipt.digest) != 1 {
+			t.Fatal("history message or authenticated receipt did not match the exact addressed broker packet")
+		}
+		t.Log("native Friends conversation sent text, recipient history saved it, and sender history verified the device-delivered receipt")
+	} else if lost.bilateralConsent {
 		wantPackets++
 		wantSubmits := 2
 		if lost.revokeConsent {

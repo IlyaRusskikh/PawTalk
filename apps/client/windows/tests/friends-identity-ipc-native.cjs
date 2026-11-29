@@ -62,6 +62,7 @@ if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelop
   ...(withOwnInvites && { enableOwnInvites: true }),
   ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
     api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
+    directTextTTL: 15_000,
   } } : { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
 });
 const verifiedCard = profileId => ({ status: 'verified-card', profileId,

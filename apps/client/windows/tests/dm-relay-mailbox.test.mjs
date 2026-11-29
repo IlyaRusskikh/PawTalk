@@ -45,6 +45,8 @@ const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
+const { createNativeFriendsDirectInbox } = require('../electron/friends-native-direct-inbox.cjs');
+const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electron/dm-signal-binding.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
@@ -210,6 +212,94 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     open: overrides => openRelayMailbox(options(overrides)),
   };
 }
+
+test('native direct inbox accepts an exact pinned peer lease and only opens ordinary Whisper packets', async t => {
+  const relay = await fixture(t);
+  const { profileId, deviceId } = relay.expected;
+  const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
+  t.after(() => mailbox.close());
+  const route = readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, 'send');
+  const peerProfileId = hexId('a');
+  const peerDeviceId = hexId('b');
+  const address = { recipientProfileId: profileId, recipientDeviceId: deviceId,
+    senderProfileId: peerProfileId, senderDeviceId: peerDeviceId };
+  const raw = resolutionStorage(t, profileId);
+  class PublicKey {
+    static deserialize(encoded) { return new PublicKey(encoded); }
+    constructor(encoded) { this.encoded = Buffer.from(encoded); }
+    serialize() { return Buffer.from(this.encoded); }
+  }
+  class PrivateKey {
+    static deserialize(encoded) { return new PrivateKey(encoded); }
+    constructor(encoded) { this.encoded = Buffer.from(encoded); }
+    serialize() { return Buffer.from(this.encoded); }
+    getPublicKey() { return new PublicKey(Buffer.concat([Buffer.of(5), this.encoded])); }
+  }
+  let decrypted = 0;
+  class SignalStore {}
+  const api = { PublicKey, PrivateKey,
+    ProtocolAddress: { new: (name, deviceId) => ({ name: () => name, deviceId: () => deviceId }) },
+    CiphertextMessageType: { Whisper: 2, PreKey: 3 }, SignalMessage: { deserialize: packet => packet },
+    SessionStore: SignalStore, IdentityKeyStore: SignalStore, PreKeyStore: SignalStore,
+    SignedPreKeyStore: SignalStore, KyberPreKeyStore: SignalStore,
+    async signalDecrypt(packet) { decrypted++; return packet; },
+  };
+  await raw.transaction(tx => provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 7 },
+    new PrivateKey(Buffer.alloc(32, 21))));
+  const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 17)]).toString('base64url');
+  let now = 1_800_000_000_000;
+  let authorized = true;
+  let releases = 0;
+  let acquisitions = 0;
+  let held = false;
+  let authority = { context: { localProfileId: profileId, localDeviceId: deviceId, peerProfileId, peerDeviceId, route },
+    pin, expiresAtMs: now + 500 };
+  const store = { transaction(work) {
+    assert.equal(held, true);
+    return raw.transaction(work);
+  }, delivery: bind => raw.delivery(bind) };
+  const provider = createNativeFriendsDirectInbox({ api, devices: { get: async () => ({ profileId, deviceId }) },
+    subscribeRoutes() {}, clock: () => now, async acquireRoute(input) {
+      acquisitions++;
+      assert.deepEqual([input.profileId, input.peerId, input.peerDeviceId, input.route], [profileId, peerProfileId, peerDeviceId, route]);
+      assert.equal(input.storage, store);
+      assert.equal(input.requireCurrent(), true);
+      return { ...authority, mailbox,
+        requireCurrent: () => true,
+        async withCurrent(work) {
+          if (!authorized) return null;
+          held = true;
+          try { return await work(); } finally { held = false; }
+        },
+        release() { releases++; },
+      };
+    } });
+  assert.equal(await provider.getDeviceId({ profileId }), deviceId);
+  const resolvePeer = changes => provider.resolvePeer({ address, route, store, requireCurrent: () => true, ...changes });
+  assert.equal(await resolvePeer({ address: { ...address, recipientDeviceId: hexId('f') } }), null);
+  assert.equal(acquisitions, 0);
+  const exact = authority;
+  authority = { ...exact, context: { ...exact.context, peerDeviceId: hexId('f') } };
+  assert.equal(await resolvePeer(), null);
+  authority = { ...exact, pin: pin.slice(0, -1) + '=' };
+  assert.equal(await resolvePeer(), null);
+  assert.equal(releases, 2);
+  authority = exact;
+  const peer = await resolvePeer();
+  assert.equal(peer.receiptRoute, mailbox);
+  assert.equal(peer.requireCurrent(), true);
+  const decrypt = packet => peer.withCurrent(() => peer.storage.transaction(tx => tx.decryptMessage(address, packet)));
+  await assert.rejects(decrypt(Buffer.of(3, 1)), DMSignalPacketRejected);
+  assert.deepEqual(await decrypt(Buffer.of(2, 9)), Buffer.of(9));
+  assert.equal(decrypted, 1);
+  authorized = false;
+  await assert.rejects(decrypt(Buffer.of(2, 9)), /authority is no longer current/);
+  now = authority.expiresAtMs;
+  assert.equal(peer.requireCurrent(), false);
+  peer.release();
+  peer.release();
+  assert.equal(releases, 3);
+});
 
 test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', async t => {
   const relay = await fixture(t);

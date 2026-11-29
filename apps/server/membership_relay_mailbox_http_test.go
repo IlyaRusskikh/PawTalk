@@ -59,10 +59,10 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 
 func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, electron string) {
 	t.Helper()
-	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, false)
+	testRelayMailboxClientHTTPSWithConsent(t, friendRequest, failFinal, electron, false, false, false)
 }
 
-func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string, bilateralConsent, revokeConsent bool) {
+func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, failFinal, electron string, bilateralConsent, revokeConsent, historyDirect bool) {
 	t.Helper()
 	var node string
 	if electron == "" {
@@ -172,8 +172,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		// also opens direct sessions after request traffic has finished.
 		fixture.limits.MaxActive = 16
 	}
-	if revokeConsent {
-		// The lost-response path deliberately retires and reopens additional
+	if revokeConsent || historyDirect {
+		// Revocation recovery and the separate history workers use additional
 		// authenticated sessions before their original server TTL elapses.
 		fixture.limits.MaxActive = 32
 	}
@@ -273,7 +273,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	handler := newRelayMailboxHTTPHandler(mailbox, 2)
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
-		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent}
+		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
+			historyDirect: historyDirect}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -321,6 +322,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
 			"bilateralConsent": bilateralConsent,
 			"revokeConsent":    revokeConsent,
+			"historyDirect":    historyDirect,
 		})
 		wantTransitions, wantRoutes := 10, 0
 		if bilateralConsent {

@@ -36,6 +36,7 @@ const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
+const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
@@ -126,9 +127,14 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const firstContact = messaging?.firstContactRequests;
   const nativeSignal = firstContact?.nativeSignal;
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
+  const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
+  const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
+    api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
+  });
   const protectedMessaging = nativeSignal ? {
+    ...direct,
     ...messaging,
-    acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true }),
+    acceptedConsent: direct?.acceptedConsent ?? consent,
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope }),
@@ -647,6 +653,7 @@ module.exports = Object.freeze({
     const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
     const nativeSignal = firstContactRequests?.nativeSignal;
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
+    const directTextTTL = nativeSignal?.directTextTTL;
     const openFirstContactWorker = firstContactRequests?.openWorker;
     const openFirstContactReceiver = firstContactRequests?.openReceiver;
     const validNativeSignal = nativeSignal && typeof nativeSignal.api?.PrivateKey?.deserialize === 'function' &&
@@ -656,6 +663,7 @@ module.exports = Object.freeze({
       Number.isSafeInteger(nativeSignal.maximumRequests) && nativeSignal.maximumRequests > 0 &&
       (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function') &&
       (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function') &&
+      (directTextTTL === undefined || (Number.isSafeInteger(directTextTTL) && directTextTTL > 0)) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
         Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16));
     if (firstContactRequests !== undefined &&
@@ -716,7 +724,7 @@ module.exports = Object.freeze({
       }) }),
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
-          maximumRequests: nativeSignal.maximumRequests, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
+          maximumRequests: nativeSignal.maximumRequests, directTextTTL, verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),

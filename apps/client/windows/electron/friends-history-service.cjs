@@ -630,7 +630,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         async resolveRoute(address, operationSignal) {
           if (file) return null;
           await requireIdentity();
-          const route = await provider.resolveRoute(address, operationSignal);
+          const route = await provider.resolveRoute(address, operationSignal, { storage, requireCurrent: mayProceed });
           await requireIdentity();
           return route;
         },
@@ -695,7 +695,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (mayRead()) return onBadgeChanged();
           }).catch(() => {});
         },
-        async resolvePeer(address, operationSignal, fetchSignalIdentity) {
+        async resolvePeer(address, operationSignal, fetchSignalIdentity, route) {
           const peerId = address.senderProfileId;
           const requireCurrent = () => mayRead() && !operationSignal.aborted;
           async function requireProfile() {
@@ -709,13 +709,25 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (!pair) return null;
           const scopedStores = new WeakSet();
           let verifyPeer;
+          let withPeerLease;
+          let beforePeerCommit;
           async function checkPeer() {
             if (!verifyPeer || await verifyPeer() !== true) throw new Error('Friends inbox peer revoked');
           }
+          async function withPeer(work) {
+            if (!withPeerLease) return work();
+            let entered = false;
+            const result = await withPeerLease(() => {
+              entered = true;
+              return work();
+            });
+            if (!entered) throw new Error('Friends inbox peer revoked');
+            return result;
+          }
           function scope(source, receiving = false) {
-            const scoped = Object.freeze({ async transaction(callback) {
+            const scoped = Object.freeze({ async transaction(callback, beforeCommit) {
               if (receiving && !verifyPeer) throw new Error('Friends inbox peer not verified');
-              return source.transaction(async tx => {
+              const transact = () => source.transaction(async tx => {
                 await requireProfile();
                 const currentPair = await readCurrentFriend(tx, pairs, profileId, peerId);
                 if (currentPair?.revision !== pair.revision) throw new Error('Friends inbox pair changed');
@@ -724,13 +736,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                 if (receiving) await checkPeer();
                 await requireProfile();
                 return result;
+              }, () => {
+                if (!requireCurrent()) throw new Error('Friends inbox lease ended');
+                if (receiving) beforePeerCommit?.();
+                beforeCommit?.();
               });
+              return receiving ? withPeer(transact) : transact();
             } });
             scopedStores.add(scoped);
             return scoped;
           }
           const lookup = scope(store);
-          const peer = await provider.resolvePeer({ address, signal: operationSignal, requireCurrent,
+          const peer = await provider.resolvePeer({ address, route, signal: operationSignal, requireCurrent,
             store: Object.freeze({ ...lookup,
               ...(typeof store.delivery === 'function' && { delivery: bind => scope(store.delivery(bind), true) }),
             }),
@@ -743,6 +760,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           // The trusted provider checks its in-memory route/roster lease. It
           // must not reenter the protected writer or perform a network call.
           verifyPeer = peer.requireCurrent.bind(peer);
+          if (typeof peer.withCurrent === 'function') withPeerLease = peer.withCurrent.bind(peer);
+          if (typeof peer.beforeCommit === 'function') beforePeerCommit = peer.beforeCommit.bind(peer);
           const file = peer.attachment;
           const attachment = file && typeof file.mayReceive === 'function' ? Object.freeze({
             directory: file.directory,
@@ -756,12 +775,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             retry: events.retry.bind(events),
           }) : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute,
+            ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
             ...(interactive && { interactive }),
-            withCurrent: work => lookup.transaction(async () => {
+            withCurrent: work => withPeer(() => lookup.transaction(async () => {
               await checkPeer();
               work();
-            }),
+            })),
           };
         },
       });
@@ -1532,7 +1552,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (!await profileIsCurrent(requireCurrent)) break;
             if (now() >= snapshot.expiresAtMs) continue;
             // Private observation only. The consumer reauthorizes any use.
-            try { await provider.onActiveSnapshot({ snapshot, signal: passSignal, requireCurrent }); } catch { /* A consumer may cancel. */ }
+            try {
+              await provider.onActiveSnapshot({ snapshot, signal: passSignal, requireCurrent,
+                storage: store, leaseSignal: controller.signal });
+            } catch { /* A consumer may cancel. */ }
           }
         }
         return result.pending > 0 || result.awaitingActiveLookup.length > 0;
@@ -1690,15 +1713,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     // The writer must check the quote and audience again before advancing any session.
     const guard = source => ({
-      transaction(callback) {
+      transaction(callback, beforeCommit) {
         if (!sendCurrent()) throw new ConversationSendRevoked('locked');
+        const requireCommit = () => {
+          if (!sendCurrent()) throw new ConversationSendRevoked('locked');
+          checkReplyAuthority();
+          beforeCommit?.();
+        };
         return source.transaction(tx => withinCurrentPair(tx, async () => {
           checkReplyAuthority();
           if (replyTo) await checkReplyTarget(tx, slot.intent.messageId);
           if (!sendCurrent()) throw new ConversationSendRevoked('locked');
           checkReplyAuthority();
           return callback(tx);
-        }, checkReplyAuthority));
+        }, requireCommit), requireCommit);
       },
     });
     const scopedStore = Object.freeze({

@@ -201,6 +201,7 @@ async function processRelayInboxPage({ inbox, local, cursor = null, resolvePeer,
 }
 
 async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal, requireCurrent, onTextCommitted) {
+  const route = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
   const page = await inbox.pending(cursor, { signal, beforeSend: requireCurrent });
   function guardDeadline(deadline, requirePeer, withPeer) {
     function check() {
@@ -219,6 +220,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
   const summary = { processed: 0, deferred: 0, skipped: 0, failed: 0, nextCursor: page.nextCursor };
   for (const reference of page.items) {
     let committed = false;
+    let peer;
     try {
       requireCurrent();
       if (reference.expiresAtMs <= Date.now()) {
@@ -230,7 +232,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         envelopeId: reference.envelopeId, recipientProfileId: profileId, recipientDeviceId: deviceId,
       });
       const referenceAddress = fetchAddress(target);
-      const peer = await resolvePeer({
+      peer = await resolvePeer({
         senderProfileId: target.senderProfileId, senderDeviceId: target.senderDeviceId,
         recipientProfileId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
       }, signal, async (requirePeerCurrent, withPeerCurrent) => {
@@ -239,7 +241,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
           guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent));
         requireCurrent();
         return proof;
-      });
+      }, route);
       requireCurrent();
       if (!peer) {
         summary.skipped++;
@@ -300,6 +302,8 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       requireCurrent();
       if (committed) summary.deferred++;
       else summary.failed++;
+    } finally {
+      peer?.release?.();
     }
   }
   requireCurrent();

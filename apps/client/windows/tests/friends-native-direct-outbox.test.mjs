@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import directOutbox from '../electron/friends-native-direct-outbox.cjs';
+import outgoingText from '../electron/dm-outgoing-text.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import identity from '../electron/friends-root-public.cjs';
+import binding from '../electron/dm-signal-binding.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+
+const { createNativeFriendsDirectOutbox } = directOutbox;
+const { readStagedOutgoingDMTextFromTransaction } = outgoingText;
+const { FriendsPairStore } = pairStore;
+const { friendsProfileIdForRoot } = identity;
+const { provisionDMSignalIdentity } = binding;
+const { DMTransactionalState } = transactional;
+const id = value => value.repeat(64);
+const profileId = id('1');
+const localDeviceId = id('2');
+const peerRoot = Buffer.alloc(32, 4).toString('base64url');
+const peerId = friendsProfileIdForRoot(peerRoot);
+const peerDeviceId = id('3');
+const messageId = id('4');
+const sessionKey = [profileId, localDeviceId].join('.') + ':' + [peerId, peerDeviceId].join('.');
+const baseTime = 1_800_000_000_000;
+const friendSinceMs = baseTime - 100;
+const textTTL = 15_000;
+const address = { senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId,
+  recipientDeviceId: peerDeviceId, envelopeId: messageId };
+const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]);
+
+class Record {
+  constructor(bytes) { this.bytes = Buffer.from(bytes); }
+  serialize() { return Buffer.from(this.bytes); }
+  static deserialize(bytes) { return new this(bytes); }
+  equals(other) { return this.bytes.equals(other.bytes); }
+}
+
+async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000 } = {}) {
+  let saved = new Map();
+  let pending;
+  const db = new DMTransactionalState({
+    begin() { pending = new Map(saved); },
+    commit() { saved = pending; },
+    rollback() { pending = undefined; },
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, value, insertOnly) {
+      assert(!insertOnly || !pending.has(key));
+      pending.set(key, Buffer.from(value));
+    },
+    remove(key) { pending.delete(key); },
+    listInbox() { return []; },
+    listConversationTimeline() { return []; },
+    close() {},
+  }, profileId);
+  t.after(() => db.close());
+  const pairs = new FriendsPairStore({ storage: db, localProfileId: profileId });
+  const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0, revision: 1,
+    changedAtMs: friendSinceMs, friendSinceMs, requests: [{ requestId: id('5'), requestDigest: id('6'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: friendSinceMs - 1, expiresAtMs: baseTime + 10_000, status: 'accepted' }] };
+  const snapshot = { peerRoot, peerTrust: 'tofu', pair };
+  assert(await pairs.compareAndSetPair(profileId, peerId, null, snapshot));
+  await db.transaction(async tx => {
+    await provisionDMSignalIdentity(tx, { profileId, deviceId: localDeviceId, registrationId: 123 }, new Record(Buffer.alloc(32, 2)));
+    if (withSession) {
+      await tx.putState('session', sessionKey, Buffer.of(7));
+      await tx.putState('identity-peer', sessionKey, pin);
+    }
+  });
+
+  const controller = new AbortController();
+  const state = { revision: 1, peerDeviceId, pin: pin.toString('base64url'), time: baseTime, current: true, dropBeforeCommit: false };
+  const mailbox = {};
+  let held = false;
+  const api = {
+    PublicKey: Record, PrivateKey: Record, SessionRecord: Record,
+    SessionStore: class {}, IdentityKeyStore: class {},
+    PreKeyStore: class {}, SignedPreKeyStore: class {}, KyberPreKeyStore: class {},
+    ProtocolAddress: { new: (name, deviceId) => ({ name: () => name, deviceId: () => deviceId }) },
+    CiphertextMessageType: { Whisper: 2, PreKey: 3 },
+    processPreKeyBundle: () => assert.fail('ordinary text created a Signal session'),
+    signalEncrypt: t.mock.fn(async (plaintext, remote, _local, sessions, identities) => {
+      assert(held);
+      assert.equal(await identities.getLocalRegistrationId(), 123);
+      const session = await sessions.getSession(remote);
+      if (!session) throw new Error('Existing Signal session is missing');
+      assert.deepEqual(JSON.parse(plaintext.toString()), { version: 1, kind: 'text', ...address, messageId, text: 'обычный текст' });
+      await sessions.saveSession(remote, new Record(Buffer.of(8)));
+      return { type: () => packetType, serialize: () => createHash('sha256').update(plaintext).digest() };
+    }),
+  };
+  const release = t.mock.fn();
+  const acquireRoute = t.mock.fn(async ({ profileId: local, peerId: peer, requireCurrent }) => {
+    assert.equal(local, profileId);
+    assert.equal(peer, peerId);
+    const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: state.peerDeviceId,
+      pairRevision: state.revision, friendSinceMs };
+    return { context, mailbox, expiresAtMs, pin: state.pin, requireCurrent: () => state.current && requireCurrent(), release,
+      async withCurrent(work) {
+        if (!state.current || !requireCurrent()) return null;
+        assert.equal(held, false);
+        held = true;
+        try { return await work(); } finally { held = false; }
+      } };
+  });
+  const devices = { get: async () => ({ profileId, deviceId: localDeviceId }) };
+  const store = {
+    transaction: (work, guard) => db.transaction(work, guard),
+    delivery(bind) {
+      const delivery = db.delivery(bind);
+      return { transaction: (work, guard) => delivery.transaction(work, () => {
+        if (state.dropBeforeCommit) state.current = false;
+        guard?.();
+      }) };
+    },
+  };
+  const deps = { api, devices, acquireRoute, textTTL, clock: () => state.time };
+  const { stage, outbox } = createNativeFriendsDirectOutbox(deps);
+  const input = { store, profileId, peerId, friendSinceMs, expectedPairRevision: 1, messageId, text: 'обычный текст',
+    signal: controller.signal, requireCurrent: () => true };
+  const read = () => db.transaction(tx => readStagedOutgoingDMTextFromTransaction(tx, { storage: db, address, nowMs: state.time }));
+  const readSession = () => db.transaction(tx => tx.getState('session', sessionKey));
+  return { stage, outbox, deps, input, store, db, snapshot, pairs, mailbox, state, controller, acquireRoute, release, read, readSession,
+    encryptions: () => api.signalEncrypt.mock.callCount() };
+}
+
+test('native outbox stages an existing Whisper session and retries with the original bytes and deadline', async t => {
+  const f = await fixture(t);
+  assert.throws(() => createNativeFriendsDirectOutbox({ ...f.deps, textTTL: undefined }), /Invalid native Friends direct outbox/);
+  assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+  const first = await f.read();
+  assert.equal(first.ciphertext[0], 2);
+  assert.equal(first.expiresAtMs, baseTime + textTTL);
+  f.state.time += 1;
+  assert.deepEqual(await f.stage(f.input), { status: 'already-staged' });
+  assert.deepEqual(await f.read(), first);
+  assert.deepEqual(await f.readSession(), Buffer.of(8));
+  const history = await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time }));
+  assert.equal(history.text, f.input.text);
+  assert.equal(history.deliveryStatus, 'queued');
+  assert.equal(f.encryptions(), 1);
+  assert.equal(f.release.mock.callCount(), 2);
+});
+
+test('stage requires the exact protected pair and rejects replies and an invalid Signal pin', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.stage({ ...f.input, replyTo: {} }), { status: 'unavailable' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+  f.state.revision = 2;
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+  assert.deepEqual(await f.stage({ ...f.input, expectedPairRevision: 2 }), { status: 'unavailable' });
+  f.state.revision = 1;
+  f.state.pin = Buffer.alloc(33).toString('base64url');
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+  assert.equal(await f.read(), null);
+  assert.equal(f.encryptions(), 0);
+});
+
+test('PreKey output, missing session, and a commit-time retirement leave no queued text or ratchet advance', async t => {
+  for (const options of [{ packetType: 3 }, { withSession: false }, {}]) {
+    const f = await fixture(t, options);
+    if (options.packetType === 3) await assert.rejects(f.stage(f.input), /requires an established Signal session/);
+    else if (options.withSession === false) await assert.rejects(f.stage(f.input), /session is missing/);
+    else {
+      f.state.dropBeforeCommit = true;
+      assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+    }
+    assert.equal(await f.read(), null);
+    assert.deepEqual(await f.readSession(), options.withSession === false ? null : Buffer.of(7));
+    assert.equal(f.release.mock.callCount(), 1);
+  }
+});
+
+test('outbox resolves only the exact addressed devices and ceases to authorize at lease expiry', async t => {
+  const f = await fixture(t, { expiresAtMs: baseTime + 200 });
+  const scope = { storage: f.store, requireCurrent: () => true };
+  assert.equal(await f.outbox.getDeviceId({ profileId, signal: f.controller.signal }), localDeviceId);
+  assert.equal(await f.outbox.resolveRoute({ ...address, senderDeviceId: id('9') }, f.controller.signal, scope), null);
+  assert.equal(await f.outbox.resolveRoute({ ...address, recipientDeviceId: id('9') }, f.controller.signal, scope), null);
+  const route = await f.outbox.resolveRoute(address, f.controller.signal, scope);
+  assert.equal(f.acquireRoute.mock.calls.at(-1).arguments[0].peerDeviceId, peerDeviceId);
+  assert.equal(route.mailbox, f.mailbox);
+  assert.equal(route.requireCurrent(), true);
+  assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+  assert.equal((await f.read()).expiresAtMs, baseTime + 200);
+  f.state.time += 200;
+  assert.equal(route.requireCurrent(), false);
+  assert.equal(await route.withCurrent(() => assert.fail('expired route reached delivery')), null);
+  await route.release();
+  f.controller.abort();
+  assert.equal(await f.outbox.getDeviceId({ profileId, signal: f.controller.signal }), null);
+});
