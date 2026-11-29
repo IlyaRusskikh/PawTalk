@@ -84,6 +84,14 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 // Standalone startup does not create one from environment or diagnostic results.
 func serveStandaloneRuntimeWithRelay(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
 	relay *relayMailboxHTTPHandler) error {
+	return serveStandaloneRuntimeWithRelayListener(ctx, runtime, state, certificate, relay, nil)
+}
+
+func serveStandaloneRuntimeWithRelayListener(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
+	relay *relayMailboxHTTPHandler, listener net.Listener) error {
+	if listener != nil {
+		defer listener.Close()
+	}
 	stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 	defer stopRelayCheck()
 	media, err := startStandaloneMedia(ctx, state)
@@ -103,6 +111,9 @@ func serveStandaloneRuntimeWithRelay(ctx context.Context, runtime *protectedRunt
 	stopWorkers := runtime.startWorkers(ctx, cfg)
 	defer stopWorkers()
 	server := standaloneHTTPServer(protectedStandaloneHTTPHandler(runtime, cfg, target, relay), certificate)
+	if listener != nil {
+		return serveStandaloneTLSListener(ctx, server, "PawTalk protected API 3 ready.", media.done, listener)
+	}
 	return serveStandaloneTLS(ctx, server, "PawTalk protected API 3 ready.", media.done)
 }
 
@@ -176,9 +187,14 @@ func serveStandaloneTLS(ctx context.Context, server *http.Server, ready string, 
 		return err
 	}
 	defer listener.Close()
+	return serveStandaloneTLSListener(ctx, server, ready, mediaDone, listener)
+}
+
+func serveStandaloneTLSListener(ctx context.Context, server *http.Server, ready string, mediaDone chan error, listener net.Listener) error {
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(tls.NewListener(listener, server.TLSConfig)) }()
 	log.Print(ready)
+	var err error
 	select {
 	case <-ctx.Done():
 	case mediaErr := <-mediaDone:

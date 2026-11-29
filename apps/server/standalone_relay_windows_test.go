@@ -1,0 +1,128 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+
+	"golang.org/x/sys/windows"
+)
+
+func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit string) {
+	t.Helper()
+	if !filepath.IsAbs(directory) || filepath.Base(directory) != "fixture-server" || !filepath.IsAbs(livekit) {
+		t.Fatal("invalid standalone fixture paths")
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1024 || number > 65532 {
+		t.Fatal("invalid fixture port")
+	}
+	handle, err := strconv.ParseUint(inherited, 10, 64)
+	if err != nil || uint64(windows.Handle(handle)) != handle {
+		t.Fatal("invalid fixture bootstrap handle", err)
+	}
+	binding, err := parseRelayStartupBinding(rawBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PAWTALK_DATA_DIR", directory)
+	t.Setenv("PAWTALK_LIVEKIT_EXECUTABLE", livekit)
+	t.Setenv("TMP", directory)
+	t.Setenv("TEMP", directory)
+	standalonePort = number
+	mediaAddress = fmt.Sprintf("http://127.0.0.1:%d", number+3)
+	state, err := createState("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, fingerprint, err := stateCertificate(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	store, err := openMembershipStore(filepath.Join(directory, "membership.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+	member := newTestMemberSigner(1)
+	owner := protectedSelfhostOwner{
+		ProfileKey:   hex.EncodeToString(member.root.Public().(ed25519.PublicKey)),
+		DeviceKey:    hex.EncodeToString(member.device.Public().(ed25519.PublicKey)),
+		AgreementKey: testRecipientKey(t, 13), Nickname: "Standalone fixture", DeviceLabel: "Local device",
+	}
+	prepared, err := prepareProtectedSelfhost(ctx, store, fingerprint, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, _, err := prepared.activate(ctx, store, signProtectedSelfhostFixture(t, prepared.offer, fingerprint, owner.AgreementKey, member))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := relaySessionClaim{ProfileID: strings.Repeat("4", 64), DeviceID: strings.Repeat("5", 64),
+		RosterHead: strings.Repeat("6", 64), Scopes: relayDirectReceive}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	// Only this synthetic account and exact challenge can reach the fixture
+	// session policy. There is no send policy or production admission here.
+	policy := windowsStandaloneRelayPolicy{
+		sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2, ChallengeTTL: 10 * time.Second, SessionTTL: 20 * time.Second},
+		authorize: func(_ context.Context, _ membershipIdentityQuery, candidate relaypolicy.FriendCodeScope,
+			asked relaySessionClaim, operations relayRequestScope, now time.Time) (relaySessionAuthority, error) {
+			if candidate != scope || asked != claim || operations != relayDirectReceive {
+				return relaySessionAuthority{}, errRelaySessionDenied
+			}
+			return relaySessionAuthority{Scope: scope, Allowed: relayDirectReceive, GrantID: strings.Repeat("7", 64),
+				DeviceKey: [ed25519.PublicKeySize]byte(member.device.Public().(ed25519.PublicKey)),
+				ExpiresMS: now.Add(time.Minute).UnixMilli()}, nil
+		},
+		directRoute: func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
+			relaypolicy.DeviceEnvelopeAddress, time.Time) (relayDirectRouteWindow, error) {
+			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+		},
+		broker: &relayFriendRequestTestBroker{},
+		queue:  relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
+		maxTTL: time.Minute, maxInFlight: 2,
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := os.WriteFile(filepath.Join(directory, "fixture-tls.pem"), []byte(state.Certificate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(filepath.Join(directory, "fixture-stop")); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	if err := serveStandaloneWindowsRelayFromOwner(ctx, runtime, state, certificate, windows.Handle(handle),
+		user.User.Sid, binding, genesis, policy, listener); err != nil {
+		t.Fatal(err)
+	}
+}

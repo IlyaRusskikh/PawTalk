@@ -36,6 +36,8 @@ func TestWindowsRelayManagedStartupFixture(t *testing.T) {
 		writeWindowsRelayFixtureResult(t, args[3], "fixture-genesis-plan.json", head)
 	case len(args) == 5 && args[0] == "verify":
 		runWindowsRelayStartupFixture(t, args[1], args[2], args[3], args[4])
+	case len(args) == 7 && args[0] == "serve":
+		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6])
 	default:
 		t.Fatal("invalid isolated Windows launch arguments")
 	}
