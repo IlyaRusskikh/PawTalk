@@ -29,6 +29,7 @@ const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issued
 const signalIdentityFields = ['version', 'profileId', 'deviceId', 'rosterHead', 'signalPublicKey', 'signature'];
 const authenticated = new WeakMap();
 const directScopes = Object.freeze({ send: 4, receive: 8 });
+const directConsentScopes = directScopes.send | directScopes.receive;
 const friendRequestScopes = Object.freeze({ submit: 1, receive: 2 });
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -466,6 +467,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let credential;
   let supportsFriendRosterChain = false;
   let supportsFriendResolution = false;
+  let supportsDirectConsent = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -506,6 +508,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           if (payload.op === 'finish') {
             supportsFriendRosterChain = response.headers['pawtalk-friend-roster-chain'] === '1';
             supportsFriendResolution = response.headers['pawtalk-friend-resolution'] === '1';
+            const consent = response.headersDistinct['pawtalk-direct-consent'];
+            supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -735,9 +739,20 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       ciphertextBytes, digest }), parse, maxControlBytes, ...sendGuard(guard));
   }
 
+  function directConsentControl(op, input, fields, guard, parse) {
+    if (!supportsDirectConsent || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+    if (!isShape(input, fields) || !fields.every(field => hex(input[field]))) throw mailboxError('INVALID');
+    const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+    if (!withSend) throw mailboxError('INVALID');
+    const payload = { op };
+    for (const field of fields) payload[field] = input[field];
+    return serial(() => payload, parse, maxControlBytes, beforeSend, operationSignal, withSend);
+  }
+
   const mailbox = Object.freeze({
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendResolution() { return supportsFriendResolution; },
+    get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },
@@ -910,6 +925,15 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const { requestId, digest } = input;
       await serial(() => ({ op: 'acknowledgeFriendResolution', requestId, digest }),
         acknowledgementFrom, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async confirmDirectConsent(input, guard) {
+      return directConsentControl('confirmDirectConsent', input, ['digest'], guard, reply => {
+        if (!isShape(reply, ['committed']) || typeof reply.committed !== 'boolean') throw mailboxError('PROTOCOL');
+        return { committed: reply.committed };
+      });
+    },
+    async invalidateDirectConsent(input, guard) {
+      await directConsentControl('invalidateDirectConsent', input, ['digest', 'requestId'], guard, acknowledgementFrom);
     },
     async pendingFriendRequests(cursor = null, { signal: operationSignal, beforeSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

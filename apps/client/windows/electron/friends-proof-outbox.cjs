@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
@@ -84,11 +85,13 @@ function packetDeadline(record, snapshot, scope, nowMs) {
 // lookup finish during planning. The sealer may only use local work and the
 // supplied transaction for any crypto state writes. Transport runs separately.
 async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPairRevision, authorityExpiresAtMs,
-  sealPacket, requireCurrent, routeBinding, now = Date.now }) {
+  sealPacket, requireCurrent, routeBinding, directConsentRoute, localDeviceId, now = Date.now }) {
   const proof = exactProof(input.type, input.proof);
   const scope = Object.freeze({ localProfileId: input.localProfileId, peerProfileId: input.peerProfileId,
     type: input.type, requestId: proof.requestId });
   const key = outboxKey(scope);
+  const selectedConsentRoute = scope.type === 'resolution' && proof.kind === 'accept' && isId(localDeviceId) && isId(routeBinding)
+    ? readDirectConsentRoute(directConsentRoute) : null;
   const planInput = {
     ...input, ...scope, actorProfileId: scope.localProfileId, proof,
     admission: input.admission && Object.freeze({ ...input.admission }),
@@ -150,6 +153,14 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
       crossable: scope.type === 'request' && request.status === 'pending', expiresAtMs, ciphertext: ciphertext.toString('base64url'),
       routeBinding,
     }));
+    if (status === 'friends' && selectedConsentRoute) {
+      const nowMs = now();
+      const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'incoming', localDeviceId }, nowMs);
+      if (locator && firstContactReturnBinding(locator) === routeBinding) {
+        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, locator, proof,
+          pair: transition.next.pair, nowMs, expiresAtMs });
+      }
+    }
     if (!live(commitDeadline)) throw new Error('Friends authority expired before staging completed');
     return { status: 'staged', envelopeId };
   });

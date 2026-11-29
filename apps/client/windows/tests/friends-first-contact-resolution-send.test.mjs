@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
+import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import responseSend from '../electron/friends-first-contact-resolution-send.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
@@ -10,7 +11,8 @@ import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { stageFirstContactResolution, readStagedFirstContactResolution } = responseSend;
-const { saveFirstContactReturnFromTransaction } = returnState;
+const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnState;
+const { listPendingAcceptedConsentsFromTransaction, stageAcceptedConsentFromTransaction } = acceptedConsent;
 const { FriendsPairStore } = pairStore;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProtocol;
 const { friendsProfileIdForRoot } = identity;
@@ -175,15 +177,88 @@ test('a sibling device or unavailable authority cannot sign or seal a response',
   assert.equal(await readStagedFirstContactResolution({ storage: f.storage, ...f.selection, now: () => now }), null);
 });
 
+test('local signed acceptance stages restart-safe consent for the independently selected exact Relay', async t => {
+  for (const [label, kind, selection, expected] of [
+    ['exact opt-in', 'accept', route => ({ ...route }), true],
+    ['no opt-in', 'accept', () => undefined, false],
+    ['retired generation', 'accept', route => ({ ...route, generationId: id(18) }), false],
+    ['changed certificate', 'accept', route => ({ ...route, tlsFingerprint: id(19) }), false],
+    ['decline', 'decline', route => route, false],
+  ]) {
+    await t.test(label, async subtest => {
+      const f = await fixture(subtest);
+      const { locator } = f;
+      const args = { ...f.args, kind, directConsentRoute: selection(locator.route) };
+      assert.deepEqual(await stageFirstContactResolution(args), { status: 'staged', envelopeId: locator.requestId });
+      await f.storage.close();
+      const storage = openStorage(locator.localProfileId, f.persisted);
+      subtest.after(() => storage.close());
+      const readJobs = time => storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+        { storage, localProfileId: locator.localProfileId, nowMs: time }));
+      const jobs = await readJobs(now);
+      assert.equal(jobs.length, expected ? 1 : 0);
+      if (!expected) return;
+      assert.deepEqual(jobs[0], { peerProfileId: locator.peerProfileId, localDeviceId: locator.localDeviceId,
+        peerDeviceId: locator.peerDeviceId, requestId: locator.requestId, requestDigest: locator.requestDigest,
+        acceptanceDigest: jobs[0].acceptanceDigest,
+        returnBinding: firstContactReturnBinding(await loadFirstContactReturn({ storage, ...locator, nowMs: now })), pairRevision: 2,
+        friendSinceMs: now, expiresAtMs: locator.expiresAtMs, direction: 'incoming', route: locator.route });
+      assert.match(jobs[0].acceptanceDigest, /^[a-f0-9]{64}$/);
+      assert.deepEqual(await readJobs(locator.expiresAtMs), []);
+
+      const pairs = new FriendsPairStore({ storage, localProfileId: locator.localProfileId });
+      await storage.transaction(async tx => {
+        const previous = await pairs.readPairFromTransaction(tx, locator.localProfileId, locator.peerProfileId);
+        const { nextState } = applyFriendshipEvent({ localProfileId: locator.localProfileId, peerProfileId: locator.peerProfileId,
+          previous: previous.pair, event: { kind: 'remove', actorProfileId: locator.localProfileId, expectedRevision: 2 },
+          nowMs: now + 1, maximumRequests: 8 });
+        assert.ok(await pairs.compareAndSetPairFromTransaction(tx, locator.localProfileId, locator.peerProfileId,
+          previous, { ...previous, pair: nextState }));
+      });
+      assert.deepEqual(await readJobs(now + 1), []);
+    });
+  }
+});
+
+test('pending consent is bounded per profile and expired jobs leave space for a new acceptance', async t => {
+  const localProfileId = id(1000);
+  const storage = openStorage(localProfileId, new Map());
+  t.after(() => storage.close());
+  const route = { relayId: id(4), generationId: id(5), origin: 'https://relay.pawtalk.net', tlsFingerprint: id(6) };
+  function stage(tx, peerNumber, nowMs, expiresAtMs) {
+    const peerProfileId = id(peerNumber);
+    const requestId = id(3);
+    const requestDigest = id(9);
+    const locator = { direction: 'incoming', localProfileId, localDeviceId: id(1), peerProfileId, peerDeviceId: id(2),
+      requestId, requestDigest, expiresAtMs, route };
+    const proof = { kind: 'accept', actorProfileId: localProfileId, requestId, requestDigest };
+    const pair = { localProfileId, peerProfileId, blocked: false, revision: 2, friendSinceMs: nowMs,
+      requests: [{ requestId, requestDigest, status: 'accepted', recipientProfileId: localProfileId, expiresAtMs }] };
+    return stageAcceptedConsentFromTransaction(tx, { selectedRoute: route, locator, proof, pair, nowMs, expiresAtMs });
+  }
+  async function storedPeerIds(tx) {
+    const raw = await tx.getState('friends-accepted-consent', localProfileId);
+    return JSON.parse(raw.toString()).jobs.map(job => job.peerProfileId);
+  }
+  await storage.transaction(async tx => {
+    for (let n = 100; n < 165; n++) await stage(tx, n, now, now + 10);
+    assert.deepEqual(await storedPeerIds(tx), Array.from({ length: 64 }, (_, i) => id(100 + i)));
+    await stage(tx, 165, now + 10, now + 20);
+    assert.deepEqual(await storedPeerIds(tx), [id(165)]);
+  });
+});
+
 test('Signal write failure and attempted PreKey output roll back the response, pair, and session together', async t => {
   for (const encryption of ['error', 'prekey']) {
     await t.test(encryption, async subtest => {
       const f = await fixture(subtest, { encryption });
-      await assert.rejects(stageFirstContactResolution({ ...f.args, kind: 'accept' }),
+      await assert.rejects(stageFirstContactResolution({ ...f.args, kind: 'accept', directConsentRoute: f.locator.route }),
         encryption === 'error' ? /test Signal write interrupted/ : /requires an established Signal session/);
       assert.deepEqual(await f.readPair(), f.snapshot);
       assert.deepEqual(await f.readSession(), Buffer.of(0));
       assert.equal(await readStagedFirstContactResolution({ storage: f.storage, ...f.selection, now: () => now }), null);
+      assert.deepEqual(await f.storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+        { storage: f.storage, localProfileId: f.locator.localProfileId, nowMs: now })), []);
       assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 1 });
       f.checkPlaintextWiped();
     });

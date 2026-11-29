@@ -24,7 +24,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     throw new TypeError('Invalid Friends request action provider');
   }
 
-  async function run(input, action) {
+  async function run(input, operation, action) {
     if (!scopedRequest(input)) return { status: 'invalid-request' };
     const { store, profileId, peerId, requestId, signal, requireCurrent } = input;
     const live = () => !signal.aborted && requireCurrent() === true;
@@ -37,7 +37,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     const at = now();
     if (!isTime(at)) return { status: 'unavailable' };
     const locator = await loadFirstContactReturn({ storage: store, localProfileId: profileId,
-      localDeviceId: local.deviceId, direction: 'incoming', peerProfileId: peerId, requestId, nowMs: at });
+      localDeviceId: local.deviceId, direction: operation === 'receive' ? 'outgoing' : 'incoming', peerProfileId: peerId, requestId, nowMs: at });
     if (!live()) return { status: 'locked' };
     if (!locator) return { status: 'unavailable' };
 
@@ -51,7 +51,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       if (!live() || JSON.stringify(candidate) !== expectedLocator || now() >= route.expiresAtMs ||
           route.requireCurrent(locator) !== true) return false;
       try {
-        const authenticated = readAuthenticatedFriendResolutionRoute(route.mailbox, local, 'send');
+        const authenticated = readAuthenticatedFriendResolutionRoute(route.mailbox, local, operation);
         const { origin, relayId, generationId, tlsFingerprint } = locator.route;
         return authenticated.origin === origin && authenticated.relayId === relayId &&
           authenticated.generationId === generationId && authenticated.tlsFingerprint === tlsFingerprint;
@@ -66,18 +66,20 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     };
     if (!current(locator)) return { status: 'unavailable' };
 
+    const [requesterId, recipientId] = operation === 'receive' ? [profileId, peerId] : [peerId, profileId];
     const authorizePending = request => request.requestId === requestId &&
-      request.requestDigest === locator.requestDigest && request.senderProfileId === peerId &&
-      request.recipientProfileId === profileId && request.expiresAtMs > now();
+      request.requestDigest === locator.requestDigest && request.senderProfileId === requesterId &&
+      request.recipientProfileId === recipientId && request.expiresAtMs > now();
     return action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
       now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
+      directConsentRoute: route.directConsentRoute,
       peerProfileId: peerId, requestId, signal });
   }
 
   async function resolveRequest(input) {
     const { expectedPairRevision, kind } = input ?? {};
     if ((!isTime(expectedPairRevision)) || (kind !== 'accept' && kind !== 'decline')) return { status: 'invalid-request' };
-    return run(input, async ({ locator, withCurrent, ...context }) => {
+    return run(input, 'send', async ({ locator, withCurrent, ...context }) => {
       const staged = await withCurrent(locator, () =>
         stageFirstContactResolution({ ...context, expectedPairRevision, kind, issueResolution }));
       if (staged?.status === 'staged' || staged?.status === 'already-staged') return { status: 'queued' };
@@ -89,8 +91,13 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
   // Sending after staging requires a separate current lease. No old renderer
   // confirmation or pending-pair revision authorizes the transport.
   function submitResolution(input) {
-    return run(input, ({ peerProfileId, requestId, signal, ...context }) =>
+    return run(input, 'send', ({ peerProfileId, requestId, signal, ...context }) =>
       createFirstContactResolutionTransport(context).submit({ peerProfileId, requestId, signal }));
+  }
+
+  function receiveResolution(input) {
+    return run(input, 'receive', ({ peerProfileId, requestId, signal, ...context }) =>
+      createFirstContactResolutionTransport(context).receive({ peerProfileId, requestId, signal }));
   }
 
   async function listPendingResolutions({ store, profileId, signal, requireCurrent, cursor }) {
@@ -103,7 +110,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       nowMs: now(), cursor });
   }
 
-  return Object.freeze({ resolveRequest, submitResolution, listPendingResolutions });
+  return Object.freeze({ resolveRequest, submitResolution, receiveResolution, listPendingResolutions });
 }
 
 module.exports = { createFriendsRequestActions };

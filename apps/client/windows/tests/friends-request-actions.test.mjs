@@ -25,7 +25,7 @@ async function fixture(t, overrides = {}) {
     async insertState(namespace, key, value) { state.set(namespace + key, Buffer.from(value)); },
   })) };
   const controller = new AbortController();
-  const locator = { direction: 'incoming', localProfileId: local.profileId, localDeviceId: local.deviceId,
+  const locator = { direction: overrides.direction ?? 'incoming', localProfileId: local.profileId, localDeviceId: local.deviceId,
     peerProfileId: peerId, peerDeviceId: id('c'), requestId, requestDigest: id('d'), expiresAtMs: time + 1000,
     peerRoot, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url'),
     route: { origin: 'https://relay.pawtalk.net', relayId: id('e'), generationId: id('f'), tlsFingerprint: id('1') } };
@@ -77,5 +77,20 @@ test('request actions discard an acquired route if authorization was withdrawn d
   f.controller.abort();
   pending.resolve({});
   assert.deepEqual(await action, { status: 'locked' });
+  assert.equal(f.issueResolution.mock.callCount(), 0);
+});
+
+test('receiving a signed resolution uses only the outbound request locator and an authenticated receive connection', async t => {
+  const f = await fixture(t, { direction: 'outgoing', acquireRoute: locator => ({
+    expiresAtMs: time + 100,
+    mailbox: { origin: locator.route.origin, supportsFriendResolution: true },
+    requireCurrent: () => true,
+    withCurrent: () => assert.fail('unauthenticated mailbox tried to enter a scoped write'),
+  }) });
+  assert.deepEqual(await f.actions.resolveRequest(f.input), { status: 'unavailable' });
+  assert.deepEqual(await f.actions.submitResolution(f.input), { status: 'unavailable' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+  assert.deepEqual(await f.actions.receiveResolution(f.input), { status: 'unavailable' });
+  assert.deepEqual(f.acquireRoute.mock.calls[0].arguments, [f.locator, f.controller.signal]);
   assert.equal(f.issueResolution.mock.callCount(), 0);
 });

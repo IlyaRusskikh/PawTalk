@@ -263,7 +263,7 @@ func testRelayAttachmentHTTPNodeBinaryTransport(t *testing.T, resumeUpload bool)
 
 func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *relayAttachmentHTTPTestPeer,
 	fixture *managedAttachmentTestFixture, profileID, deviceID string, scopes relayRequestScope, key ed25519.PrivateKey,
-	wantAttachmentCapability string) {
+	wantAttachmentCapability string) http.Header {
 	t.Helper()
 	roster, err := loadRelayRoster(ctx, fixture.store.db, fixture.scope, profileID)
 	if err != nil {
@@ -305,6 +305,7 @@ func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *
 	}
 	peer.credential = finished.Credential
 	peer.canResume = headers.Get("PawTalk-Attachment-Resume") == "1"
+	return headers
 }
 
 func TestRelayAttachmentHTTPResumesFromCommittedUploadPrefix(t *testing.T) {

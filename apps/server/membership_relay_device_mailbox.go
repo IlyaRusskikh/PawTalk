@@ -40,6 +40,7 @@ type relayDeviceMailbox struct {
 	friendRequests *relayFriendRequestPolicy
 	signalPreKeys  *relaySignalPreKeyPolicy
 	attachments    *relayAttachmentMailbox
+	directConsent  *relayDirectConsentHTTPPolicy
 }
 
 type relayDeviceSubmission struct {

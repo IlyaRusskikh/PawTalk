@@ -39,6 +39,11 @@ type relayDirectConsentLimits struct {
 	policy       string
 }
 
+func (limits relayDirectConsentLimits) valid(maxRows int) bool {
+	return limits.maxPairs > 0 && limits.maxPairs <= maxRows && validHexID(limits.policy, 64) &&
+		limits.challengeTTL.Milliseconds() > 0 && limits.maxLease.Milliseconds() > 0
+}
+
 // Only a trusted issuer constructs terms. In particular, the policy revision
 // is taken from the issuer, not an authority claim supplied by a client.
 // A future wire adapter must match each client's local intent and authenticate
@@ -137,8 +142,8 @@ func saveRelayDirectConsent(ctx context.Context, tx *sql.Tx, pair relayDirectCon
 	return err
 }
 
-// This publisher is enabled by no mailbox capability. It shares the same
-// journal and authority fence as ordinary route mutations when explicitly used.
+// This publisher shares the same journal and authority fence as ordinary route
+// mutations when explicitly used by an authorized control path.
 type relayDirectConsentPublisher struct {
 	gate   *relayAuthorityGate
 	limits relayDirectConsentLimits
@@ -148,8 +153,7 @@ func (publisher relayDirectConsentPublisher) change(ctx context.Context, pair re
 	mutate func(context.Context, *sql.Tx, time.Time) error) error {
 	gate, limits := publisher.gate, publisher.limits
 	if gate == nil || gate.runtime == nil || !pair.valid() || pair.scope != gate.authority.scope ||
-		limits.maxPairs < 1 || limits.maxPairs > gate.authority.maxRows || !validHexID(limits.policy, 64) ||
-		limits.challengeTTL.Milliseconds() < 1 || limits.maxLease.Milliseconds() < 1 {
+		!limits.valid(gate.authority.maxRows) {
 		return errRelayDirectRouteDenied
 	}
 	fence := gate.runtime.store.relayEffectFence()
@@ -179,15 +183,22 @@ func (publisher relayDirectConsentPublisher) change(ctx context.Context, pair re
 
 func (publisher relayDirectConsentPublisher) confirm(ctx context.Context, terms relayDirectConsentTerms,
 	actor relayDirectRoutePairDevice, authenticate relayDirectConsentActor) (bool, error) {
-	pair := terms.pair()
-	if authenticate == nil || !validHexID(terms.challenge, 64) || terms.fence < 0 || terms.fence >= relayHostSafeInteger {
+	if authenticate == nil {
 		return false, errRelayDirectRouteDenied
 	}
-	actorMask := 1
-	participant := terms.route.First
-	if actor == pair.second {
-		actorMask, participant = 2, terms.route.Second
-	} else if actor != pair.first {
+	return publisher.confirmAuthenticated(ctx, terms, func(ctx context.Context, tx *sql.Tx) (relayDirectRoutePairParticipant, error) {
+		actual, err := authenticate(ctx, tx)
+		if err != nil || actual.Device != actor {
+			return relayDirectRoutePairParticipant{}, errRelayDirectRouteDenied
+		}
+		return actual, nil
+	})
+}
+
+func (publisher relayDirectConsentPublisher) confirmAuthenticated(ctx context.Context, terms relayDirectConsentTerms,
+	authenticate relayDirectConsentActor) (bool, error) {
+	pair := terms.pair()
+	if authenticate == nil || !validHexID(terms.challenge, 64) || terms.fence < 0 || terms.fence >= relayHostSafeInteger {
 		return false, errRelayDirectRouteDenied
 	}
 	digest, err := terms.digest(publisher.limits.policy)
@@ -197,7 +208,16 @@ func (publisher relayDirectConsentPublisher) confirm(ctx context.Context, terms 
 	committed := false
 	err = publisher.change(ctx, pair, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		actual, err := authenticate(ctx, tx)
-		if err != nil || actual != participant {
+		if err != nil {
+			return errRelayDirectRouteDenied
+		}
+		var actorMask int
+		switch actual {
+		case terms.route.First:
+			actorMask = 1
+		case terms.route.Second:
+			actorMask = 2
+		default:
 			return errRelayDirectRouteDenied
 		}
 		record, err := loadRelayDirectConsent(ctx, tx, pair)

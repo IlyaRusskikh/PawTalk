@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { createDMSignalBinding, DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
+const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -105,9 +106,10 @@ function createFirstContactResolutionOpener({ api, local }) {
 
 async function commitFirstContactResolutionPacket({
   storage, localProfileId, localRoot, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId,
-  expiresAtMs, route, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
+  expiresAtMs, route, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending, directConsentRoute,
 }) {
   const routeDigest = exactRouteDigest(route);
+  const selectedConsentRoute = readDirectConsentRoute(directConsentRoute);
   const scope = { localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId, expiresAtMs, routeDigest };
   if (!routeDigest || !validScope(scope) || !isTime(expiresAtMs) || friendsProfileIdForRoot(localRoot) !== localProfileId || !Buffer.isBuffer(ciphertext) ||
       ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes || typeof openPacket !== 'function' ||
@@ -175,6 +177,10 @@ async function commitFirstContactResolutionPacket({
         throw new RejectedResolutionPacket({ status: 'storage-conflict' });
       }
       await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest }));
+      if (status === 'friends' && selectedConsentRoute) {
+        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, locator, proof,
+          pair: transition.next.pair, nowMs: requireLive(), expiresAtMs });
+      }
       requireLive();
       return { status: 'committed', decision: status };
     });

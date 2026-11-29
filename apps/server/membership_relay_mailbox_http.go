@@ -159,6 +159,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
+	case "confirmDirectConsent":
+		expected = []string{"digest"}
+	case "invalidateDirectConsent":
+		expected = []string{"digest", "requestId"}
 	default:
 		return request, errRelaySessionDenied
 	}
@@ -263,6 +267,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.friendResolutionEnabled() {
 			w.Header().Set("PawTalk-Friend-Resolution", "1")
 		}
+		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
+			w.Header().Set("PawTalk-Direct-Consent", "1")
+		}
 		if request.op == "finish" && handler.attachmentHTTPReady() {
 			w.Header().Set("PawTalk-Attachments", "1")
 			w.Header().Set("PawTalk-Attachment-References", "1")
@@ -345,6 +352,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	credential, err := relayMailboxBearer(authorization)
 	if err != nil {
 		return err
+	}
+	if request.op == "confirmDirectConsent" || request.op == "invalidateDirectConsent" {
+		return mailbox.handleDirectConsentHTTP(ctx, request, binding, credential, reply)
 	}
 	if request.op == "reserveAttachment" || request.op == "reserveAttachmentV2" {
 		return handler.reserveAttachmentHTTP(ctx, request, binding, credential, reply)

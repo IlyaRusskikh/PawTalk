@@ -26,7 +26,7 @@ function outboxScope(locator) {
 // entire write. Signing and other preflight work runs before the writer opens.
 async function stageFirstContactResolution({ storage, api, local, localRoot, peerProfileId, requestId, kind,
   expectedPairRevision, issueResolution, authorizePending, authorityExpiresAtMs, requireCurrent, policy,
-  maximumRequests, now = Date.now, bindSignal = createDMSignalBinding }) {
+  maximumRequests, directConsentRoute, now = Date.now, bindSignal = createDMSignalBinding }) {
   if (![local?.profileId, local?.deviceId, peerProfileId, requestId].every(isId) || local.profileId === peerProfileId ||
       friendsProfileIdForRoot(localRoot) !== local.profileId ||
       !['accept', 'decline'].includes(kind) || !Number.isSafeInteger(expectedPairRevision) || expectedPairRevision < 1 ||
@@ -75,6 +75,7 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   const bind = bindSignal({ api, local: receiver, peer: { profileId: peerProfileId, deviceId: locator.peerDeviceId, publicKey } });
   const packet = outboxScope(locator);
   return stageOutgoingFriendProof({ storage, ...packet, expectedPairRevision, authorityExpiresAtMs: deadline, now: readTime,
+    directConsentRoute, localDeviceId: receiver.deviceId,
     input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live,
     async sealPacket({ tx, envelopeId, proof }) {
       if (!live()) throw new Error('First-contact response route expired');

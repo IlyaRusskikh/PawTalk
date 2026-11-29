@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import signalBinding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import resolutionInbox from '../electron/friends-first-contact-resolution-inbox.cjs';
@@ -17,7 +18,8 @@ const { DMTransactionalState } = transactional;
 const { DMSignalPacketRejected } = signalBinding;
 const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener,
   encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt } = resolutionInbox;
-const { saveFirstContactReturnFromTransaction } = returnStore;
+const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnStore;
+const { listPendingAcceptedConsentsFromTransaction } = acceptedConsent;
 const { FriendsPairStore } = pairs;
 const { friendsProfileIdForRoot } = identity;
 const { preparePrivateFriendResolution } = proofProtocol;
@@ -62,6 +64,7 @@ function openStore(t, profileId, path = ':memory:') {
   const put = sqlite.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   const remove = sqlite.prepare('DELETE FROM records WHERE key = ?');
   let failReceipt = false;
+  let failConsent = false;
   const storage = new DMTransactionalState({
     begin() { sqlite.exec('BEGIN IMMEDIATE'); },
     commit() { sqlite.exec('COMMIT'); },
@@ -70,12 +73,13 @@ function openStore(t, profileId, path = ':memory:') {
     put(key, value, insertOnly) {
       (insertOnly ? insert : put).run(key, value);
       if (failReceipt && key.startsWith('state.' + namespace + '.')) throw new Error('Resolution receipt write failed');
+      if (failConsent && key.startsWith('state.friends-accepted-consent.')) throw new Error('Accepted consent write failed');
     },
     remove(key) { remove.run(key); },
     close() { sqlite.close(); },
   }, profileId);
   t.after(() => storage.close());
-  return { storage, failReceipt: value => { failReceipt = value; } };
+  return { storage, failReceipt: value => { failReceipt = value; }, failConsent: value => { failConsent = value; } };
 }
 
 async function seed(storage, { input, locator, snapshot }, available = true) {
@@ -108,6 +112,8 @@ async function assertUncommitted({ input, snapshot }, storage, pairs) {
   assert.deepEqual(await pairs.readPair(input.localProfileId, input.peerProfileId), snapshot);
   assert.equal(await loadFirstContactResolutionReceipt({ ...input, storage }), null);
   assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'ratchet')), null);
+  assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+    { storage, localProfileId: input.localProfileId, nowMs })), []);
 }
 
 test('acceptance advances the exact pair and acknowledges one Signal open across SQLite reopen', async t => {
@@ -120,7 +126,9 @@ test('acceptance advances the exact pair and acknowledges one Signal open across
   try {
     await seed(first.storage, data);
     const opened = openPacketFixture(data, encodeFirstContactResolutionPacket(proof));
-    assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage: first.storage, openPacket: opened.openPacket }),
+    const directConsentRoute = { ...input.route };
+    assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, directConsentRoute,
+      storage: first.storage, openPacket: opened.openPacket }),
       { status: 'committed', decision: 'friends' });
     assert.ok(opened.wiped());
     await first.storage.close();
@@ -144,6 +152,15 @@ test('acceptance advances the exact pair and acknowledges one Signal open across
       .readPair(input.localProfileId, input.peerProfileId);
     assert.equal(pair.pair.revision, 2);
     assert.equal(pair.pair.requests[0].status, 'accepted');
+    const readJobs = time => storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+      { storage, localProfileId: input.localProfileId, nowMs: time }));
+    assert.deepEqual(await readJobs(nowMs), [{ peerProfileId: input.peerProfileId, localDeviceId: input.localDeviceId,
+      peerDeviceId: input.peerDeviceId, requestId: input.requestId, requestDigest: proof.requestDigest,
+      acceptanceDigest: createHash('sha256').update(JSON.stringify(proof)).digest('hex'),
+      returnBinding: firstContactReturnBinding(await loadFirstContactReturn({ storage, ...data.locator, nowMs })),
+      pairRevision: 2, friendSinceMs: nowMs,
+      expiresAtMs: input.expiresAtMs, direction: 'outgoing', route: input.route }]);
+    assert.deepEqual(await readJobs(input.expiresAtMs), []);
   } finally {
     await first.storage.close();
     await reopened?.storage.close();
@@ -168,17 +185,36 @@ test('decline does not establish friendship and requires an exact outgoing locat
   }
   await assertUncommitted(data, storage, pairs);
   const opened = openPacketFixture(data, encodeFirstContactResolutionPacket(proof));
-  assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage, openPacket: opened.openPacket }),
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, directConsentRoute: input.route, storage, openPacket: opened.openPacket }),
     { status: 'committed', decision: 'declined' });
   const pair = await pairs.readPair(input.localProfileId, input.peerProfileId);
   assert.equal(pair.pair.requests[0].status, 'declined');
   assert.equal(pair.pair.friendSinceMs, null);
+  assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+    { storage, localProfileId: input.localProfileId, nowMs })), []);
+});
+
+test('accepting a signed reverse resolution does not select the authenticated Relay implicitly', async t => {
+  for (const choose of [() => undefined, route => ({ ...route, generationId: id(18) }),
+    route => ({ ...route, tlsFingerprint: id(19) })]) {
+    const data = setup();
+    const { input, proof } = data;
+    const { storage } = openStore(t, input.localProfileId);
+    await seed(storage, data);
+    const opened = openPacketFixture(data, encodeFirstContactResolutionPacket(proof));
+    assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage, directConsentRoute: choose(input.route),
+      openPacket: opened.openPacket }), { status: 'committed', decision: 'friends' });
+    assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage, directConsentRoute: input.route,
+      openPacket: () => assert.fail('a replay must not stage consent') }), { status: 'duplicate' });
+    assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+      { storage, localProfileId: input.localProfileId, nowMs })), []);
+  }
 });
 
 test('invalid signed responses, revocation and receipt failure roll back the protected pair and ratchet', async t => {
   const data = setup();
   const { input, proof } = data;
-  const { storage, failReceipt } = openStore(t, input.localProfileId);
+  const { storage, failReceipt, failConsent } = openStore(t, input.localProfileId);
   const pairs = await seed(storage, data);
   const canonical = encodeFirstContactResolutionPacket(proof);
   const malformed = [
@@ -189,7 +225,8 @@ test('invalid signed responses, revocation and receipt failure roll back the pro
   ];
   for (const [content, expected] of malformed) {
     const opened = openPacketFixture(data, content);
-    assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage, openPacket: opened.openPacket }), expected);
+    assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, directConsentRoute: input.route,
+      storage, openPacket: opened.openPacket }), expected);
     assert.ok(opened.wiped());
     await assertUncommitted(data, storage, pairs);
   }
@@ -211,7 +248,12 @@ test('invalid signed responses, revocation and receipt failure roll back the pro
   await assert.rejects(commitFirstContactResolutionPacket({ ...input, storage, openPacket: failed.openPacket }), /receipt write failed/);
   await assertUncommitted(data, storage, pairs);
   failReceipt(false);
-  assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage, openPacket: failed.openPacket }),
+  failConsent(true);
+  const consent = { ...input, storage, directConsentRoute: input.route, openPacket: failed.openPacket };
+  await assert.rejects(commitFirstContactResolutionPacket(consent), /Accepted consent write failed/);
+  await assertUncommitted(data, storage, pairs);
+  failConsent(false);
+  assert.deepEqual(await commitFirstContactResolutionPacket(consent),
     { status: 'committed', decision: 'friends' });
 });
 
