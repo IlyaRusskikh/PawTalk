@@ -86,6 +86,17 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         atomic.assert_not_called()
         run.assert_not_called()
 
+    def test_windows_operator_can_provision_without_starting_a_service(self):
+        args = self.arguments('provision', '--relay-id', self.relay_id, '--generation', self.generation)
+        with (patch.object(cli, 'WINDOWS', True), patch.object(cli, 'admin', return_value=True),
+              patch.object(cli, '_require_relay_host_manager') as linux_host, patch.object(cli, 'run') as launch):
+            self.assertEqual(cli.relay_authority_command(self.controller, args), 0)
+            with patch.object(cli, 'admin', return_value=False), self.assertRaisesRegex(ValueError, 'Windows host Manager'):
+                cli.relay_authority_command(self.controller, args)
+            self.controller.provision_relay_authority.assert_called_once_with(self.relay_id, self.generation)
+            linux_host.assert_not_called()
+            launch.assert_not_called()
+
     def test_register_writes_static_unit_and_only_reloads_systemd(self):
         stack, atomic, run = self.host_operations()
         with stack:
@@ -291,7 +302,8 @@ class RelaySupervisorCommandTests(unittest.TestCase):
     def test_actions_deny_non_local_non_linux_unprivileged_and_no_systemd(self):
         options = ('--relay-id', self.relay_id, '--generation', self.generation)
         for platform, admin, controller_root, action, no_systemd in (
-            ('win32', True, '/', 'provision', False),
+            ('win32', False, '/', 'provision', False),
+            *(('win32', True, '/', action, False) for action in ('register', 'start', 'stop', 'restart', 'status', 'supervise')),
             ('darwin', True, '/', 'provision', False),
             ('linux', False, '/', 'provision', False),
             ('linux', True, '/alternate-root', 'provision', False),

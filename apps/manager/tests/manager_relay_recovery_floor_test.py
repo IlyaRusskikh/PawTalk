@@ -6,8 +6,10 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -73,6 +75,84 @@ class RecoveryFloorTests(unittest.TestCase):
             self.check(windows=True)
             with self.assertRaisesRegex(ValueError, 'protocol floor'):
                 self.check()
+
+    def test_windows_provision_uses_qualified_installed_genesis_command_before_writing_floor(self):
+        state = dict(self.state, version='0.16.1')
+        manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))
+        manager.state_file.write_text(json.dumps(state), encoding='utf-8')
+        data = manager.runtime.data(state)
+        data.mkdir(parents=True)
+        data.with_name(data.name + '.owner').write_text(self.project, encoding='ascii')
+        binary = manager.runtime.binary(state)
+        binary.parent.mkdir(parents=True)
+        image = b'synthetic installed executable for launch-boundary test'
+        binary.write_bytes(image)
+        digest = hashlib.sha256(image).hexdigest()
+        marker = binary.with_name('verified.json')
+        marker.write_text(json.dumps({'sha256': self.archive, 'files': {name: digest for name in native.SERVER_FILES}}),
+                          encoding='utf-8')
+        scope = ['c' * 64, 'd' * 64, 'e' * 64]
+        head = {'digest': 'f' * 64, 'revision': 1, 'operation': scope[2]}
+        write_marker = self.control / recovery.RELAY_PROVISIONED_FILE
+
+        def invoke(*args, **options):
+            self.assertEqual(args, ([str(binary), 'serve', 'relay-genesis-plan', *scope],))
+            self.assertEqual(options['cwd'], binary.parent)
+            self.assertEqual(options['stdin'], subprocess.DEVNULL)
+            self.assertEqual(options['env']['PAWTALK_DATA_DIR'], str(data))
+            self.assertFalse(self.floor.exists())
+            self.assertFalse(write_marker.exists())
+            return SimpleNamespace(returncode=0, stdout=json.dumps(head).encode())
+
+        with (patch.object(controller, 'WINDOWS', True), patch.object(controller.sys, 'platform', 'win32'),
+              patch.object(controller, 'admin', return_value=True), patch.object(native, 'admin', return_value=True),
+              patch.object(manager, 'config', return_value={}), patch.object(controller.secrets, 'token_hex', return_value=scope[2]),
+              patch.object(native.subprocess, 'run', side_effect=invoke) as process):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                manager.provision_relay_authority(*scope[:2])
+            with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {self.archive: 2}}):
+                binary.write_bytes(b'changed executable')
+                with self.assertRaisesRegex(ValueError, 'executable changed'):
+                    manager.provision_relay_authority(*scope[:2])
+                process.assert_not_called()
+                binary.write_bytes(image)
+                result = manager.provision_relay_authority(*scope[:2])
+                with self.assertRaisesRegex(ValueError, 'already exists'):
+                    manager.provision_relay_authority(*scope[:2])
+                process.assert_called_once()
+        self.assertEqual(result, {'relayId': scope[0], 'generation': scope[1], 'committed': head,
+                                  'pending': None, 'genesisAvailable': True})
+        self.assertEqual(recovery.read_relay_recovery_floor(self.control)['authority'], result)
+        self.assertEqual(json.loads(manager.state_file.read_text()), state)
+
+    @unittest.skipUnless(sys.platform == 'win32' and os.environ.get('PAWTALK_TEST_RELAY_GENESIS_SERVER_EXE'),
+                         'requires the native Windows Server genesis command')
+    def test_windows_provision_runs_native_server_genesis_without_touching_room(self):
+        state = dict(self.state, version='0.16.1')
+        manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))
+        manager.state_file.write_text(json.dumps(state), encoding='utf-8')
+        data = manager.runtime.data(state)
+        data.mkdir(parents=True)
+        data.with_name(data.name + '.owner').write_text(self.project, encoding='ascii')
+        binary = manager.runtime.binary(state)
+        binary.parent.mkdir(parents=True)
+        shutil.copyfile(Path(os.environ['PAWTALK_TEST_RELAY_GENESIS_SERVER_EXE']), binary)
+        with binary.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        binary.with_name('verified.json').write_text(json.dumps({
+            'sha256': self.archive, 'files': {name: digest for name in native.SERVER_FILES},
+        }), encoding='utf-8')
+        relay_id, generation, operation = 'c' * 64, 'd' * 64, 'e' * 64
+        with (patch.object(controller, 'admin', return_value=True), patch.object(native, 'admin', return_value=True),
+              patch.object(manager, 'config', return_value={}), patch.object(controller.secrets, 'token_hex', return_value=operation),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {self.archive: 2}})):
+            result = manager.provision_relay_authority(relay_id, generation)
+        self.assertEqual((result['relayId'], result['generation']), (relay_id, generation))
+        self.assertEqual(result['committed']['revision'], 1)
+        self.assertEqual(result['committed']['operation'], operation)
+        self.assertRegex(result['committed']['digest'], r'^[a-f0-9]{64}$')
+        self.assertEqual(recovery.read_relay_recovery_floor(self.control)['authority'], result)
+        self.assertEqual(list(data.iterdir()), [])
 
     def test_invalid_or_unsafe_host_record_is_denied(self):
         invalid = (

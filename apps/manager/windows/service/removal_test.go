@@ -166,3 +166,9 @@ func TestWindowsBootstrapRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayAuthorityUsesShippedWindowsController(t *testing.T) {
+	if !bootstrapCommand([]string{"--lang", "en", "relay-authority", "provision"}) {
+		t.Fatal("Windows Relay authority commands must use the installed Manager")
+	}
+}

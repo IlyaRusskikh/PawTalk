@@ -971,13 +971,13 @@ class Controller:
     def provision_relay_authority(self, relay_id, generation):
         """Record the initial head derived by the current verified Server, without activating it."""
         self.relay_recovery._require_admin()
-        if (sys.platform != 'linux' or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}')
+        if (sys.platform not in ('linux', 'win32') or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}')
                 or not _relay_observation_matches(generation, r'[a-f0-9]{64}')):
-            raise ValueError('Invalid managed Linux Relay identity or generation')
+            raise ValueError('Invalid managed Relay identity or generation')
         with lock(self.relay_recovery.lock_file, timeout=5):
             installed = self.relay_recovery._unused_installation_locked()
             qualification = {'schema': 1, 'project': installed['project'], 'minimumProtocol': 2}
-            require_relay_recovery_artifact(qualification, installed, windows=False)
+            require_relay_recovery_artifact(qualification, installed, windows=WINDOWS)
             operation = secrets.token_hex(32)
             # This read-only exec only derives the Server head and never calls the host authority.
             wire = self.runtime.relay_genesis_plan(installed, self.config(), relay_id, generation, operation)

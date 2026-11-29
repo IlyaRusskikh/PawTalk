@@ -1239,6 +1239,11 @@ def _relay_authority_status(controller):
 
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
+    if WINDOWS and args.action == 'provision':
+        if not admin():
+            raise ValueError('Relay provisioning requires the local Windows host Manager')
+        controller.provision_relay_authority(args.relay_id, args.generation)
+        return 0
     _require_relay_host_manager(controller)
     if args.action == 'provision':
         controller.provision_relay_authority(args.relay_id, args.generation)

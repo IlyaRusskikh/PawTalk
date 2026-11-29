@@ -46,9 +46,18 @@ func TestRelayAddressedFriendCleanupNodeClientHTTPS(t *testing.T) {
 
 func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal string) {
 	t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("Node is not installed; run Relay mailbox HTTPS verification on the Client verification host")
+	testRelayMailboxClientHTTPS(t, friendRequest, failFinal, "")
+}
+
+func testRelayMailboxClientHTTPS(t *testing.T, friendRequest bool, failFinal, electron string) {
+	t.Helper()
+	var node string
+	if electron == "" {
+		var err error
+		node, err = exec.LookPath("node")
+		if err != nil {
+			t.Skip("Node is not installed; run Relay mailbox HTTPS verification on the Client verification host")
+		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -102,7 +111,14 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 		if friendRequest {
 			return nil
 		}
-		return storeRelayDirectRoute(ctx, tx, scope, now, 0, route)
+		if err := storeRelayDirectRoute(ctx, tx, scope, now, 0, route); err != nil || electron == "" {
+			return err
+		}
+		reverse := route
+		reverse.SenderID, reverse.RecipientID = route.RecipientID, route.SenderID
+		reverse.SenderDeviceID, reverse.RecipientDeviceID = route.RecipientDeviceID, route.SenderDeviceID
+		reverse.SenderGrantID, reverse.RecipientGrantID = route.RecipientGrantID, route.SenderGrantID
+		return storeRelayDirectRoute(ctx, tx, scope, now, 0, reverse)
 	}
 	head, err := authority.plan(ctx, genesis, strings.Repeat("b", 64), mutation)
 	if err != nil {
@@ -112,6 +128,9 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 		t.Fatal(err)
 	}
 	senderScopes, recipientScopes := relayDirectSend, relayDirectReceive
+	if electron != "" {
+		senderScopes, recipientScopes = relayDirectSend|relayDirectReceive, relayDirectSend|relayDirectReceive
+	}
 	if friendRequest {
 		senderScopes, recipientScopes = relayRequestSubmit|relayRequestReceive, relayRequestReceive
 	}
@@ -131,7 +150,7 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 		return window, nil
 	})
 	fixture.limits.ChallengeTTL = 10 * time.Second
-	if friendRequest && failFinal == "" {
+	if electron != "" || (friendRequest && failFinal == "") {
 		// This fixture also opens direct sessions after the request clients exit.
 		fixture.limits.MaxActive = 16
 	}
@@ -191,6 +210,12 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 		limits:    relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		authorize: authorizeStoredRelayDirectRoute,
 	}
+	var nativeBroker *relaySignalElectronTestBroker
+	if electron != "" {
+		nativeBroker = &relaySignalElectronTestBroker{slots: make(map[string]*relayFriendRequestTestBroker)}
+		mailbox.broker = nativeBroker
+		mailbox.limits = relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 8}
+	}
 	if friendRequest {
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 		mailbox.friendRequests = &relayFriendRequestPolicy{
@@ -239,6 +264,16 @@ func testRelayMailboxNodeClientHTTPS(t *testing.T, friendRequest bool, failFinal
 	}
 	const envelopeID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	expires := time.Now().Add(45 * time.Second).Truncate(time.Millisecond)
+	if electron != "" {
+		runRelaySignalElectronNativeHTTPS(t, ctx, electron, nativeBroker, map[string]any{
+			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
+			"sender": device(senderRoster, sender.device, senderScopes), "recipient": device(recipientRoster, recipient.device, recipientScopes),
+			"sibling": device(recipientRoster, sibling, recipientScopes), "envelopeId": envelopeID, "expiresAtMs": expires.UnixMilli(),
+			"senderRoot":    b64.EncodeToString(sender.root.Public().(ed25519.PublicKey)),
+			"recipientRoot": b64.EncodeToString(recipient.root.Public().(ed25519.PublicKey)),
+		})
+		return
+	}
 	ciphertext := []byte("synthetic opaque mailbox packet\x00\xff")
 	var foreignDevice *relayMailboxHTTPClientDevice
 	if friendRequest {
