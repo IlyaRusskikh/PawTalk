@@ -6,6 +6,7 @@ const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
+const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 
 const previewHistoryLimit = 8;
 
@@ -80,12 +81,16 @@ function sequenceSuffix(sequence) {
   return String(sequence).padStart(16, '0');
 }
 
-function historyText(content) {
-  const text = JSON.parse(content.toString('utf8'));
-  if (typeof text !== 'string' || text.length === 0 || !Buffer.from(JSON.stringify(text)).equals(content)) {
+function historyBody(content) {
+  const value = JSON.parse(content.toString('utf8'));
+  if (typeof value === 'string' && value.length > 0 && Buffer.from(JSON.stringify(value)).equals(content)) {
+    return { text: value };
+  }
+  const attachment = projectHistoryAttachment(value?.attachment);
+  if (!Buffer.from(JSON.stringify({ attachment })).equals(content)) {
     throw new Error('Invalid DM history text');
   }
-  return text;
+  return { text: attachment.name, attachment };
 }
 
 function historyCursor(cursor) {
@@ -164,15 +169,15 @@ function openTransaction(connection, profileId) {
     }
   }
 
-  async function replyTargetText(timeline, owner, peerId, { direction, messageId }) {
+  async function replyTargetBody(timeline, owner, peerId, { direction, messageId }) {
     if (direction === 'outgoing') {
       const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
       if (raw === null || await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return null;
-      return readOutgoingHistoryRecord(raw, owner, peerId).text;
+      return { text: readOutgoingHistoryRecord(raw, owner, peerId).text };
     }
     const raw = await read(timeline.incoming.legacy + messageId, maxTextBytes);
     if (raw === null || await read(timeline.incoming.deleted + messageId, 32, 32) !== null) return null;
-    return historyText(raw);
+    return historyBody(raw);
   }
 
   async function projectReply(timeline, owner, peerId, item) {
@@ -182,9 +187,10 @@ function openTransaction(connection, profileId) {
     const raw = await read(replyKey(scope, item.messageId), 33, 33);
     if (raw === null) return item;
     const reference = decodeStoredReplyReference(raw, item.messageId, outgoing);
-    const text = await replyTargetText(timeline ?? timelineKeys(owner, peerId), owner, peerId, reference);
-    const replyTo = text === null ? { ...reference, status: 'unavailable' }
-      : { ...reference, status: 'available', preview: Array.from(text.slice(0, 480)).slice(0, 240).join('') };
+    const body = await replyTargetBody(timeline ?? timelineKeys(owner, peerId), owner, peerId, reference);
+    const replyTo = body === null ? { ...reference, status: 'unavailable' }
+      : { ...reference, status: 'available', preview: Array.from(body.text.slice(0, 480)).slice(0, 240).join(''),
+        ...(body.attachment && { attachment: true }) };
     return { ...item, replyTo };
   }
 
@@ -206,6 +212,33 @@ function openTransaction(connection, profileId) {
     await connection.put(timeline.index + sequenceSuffix(sequence), index, true);
     await connection.put(timeline.head, order, false);
     await connection.put(timeline.inboxHead, nextInboxHead, false);
+  }
+
+  async function insertIncomingBody(address, messageId, content) {
+    await connection.put(logicalMessageKey(address, messageId), content, true);
+    if (!hasInboxHistory) return;
+    const history = inboxKeys(address);
+    const head = await read(history.head, 8, 8);
+    const previous = head === null ? 0 : sequenceNumber(head.readBigUInt64BE());
+    const newest = await list(history.recent, '', 1, true);
+    if (newest.length && sequenceNumber(newest[0][0]) > previous) throw new Error('Invalid DM history head');
+    const sequence = sequenceNumber(previous + 1);
+    if (hasTimeline) {
+      const timeline = timelineKeys(address.recipientProfileId, address.senderProfileId);
+      await appendTimeline(timeline, 0, messageId, previous);
+    }
+    const order = Buffer.alloc(8);
+    order.writeBigUInt64BE(BigInt(sequence));
+    await connection.put(history.recent + sequenceSuffix(sequence), Buffer.from(messageId, 'hex'), true);
+    await connection.put(history.order + messageId, order, true);
+    await connection.put(history.head, order, false);
+    await advanceActivity(history);
+    const receivedAtMs = Date.now();
+    if (Number.isSafeInteger(receivedAtMs) && receivedAtMs > 0 && receivedAtMs <= maxDateMs) {
+      const timestamp = Buffer.alloc(8);
+      timestamp.writeBigUInt64BE(BigInt(receivedAtMs));
+      await connection.put(history.receivedAt + messageId, timestamp, true);
+    }
   }
 
   async function readTimelineInboxHead(timeline, expected) {
@@ -256,7 +289,7 @@ function openTransaction(connection, profileId) {
       if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
       const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
       if (content === null) throw new Error('Missing incoming DM timeline reference');
-      const item = await projectBookmark(timeline.incoming, messageId, { messageId, text: historyText(content), sequence });
+      const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...historyBody(content), sequence });
       if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
       items.push(await projectReply(timeline, owner, peerId, item));
     }
@@ -394,6 +427,7 @@ function openTransaction(connection, profileId) {
       if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
     }
     await connection.put(deletedKey, contentDigest(content), true);
+    if (historyBody(content).attachment) await connection.remove('file-source.' + history.legacy + messageId);
     await connection.remove(history.legacy + messageId);
     await connection.remove(history.receivedAt + messageId);
     await connection.remove(history.bookmark + messageId);
@@ -431,12 +465,16 @@ function openTransaction(connection, profileId) {
       const bytes = Buffer.from(blob(record, maxStateBytes));
       return run(async () => {
         if (await connection.get('in.' + key) !== null || await connection.get('out.' + reverse) !== null ||
-            await connection.get(logical) !== null || await connection.get(inboxKeys(address).deleted + messageId) !== null) {
+            await connection.get(inboxKeys(address).deleted + messageId) !== null) {
           throw new Error('Conflicting incoming DM file');
         }
         const prior = await read('file.' + logical, 32, 32);
-        if (prior === null) await connection.put('file.' + logical, manifest, true);
-        else if (!prior.equals(manifest)) throw new Error('Conflicting incoming DM file manifest');
+        if (prior === null) {
+          if (await connection.get(logical) !== null) throw new Error('Conflicting incoming DM file');
+          await connection.put('file.' + logical, manifest, true);
+        } else if (!prior.equals(manifest)) {
+          throw new Error('Conflicting incoming DM file manifest');
+        }
         await connection.put('in-file.' + key, bytes, true);
       }, () => bytes.fill(0));
     },
@@ -454,6 +492,51 @@ function openTransaction(connection, profileId) {
           current?.fill(0);
         }
       }, () => { previous.fill(0); bytes.fill(0); });
+    },
+    isIncomingFileDeleted(address, messageId) {
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const key = inboxKeys(address).deleted + identifier(messageId);
+      return run(async () => (await read(key, 32, 32)) !== null);
+    },
+    publishIncomingFileHistory(address, { messageId, metadata, manifestDigest }) {
+      if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      const logical = logicalMessageKey(address, messageId);
+      const physical = addressKey(address);
+      const manifest = Buffer.from(identifier(manifestDigest), 'hex');
+      const content = Buffer.from(JSON.stringify({ attachment: projectHistoryAttachment(metadata) }));
+      return run(async () => {
+        if (!(await read('file.' + logical, 32, 32))?.equals(manifest) || !await hasIncomingFile(physical) ||
+            await read(inboxKeys(address).deleted + messageId, 32, 32) !== null) throw new Error('Incoming DM file unavailable');
+        const previous = await read(logical, maxTextBytes);
+        if (previous !== null) {
+          if (!previous.equals(content) || await read('file-source.' + logical, 324, 324) === null) {
+            throw new Error('Conflicting incoming DM file history');
+          }
+          return;
+        }
+        await insertIncomingBody(address, messageId, content);
+        await connection.put('file-source.' + logical, Buffer.from(physical, 'ascii'), true);
+      });
+    },
+    readIncomingFileLocator({ profileId: owner, peerId, messageId }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = history.legacy + identifier(messageId);
+      return run(async () => {
+        const content = await read(logical, maxTextBytes);
+        if (content === null || await read(history.deleted + messageId, 32, 32) !== null) return null;
+        const { attachment } = historyBody(content);
+        if (!attachment) return null;
+        const stored = await read('file-source.' + logical, 324, 324);
+        if (!stored) throw new Error('Missing DM attachment locator');
+        const [senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId] = stored.toString('ascii').split('.');
+        const address = { senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId };
+        if (senderProfileId !== peerId || recipientProfileId !== owner || !stored.equals(Buffer.from(addressKey(address), 'ascii'))) {
+          throw new Error('Invalid DM attachment locator');
+        }
+        const manifestDigest = await read('file.' + logical, 32, 32);
+        if (!manifestDigest) throw new Error('Missing DM attachment digest');
+        return { address, metadata: attachment, manifestDigest: manifestDigest.toString('hex') };
+      });
     },
     getIncoming(address) {
       const key = 'in.' + addressKey(address);
@@ -499,30 +582,7 @@ function openTransaction(connection, profileId) {
         } else if (existing !== null) {
           if (!existing.equals(content)) throw new Error('Conflicting DM logical message');
         } else {
-          await connection.put(logical, content, true);
-          if (hasInboxHistory) {
-            const head = await read(history.head, 8, 8);
-            const previous = head === null ? 0 : sequenceNumber(head.readBigUInt64BE());
-            const newest = await list(history.recent, '', 1, true);
-            if (newest.length && sequenceNumber(newest[0][0]) > previous) throw new Error('Invalid DM history head');
-            const sequence = sequenceNumber(previous + 1);
-            if (hasTimeline) {
-              const timeline = timelineKeys(address.recipientProfileId, address.senderProfileId);
-              await appendTimeline(timeline, 0, messageId, previous);
-            }
-            const order = Buffer.alloc(8);
-            order.writeBigUInt64BE(BigInt(sequence));
-            await connection.put(history.recent + sequenceSuffix(sequence), Buffer.from(messageId, 'hex'), true);
-            await connection.put(history.order + messageId, order, true);
-            await connection.put(history.head, order, false);
-            await advanceActivity(history);
-            const receivedAtMs = Date.now();
-            if (Number.isSafeInteger(receivedAtMs) && receivedAtMs > 0 && receivedAtMs <= maxDateMs) {
-              const timestamp = Buffer.alloc(8);
-              timestamp.writeBigUInt64BE(BigInt(receivedAtMs));
-              await connection.put(history.receivedAt + messageId, timestamp, true);
-            }
-          }
+          await insertIncomingBody(address, messageId, content);
         }
         await connection.put(key, record, true);
       });
@@ -701,7 +761,7 @@ function openTransaction(connection, profileId) {
       const timeline = timelineKeys(owner, peerId);
       identifier(messageId);
       const reference = decodeStoredReplyReference(encodeStoredReplyReference(replyTo, messageId), messageId, true);
-      return run(async () => await replyTargetText(timeline, owner, peerId, reference) !== null);
+      return run(async () => await replyTargetBody(timeline, owner, peerId, reference) !== null);
     },
     saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo }) {
       const owner = address.senderProfileId;
@@ -757,7 +817,7 @@ function openTransaction(connection, profileId) {
             if (await read(history.deleted + messageId, 32, 32)) continue;
             const content = await read(logicalMessageKey(scope, messageId), maxTextBytes);
             if (content === null) throw new Error('Invalid DM history reference');
-            const item = { messageId, text: historyText(content), sequence };
+            const item = { messageId, ...historyBody(content), sequence };
             if (includeReceivedAt) await readHistoryReceivedAt(history, messageId, item);
             items.push(await projectReply(null, owner, peerId, await projectBookmark(history, messageId, item)));
           }
@@ -773,7 +833,7 @@ function openTransaction(connection, profileId) {
           if (await read(history.deleted + messageId, 32, 32)) continue;
           const order = await read(history.order + messageId, 8, 8);
           if (order === null) {
-            const item = await projectBookmark(history, messageId, { messageId, text: historyText(content), sequence: null });
+            const item = await projectBookmark(history, messageId, { messageId, ...historyBody(content), sequence: null });
             items.push(await projectReply(null, owner, peerId, item));
           } else {
             const sequence = sequenceNumber(order.readBigUInt64BE());
@@ -829,7 +889,7 @@ function openTransaction(connection, profileId) {
             const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
             if (indexed?.toString('hex') !== messageId) throw new Error('Invalid DM history reference');
           }
-          items.push({ messageId, text: historyText(content), sequence: order || null, bookmarked: true });
+          items.push({ messageId, ...historyBody(content), sequence: order || null, bookmarked: true });
         }
         return { items, nextCursor: rows.length > limit ? rows[limit - 1][0] : null };
       });

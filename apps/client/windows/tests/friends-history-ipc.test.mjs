@@ -30,6 +30,7 @@ const relationshipGetChannel = 'friends-relationship-get';
 const relationshipChangeChannel = 'friends-relationship-change';
 const initializeChannel = 'friends-storage-initialize';
 const copyTextChannel = 'friends-message-text-copy';
+const saveAttachmentChannel = 'friends-attachment-save';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
 const page = Object.freeze({
@@ -39,7 +40,8 @@ const page = Object.freeze({
 });
 
 function fixture(read = async () => page, mayReply = () => true,
-  sendResult = { status: 'queued', messageId: 'b'.repeat(64), sendToken: 'd'.repeat(32) }) {
+  sendResult = { status: 'queued', messageId: 'b'.repeat(64), sendToken: 'd'.repeat(32) },
+  attachment = {}) {
   const handlers = new Map();
   const reads = [];
   const searches = [];
@@ -70,8 +72,10 @@ function fixture(read = async () => page, mayReply = () => true,
       if (!sender.allowed) throw denied;
     },
     clipboard: { writeText: text => clipboardWrites.push(text) },
+    captureAttachmentDocument: attachment.capture,
     history: {
       guardReply: () => mayReply,
+      saveAttachment: attachment.save,
       async initialize(...args) {
         starts.push(args);
         return { status: 'initialized' };
@@ -182,12 +186,13 @@ function fixture(read = async () => page, mayReply = () => true,
     notificationGetChannel, notificationSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, deliveryChannel, updatesChannel, contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, copyTextChannel]);
+    initializeChannel, copyTextChannel, saveAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
     aliasRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships, clipboardWrites,
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
+    saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
     clear: (...args) => Promise.resolve().then(() => handlers.get(clearChannel)(event, ...args)),
@@ -231,6 +236,41 @@ test('Friends message copy authorizes the sender, bounds UTF-8 and rechecks fore
   event.allowed = false;
   assert.throws(() => copyText('synthetic unauthorized clipboard text'), denied);
   assert.deepEqual(clipboardWrites, [text]);
+});
+
+test('attachment Save As IPC accepts only target IDs from the authorized document and returns status only', async () => {
+  const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64) };
+  const requests = [];
+  const notifications = [];
+  let validDocument = true;
+  const setup = fixture(undefined, undefined, undefined, {
+    capture(sender) {
+      assert.equal(sender, setup.event);
+      if (!validDocument) throw new Error('Locked session');
+      return {
+        confirm: () => validDocument,
+        notify: status => notifications.push(status),
+      };
+    },
+    async save(input, requireDocument) {
+      assert.equal(requireDocument(), true);
+      requests.push(input);
+      if (requests.length === 2) validDocument = false;
+      return { status: 'saved', path: 'internal destination', manifest: 'private data' };
+    },
+  });
+  for (const args of [[], [null], [target, 'argument'], [{ ...target, path: 'renderer change' }],
+    [{ ...target, messageId: 'unverified' }], [Object.create(target)]]) {
+    assert.deepEqual(await setup.saveAttachment(...args), { status: 'unavailable' });
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await setup.saveAttachment(target), { status: 'saved' });
+  assert.deepEqual(await setup.saveAttachment(target), { status: 'locked' });
+  assert.deepEqual(await setup.saveAttachment(target), { status: 'locked' });
+  assert.deepEqual(requests, [target, target]);
+  assert.deepEqual(notifications, ['saved'], 'notification receives only the generic status in the live document');
+  setup.event.allowed = false;
+  await assert.rejects(setup.saveAttachment(target), setup.denied);
 });
 
 test('blocked directory and relationship IPC authorize one argument and fence replies after revocation', async () => {

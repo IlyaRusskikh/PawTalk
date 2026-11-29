@@ -285,7 +285,8 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         await publish(target, result.receipt);
       }
       if (result.kind === 'attachment') {
-        const { receipt } = await attachment.finish(packetDigest);
+        const { receipt, duplicate } = await attachment.finish(packetDigest);
+        if (!duplicate) onTextCommitted?.();
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard);
         await publish(target, receipt);
       }

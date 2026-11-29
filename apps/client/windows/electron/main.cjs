@@ -21,6 +21,7 @@ const { CredentialStore } = require('./credentials.cjs');
 const { FriendsIdentity } = require('./friends-identity.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
+const { saveReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
@@ -95,7 +96,8 @@ function authorized(event) {
 }
 
 function configureFriendsHistory(identity, documentUrl, messaging) {
-  const keyProvider = new DMStorageKeyProvider({ root: path.join(app.getPath('userData'), 'messenger'), safeStorage });
+  const messengerRoot = path.join(app.getPath('userData'), 'messenger');
+  const keyProvider = new DMStorageKeyProvider({ root: messengerRoot, safeStorage });
   const nativePath = app.isPackaged
     ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
     : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
@@ -157,6 +159,21 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     mayRead,
     onBadgeChanged: badges.refresh,
     messaging,
+    attachmentFiles: {
+      directory: profileId => path.join(messengerRoot, profileId, 'media'),
+      async pick(originalName) {
+        const name = originalName.replace(/[<>:"/\\|?*\x00-\x1f\x7f\p{Bidi_Control}]/gu, '_').replace(/[. ]+$/, '').trimStart();
+        const reserved = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)(?:[. ]|$)/iu;
+        const result = await dialog.showSaveDialog(win, { title: t('Сохранить файл'),
+          defaultPath: name && !reserved.test(name) ? name : 'attachment' });
+        if (result.canceled) return null;
+        if (typeof result.filePath !== 'string' || !path.isAbsolute(result.filePath)) throw new Error('Invalid Friends save destination');
+        // Let the parent receive its native focus event after the dialog closes.
+        await new Promise(resolve => setImmediate(resolve));
+        return result.filePath;
+      },
+      save: saveReceivedFriendsFile,
+    },
   });
   function revokeHistory() {
     foregroundRevision++;
@@ -190,7 +207,29 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
-  registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard });
+  registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
+    captureAttachmentDocument(event) {
+      // System access tracks lock/suspend and document replacement, while
+      // ordinary modal blur retires only the history foreground lease.
+      const verifyAccess = access.capture();
+      const originalForeground = foregroundRevision;
+      const confirm = () => {
+        try {
+          authorized(event);
+          verifyAccess();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      return { confirm, notify(status) {
+        if (foregroundRevision === originalForeground || !confirm() || !mayRead()) return;
+        const saved = status === 'saved';
+        void dialog.showMessageBox(win, { type: saved ? 'info' : 'error',
+          message: saved ? t('Файл сохранён.') : t('Не удалось сохранить файл.') }).catch(() => {});
+      } };
+    },
+  });
   return history;
 }
 

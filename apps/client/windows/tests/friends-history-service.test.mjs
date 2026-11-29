@@ -946,12 +946,12 @@ test('archive list resumes a bounded scan and includes outgoing-only peers witho
 
 test('confirmed history returns the scoped reply preview and omits storage-only fields', async t => {
   const original = id('8');
-  const reply = { messageId: original, direction: 'outgoing', status: 'available', preview: 'Verified quote' };
+  const reply = { messageId: original, direction: 'outgoing', status: 'available', preview: 'Verified quote', attachment: true };
   const incoming = { messageId: id('9'), text: 'Reply text', sequence: null };
   const missing = { ...incoming, messageId: id('7') };
   const readConversationTimeline = t.mock.fn(async () => ({ items: [
     { ...incoming, replyTo: { ...reply, privateKey: 'storage only' } },
-    { ...missing, replyTo: { ...reply, status: 'unavailable', preview: 'Deleted original' } },
+    { ...missing, replyTo: { ...reply, status: 'unavailable', preview: 'Deleted original', attachment: undefined } },
   ], nextCursor: null }));
   const setup = conversationFixture(t, undefined, undefined, { readConversationTimeline });
   const peer = setup.peer();
@@ -963,6 +963,148 @@ test('confirmed history returns the scoped reply preview and omits storage-only 
     { ...missing, replyTo: { messageId: original, direction: 'outgoing', status: 'unavailable' } },
   ]);
   assert.equal(readConversationTimeline.mock.callCount(), 1);
+});
+
+test('attachment history only projects bounded display metadata and the literal filename', async t => {
+  const setup = fixture(t);
+  const attachment = { name: '**literal**.bin', bytes: 0, mediaType: 'application/octet-stream', kind: 'file' };
+  const row = { ...item, text: attachment.name };
+  setup.store.readIncomingHistory = async () => ({ nextCursor: null, items: [{
+    ...row, attachment: { ...attachment, key: 'storage-only', path: 'sealed source path', locator: 'internal locator' },
+  }] });
+  assert.deepEqual(await setup.service.read({ peerId, cursor: null }),
+    { status: 'ready', nextCursor: null, items: [{ ...row, attachment }] });
+  setup.store.readIncomingHistory = async () => ({ nextCursor: null, items: [{ ...row, text: 'incorrect text', attachment }] });
+  assert.deepEqual(await setup.service.read({ peerId, cursor: null }), { status: 'unavailable' });
+  await setup.service.close();
+});
+
+function attachmentExportFixture(t, { pick, prepare, exportFile } = {}) {
+  let shown = true;
+  let documentCurrent = true;
+  let currentProfile = profileId;
+  let writers = 0;
+  let record = { address: { senderProfileId: peerId, recipientProfileId: profileId },
+    manifest: { file: { originalName: '**literal**.bin' }, key: 'synthetic manifest key' } };
+  const stores = [];
+  let actions;
+  const reads = [];
+  const save = t.mock.fn(async options => {
+    assert.equal(writers, 0, 'bulk file verification must remain outside the protected writer');
+    await prepare?.(actions);
+    if (exportFile) return exportFile(options, actions);
+    return options.withCurrent(async () => {
+      assert.equal(writers, 1);
+      assert.equal(options.requireCurrent(), true);
+      assert.equal(options.signal.aborted, false);
+      return true;
+    });
+  });
+  const picker = t.mock.fn(async name => {
+    assert.equal(name, record.manifest.file.originalName);
+    assert.equal(writers, 0, 'the native chooser must not hold a writer');
+    return pick ? pick(actions) : 'explicit user destination';
+  });
+  const service = createFriendsHistoryService({
+    readIdentity: async () => ({ profileId: currentProfile }),
+    openStore: async scope => {
+      const store = {
+        scope, closed: false,
+        async transaction(work) {
+          assert.equal(store.closed, false);
+          writers++;
+          try { return await work({ store }); } finally { writers--; }
+        },
+        async close() {
+          assert.equal(writers, 0, 'the fixture closes an idle writer');
+          store.closed = true;
+        },
+      };
+      stores.push(store);
+      return store;
+    },
+    mayRead: () => shown,
+    attachmentFiles: {
+      directory: scope => 'profile media directory: ' + scope,
+      read: async (tx, scope) => {
+        assert.equal(writers, 1);
+        assert.equal(tx.store.scope, scope.profileId);
+        reads.push(scope);
+        return scope.profileId === profileId && scope.peerId === peerId && scope.messageId === messageId ? record : null;
+      },
+      pick: picker, save,
+    },
+  });
+  actions = {
+    blur: async () => { shown = false; await service.invalidate(); },
+    focus: () => { shown = true; },
+    rotateDocument: () => { documentCurrent = false; },
+    rotateProfile: () => { currentProfile = otherProfileId; },
+    changeFile: () => { record = { ...record, manifest: { ...record.manifest, key: 'different manifest key' } }; },
+    deleteFile: () => { record = null; },
+  };
+  t.after(() => service.close());
+  return { save, picker, stores, reads,
+    saveAttachment: (input = { peerId, messageId }) => service.saveAttachment(input, () => documentCurrent) };
+}
+
+test('native Save As tolerates only modal foreground turnover and opens a fresh profile lease', async t => {
+  const setup = attachmentExportFixture(t, {
+    async pick(actions) {
+      await actions.blur();
+      actions.focus();
+      return 'explicit user destination';
+    },
+  });
+  assert.deepEqual(await setup.saveAttachment(), { status: 'saved' });
+  assert.equal(setup.picker.mock.callCount(), 1);
+  assert.deepEqual(setup.stores.map(store => [store.scope, store.closed]), [[profileId, true], [profileId, false]]);
+  assert.deepEqual(setup.reads, Array.from({ length: 3 }, () => ({ profileId, peerId, messageId })));
+  const [handoff] = setup.save.mock.calls[0].arguments;
+  assert.equal(handoff.destination, 'explicit user destination');
+  assert.equal(handoff.directory, 'profile media directory: ' + profileId);
+});
+
+test('attachment export fails closed on invalid input, cancel, profile or record turnover', async t => {
+  const unrelated = attachmentExportFixture(t);
+  assert.deepEqual(await unrelated.saveAttachment({ peerId: otherPeerId, messageId }), { status: 'none' });
+  assert.deepEqual(await unrelated.saveAttachment({ peerId, messageId, destination: 'renderer path' }), { status: 'unavailable' });
+  assert.equal(unrelated.picker.mock.callCount(), 0);
+  for (const [status, transition] of [
+    ['cancelled', () => null],
+    ['none', actions => { actions.deleteFile(); }],
+    ['locked', actions => { actions.rotateProfile(); }],
+    ['locked', actions => { actions.rotateDocument(); }],
+  ]) {
+    const setup = attachmentExportFixture(t, {
+      async pick(actions) {
+        await actions.blur();
+        const result = transition(actions);
+        actions.focus();
+        return result === null ? null : 'chosen destination';
+      },
+    });
+    assert.deepEqual(await setup.saveAttachment(), { status });
+    assert.equal(setup.save.mock.callCount(), 0);
+    assert.ok(setup.stores.every(store => store.scope === profileId));
+  }
+});
+
+test('attachment output rechecks exact stored manifest and foreground inside the writer', async t => {
+  let writes = 0;
+  for (const [status, transition] of [
+    ['none', actions => actions.changeFile()],
+    ['none', actions => actions.deleteFile()],
+    ['locked', async actions => { await actions.blur(); actions.focus(); }],
+    ['locked', actions => actions.rotateDocument()],
+    ['locked', actions => actions.rotateProfile()],
+  ]) {
+    const setup = attachmentExportFixture(t, { prepare: transition, exportFile: options =>
+      options.withCurrent(async () => { writes++; return true; }) });
+    assert.deepEqual(await setup.saveAttachment(), { status });
+    assert.equal(setup.save.mock.callCount(), 1, 'only the final writer handoff blocks this race');
+  }
+  assert.equal(writes, 0);
 });
 
 test('delivery status reads are bounded and scoped without rotating the conversation credentials', async t => {

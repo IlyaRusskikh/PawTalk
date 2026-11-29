@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,7 @@ import store from '../electron/friends-received-file-store.cjs';
 
 const { sealFriendsFile } = crypto;
 const { buildFriendsFileManifest, friendsFileAAD } = manifests;
-const { persistReceivedFriendsFile } = store;
+const { persistReceivedFriendsFile, saveReceivedFriendsFile } = store;
 const id = char => char.repeat(64);
 const address = Object.freeze({ senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
   recipientDeviceId: id('d'), envelopeId: id('e') });
@@ -60,7 +61,11 @@ async function fixture(t) {
     },
     ...changes,
   });
-  return { directory, manifest, blob, persist, seal };
+  function save(name, changes = {}) {
+    return saveReceivedFriendsFile({ directory, address, manifest, destination: path.join(root, name),
+      requireCurrent: () => true, withCurrent: work => work(), ...changes });
+  }
+  return { root, directory, manifest, blob, persist, seal, save };
 }
 
 test('publish authenticated ciphertext exclusively and reuse it across physical retries', async t => {
@@ -147,4 +152,48 @@ test('a concurrent publication cannot overwrite a different settled ciphertext',
   await assert.rejects(f.persist({ manifest: other.manifest,
     download() { assert.fail('a conflicting existing file should fail before downloading'); } }),
   { code: 'FRIENDS_FILE_INTEGRITY' });
+});
+
+test('explicit export waits for the final scope check and never overwrites an existing destination', async t => {
+  const f = await fixture(t);
+  await f.persist();
+  const destination = path.join(f.root, 'user-output.txt');
+  let entered = 0;
+  assert.equal(await f.save('user-output.txt', {
+    async withCurrent(write) {
+      entered++;
+      assert.equal(existsSync(destination), false);
+      await write();
+    },
+  }), true);
+  assert.equal(entered, 1);
+  assert.deepEqual(await fs.readFile(destination), plaintext);
+  await assert.rejects(f.save('user-output.txt'), { code: 'EEXIST' });
+  assert.deepEqual(await fs.readFile(destination), plaintext);
+});
+
+test('export drops corrupt bytes and loses its destination on denied or revoked scope', async t => {
+  const f = await fixture(t);
+  await f.persist();
+  const destination = path.join(f.root, 'unavailable-output.txt');
+  await assert.rejects(f.save('unavailable-output.txt', { withCurrent: () => null }),
+    { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+  await assert.rejects(f.save('unavailable-output.txt', { requireCurrent: () => !existsSync(destination) }),
+    { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+  assert.equal(existsSync(destination), false, 'an exclusive open cancelled before writing should be cleaned up');
+
+  const controller = new AbortController();
+  await assert.rejects(f.save('unavailable-output.txt', {
+    signal: controller.signal, withCurrent(write) { controller.abort(); return write(); },
+  }), { name: 'AbortError' });
+  assert.equal(existsSync(destination), false);
+
+  const [name] = await fs.readdir(f.directory);
+  const corrupt = Buffer.from(f.blob);
+  corrupt[0] ^= 1;
+  await fs.writeFile(path.join(f.directory, name), corrupt);
+  await assert.rejects(f.save('unavailable-output.txt', {
+    withCurrent() { assert.fail('corrupt ciphertext must fail before destination handoff'); },
+  }), { code: 'FRIENDS_FILE_INTEGRITY' });
+  assert.equal(existsSync(destination), false);
 });

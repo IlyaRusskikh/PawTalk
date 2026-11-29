@@ -1228,6 +1228,8 @@
   "Остановить запись": "Stop recording",
   "Удалить запись": "Discard recording",
   "Сохранить файл": "Save file",
+  "Файл сохранён.": "File saved.",
+  "Не удалось сохранить файл.": "Could not save the file.",
   "Загрузка отменена": "Loading cancelled",
   "Заголовки": "Headings",
   "Списки": "Lists",

@@ -2063,6 +2063,60 @@ async function run() {
     'Protection lock did not clear the message menu, preview, quote and editor');
   check(clipboardCopies.length === 2, 'An open menu copied a message after the history scope was revoked');
 
+  const attachmentSaves = [];
+  window.desktop.saveFriendsAttachment = (...args) => deferred(attachmentSaves, args);
+  const fileName = '||literal|| **[filename](https://file-preview.invalid/test.png)**';
+  const fileItem = { messageId:'7'.repeat(64), text:fileName, sequence:1,
+    attachment:{ name:fileName, bytes:2057, mediaType:'image/png', kind:'image' } };
+  const fileQuote = { ...history('8', '**Regular message still uses Markdown**').items[0], sequence:2,
+    replyTo:{ status:'available', preview:fileName, attachment:true, direction:'incoming', messageId:'9'.repeat(64) } };
+  await enterFriends([{ peerId }]);
+  const attachmentOpen = opens.length;
+  await click(peerId);
+  (await request(opens, attachmentOpen, [peerId, null])).resolve({ status:'ready', nextCursor:null, peerId, canReply:true,
+    draft:'Attachment reply draft', draftToken:'attachment-draft-token', sendToken:'attachment-send-token', items:[fileQuote, fileItem] });
+  const fileCard = () => profile()?.querySelector('.friends-attachment');
+  const exportButton = () => fileCard()?.querySelector('button');
+  await until(() => exportButton(), 'A verified attachment did not offer its explicit save action');
+  check(fileCard().querySelector('bdi').textContent === fileName && fileCard().textContent.includes('3 КБ') &&
+    !fileCard().querySelector('img, video, audio, a, [src], [href], [download]') && attachmentSaves.length === 0 &&
+    profile().querySelector('.chat-reply-quote .chat-reply-text')?.textContent === fileName &&
+    profile().querySelector('.member-message-text strong')?.textContent === 'Regular message still uses Markdown',
+    'A filename was parsed, auto-opened, or changed the ordinary message renderer');
+  fileCard().closest('li').querySelector('[aria-label="Ответить"]').click();
+  await until(() => profile()?.querySelector('.chat-reply-draft .chat-reply-text')?.textContent === fileName,
+    'The editor parsed an attachment filename as quote Markdown');
+
+  exportButton().click();
+  const cancelledExport = await request(attachmentSaves, 0, [{ peerId, messageId:fileItem.messageId }]);
+  exportButton().click();
+  check(attachmentSaves.length === 1, 'Pending attachment export accepted a second click');
+  cancelledExport.resolve({ status:'cancelled' });
+  await until(() => exportButton()?.getAttribute('aria-disabled') !== 'true', 'Cancel did not allow a new save');
+  check(!fileCard().querySelector('[role=alert]'), 'Cancelling a save was presented as an error');
+  exportButton().click();
+  (await request(attachmentSaves, 1, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'saved' });
+  await until(() => fileCard()?.querySelector('[role=status]')?.textContent === 'Файл сохранён.', 'A successful save did not show its status');
+  exportButton().click();
+  (await request(attachmentSaves, 2, [{ peerId, messageId:fileItem.messageId }])).resolve({ status:'unavailable' });
+  await until(() => fileCard()?.querySelector('[role=alert]')?.textContent === 'Не удалось сохранить файл.',
+    'An unavailable attachment omitted its safe failure message');
+  exportButton().click();
+  const staleAttachmentSave = await request(attachmentSaves, 3, [{ peerId, messageId:fileItem.messageId }]);
+  for (const clear of listeners) clear();
+  staleAttachmentSave.resolve({ status:'saved' });
+  await until(() => !fileCard() && !exactDraft('Attachment reply draft'), 'Privacy clear retained the attachment or draft');
+  await delay(30);
+  check(!shown(fileName) && !shown('Файл сохранён.'), 'A late save response restored protected attachment information');
+
+  delete window.desktop.saveFriendsAttachment;
+  await enterFriends([{ peerId }]);
+  const withoutSaveOpen = opens.length;
+  await click(peerId);
+  (await request(opens, withoutSaveOpen, [peerId, null])).resolve({ status:'ready', nextCursor:null, peerId, items:[fileItem] });
+  await until(fileCard, 'An attachment without an export capability was hidden');
+  check(!exportButton(), 'A save action was offered with no protected export capability');
+
   check(JSON.stringify(Object.entries(localStorage)) === persisted, 'Private data was persisted by the renderer');
   window.setTimeout = originalTimeout;
   root.unmount();

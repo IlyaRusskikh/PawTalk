@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMReceipt } = require('./dm-message-delivery.cjs');
 const { decodeDMFileEnvelope, readDMFileEnvelopeCandidate } = require('./dm-file-envelope.cjs');
+const { projectFileManifest } = require('./dm-history-attachment.cjs');
 
 const maxPacketBytes = 8 * 1024;
 const maxReceiptBytes = 256 * 1024;
@@ -22,6 +23,43 @@ function readBytes(value, maximum) {
 
 function encodeRecord(packetDigest, envelope, receipt) {
   return Buffer.from(JSON.stringify({ version: 1, packetDigest, envelope, receipt }));
+}
+
+function manifestDigest(manifest) {
+  const canonical = Buffer.from(JSON.stringify(manifest));
+  try { return digest(canonical); } finally { canonical.fill(0); }
+}
+
+async function readStoredDMIncomingFile(tx, { profileId, peerId, messageId }) {
+  const locator = await tx.readIncomingFileLocator({ profileId, peerId, messageId });
+  if (!locator) return null;
+  const { address, metadata, manifestDigest: expected } = locator;
+  const record = await tx.getIncomingFile(address);
+  if (!record) throw invalid();
+  let envelope;
+  let receipt;
+  let canonical;
+  try {
+    const value = JSON.parse(record.toString('utf8'));
+    if (value?.version !== 1 || !id.test(value.packetDigest)) throw invalid();
+    canonical = encodeRecord(value.packetDigest, value.envelope, value.receipt);
+    if (!record.equals(canonical)) throw invalid();
+    receipt = readBytes(value.receipt, maxReceiptBytes);
+    envelope = readBytes(value.envelope, maxPacketBytes);
+    // This locator is created only in the completed file transaction, after
+    // independent Relay validation. Offline reading requires no live route.
+    const saved = JSON.parse(envelope.toString('utf8'));
+    const { manifest } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
+      recipientAuthorization: saved.recipientAuthorization, reference: saved.reference });
+    if (manifest.file.messageId !== messageId || manifestDigest(manifest) !== expected ||
+        JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(metadata)) throw invalid();
+    return { address: copyDMAddress(address), manifest };
+  } finally {
+    record.fill(0);
+    envelope?.fill(0);
+    receipt?.fill(0);
+    canonical?.fill(0);
+  }
 }
 
 // Instantiated by trusted main for the exact addressed packet and TLS route.
@@ -70,14 +108,12 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
       ensureCurrent(target);
       if (!id.test(packetDigest)) throw invalid();
       const { manifest } = readDMFileEnvelopeCandidate(address, plaintext, scope);
-      const canonical = Buffer.from(JSON.stringify(manifest));
       const record = encodeRecord(packetDigest, plaintext.toString('base64url'), null);
       try {
-        await tx.reserveIncomingFile(address, { messageId: manifest.file.messageId, manifestDigest: digest(canonical), record });
+        await tx.reserveIncomingFile(address, { messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest), record });
         ensureCurrent();
         return { kind: 'attachment', duplicate: false };
       } finally {
-        canonical.fill(0);
         record.fill(0);
       }
     },
@@ -95,10 +131,21 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         if (record === null) throw invalid();
         return record;
       };
-      const original = await storage.transaction(read);
-      let saved;
+      const { original, saved } = await storage.transaction(async tx => {
+        const original = await read(tx);
+        let saved;
+        try {
+          saved = parseRecord(original, packetDigest);
+          if (await tx.isIncomingFileDeleted(address, saved.candidate.manifest.file.messageId)) throw invalid();
+          return { original, saved };
+        } catch (error) {
+          original.fill(0);
+          saved?.envelope.fill(0);
+          saved?.receipt?.fill(0);
+          throw error;
+        }
+      });
       try {
-        saved = parseRecord(original, packetDigest);
         ensureCurrent();
         const reference = await resolveReference(saved.candidate.reference.objectId);
         ensureCurrent();
@@ -112,6 +159,10 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
           let next;
           try {
             parsed = parseRecord(current, packetDigest);
+            ensureCurrent();
+            await tx.publishIncomingFileHistory(address, { messageId: manifest.file.messageId,
+              manifestDigest: manifestDigest(manifest), metadata: projectFileManifest(manifest) });
+            ensureCurrent();
             if (parsed.receipt) return { receipt: parsed.receipt, duplicate: true };
             if (!current.equals(original)) throw invalid();
             const receipt = await tx.encryptReceipt(address, encodeDMReceipt(address, packetDigest));
@@ -136,4 +187,4 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
   });
 }
 
-module.exports = { createDMIncomingFileReceiver };
+module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile };

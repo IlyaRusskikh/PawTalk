@@ -6,7 +6,9 @@ interface PublicFriendsIdentity { profileId: string; }
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
-type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview: string } | { status: 'unavailable' });
+type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview: string; attachment?: true } | { status: 'unavailable' });
+type FriendsAttachment = { name: string; bytes: number; mediaType: string; kind: 'file' | 'image' | 'video' | 'voice' };
+type FriendsAttachmentSaveResult = { status: 'saved' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsOutgoingMessage = {
   messageId: string;
   text: string;
@@ -14,13 +16,14 @@ type FriendsOutgoingMessage = {
   direction: 'outgoing';
   sentAtMs: number;
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
+  attachment?: never;
   replyTo?: FriendsReplyPreview;
 };
 type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus'> & { deliveryStatus?: never };
 type FriendsHistoryPage = {
   status: 'ready';
   items: ({ messageId: string; text: string; sequence: number | null; bookmarked?: true; direction?: never;
-    replyTo?: FriendsReplyPreview }
+    replyTo?: FriendsReplyPreview; attachment?: FriendsAttachment }
     | FriendsOutgoingMessage | FriendsArchivedOutgoingMessage)[];
   nextCursor: string | null;
   outgoingHistory?: true;
@@ -119,6 +122,7 @@ interface Window {
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     copyFriendsProfileId?(profileId: string): Promise<void>;
     copyFriendsMessageText?(text: string): Promise<void>;
+    saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
     getFriendsRelationship?(peerId: string): Promise<FriendsRelationshipResult>;
     changeFriendsRelationship?(peerId: string, action: FriendsRelationshipAction, token: string): Promise<FriendsRelationshipChangeResult>;
     listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;

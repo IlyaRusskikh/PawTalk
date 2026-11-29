@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const { mkdirSync, mkdtempSync } = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, clipboard, powerMonitor } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, powerMonitor } = require('electron');
 
 if (process.platform !== 'win32' || app.isPackaged) {
   throw new Error('Friends identity IPC smoke requires development Electron on Windows');
@@ -22,6 +22,11 @@ app.commandLine.appendSwitch('disable-background-networking');
 // Exercise the real handler without replacing the desktop's clipboard.
 let copiedCard;
 clipboard.writeText = value => { copiedCard = value; };
+let attachmentDialogOpened = false;
+dialog.showSaveDialog = async () => {
+  attachmentDialogOpened = true;
+  return { canceled: true };
+};
 delete process.env.PAWTALK_DEV_URL;
 process.argv.push('--smoke', '--offscreen-smoke');
 
@@ -62,7 +67,7 @@ client.then(async window => {
   try {
     await other.loadURL(renderer);
     for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
-      'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard']) {
+      'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard', 'saveFriendsAttachment']) {
       const rejected = await other.webContents.executeJavaScript(`window.desktop.${method}().then(
         () => false, error => error.message.includes('Unauthorized IPC'))`);
       assert.equal(rejected, true, `an unrelated webContents cannot call ${method}`);
@@ -116,6 +121,8 @@ client.then(async window => {
   window.isVisible = () => true;
   window.isFocused = () => focused;
   const message = '🐾'.repeat(16384);
+  const attachment = { peerId: '7'.repeat(64), messageId: '8'.repeat(64) };
+  const saveAttachment = input => 'window.desktop.saveFriendsAttachment(' + JSON.stringify(input) + ')';
   const copy = value => `window.desktop.copyFriendsMessageText(${JSON.stringify(value)})`;
   const rejected = (expression, code) => expression + `.then(() => false, error => error.message.includes('${code}'))`;
   const showOwn = `window.desktop.showFriendsContactCard('${created.profileId}')`;
@@ -130,6 +137,7 @@ client.then(async window => {
   assert.equal(await run(copyShown), undefined);
   assert.equal(copiedCard, shown.text, 'the clipboard receives the exact shown identity-only card');
   assert.equal(await run(copy(message)), undefined);
+  assert.deepEqual(await run(saveAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
   assert.equal(await run(rejected(copy(message + 'x'), 'FRIENDS_MESSAGE_COPY_INVALID_INPUT')), true);
   assert.equal(await run(rejected(`window.desktop.copyChatText(${JSON.stringify(message)})`, 'Invalid chat text')), true);
@@ -138,12 +146,15 @@ client.then(async window => {
   assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
   assert.equal(await run(rejected(showOwn, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   assert.equal(await run(rejected(copyShown, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
+  assert.deepEqual(await run(saveAttachment(attachment)), { status: 'locked' });
   focused = true;
   powerMonitor.emit('lock-screen');
   assert.equal(await run(rejected(copy('synthetic locked clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
+  assert.deepEqual(await run(saveAttachment(attachment)), { status: 'locked' });
   assert.equal(copiedCard, message, 'denied calls must leave the clipboard untouched');
+  assert.equal(attachmentDialogOpened, false, 'denied attachment requests do not open Save As');
 
-  console.log('PASS Friends identity, contact card and guarded message copy IPC with real main and preload');
+  console.log('PASS Friends identity, contact card, guarded message copy and attachment denial IPC with real main and preload');
   clearTimeout(watchdog);
   app.exit(0);
 }).catch(error => {

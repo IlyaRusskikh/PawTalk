@@ -16,7 +16,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   save: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   sendToken?: string;
-  reply?: { target: FriendsReplyTarget; text: string };
+  reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
   onClear(callback: () => void): () => void;
   onUnavailable(): void;
@@ -140,7 +140,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     onSubmit={event => { event.preventDefault(); void submit(); }}>
     {canSend && reply && <div className="member-compose-context chat-reply-draft">
       <Icon name="reply" size={16}/>
-      <div><span className="chat-reply-text" dir="auto">{messagePreview(reply.text, t('Спойлер')).slice(0, 240)}</span></div>
+      <div><span className="chat-reply-text" dir="auto">
+        {(reply.attachment ? reply.text : messagePreview(reply.text, t('Спойлер'))).slice(0, 240)}
+      </span></div>
       <button type="button" className="icon-button" aria-label={t('Отменить ответ')} disabled={sendStatus === 'sending'}
         onClick={cancelReply}>×</button>
     </div>}

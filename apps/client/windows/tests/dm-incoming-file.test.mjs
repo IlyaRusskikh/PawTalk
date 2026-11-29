@@ -11,7 +11,7 @@ import outboxEnvelope from '../electron/dm-file-envelope.cjs';
 import fileManifest from '../electron/friends-file-manifest.cjs';
 import state from '../electron/dm-transactional-state.cjs';
 
-const { createDMIncomingFileReceiver } = incomingFile;
+const { createDMIncomingFileReceiver, readStoredDMIncomingFile } = incomingFile;
 const { acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = delivery;
 const { encodeDMFileEnvelope } = outboxEnvelope;
 const { buildFriendsFileManifest } = fileManifest;
@@ -31,6 +31,7 @@ const reference = { relayId: id('3'), generationId: id('4'), objectId: id('5'), 
 const binding = { recipientAuthorization: id('6'), reference };
 const packet = Buffer.from('opaque attachment fixture');
 const receipt = Buffer.from('opaque durable receipt');
+const query = { profileId: address.recipientProfileId, peerId: address.senderProfileId, messageId: context.messageId };
 
 async function fixture(t, native) {
   let committed = new Map();
@@ -96,6 +97,7 @@ async function pendingAndReopen(t, native) {
   assert.deepEqual(await current.accept(), { kind: 'attachment', duplicate: false });
   const before = await f.tx(tx => tx.getIncomingFile(address));
   assert.equal(JSON.parse(before).receipt, null);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFile(tx, query)), null);
   const error = new Error('file persistence denied');
   f.setBeforePersist(() => { throw error; });
   await assert.rejects(current.finish(), value => value === error);
@@ -108,11 +110,26 @@ async function pendingAndReopen(t, native) {
   assert.deepEqual(await resumed.finish(), { receipt, duplicate: false });
   await f.reopen();
   const completed = f.operations();
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, query)), { address, manifest });
+  if (native) {
+    const { items } = await f.tx(tx => tx.readIncomingHistory(query));
+    assert.deepEqual(items, [{ messageId: query.messageId, text: context.originalName, sequence: 1,
+      attachment: { name: context.originalName, bytes: context.plaintextBytes, mediaType: context.mediaType, kind: context.kind } }]);
+    assert.deepEqual((await f.tx(tx => tx.readConversationTimeline({ ...query, nowMs: 100 }))).items, items);
+    const projected = JSON.stringify(items);
+    for (const value of [manifest.key, manifest.nonce, manifest.ciphertextDigest, manifest.file.fileId, address.envelopeId]) {
+      assert.equal(projected.includes(value), false);
+    }
+  }
   f.setBeforePersist(() => { throw error; });
   await assert.rejects(completed.finish(), value => value === error);
   assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 1 });
   f.setBeforePersist(undefined);
   assert.deepEqual(await completed.finish(), { receipt, duplicate: true });
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 2 });
+  await f.tx(tx => tx.removeIncomingHistory(query));
+  assert.equal(await f.tx(tx => readStoredDMIncomingFile(tx, query)), null);
+  await assert.rejects(completed.finish(), { code: 'DM_INCOMING_FILE_INVALID' });
   assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 2 });
 }
 
@@ -146,9 +163,12 @@ test('the incoming attachment and text or reverse receipt cannot claim the same 
 test('addressed copies can repeat the logical file core and a changed core rolls back ratchet writes', async t => {
   const f = await fixture(t);
   await f.operations().accept();
+  await f.operations().finish();
   const alternate = { ...address, envelopeId: id('7') };
   const alternateRef = { ...reference, objectId: id('8'), routeRevision: reference.routeRevision + 1 };
   assert.deepEqual(await f.operations(alternate, manifest, Buffer.of(7), alternateRef).accept(), { kind: 'attachment', duplicate: false });
+  assert.deepEqual(await f.operations(alternate, manifest, Buffer.of(7), alternateRef).finish(), { receipt, duplicate: false });
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, query)), { address, manifest });
   const conflict = { ...address, envelopeId: id('9') };
   const changed = buildFriendsFileManifest({ ...context, originalName: 'different.bin' }, sealed);
   await assert.rejects(f.operations(conflict, changed, Buffer.of(9)).accept(), /Conflicting incoming DM file manifest/);

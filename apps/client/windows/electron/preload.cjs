@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('desktop', {
   copyShownFriendsContactCard: (profileId, text) => ipcRenderer.invoke('friends-contact-card-copy-shown', profileId, text),
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
+  saveFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-save', input),
   copyFriendsMessageText: text => ipcRenderer.invoke('friends-message-text-copy', text),
   removeFriendsHistoryMessage: (peerId, messageId, direction) => ipcRenderer.invoke('friends-history-remove',
     direction === undefined ? { peerId, messageId } : { peerId, messageId, direction }),
