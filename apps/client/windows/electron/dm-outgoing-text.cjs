@@ -165,10 +165,11 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, e
       }
       if (typeof tx.encryptMessage !== 'function') return { status: 'unavailable' };
       if (!await ensureQueued(tx, storage, address, authorizedTime())) return { status: 'unavailable' };
-      authorizedTime();
+      const sentAtMs = authorizedTime();
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
       await tx.saveOutgoing(address, ciphertext);
       await tx.insertState(namespace, key, expected);
+      if (tx.saveOutgoingHistory) await tx.saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs });
       authorizedTime();
       return { status: 'staged' };
     });

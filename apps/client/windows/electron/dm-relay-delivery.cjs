@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
+const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
 
 const activeInboxPages = new WeakSet();
 
@@ -49,6 +50,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
       }));
       if (handedOff !== true) throw new OutgoingAuthorityLost();
     } });
+    await storage.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(target), Buffer.of(1)));
     return { status: 'relay-accepted', sequence };
   } catch (error) {
     if (error instanceof OutgoingAlreadyDelivered) return { status: 'delivered' };

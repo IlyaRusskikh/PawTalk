@@ -41,6 +41,13 @@ pairs within that range. Main-process code checks the opened profile and
 interprets the records before using the results. Legacy scans may return indexed
 records so the caller can bound both scan work and page bytes.
 
+`listConversationTimeline(profileId, peerId, before, limit)` is a separate
+transaction-only range over `timeline.` records for a confirmed conversation.
+It accepts distinct 64-character lowercase hex profile IDs, an empty or
+16-digit sequence cursor, and up to 41 rows. The main process checks profile
+ownership and validates each direction and message reference. Older native
+addons can still open the database with their existing capability set.
+
 In an active transaction, `listInboxPeers(profileId, before, limit)` scans up to
 40 distinct sender ranges. The cursor is a sender ID or the empty string for
 the first page. The result contains descending sender IDs with an exact incoming

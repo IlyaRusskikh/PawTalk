@@ -90,6 +90,16 @@
 .friends-conversation-alias { overflow-wrap: anywhere; }
 .friends-conversations-peers button { max-width: 100%; white-space: normal; }
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
+.friends-conversations-messages .friends-outgoing-message { display: grid; justify-self: end; gap: 4px; max-width: 90%; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); }
+.friends-delivery-indicator { justify-self: end; color: var(--muted); }
+.friends-delivery-meta { overflow-wrap: anywhere; color: var(--muted); }
+.friends-delivery-steps { display: grid; gap: 4px; list-style: none; padding: 0; }
+.friends-delivery-steps li { display: grid; grid-template-columns: 16px 1fr; gap: 8px; align-items: start; padding: 8px; border: 1px solid transparent; border-radius: 6px; }
+.friends-delivery-steps svg { color: var(--muted); }
+.friends-delivery-steps p { margin: 4px 0 0; }
+.friends-delivery-steps .is-current { border-color: var(--accent); background: var(--accent-soft); }
+.friends-delivery-steps .is-current span { margin-inline-start: 8px; color: var(--muted); }
+.friends-delivery-steps .is-future { color: var(--muted); }
 .friends-conversations-unread { border-top: 1px solid var(--accent); color: var(--accent); margin-bottom: 8px; padding-top: 4px; font-weight: 600; }
 .friends-draft-editor { margin-block-start: 20px; }
 .friends-draft-editor label { display: grid; gap: 6px; }

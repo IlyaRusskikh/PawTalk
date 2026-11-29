@@ -4,6 +4,7 @@ import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor } from './FriendsDraftEditor';
 import { FriendsHistorySearch } from './FriendsHistorySearch';
+import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -43,6 +44,7 @@ type HistoryView = Page & {
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  outgoingHistory?: true;
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   unreadFrom?: number;
   readToken?: string;
@@ -56,6 +58,10 @@ type Removal = {
 };
 type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'ready' }>;
 
+function historyKey(item: HistoryView['items'][number]) {
+  return `${item.direction ?? 'incoming'}:${item.messageId}`;
+}
+
 function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
@@ -64,15 +70,16 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   confirmed?: ConfirmedHistoryPage): HistoryView {
   const firstPage = previous.cursor === null;
   const items = firstPage ? [] : previous.items;
-  const seen = new Set(items.map(item => item.messageId));
+  const seen = new Set(items.map(historyKey));
   return {
     ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
+    outgoingHistory: confirmed?.outgoingHistory ?? previous.outgoingHistory,
     draft: firstPage ? (confirmed?.draftToken ? confirmed.draft : undefined) : previous.draft,
     unreadFrom: firstPage ? confirmed?.unreadFrom : previous.unreadFrom ?? confirmed?.unreadFrom,
     readToken: firstPage ? confirmed?.readToken : confirmed?.readToken ?? previous.readToken,
-    items: [...items, ...page.items.filter(item => !seen.has(item.messageId))],
+    items: [...items, ...page.items.filter(item => !seen.has(historyKey(item)))],
     cursor: page.nextCursor, status: 'ready',
   };
 }
@@ -94,6 +101,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [removal, setRemoval] = useState<Removal | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [deliveryId, setDeliveryId] = useState<string | null>(null);
   const [relationshipAction, setRelationshipAction] = useState<RelationshipAction | null>(null);
   const [bookmarkError, setBookmarkError] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -112,6 +120,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const restoreBookmarksFocus = useRef(false);
   const notificationsTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreNotificationsFocus = useRef(false);
+  const deliveryTrigger = useRef<HTMLButtonElement | null>(null);
   const relationshipTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRelationshipFocus = useRef(false);
   const request = useRef(0);
@@ -126,6 +135,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const searchOpen = searchDialog !== null;
   const removalOpen = removal !== null;
   const listContacts = contacts?.list;
+  const deliveryMessage = view?.kind === 'conversation' && view.items.find(
+    (item): item is FriendsOutgoingMessage => item.direction === 'outgoing' && item.messageId === deliveryId,
+  );
+  const clearHistoryLabel = view?.kind === 'conversation' && (view.outgoingHistory || view.items.some(item => item.direction === 'outgoing'))
+    ? 'Очистить входящие сообщения' : 'Очистить историю';
 
   const readContacts = useCallback(async (cursor: string | null): Promise<FriendsDirectoryPage> => {
     if (!listContacts) return { status: 'unavailable' };
@@ -156,6 +170,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       bookmarksTrigger.current = null;
       restoreNotificationsFocus.current = false;
       notificationsTrigger.current = null;
+      deliveryTrigger.current = null;
       restoreRelationshipFocus.current = false;
       relationshipTrigger.current = null;
       setCheckingResume(false);
@@ -165,6 +180,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setRemoval(null);
       setBookmarksOpen(false);
       setNotificationsOpen(false);
+      setDeliveryId(null);
       setRelationshipAction(null);
       setBookmarkError(false);
       setView(null);
@@ -185,7 +201,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (current === request.current && !document.hidden && document.hasFocus() && page.status === 'ready') {
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken,
+              sendToken: page.sendToken, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
           }
@@ -261,6 +277,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     relationshipTrigger.current = null;
   }, [relationshipAction]);
 
+  useEffect(() => {
+    if (deliveryId !== null) return;
+    deliveryTrigger.current?.focus();
+    deliveryTrigger.current = null;
+  }, [deliveryId]);
+
   const dismissNotifications = useCallback(() => {
     restoreNotificationsFocus.current = false;
     notificationsTrigger.current = null;
@@ -283,13 +305,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRemoval(null);
     setBookmarksOpen(false);
     setNotificationsOpen(false);
+    deliveryTrigger.current = null;
+    setDeliveryId(null);
     setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
   }, []);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || notificationsOpen || relationshipAction ||
+    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || notificationsOpen || deliveryId || relationshipAction ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const token = view.readToken;
@@ -316,7 +340,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [bookmarksOpen, close, editingAlias, markRead, notificationsOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
+  }, [bookmarksOpen, close, deliveryId, editingAlias, markRead, notificationsOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -510,7 +534,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           setRemoval({ ...removal, status: 'error' });
           return;
         }
-        const items = target ? view.items.filter(item => item.messageId !== target.messageId) : [];
+        const items = view.items.filter(item => item.direction === 'outgoing' ||
+          (target !== null && item.messageId !== target.messageId));
         refreshed = { ...view, cursor: null, readToken: undefined, items };
         setView({ ...refreshed, status: 'loading' });
         setRemoval({ target: target && { ...target, text: '' }, status: 'refreshing' });
@@ -573,8 +598,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         view.peerId !== peerId || view.sendToken !== token) return Promise.resolve({ status: 'unavailable' });
     return runHistoryOperation(() => send(peerId, text, token), result => {
       if (result.status !== 'queued') return;
+      const item = result.item;
       setView(previous => previous?.kind === 'conversation' && previous.peerId === peerId && previous.sendToken === token
-        ? { ...previous, sendToken: result.sendToken } : previous);
+        ? { ...previous, sendToken: result.sendToken,
+          items: item ? [item, ...previous.items.filter(existing => historyKey(existing) !== historyKey(item))] : previous.items }
+        : previous);
     });
   }
 
@@ -607,7 +635,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       if (result.status === 'updated' || result.status === 'none') {
         const marker = result.status === 'updated' && result.bookmarked ? true : undefined;
         setView(previous => previous && previous.kind !== 'list' && previous.peerId === view.peerId ?
-          { ...previous, items: previous.items.map(item => item.messageId === messageId ? { ...item, bookmarked: marker } : item) } : previous);
+          { ...previous, items: previous.items.map(item => item.direction !== 'outgoing' && item.messageId === messageId
+            ? { ...item, bookmarked: marker } : item) } : previous);
       } else if (!inDialog) setBookmarkError(true);
     });
   }
@@ -668,10 +697,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 setNotificationsOpen(true);
               }}>{t('Уведомления диалога')}</Button>}
           {view.kind !== 'list' && view.status === 'ready' && clearHistory &&
-            (view.items.length > 0 || view.cursor !== null) &&
+            (view.items.some(item => item.direction !== 'outgoing') || view.cursor !== null) &&
             <Button type="button" className="friends-history-clear" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
-              onClick={event => confirmRemoval(event.currentTarget, null)}>{t('Очистить историю')}</Button>}
+              onClick={event => confirmRemoval(event.currentTarget, null)}>{t(clearHistoryLabel)}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && setFavorite &&
             <Button type="button" aria-disabled={writingConversation || searching || undefined} onClick={() => void togglePreference('favorite')}>
               {t(view.favorite ? 'Убрать из избранного' : 'Добавить в избранное')}
@@ -710,8 +739,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <p className="friends-conversations-peer" dir="ltr">{view.peerId}</p>
           {view.items.length > 0 && <ol className="friends-conversations-messages">
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
+              if (item.direction === 'outgoing') return <li key={historyKey(item)} className="friends-outgoing-message">
+                <bdi dir="auto">{item.text}</bdi>
+                <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
+                  deliveryTrigger.current = button;
+                  setDeliveryId(item.messageId);
+                }}/>
+              </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
-              return <li key={item.messageId} dir="auto">
+              return <li key={historyKey(item)} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 <bdi dir="auto">{item.text}</bdi>
                 {setBookmark && view.status === 'ready' && <button type="button"
@@ -750,6 +786,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
             onClear={onClear} onUnavailable={close}/>}
+        {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog message={deliveryMessage}
+          peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}/>}
         {view.kind === 'conversation' && aliasEditor &&
           <Modal title={t('Изменить псевдоним')}
             error={aliasEditor.status === 'error' ? t('Не удалось сохранить псевдоним. Попробуйте ещё раз.') : undefined}
@@ -803,20 +841,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           restoreNotificationsFocus.current = true;
           setNotificationsOpen(false);
         }}/>}
-      {removal && <Modal title={t(removal.target ? 'Удалить сообщение' : 'Очистить историю')}
+      {removal && <Modal title={t(removal.target ? 'Удалить сообщение' : clearHistoryLabel)}
         className={removal.target ? 'friends-message-removal' : 'friends-history-clearing'}
         onClose={() => { if (!writingConversation) closeRemoval(); }}
         error={removal.status === 'error' ? t(removal.target ? 'Не удалось удалить сообщение. Попробуйте ещё раз.' :
           'Не удалось очистить историю. Попробуйте ещё раз.') : undefined}>
         {removal.status === 'refreshing' ? <p role="status">{t('Загружаем историю…')}</p> : <>
           <p>{t(removal.target ? 'Сообщение будет удалено только из истории на этом устройстве.' :
-            'История диалога будет удалена только на этом устройстве.')}</p>
+            clearHistoryLabel === 'Очистить входящие сообщения' ? 'Входящие сообщения будут удалены из истории на этом устройстве.' :
+              'История диалога будет удалена только на этом устройстве.')}</p>
           {removal.target && <blockquote className="friends-message-removal-preview" dir="auto">{removal.target.text}</blockquote>}
         </>}
         <div className="modal-actions">
           <Button autoFocus type="button" disabled={writingConversation} onClick={closeRemoval}>{t('Отмена')}</Button>
           <Button variant="danger" type="button" disabled={writingConversation}
-            onClick={() => void removeFromHistory()}>{t(removal.target ? 'Удалить' : 'Очистить историю')}</Button>
+            onClick={() => void removeFromHistory()}>{t(removal.target ? 'Удалить' : clearHistoryLabel)}</Button>
         </div>
       </Modal>}
     </div>

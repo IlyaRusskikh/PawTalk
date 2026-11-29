@@ -12,7 +12,7 @@ import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
-const { encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
+const { acceptDMReceipt, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
 const { stageOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
@@ -24,6 +24,7 @@ const { preparePrivateFriendResolution } = require('../electron/friends-request-
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
+const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 
 const hexId = digit => digit.repeat(64);
 const bytes = Buffer.from([0, 0x80, 0xff, 0x0a]);
@@ -529,9 +530,13 @@ function resolutionProfile(deviceId) {
   return { root, privateKey, profileId: friendsProfileIdForRoot(root), deviceId, registrationId: 15 };
 }
 
-function resolutionStorage(t, localProfileId) {
+function resolutionStorage(t, localProfileId, timeline = false) {
   const persisted = new Map();
   let working;
+  const list = (prefix, before, limit) => [...working]
+    .filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
+    .sort(([left], [right]) => (right > left) - (right < left)).slice(0, limit)
+    .map(([key, value]) => [key.slice(prefix.length), Buffer.from(value)]);
   const storage = new DMTransactionalState({
     begin() { working = new Map(persisted); },
     commit() {
@@ -547,12 +552,14 @@ function resolutionStorage(t, localProfileId) {
     },
     remove(key) { working.delete(key); },
     close() {},
+    ...(timeline && { listInbox: list,
+      listConversationTimeline: (owner, peer, before, limit) => list(`timeline.${owner}.${peer}.`, before, limit) }),
   }, localProfileId);
   t.after(() => storage.close());
   return storage;
 }
 
-async function seedResolution(t, local, peer, route, direction, nowMs, requestId) {
+async function seedResolution(t, local, peer, route, direction, nowMs, requestId, timeline = false) {
   const expiresAtMs = nowMs + 60_000;
   const locator = { direction, localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId,
     peerDeviceId: peer.deviceId, requestId, requestDigest: hexId('9'), expiresAtMs, peerRoot: peer.root,
@@ -562,7 +569,7 @@ async function seedResolution(t, local, peer, route, direction, nowMs, requestId
     recipientProfileId: outgoing ? peer.profileId : local.profileId, issuedAtMs: nowMs - 2000, expiresAtMs, status: 'pending' };
   const pair = { peerRoot: peer.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: peer.profileId,
     blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: request.issuedAtMs, friendSinceMs: null, requests: [request] } };
-  const storage = resolutionStorage(t, local.profileId);
+  const storage = resolutionStorage(t, local.profileId, timeline);
   const pairs = new FriendsPairStore({ storage, localProfileId: local.profileId });
   await storage.transaction(async tx => {
     assert.equal(await saveFirstContactReturnFromTransaction(tx, locator), true);
@@ -737,7 +744,7 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId }, true, true);
   const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
   const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
-  const seed = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId);
+  const seed = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId, true);
   const { storage } = seed;
   pairs = seed.pairs;
   const pending = await pairs.readPair(local.profileId, peer.profileId);
@@ -758,9 +765,29 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   }));
   const stage = { storage: delivery, address: outgoing, messageId: hexId('d'), text: 'Synthetic ordinary DM',
     expiresAtMs, requireCurrent: () => true, now: () => nowMs };
-  assert.equal((await stageOutgoingDMText(stage)).status, 'staged');
-  assert.equal((await stageOutgoingDMText(stage)).status, 'already-staged');
+  const history = createFriendsHistoryService({ readIdentity: async () => local, openStore: async () => storage,
+    mayRead: () => true, now: () => nowMs, messaging: {
+      stage({ store, messageId, text, requireCurrent }) {
+        return stageOutgoingDMText({ ...stage, storage: store.delivery(() => ({ encryptMessage() { encrypted++; return bytes; } })),
+          messageId, text, requireCurrent });
+      },
+    } });
+  const openHistory = () => history.conversation({ peerId: peer.profileId });
+  const initialHistory = await openHistory();
+  const sent = await history.sendConversation({ peerId: peer.profileId, text: stage.text, token: initialHistory.sendToken });
+  assert.equal(sent.status, 'queued');
+  const outgoingItem = { messageId: sent.messageId, text: stage.text, sequence: null, direction: 'outgoing', sentAtMs: nowMs };
+  assert.deepEqual(sent.item, { ...outgoingItem, deliveryStatus: 'queued' });
+  assert.equal((await stageOutgoingDMText({ ...stage, messageId: sent.messageId })).status, 'already-staged');
   assert.equal((await stageOutgoingDMText({ ...stage, address: otherOutgoing, messageId: hexId('f') })).status, 'staged');
+  await storage.transaction(tx => tx.saveIncoming({ senderProfileId: peer.profileId, senderDeviceId: peer.deviceId,
+    recipientProfileId: local.profileId, recipientDeviceId: local.deviceId, envelopeId: hexId('a') },
+  { messageId: sent.messageId, text: 'Incoming body with the same logical ID', digest, receipt: bytes }));
+  const mixed = await openHistory();
+  assert.equal(mixed.unreadFrom, 1);
+  assert.deepEqual(mixed.items.map(item => [item.direction, item.sequence, item.deliveryStatus]),
+    [[undefined, 1, undefined], ['outgoing', null, 'queued'], ['outgoing', null, 'queued']]);
+  assert.equal(typeof mixed.readToken, 'string');
   const payload = { recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
     envelopeId: outgoing.envelopeId, expiresAtMs, ciphertext: bytes };
   for (const guard of ['invalid', [], { beforeSend() {}, unrecognized: true }, { beforeSend() {}, withSend() {} }]) {
@@ -788,9 +815,11 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   };
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(mailbox) }),
     { accepted: 0, delivered: 0, deferred: 2, failed: 0, nextCursor: null });
+  assert.deepEqual((await openHistory()).items[2], { ...outgoingItem, deliveryStatus: 'queued' });
   const reconnected = await relay.open({ origin: route.origin });
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
     { accepted: 1, delivered: 0, deferred: 1, failed: 0, nextCursor: null });
+  assert.deepEqual((await openHistory()).items[2], { ...outgoingItem, deliveryStatus: 'relay-accepted' });
   assert.deepEqual(observed.sort(), [outgoing.envelopeId, outgoing.envelopeId, otherOutgoing.envelopeId,
     otherOutgoing.envelopeId].sort());
   let active = true;
@@ -800,10 +829,12 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   } }), { name: 'Error' });
   let receiptChecks = 0;
   assert.deepEqual(await submit(reconnected, async callback => {
-    if (++receiptChecks === 2) await storage.transaction(tx => tx.markDelivered(otherOutgoing, digest));
+    if (++receiptChecks === 2) assert.deepEqual(await acceptDMReceipt({ address: otherOutgoing, ciphertext: Buffer.of(1),
+      storage: storage.delivery(() => ({ decryptReceipt() { return encodeDMReceipt(otherOutgoing, digest); } })) }), { duplicate: false });
     return callback();
   }, otherOutgoing), { status: 'delivered' });
   assert.equal(receiptChecks, 2);
+  assert.equal((await openHistory()).items[1].deliveryStatus, 'device-delivered');
   let inspections = 0;
   assert.deepEqual(await submit(reconnected, async callback => {
     if (++inspections === 2) {

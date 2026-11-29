@@ -5,9 +5,18 @@ interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?:
 interface PublicFriendsIdentity { profileId: string; }
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string }
   | { status: 'invalid-card' | 'card-expired' };
+type FriendsOutgoingMessage = {
+  messageId: string;
+  text: string;
+  sequence: null;
+  direction: 'outgoing';
+  sentAtMs: number;
+  deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
+};
 type FriendsHistoryPage = {
   status: 'ready';
-  items: { messageId: string; text: string; sequence: number | null; bookmarked?: true }[];
+  items: ({ messageId: string; text: string; sequence: number | null; bookmarked?: true; direction?: never }
+    | FriendsOutgoingMessage)[];
   nextCursor: string | null;
 } | { status: 'invalid-request' | 'unavailable' | 'busy' | 'locked' | 'identity-required' | 'storage-uninitialized' };
 type FriendsHistorySearchPage = {
@@ -44,6 +53,7 @@ type FriendsNotificationPreferencesResult<Status extends 'ready' | 'updated'> = 
 type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean };
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
   peerId: string;
+  outgoingHistory?: true;
   alias?: string;
   favorite?: true;
   hidden?: true;
@@ -63,7 +73,7 @@ type FriendsContactHiddenResult = { status: 'updated'; hidden: boolean }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsConversationSendResult = { status: 'queued'; messageId: string; sendToken: string }
+type FriendsConversationSendResult = { status: 'queued'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;

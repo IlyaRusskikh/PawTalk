@@ -1398,11 +1398,29 @@ async function run() {
   await enterFriends([{ peerId }]);
   const sendOpen = opens.length;
   await click(peerId);
+  const firstMessage = history('c', 'Incoming message with send available');
+  const confirmedOutgoing = { messageId: firstMessage.items[0].messageId, text: 'Previously delivered text', direction:'outgoing',
+    deliveryStatus:'device-delivered', sequence:null, sentAtMs: Date.now() - 5000 };
   (await request(opens, sendOpen, [peerId, null])).resolve({
-    ...history('c', 'Incoming message with send available'), peerId,
+    ...firstMessage, items: [confirmedOutgoing, ...firstMessage.items], peerId,
     draft:c2Original, draftToken:c2DraftToken, sendToken:c2SendToken,
   });
   await until(() => exactDraft(c2Original) && button('Отправить'), 'Confirmed send capability did not expose the real composer');
+  const messages = () => profile().querySelector('.friends-conversations-messages');
+  const deliveredButton = messages().querySelector('[aria-label="Доставлено"]');
+  check(deliveredButton && messages().textContent.includes(firstMessage.items[0].text) &&
+    messages().querySelectorAll('.friends-outgoing-message').length === 1 &&
+    !deliveredButton.closest('li').querySelector('.friends-message-remove'),
+    'The mixed timeline conflated message IDs or exposed incoming-only actions on an outgoing row');
+  deliveredButton.focus();
+  deliveredButton.click();
+  const statusDialog = () => document.querySelector('dialog[open][aria-label="Статус сообщения"]');
+  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставлено'),
+    'The status dialog did not select authenticated device delivery');
+  check(statusDialog().querySelector('.is-future')?.textContent.includes('Прочитано'),
+    'Transport delivery was mistaken for a read receipt');
+  statusDialog().querySelector('button[aria-label="Закрыть"]').click();
+  await until(() => !statusDialog() && document.activeElement === deliveredButton, 'Closing status did not restore indicator focus');
   check(!sendEnter({ shiftKey:true }) && !sendEnter({ isComposing:true }) && conversationSends.length === 0,
     'Shift+Enter or the IME sent an unfinished draft');
 
@@ -1427,9 +1445,12 @@ async function run() {
   check(sendEnter(), 'Composer lost Enter after send token renewal');
   (await request(conversationSends, 2, [peerId, c2Replacement, c2NextToken])).resolve({
     status:'queued', messageId:'f'.repeat(64), sendToken:c2ThirdToken,
+    item:{ messageId:'f'.repeat(64), text:c2Replacement, direction:'outgoing', sequence:null, sentAtMs:Date.now(), deliveryStatus:'queued' },
   });
   (await request(draftSaves, draftCountBeforeSend + 1, [peerId, '', c2DraftToken])).resolve({ status:'saved' });
   await until(() => shown(queuedNotice) && exactDraft(''), 'Confirmed staging did not clear the matching draft');
+  check(messages().querySelector('.friends-outgoing-message:last-child [aria-label="В очереди"]') &&
+    messages().textContent.includes(c2Replacement), 'A confirmed durable row did not appear with the queued status');
 
   const hiddenText = 'Черновик перед блокировкой Windows';
   (await saveDraft(hiddenText, c2DraftToken)).resolve({ status:'saved' });

@@ -147,7 +147,7 @@ function encodeLastConversation(peerId, friendSinceMs) {
   return record;
 }
 
-function projectPage(page, includeReceivedAt = false) {
+function projectPage(page, includeReceivedAt = false, includeOutgoing = false) {
   if (!Array.isArray(page?.items) || page.items.length > pageSize) throw new Error('Invalid Friends history page');
   const items = page.items.map(item => {
     const { messageId, text, sequence, receivedAtMs, bookmarked } = item ?? {};
@@ -158,6 +158,14 @@ function projectPage(page, includeReceivedAt = false) {
       throw new Error('Invalid Friends history item');
     }
     const projection = { messageId, text, sequence };
+    if (includeOutgoing && item.direction === 'outgoing') {
+      const { sentAtMs, deliveryStatus } = item;
+      if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
+          !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(deliveryStatus)) {
+        throw new Error('Invalid outgoing Friends history item');
+      }
+      return { ...projection, direction: 'outgoing', sentAtMs, deliveryStatus };
+    }
     if (bookmarked) projection.bookmarked = true;
     if (includeReceivedAt && receivedAtMs !== undefined) {
       if (!validReceivedAt(receivedAtMs)) throw new Error('Invalid Friends receive time');
@@ -168,7 +176,7 @@ function projectPage(page, includeReceivedAt = false) {
   const cursor = page.nextCursor;
   if (cursor === null) return { payload: { items }, cursor };
   if (typeof cursor?.before !== 'string' ||
-      !((cursor.phase === 'recent' && /^\d{16}$/.test(cursor.before)) ||
+      !(((cursor.phase === 'recent' || (includeOutgoing && cursor.phase === 'timeline')) && /^\d{16}$/.test(cursor.before)) ||
         (cursor.phase === 'legacy' && (cursor.before === '' || profilePattern.test(cursor.before))))) {
     throw new Error('Invalid Friends history cursor');
   }
@@ -470,8 +478,21 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           return { status: 'unavailable' };
         }
       }
+      let item;
+      try {
+        const outgoing = await scopedStore.transaction(tx => tx.readOutgoingHistory?.({ profileId, peerId: slot.peerId,
+          messageId: intent.messageId, nowMs: now() }));
+        if (outgoing?.direction === 'outgoing' && outgoing.messageId === intent.messageId) {
+          [item] = projectPage({ items: [outgoing], nextCursor: null }, false, true).payload.items;
+        }
+      } catch (error) {
+        if (error instanceof ConversationSendRevoked) throw error;
+        // An already committed queue entry remains valid if its timeline projection is unavailable.
+      }
+      await checkIdentity();
       return {
         status: 'queued', messageId: intent.messageId,
+        ...(item && { item }),
         sendToken: issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true),
       };
     } catch (error) {
@@ -571,8 +592,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (firstUnread !== null) unread = { head, unreadFrom: firstUnread, nextSequence: head };
       }
       if (!allowed(epoch)) return { status: 'locked' };
-      const page = await tx.readIncomingHistory({ ...options, peerId, includeCoverage: true });
-      const { payload, cursor } = projectPage(page);
+      const useTimeline = options.cursor === null || options.cursor.phase === 'timeline';
+      const timeline = useTimeline && typeof tx.readConversationTimeline === 'function'
+        ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now() }) : null;
+      if (options.cursor?.phase === 'timeline' && !timeline) throw new Error('Friends conversation timeline is unavailable');
+      const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, includeCoverage: true });
+      const { payload, cursor } = projectPage(page, false, timeline !== null);
       if (!allowed(epoch)) return { status: 'locked' };
       const draft = seek ? null : await pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs);
       if (!allowed(epoch)) return { status: 'locked' };
@@ -584,6 +609,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       const { snapshot, markThrough } = coverUnread(unread, conversationCoverage(page, payload.items));
       const reply = { peerId, ...payload };
+      if (typeof tx.readConversationTimeline === 'function') reply.outgoingHistory = true;
       if (alias !== null) reply.alias = alias;
       if (favorite) reply.favorite = true;
       if (hidden) reply.hidden = true;

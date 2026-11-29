@@ -22,11 +22,13 @@ enum {
     inbox_legacy_value_limit = 64 * 1024,
     bookmark_namespace_length = sizeof("bookmark.") - 1,
     bookmark_prefix_length = bookmark_namespace_length + 2 * (inbox_profile_length + 1),
+    timeline_namespace_length = sizeof("timeline.") - 1,
+    timeline_prefix_length = timeline_namespace_length + 2 * (inbox_profile_length + 1),
     path_limit = 32760,
 };
 
 enum open_mode { open_invalid, open_initialize, open_existing, open_verify };
-enum inbox_row_kind { inbox_recent, inbox_legacy, inbox_bookmark };
+enum inbox_row_kind { inbox_recent, inbox_legacy, inbox_bookmark, conversation_timeline };
 
 typedef struct {
     sqlite3 *db;
@@ -354,12 +356,13 @@ static bool inbox_row(napi_env env, sqlite3_stmt *statement, const char *prefix,
     if (sqlite3_column_type(statement, 0) != SQLITE_TEXT ||
         sqlite3_column_type(statement, 1) != SQLITE_BLOB) return false;
     const char *key = (const char *) sqlite3_column_text(statement, 0);
-    const bool hexadecimal = kind != inbox_recent;
+    const bool hexadecimal = kind == inbox_legacy || kind == inbox_bookmark;
     const int suffix_length = hexadecimal ? inbox_profile_length : inbox_sequence_length;
     const int size = sqlite3_column_bytes(statement, 1);
     if (!key || sqlite3_column_bytes(statement, 0) != prefix_length + suffix_length ||
         memcmp(key, prefix, prefix_length) != 0 || !inbox_digits(key + prefix_length, suffix_length, hexadecimal) ||
         (kind == inbox_recent && size != inbox_history_value_length) ||
+        (kind == conversation_timeline && size != 1 + inbox_history_value_length) ||
         (kind == inbox_legacy && (size < 0 || size > inbox_legacy_value_limit)) ||
         (kind == inbox_bookmark && size != 1)) return false;
 
@@ -379,7 +382,7 @@ static napi_value list_inbox_range(napi_env env, napi_value receiver, const char
     storage_handle *handle = unwrap(env, receiver);
     if (!in_transaction(handle)) return invalid_state(env);
 
-    char upper[bookmark_prefix_length + inbox_profile_length];
+    char upper[record_key_limit];
     memcpy(upper, prefix, prefix_length);
     if (before_length != 0) {
         memcpy(upper + prefix_length, before, before_length);
@@ -438,6 +441,32 @@ static bool profile_component(napi_env env, napi_value value, char encoded[inbox
         (*length == inbox_profile_length || (allow_empty && *length == 0)) &&
         napi_get_value_string_utf8(env, value, encoded, inbox_profile_length + 1, &copied) == napi_ok &&
         copied == *length && inbox_digits(encoded, copied, true);
+}
+
+static napi_value list_conversation_timeline(napi_env env, napi_callback_info callback) {
+    napi_value values[5], receiver;
+    char owner[inbox_profile_length + 1], peer[inbox_profile_length + 1], before[inbox_sequence_length + 1];
+    size_t length, before_length, copied;
+    double limit;
+    if (!arguments(env, callback, 4, values, &receiver) ||
+        !profile_component(env, values[0], owner, &length, false) ||
+        !profile_component(env, values[1], peer, &length, false) ||
+        memcmp(owner, peer, inbox_profile_length) == 0 ||
+        napi_get_value_string_utf8(env, values[2], NULL, 0, &before_length) != napi_ok ||
+        (before_length != 0 && before_length != inbox_sequence_length) ||
+        napi_get_value_string_utf8(env, values[2], before, sizeof(before), &copied) != napi_ok ||
+        copied != before_length || !inbox_digits(before, before_length, false) ||
+        napi_get_value_double(env, values[3], &limit) != napi_ok || !(limit >= 1 && limit <= inbox_page_limit) ||
+        limit != (int) limit) return invalid(env);
+
+    char prefix[timeline_prefix_length];
+    const int peer_offset = timeline_namespace_length + inbox_profile_length + 1;
+    memcpy(prefix, "timeline.", timeline_namespace_length);
+    memcpy(prefix + timeline_namespace_length, owner, inbox_profile_length);
+    prefix[peer_offset - 1] = '.';
+    memcpy(prefix + peer_offset, peer, inbox_profile_length);
+    prefix[timeline_prefix_length - 1] = '.';
+    return list_inbox_range(env, receiver, prefix, sizeof(prefix), before, before_length, (int) limit, conversation_timeline);
 }
 
 static napi_value list_inbox_bookmarks(napi_env env, napi_callback_info callback) {
@@ -791,6 +820,7 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
         { .utf8name = "rollback", .method = rollback },
         { .utf8name = "get", .method = get },
         { .utf8name = "listInbox", .method = list_inbox },
+        { .utf8name = "listConversationTimeline", .method = list_conversation_timeline },
         { .utf8name = "listInboxBookmarks", .method = list_inbox_bookmarks },
         { .utf8name = "countIncomingUnread", .method = count_incoming_unread },
         { .utf8name = "listInboxPeers", .method = list_inbox_peers },
