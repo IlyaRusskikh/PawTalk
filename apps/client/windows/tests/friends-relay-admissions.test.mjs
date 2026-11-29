@@ -20,6 +20,7 @@ const scope = { origin, relayId, generationId: id('1'), fingerprint: id('2'),
   grantId: 'member-enrollment-' + id('f'), profileId, deviceId };
 const result = { ...scope, expiresAtMs: at + 1000 };
 const requireCurrent = () => true;
+const publicRoute = ({ origin, relayId, generationId, fingerprint }) => ({ origin, relayId, generationId, tlsFingerprint: fingerprint });
 
 function openStorage(path = ':memory:') {
   const db = new DatabaseSync(path);
@@ -59,6 +60,7 @@ test('admission persists the exact authenticated result across SQLite reopen', a
     await storage.close();
     reopened = openStorage(path);
     const restored = new FriendsRelayAdmissions({ storage: reopened, profileId, clock: () => clock });
+    assert.deepEqual(await restored.listCurrentRoutes({ deviceId, requireCurrent }), { routes: [publicRoute(result)], nextCursor: null });
     const lease = await restored.acquire({ scope, requireCurrent });
     assert.deepEqual(lease.admission, { revision: 1, retired: false, result });
     assert.equal(await lease.withCurrentGrant(scope, current => current()), true);
@@ -69,6 +71,7 @@ test('admission persists the exact authenticated result across SQLite reopen', a
       assert.equal(await lease.withCurrentGrant(mismatched, () => assert.fail('mismatched snapshot entered the grant fence')), null);
     }
     clock = result.expiresAtMs;
+    assert.deepEqual(await restored.listCurrentRoutes({ deviceId, requireCurrent }), { routes: [], nextCursor: null });
     assert.equal(await restored.acquire({ scope, requireCurrent }), null);
     assert.equal(await lease.withCurrentGrant(scope, () => assert.fail('expired grant entered the fence')), null);
   } finally {
@@ -76,6 +79,94 @@ test('admission persists the exact authenticated result across SQLite reopen', a
     await reopened?.close();
     rmSync(directory, { recursive: true });
   }
+});
+
+test('explicit exact re-enrollment discovers a legacy admission without changing its revision', async t => {
+  const storage = openStorage();
+  t.after(() => storage.close());
+  const store = new FriendsRelayAdmissions({ storage, profileId, clock: () => at });
+  const legacy = { revision: 9, retired: false, result };
+  await storage.transaction(tx => tx.putState('friends-relay-admission', `${profileId}.${deviceId}.${relayId}`,
+    Buffer.from(JSON.stringify({ version: 1, ...legacy }))));
+  const list = () => store.listCurrentRoutes({ deviceId, requireCurrent });
+  assert.deepEqual(await store.read(scope), legacy);
+  assert.equal((await store.acquire({ scope, requireCurrent }))?.admission.revision, legacy.revision);
+  assert.deepEqual(await list(), { routes: [], nextCursor: null });
+  assert.equal((await store.save({ result, expectedRevision: 8, requireCurrent })).status, 'conflict');
+  assert.deepEqual(await list(), { routes: [], nextCursor: null });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await store.save({ result, expectedRevision: 9, requireCurrent }), { status: 'unchanged', admission: legacy });
+  }
+  assert.deepEqual(await list(), { routes: [publicRoute(result)], nextCursor: null });
+  assert.deepEqual(await store.read(scope), legacy);
+});
+
+test('bounded discovery preserves cursors across append and retirement and isolates devices', async t => {
+  const storage = openStorage();
+  t.after(() => storage.close());
+  const store = new FriendsRelayAdmissions({ storage, profileId, clock: () => at });
+  const records = Array.from({ length: 34 }, (_, index) => ({ ...result,
+    relayId: index.toString(16).padStart(64, '0'), origin: `https://relay${index}.pawtalk.net` }));
+  const otherDevice = id('4');
+  const otherRecord = { ...records[0], deviceId: otherDevice, generationId: id('3') };
+  for (const record of [...records.slice(0, 33), otherRecord]) {
+    assert.equal((await store.save({ result: record, expectedRevision: 0, requireCurrent })).status, 'saved');
+  }
+  const list = cursor => store.listCurrentRoutes({ deviceId, cursor, requireCurrent });
+  const first = await list();
+  assert.deepEqual(first, { routes: records.slice(0, 32).map(publicRoute), nextCursor: 1 });
+  assert.deepEqual(await store.listCurrentRoutes({ deviceId: otherDevice, requireCurrent }),
+    { routes: [publicRoute(otherRecord)], nextCursor: null });
+  for (const record of records.slice(0, 32)) {
+    assert.equal((await store.retire({ result: record, expectedRevision: 1, requireCurrent })).status, 'retired');
+  }
+  assert.equal((await store.save({ result: records[33], expectedRevision: 0, requireCurrent })).status, 'saved');
+  const replacement = { ...records[32], grantId: 'replacement-admission', generationId: id('6'), fingerprint: id('7') };
+  assert.equal((await store.save({ result: replacement, expectedRevision: 1, requireCurrent })).status, 'saved');
+  assert.deepEqual(await list(), { routes: [], nextCursor: first.nextCursor });
+  assert.deepEqual(await list(first.nextCursor), { routes: [publicRoute(replacement), publicRoute(records[33])], nextCursor: null });
+
+  const attacker = await storage.transaction(tx => tx.getState('friends-relay-admission-index', `${profileId}.${deviceId}.p1`));
+  attacker.fill(0, 32, 64);
+  await storage.transaction(tx => tx.putState('friends-relay-admission-index', `${profileId}.${deviceId}.p1`, attacker));
+  await assert.rejects(list(first.nextCursor), /Invalid protected Friends Relay admission index/);
+  await assert.rejects(store.save({ result: records[33], expectedRevision: 1, requireCurrent }),
+    /Invalid protected Friends Relay admission index/);
+});
+
+test('discovery never releases partial results after authority loss or clock rollback', async t => {
+  const storage = openStorage();
+  t.after(() => storage.close());
+  let now = at;
+  const store = new FriendsRelayAdmissions({ storage, profileId, clock: () => now });
+  assert.equal((await store.save({ result, expectedRevision: 0, requireCurrent })).status, 'saved');
+  let checks = 0;
+  assert.equal(await store.listCurrentRoutes({ deviceId, requireCurrent: () => ++checks < 4 }), null);
+  const controller = new AbortController();
+  checks = 0;
+  assert.equal(await store.listCurrentRoutes({ deviceId, signal: controller.signal, requireCurrent() {
+    if (++checks === 3) controller.abort();
+    return true;
+  } }), null);
+  checks = 0;
+  assert.equal(await store.listCurrentRoutes({ deviceId, requireCurrent() {
+    if (++checks === 3) now--;
+    return true;
+  } }), null);
+});
+
+test('loss at index commit rolls back both discovery and the new protected admission', async t => {
+  const storage = openStorage();
+  t.after(() => storage.close());
+  let live = true;
+  const fenced = { transaction: (work, beforeCommit) => storage.transaction(work, beforeCommit && (() => {
+    live = false;
+    beforeCommit();
+  })) };
+  const store = new FriendsRelayAdmissions({ storage: fenced, profileId, clock: () => at });
+  assert.deepEqual(await store.save({ result, expectedRevision: 0, requireCurrent: () => live }), { status: 'unavailable' });
+  assert.deepEqual(await store.read(scope), { revision: 0, retired: false, result: null });
+  assert.deepEqual(await store.listCurrentRoutes({ deviceId, requireCurrent }), { routes: [], nextCursor: null });
 });
 
 test('admission CAS and exact retirement reject late writes and do not revive the same retired grant', async t => {
