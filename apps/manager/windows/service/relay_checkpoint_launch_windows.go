@@ -124,8 +124,7 @@ func (launch *windowsRelayCheckpointLaunch) openBroker(root, room string, bindin
 	if err != nil {
 		return err
 	}
-	key := sha256.Sum256([]byte(binding.RelayID + ":" + binding.Generation + ":" + strings.ToLower(filepath.Base(room))))
-	path := filepath.Join(control, "relay-broker-"+hex.EncodeToString(key[:]))
+	path := filepath.Join(control, windowsRelayBrokerLeaf(binding.RelayID, binding.Generation, filepath.Base(room)))
 	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: security}
 	if err := windows.CreateDirectory(wide(path), &attributes); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return err
@@ -142,6 +141,11 @@ func (launch *windowsRelayCheckpointLaunch) openBroker(root, room string, bindin
 	}
 	launch.broker, launch.brokerPath = broker, path
 	return nil
+}
+
+func windowsRelayBrokerLeaf(relayID, generation, volume string) string {
+	key := sha256.Sum256([]byte(relayID + ":" + generation + ":" + strings.ToLower(volume)))
+	return "relay-broker-" + hex.EncodeToString(key[:])
 }
 
 func (launch *windowsRelayCheckpointLaunch) matches(root string, binding windowsRelayWorkerBinding, descriptor *windows.SECURITY_DESCRIPTOR,
