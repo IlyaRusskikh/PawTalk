@@ -968,6 +968,24 @@ class Runtime:
                     or labels.get(_RELAY_RESTORE_CREATION_LABEL) != restore_operation):
                 raise ValueError('Restore Docker volume creation could not be verified')
 
+    def require_retired_room_for_selection(self, state, config, *, deadline):
+        """Prove that the currently managed Community writer cannot reopen during selection."""
+        image = self.pinned_image(state)
+        with self.relay_reset_daemon(deadline=deadline):
+            self.assert_no_reset_worker(state)
+            self._require_relay_reset_volume_offline(state, None, deadline=deadline)
+            if not self.compose(state, config, 'ps', '-a', '-q', 'server').strip():
+                return
+            info = self.container(state, config)
+            _require_terminal_relay_container(info, state['volume'])
+            room = info.get('State') or {}
+            expected_image = _docker_run('image', 'inspect', '--format', '{{.Id}}', image,
+                                         timeout=_restore_timeout(deadline, _RELAY_RESET_DOCKER_TIMEOUT)).decode().strip()
+            if (not DIGEST.fullmatch(expected_image) or info.get('Image') != expected_image or room.get('Status') != 'exited'
+                    or room.get('Running') is not False or room.get('Restarting') is not False or room.get('Paused') is not False
+                    or type(room.get('Pid')) is not int or room['Pid'] != 0):
+                raise ValueError('Community source is not the exact retired Server container')
+
     def check_volume(self,state, *, deadline=None):
         self.names(state)
         options = {} if deadline is None else {'timeout': deadline - time.monotonic()}

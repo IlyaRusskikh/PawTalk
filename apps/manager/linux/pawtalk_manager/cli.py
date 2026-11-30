@@ -1256,12 +1256,15 @@ def relay_authority_command(controller, args):
         from .relay_checkpoint_archive import prepare_relay_recovery_room
         if not 1 <= args.timeout_seconds <= 3600:
             raise ValueError('Invalid Relay room candidate timeout')
-        receipt = prepare_relay_recovery_room(controller, args.checkpoint,
-                                               deadline=time.monotonic() + args.timeout_seconds,
-                                               attachment_limit=args.attachment_limit, byte_limit=args.relay_byte_limit,
-                                               room_byte_limit=args.room_byte_limit, verify_only=args.verify_only)
-        print(json.dumps({'status': 'prepared', 'checkpointOperation': receipt['checkpointOperation'],
-                          'candidateVolume': receipt['volume'], 'selected': False}))
+        if args.yes != args.select_community:
+            raise ValueError('Community volume selection requires both --select-community and --yes')
+        options = dict(deadline=time.monotonic() + args.timeout_seconds, attachment_limit=args.attachment_limit,
+                       byte_limit=args.relay_byte_limit, room_byte_limit=args.room_byte_limit)
+        receipt = (controller.select_relay_recovery_community(args.checkpoint, **options) if args.select_community
+                   else prepare_relay_recovery_room(controller, args.checkpoint, **options, verify_only=args.verify_only))
+        print(json.dumps({'status': 'selected' if args.select_community else 'prepared',
+                          'checkpointOperation': receipt['checkpointOperation'], 'candidateVolume': receipt['volume'],
+                          'selected': args.select_community}))
         return 0
     _require_relay_systemd(args)
     if args.action == 'status':
@@ -1352,7 +1355,10 @@ def arguments(argv):
     relay_reset.add_argument('--yes', action='store_true', required=True)
     room_candidate = relay_action.add_parser('room-candidate')
     room_candidate.add_argument('--checkpoint', required=True)
-    room_candidate.add_argument('--verify-only', action='store_true')
+    candidate_action = room_candidate.add_mutually_exclusive_group()
+    candidate_action.add_argument('--verify-only', action='store_true')
+    candidate_action.add_argument('--select-community', action='store_true')
+    room_candidate.add_argument('--yes', action='store_true')
     room_candidate.add_argument('--timeout-seconds', type=int, default=300)
     room_candidate.add_argument('--attachment-limit', type=int, default=4096)
     room_candidate.add_argument('--relay-byte-limit', type=int, default=64 * 1024**3)
@@ -1363,6 +1369,8 @@ def arguments(argv):
     uninstall.add_argument('--keep-data',action='store_true',required=True)
     uninstall.add_argument('--yes',action='store_true')
     args = p.parse_args(argv)
+    if args.command == 'relay-authority' and args.action == 'room-candidate' and args.yes != args.select_community:
+        p.error('Community volume selection requires both --select-community and --yes')
     if not args.command and not args.self_test:
         p.error('Choose a command')
     return args

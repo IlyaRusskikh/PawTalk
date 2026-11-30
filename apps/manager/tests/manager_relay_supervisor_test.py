@@ -105,6 +105,74 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         atomic.assert_not_called()
         run.assert_not_called()
 
+    def test_room_candidate_selection_dispatches_exact_local_scope_without_starting_services(self):
+        operation = 'a' * 32
+        volume = 'pawtalk-012345abcdef-restore-012345abcdef'
+        self.controller.select_relay_recovery_community = Mock(return_value={
+            'phase': 'selected', 'checkpointOperation': operation, 'volume': volume, 'restoreOperation': 'b' * 64,
+        })
+        args = self.arguments('room-candidate', '--checkpoint', operation, '--select-community', '--yes',
+                              '--timeout-seconds', '27', '--attachment-limit', '4', '--relay-byte-limit', '4096',
+                              '--room-byte-limit', '8192', no_systemd=True)
+        self.assertTrue(args.select_community)
+        self.assertTrue(args.yes)
+        self.assertFalse(args.verify_only)
+        stack, atomic, run = self.host_operations()
+        output = io.StringIO()
+        with (stack, redirect_stdout(output), patch.object(cli.time, 'monotonic', return_value=100),
+              patch.object(cli, '_require_relay_systemd') as require_systemd,
+              patch('pawtalk_manager.relay_checkpoint_archive.prepare_relay_recovery_room') as prepare):
+            self.assertEqual(cli.relay_authority_command(self.controller, args), 0)
+            self.controller.select_relay_recovery_community.assert_called_once_with(
+                operation, deadline=127, attachment_limit=4, byte_limit=4096, room_byte_limit=8192)
+            require_systemd.assert_not_called()
+            prepare.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {
+            'status': 'selected', 'checkpointOperation': operation, 'candidateVolume': volume, 'selected': True,
+        })
+        self.controller.provision_relay_authority.assert_not_called()
+        self.controller.registered_relay_id.assert_not_called()
+        self.controller.serve_relay_authority.assert_not_called()
+        atomic.assert_not_called()
+        run.assert_not_called()
+
+    def test_room_candidate_selection_requires_explicit_confirmation_and_excludes_verify(self):
+        operation = 'a' * 32
+        self.controller.select_relay_recovery_community = Mock()
+        for flags in (('--select-community',), ('--yes',), ('--select-community', '--verify-only', '--yes')):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.arguments('room-candidate', '--checkpoint', operation, *flags)
+
+        selection = self.arguments('room-candidate', '--checkpoint', operation, '--select-community', '--yes')
+        selection.yes = False
+        preparation = self.arguments('room-candidate', '--checkpoint', operation)
+        preparation.yes = True
+        stack, atomic, run = self.host_operations()
+        output = io.StringIO()
+        with (stack, redirect_stdout(output),
+              patch('pawtalk_manager.relay_checkpoint_archive.prepare_relay_recovery_room') as prepare):
+            for args in (selection, preparation):
+                with self.subTest(select_community=args.select_community), self.assertRaises(ValueError):
+                    cli.relay_authority_command(self.controller, args)
+            prepare.assert_not_called()
+        self.assertEqual(output.getvalue(), '')
+        self.controller.select_relay_recovery_community.assert_not_called()
+        atomic.assert_not_called()
+        run.assert_not_called()
+
+    def test_room_candidate_selection_denies_unprivileged_and_other_hosts(self):
+        self.controller.select_relay_recovery_community = Mock()
+        for platform, is_admin, root in [('linux', False, '/'), ('linux', True, '/other'), ('win32', True, '/')]:
+            with self.subTest(platform=platform, admin=is_admin, root=root):
+                self.controller.root = Path(root)
+                args = self.arguments('room-candidate', '--checkpoint', 'a' * 32, '--select-community', '--yes', root=root)
+                stack, atomic, run = self.host_operations(platform=platform, admin=is_admin)
+                with stack, self.assertRaisesRegex(ValueError, 'local Linux host Manager'):
+                    cli.relay_authority_command(self.controller, args)
+                self.controller.select_relay_recovery_community.assert_not_called()
+                atomic.assert_not_called()
+                run.assert_not_called()
+
     def test_windows_operator_can_provision_without_starting_a_service(self):
         args = self.arguments('provision', '--relay-id', self.relay_id, '--generation', self.generation)
         with (patch.object(cli, 'WINDOWS', True), patch.object(cli, 'admin', return_value=True),

@@ -1,6 +1,6 @@
 """Export one verified Relay checkpoint from private Manager storage."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import hashlib
 from io import BufferedReader, BytesIO, RawIOBase
@@ -494,25 +494,30 @@ def verify_relay_checkpoint_archive(controller, path, *, deadline, attachment_li
 
 @contextmanager
 def _with_current_relay_checkpoint_archive(controller, path, *, deadline, attachment_limit, byte_limit,
-                                          require_retired=False):
+                                          require_retired=False, _check_scope=None, _operation_locked=False):
     """Hold a match to the local final record for private restore preparation.
 
-    Call without either Manager lock held. Only use the staged streams within
+    Selection may supply an already held operation lock. Only use the staged streams within
     this scope, and do not start or wait on Server. A match does not establish
     writer continuity or authorize opening a Relay.
     """
     with verify_relay_checkpoint_archive(controller, path, deadline=deadline, attachment_limit=attachment_limit,
                                          byte_limit=byte_limit) as archive:
-        with (lock(controller.directory / _LOCK_FILE,
-                   timeout=_remaining_relay_host_window(deadline, 'checkpoint restore')),
-              lock(controller.relay_recovery.lock_file,
-                   timeout=_remaining_relay_host_window(deadline, 'checkpoint restore'))):
+        window = _remaining_relay_host_window(deadline, 'checkpoint restore')
+        # Export takes the checkpoint lock first. A caller already holding
+        # the operation lock cannot wait for an export expecting that lock.
+        with (lock(controller.directory / _LOCK_FILE, timeout=0 if _operation_locked else window),
+              nullcontext() if _operation_locked else lock(controller.relay_recovery.lock_file,
+                  timeout=_remaining_relay_host_window(deadline, 'checkpoint restore'))):
             expected = archive.checkpoint
             if require_retired:
                 expected = replace(expected, phase='retired', revision=expected.revision + 1)
             if _read_durable_checkpoint_record(controller, deadline) != expected:
                 raise ValueError('Relay archive does not match the exact durable final checkpoint')
-            _check_host_checkpoint_scope_locked(controller, archive.checkpoint.request)
+            if _check_scope is None:
+                _check_host_checkpoint_scope_locked(controller, archive.checkpoint.request)
+            else:
+                _check_scope(archive.checkpoint.request)
             _remaining_relay_host_window(deadline, 'checkpoint restore')
             yield archive
 
@@ -603,10 +608,11 @@ def _verify_room_archive_members(stream, deadline, *, addfile=None, windows=Fals
 
 
 @contextmanager
-def verify_relay_process_recovery_pair(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit):
+def verify_relay_process_recovery_pair(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit,
+                                       _check_scope=None, _operation_locked=False):
     """Read a locally published pair from pinned bytes under the current Host Anchor.
 
-    Call without Manager locks held. The room stream is read-only and is valid
+    The room stream is read-only and is valid
     only inside this scope. SQLite reconciliation and restore admission are separate.
     """
     if sys.platform != 'linux' or os.geteuid() != 0:
@@ -649,7 +655,8 @@ def verify_relay_process_recovery_pair(controller, operation_id, *, deadline, at
         archive = f'/proc/self/fd/{exports}/relay-checkpoint-{operation_id}.tar'
         with _with_current_relay_checkpoint_archive(controller, archive, deadline=deadline,
                                                     attachment_limit=attachment_limit, byte_limit=byte_limit,
-                                                    require_retired=True) as relay:
+                                                    require_retired=True, _check_scope=_check_scope,
+                                                    _operation_locked=_operation_locked) as relay:
             if (relay.checkpoint.request.operation_id != operation_id or relay.archive_sha256 != receipt['relaySHA256']
                     or relay.checkpoint.revision + 1 != receipt['checkpointRevision']):
                 raise ValueError('Relay archive does not match its recovery pair')
@@ -736,6 +743,15 @@ def _verify_room_candidate_membership(controller, relay, candidate, restore_oper
                                                             attachments=attachments, deadline=deadline)
 
 
+def _candidate_state(state, scope, receipt):
+    volume = receipt['volume']
+    prefix = state['project'] + '-restore-'
+    if (any(receipt[key] != value for key, value in scope.items()) or volume == state['volume']
+            or not volume.startswith(prefix) or not _hex(volume[len(prefix):], 12)):
+        raise ValueError('Relay room candidate does not match the retired checkpoint')
+    return {**state, 'volume': volume}
+
+
 def prepare_relay_recovery_room(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit, verify_only=False):
     """Prepare or recheck one private Community volume for the exact retired checkpoint."""
     if type(verify_only) is not bool:
@@ -748,12 +764,8 @@ def prepare_relay_recovery_room(controller, operation_id, *, deadline, attachmen
         previous = _read_room_candidate(controller)
         path = controller.directory / _ROOM_CANDIDATE_FILE
         if previous is not None and previous['checkpointOperation'] == operation_id:
-            volume, token = previous['volume'], previous['restoreOperation']
-            prefix = state['project'] + '-restore-'
-            if (any(previous[key] != value for key, value in scope.items()) or volume == state['volume']
-                    or not volume.startswith(prefix) or not _hex(volume[len(prefix):], 12)):
-                raise ValueError('Relay room candidate does not match the retired checkpoint')
-            candidate = {**state, 'volume': volume}
+            token = previous['restoreOperation']
+            candidate = _candidate_state(state, scope, previous)
             if previous['phase'] == 'prepared':
                 _verify_room_candidate_membership(controller, relay, candidate, token, deadline)
                 return previous

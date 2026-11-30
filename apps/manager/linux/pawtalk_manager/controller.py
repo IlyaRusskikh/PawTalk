@@ -1484,6 +1484,10 @@ class Controller:
     def restore_data(self,name,resume=True):
         return self._restore_snapshot(*self.snapshot(name), resume=resume)
 
+    def select_relay_recovery_community(self, operation, **options):
+        from .relay_room_selection import select_relay_recovery_community
+        return select_relay_recovery_community(self, operation, **options)
+
     def _restore_snapshot(self,meta,archive,*,resume):
         previous = meta['state']
         self.require_compatible_server(previous)
@@ -1550,6 +1554,10 @@ class Controller:
         if not self.journal.exists():
             return False
         entry = json.loads(self.journal.read_text())
+        if entry.get('kind') == 'relay-room-selection':
+            from .relay_room_selection import recover_relay_room_selection
+            recover_relay_room_selection(self)
+            return True
         if entry['phase'] == 'migration-prepared':
             raise RuntimeError('Protected migration is prepared. Use pawtalkctl migration status, activate or rollback')
         if entry['phase'] == 'migration-activating':

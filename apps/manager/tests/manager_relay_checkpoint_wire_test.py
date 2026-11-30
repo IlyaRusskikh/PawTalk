@@ -694,6 +694,63 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             start.assert_not_called()
         self.assertEqual(reopened.state_file.read_bytes(), state)
 
+    def test_confirmed_room_selection_recovers_exact_quarantined_volume_after_pointer_write(self):
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(self.room_tar()))
+        operation = json.loads(path.read_bytes())['checkpointOperation']
+        manager = self.scope.manager
+        previous = manager.state()
+        options = dict(deadline=time.monotonic() + 20, attachment_limit=2, byte_limit=2**24, room_byte_limit=64*1024)
+        candidate_file = manager.directory / 'relay-room-candidate.json'
+
+        def fail_after_pointer(file, value):
+            save(file, value)
+            if file == manager.state_file:
+                raise OSError('fixture crash after selecting volume')
+
+        with (patch.object(manager.runtime, 'import_backup') as imported,
+              patch.object(manager.runtime, 'verify_recovered_relay_membership') as verify,
+              patch.object(manager.runtime, 'require_retired_room_for_selection') as retired,
+              patch.object(manager.runtime, 'verify_restored_volume') as token,
+              patch.object(manager.runtime, 'start') as start,
+              patch.object(manager, 'config', return_value={})):
+            candidate = prepare_relay_recovery_room(manager, operation, **options)
+            selected = {**previous, 'volume': candidate['volume']}
+            retired.side_effect = ValueError('source is running')
+            with self.assertRaisesRegex(ValueError, 'source is running'):
+                manager.select_relay_recovery_community(operation, **options)
+            self.assertEqual(manager.state(), previous)
+            self.assertFalse(manager.journal.exists())
+            retired.side_effect = None
+
+            with patch('pawtalk_manager.relay_room_selection.save', side_effect=fail_after_pointer):
+                with self.assertRaisesRegex(OSError, 'fixture crash after selecting volume'):
+                    manager.select_relay_recovery_community(operation, **options)
+            self.assertEqual(manager.state(), selected)
+            self.assertTrue(manager.journal.exists())
+            floor = release.read_relay_recovery_floor(manager.directory)
+            authority = floor['authority']
+            self.assertTrue(controller._relay_authority_quarantined(authority))
+
+            save(candidate_file, {**candidate, 'restoreOperation': '0' * 64})
+            with lock(manager.relay_recovery.lock_file, timeout=0):
+                with self.assertRaisesRegex(ValueError, 'different candidate evidence'):
+                    manager.recover()
+            self.assertTrue(manager.journal.exists())
+            save(candidate_file, candidate)
+            with lock(manager.relay_recovery.lock_file, timeout=0):
+                self.assertTrue(manager.recover())
+            self.assertFalse(manager.journal.exists())
+            self.assertEqual(manager.state(), selected)
+            restore = manager._relay_restore_for_reset(selected, authority['relayId'], authority['generation'], None)
+            self.assertEqual(restore['restoreOperation'], candidate['restoreOperation'])
+            self.assertEqual(restore['archiveSha256'], candidate['roomSHA256'])
+            self.assertEqual(manager.select_relay_recovery_community(operation, **options), candidate)
+            self.assertEqual(retired.call_count, 3)
+            self.assertGreaterEqual(verify.call_count, 3)
+            token.assert_called_once_with(selected, candidate['restoreOperation'], deadline=options['deadline'])
+            imported.assert_called_once()
+            start.assert_not_called()
+
     def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
         path, deadline = self.terminal_export(fail_stop=True)
         self.assertTrue(path.is_file())
