@@ -95,7 +95,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
   verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
-  const { friendTargetHeader, directConsentRefreshHeader, ...claimFields } = claims;
+  const { friendTargetHeader, directConsentRefreshHeader, refreshedConsentReceiptHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -161,6 +161,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
             ...(consentReceiptHeader !== undefined && { 'PawTalk-Consent-Receipt': consentReceiptHeader }),
+            ...(refreshedConsentReceiptHeader !== undefined && { 'PawTalk-Refreshed-Consent-Receipt': refreshedConsentReceiptHeader }),
           });
           break;
         default:
@@ -4563,5 +4564,54 @@ test('receipt recovery requires an advertised capability and uses bounded canoni
     assert.equal(connection.supportsConsentReceiptRecovery, false);
     await assert.rejects(connection.getConsentReceipt({ digest }, guard), denied);
     connection.close();
+  }
+});
+
+test('refreshed receipt sends only the current consent and original anchor through the local guard', async t => {
+  const input = { digest: hexId('a'), anchorDigest: hexId('b') };
+  const ciphertext = Buffer.from([2, 255]);
+  const guard = { withSend: handoff => handoff() };
+  let replyBody = { ciphertext: null };
+  const relay = await fixture(t, (received, response, reply) => {
+    assert.deepEqual(received, { op: 'getRefreshedConsentReceipt', ...input });
+    reply(response, 200, replyBody);
+    return true;
+  }, undefined, { directConsentRefreshHeader: '1', refreshedConsentReceiptHeader: '1' }, true, false,
+  undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1', '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsRefreshedConsentReceipt, true);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt(input), invalid);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt({ digest: input.digest }, guard), invalid);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt({ ...input, anchorDigest: input.digest }, guard), invalid);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt({ ...input, anchorDigest: 'bad' }, guard), invalid);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt({ ...input, peerDeviceId: hexId('c') }, guard), invalid);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt(input, {
+    withSend() { throw Object.assign(new Error('local fence'), denied); },
+  }), denied);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+
+  assert.equal(await mailbox.getRefreshedConsentReceipt(input, guard), null);
+  replyBody = { ciphertext: ciphertext.toString('base64') };
+  assert.deepEqual(await mailbox.getRefreshedConsentReceipt(input, guard), ciphertext);
+  replyBody = { ciphertext: replyBody.ciphertext.replace(/=+$/, '') };
+  await assert.rejects(mailbox.getRefreshedConsentReceipt(input, guard), protocol);
+  await assert.rejects(mailbox.getRefreshedConsentReceipt(input, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+});
+
+test('refreshed receipt requires explicit capability with both base capabilities and both direct scopes', async t => {
+  const input = { digest: hexId('a'), anchorDigest: hexId('b') };
+  for (const [refreshed, refresh, receipt, scopes, advertised] of [
+    [undefined, '1', '1', 12, false], [['1', '1'], '1', '1', 12, false], ['2', '1', '1', 12, false],
+    ['1', undefined, '1', 12, false], ['1', '1', undefined, 12, false],
+    ['1', '1', '1', 4, true], ['1', '1', '1', 8, true],
+  ]) {
+    const relay = await fixture(t, () => assert.fail('ineligible lookup must not reach Relay'), undefined,
+      { directConsentRefreshHeader: refresh, refreshedConsentReceiptHeader: refreshed, scopes }, true, false,
+      undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1', '1', receipt);
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsRefreshedConsentReceipt, advertised);
+    await assert.rejects(mailbox.getRefreshedConsentReceipt(input, { withSend: handoff => handoff() }), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    mailbox.close();
   }
 });

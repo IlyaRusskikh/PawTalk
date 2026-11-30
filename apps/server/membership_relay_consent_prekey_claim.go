@@ -120,12 +120,12 @@ func (mailbox relayDeviceMailbox) consentPreKeyPeer(ctx context.Context, tx *sql
 
 func (mailbox relayDeviceMailbox) consentPreKeyEndpoints(ctx context.Context, tx *sql.Tx, now time.Time, digest string,
 	retained relayDirectRoutePairParticipant, terms relayDirectConsentTerms,
-) (relayDirectRoutePairParticipant, string, error) {
+) (relayDirectRoutePairParticipant, relaySiblingCollection, error) {
 	denied := relayDirectRoutePairParticipant{}
 	scope := mailbox.gate.authority.scope
 	present, err := relayStrictRouteTablePresent(ctx, tx, relaySiblingConsentCollectionTable)
 	if err != nil || !present {
-		return denied, "", errRelayDirectRouteDenied
+		return denied, relaySiblingCollection{}, errRelayDirectRouteDenied
 	}
 	row, err := decodeRelaySiblingCollection(tx.QueryRowContext(ctx, `SELECT `+relaySiblingCollectionColumns+`
 		FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?
@@ -134,14 +134,14 @@ func (mailbox relayDeviceMailbox) consentPreKeyEndpoints(ctx context.Context, tx
 			AND json_extract(body,'$.OfferDigest')=?)=1`,
 		scope.RelayID, scope.GenerationID, digest, now.UnixMilli(), scope.RelayID, scope.GenerationID, digest))
 	if err != nil || row.Retained != retained || row.OfferDigest != digest {
-		return denied, "", errRelayDirectRouteDenied
+		return denied, relaySiblingCollection{}, errRelayDirectRouteDenied
 	}
 	first, peer := terms.route.First, terms.route.Second
 	if first != retained {
 		first, peer = peer, first
 	}
 	if first != retained || peer.Device != row.Sibling || peer.RosterHead != row.SiblingRoster {
-		return denied, "", errRelayDirectRouteDenied
+		return denied, relaySiblingCollection{}, errRelayDirectRouteDenied
 	}
-	return peer, row.AttemptID, nil
+	return peer, row, nil
 }

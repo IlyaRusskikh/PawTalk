@@ -15,7 +15,7 @@ import (
 
 func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture *relayDirectRouteTestFixture,
 	host *directConsentHostFixture, retained, sibling, excluded *relayAttachmentHTTPTestPeer, siblingDevice relayDirectRoutePairDevice,
-	rosterHead, digest, anchorDigest, attemptID string, recoverReceipt bool,
+	rosterHead, digest, anchorDigest, attemptID string, recoverReceipt bool, afterReceipt func([]byte),
 ) {
 	t.Helper()
 	send := func(peer *relayAttachmentHTTPTestPeer, request map[string]any, code int, response any) {
@@ -105,6 +105,10 @@ func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture 
 		send(retained, readReceipt, http.StatusOK, &recovered)
 		if !bytes.Equal(recovered.Ciphertext, receipt) || host.transitions != before+2 {
 			t.Fatal("read or retry changed the original ciphertext or Host authority")
+		}
+		if afterReceipt != nil {
+			afterReceipt(receipt)
+			return
 		}
 	} else {
 		send(retained, readReceipt, http.StatusForbidden, nil)

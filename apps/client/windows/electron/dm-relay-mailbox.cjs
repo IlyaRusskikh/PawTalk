@@ -274,6 +274,20 @@ function friendTargetFrom(reply, { knownRevision, recipientDeviceId }) {
   return Object.freeze({ peerDeviceId, issuedNotBeforeMs, expiresAtMs, roster, chain });
 }
 
+function consentReceiptFrom(reply) {
+  if (!isShape(reply, ['ciphertext'])) throw mailboxError('PROTOCOL');
+  const { ciphertext } = reply;
+  if (ciphertext === null) return null;
+  if (typeof ciphertext !== 'string' || ciphertext.length > 4 * Math.ceil(maxConsentReceiptBytes / 3)) {
+    throw mailboxError('PROTOCOL');
+  }
+  const bytes = Buffer.from(ciphertext, 'base64');
+  if (bytes.length < 2 || bytes.length > maxConsentReceiptBytes || bytes.toString('base64') !== ciphertext) {
+    throw mailboxError('PROTOCOL');
+  }
+  return bytes;
+}
+
 function acknowledgementFrom(reply) {
   if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
 }
@@ -584,6 +598,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
   let supportsConsentReceiptRecovery = false;
+  let supportsRefreshedConsentReceipt = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -641,6 +656,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             const receiptRecovery = response.headersDistinct['pawtalk-consent-receipt'];
             supportsConsentReceiptRecovery = supportsSiblingConsent && supportsConsentPreKey &&
               receiptRecovery?.length === 1 && receiptRecovery[0] === '1';
+            const refreshedReceipt = response.headersDistinct['pawtalk-refreshed-consent-receipt'];
+            supportsRefreshedConsentReceipt = supportsConsentReceiptRecovery && supportsDirectConsentRefresh &&
+              refreshedReceipt?.length === 1 && refreshedReceipt[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -929,6 +947,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
     get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
+    get supportsRefreshedConsentReceipt() { return supportsRefreshedConsentReceipt; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },
@@ -1204,19 +1223,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async getConsentReceipt(input, guard) {
       if (!supportsConsentReceiptRecovery) throw mailboxError('DENIED');
-      return directConsentControl('getConsentReceipt', input, ['digest'], guard, reply => {
-        if (!isShape(reply, ['ciphertext'])) throw mailboxError('PROTOCOL');
-        const { ciphertext } = reply;
-        if (ciphertext === null) return null;
-        if (typeof ciphertext !== 'string' || ciphertext.length > 4 * Math.ceil(maxConsentReceiptBytes / 3)) {
-          throw mailboxError('PROTOCOL');
-        }
-        const bytes = Buffer.from(ciphertext, 'base64');
-        if (bytes.length < 2 || bytes.length > maxConsentReceiptBytes || bytes.toString('base64') !== ciphertext) {
-          throw mailboxError('PROTOCOL');
-        }
-        return bytes;
-      });
+      return directConsentControl('getConsentReceipt', input, ['digest'], guard, consentReceiptFrom);
+    },
+    async getRefreshedConsentReceipt(input, guard) {
+      if (!supportsRefreshedConsentReceipt) throw mailboxError('DENIED');
+      if (input?.digest === input?.anchorDigest) throw mailboxError('INVALID');
+      return directConsentControl('getRefreshedConsentReceipt', input, ['digest', 'anchorDigest'], guard, consentReceiptFrom);
     },
     async invalidateDirectConsent(input, guard) {
       await directConsentControl('invalidateDirectConsent', input, ['digest', 'requestId'], guard, acknowledgementFrom);

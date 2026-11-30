@@ -13,18 +13,26 @@ import (
 )
 
 func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
-	testRelayDirectConsentSiblingCollectionSignedTLS(t, false, false)
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, false, false, "")
 }
 
 func TestRelayDirectConsentSiblingPreKeyClaimSignedTLS(t *testing.T) {
-	testRelayDirectConsentSiblingCollectionSignedTLS(t, true, false)
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, true, false, "")
 }
 
 func TestRelayDirectConsentSiblingReceiptSignedTLS(t *testing.T) {
-	testRelayDirectConsentSiblingCollectionSignedTLS(t, true, true)
+	testRelayDirectConsentSiblingCollectionSignedTLS(t, true, true, "")
 }
 
-func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey, recoverReceipt bool) {
+func TestRelayDirectConsentRefreshedReceiptSignedTLS(t *testing.T) {
+	for _, check := range []string{"revoke", "expiry"} {
+		t.Run(check, func(t *testing.T) {
+			testRelayDirectConsentSiblingCollectionSignedTLS(t, true, true, check)
+		})
+	}
+}
+
+func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey, recoverReceipt bool, refreshCheck string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
@@ -61,6 +69,10 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey,
 	mailbox := relayDeviceMailbox{gate: publisher.gate, broker: &relayDeviceMailboxTestBroker{}, authorize: authorizeStoredRelayDirectRoute,
 		maxTTL: time.Minute, limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		directConsent: &relayDirectConsentHTTPPolicy{limits: publisher.limits, maxOffers: 2}}
+	if refreshCheck != "" {
+		mailbox.directConsent.maxOffers = 4
+		mailbox.authorize = authorizeConsentManagedRelayDirectRoute(publisher.limits.policy)
+	}
 	dialDisabled := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	policy := *mailbox.directConsent
 	policy.sibling = &relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 5 * time.Second}
@@ -92,6 +104,9 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey,
 		wantReceiptCapability := ""
 		if recoverReceipt && capability != "" {
 			wantReceiptCapability = "1"
+		}
+		if headers.Get("PawTalk-Refreshed-Consent-Receipt") != wantReceiptCapability {
+			t.Fatal("unexpected refreshed consent-receipt capability")
 		}
 		if headers.Get("PawTalk-Consent-Receipt") != wantReceiptCapability {
 			t.Fatal("unexpected consent-receipt capability")
@@ -221,7 +236,17 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey,
 		t.Fatal("both exact confirmations did not activate the new route")
 	}
 	if claimPreKey {
+		var withRefresh func([]byte)
+		if refreshCheck != "" {
+			withRefresh = func(ciphertext []byte) {
+				exerciseRefreshedConsentReceiptTLS(t, ctx, publisher, fixture, host, retainedPeer, siblingPeer,
+					originalPeer, sibling, ready.Digest, anchorOffer.Digest, renewed.AttemptID, ciphertext, refreshCheck,
+					func(device relayDirectRoutePairDevice, scopes relayRequestScope) *relayAttachmentHTTPTestPeer {
+						return open(dial, device, scopes, "1")
+					})
+			}
+		}
 		exerciseRelaySiblingPreKeyClaim(t, ctx, fixture, host, retainedPeer, siblingPeer, originalPeer,
-			sibling, original.RosterHead, ready.Digest, anchorOffer.Digest, refreshed.AttemptID, recoverReceipt)
+			sibling, original.RosterHead, ready.Digest, anchorOffer.Digest, refreshed.AttemptID, recoverReceipt, withRefresh)
 	}
 }

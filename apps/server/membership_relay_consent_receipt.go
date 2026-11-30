@@ -67,25 +67,18 @@ func (mailbox relayDeviceMailbox) consentReceiptHTTP(ctx context.Context, contro
 				retained = terms.route.Second
 			}
 		}
-		sibling, attempt, err := mailbox.consentPreKeyEndpoints(ctx, tx, now, request.digest, retained, terms)
+		sibling, collection, err := mailbox.consentPreKeyEndpoints(ctx, tx, now, request.digest, retained, terms)
 		if err != nil || (publish && sibling != actor) {
 			return errRelayDirectRouteDenied
 		}
-		spent, err := relaypolicy.HasConsentSignalPreKeyAllocation(ctx, tx, scope, relaypolicy.ConsentSignalPreKeyClaim{
-			ConsentDigest: request.digest, AttemptID: attempt,
-			RequesterID: retained.Device.ProfileID, RequesterDeviceID: retained.Device.DeviceID,
-			RequesterGrantID: retained.GrantID, RequesterRosterHead: retained.RosterHead,
-			RecipientID: sibling.Device.ProfileID, RecipientDeviceID: sibling.Device.DeviceID,
-			RecipientGrantID: sibling.GrantID, RecipientRosterHead: sibling.RosterHead,
-		})
-		if err != nil || !spent {
-			return errRelayDirectRouteDenied
+		if err := requireConsentReceiptAllocation(ctx, tx, scope, request.digest, collection, retained, sibling); err != nil {
+			return err
 		}
 		present, err := relayStrictRouteTablePresent(ctx, tx, relaypolicy.ConsentSignalReceiptTable)
 		if err != nil || !present {
 			return errRelayDirectRouteDenied
 		}
-		deadline = time.UnixMilli(min(sessionExpiry, status.ExpiresAtMS))
+		deadline = time.UnixMilli(min(sessionExpiry, status.ExpiresAtMS, collection.ExpiresAtMS))
 		if !deadline.After(now) {
 			return errRelayDirectRouteDenied
 		}
@@ -132,4 +125,20 @@ func (mailbox relayDeviceMailbox) consentReceiptHTTP(ctx context.Context, contro
 			Ciphertext []byte `json:"ciphertext"`
 		}{ciphertext})
 	})
+}
+
+func requireConsentReceiptAllocation(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, digest string,
+	collection relaySiblingCollection, retained, sibling relayDirectRoutePairParticipant,
+) error {
+	spent, err := relaypolicy.HasConsentSignalPreKeyAllocation(ctx, tx, scope, relaypolicy.ConsentSignalPreKeyClaim{
+		ConsentDigest: digest, AttemptID: collection.AttemptID,
+		RequesterID: retained.Device.ProfileID, RequesterDeviceID: retained.Device.DeviceID,
+		RequesterGrantID: retained.GrantID, RequesterRosterHead: retained.RosterHead,
+		RecipientID: sibling.Device.ProfileID, RecipientDeviceID: sibling.Device.DeviceID,
+		RecipientGrantID: sibling.GrantID, RecipientRosterHead: sibling.RosterHead,
+	})
+	if err != nil || !spent {
+		return errRelayDirectRouteDenied
+	}
+	return nil
 }
