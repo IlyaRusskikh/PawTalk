@@ -263,6 +263,11 @@ function openTransaction(connection, profileId) {
     return stateKey('dm-text-mutation-origin', [identifier(owner), identifier(peerId), identifier(messageId)].join('.'));
   }
 
+  function sharedPinTextKey(owner, peerId, authorProfileId, messageId) {
+    if (authorProfileId !== owner && authorProfileId !== peerId) throw new Error('Invalid Friends shared pin author');
+    return stateKey('dm-shared-pin-text', [identifier(owner), identifier(peerId), identifier(authorProfileId), identifier(messageId)].join('.'));
+  }
+
   async function readTextMutationFact(key) {
     const record = await read(key, 98, 98);
     if (record === null) return null;
@@ -2036,6 +2041,28 @@ function openTransaction(connection, profileId) {
       timelineKeys(owner, peerId);
       const key = outgoingTextMutationOrigin(owner, peerId, messageId);
       return run(() => connection.put(key, Buffer.from(bookmarkMarker), true));
+    },
+    allowSharedPinTextReference({ profileId: owner, peerId, authorProfileId, messageId, friendSinceMs }) {
+      timelineKeys(owner, peerId);
+      if (!validHistoryTime(friendSinceMs)) throw new Error('Invalid Friends shared pin room');
+      const key = sharedPinTextKey(owner, peerId, authorProfileId, messageId);
+      const record = Buffer.alloc(8);
+      record.writeBigUInt64BE(BigInt(friendSinceMs));
+      return run(() => connection.put(key, record, true));
+    },
+    readSharedPinTextReference({ profileId: owner, peerId, authorProfileId, messageId, friendSinceMs }) {
+      const timeline = timelineKeys(owner, peerId);
+      if (!validHistoryTime(friendSinceMs)) throw new Error('Invalid Friends shared pin room');
+      const key = sharedPinTextKey(owner, peerId, authorProfileId, messageId);
+      const outgoing = authorProfileId === owner;
+      return run(async () => {
+        const deleted = outgoing ? timeline.outgoingDeleted : timeline.incoming.deleted;
+        if (await read(deleted + messageId, 32, 32) !== null) return 'unavailable';
+        const bodyKey = outgoing ? timeline.outgoing + messageId : logicalMessageKey({ senderProfileId: peerId, recipientProfileId: owner }, messageId);
+        if (await connection.get(bodyKey) === null) return outgoing ? 'unavailable' : 'missing';
+        const marker = await read(key, 8, 8);
+        return marker?.readBigUInt64BE() === BigInt(friendSinceMs) ? 'ready' : 'unavailable';
+      });
     },
     prepareOutgoingTextMutation(scope) {
       const { profileId: owner, peerId, messageId, localDeviceId, peerDeviceIds, nowMs } = scope;

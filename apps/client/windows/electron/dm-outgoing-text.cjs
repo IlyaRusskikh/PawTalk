@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMText } = require('./dm-message-delivery.cjs');
 const { encodeDMFileRecoveryRequest } = require('./dm-file-recovery-control.cjs');
 const { encodeDMTextMutation } = require('./dm-text-mutation.cjs');
+const { encodeDMSharedPin } = require('./dm-shared-pin.cjs');
 const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readTextDispatch, recordTextPrepared } = require('./dm-outgoing-history.cjs');
@@ -12,6 +13,7 @@ const namespace = 'dm-outgoing-text';
 const markerVersion = 1;
 const fileRecoveryMarkerVersion = 2;
 const textMutationMarkerVersion = 3;
+const sharedPinMarkerVersion = 4;
 const digestOffset = 33;
 const expiryOffset = 65;
 const revisionOffset = 73;
@@ -47,14 +49,14 @@ async function readMarker(tx, key) {
   const marker = await tx.getState(namespace, key);
   if (marker === null) return null;
   if (!Buffer.isBuffer(marker) || marker.length !== markerBytes ||
-      ![markerVersion, fileRecoveryMarkerVersion, textMutationMarkerVersion].includes(marker[0])) {
+      ![markerVersion, fileRecoveryMarkerVersion, textMutationMarkerVersion, sharedPinMarkerVersion].includes(marker[0])) {
     throw new Error('Invalid outgoing DM text marker');
   }
   const expiresAtMs = Number(marker.readBigUInt64BE(expiryOffset));
   const revision = Number(marker.readBigUInt64BE(revisionOffset));
   if (!isPositiveInteger(expiresAtMs) || !isPositiveInteger(revision)) throw new Error('Invalid outgoing DM text marker');
   return { marker, expiresAtMs, revision, fileRecovery: marker[0] === fileRecoveryMarkerVersion,
-    textMutation: marker[0] === textMutationMarkerVersion };
+    textMutation: marker[0] === textMutationMarkerVersion, sharedPin: marker[0] === sharedPinMarkerVersion };
 }
 
 function encodeMarker(messageId, digest, expiresAtMs, revision, type) {
@@ -111,7 +113,7 @@ async function readPrepared(tx, storage, address, key, nowMs) {
   const staged = await readMarker(tx, key);
   if (!staged || staged.expiresAtMs <= nowMs || staged.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
   if (staged.fileRecovery && !await currentFileRecovery(tx, address, staged.marker.toString('hex', 1, digestOffset), nowMs)) return null;
-  if (!staged.fileRecovery && !staged.textMutation && await readTextDispatch(tx, address) === 'retired') return null;
+  if (!staged.fileRecovery && !staged.textMutation && !staged.sharedPin && await readTextDispatch(tx, address) === 'retired') return null;
   const packet = await tx.getOutgoing(address);
   return packet ? { packet, staged } : null;
 }
@@ -173,6 +175,14 @@ async function stageOutgoingDMTextMutation({ storage, address: input, mutation, 
   const plaintext = encodeDMTextMutation(address, mutation, binding);
   return stageOutgoingDMPacket({ storage, address, key, messageId: mutation.messageId, plaintext,
     expiresAtMs: mutation.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: textMutationMarkerVersion });
+}
+
+async function stageOutgoingDMSharedPin({ storage, address: input, sharedPin, binding, requireCurrent, now = Date.now }) {
+  if (typeof requireCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid outgoing Friends shared pin');
+  const { address, key } = addressScope(input);
+  const plaintext = encodeDMSharedPin(address, sharedPin, binding);
+  return stageOutgoingDMPacket({ storage, address, key, messageId: sharedPin.messageId, plaintext,
+    expiresAtMs: sharedPin.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: sharedPinMarkerVersion });
 }
 
 async function stageOutgoingDMPacket({ storage, address, key, messageId, plaintext, expiresAtMs, requireCurrent,
@@ -264,7 +274,7 @@ async function countPendingOutgoingDMTextFromTransaction(tx, { storage, senderPr
     if (!entry.startsWith(recipientProfileId)) continue;
     const { address, key } = addressScope(queueAddress(owner, entry));
     const prepared = await readPrepared(tx, storage, address, key, nowMs);
-    if (prepared && !prepared.staged.fileRecovery && !prepared.staged.textMutation && prepared.packet.receiptDigest === null) count++;
+    if (prepared && !prepared.staged.fileRecovery && !prepared.staged.textMutation && !prepared.staged.sharedPin && prepared.packet.receiptDigest === null) count++;
   }
   return count;
 }
@@ -274,11 +284,11 @@ async function countPendingOutgoingDMTextFromTransaction(tx, { storage, senderPr
 async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
   const { address, key } = addressScope(input);
   const stored = await readMarker(tx, key);
-  const packet = stored && !stored.fileRecovery && !stored.textMutation && await tx.getOutgoing(address);
+  const packet = stored && !stored.fileRecovery && !stored.textMutation && !stored.sharedPin && await tx.getOutgoing(address);
   if (!packet) return null;
   return { messageId: stored.marker.toString('hex', 1, digestOffset), expiresAtMs: stored.expiresAtMs,
     ciphertextDigest: createHash('sha256').update(packet.ciphertext).digest('hex'), acknowledged: isHexId(packet.receiptDigest) };
 }
 
-module.exports = { stageOutgoingDMText, stageOutgoingDMFileRecovery, stageOutgoingDMTextMutation, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
+module.exports = { stageOutgoingDMText, stageOutgoingDMFileRecovery, stageOutgoingDMTextMutation, stageOutgoingDMSharedPin, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
   countPendingOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction };

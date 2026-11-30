@@ -10,6 +10,7 @@ const { createFriendsNativeConsentProvider } = require('../electron/friends-nati
 const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
 const { writeNotificationPreferences } = require('../electron/friends-notification-preferences.cjs');
 const { readDMTextMutationReceipt } = require('../electron/dm-text-mutation-receive.cjs');
+const { readDMSharedPinReceipt } = require('../electron/dm-shared-pin-receive.cjs');
 const { outgoingAcceptanceKey } = require('../electron/dm-outgoing-history.cjs');
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
@@ -164,6 +165,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   const interactiveAddresses = new Map();
   const qualifyNotifications = process.env.PAWTALK_QUALIFY_FRIENDS_TOAST === '1';
   const qualifyTextMutation = process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1';
+  const qualifySharedPins = process.env.PAWTALK_QUALIFY_SHARED_PINS === '1';
   const notificationOffers = [];
   let allowSiblingInteractive = false;
   let senderClockOffset = 0;
@@ -199,6 +201,10 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
           snapshots.get(party).some(({ context, digest }) => digest === permission.consentDigest &&
             context.peerProfileId === permission.peerProfileId && context.peerDeviceId === permission.peerDeviceId);
       } } }),
+      ...(qualifySharedPins && { sharedPins: { supportsPeer: permission =>
+        permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
+        snapshots.get(party).some(({ context, digest }) => digest === permission.consentDigest &&
+          context.peerProfileId === permission.peerProfileId && context.peerDeviceId === permission.peerDeviceId) } }),
     });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
@@ -848,6 +854,73 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       const secondPage = await secondHistory.conversation({ peerId: sender.local.profileId });
       assert.deepEqual(await secondHistory.markConversationRead(secondPage.readToken), { status: 'marked' });
       assert.equal(await sender.storage.transaction(tx => readDMReadReceiptEvidenceFromTransaction(tx, addresses[1])), null);
+    }
+    if (qualifySharedPins) {
+      const firstHistory = await startHistory(first);
+      async function expectPin(service, peerId, direction, pinned) {
+        const page = await service.conversation({ peerId });
+        assert.equal(page.canSharePins, true);
+        const request = { peerId, token: page.deliveryToken, messages: [{ messageId, direction }] };
+        assert.deepEqual(await service.readSharedPins(request, requireCurrent), {
+          status: 'ready', items: [{ messageId, direction, pinned }],
+        });
+        assert.deepEqual(await service.readSharedPins(request, () => false), { status: 'locked' });
+        return { peerId, token: page.deliveryToken, messageId, direction };
+      }
+      async function queuedAddresses(party) {
+        const { profileId: senderProfileId, deviceId: senderDeviceId } = party.local;
+        const raw = await party.storage.transaction(tx => tx.getState('dm-outgoing-text-queue', `${senderProfileId}.${senderDeviceId}`));
+        if (raw === null) return [];
+        assert.ok(raw[0] === 1 && (raw.length - 1) % 96 === 0);
+        const result = [];
+        for (let offset = 1; offset < raw.length; offset += 96) result.push({ senderProfileId, senderDeviceId,
+          recipientProfileId: raw.toString('hex', offset, offset + 32), recipientDeviceId: raw.toString('hex', offset + 32, offset + 64),
+          envelopeId: raw.toString('hex', offset + 64, offset + 96) });
+        return result;
+      }
+      async function publish(actor, service, targets, request, pinned) {
+        const known = new Set((await queuedAddresses(actor)).map(address => address.envelopeId));
+        assert.equal((await service.setSharedPin({ ...request, pinned }, () => false)).status, 'locked');
+        assert.equal((await service.setSharedPin({ ...request, pinned }, requireCurrent)).status, 'queued');
+        assert.equal((await service.setSharedPin({ ...request, pinned }, requireCurrent)).status, 'unchanged');
+        const copies = (await queuedAddresses(actor)).filter(address => !known.has(address.envelopeId));
+        assert.equal(copies.length, targets.length);
+        return Promise.all(targets.map(async target => {
+          const copy = copies.find(address => address.recipientDeviceId === target.local.deviceId);
+          assert.ok(copy);
+          const deadline = Date.now() + 14_000;
+          for (;;) {
+            const packet = await actor.storage.transaction(tx => tx.getOutgoing(copy));
+            const saved = await target.storage.transaction(tx => readDMSharedPinReceipt(tx, copy));
+            if (saved && packet.receiptDigest) {
+              assert.equal(saved.toString('hex', 0, 32), digest(packet.ciphertext));
+              assert.equal(digest(saved.subarray(64)), packet.receiptDigest);
+              return { recipientDeviceId: target.local.deviceId, envelopeId: copy.envelopeId,
+                ciphertextDigest: digest(packet.ciphertext), receiptDigest: packet.receiptDigest };
+            }
+            if (Date.now() >= deadline) assert.fail('Shared pin receipt did not settle for the exact authorized remote device');
+            await delay(45, undefined, { signal });
+          }
+        }));
+      }
+      const ownerRequest = await expectPin(history, peerId, 'outgoing', false);
+      const sharedPinReceipts = await publish(sender, history, recipients, ownerRequest, true);
+      const peerRequest = await expectPin(firstHistory, sender.local.profileId, 'incoming', true);
+      await expectPin(secondHistory, sender.local.profileId, 'incoming', true);
+      const [sharedUnpinReceipt] = await publish(first, firstHistory, [sender], peerRequest, false);
+      await expectPin(history, peerId, 'outgoing', false);
+      await expectPin(firstHistory, sender.local.profileId, 'incoming', false);
+      // The writer's second device is outside the peer-addressed route.
+      await expectPin(secondHistory, sender.local.profileId, 'incoming', true);
+      await Promise.all(parties.map(party => stopHistory(party)));
+      for (const party of parties) party.storage = party.open('open');
+      await expectPin(await startHistory(sender), peerId, 'outgoing', false);
+      await expectPin(await startHistory(first), sender.local.profileId, 'incoming', false);
+      const fanoutReceipts = [firstDelivered, secondDelivered].map((saved, index) => ({
+        recipientDeviceId: addresses[index].recipientDeviceId, envelopeId: addresses[index].envelopeId,
+        ciphertextDigest: digest(saved.ciphertext), receiptDigest: saved.receiptDigest,
+      }));
+      return { fanoutMessageId: messageId, fanoutReceipts, sharedPinReceipts, sharedUnpinReceipt };
     }
     if (qualifyTextMutation) {
       const peerHistory = [await startHistory(first), secondHistory];

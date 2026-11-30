@@ -100,7 +100,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyFiles || historyInteractive || historyFanout || embeddedLive {
 		timeout = 55 * time.Second
 	}
-	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" || os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" {
+	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" || os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" || os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" {
 		timeout = 100 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
@@ -301,6 +301,10 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			// The fixture retains both original copies, two authored changes,
 			// and the receipt for each addressed copy.
 			mailbox.limits.MaxReservations = 12
+		}
+		if os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" {
+			// Two original copies, two shared pins, one reverse unpin and their receipts.
+			mailbox.limits.MaxReservations = 10
 		}
 	}
 	if friendRequest {

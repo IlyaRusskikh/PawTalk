@@ -40,7 +40,7 @@ class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations,
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
   const entries = new Map();
@@ -659,6 +659,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
       ...(textMutations && { textMutations }),
+      ...(sharedPins && { sharedPins }),
       ...(typeof attachments?.supportsRecoveryPeer === 'function' && { supportsFileRecovery: attachments.supportsRecoveryPeer }),
       ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
       ...(alternateDevices && { withAlternateSendTarget: alternateDevices.withSendTarget }),
@@ -668,7 +669,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     ...(profileOutbox && { profileExchange: Object.freeze({ ...profileOutbox, read: readPeerProfile }) }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
-      attachments: files?.incoming, interactive, profileExchange, textMutations }) });
+      attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins }) });
 }
 
 module.exports = { createNativeFriendsDirectMessaging };

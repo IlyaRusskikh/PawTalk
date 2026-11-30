@@ -143,6 +143,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativeInteractive = nativeSignal?.interactive;
   const textMutations = nativeSignal?.textMutations;
+  const sharedPins = nativeSignal?.sharedPins;
   const profileExchange = nativeSignal?.profileExchange;
   const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
@@ -157,6 +158,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory, deferOriginals: true } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
     ...(textMutations && { textMutations }),
+    ...(sharedPins && { sharedPins }),
     ...(profileExchange && { profileExchange }),
   });
   const openAlternateConsentReceiver = () =>
@@ -884,11 +886,16 @@ module.exports = Object.freeze({
     const attachments = nativeSignal?.attachments;
     const interactive = nativeSignal?.interactive;
     const textMutations = nativeSignal?.textMutations;
+    const sharedPins = nativeSignal?.sharedPins;
     const profileExchange = nativeSignal?.profileExchange;
     let nativeInteractive;
     if (textMutations !== undefined && (requireCompleteTextRoster !== true || inbox !== undefined ||
         typeof textMutations?.supportsPeer !== 'function')) {
       throw new Error('Development Friends text mutation transport cannot be configured');
+    }
+    if (sharedPins !== undefined && (directTextTTL === undefined || requireCompleteTextRoster !== true || inbox !== undefined ||
+        typeof sharedPins?.supportsPeer !== 'function')) {
+      throw new Error('Development Friends shared pin transport cannot be configured');
     }
     if (interactive !== undefined) {
       const { ttl, pageLimit, limits, supportsPeer } = interactive ?? {};
@@ -998,6 +1005,7 @@ module.exports = Object.freeze({
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           interactive: nativeInteractive,
           textMutations: textMutations && Object.freeze({ supportsPeer: textMutations.supportsPeer.bind(textMutations) }),
+          sharedPins: sharedPins && Object.freeze({ supportsPeer: sharedPins.supportsPeer.bind(sharedPins) }),
           profileExchange: nativeProfileExchange,
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,

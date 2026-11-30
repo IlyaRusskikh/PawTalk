@@ -122,13 +122,14 @@ function bindInteractive(policy, lease, address, storage, current) {
 
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
-function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations,
+function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins,
   clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
       typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') ||
       (profileExchange !== undefined && typeof profileExchange?.supportsPeer !== 'function') ||
-      (textMutations !== undefined && typeof textMutations?.supportsPeer !== 'function') || typeof clock !== 'function') {
+      (textMutations !== undefined && typeof textMutations?.supportsPeer !== 'function') ||
+      (sharedPins !== undefined && typeof sharedPins?.supportsPeer !== 'function') || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
   const interactivePolicy = readInteractivePolicy(interactive);
@@ -245,8 +246,19 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
             return true;
           },
         }) : null;
+      const pinScope = sharedPins && nativeInteractiveScope(lease, false);
+      let usedPin = false;
+      const pinAllowed = () => current() && sharedPins.supportsPeer(pinScope.permission) === true;
+      const sharedPin = pinScope && isTime(context.friendSinceMs) && typeof lease.verifyPair === 'function' &&
+        pinAllowed() ? Object.freeze({ binding: pinScope, clock, friendSinceMs: context.friendSinceMs,
+          async authorize(tx) {
+            if (!pinAllowed() || await lease.verifyPair(tx) !== true || !pinAllowed()) return false;
+            usedPin = true;
+            return true;
+          },
+        }) : null;
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
-        (!usedMutation || mutationAllowed());
+        (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
         tracksIncomingTextRead: true,
@@ -255,6 +267,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(events && { interactive: events.interactive }),
         ...(profile && { profile }),
         ...(textMutation && { textMutation }),
+        ...(sharedPin && { sharedPin }),
         requireCurrent: peerCurrent, withCurrent, release,
         beforeCommit() { if (!peerCurrent()) throw stale(); } });
     } finally {

@@ -159,6 +159,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   canInteract?: true;
   canCreateInteractive?: true;
   canMutateText?: true;
+  canSharePins?: true;
   profileExchange?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -321,6 +322,12 @@ interface Window {
       ({ action: 'edit'; text: string } | { action: 'delete' })): Promise<{
       status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
     }>;
+    setFriendsSharedPin?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing'; pinned: boolean }): Promise<{
+      status: 'queued' | 'unchanged' | 'unavailable' | 'locked' | 'invalid-request';
+    }>;
+    readFriendsSharedPins?(input: { peerId: string; token: string; messages: { messageId: string; direction: 'incoming' | 'outgoing' }[] }): Promise<
+      { status: 'ready'; items: { messageId: string; direction: 'incoming' | 'outgoing'; pinned: boolean }[] } |
+      { status: 'unavailable' | 'locked' | 'invalid-request' }>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;

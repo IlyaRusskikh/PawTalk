@@ -43,6 +43,11 @@ func TestRelayFriendsTextMutationElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsSharedPinsElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_SHARED_PINS", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
+}
+
 func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
 }
@@ -343,6 +348,8 @@ type relayFanoutNativeResult struct {
 	ReadReceipt                 *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
 	TextRetryReceipts           []relayFanoutNativeReceipt   `json:"textRetryReceipts"`
 	TextMutationReceipts        [][]relayFanoutNativeReceipt `json:"textMutationReceipts"`
+	SharedPinReceipts           []relayFanoutNativeReceipt   `json:"sharedPinReceipts"`
+	SharedUnpinReceipt          *relayFanoutNativeReceipt    `json:"sharedUnpinReceipt"`
 	NotificationPolicyQualified bool                         `json:"notificationPolicyQualified"`
 }
 
@@ -383,6 +390,9 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	}
 	if os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" && len(result.TextMutationReceipts) != 2 {
 		t.Fatal("native Relay fanout did not qualify edit and deletion")
+	}
+	if os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" && (len(result.SharedPinReceipts) != 2 || result.SharedUnpinReceipt == nil) {
+		t.Fatal("native Relay fanout did not qualify both directions of shared pins")
 	}
 }
 
@@ -522,6 +532,12 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 	if len(result.TextRetryReceipts) != 0 {
 		additionalAttempts = append(additionalAttempts, result.TextRetryReceipts)
 	}
+	if len(result.SharedPinReceipts) != 0 {
+		additionalAttempts = append(additionalAttempts, result.SharedPinReceipts)
+	}
+	if result.SharedUnpinReceipt != nil {
+		expectedPackets += 2
+	}
 	for _, receipts := range additionalAttempts {
 		expectedPackets += 2 * len(receipts)
 	}
@@ -587,6 +603,15 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 			expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
 			expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
 		}
+	}
+	if receipt := result.SharedUnpinReceipt; receipt != nil {
+		if receipt.RecipientDeviceID != sender.DeviceID || !validHexID(receipt.EnvelopeID, 64) ||
+			seenEnvelopes[receipt.EnvelopeID] || receipt.EnvelopeID == result.MessageID ||
+			!brokerDigests[receipt.CiphertextDigest] || !brokerDigests[receipt.ReceiptDigest] {
+			t.Fatal("reverse unpin was not attached to its exact committed recipient and ciphertext")
+		}
+		expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.CiphertextDigest, 1}] = true
+		expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, recipient.DeviceID, receipt.ReceiptDigest, 1}] = true
 	}
 	if len(expected) != expectedPackets || len(brokerDigests) != expectedPackets || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {
 		t.Fatal("fanout physical envelopes or encrypted digests overlap")

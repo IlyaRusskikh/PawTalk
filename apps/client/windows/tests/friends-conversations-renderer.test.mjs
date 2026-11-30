@@ -4718,8 +4718,66 @@ async function runFriendsTypingLifecycle() {
   }
 }
 
+async function runSharedPinsActions() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const opens = [], reads = [], changes = [];
+  const clears = new Set();
+  const token = '4'.repeat(32);
+  const messageId = 'c'.repeat(64);
+  const reference = { messageId, direction:'incoming' };
+  const selection = { peerId, token, messages:[reference] };
+  const profile = getFriendsProfileAccess();
+  const historyAccess = {
+    list: () => { throw new Error('Shared pins opened an unrelated list'); },
+    read: () => { throw new Error('Shared pins opened unscoped history'); },
+    open: (...args) => deferred(opens, args),
+    onClear(callback) { clears.add(callback); return () => clears.delete(callback); },
+    readSharedPins: (...args) => deferred(reads, args),
+    setSharedPin: (...args) => deferred(changes, args),
+    setBookmark: () => { throw new Error('Shared pin used private bookmarks'); },
+  };
+  function render(notificationTarget) {
+    renderer.render(createElement(FriendsProfile, { ...profile, history:historyAccess, page:'friends',
+      notificationTarget, onNotificationHandled() {}, onCreated() {} }));
+  }
+  const menuItem = text => [...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === text);
+  const pinned = () => host.querySelector('.chat-message-pinned');
+  function rowMenu() {
+    host.querySelector('.friends-conversations-messages li').dispatchEvent(new MouseEvent('contextmenu',
+      { clientX:20, clientY:20, bubbles:true, cancelable:true }));
+  }
+  try {
+    render({ peerId, messageId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve({ status:'ready', peerId, deliveryToken:token, canSharePins:true, nextCursor:null, outgoingHistory:true,
+      items:[{ ...reference, text:'Shared pin fixture text', sequence:1, bookmarked:true }] });
+    (await request(reads, 0, [selection])).resolve({ status:'ready', items:[{ ...reference, pinned:false }] });
+    check(host.querySelector('.friends-message-bookmark.is-bookmarked'), 'Shared-pin projection changed a personal bookmark');
+    await delay(50);
+    rowMenu();
+    (await until(() => menuItem('Закрепить для обоих'), 'Shared pin was not exposed to the message recipient')).click();
+    (await request(changes, 0, [{ peerId, token, ...reference, pinned:true }])).resolve({ status:'queued' });
+    (await request(reads, 1, [selection])).resolve({ status:'ready', items:[{ ...reference, pinned:true }] });
+    await until(pinned, 'Local durable shared pin was not shown');
+    rowMenu();
+    (await until(() => menuItem('Открепить для обоих'), 'The shared unpin action was unavailable')).click();
+    const pending = await request(changes, 1, [{ peerId, token, ...reference, pinned:false }]);
+    for (const clear of clears) clear();
+    pending.resolve({ status:'queued' });
+    await delay(65);
+    check(!pinned() && !host.textContent.includes('Shared pin fixture text') && reads.length === 2,
+      'An old shared pin action refreshed a locked conversation');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

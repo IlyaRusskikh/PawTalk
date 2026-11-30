@@ -16,6 +16,7 @@ import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './Fr
 import { FriendsPeerProfileDialog, type FriendsPeerProfileAccess } from './FriendsPeerProfileDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { FriendsTypingIndicator, useFriendsTyping, type FriendsTypingAccess } from './FriendsTyping';
+import { useFriendsSharedPins } from './FriendsSharedPins';
 import { t } from './i18n';
 import { MessageText } from './MessageText';
 import { Modal } from './Modal';
@@ -58,6 +59,8 @@ export type FriendsHistoryAccess = {
     status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
   }>;
   mutateText?: NonNullable<Window['desktop']>['mutateFriendsText'];
+  setSharedPin?: NonNullable<Window['desktop']>['setFriendsSharedPin'];
+  readSharedPins?: NonNullable<Window['desktop']>['readFriendsSharedPins'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -85,6 +88,7 @@ type HistoryView = Page & {
   canInteract?: true;
   canCreateInteractive?: true;
   canMutateText?: true;
+  canSharePins?: true;
   profileExchange?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
@@ -201,6 +205,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
     canCreateInteractive: firstPage ? confirmed?.canCreateInteractive : previous.canCreateInteractive,
     canMutateText: firstPage ? confirmed?.canMutateText : previous.canMutateText,
+    canSharePins: firstPage ? confirmed?.canSharePins : previous.canSharePins,
     profileExchange: firstPage ? confirmed?.profileExchange : previous.profileExchange,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
@@ -227,7 +232,7 @@ type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElem
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText, mutateText,
-  setBookmark, listBookmarks,
+  setBookmark, listBookmarks, setSharedPin, readSharedPins,
   notifications, typing, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -241,6 +246,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [view, setView] = useState<View | null>(null);
   const typingScope = view?.kind === 'conversation' && view.status === 'ready' && !view.deliveryRouteMissing ? view : undefined;
   const composerTyping = useFriendsTyping(typing, typingScope?.peerId, typingScope?.deliveryToken, onClear);
+  const pinScope = view?.kind === 'conversation' && view.status === 'ready' && view.canSharePins ? view : undefined;
+  const sharedPins = useFriendsSharedPins(readSharedPins, pinScope?.peerId, pinScope?.deliveryToken, pinScope?.items, onClear, onActivity);
+  const [pinError, setPinError] = useState<string>();
   const [checkingResume, setCheckingResume] = useState(Boolean(open && (resume || acceptedPeer)));
   const openingAcceptedPeer = useRef(acceptedPeer);
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -501,6 +509,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, attachmentToken: page.attachmentToken,
               canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
               canMutateText: page.canMutateText,
+              canSharePins: page.canSharePins,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -1231,7 +1240,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   function openMessageMenu(item: HistoryItem, anchor: HTMLElement, x: number, y: number) {
     if (!view || view.kind === 'list' || view.status !== 'ready' || document.hidden || !document.hasFocus()) return false;
-    if (!(copyText && item.text) && !canReply && !canRemoveMessage(view, item)) return false;
+    if (!(copyText && item.text) && !canReply && !canRemoveMessage(view, item) &&
+        !(setSharedPin && sharedPins.states?.has(historyKey(item)))) return false;
     setMessageMenu({ key: historyKey(item), epoch: request.current, x, y, anchor });
     setCopyError(false);
     return true;
@@ -1882,6 +1892,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
+  function changeSharedPin(item: HistoryItem, pinned: boolean) {
+    if (!setSharedPin || !pinScope?.deliveryToken || !sharedPins.states?.has(historyKey(item))) return;
+    const { peerId, deliveryToken: token } = pinScope;
+    setPinError(undefined);
+    void runHistoryOperation(() => setSharedPin({ peerId, token, messageId: item.messageId, direction: item.direction ?? 'incoming', pinned }), result => {
+      if (result.status === 'queued' || result.status === 'unchanged') sharedPins.refresh();
+      else if (result.status !== 'locked') setPinError(token);
+    });
+  }
+
   if (checkingResume) return <p role="status">{t('Загружаем историю…')}</p>;
 
   const aliasDraft = aliasEditor?.draft ?? '';
@@ -1912,6 +1932,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       messageActions.push({ icon: 'trash', label: t('Удалить у всех'), disabled: busy, danger: true,
         action: () => afterMenuClose(() => requestTextMutation(menuItem.messageId, 'delete', messageMenu.anchor)) });
     }
+    const pinned = sharedPins.states?.get(historyKey(menuItem));
+    if (setSharedPin && pinScope && pinned !== undefined) messageActions.push({ icon: pinned ? 'pin-off' : 'pin',
+      label: t(pinned ? 'Открепить для обоих' : 'Закрепить для обоих'), disabled: busy,
+      action: () => afterMenuClose(() => changeSharedPin(menuItem, !pinned)) });
     if (canRemoveMessage(view, menuItem)) {
       const { text, messageId, direction } = menuItem;
       const remove = (skipConfirmation: boolean) => afterMenuClose(() => {
@@ -2046,6 +2070,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.status === 'ready' && resultKey && !timelineItems?.has(resultKey) && <p role="status">{t(view.cursor
             ? 'Чтобы найти выбранное сообщение, загрузите более раннюю историю.'
             : 'Выбранное сообщение больше недоступно в истории.')}</p>}
+          {pinError && pinError === pinScope?.deliveryToken && <p className="text-error" role="alert">{t('Не удалось изменить общее закрепление.')}</p>}
           {view.items.length > 0 && <ol className="friends-conversations-messages">
             {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
               const key = historyKey(item);
@@ -2062,7 +2087,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 canPreview || (view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item))) :
                 canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
               const contextHandlers = {
-                tabIndex: copyText && item.text && view.status === 'ready' && !rowHasActions ? 0 : -1,
+                tabIndex: ((copyText && item.text) || (setSharedPin && sharedPins.states?.has(key))) &&
+                  view.status === 'ready' && !rowHasActions ? 0 : -1,
                 onContextMenu(event: MouseEvent<HTMLLIElement>) {
                   if (!event.defaultPrevented && openMessageMenu(item, event.currentTarget, event.clientX, event.clientY)) {
                     event.preventDefault();
@@ -2081,6 +2107,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 referencedItem ? `${id}-${referenceKey}` : undefined;
               const quote = reference && <FriendsReplyQuote reply={reference} targetId={targetId}
                 attachmentName={referencedItem?.attachment?.name}/>;
+              const sharedPin = sharedPins.states?.get(key) === true && <span className="chat-message-pinned" role="img"
+                aria-label={t('Закреплённое сообщение')} title={t('Закреплённое сообщение')}>
+                <Icon name="pin" size={14}/>
+              </span>;
               const replyAction = canReply && <button type="button" className="icon-button" aria-label={t('Ответить')}
                 title={t('Ответить')} aria-disabled={writingConversation || searching || undefined}
                 onClick={() => selectReply({ messageId: item.messageId, direction: item.direction ?? 'incoming' })}>
@@ -2147,7 +2177,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   {item.edited && <small>{t('Изменено')}</small>}</div>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
-                {quote}
+                {sharedPin}{quote}
                 {body}
                 {view.kind === 'conversation' && <div className="friends-outgoing-actions">
                   {replyAction}
@@ -2186,7 +2216,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={key} id={rowId} {...contextHandlers} dir="auto">
                 {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
-                {quote}
+                {sharedPin}{quote}
                 {body}
                 {replyAction}
                 {setBookmark && view.status === 'ready' && <button type="button"

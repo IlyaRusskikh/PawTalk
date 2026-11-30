@@ -208,7 +208,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation,
+  textMutation, sharedPin,
   reportNewText = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -227,6 +227,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     let readReceiptRecord;
     let profileRecord;
     let textMutationRecord;
+    let sharedPinRecord;
     try {
       file = await tx.getIncomingFile?.(target) ?? null;
       interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
@@ -236,8 +237,16 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       readReceiptRecord = await require('./dm-read-receipt.cjs').readDMReadReceiptRecord(tx, target);
       profileRecord = await require('./dm-profile-receive.cjs').readDMProfileEnvelopeRecord(tx, target);
       textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
-      if (requireExistingAttachment && (file === null || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord)) {
+      sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
+      if (requireExistingAttachment && (file === null || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord || sharedPinRecord)) {
         throw new Error('No matching incoming DM file reservation');
+      }
+      if (sharedPinRecord !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord ||
+            !sharedPin?.isEstablishedPacket(packet)) throw new Error('Conflicting or unavailable incoming Friends shared pin');
+        const result = await sharedPin.receiver.retry(tx, sharedPinRecord, packetDigest);
+        requireCurrent();
+        return result;
       }
       if (textMutationRecord !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
@@ -285,6 +294,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       readReceiptRecord?.fill(0);
       profileRecord?.fill(0);
       textMutationRecord?.fill(0);
+      sharedPinRecord?.fill(0);
     }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
@@ -305,6 +315,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       if (kind === 'text' && pending === null) {
         const { receipt, messageId, newTextMessageId } = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext);
         const applied = textMutation ? await textMutation.receiver.applyAfterOriginal(tx, target, messageId, packetDigest) : {};
+        if (sharedPin && newTextMessageId && !applied.suppressNotification) await sharedPin.receiver.observeText(tx, target, messageId);
         requireCurrent();
         return { kind, duplicate: false, receipt, ...(applied.historyChanged && { historyChanged: true }),
           ...(reportNewText && newTextMessageId && !applied.suppressNotification && { newTextMessageId }) };
@@ -340,6 +351,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-text-mutation' && pending === null && textMutation?.isEstablishedPacket(packet)) {
         const result = await textMutation.receiver.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-shared-pin' && pending === null && sharedPin?.isEstablishedPacket(packet)) {
+        const result = await sharedPin.receiver.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

@@ -803,7 +803,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const readReceipt = kind === 'friends-read-receipt';
           if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
           if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored' ||
-              kind === 'friends-text-mutation') &&
+              kind === 'friends-text-mutation' || kind === 'friends-shared-pin') &&
               mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onTimelineChanged();
           }).catch(() => {});
@@ -933,6 +933,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             ...(interactive && { interactive }),
             ...(profile && { profile }),
             ...(peer.textMutation && { textMutation: peer.textMutation }),
+            ...(peer.sharedPin?.friendSinceMs === pair.friendSinceMs && { sharedPin: peer.sharedPin }),
             ...(fileRecovery && { fileRecovery }),
             withCurrent: work => withPeer(() => lookup.transaction(async () => {
               await checkPeer();
@@ -1381,6 +1382,65 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return changeOutgoingText({ ...selection, action: change.action, text: change.text }, confirmDocument, messaging?.stageTextMutation);
   }
 
+  function setSharedPin(input, confirmDocument) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+        Reflect.ownKeys(input).length !== 5 || !['peerId', 'messageId', 'token', 'direction', 'pinned'].every(key => Object.hasOwn(input, key))) {
+      return { status: 'invalid-request' };
+    }
+    const { direction, pinned } = input ?? {};
+    const selection = readAttachmentSelection({ peerId: input.peerId, messageId: input.messageId, token: input.token }, ['messageId', 'token']);
+    if (!selection || !['incoming', 'outgoing'].includes(direction) || typeof pinned !== 'boolean') return { status: 'invalid-request' };
+    return changeOutgoingText({ ...selection, direction, pinned }, confirmDocument, messaging?.stageSharedPin);
+  }
+
+  async function readSharedPins(input, confirmDocument) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Reflect.ownKeys(input).length !== 3 ||
+        !['peerId', 'token', 'messages'].every(key => Object.hasOwn(input, key))) return { status: 'invalid-request' };
+    const selection = readAttachmentSelection({ peerId: input.peerId, token: input.token }, ['token']);
+    const { messages } = input;
+    if (!selection || !Array.isArray(messages) || messages.length > 64 || messages.some(message =>
+      !message || typeof message !== 'object' || Reflect.ownKeys(message).length !== 2 || !Object.hasOwn(message, 'direction') ||
+      !Object.hasOwn(message, 'messageId') || !['incoming', 'outgoing'].includes(message.direction) ||
+      typeof message.messageId !== 'string' || !profilePattern.test(message.messageId))) return { status: 'invalid-request' };
+    if (new Set(messages.map(message => message.direction + '.' + message.messageId)).size !== messages.length) return { status: 'invalid-request' };
+    const scope = deliverySlot;
+    if (!scope || scope.peerId !== selection.peerId || scope.token !== selection.token ||
+        typeof confirmDocument !== 'function' || typeof messaging?.stageSharedPin !== 'function') return { status: 'unavailable' };
+    const epoch = revision;
+    const currentScope = () => allowed(epoch) && deliverySlot === scope && validAttachmentDocument(confirmDocument);
+    if (!currentScope()) return { status: 'locked' };
+    try {
+      const { readSharedPinWinner } = require('./dm-shared-pin-state.cjs');
+      const lease = await acquireAttachmentStore(epoch, scope.profileId);
+      return await runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
+        const live = () => profileId === scope.profileId && requireCurrent() && currentScope();
+        if (!live()) return { status: 'locked' };
+        const deviceId = await messaging.outbox?.getDeviceId({ profileId, signal });
+        if (!live()) return { status: 'locked' };
+        if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) return { status: 'unavailable' };
+        const { peerId, friendSinceMs, pairRevision } = scope;
+        const room = { profileId, peerId, deviceId, friendSinceMs };
+        const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+        return store.transaction(async tx => {
+          const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+          if (!live()) return { status: 'locked' };
+          if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision) return { status: 'unavailable' };
+          const items = [];
+          for (const { messageId, direction } of messages) {
+            const reference = { messageId, authorProfileId: direction === 'outgoing' ? profileId : peerId };
+            if (await tx.readSharedPinTextReference?.({ ...room, ...reference }) !== 'ready') continue;
+            const winner = await readSharedPinWinner(tx, room, reference);
+            if (!live()) return { status: 'locked' };
+            items.push({ messageId, direction, pinned: winner?.pinned === true });
+          }
+          return live() ? { status: 'ready', items } : { status: 'locked' };
+        });
+      }, true);
+    } catch (error) {
+      return { status: !currentScope() || error instanceof RequestActionRevoked ? 'locked' : 'unavailable' };
+    }
+  }
+
   async function changeOutgoingText(request, confirmDocument, stage) {
     if (!request) return { status: 'invalid-request' };
     const scope = deliverySlot;
@@ -1396,11 +1456,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!currentText()) return { status: 'locked' };
         const result = await stage({ store, profileId, peerId: scope.peerId, expectedPairRevision: scope.pairRevision,
           friendSinceMs: scope.friendSinceMs, messageId: request.messageId,
-          ...(request.action && { action: request.action, text: request.text }), signal, requireCurrent: currentText });
+          ...(request.action && { action: request.action, text: request.text }),
+          ...(typeof request.pinned === 'boolean' && { pinned: request.pinned, direction: request.direction }), signal, requireCurrent: currentText });
         if (!currentText()) return { status: 'locked' };
+        if (result?.status === 'unchanged' && typeof request.pinned === 'boolean') return { status: 'unchanged' };
         if (result?.status !== 'staged') return { status: 'unavailable' };
         lease.outbox?.worker?.wake();
-        if (request.action && onTimelineChanged) void Promise.resolve().then(() => {
+        if ((request.action || typeof request.pinned === 'boolean') && onTimelineChanged) void Promise.resolve().then(() => {
           if (currentText()) return onTimelineChanged();
         }).catch(() => {});
         return { status: 'queued' };
@@ -3124,6 +3186,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
           payload.deliveryToken = deliveryToken;
           if (typeof messaging?.stageTextMutation === 'function') payload.canMutateText = true;
+          if (typeof messaging?.stageSharedPin === 'function') payload.canSharePins = true;
           if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
             const outbox = current.interactiveOutbox?.outbox;
             if (typeof outbox?.stageAction === 'function') payload.canInteract = true;
@@ -3604,6 +3667,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     retryAttachment,
     retryText,
     mutateText,
+    setSharedPin,
+    readSharedPins,
     resumeOutbox,
     withRelaySelectionAccess,
     inspectSignalSetup,
@@ -3698,6 +3763,20 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     authorized(event);
     return document() ? result : { status: 'locked' };
   });
+  for (const [channel, method] of [
+    ['friends-conversation-set-pin', 'setSharedPin'], ['friends-conversation-read-pins', 'readSharedPins'],
+  ]) {
+    ipcMain.handle(channel, async (event, ...args) => {
+      authorized(event);
+      if (args.length !== 1) return { status: 'invalid-request' };
+      if (!captureAttachmentDocument) return { status: 'unavailable' };
+      let document;
+      try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+      const result = await history[method](args[0], document);
+      authorized(event);
+      return document() ? result : { status: 'locked' };
+    });
+  }
   for (const [channel, method, sendsText] of [
     ['friends-alternate-devices', 'listAlternateDevices'],
     ['friends-alternate-request', 'requestAlternateDevice'],

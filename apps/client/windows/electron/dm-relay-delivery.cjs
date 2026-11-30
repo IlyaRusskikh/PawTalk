@@ -9,6 +9,7 @@ const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = re
 const { outgoingAcceptanceKey, markTextDispatch } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
 const { createDMFileRecoveryReceiver } = require('./dm-file-recovery-control.cjs');
+const { createDMSharedPinReceiver } = require('./dm-shared-pin-receive.cjs');
 const { persistReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 
 const activeInboxPages = new WeakSet();
@@ -336,9 +337,16 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
           return true;
         } }),
       };
+      const sharedPin = !exact && peer.sharedPin && {
+        isEstablishedPacket: peer.isEstablishedPacket,
+        receiver: createDMSharedPinReceiver({ ...peer.sharedPin, expiresAtMs: reference.expiresAtMs, requireCurrent() {
+          verifyPacket();
+          return true;
+        } }),
+      };
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, signal, requireCurrent: verifyPacket, reportNewText: true,
+        textMutation, sharedPin, signal, requireCurrent: verifyPacket, reportNewText: true,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });
@@ -353,7 +361,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
         await publish(target, result.receipt);
       }
-      if (result.kind === 'friends-text-mutation') {
+      if (result.kind === 'friends-text-mutation' || result.kind === 'friends-shared-pin') {
         if (result.historyChanged === true) onTextCommitted?.(result.kind);
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
         await publish(target, result.receipt);
