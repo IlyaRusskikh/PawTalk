@@ -1514,10 +1514,20 @@ async function run() {
 
   const notificationReads = [];
   const notificationWrites = [];
+  const receiptPreferenceReads = [];
+  const receiptPreferenceWrites = [];
+  window.desktop.getFriendsReadReceiptPreferences = (...args) => deferred(receiptPreferenceReads, args);
+  window.desktop.setFriendsReadReceiptPreferences = (...args) => deferred(receiptPreferenceWrites, args);
   window.desktop.getFriendsNotificationPreferences = (...args) => deferred(notificationReads, args);
   window.desktop.setFriendsNotificationPreferences = (...args) => deferred(notificationWrites, args);
   const notificationDialog = () => profile()?.querySelector('dialog.friends-notification-preferences[open]');
   const notificationControls = () => [...(notificationDialog()?.querySelectorAll('select') ?? [])];
+  const receiptPreference = () => notificationDialog()?.querySelector('.friends-read-receipt-mode');
+  function selectReceiptPreference(mode) {
+    const control = receiptPreference();
+    control.value = mode;
+    control.dispatchEvent(new Event('change', { bubbles:true }));
+  }
   const notificationButton = label => [...(notificationDialog()?.querySelectorAll('button') ?? [])]
     .find(control => control.textContent.trim() === label);
   function selectNotification(index, value) {
@@ -1537,7 +1547,10 @@ async function run() {
   (await request(notificationReads, 0, [null])).resolve({
     status:'ready', preferences:{ ...globalNotification, muteUntilMs:Date.now() + 1200 },
   });
-  await until(() => notificationControls().length === 3, 'Global notification fields did not load');
+  (await request(receiptPreferenceReads, 0, [null])).resolve({ status:'ready', mode:'on', effective:true });
+  await until(() => notificationControls().length === 4 && receiptPreference()?.value === 'on', 'Global receipt preference did not show default On');
+  check(receiptPreference().options.length === 2 && !receiptPreference().querySelector('option[value=inherit]') &&
+    receiptPreferenceWrites.length === 0, 'Global receipt preference inherited or wrote on entry');
   check(notificationControls()[0].value === 'all' && notificationControls()[1].value === 'generic' &&
     !notificationControls()[0].querySelector('option[value=inherit]') && notificationButton('Сохранить').disabled &&
     notificationWrites.length === 0, 'Global notification dialog wrote settings on entry or exposed a per-peer choice');
@@ -1546,6 +1559,16 @@ async function run() {
     'An elapsed mute deadline stayed visible in the open dialog');
   selectNotification(0, 'silent');
   selectNotification(2, 'hour');
+  selectReceiptPreference('off');
+  (await request(receiptPreferenceWrites, 0, [null, 'off'])).resolve({ status:'unavailable' });
+  await until(() => receiptPreference()?.value === 'on' &&
+    notificationDialog()?.textContent.includes('Не удалось сохранить настройку квитанций.'),
+    'Failed receipt update lost the confirmed setting or hid the error');
+  check(notificationControls()[0].value === 'silent' && notificationControls()[2].value === 'hour' &&
+    notificationWrites.length === 0, 'Receipt setting applied or reset unsaved notification options');
+  selectReceiptPreference('off');
+  (await request(receiptPreferenceWrites, 1, [null, 'off'])).resolve({ status:'updated', mode:'off', effective:false });
+  await until(() => receiptPreference()?.value === 'off', 'Global receipt update did not display its result');
   (await until(() => !notificationButton('Сохранить')?.disabled && notificationButton('Сохранить'),
     'Global notification settings did not allow explicit save')).click();
   (await request(notificationWrites, 0, [null, 'silent', 'generic', 'hour'])).resolve({ status:'unavailable' });
@@ -1570,7 +1593,28 @@ async function run() {
   });
   await until(() => notificationControls()[0]?.value === 'inherit' &&
     notificationDialog()?.textContent.includes('Действующий режим: Без звука'), 'Peer notification settings omitted inheritance or effective mode');
+  (await request(receiptPreferenceReads, 1, [peerId])).resolve({ status:'ready', mode:'inherit', effective:false });
+  await until(() => receiptPreference()?.value === 'inherit' &&
+    notificationDialog()?.textContent.includes('Общая настройка квитанций: Выключены'), 'Peer default did not show the effective global receipt preference');
+  check(receiptPreference().options.length === 3 && receiptPreferenceWrites.length === 2, 'Peer inheritance wrote a preference on entry');
+  const originalReceiptLanguage = window.desktop.getLanguage;
+  window.desktop.getLanguage = async () => 'en';
+  await initializeLanguage();
+  await until(() => notificationDialog()?.textContent.includes('Global read receipt setting: Off') &&
+    receiptPreference()?.selectedOptions[0].textContent === 'Inherit', 'Receipt settings did not localize into English');
+  window.desktop.getLanguage = originalReceiptLanguage;
+  await initializeLanguage();
+  await until(() => notificationDialog()?.textContent.includes('Общая настройка квитанций: Выключены'), 'Receipt settings did not restore Russian');
   selectNotification(1, 'full');
+  selectReceiptPreference('on');
+  (await request(receiptPreferenceWrites, 2, [peerId, 'on'])).resolve({ status:'updated', mode:'on', effective:true });
+  await until(() => receiptPreference()?.value === 'on' && !notificationDialog()?.textContent.includes('Общая настройка квитанций:'),
+    'Per-peer receipt override did not update');
+  check(notificationControls()[1].value === 'full' && exactDraft('Notification fixture draft') && notificationWrites.length === 2,
+    'Peer receipt setting changed or saved unrelated preferences or the conversation draft');
+  selectReceiptPreference('inherit');
+  (await request(receiptPreferenceWrites, 3, [peerId, 'inherit'])).resolve({ status:'updated', mode:'inherit', effective:false });
+  await until(() => receiptPreference()?.value === 'inherit', 'Restoring global receipt inheritance did not apply');
   notificationButton('Сохранить').click();
   (await request(notificationWrites, 2, [peerId, 'inherit', 'full', 'keep'])).resolve({
     status:'updated', preferences: { ...inheritedNotification, preview:'full' }, effective: { ...effectiveNotification, preview:'full' },
@@ -1585,6 +1629,31 @@ async function run() {
   await delay(70);
   check(!notificationDialog() && !draftEditor() && notificationWrites.length === 3,
     'Late notification preferences reopened a protected view');
+  check(receiptPreferenceReads.length === 2 && receiptPreferenceWrites.length === 4,
+    'A late notification response queried or updated receipt preferences');
+
+  await enterFriends([{ peerId }]);
+  const receiptLockOpen = opens.length;
+  await click(peerId);
+  (await request(opens, receiptLockOpen, [peerId, null])).resolve({
+    ...history('e', 'Receipt preferences lock fixture'), peerId, draft:'Receipt protected draft', draftToken:'receipt-lock-draft',
+  });
+  await click(peerNotificationLabel);
+  (await request(notificationReads, 3, [peerId])).resolve({
+    status:'ready', preferences:inheritedNotification, effective:effectiveNotification,
+  });
+  (await request(receiptPreferenceReads, 2, [peerId])).resolve({ status:'ready', mode:'inherit', effective:false });
+  await until(receiptPreference, 'Receipt preferences lock fixture did not open');
+  selectReceiptPreference('off');
+  const lockedReceiptWrite = await request(receiptPreferenceWrites, 4, [peerId, 'off']);
+  for (const listener of listeners) listener();
+  await until(() => !notificationDialog() && !draftEditor(), 'Privacy clear left receipt preferences and draft visible');
+  lockedReceiptWrite.resolve({ status:'updated', mode:'off', effective:false });
+  await delay(40);
+  check(!notificationDialog() && !shown('Receipt protected draft') && notificationWrites.length === 3 &&
+    receiptPreferenceWrites.length === 5, 'Late receipt result reopened a protected setting or changed other preferences');
+  delete window.desktop.getFriendsReadReceiptPreferences;
+  delete window.desktop.setFriendsReadReceiptPreferences;
 
   const relationshipReads = [];
   const relationshipChanges = [];
@@ -1730,10 +1799,12 @@ async function run() {
   check(deliveryReads.length === 3, 'Expired text kept polling without activity');
   for (const listener of directoryListeners) listener();
   (await request(deliveryReads, 3, [peerId, deliveryToken, [oldPendingId]])).resolve({
-    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'device-delivered' }],
+    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'read' }],
   });
-  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставлено'),
-    'An open status dialog did not update from the authenticated receipt');
+  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Получена квитанция прочтения.'),
+    'An authenticated read receipt did not supersede an expired attempt and show the Read stage');
+  check(statusDialog().textContent.includes('Доставлено') && !statusDialog().querySelector('.is-future'),
+    'Read receipt did not preserve the delivered stage');
   statusDialog().querySelector('button[aria-label="Закрыть"]').click();
   await until(() => !statusDialog() && document.activeElement === pendingButton,
     'Live status changes replaced the button or lost focus');
@@ -2269,9 +2340,13 @@ async function run() {
   scroller.scrollTop = 0;
   const firstLiveIncoming = { messageId:sharedLiveMessageId, sequence:19, text:'Incoming same ID before the outgoing message' };
   const hiddenLiveMark = marks.length;
-  oldestNew.resolve({ status:'ready', items:[firstLiveIncoming], updateCursor:middleCursor, hasMore:true,
+  oldestNew.resolve({ status:'ready', items:[firstLiveIncoming],
+    changedItems:[{ ...ownItem, deliveryStatus:'read' }], updateCursor:middleCursor, hasMore:true,
     unreadFrom:19, readToken:'live-unread-above-viewport' });
   await until(() => messages().textContent.includes(firstLiveIncoming.text), 'Older unseen live batch was not appended');
+  check(messages().querySelector('li.friends-outgoing-message [aria-label="Прочитано"]') &&
+    !messages().querySelector('li:not(.friends-outgoing-message) [aria-label="Прочитано"]'),
+    'Live read receipt was lost or transferred to a different direction');
   check(messages().textContent.indexOf(firstLiveIncoming.text) < messages().textContent.indexOf(textToSend) &&
     draftEditor() === editor && editor.selectionStart === 2 && editor.selectionEnd === 7 && document.activeElement === editor &&
     scroller.scrollTop < 12, 'Live merge reordered the newer local send or moved focus, caret, or older scroll position');
@@ -2294,6 +2369,8 @@ async function run() {
   newestBatch.resolve({ status:'ready', items:[finalLiveIncoming, ownItem], updateCursor:latestCursor, hasMore:false,
     unreadFrom:20, readToken:'live-unread-proof' });
   await until(() => messages().textContent.includes(finalLiveIncoming.text), 'Continuation did not display the newest live batch');
+  check(messages().querySelector('li.friends-outgoing-message [aria-label="Прочитано"]'),
+    'Older authoritative row downgraded an authenticated read receipt');
   check(messages().textContent.split(textToSend).length === 2 && messages().textContent.indexOf(textToSend) <
     messages().textContent.indexOf(finalLiveIncoming.text), 'Catch-up duplicated or misplaced the staged outgoing message');
   check(exactDraft(replacementDraft) && document.activeElement === editor && opens.length === initialLiveOpen + 1,

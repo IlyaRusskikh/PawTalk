@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
+const { createDMReadReceiptReceiver } = require('./dm-read-receipt.cjs');
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
 const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
@@ -314,8 +315,12 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         },
         apply: request => peer.fileRecovery.apply(request, verifyPacket),
       }) : undefined;
+      const readReceipt = !exact && typeof peer.isEstablishedPacket === 'function' ? {
+        isEstablishedPacket: packet => peer.isEstablishedPacket(packet) === true,
+        receiver: createDMReadReceiptReceiver({ requireCurrent() { verifyPacket(); return true; } }),
+      } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
-        interactive: peer.interactive, recovery, signal, requireCurrent: verifyPacket });
+        interactive: peer.interactive, recovery, readReceipt, signal, requireCurrent: verifyPacket });
       committed = true;
       requireCurrent();
 
@@ -346,6 +351,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
           await publish(target, result.receipt);
         }
       }
+      if (result.kind === 'friends-read-receipt' && !result.duplicate) onTextCommitted?.(result.kind);
       if (result.kind === 'friends-file-recovery') {
         const { receipt, pending } = await recovery.finish(packetDigest);
         if (pending) {

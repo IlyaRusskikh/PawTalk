@@ -214,6 +214,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true);
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
+        ...(!bootstrap && { isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper }),
         ...(attachment && { attachment }),
         ...(events && { interactive: events.interactive }),
         requireCurrent: peerCurrent, withCurrent, release,

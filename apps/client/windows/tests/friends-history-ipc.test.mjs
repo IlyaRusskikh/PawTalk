@@ -11,6 +11,8 @@ const bookmarkSetChannel = 'friends-history-bookmark-set';
 const bookmarkListChannel = 'friends-history-bookmark-list';
 const notificationGetChannel = 'friends-notification-preferences-get';
 const notificationSetChannel = 'friends-notification-preferences-set';
+const receiptPreferencesGetChannel = 'friends-read-receipt-preferences-get';
+const receiptPreferencesSetChannel = 'friends-read-receipt-preferences-set';
 const listChannel = 'friends-conversations-list';
 const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
@@ -212,10 +214,16 @@ function fixture(read = async () => page, mayReply = () => true,
         notificationRequests.push(['set', ...args]);
         return { status: 'updated', preferences: { mode: args[0].mode, preview: args[0].preview, muteUntilMs: null } };
       },
+      async getReadReceiptPreferences() {
+        return { status: 'ready', mode: 'on', effective: true };
+      },
+      async setReadReceiptPreferences() {
+        return { status: 'updated', mode: 'off', effective: false };
+      },
     },
   });
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
-    notificationGetChannel, notificationSetChannel, listChannel, openChannel,
+    notificationGetChannel, notificationSetChannel, receiptPreferencesGetChannel, receiptPreferencesSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
@@ -248,6 +256,8 @@ function fixture(read = async () => page, mayReply = () => true,
     listBookmarks: (...args) => Promise.resolve().then(() => handlers.get(bookmarkListChannel)(event, ...args)),
     getNotificationPreferences: (...args) => Promise.resolve().then(() => handlers.get(notificationGetChannel)(event, ...args)),
     setNotificationPreferences: (...args) => Promise.resolve().then(() => handlers.get(notificationSetChannel)(event, ...args)),
+    getReceiptPreferences: (...args) => handlers.get(receiptPreferencesGetChannel)(event, ...args),
+    setReceiptPreferences: (...args) => handlers.get(receiptPreferencesSetChannel)(event, ...args),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
@@ -554,6 +564,20 @@ test('notification preference IPC accepts one request and fences both get and se
   assert.deepEqual(await getNotificationPreferences(read), { status: 'locked' });
   assert.deepEqual(await setNotificationPreferences(update), { status: 'locked' });
   assert.deepEqual(notificationRequests, [['get', read], ['set', update], ['get', read], ['set', update]]);
+});
+
+test('read receipt preference IPC fences protected settings and requires one request', async () => {
+  let current = true;
+  const { getReceiptPreferences, setReceiptPreferences } = fixture(async () => page, () => current);
+  const read = { peerId: null };
+  const write = { peerId: request.peerId, mode: 'off' };
+  assert.deepEqual(await getReceiptPreferences(), { status: 'invalid-request' });
+  assert.deepEqual(await setReceiptPreferences(write, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await getReceiptPreferences(read), { status: 'ready', mode: 'on', effective: true });
+  assert.deepEqual(await setReceiptPreferences(write), { status: 'updated', mode: 'off', effective: false });
+  current = false;
+  assert.deepEqual(await getReceiptPreferences(read), { status: 'locked' });
+  assert.deepEqual(await setReceiptPreferences(write), { status: 'locked' });
 });
 
 test('missing or extra history arguments never reach the private history service', async () => {

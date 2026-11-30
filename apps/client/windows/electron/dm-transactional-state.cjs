@@ -7,6 +7,7 @@ const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanc
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity, outgoingHistoryBody,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { readDMReadReceiptEvidenceFromTransaction } = require('./dm-read-receipt.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
@@ -225,6 +226,8 @@ function openTransaction(connection, profileId) {
       outgoingMedia: 'friends-media-locator.' + pair + '.outgoing.',
       interactiveRevision: 'interactive-history-revision.' + pair,
       interactiveChanges: 'interactive-history-change.' + pair + '.',
+      readReceiptRevision: 'read-receipt-history-revision.' + pair,
+      readReceiptChanges: 'read-receipt-history-change.' + pair + '.',
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
   }
 
@@ -495,9 +498,10 @@ function openTransaction(connection, profileId) {
     return { expired: expired !== null, retryFloor: await readSequence(timeline.outgoingFileRetried + messageId) };
   }
 
-  async function readOutgoingTransferFacts(outgoing, nowMs, retryFloor, includeText) {
+  async function readOutgoingTransferFacts(outgoing, nowMs, retryFloor, includeText, readMessageId) {
     const transfers = [];
     let delivered = false;
+    let wasRead = false;
     for (const { address, expiresAtMs } of outgoing.transfers) {
       const key = addressKey(address);
       // Old file attempts keep their receipt proof without loading their
@@ -508,12 +512,21 @@ function openTransaction(connection, profileId) {
       }
       const receipt = await read('delivered.' + key, 32, 32);
       if (receipt !== null) delivered = true;
+      if (readMessageId) {
+        const evidence = await readDMReadReceiptEvidenceFromTransaction({
+          getState: (namespace, key) => read(stateKey(namespace, key), maxStateBytes),
+        }, address);
+        if (evidence) {
+          if (evidence.messageId !== readMessageId) throw new Error('Mismatched outgoing DM read receipt');
+          wasRead = true;
+        }
+      }
       if (!current) continue;
       const accepted = await read(stateKey('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address)), 1, 1);
       if (accepted !== null && !accepted.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM acceptance');
       transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null });
     }
-    return { delivered, projected: delivered ? 'device-delivered' : projectOutgoingDelivery(transfers, nowMs),
+    return { delivered, projected: wasRead ? 'read' : delivered ? 'device-delivered' : projectOutgoingDelivery(transfers, nowMs),
       live: transfers.some(item => nowMs < item.expiresAtMs) };
   }
 
@@ -525,9 +538,19 @@ function openTransaction(connection, profileId) {
       ...(outgoing.attachment && { attachment: outgoing.attachment }) };
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
     const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
-    const { delivered, projected } = await readOutgoingTransferFacts(outgoing, nowMs, file?.retryFloor ?? 0, includeText);
+    const { delivered, projected } = await readOutgoingTransferFacts(outgoing, nowMs, file?.retryFloor ?? 0, includeText,
+      file ? undefined : messageId);
     const deliveryStatus = !delivered && file?.expired ? 'expired' : projected;
     return includeText ? projectReply(timeline, owner, peerId, { ...textItem, deliveryStatus }) : { messageId, deliveryStatus };
+  }
+
+  async function appendTimelineChange(timeline, headKey, prefix, record) {
+    const revision = sequenceNumber((await readSequence(headKey)) + 1);
+    const head = Buffer.alloc(8);
+    head.writeBigUInt64BE(BigInt(revision));
+    await connection.put(prefix + sequenceSuffix(revision), record, true);
+    await connection.put(headKey, head, false);
+    await advanceActivity(timeline.incoming);
   }
 
   async function readInboxProgress(history) {
@@ -1259,14 +1282,44 @@ function openTransaction(connection, profileId) {
         if (await read(deleted + messageId, 32, 32) !== null) return false;
         const body = outgoing ? timeline.outgoing + messageId : timeline.incoming.legacy + messageId;
         if (await connection.get(body) === null) throw new Error('Missing interactive DM history body');
-        const revision = sequenceNumber((await readSequence(timeline.interactiveRevision)) + 1);
-        const head = Buffer.alloc(8);
-        head.writeBigUInt64BE(BigInt(revision));
-        await connection.put(timeline.interactiveChanges + sequenceSuffix(revision),
-          Buffer.concat([Buffer.of(outgoing ? 1 : 0), Buffer.from(messageId, 'hex')]), true);
-        await connection.put(timeline.interactiveRevision, head, false);
-        await advanceActivity(timeline.incoming);
+        await appendTimelineChange(timeline, timeline.interactiveRevision, timeline.interactiveChanges,
+          Buffer.concat([Buffer.of(outgoing ? 1 : 0), Buffer.from(messageId, 'hex')]));
         return true;
+      });
+    },
+    markOutgoingReadReceipt({ profileId: owner, peerId, messageId }) {
+      const timeline = timelineKeys(owner, peerId);
+      identifier(messageId);
+      return run(async () => {
+        if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return false;
+        if (await connection.get(timeline.outgoing + messageId) === null) return false;
+        await appendTimelineChange(timeline, timeline.readReceiptRevision, timeline.readReceiptChanges, Buffer.from(messageId, 'hex'));
+        return true;
+      });
+    },
+    readConversationReadReceiptHead({ profileId: owner, peerId }) {
+      return run(() => readSequence(timelineKeys(owner, peerId).readReceiptRevision));
+    },
+    readConversationReadReceiptUpdates({ profileId: owner, peerId, after, limit = 25, nowMs }) {
+      if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
+          !Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid DM read receipt history cursor');
+      const timeline = timelineKeys(owner, peerId);
+      return run(async () => {
+        const head = await readSequence(timeline.readReceiptRevision);
+        if (after > head) throw new Error('Invalid DM read receipt history revision');
+        const through = after + Math.min(limit, head - after);
+        const items = [];
+        const seen = new Set();
+        for (let revision = through; revision > after; revision--) {
+          const record = await read(timeline.readReceiptChanges + sequenceSuffix(revision), 32, 32);
+          if (record === null) throw new Error('Missing DM read receipt history change');
+          const messageId = record.toString('hex');
+          if (seen.has(messageId)) continue;
+          seen.add(messageId);
+          const item = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs);
+          if (item?.deliveryStatus === 'read') items.push(item);
+        }
+        return { items, through, hasMore: through < head };
       });
     },
     readConversationInteractiveHead({ profileId: owner, peerId }) {
@@ -1824,6 +1877,9 @@ function openTransaction(connection, profileId) {
     delete operations.readConversationTimelineHead;
     delete operations.readConversationTimelineUpdates;
     delete operations.markInteractiveHistoryChanged;
+    delete operations.markOutgoingReadReceipt;
+    delete operations.readConversationReadReceiptHead;
+    delete operations.readConversationReadReceiptUpdates;
     delete operations.readConversationInteractiveHead;
     delete operations.readConversationInteractiveItem;
     delete operations.readConversationInteractiveUpdates;

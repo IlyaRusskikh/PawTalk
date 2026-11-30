@@ -100,7 +100,7 @@ export function FriendsDeliveryDialog({ message, peer, onClose }: {
           className={current ? 'is-current' : (currentIndex < 0 || index > currentIndex) ? 'is-future' : undefined}>
           <Icon name={icon} size={16}/>
           <div><strong>{t(label)}</strong>{current && <span>{t('Сейчас')}</span>}
-            <p>{t(description)}</p></div>
+            <p>{t(current && step === 'read' ? 'Получена квитанция прочтения.' : description)}</p></div>
         </li>;
       })}
     </ol>

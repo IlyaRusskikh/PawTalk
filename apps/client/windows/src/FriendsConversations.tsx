@@ -164,6 +164,17 @@ function listView(status: Page['status']): ListView {
   return { kind: 'list', peers: [], cursor: null, status };
 }
 
+type DeliveryStatus = FriendsOutgoingMessage['deliveryStatus'];
+
+function isConfirmedDelivery(status?: DeliveryStatus): status is 'read' | 'device-delivered' {
+  return status === 'device-delivered' || status === 'read';
+}
+
+function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus): DeliveryStatus | undefined {
+  if (previous === 'read' || next === 'read') return 'read';
+  return isConfirmedDelivery(previous) ? previous : next ?? previous;
+}
+
 function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage, { status: 'ready' }>,
   confirmed?: ConfirmedHistoryPage): HistoryView {
   const firstPage = previous.cursor === null;
@@ -232,6 +243,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const interactivePending = useRef<string | undefined>(undefined);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const readReceipts = notifications?.readReceipts;
   const [alternatePicker, setAlternatePicker] = useState<{
     mode: 'outgoing' | 'incoming'; peerId: string; sendToken: string; epoch: number; trigger: HTMLButtonElement;
   }>();
@@ -595,10 +607,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               let changed = false;
               const items = previous.items.map(item => {
                 const status = statuses.get(item.messageId);
-                if (item.direction !== 'outgoing' || !status || item.deliveryStatus === status ||
-                    (recovering && status !== 'device-delivered')) return item;
+                if (item.direction !== 'outgoing' || !status || (recovering && !isConfirmedDelivery(status))) return item;
+                const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, status);
+                if (item.deliveryStatus === deliveryStatus) return item;
                 changed = true;
-                return { ...item, deliveryStatus: status };
+                return { ...item, deliveryStatus };
               });
               return changed ? { ...previous, items } : previous;
             });
@@ -755,12 +768,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             const items = changedItems.size ? previous.items.map(item => {
               const changed = changedItems.get(historyKey(item));
               if (!changed) return item;
+              const delivery = item.direction === 'outgoing' && changed.direction === 'outgoing'
+                ? { deliveryStatus: mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus) } : {};
               if (item.attachment && changed.attachment) return {
-                ...item, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
+                ...item, ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
                 attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
                 attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable,
               };
-              return { ...item, interactive: changed.interactive };
+              return { ...item, ...delivery, interactive: changed.interactive };
             }) : previous.items;
             if (updatedItems.size === 0) return { ...previous, items, updateCursor: reply.updateCursor, ...readProgress };
             const optimistic = new Set(previous.awaitingTimeline);
@@ -769,10 +784,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             const ahead = [...optimistic].filter(key => !additions.has(key));
             const remaining = items.filter(item => !additions.has(historyKey(item)));
             const aheadKeys = new Set(ahead);
-            const delivered = new Set(items.filter(item => item.direction === 'outgoing' && item.deliveryStatus === 'device-delivered')
-              .map(historyKey));
-            const reconciled = [...additions].map(([key, item]) => item.direction === 'outgoing' && delivered.has(key)
-              ? { ...item, deliveryStatus: 'device-delivered' as const } : item);
+            const confirmed = new Map(items.flatMap(item => item.direction === 'outgoing' && isConfirmedDelivery(item.deliveryStatus)
+              ? [[historyKey(item), item.deliveryStatus] as const] : []));
+            const reconciled = [...additions].map(([key, item]) => {
+              const status = confirmed.get(key);
+              return item.direction === 'outgoing' && status
+                ? { ...item, deliveryStatus: mergeConfirmedDelivery(status, item.deliveryStatus) } : item;
+            });
             return { ...previous, updateCursor: reply.updateCursor, awaitingTimeline: ahead, ...readProgress,
               items: [...remaining.filter(item => aheadKeys.has(historyKey(item))), ...reconciled,
                 ...remaining.filter(item => !aheadKeys.has(historyKey(item)))] };
@@ -2068,9 +2086,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           if (isAlternatePickerCurrent()) restoreAlternateFocus.current = alternatePicker.trigger;
           setAlternatePicker(undefined);
         }}/>}
-      {notificationsOpen && notifications && view?.kind === 'conversation' && <FriendsNotificationDialog peerId={view.peerId}
+      {notificationsOpen && notifications && view?.kind === 'conversation' && <FriendsNotificationDialog key={view.peerId} peerId={view.peerId}
         get={peerId => runHistoryOperation(() => notifications.get(peerId))}
         set={(...args) => runHistoryOperation(() => notifications.set(...args))}
+        readReceipts={readReceipts && {
+          get: peerId => runHistoryOperation(() => readReceipts.get(peerId)),
+          set: (peerId, mode) => runHistoryOperation(() => readReceipts.set(peerId, mode)),
+        }}
         onClear={onClear} onPrivacyDismiss={dismissNotifications} onClose={() => {
           restoreNotificationsFocus.current = true;
           setNotificationsOpen(false);

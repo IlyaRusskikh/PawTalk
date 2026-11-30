@@ -26,6 +26,8 @@ const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./f
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
+const { readFriendsReadReceiptPreference, resolveFriendsReadReceiptPreference, writeFriendsReadReceiptPreference } =
+  require('./friends-read-receipt-preferences.cjs');
 const { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt } =
   require('./friends-history-search.cjs');
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
@@ -449,7 +451,7 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     if (outgoingMode && item.direction === 'outgoing') {
       const { sentAtMs, deliveryStatus } = item;
       if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
-          (outgoingMode === 'delivery' && !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(deliveryStatus))) {
+          (outgoingMode === 'delivery' && !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(deliveryStatus))) {
         throw new Error('Invalid outgoing Friends history item');
       }
       return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && { deliveryStatus }) };
@@ -516,7 +518,7 @@ function projectDirectoryPreview(item) {
   const atMs = item.direction === 'outgoing' ? item.sentAtMs : item.receivedAtMs;
   const preview = { text, ...(validReceivedAt(atMs) && { atMs }) };
   if (item.direction === 'outgoing') {
-    if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(item.deliveryStatus)) {
+    if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(item.deliveryStatus)) {
       throw new Error('Invalid outgoing Friends directory preview');
     }
     preview.deliveryStatus = item.deliveryStatus;
@@ -778,12 +780,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       lifecycle.deviceId = deviceId;
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         onTextCommitted(kind) {
-          if (mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
-          if ((kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored') &&
+          const readReceipt = kind === 'friends-read-receipt';
+          if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
+          if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored') &&
               mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onTimelineChanged();
           }).catch(() => {});
-          if (mayRead() && onBadgeChanged) void Promise.resolve().then(() => {
+          if (!readReceipt && mayRead() && onBadgeChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onBadgeChanged();
           }).catch(() => {});
         },
@@ -890,6 +893,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             },
           } : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
+            ...(typeof peer.isEstablishedPacket === 'function' && { isEstablishedPacket: peer.isEstablishedPacket.bind(peer) }),
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
             ...(interactive && { interactive }),
@@ -2279,7 +2283,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch)) return { status: 'locked' };
         const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs });
         if (item === null) continue;
-        if (item?.messageId !== messageId || !['queued', 'relay-accepted', 'device-delivered', 'expired'].includes(item.deliveryStatus)) {
+        if (item?.messageId !== messageId || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(item.deliveryStatus)) {
           throw new Error('Invalid outgoing Friends delivery status');
         }
         items.push({ messageId, deliveryStatus: item.deliveryStatus });
@@ -2295,12 +2299,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return token;
   }
 
-  function updateCursorFor(scope, after, inboxThrough, interactiveAfter) {
+  function updateCursorFor(scope, after, inboxThrough, interactiveAfter, receiptAfter) {
     for (const [cursor, position] of scope.cursors) {
-      if (position.after === after && position.inboxThrough === inboxThrough && position.interactiveAfter === interactiveAfter) return cursor;
+      if (position.after === after && position.inboxThrough === inboxThrough && position.interactiveAfter === interactiveAfter &&
+          position.receiptAfter === receiptAfter) return cursor;
     }
     const cursor = randomBytes(16).toString('hex');
-    scope.cursors.set(cursor, { after, inboxThrough, interactiveAfter });
+    scope.cursors.set(cursor, { after, inboxThrough, interactiveAfter, receiptAfter });
     if (scope.cursors.size > maxUpdateCursors) scope.cursors.delete(scope.cursors.keys().next().value);
     return cursor;
   }
@@ -2332,6 +2337,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const { payload } = await includeInteractiveHistory(tx, { profileId, peerId, epoch }, projected);
       let interactiveAfter = position.interactiveAfter;
       let interactiveHasMore = false;
+      let receiptAfter = position.receiptAfter;
+      let receiptHasMore = false;
       let changedItems;
       if (interactiveAfter !== undefined) {
         const changes = await tx.readConversationInteractiveUpdates({
@@ -2346,6 +2353,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         changedItems = changed.payload.items;
         interactiveAfter = changes.through;
         interactiveHasMore = changes.hasMore;
+      }
+      if (receiptAfter !== undefined) {
+        const changes = await tx.readConversationReadReceiptUpdates({ profileId, peerId, after: receiptAfter, limit: pageSize, nowMs: now() });
+        if (!Number.isSafeInteger(changes?.through) || changes.through < receiptAfter ||
+            typeof changes.hasMore !== 'boolean' || (changes.hasMore && changes.through === receiptAfter)) {
+          throw new Error('Invalid Friends read receipt history revision');
+        }
+        const changed = projectPage({ items: changes.items, nextCursor: null }, false, 'delivery');
+        changedItems = [...(changedItems ?? []), ...changed.payload.items];
+        receiptAfter = changes.through;
+        receiptHasMore = changes.hasMore;
       }
       if (request.attachmentMessageIds && typeof tx.readIncomingFileDownloadHistoryItem === 'function') {
         const attachmentUpdates = [];
@@ -2372,8 +2390,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
       const result = { status: 'ready', items: payload.items,
-        updateCursor: updateCursorFor(scope, delta.through, inboxThrough, interactiveAfter),
-        hasMore: delta.hasMore || interactiveHasMore,
+        updateCursor: updateCursorFor(scope, delta.through, inboxThrough, interactiveAfter, receiptAfter),
+        hasMore: delta.hasMore || interactiveHasMore || receiptHasMore,
         ...(changedItems?.length > 0 && { changedItems }) };
       if (firstUnread !== null && firstUnread <= inboxThrough && inboxThrough > scope.initialInboxHead) {
         result.unreadFrom = firstUnread;
@@ -2444,6 +2462,25 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  function readReceiptPreferences(store, profileId, request, epoch, setting) {
+    const { peerId, mode } = request;
+    async function preferencesInTransaction(tx) {
+      const scope = { profileId, peerId };
+      const saved = setting ? await writeFriendsReadReceiptPreference(tx, { ...scope, mode })
+        : await readFriendsReadReceiptPreference(tx, scope);
+      const effective = await resolveFriendsReadReceiptPreference(tx, scope);
+      return { status: setting ? 'updated' : 'ready', mode: saved, effective: effective === 'on' };
+    }
+    if (peerId !== null) return updateFriend(store, profileId, peerId, epoch, preferencesInTransaction);
+    return store.transaction(async tx => {
+      const confirmed = await readIdentity();
+      if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
+      const result = await preferencesInTransaction(tx);
+      if (setting) await verifyBeforeCommit(profileId, epoch);
+      return result;
+    });
+  }
+
   function invalidateBookmarks(peerId) {
     for (const [token, binding] of bookmarkCursors) {
       if (binding.peerId === peerId) bookmarkCursors.delete(token);
@@ -2491,6 +2528,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               throw new Error('Invalid Friends interactive history head');
             }
             updateHead = { ...updateHead, interactiveHead };
+          }
+          if (typeof tx.readConversationReadReceiptHead === 'function' && typeof tx.readConversationReadReceiptUpdates === 'function') {
+            const receiptHead = await tx.readConversationReadReceiptHead({ profileId, peerId });
+            if (!Number.isSafeInteger(receiptHead) || receiptHead < 0) throw new Error('Invalid Friends read receipt history head');
+            updateHead = { ...updateHead, receiptHead };
           }
         }
       }
@@ -2711,6 +2753,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const removal = operation === 'remove' || operation === 'clear';
       const bookmarkList = operation === 'bookmarks';
       const notifications = operation === 'notification-get' || operation === 'notification-set';
+      const readReceipts = operation === 'read-receipt-get' || operation === 'read-receipt-set';
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
       let page;
@@ -2729,6 +2772,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         });
       } else if (notifications) {
         page = await notificationPreferences(current.store, profileId, request, epoch, operation === 'notification-set');
+      } else if (readReceipts) {
+        page = await readReceiptPreferences(current.store, profileId, request, epoch, operation === 'read-receipt-set');
       } else if (relationship) {
         page = operation === 'relationship-get'
           ? await readRelationship(current.store, profileId, request.peerId, epoch)
@@ -2845,7 +2890,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (relationshipTokens.size > maxRelationshipTokens) relationshipTokens.delete(relationshipTokens.keys().next().value);
         return { status: 'ready', relationship: page.relationship, token };
       }
-      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || conversation || relationship ||
+      if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || readReceipts || conversation || relationship ||
           operation === 'send' || operation === 'delivery-status' || operation === 'conversation-updates' ||
           operation === 'request-resolve') && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
@@ -2922,7 +2967,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             deliverySlot.initialInboxHead = inboxHead;
             deliverySlot.initialCovered = projection.unread === null || projection.markThrough !== null;
             deliverySlot.cursors = new Map();
-            payload.updateCursor = updateCursorFor(deliverySlot, head, inboxHead, projection.updateHead.interactiveHead);
+            payload.updateCursor = updateCursorFor(deliverySlot, head, inboxHead,
+              projection.updateHead.interactiveHead, projection.updateHead.receiptHead);
           }
         }
       }
@@ -2967,6 +3013,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'notification-get' || operation === 'notification-set') {
       const preferences = readNotificationRequest(input, operation === 'notification-set');
       if (preferences) request = { ...preferences, cursor: null };
+    }
+    else if (operation === 'read-receipt-get' || operation === 'read-receipt-set') {
+      const setting = operation === 'read-receipt-set';
+      const fields = setting ? ['peerId', 'mode'] : ['peerId'];
+      if (input && typeof input === 'object' && Reflect.ownKeys(input).length === fields.length &&
+          fields.every(field => Object.hasOwn(input, field))) {
+        const { peerId, mode } = input;
+        const validPeer = peerId === null || (typeof peerId === 'string' && peerId.length === 64 && profilePattern.test(peerId));
+        if (validPeer && (!setting || mode === 'on' || mode === 'off' || (peerId !== null && mode === 'inherit'))) {
+          request = { peerId, mode, cursor: null };
+        }
+      }
     }
     else if (operation === 'mark' && typeof input === 'string' && cursorPattern.test(input)) {
       request = { token: input, cursor: null };
@@ -3274,6 +3332,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     bookmarks: input => read(input, 'bookmarks'),
     getNotificationPreferences: input => read(input, 'notification-get'),
     setNotificationPreferences: input => read(input, 'notification-set'),
+    getReadReceiptPreferences: input => read(input, 'read-receipt-get'),
+    setReadReceiptPreferences: input => read(input, 'read-receipt-set'),
     list: input => read(input, 'list'),
     conversation: input => read(input, 'conversation'),
     resumeConversation: () => read(undefined, 'resume'),
@@ -3334,6 +3394,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     ['friends-history-bookmark-list', 'bookmarks', 1],
     ['friends-notification-preferences-get', 'getNotificationPreferences', 1],
     ['friends-notification-preferences-set', 'setNotificationPreferences', 1],
+    ['friends-read-receipt-preferences-get', 'getReadReceiptPreferences', 1],
+    ['friends-read-receipt-preferences-set', 'setReadReceiptPreferences', 1],
     ['friends-conversations-list', 'list', 1],
     ['friends-conversation-open', 'conversation', 1],
     ['friends-conversation-resume', 'resumeConversation', 0],

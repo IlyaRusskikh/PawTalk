@@ -1900,6 +1900,27 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   assert.deepEqual(await service.deliveryStatuses({ ...args, token: reopened.deliveryToken }), { status: 'invalid-request' });
 });
 
+test('an open conversation receives read changes with interactive message policies disabled', async t => {
+  const row = { messageId: id('9'), text: 'outgoing', sequence: null, direction: 'outgoing', sentAtMs: 100, deliveryStatus: 'read' };
+  const setup = conversationFixture(t, undefined, undefined, {
+    async readConversationTimeline() { return null; },
+    async readConversationTimelineHead() { return { head: 1, inboxHead: 0 }; },
+    async readConversationTimelineUpdates() { return { through: 1, inboxHead: 0, items: [], coverage: [], hasMore: false }; },
+    async readConversationReadReceiptHead() { return 0; },
+    async readConversationReadReceiptUpdates({ after }) {
+      assert.equal(after, 0);
+      return { items: [row], through: 1, hasMore: false };
+    },
+  });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const opened = await service.conversation({ peerId: contact.id });
+  const update = await service.readConversationUpdates({ peerId: contact.id, token: opened.deliveryToken, cursor: opened.updateCursor });
+  assert.deepEqual(update.changedItems, [row]);
+  assert.equal(update.hasMore, false);
+});
+
 test('protected conversation deltas replay and keep the older unread coverage and draft intact', async t => {
   let inboxHead = 30;
   const reply = (sequence) => ({ messageId: sequence.toString(16).padStart(64, '0'), text: 'live text', sequence });
@@ -3149,6 +3170,22 @@ test('opening, resuming, or updating a contact does not initialize missing prote
   assert.deepEqual(await setup.service.setContactAlias({ peerId, alias: 'Alias' }), { status: 'storage-uninitialized' });
   assert.deepEqual(await setup.service.setContactFavorite({ peerId, favorite: true }), { status: 'storage-uninitialized' });
   assert.equal(setup.initializeStore.mock.callCount(), 0);
+});
+
+test('read receipt preference access validates exact request shape and current friendship', async t => {
+  const setup = conversationFixture(t);
+  const peer = setup.peer();
+  const service = setup.start();
+  assert.deepEqual(await service.getReadReceiptPreferences({ peerId: null }), { status: 'ready', mode: 'on', effective: true });
+  assert.deepEqual(await service.setReadReceiptPreferences({ peerId: null, mode: 'inherit' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.getReadReceiptPreferences({ peerId: peer.id, mode: 'off' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setReadReceiptPreferences({ peerId: peer.id, mode: 'off' }), { status: 'none' });
+  await setup.setFriend(peer, 10);
+  assert.deepEqual(await service.setReadReceiptPreferences({ peerId: null, mode: 'off' }), { status: 'updated', mode: 'off', effective: false });
+  assert.deepEqual(await service.getReadReceiptPreferences({ peerId: peer.id }), { status: 'ready', mode: 'inherit', effective: false });
+  assert.deepEqual(await service.setReadReceiptPreferences({ peerId: peer.id, mode: 'on' }), { status: 'updated', mode: 'on', effective: true });
+  await setup.setFriend(peer, null, true);
+  assert.deepEqual(await service.getReadReceiptPreferences({ peerId: peer.id }), { status: 'none' });
 });
 
 test('notification defaults are protected and peer overrides respect the effective global policy', async t => {

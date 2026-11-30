@@ -263,7 +263,7 @@ async function verifyRequestRecovery(t, native, scenario, signalApi) {
       await signalLocalApi.ensureFriendsSignalIdentity({ api, storage, ...local, requireCurrent: input.requireCurrent, allowCreate: true });
       const roster = { authority: currentAuthority, localDeviceId: local.deviceId, rosterHead: peerRosterHead,
         route: job.route, selectionRevision: job.selectionRevision, pairRevision: job.pairRevision, friendSinceMs: job.friendSinceMs,
-        expiresAtMs, deviceIds: [job.peerDeviceId, newDevice], requireCurrent: () => pairCurrent,
+        expiresAtMs, deviceIds: [job.peerDeviceId, newDevice].sort(), requireCurrent: () => pairCurrent,
         verifyPair: () => pairCurrent };
       const messaging = directMessagingApi.createNativeFriendsDirectMessaging({ api, devices: { get: () => local },
         consent: { ...consent, resolveTextRoster: () => roster, withTextRoster: (_input, work) => work(roster) },

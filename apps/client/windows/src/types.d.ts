@@ -45,7 +45,7 @@ type FriendsOutgoingMessage = {
   sequence: null;
   direction: 'outgoing';
   sentAtMs: number;
-  deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'expired';
+  deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired';
   replyTo?: FriendsReplyPreview;
 } & FriendsHistoryContent;
 type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus'> & { deliveryStatus?: never };
@@ -89,6 +89,12 @@ type FriendsNotificationPreferencesResult<Status extends 'ready' | 'updated'> = 
   preferences: FriendsNotificationPreferences;
   effective?: FriendsEffectiveNotificationPreferences;
 } | Exclude<FriendsHistoryPage, { status: 'ready' }> | (Status extends 'updated' ? { status: 'none' } : never);
+type FriendsReadReceiptMode = 'on' | 'off' | 'inherit';
+type FriendsReadReceiptPreferencesResult<Status extends 'ready' | 'updated'> = {
+  status: Status;
+  mode: FriendsReadReceiptMode;
+  effective: boolean;
+} | { status: 'locked' | 'unavailable' };
 type FriendsHistorySearchFilters = { fromMs: number | null; toMs: number | null; linksOnly: boolean; attachmentKind?: 'image' | 'video' | 'file' } &
   ({ incomingOnly?: true; senderId?: never } | { senderId: string; incomingOnly?: never });
 type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready' }> & {
@@ -212,6 +218,8 @@ interface Window {
     setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean): Promise<FriendsMessageBookmarkResult>;
     listFriendsMessageBookmarks?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     getFriendsNotificationPreferences?(peerId: string | null): Promise<FriendsNotificationPreferencesResult<'ready'>>;
+    getFriendsReadReceiptPreferences?(peerId: string | null): Promise<FriendsReadReceiptPreferencesResult<'ready'>>;
+    setFriendsReadReceiptPreferences?(peerId: string | null, mode: FriendsReadReceiptMode): Promise<FriendsReadReceiptPreferencesResult<'updated'>>;
     setFriendsNotificationPreferences?(peerId: string | null, mode: FriendsNotificationPreferences['mode'],
       preview: FriendsNotificationPreferences['preview'], mute: FriendsNotificationMute):
       Promise<FriendsNotificationPreferencesResult<'updated'>>;

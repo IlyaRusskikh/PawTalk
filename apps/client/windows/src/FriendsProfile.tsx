@@ -67,6 +67,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     readFriendsConversationUpdates, searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
+    getFriendsReadReceiptPreferences, setFriendsReadReceiptPreferences,
     getFriendsRelationship, changeFriendsRelationship, listFriendsBlocked,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, resolveFriendsRequest,
     initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
@@ -116,7 +117,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           downloadAttachment: requestFriendsAttachmentDownload,
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences
-            ? { get: getFriendsNotificationPreferences, set: setFriendsNotificationPreferences } : undefined,
+            ? { get: getFriendsNotificationPreferences, set: setFriendsNotificationPreferences,
+              readReceipts: getFriendsReadReceiptPreferences && setFriendsReadReceiptPreferences
+                ? { get: getFriendsReadReceiptPreferences, set: setFriendsReadReceiptPreferences } : undefined } : undefined,
           relationship,
           onClear: onFriendsHistoryCleared } : undefined,
     }
@@ -158,6 +161,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const persistHidden = history?.setHidden;
   const searchHistory = history?.search;
   const notifications = history?.notifications;
+  const readReceipts = notifications?.readReceipts;
   const runConversationOperation = useCallback(async <Result,>(operation: () => Promise<Result>): Promise<Result> => {
     // A navigation click can commit before the scheduled frame's other state updates.
     flushSync(() => setConversationOperation('in-conversation'));
@@ -348,9 +352,13 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
               notificationsTrigger.current = event.currentTarget;
               setNotificationsOpen(true);
             }}>{t('Личные уведомления')}</Button>
-          {notificationsOpen && <FriendsNotificationDialog peerId={null}
+          {notificationsOpen && <FriendsNotificationDialog key={state.profileId} peerId={null}
             get={peerId => runConversationOperation(() => notifications.get(peerId))}
             set={(...args) => runConversationOperation(() => notifications.set(...args))}
+            readReceipts={readReceipts && {
+              get: peerId => runConversationOperation(() => readReceipts.get(peerId)),
+              set: (peerId, mode) => runConversationOperation(() => readReceipts.set(peerId, mode)),
+            }}
             onClear={history.onClear} onPrivacyDismiss={dismissNotifications} onClose={() => {
               restoreNotificationsFocus.current = true;
               setNotificationsOpen(false);
