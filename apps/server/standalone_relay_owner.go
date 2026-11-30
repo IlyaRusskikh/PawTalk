@@ -298,11 +298,15 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 			return nil, nil, err
 		}
 	}
-	gate.resourcePressure, stopPressure = startRelayPressureMonitor(ctx, policy.resourcePressure)
+	if policy.embeddedBroker {
+		gate.operations = newRelayOperations(gate.clock())
+	}
+	gate.resourcePressure, stopPressure = startRelayPressureMonitor(ctx, policy.resourcePressure, gate.recordOperation)
 	stopCheckpoint, err := startStandaloneRelayCheckpoint(ctx, mailbox, policy.checkpoint)
 	if err != nil {
 		return nil, nil, err
 	}
+	gate.recordOperation(relayOperationStarted, 1)
 	stopRuntimeStatus := startStandaloneRelayRuntimeStatus(ctx, mailbox, policy.checkpoint)
 	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)

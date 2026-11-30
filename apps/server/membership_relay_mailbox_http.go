@@ -375,6 +375,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	case handler.slots <- struct{}{}:
 		defer func() { <-handler.slots }()
 	default:
+		handler.mailbox.gate.recordOperation(relayOperationBusy, 1)
 		w.Header().Set("Connection", "close")
 		_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
 		return
@@ -466,6 +467,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if err == nil {
 			return
 		}
+		handler.mailbox.gate.recordOperationError(err, request.op == "begin" || request.op == "finish")
 		if (errors.Is(err, errRelayIngressPaused) || errors.Is(err, errRelayRequestRate)) && !written && ctx.Err() == nil {
 			if err := writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"}); err != nil {
 				panic(http.ErrAbortHandler)

@@ -231,6 +231,7 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 	case handler.slots <- struct{}{}:
 		defer func() { <-handler.slots }()
 	default:
+		handler.mailbox.gate.recordOperation(relayOperationBusy, 1)
 		deny(http.StatusServiceUnavailable, "unavailable")
 		return
 	}
@@ -259,6 +260,7 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 		}
 	}
 	if err != nil {
+		handler.mailbox.gate.recordOperationError(err, false)
 		if ctx.Err() != nil {
 			panic(http.ErrAbortHandler)
 		}

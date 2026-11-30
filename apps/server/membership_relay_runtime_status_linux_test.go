@@ -2,14 +2,133 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+func TestRelayOperationsUnixOfferBindsExactPeerHeadAndPurpose(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for protected Compose socket ownership")
+	}
+	publisher, _, host, fixture := newDirectConsentPublisherFixture(t)
+	gate := publisher.gate
+	gate.operations = newRelayOperations(fixture.now)
+	gate.recordOperation(relayOperationStarted, 1)
+	gate.recordOperationError(errRelaySessionDenied, true)
+	mailbox, broker := relayDeviceMailbox{gate: gate}, &embeddedRelayBroker{}
+	binding := gate.runtime.hostBinding(gate.project)
+	nonce := make([]byte, 32)
+	nonce[0] = 5
+	transitions := host.transitions
+
+	offer := func(mode byte, samePeer bool) ([]byte, error) {
+		t.Helper()
+		// Keep the socket path within the Unix sockaddr length limit.
+		directory, err := os.MkdirTemp("", "paw-op-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(directory)
+		path := filepath.Join(directory, "status.sock")
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		if err := os.Chown(path, 0, relayComposeServerID); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0660); err != nil {
+			t.Fatal(err)
+		}
+		evidence, ok := inspectRelayComposeCheckpointOffer(path)
+		if !ok {
+			t.Fatal("socket fixture missing protected offer identity")
+		}
+		peer := relayHostUnixPeer{pid: int32(os.Getpid()), uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}
+		if !samePeer {
+			peer.pid++
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			serveRelayRuntimeStatusOffer(t.Context(), relayHostUnixTransport{path: path, peer: peer}, evidence, mailbox, broker)
+		}()
+		defer func() { <-done }()
+		_ = listener.SetDeadline(time.Now().Add(2 * time.Second))
+		connection, err := listener.AcceptUnix()
+		if err != nil {
+			return nil, err
+		}
+		defer connection.Close()
+		_ = connection.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := writeRelayCheckpointFrame(connection, nonce, 32); err != nil {
+			return nil, err
+		}
+		if mode != 0 {
+			if _, err := connection.Write([]byte{mode}); err != nil {
+				return nil, err
+			}
+		}
+		if err := connection.CloseWrite(); err != nil {
+			return nil, err
+		}
+		return readRelayCheckpointFrame(connection, relayRuntimeStatusLimit)
+	}
+	verify := func(frame []byte, head relayHostAuthorityHead, mode byte, domain string) bool {
+		if len(frame) <= 32 {
+			return false
+		}
+		challenge := nonce
+		if mode != 0 {
+			challenge = append([]byte{mode}, nonce...)
+		}
+		digest := sha256.Sum256(frame[32:])
+		mac, err := relayHostMAC(gate.secret, domain, binding.Project, binding.RelayID, binding.Generation,
+			binding.RuntimeID, strconv.FormatInt(head.Revision, 10), head.Operation, head.Digest,
+			hex.EncodeToString(challenge), hex.EncodeToString(digest[:]))
+		return err == nil && hmac.Equal(frame[:32], mac)
+	}
+	const operationalDomain = "pawtalk-relay-operations-reply-v1"
+	const statusDomain = "pawtalk-relay-runtime-status-reply-v1"
+	frame, err := offer(relayOperationsOffer, true)
+	if err != nil || !verify(frame, host.confirmed, relayOperationsOffer, operationalDomain) || verify(frame, host.confirmed, relayOperationsOffer, statusDomain) {
+		t.Fatal("private operational frame did not authenticate only its own purpose", err)
+	}
+	var snapshot relayOperationsSnapshot
+	if json.Unmarshal(frame[32:], &snapshot) != nil || snapshot.Version != 1 || len(snapshot.Windows) != 1 ||
+		snapshot.Windows[0].Counts["started"] != 1 || snapshot.Windows[0].Counts["authDenied"] != 1 ||
+		!snapshot.Windows[0].Partial || len(snapshot.Metrics) != 4 {
+		t.Fatalf("unexpected exact operational projection: %+v", snapshot)
+	}
+	frame, err = offer(0, true)
+	if err != nil || !verify(frame, host.confirmed, 0, statusDomain) || strings.Contains(string(frame[32:]), "coverageStartedAtMs") {
+		t.Fatal("default status offer changed its established wire", err)
+	}
+	if frame, _ := offer(relayOperationsOffer, false); len(frame) != 0 {
+		t.Fatal("wrong Unix process received operational counters")
+	}
+	if frame, _ := offer(7, true); len(frame) != 0 {
+		t.Fatal("undeclared offer received a reply")
+	}
+	host.confirmed.Digest = strings.Repeat("7", 64)
+	if frame, _ := offer(relayOperationsOffer, true); len(frame) != 0 || host.transitions != transitions {
+		t.Fatal("stale Host head received operational counters or mutated authority")
+	}
+}
 
 func TestRelayRuntimeStatusSamplesOnlyVerifiedAggregateCounters(t *testing.T) {
 	ctx := t.Context()

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -42,23 +43,41 @@ type relayRuntimeDiskObservation struct {
 	Recovery     int64 `json:"recovery"`
 }
 
-func relayRuntimeStatusOffer(challenge []byte) (disk, valid bool) {
+func relayRuntimeStatusOffer(challenge []byte) (byte, bool) {
 	switch len(challenge) {
 	case 32:
-		return false, [32]byte(challenge) != ([32]byte{})
+		return 0, [32]byte(challenge) != ([32]byte{})
 	case 33:
-		return challenge[0] == relayRuntimeStatusDiskOffer,
-			challenge[0] == relayRuntimeStatusDiskOffer && [32]byte(challenge[1:]) != ([32]byte{})
+		return challenge[0], (challenge[0] == relayRuntimeStatusDiskOffer || challenge[0] == relayOperationsOffer) &&
+			[32]byte(challenge[1:]) != ([32]byte{})
 	default:
-		return false, false
+		return 0, false
 	}
 }
 
 func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relayHostAuthorityHead, nonce, body []byte) ([]byte, error) {
 	digest := sha256.Sum256(body)
-	return relayHostMAC(secret, "pawtalk-relay-runtime-status-reply-v1", binding.Project, binding.RelayID,
+	domain := "pawtalk-relay-runtime-status-reply-v1"
+	if offer, valid := relayRuntimeStatusOffer(nonce); valid && offer == relayOperationsOffer {
+		domain = "pawtalk-relay-operations-reply-v1"
+	}
+	return relayHostMAC(secret, domain, binding.Project, binding.RelayID,
 		binding.Generation, binding.RuntimeID, strconv.FormatInt(head.Revision, 10), head.Operation, head.Digest,
 		hex.EncodeToString(nonce), hex.EncodeToString(digest[:]))
+}
+
+func (gate *relayAuthorityGate) marshalRelayRuntimeStatus(offer byte, status relayRuntimeStatus) ([]byte, error) {
+	if offer == relayOperationsOffer {
+		operations, valid := gate.operations.snapshot(gate.clock, status)
+		if !valid {
+			return nil, errRelayHostObservationDenied
+		}
+		return json.Marshal(operations)
+	}
+	if offer != relayRuntimeStatusDiskOffer {
+		status.Disk = nil
+	}
+	return json.Marshal(status)
 }
 
 func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, broker *embeddedRelayBroker,

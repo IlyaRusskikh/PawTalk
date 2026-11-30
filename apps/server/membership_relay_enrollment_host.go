@@ -110,6 +110,8 @@ func (gate *relayAuthorityGate) enrollProtectedCommunityRelay(ctx context.Contex
 	}
 	if errors.Is(err, errRelayEnrollmentUnchanged) {
 		head = observation.head
+	} else {
+		gate.recordOperation(relayOperationGrantIssued, 1)
 	}
 	if err := gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		current, err := gate.authority.current(ctx, tx)

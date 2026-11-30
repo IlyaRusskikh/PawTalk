@@ -145,6 +145,7 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	ctx := t.Context()
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	runtime, gate, host := fixture.runtime, fixture.gate, fixture.host
+	gate.operations = newRelayOperations(fixture.clock)
 	communityKey, member, scope := fixture.communityKey, fixture.member, fixture.scope
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
 	friends := newTestMemberSigner(65)
@@ -224,6 +225,10 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	pressure.lastAllowed.Store(nil)
 	if recovered, err := enroll(intent, intent, member.Token, genesis, friends.device); recovered != wantRecovered || err != nil || fixture.transitions != 2 {
 		t.Fatalf("exact retry did not recover the committed grant: %+v, %v", recovered, err)
+	}
+	snapshot, ok := gate.operations.snapshot(gate.clock, relayRuntimeStatus{ObservedAtMS: fixture.clock.UnixMilli()})
+	if !ok || len(snapshot.Windows) != 1 || snapshot.Windows[0].Counts["grantIssued"] != 1 {
+		t.Fatalf("diagnostics counted planned or reused grants: %+v", snapshot)
 	}
 	gate.resourcePressure = nil
 	fixture.clock = time.UnixMilli(intent.ExpiresAt)

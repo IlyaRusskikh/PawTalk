@@ -55,6 +55,9 @@ func (gate *relayAuthorityGate) setRelayProfileBan(ctx context.Context, scope re
 	if err != nil && !errors.Is(err, errRelayProfileBanUnchanged) {
 		return relaypolicy.ProfileBan{}, err
 	}
+	if err == nil {
+		gate.recordOperation(relayOperationGrantRevoked, int64(len(grants)))
+	}
 	if result.Banned {
 		gate.runtime.retireBannedProfile(profile, grants)
 	}

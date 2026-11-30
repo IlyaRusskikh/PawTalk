@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/hmac"
-	"encoding/json"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -76,12 +75,12 @@ func serveRelayRuntimeStatusOffer(ctx context.Context, transport relayHostUnixTr
 	// byte and still detect a clean legacy refusal.
 	var trailing [1]byte
 	n, err := connection.Read(trailing[:])
-	disk := n == 1 && trailing[0] == relayRuntimeStatusDiskOffer
-	if disk {
-		nonce = append([]byte{relayRuntimeStatusDiskOffer}, nonce...)
+	if n == 1 {
+		nonce = append([]byte{trailing[0]}, nonce...)
 		n, err = connection.Read(trailing[:])
 	}
-	if n != 0 || err != io.EOF {
+	mode, valid := relayRuntimeStatusOffer(nonce)
+	if !valid || n != 0 || err != io.EOF {
 		return
 	}
 	if current, valid := inspectRelayComposeCheckpointOffer(transport.path); !valid || current != offer {
@@ -93,14 +92,11 @@ func serveRelayRuntimeStatusOffer(ctx context.Context, transport relayHostUnixTr
 		if current, valid := inspectRelayComposeCheckpointOffer(transport.path); !valid || current != offer || held.Err() != nil {
 			return errRelayHostObservationDenied
 		}
-		if !disk {
-			snapshot.Disk = nil
-		}
-		raw, err := json.Marshal(snapshot)
+		gate := mailbox.gate
+		raw, err := gate.marshalRelayRuntimeStatus(mode, snapshot)
 		if err != nil {
 			return err
 		}
-		gate := mailbox.gate
 		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), observation.head, nonce, raw)
 		if err != nil {
 			return err

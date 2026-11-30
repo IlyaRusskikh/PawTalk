@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"os"
 	"time"
 
@@ -61,7 +60,7 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 	defer stop()
 	var challenge [34]byte
 	length, err := stream.Read(challenge[:])
-	disk, valid := relayRuntimeStatusOffer(challenge[:length])
+	offer, valid := relayRuntimeStatusOffer(challenge[:length])
 	if err != nil || !valid || call.Err() != nil {
 		return
 	}
@@ -71,15 +70,12 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 		if !transport.matchesPeer(pipe) || held.Err() != nil {
 			return errRelayHostObservationDenied
 		}
-		if !disk {
-			snapshot.Disk = nil
-		}
-		raw, err := json.Marshal(snapshot)
+		gate := mailbox.gate
+		raw, err := gate.marshalRelayRuntimeStatus(offer, snapshot)
 		if err != nil {
 			return err
 		}
 		head := observation.head
-		gate := mailbox.gate
 		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, challenge[:length], raw)
 		if err != nil {
 			return err

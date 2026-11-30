@@ -16,6 +16,7 @@ import (
 func TestRelayHostProfileBanRetiresGrantLineagesAndPreservesCommunity(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate
+	gate.operations = newRelayOperations(fixture.clock)
 	if _, err := fixture.runtime.store.db.ExecContext(ctx, "DROP TABLE main."+relaypolicy.ProfileBanTable); err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +84,10 @@ func TestRelayHostProfileBanRetiresGrantLineagesAndPreservesCommunity(t *testing
 	}
 	if state, err := attempt("4", 1, true); err != nil || !state.Banned || fixture.transitions != 4 {
 		t.Fatalf("unchanged ban issued a new Host mutation: %+v, %v", state, err)
+	}
+	snapshot, ok := gate.operations.snapshot(gate.clock, relayRuntimeStatus{ObservedAtMS: fixture.clock.UnixMilli()})
+	if !ok || len(snapshot.Windows) != 1 || snapshot.Windows[0].Counts["grantRevoked"] != 3 {
+		t.Fatalf("diagnostics counted rejected, planned or unchanged revocations: %+v", snapshot)
 	}
 	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, grant := range []relaypolicy.GrantRequest{communityGrant, targetGrant, delegated} {

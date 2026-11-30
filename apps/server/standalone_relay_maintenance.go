@@ -76,6 +76,7 @@ func startStandaloneRelayMaintenance(ctx context.Context, mailbox relayDeviceMai
 				finish()
 				if err != nil && ctx.Err() == nil && !errors.Is(err, errRelayHostObservationDenied) &&
 					!errors.Is(err, errRelaySessionDenied) {
+					mailbox.gate.recordOperation(relayOperationMaintenanceFailure, 1)
 					log.Print("DM Relay maintenance will retry an incomplete batch.")
 				}
 			}

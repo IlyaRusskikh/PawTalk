@@ -154,7 +154,7 @@ func newRelayLocalPressureSampler(paths []string, attachmentFree func() (uint64,
 	}, nil
 }
 
-func startRelayPressureMonitor(ctx context.Context, policy *relayPressurePolicy) (*relayPressureState, func()) {
+func startRelayPressureMonitor(ctx context.Context, policy *relayPressurePolicy, record func(relayOperationEvent, int64)) (*relayPressureState, func()) {
 	if policy == nil {
 		return nil, func() {}
 	}
@@ -163,6 +163,7 @@ func startRelayPressureMonitor(ctx context.Context, policy *relayPressurePolicy)
 	go func() {
 		ticker := time.NewTicker(policy.interval)
 		defer ticker.Stop()
+		constrained := true
 		for ctx.Err() == nil {
 			started := time.Now()
 			sample, err := policy.sample()
@@ -173,6 +174,15 @@ func startRelayPressureMonitor(ctx context.Context, policy *relayPressurePolicy)
 				err = errRelayResourcePressure
 			}
 			state.observe(started, *policy, sample, err)
+			current := state.constrained(started)
+			if current != constrained && record != nil {
+				if current {
+					record(relayOperationIngressConstrained, 1)
+				} else {
+					record(relayOperationIngressRecovered, 1)
+				}
+			}
+			constrained = current
 			select {
 			case <-ctx.Done():
 				return

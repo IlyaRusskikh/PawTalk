@@ -98,6 +98,7 @@ type relayAuthorityGate struct {
 	transition       exchangeRelayHostTransition
 	pausedIngress    *relayIngressPausePolicy // selected by the qualified owner before this runtime starts serving
 	resourcePressure *relayPressureState
+	operations       *relayOperations
 }
 
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
@@ -216,6 +217,11 @@ func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation 
 	// A lost response can hide a durable host write. Leave this gate closed
 	// until the runtime is recovered regardless of which later step failed.
 	gate.runtime.authorityUncertain = true
+	defer func() {
+		if gate.runtime.authorityUncertain {
+			gate.recordOperation(relayOperationAuthorityUncertain, 1)
+		}
+	}()
 	binding := gate.runtime.hostBinding(gate.project)
 	if err := queryRelayHostTransition(ctx, binding, relayHostPrepare, predecessor, successor,
 		gate.secret, gate.clock, gate.transition); err != nil {
