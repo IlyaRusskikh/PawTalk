@@ -146,6 +146,16 @@ MESSAGES = {
  'tui_relay_metric_connections':('подключения','connections'),
  'tui_relay_metric_queueBytes':('байты в брокере','broker bytes'),
  'tui_relay_metric_attachmentBytes':('байты резервов вложений','reserved attachment bytes'),
+ 'tui_relay_capacity_reference':('Ресурсы и пресеты','Resources and presets'),
+ 'tui_relay_capacity_planning':('Справочные значения для планирования нагрузки. Настройка лимитов через Manager недоступна.',
+                                 'Planning figures for capacity estimates. Limit configuration is unavailable in Manager.'),
+ 'tui_relay_capacity_home':('Домашний','Home'),
+ 'tui_relay_capacity_standard':('Стандартный','Standard'),
+ 'tui_relay_capacity_extended':('Расширенный','Extended'),
+ 'tui_relay_capacity_values':('Профили {profiles} · подключения {connections} · вложения {attachments} ГБ\nОчередь {queue} МБ · срок хранения {ttl} дн.',
+                               'Profiles {profiles} · connections {connections} · attachments {attachments} GB\nQueue {queue} MB · retention {ttl} days'),
+ 'tui_relay_connections_unavailable':('Текущее число подключений недоступно.','Current connection count is unavailable.'),
+ 'tui_relay_disk_unavailable':('Свободное место на диске и его порог недоступны.','Free disk space and its threshold are unavailable.'),
  'tui_relay_guide':('Что делать','What to do'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
  'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
@@ -750,11 +760,32 @@ def _tui_relay_metrics(observation, lang):
         label = f"{text('tui_relay_metric_' + name, lang)} {value}"
         if limit is not None:
             label += f' / {limit}'
-            if name in ('profiles', 'externalProfiles', 'queueBytes', 'attachmentBytes') and value >= limit:
+            if name in ('profiles', 'externalProfiles', 'connections', 'queueBytes', 'attachmentBytes') and value >= limit:
                 warning = text('tui_relay_over_limit' if value > limit else 'tui_relay_at_limit', lang)
                 label += f' · {warning}'
         values.append(label)
     return (text('tui_relay_metrics', lang).format(time=observed_at), *values)
+
+
+def _tui_relay_observation_fresh(observation):
+    return observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000
+
+
+def _tui_relay_capacity_reference(observation, lang):
+    presets = (
+        ('home', 50, 25, 2, 128, 14),
+        ('standard', 200, 100, 10, 512, 30),
+        ('extended', 1000, 500, 50, 2048, 30),
+    )
+    details = [text('tui_relay_capacity_planning', lang)]
+    for name, profiles, connections, attachments, queue, ttl in presets:
+        detail = text('tui_relay_capacity_values', lang).format(
+            profiles=profiles, connections=connections, attachments=attachments, queue=queue, ttl=ttl)
+        details.append(f"{text('tui_relay_capacity_' + name, lang)}\n{detail}")
+    unknown = [text('tui_relay_disk_unavailable', lang)]
+    if observation is None or 'connections' not in observation['metrics']:
+        unknown.insert(0, text('tui_relay_connections_unavailable', lang))
+    return '\n\n'.join((*details, '\n'.join(unknown)))
 
 
 def tui_relay_supervisor_actions(snapshot):
@@ -873,6 +904,7 @@ def tui_relay_overview(execute, ui):
     guide_label = text('tui_relay_guide',lang)
     diagnostics = text('tui_relay_diagnostics',lang)
     progress = text('tui_relay_progress',lang)
+    capacity = text('tui_relay_capacity_reference',lang)
     selected = 0
     refresh = True
     while True:
@@ -893,8 +925,10 @@ def tui_relay_overview(execute, ui):
         base_items = len(items)
         available = (*actions, *archive_actions, *((reset[0],) if reset is not None else ()))
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
+        capacity_index = len(items)
+        items.append(capacity)
         details = (community, host, supervisor, live)
-        if observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000:
+        if _tui_relay_observation_fresh(observation):
             details += _tui_relay_metrics(observation, lang)
         elif state == 'checkpoint' and (WINDOWS or service == 'active'):
             details += (text('tui_relay_metrics_unavailable', lang),)
@@ -916,6 +950,9 @@ def tui_relay_overview(execute, ui):
             while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
                 ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{live}')
+        elif choice == capacity_index:
+            current = observation if _tui_relay_observation_fresh(observation) else None
+            ui.show(capacity, _tui_relay_capacity_reference(current, lang))
         elif choice < base_items:
             ui.show(progress,tui_relay_reset_progress(lang,execute))
         else:

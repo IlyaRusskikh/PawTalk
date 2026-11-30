@@ -54,6 +54,18 @@ app.whenReady().then(async()=>{
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'host evidence does not prove delivery');
    assert.ok(await run(relayText('relayCurrentOutcomeUnconfirmed')),'another operation does not confirm this outcome');
    assert.ok(await run(`document.querySelector('.relay-overview').textContent.includes('${currentId}')`));
+   const beforePresets=await run('window.managerFixture.calls().length');
+   await run(`document.querySelector('.relay-capacity-reference summary').click()`);
+   assert.ok(await run(`document.querySelector('.relay-capacity-reference').open`));
+   assert.ok(await run(relayText('relayCapacityPlanning')),'capacity presets are marked as planning figures');
+   assert.ok(await run(relayText('relayDiskUnavailable')));
+   assert.ok(await run(relayText('relayConnectionsUnavailable')));
+   assert.deepEqual(await run(`Array.from(document.querySelectorAll('.relay-capacity-reference th[scope="col"]'),cell=>cell.textContent)`),
+     [t('relayPresetHome'),t('relayPresetStandard'),t('relayPresetExtended')]);
+   assert.deepEqual(await run(`Array.from(document.querySelectorAll('.relay-capacity-reference tbody tr'),row=>Array.from(row.querySelectorAll('td'),cell=>Number(cell.textContent)))`),
+     [[50,200,1000],[25,100,500],[2,10,50],[128,512,2048],[14,30,30]]);
+   assert.equal(await run(`document.querySelectorAll('.relay-capacity-reference button,.relay-capacity-reference input,.relay-capacity-reference select').length`),0);
+   assert.equal(await run('window.managerFixture.calls().length'),beforePresets,'opening the reference does not send an operation');
    const relayTimes=await run(`Array.from(document.querySelectorAll('.relay-overview time'),el=>el.dateTime)`);
    assert.equal(relayTimes.length,2,'last host read and recorded outcome have separate timestamps');
    assert.equal(relayTimes[1],new Date(lastConfirmed.recordedAtMs).toISOString(),'history shows the time of the saved result');
@@ -61,14 +73,16 @@ app.whenReady().then(async()=>{
    await click(t('refresh'));await until(relayText('relayCurrentOutcomeRecorded'),'outcome matches the exact current operation');
    assert.ok(await run(relayText('relayRuntimeCountersUnavailable')),'an older Server leaves counters unavailable');
    assert.deepEqual(await capacityWarnings(),[],'an older Server has no measured capacity warning');
-   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2,limit:2},externalProfiles:{value:1,limit:0},queueBytes:{value:83,limit:65536}}}})`);
+   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2,limit:2},externalProfiles:{value:1,limit:0},connections:{value:9,limit:8},queueBytes:{value:83,limit:65536}}}})`);
    await click(t('refresh'));await until(relayText('relayObservedAt'),'live aggregate timestamp');
    assert.ok(await run(relayText('relayMetricProfiles')));
    assert.ok(await run(relayText('relayMetricQueueBytes')));
    assert.equal(await run(relayText('relayMetricAttachmentBytes')),false,'an unmeasured counter is omitted');
+   assert.equal(await run(relayText('relayConnectionsUnavailable')),false,'a verified connection count replaces its unavailable state');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'sample does not imply delivery readiness');
    assert.deepEqual(await capacityWarnings(),[[t('relayMetricProfiles'),'at-limit',t('relayAtLimit')],
-     [t('relayMetricExternalProfiles'),'over-limit',t('relayOverLimit')]],'exact measured capacity, including zero, is shown per metric');
+     [t('relayMetricExternalProfiles'),'over-limit',t('relayOverLimit')],
+     [t('relayMetricConnections'),'over-limit',t('relayOverLimit')]],'exact measured capacity, including zero, is shown per metric');
    await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now()-4000,metrics:{profiles:{value:2},queueBytes:{value:65536,limit:65535},attachmentBytes:{value:12,limit:12}}}})`);
    await click(t('refresh'));await until(relayText('relayMetricAttachmentBytes'),'new measured attachment capacity');
    assert.deepEqual(await capacityWarnings(),[[t('relayMetricQueueBytes'),'over-limit',t('relayOverLimit')],

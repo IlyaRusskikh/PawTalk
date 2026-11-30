@@ -4,8 +4,15 @@ type Checkpoint = {id: string; generation: string};
 type ConfirmedCheckpoint = Checkpoint & {recordedAtMs: number};
 const metricLabels = {
   profiles: 'relayMetricProfiles', externalProfiles: 'relayMetricExternalProfiles', grantRecords: 'relayMetricGrantRecords',
-  queueBytes: 'relayMetricQueueBytes', attachmentBytes: 'relayMetricAttachmentBytes',
+  connections: 'relayMetricConnections', queueBytes: 'relayMetricQueueBytes', attachmentBytes: 'relayMetricAttachmentBytes',
 };
+const capacityReference = [
+  {label: 'relayPresetProfiles', values: [50, 200, 1000]},
+  {label: 'relayPresetConnections', values: [25, 100, 500]},
+  {label: 'relayPresetAttachments', values: [2, 10, 50]},
+  {label: 'relayPresetQueue', values: [128, 512, 2048]},
+  {label: 'relayPresetRetention', values: [14, 30, 30]},
+];
 type MetricName = keyof typeof metricLabels;
 type RuntimeObservation = {observedAtMs: number; metrics: Partial<Record<MetricName, {value: number; limit?: number}>>};
 const runtimeObservationLifetimeMs = 5000;
@@ -84,7 +91,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
       const metric = observation.metrics?.[name];
       if (!metric || !Number.isSafeInteger(metric.value) || metric.value < 0 ||
           (metric.limit !== undefined && (!Number.isSafeInteger(metric.limit) || metric.limit < 0))) return null;
-      return {name, ...metric};
+      return {name, value: metric.value, limit: metric.limit};
     }).filter(metric => metric !== null) : [];
   const hostStatus = request === 'idle' ? 'relayWaiting' : request === 'reading' ? 'relayReading' :
     record ? hostStatusKeys[record.hostState] : 'relayRecordUnavailable';
@@ -118,6 +125,26 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
             })}
           </dl>
         </> : <p>{t('relayRuntimeCountersUnavailable')}</p>)}
+        <details className="relay-capacity-reference">
+          <summary>{t('relayCapacityReference')}</summary>
+          <p>{t('relayCapacityPlanning')}</p>
+          <table>
+            <caption className="sr-only">{t('relayCapacityReference')}</caption>
+            <thead>
+              <tr><td></td>{['relayPresetHome', 'relayPresetStandard', 'relayPresetExtended'].map(name =>
+                <th scope="col" key={name}>{t(name)}</th>)}</tr>
+            </thead>
+            <tbody>
+              {capacityReference.map(({label, values}) =>
+                <tr key={label}>
+                  <th scope="row">{t(label)}</th>
+                  {values.map((value, index) => <td key={index}>{value}</td>)}
+                </tr>)}
+            </tbody>
+          </table>
+          {!metrics.some(metric => metric.name === 'connections') && <p>{t('relayConnectionsUnavailable')}</p>}
+          <p>{t('relayDiskUnavailable')}</p>
+        </details>
       </section>
       <section className="card" aria-labelledby="relay-host-heading">
         <h2 id="relay-host-heading">{t('relayHostRecord')}</h2>

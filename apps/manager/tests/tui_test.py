@@ -188,6 +188,12 @@ raise SystemExit(fullscreen_tui('en',execute))
             self.assertIn(b'The outcome of this operation is unconfirmed.',progress)
             os.write(master,b'\x1b')
             wait_for(b'What to do')
+            os.write(master,b'\x1bOB'*2+b'\r')
+            resources = wait_for(b'Free disk space and its threshold are unavailable.')
+            self.assertIn(b'Profiles 1000', resources)
+            self.assertIn(b'Queue 2048 MB', resources)
+            os.write(master,b'\x1b')
+            wait_for(b'What to do')
             os.write(master,b'\x1b')
             wait_for(b'PawTalk Manager')
             os.write(master,b'\x1b')
@@ -273,7 +279,7 @@ raise SystemExit(fullscreen_tui('en',execute))
                 with self.subTest(windows=windows,lang=lang):
                     metrics = {'profiles': {'value': 2, 'limit': 2}, 'externalProfiles': {'value': 1, 'limit': 0},
                                'queueBytes': {'value': 64, 'limit': 63}, 'attachmentBytes': {'value': 12},
-                               'grantRecords': {'value': 4}}
+                               'grantRecords': {'value': 4}, 'connections': {'value': 9, 'limit': 8}}
                     states = iter((('checkpoint', now-4999, metrics),
                                    ('checkpoint', now, {**metrics, 'attachmentBytes': {'value': 12, 'limit': 12}}),
                                    ('checkpoint', now-5000, metrics),
@@ -309,6 +315,7 @@ raise SystemExit(fullscreen_tui('en',execute))
                     self.assertIn(f'{metric("profiles")} 2 / 2 · {at_limit}',rendered[0])
                     self.assertIn(f'{metric("externalProfiles")} 1 / 0 · {over_limit}',rendered[0])
                     self.assertIn(f'{metric("queueBytes")} 64 / 63 · {over_limit}',rendered[0])
+                    self.assertIn(f'{metric("connections")} 9 / 8 · {over_limit}',rendered[0])
                     self.assertIn(f'{metric("attachmentBytes")} 12',rendered[0])
                     self.assertIn(f'{metric("grantRecords")} 4',rendered[0])
                     self.assertIn(f'{metric("attachmentBytes")} 12 / 12 · {at_limit}',rendered[1])
@@ -316,6 +323,57 @@ raise SystemExit(fullscreen_tui('en',execute))
                         self.assertNotIn(at_limit,'\n'.join(status))
                         self.assertNotIn(over_limit,'\n'.join(status))
                         self.assertIn(cli.text('tui_relay_live',lang),status)
+
+    def test_relay_capacity_reference_preserves_action_positions_and_only_reads(self):
+        for lang in ('ru', 'en'):
+            with self.subTest(lang=lang):
+                calls, displayed, focus = [], [], []
+                now = 1796000000000
+                observed = now
+
+                def execute(*command):
+                    calls.append(command)
+                    if command == ('status',):
+                        return 0, '{"installed":false}'
+                    if command == ('relay-authority', 'status'):
+                        return 0, json.dumps(dict(hostState='checkpoint', supervisorState='active', startAllowed=True,
+                                                  mailboxReadiness='unverified',
+                                                  runtimeObservation={'observedAtMs': observed, 'metrics': {'connections': {'value': 9, 'limit': 8}}}))
+                    if command == ('relay-authority', 'archive-status'):
+                        return 0, '{"captureRuntime":null,"retryOperation":null}'
+                    self.fail(f'unexpected Manager command: {command}')
+
+                resources = cli.text('tui_relay_capacity_reference', lang)
+
+                def choose(_title, items, *, status, selected):
+                    nonlocal now
+                    focus.append(selected)
+                    self.assertEqual(items[3:], [cli.text('tui_relay_stop', lang), cli.text('tui_relay_restart', lang), resources])
+                    if len(focus) == 1:
+                        self.assertTrue(any('9 / 8' in line for line in status))
+                        now += 5000
+                        return items.index(resources)
+                    self.assertFalse(any('9 / 8' in line for line in status))
+                    return None
+
+                ui = SimpleNamespace(lang=lang, choose=choose, show=lambda title, body: displayed.append((title, body)))
+                with (patch.object(cli, 'WINDOWS', False), patch.object(cli.sys, 'platform', 'linux'),
+                      patch.object(cli.time, 'time_ns', side_effect=lambda: now * 1_000_000)):
+                    cli.tui_relay_overview(execute, ui)
+
+                self.assertEqual(focus, [0, 5])
+                self.assertEqual(calls, [('relay-authority', 'status'), ('status',), ('relay-authority', 'archive-status')])
+                self.assertEqual(len(displayed), 1)
+                self.assertEqual(displayed[0][0], resources)
+                body = displayed[0][1]
+                for name, profiles, connections, attachments, queue, ttl in (
+                    ('home', 50, 25, 2, 128, 14), ('standard', 200, 100, 10, 512, 30), ('extended', 1000, 500, 50, 2048, 30),
+                ):
+                    limits = cli.text('tui_relay_capacity_values', lang).format(
+                        profiles=profiles, connections=connections, attachments=attachments, queue=queue, ttl=ttl)
+                    self.assertIn(f"{cli.text('tui_relay_capacity_' + name, lang)}\n{limits}", body)
+                for key in ('tui_relay_capacity_planning', 'tui_relay_connections_unavailable', 'tui_relay_disk_unavailable'):
+                    self.assertIn(cli.text(key, lang), body)
 
     def test_windows_tui_reads_relay_and_recovery_without_service_control(self):
         output = io.StringIO()
@@ -369,7 +427,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                     return 0,'{"installed":false}'
 
                 def choose(_heading,items,*,status,selected):
-                    self.assertEqual(items[3:],[cli.text('tui_relay_'+action,lang) for action in next(selections)])
+                    self.assertEqual(items[3:-1],[cli.text('tui_relay_'+action,lang) for action in next(selections)])
+                    self.assertEqual(items[-1], cli.text('tui_relay_capacity_reference', lang))
                     self.assertIn(cli.text('tui_relay_live',lang),status)
                     return next(choices)
 
