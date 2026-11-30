@@ -1510,6 +1510,24 @@ function openTransaction(connection, profileId) {
         }
         await connection.put(key, record, true);
         if (trackReadReceipt && deleted === null) await rememberIncomingTextCopy(history, address, messageId, digest, readReceiptContext);
+        return hasInboxHistory && existing === null && deleted === null;
+      });
+    },
+    hasUnreadIncomingText({ profileId: owner, peerId, messageId }) {
+      timelineKeys(owner, peerId);
+      identifier(messageId);
+      const address = { senderProfileId: peerId, recipientProfileId: owner };
+      const history = inboxKeys(address);
+      return run(async () => {
+        if (!hasInboxHistory) return false;
+        const order = await readSequence(history.order + messageId);
+        const { head, readThrough } = await readInboxProgress(history);
+        if (!order || order <= readThrough || order > head) return false;
+        const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
+        if (indexed?.toString('hex') !== messageId || await read(history.deleted + messageId, 32, 32) !== null ||
+            await read('file.' + logicalMessageKey(address, messageId), 32, 32) !== null ||
+            await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'incoming', messageId))) return false;
+        return await read(logicalMessageKey(address, messageId), maxTextBytes) !== null;
       });
     },
     readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false,

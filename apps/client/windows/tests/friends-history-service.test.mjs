@@ -876,6 +876,33 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
   };
 }
 
+test('opening another confirmed conversation waits for a pending draft and leaves it in the original conversation', async t => {
+  const setup = conversationFixture(t);
+  const original = setup.peer();
+  const target = setup.peer();
+  await setup.setFriend(original, 99_000);
+  await setup.setFriend(target, 99_000);
+  const service = setup.start();
+  const first = await service.conversation({ peerId: original.id });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  setup.draftWrite.mock.mockImplementation(async () => { started.resolve(); await release.promise; });
+  const text = 'Protected draft while a notification opens the other conversation';
+  const saving = service.saveConversationDraft({ peerId: original.id, token: first.draftToken, text });
+  await started.promise;
+  let opened = false;
+  const switching = service.conversation({ peerId: target.id }).then(result => { opened = true; return result; });
+  try {
+    await nextTurn();
+    assert.equal(opened, false);
+  } finally { release.resolve(); }
+  assert.deepEqual(await saving, { status: 'saved' });
+  const selected = await switching;
+  assert.equal(selected.peerId, target.id);
+  assert.notEqual(selected.draft, text);
+  assert.equal((await service.conversation({ peerId: original.id })).draft, text);
+});
+
 test('conversation reports only a known missing Relay selection for this device and friend', async t => {
   const setup = conversationFixture(t);
   const friend = setup.peer();

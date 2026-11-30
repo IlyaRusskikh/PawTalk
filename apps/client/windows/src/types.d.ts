@@ -329,6 +329,7 @@ interface Window {
     onMembershipChanged?(callback:(event:{serverId?:string;leaveError?:string;nickname?:{profileId:string;name:string};departure?:{serverId:string;name:string;kind:'kick'|'ban'|'device-revoked'|'profile-unlinked';expiresAt?:number|null;reason?:string}})=>void):()=>void;
     onMembershipVoiceLost?(callback:(event:{serverId:string})=>void):()=>void;
     onMembershipOpenChannel?(callback:(event:{serverId:string;channelId:string;protected?:boolean})=>void):()=>void;
+    onFriendsNotificationOpen?(callback: (target: { peerId: string; messageId: string }) => void): () => void;
     copyChatText?(text: string): Promise<void>;
     copyChatImage?(input: { bytes: Uint8Array; name: string }): Promise<void>;
     saveChatImage?(input: { bytes: Uint8Array; name: string }): Promise<boolean>;

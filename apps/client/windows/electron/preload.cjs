@@ -120,6 +120,7 @@ contextBridge.exposeInMainWorld('desktop', {
   onMembershipChanged: callback=>listen('membership-changed',callback),
   onMembershipVoiceLost: callback=>listen('membership-voice-lost',callback),
   onMembershipOpenChannel: callback=>listen('membership-open-channel',callback),
+  onFriendsNotificationOpen: callback => listen('friends-notification-open', callback),
   copyChatText: text => ipcRenderer.invoke('chat-text-copy', text),
   copyChatImage: input => ipcRenderer.invoke('chat-image-copy', input),
   saveChatImage: input => ipcRenderer.invoke('chat-image-save', input),

@@ -1274,6 +1274,8 @@
   "Сообщения в очереди по-прежнему могут быть отправлены.": "Messages in the outbox can still be sent.",
   "Уведомления диалога": "Conversation notifications",
   "Режим уведомлений": "Notification mode",
+  "Новое личное сообщение": "New direct message",
+  "Windows может показать уведомление о сообщении, полученном при активном окне Paw. Прочитать сообщение или ответить можно в диалоге.": "Windows can show that a message arrived while Paw was active. Open the conversation to read or reply.",
   "Все уведомления": "All notifications",
   "Без звука": "Silent",
   "Выключены": "Off",

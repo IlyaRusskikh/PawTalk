@@ -47,6 +47,7 @@ const { createFriendsNativeConsentProvider } = require('./friends-native-consent
 const { createFriendsSiblingConsentReceiver, createFriendsAlternateConsentReceiver } = require('./friends-sibling-consent-receiver.cjs');
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
+const { createFriendsWindowsNotifications } = require('./friends-windows-notifications.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = require('./friends-relay-diagnostics.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
@@ -181,7 +182,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
   }
   const access = createFriendsSystemAccess({
-    platform: process.platform, powerMonitor, isBound, onBlocked: revokeHistory,
+    platform: process.platform, powerMonitor, isBound, onBlocked() {
+      toasts.clear();
+      revokeHistory();
+    },
     publish(state) {
       try {
         if (isBound()) contents.send('friends-system-access-changed', state);
@@ -190,6 +194,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       }
       if (state === 'available') queueMicrotask(() => {
         badges.refresh();
+        void toasts.refresh();
         void history.resumeOutbox();
         ownDeviceRelay?.wake();
       });
@@ -224,6 +229,30 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       if (!contents.isDestroyed()) contents.send('friends-directory-changed');
     } catch { /* Navigation or shutdown can replace the renderer. */ }
   }
+  const toasts = createFriendsWindowsNotifications({ Notification, platform: process.platform, mayShow: mayRead,
+    title: () => 'PawTalk', body: () => t('Новое личное сообщение'),
+    readTarget: target => history.readNotificationTarget(target),
+    async focusForClick() {
+      if (!isBound() || access.status() !== 'available') return false;
+      const target = win;
+      if (target.isMinimized()) target.restore();
+      target.show();
+      target.focus();
+      if (mayRead()) return true;
+      return new Promise(resolve => {
+        function settle() {
+          clearTimeout(timer);
+          target.removeListener('focus', settle);
+          resolve(win === target && mayRead());
+        }
+        const timer = setTimeout(settle, 750);
+        target.once('focus', settle);
+      });
+    },
+    openConversation({ peerId, messageId }) {
+      if (mayRead()) contents.send('friends-notification-open', { peerId, messageId });
+    },
+  });
   const badges = createFriendsBadgeMonitor({
     mayRead,
     readSnapshot: canRead => history.readBadgeSnapshot(canRead),
@@ -241,7 +270,11 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     openStore: profileId => openStore(profileId, false),
     initializeStore: profileId => openStore(profileId, true),
     mayRead,
-    onBadgeChanged: badges.refresh,
+    onBadgeChanged() {
+      badges.refresh();
+      return toasts.refresh();
+    },
+    onNotificationCandidate: toasts.offer,
     onTimelineChanged: publishFriendsActivity,
     messaging: protectedMessaging,
     readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),
@@ -292,6 +325,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   }
   function revokeDocument() {
     documentReady = false;
+    toasts.clear();
     access.invalidate();
     revokeHistory();
   }

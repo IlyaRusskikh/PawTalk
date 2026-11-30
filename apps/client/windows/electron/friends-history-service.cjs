@@ -559,6 +559,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
+  onNotificationCandidate,
   readRelayDiagnostics, readRelaySelectionMissing, readOwnProfileDetails,
   messaging, attachmentFiles }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
@@ -796,7 +797,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) throw new Error('Friends inbox device unavailable');
       lifecycle.deviceId = deviceId;
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
-        onTextCommitted(kind) {
+        onTextCommitted(kind, notification) {
           const readReceipt = kind === 'friends-read-receipt';
           if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
           if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored') &&
@@ -805,6 +806,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           }).catch(() => {});
           if (!readReceipt && mayRead() && onBadgeChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onBadgeChanged();
+          }).catch(() => {});
+          if (notification && mayRead() && onNotificationCandidate) void Promise.resolve().then(async () => {
+            const target = { profileId, ...notification };
+            const policy = await readNotificationTargetFromLease(lease, target, mayRead);
+            if (policy && mayRead()) await onNotificationCandidate(target, policy);
           }).catch(() => {});
         },
         async resolvePeer(address, operationSignal, fetchSignalIdentity, route, envelopeId) {
@@ -917,6 +923,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           } : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
             ...(peer.tracksIncomingTextRead === true && { readReceiptFriendSinceMs: pair.friendSinceMs }),
+            ...(onNotificationCandidate && { notificationPair: { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision } }),
             ...(typeof peer.isEstablishedPacket === 'function' && { isEstablishedPacket: peer.isEstablishedPacket.bind(peer) }),
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
@@ -2532,6 +2539,36 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  async function readNotificationTargetFromLease(lease, target, canRead) {
+    if (lease?.profileId !== target.profileId || !canRead() || (await readIdentity())?.profileId !== target.profileId) return null;
+    const { store, profileId } = lease;
+    const { peerId, messageId, friendSinceMs, pairRevision } = target;
+    const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+    const policy = await store.transaction(async tx => {
+      if (!canRead()) return null;
+      const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+      if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision ||
+          await tx.hasUnreadIncomingText?.({ profileId, peerId, messageId }) !== true) return null;
+      const nowMs = now();
+      const global = await readNotificationPreferences(tx, { profileId, peerId: null, nowMs });
+      const peer = await readNotificationPreferences(tx, { profileId, peerId, nowMs });
+      const effective = resolveFriendsNotificationPreferences(global, peer, nowMs);
+      return effective.mode === 'off' || effective.muteUntilMs !== null ? null : { silent: effective.mode === 'silent' };
+    });
+    return policy && canRead() && (await readIdentity())?.profileId === profileId && canRead() ? policy : null;
+  }
+
+  async function readNotificationTarget(target) {
+    if (!target || ![target.profileId, target.peerId, target.messageId].every(value =>
+      typeof value === 'string' && profilePattern.test(value)) || target.peerId === target.profileId ||
+      ![target.friendSinceMs, target.pairRevision].every(value => Number.isSafeInteger(value) && value > 0)) return null;
+    const epoch = revision;
+    try {
+      const lease = current?.profileId === target.profileId ? current : await acquireAttachmentStore(epoch, target.profileId);
+      return await readNotificationTargetFromLease(lease, target, () => allowed(epoch) && current === lease);
+    } catch { return null; }
+  }
+
   function readReceiptPreferences(store, profileId, request, epoch, setting) {
     const { peerId, mode } = request;
     async function preferencesInTransaction(tx) {
@@ -3443,6 +3480,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const task = readPage(request, epoch, operation).then(result => {
       if (onBadgeChanged && (['marked', 'initialized', 'removed', 'cleared'].includes(result.status) ||
           (operation === 'relationship-change' && result.status === 'updated') ||
+          (operation === 'notification-set' && result.status === 'updated') ||
           (operation === 'request-resolve' && result.status === 'queued'))) {
         void Promise.resolve().then(() => onBadgeChanged()).catch(() => {});
       }
@@ -3511,6 +3549,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     changeRelationship: input => read(input, 'relationship-change'),
     initialize: () => read(undefined, 'initialize'),
     readBadgeSnapshot,
+    readNotificationTarget,
     saveAttachment,
     requestAttachmentDownload,
     previewAttachment,

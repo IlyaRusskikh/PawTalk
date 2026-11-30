@@ -4444,8 +4444,52 @@ async function runIdentityRecovery() {
   }
 }
 
+async function runNotificationTargetNavigation() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const opens = [];
+  const handled = [];
+  const clearCallbacks = new Set();
+  const first = { peerId, messageId: '4'.repeat(64) };
+  const second = { peerId: secondPeer, messageId: '5'.repeat(64) };
+  const callbacks = {
+    list: () => { throw new Error('Notification routing opened an unrelated list'); },
+    read: () => { throw new Error('Notification routing opened unscoped history'); },
+    open: (...args) => deferred(opens, args),
+    onClear(callback) {
+      clearCallbacks.add(callback);
+      return () => clearCallbacks.delete(callback);
+    },
+  };
+  const access = getFriendsProfileAccess();
+  function render(notificationTarget) {
+    renderer.render(createElement(FriendsProfile, { ...access, history: callbacks, page: 'friends',
+      notificationTarget, onNotificationHandled: messageId => handled.push(messageId), onCreated() {} }));
+  }
+  try {
+    render(first);
+    const opening = await request(opens, 0, [peerId, null]);
+    render(undefined);
+    opening.resolve({ ...history('4', 'Synthetic selected notification'), peerId });
+    await until(() => host.textContent.includes('Synthetic selected notification'), 'Notification did not open the exact conversation');
+    render(second);
+    const pending = await request(opens, 1, [secondPeer, null]);
+    render(undefined);
+    for (const clear of clearCallbacks) clear();
+    pending.resolve({ ...history('5', 'Synthetic stale notification'), peerId: secondPeer });
+    await delay(65);
+    check(JSON.stringify(handled) === JSON.stringify([first.messageId, second.messageId]) &&
+      opens.length === 2 && !host.textContent.includes('Synthetic stale notification'),
+      'Notification routing repeated an activation or revealed it after foreground loss');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

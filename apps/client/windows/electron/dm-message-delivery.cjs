@@ -51,9 +51,9 @@ function decodeDMText(address, plaintext) {
 async function saveDMText(tx, target, plaintext, digestOfMessage, readReceiptContext) {
   const message = decodeDMText(target, plaintext);
   const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
-  await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt),
+  const firstIndexedText = await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt),
     ...(readReceiptContext && { readReceiptContext }) });
-  return receipt;
+  return { receipt, ...(firstIndexedText === true && { newTextMessageId: message.messageId }) };
 }
 
 async function saveDMReceipt(tx, target, plaintext, receiptDigest, pending) {
@@ -152,7 +152,8 @@ async function receiveDMText({ address, ciphertext, storage, relay }) {
 
     const plaintext = await tx.decryptMessage(target, packet);
     try {
-      return { duplicate: false, receipt: await saveDMText(tx, target, plaintext, digestOfMessage) };
+      const { receipt } = await saveDMText(tx, target, plaintext, digestOfMessage);
+      return { duplicate: false, receipt };
     } finally {
       if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
     }
@@ -207,6 +208,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
+  reportNewText = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
@@ -290,9 +292,9 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       checkBytes(plaintext, maxPlaintextBytes);
       const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
       if (kind === 'text' && pending === null) {
-        const receipt = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext);
+        const { receipt, newTextMessageId } = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext);
         requireCurrent();
-        return { kind, duplicate: false, receipt };
+        return { kind, duplicate: false, receipt, ...(reportNewText && newTextMessageId && { newTextMessageId }) };
       }
       if (kind === 'saved' && pending) {
         await saveDMReceipt(tx, original, plaintext, packetDigest, pending);

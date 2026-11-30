@@ -224,10 +224,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText,
   setBookmark, listBookmarks,
   notifications, peerProfile, relationship, initialize, onClear, contacts,
-  runConversationOperation, railSearchHost, acceptedPeer, openRelayNodes }: FriendsHistoryAccess & {
+  runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
   acceptedPeer?: string;
+  notificationTarget?: { peerId: string; messageId: string };
+  onNotificationHandled?(messageId: string): void;
   openRelayNodes?(): void;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
@@ -963,6 +965,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       if (current === request.current) pending.current = false;
     }
   }
+
+  useEffect(() => {
+    if (!notificationTarget || !open || pending.current || writeInFlight.current || searchInFlight.current ||
+        document.hidden || !document.hasFocus()) return;
+    const { peerId, messageId } = notificationTarget;
+    onNotificationHandled?.(messageId);
+    setCheckingResume(false);
+    void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' });
+  }, [notificationTarget, onNotificationHandled, open, searching, view?.status, writingConversation]);
 
   function showList() {
     void load(listView('loading'));

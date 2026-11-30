@@ -159,10 +159,13 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, recovery, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
+  probeRelayNode, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
+  onOpenRelayNodes, onLeaveRelayNodes, railSearchHost, notificationTarget, onNotificationHandled }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
+  notificationTarget?: { peerId: string; messageId: string };
+  onNotificationHandled?(messageId: string): void;
   onCreated(): void;
   onOpenFriends?(): void;
   onOpenRelayNodes?(): void;
@@ -491,6 +494,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
         acceptedPeer={acceptedPeer}
+        notificationTarget={notificationTarget} onNotificationHandled={onNotificationHandled}
         openRelayNodes={relayNodes ? onOpenRelayNodes : undefined}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
         railSearchHost={railSearchHost}

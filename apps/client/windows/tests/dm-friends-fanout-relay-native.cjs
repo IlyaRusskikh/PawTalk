@@ -8,6 +8,7 @@ const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron
 const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
+const { writeNotificationPreferences } = require('../electron/friends-notification-preferences.cjs');
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
@@ -159,6 +160,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   const setupMailboxes = [];
   const runtimes = new Map();
   const interactiveAddresses = new Map();
+  const qualifyNotifications = process.env.PAWTALK_QUALIFY_FRIENDS_TOAST === '1';
+  const notificationOffers = [];
   let allowSiblingInteractive = false;
   let senderClockOffset = 0;
   let holdSenderRoute = false;
@@ -202,7 +205,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
         if (selected) interactiveAddresses.set(address.envelopeId, address);
         return selected;
       } },
-    } : messaging, undefined, createFriendsRelayDiagnostics({ devices: party.devices, consent, clock: operationClock }));
+    } : messaging, undefined, createFriendsRelayDiagnostics({ devices: party.devices, consent, clock: operationClock }), undefined,
+      qualifyNotifications ? (target, policy) => notificationOffers.push({ target, policy }) : undefined);
     runtimes.set(party, { lease, history });
     const peer = party === sender ? recipients[0] : sender;
     assert.equal((await history.getRelationship({ peerId: peer.local.profileId })).relationship, 'friends');
@@ -760,6 +764,12 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     assert.notEqual(digest(initialPackets[0].ciphertext), digest(initialPackets[1].ciphertext));
 
     const [first, second] = recipients;
+    if (qualifyNotifications) {
+      await first.storage.transaction(tx => writeNotificationPreferences(tx, { profileId: first.local.profileId,
+        peerId: null, mode: 'silent', preview: 'full', mute: 'keep', nowMs: clock() }));
+      await second.storage.transaction(tx => writeNotificationPreferences(tx, { profileId: second.local.profileId,
+        peerId: sender.local.profileId, mode: 'off', preview: 'inherit', mute: 'keep', nowMs: clock() }));
+    }
     const firstHistory = await startHistory(first);
     const firstDelivered = await waitForReceipt(first, addresses[0], firstHistory);
     assert.equal((await readOutgoing(addresses[1])).receiptDigest, null, 'the untouched sibling has no device receipt');
@@ -767,6 +777,23 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     assert.equal(delivered.items.length, 1);
     assert.equal(delivered.items[0].messageId, messageId);
     assert.equal(delivered.items[0].deliveryStatus, 'device-delivered');
+    if (qualifyNotifications) {
+      const deadline = Date.now() + 3000;
+      while (!notificationOffers.length && Date.now() < deadline) await delay(25, undefined, { signal });
+      assert.equal(notificationOffers.length, 1);
+      const { friendSinceMs, pairRevision: notificationPairRevision } = notificationOffers[0].target;
+      assert.ok(Number.isSafeInteger(friendSinceMs) && friendSinceMs > 0);
+      assert.equal(notificationPairRevision, pairRevision);
+      const target = { profileId: first.local.profileId, peerId: sender.local.profileId, messageId,
+        friendSinceMs, pairRevision: notificationPairRevision };
+      assert.deepEqual(notificationOffers, [{ target, policy: { silent: true } }]);
+      assert.deepEqual(await firstHistory.readNotificationTarget(target), { silent: true });
+      assert.equal(await firstHistory.readNotificationTarget({ ...target, profileId: sender.local.profileId }), null);
+      assert.equal(await firstHistory.readNotificationTarget({ ...target, pairRevision: notificationPairRevision + 1 }), null);
+      const page = await firstHistory.conversation({ peerId: sender.local.profileId });
+      assert.deepEqual(await firstHistory.markConversationRead(page.readToken), { status: 'marked' });
+      assert.equal(await firstHistory.readNotificationTarget(target), null);
+    }
 
     let fanoutReadReceipt;
     if (fixture.fanoutReadReceipts === true) {
@@ -802,6 +829,11 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     if (fixture.fanoutRecoverReceipt) assert.ok(secondExpiry > clock());
     const secondDelivered = await waitForReceipt(second, addresses[1], secondHistory, secondExpiry);
     assert.notEqual(firstDelivered.receiptDigest, secondDelivered.receiptDigest);
+    if (qualifyNotifications) {
+      assert.equal(await secondHistory.readNotificationTarget({ profileId: second.local.profileId,
+        peerId: sender.local.profileId, messageId, friendSinceMs, pairRevision }), null);
+      assert.equal(notificationOffers.length, 1, 'a muted conversation did not offer a Windows notification');
+    }
     if (fixture.fanoutReadReceipts === true) {
       assert.equal((await history.conversation({ peerId })).items[0].deliveryStatus, 'read');
       const secondPage = await secondHistory.conversation({ peerId: sender.local.profileId });
@@ -883,7 +915,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal(after.items.filter(row => row.messageId === queued.messageId && row.deliveryStatus === 'device-delivered').length, 1);
       return { fanoutMessageId: messageId, fanoutReceipts: transfers, textRetryReceipts: retryReceipts };
     }
-    return { fanoutMessageId: messageId, fanoutReceipts: transfers, ...(fanoutReadReceipt && { fanoutReadReceipt }) };
+    return { fanoutMessageId: messageId, fanoutReceipts: transfers, ...(fanoutReadReceipt && { fanoutReadReceipt }),
+      ...(qualifyNotifications && { notificationPolicyQualified: true }) };
   } finally {
     for (const mailbox of setupMailboxes) mailbox.close();
     await Promise.allSettled(parties.map(stopHistory));

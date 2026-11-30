@@ -29,6 +29,33 @@ const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
 const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
 
+test('a first durable logical text alone can notify, and receipt replay or committed read cannot qualify', async t => {
+  const f = await fixture(t, { history: true });
+  const first = incoming(id('6'));
+  const retry = incoming(id('7'));
+  let wire = first;
+  const body = 'protected incoming text';
+  const receiver = f.raw.delivery(() => ({
+    async decryptMessage() { return encodeDMText(wire, messageId, body); },
+    encryptReceipt() { return Buffer.of(2, 1); },
+  }));
+  const receive = (next, ciphertext) => {
+    wire = next;
+    return acceptDiscoveredDMEnvelope({ storage: receiver, address: next, ciphertext: Buffer.of(ciphertext), reportNewText: true });
+  };
+  const scope = { ...historyScope, messageId };
+  const unread = store => store.transaction(tx => tx.hasUnreadIncomingText(scope));
+  assert.equal(await unread(f.raw), false);
+  assert.equal((await receive(first, 9)).newTextMessageId, messageId);
+  assert.equal(await unread(f.raw), true);
+  assert.equal((await receive(first, 9)).newTextMessageId, undefined);
+  assert.equal((await receive(retry, 10)).newTextMessageId, undefined);
+  const reopened = await f.reopen();
+  assert.equal(await unread(reopened), true);
+  await reopened.transaction(tx => tx.markIncomingRead({ ...historyScope, through: 1 }));
+  assert.equal(await unread(reopened), false);
+});
+
 test('loss of a submit response or historical evidence cannot authorize text retry after reopening', async t => {
   const f = await fixture(t, { history: true });
   const scope = { ...historyScope, messageId, localDeviceId: address.senderDeviceId, friendSinceMs: 1, nowMs: expiresAtMs };

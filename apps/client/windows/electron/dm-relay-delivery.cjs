@@ -330,7 +330,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        signal, requireCurrent: verifyPacket,
+        signal, requireCurrent: verifyPacket, reportNewText: true,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });
@@ -338,7 +338,9 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       requireCurrent();
 
       if (result.kind === 'text') {
-        if (!result.duplicate) onTextCommitted?.();
+        if (!result.duplicate) onTextCommitted?.(undefined, result.newTextMessageId && peer.notificationPair ? {
+          peerId: target.senderProfileId, messageId: result.newTextMessageId, ...peer.notificationPair,
+        } : undefined);
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
         await publish(target, result.receipt);
       }

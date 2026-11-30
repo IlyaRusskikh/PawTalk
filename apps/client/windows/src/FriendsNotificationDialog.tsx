@@ -42,6 +42,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
   const language = useLanguage();
   const changed = stored && (mode !== stored.mode || preview !== stored.preview || mute !== 'keep');
   const peerScope = peerId !== null;
+  const windowsNotices = Boolean(window.desktop?.onFriendsNotificationOpen);
   const saving = activity === 'saving' || receiptActivity === 'saving';
   const receiptModes: FriendsReadReceiptMode[] = peerScope ? ['inherit', 'on', 'off'] : ['on', 'off'];
   const rawModes: Array<keyof typeof modeLabels> = peerScope ? ['inherit', 'all', 'silent', 'off'] : ['all', 'silent', 'off'];
@@ -188,11 +189,11 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
               {rawModes.map(value => <option value={value} key={value}>{t(modeLabels[value])}</option>)}
             </select>
           </label>
-          <label>{t('Предпросмотр')}
+          {!windowsNotices && <label>{t('Предпросмотр')}
             <select value={preview} disabled={activity === 'saving'} onChange={event => setPreview(event.target.value as typeof preview)}>
               {rawPreviews.map(value => <option value={value} key={value}>{t(previewLabels[value])}</option>)}
             </select>
-          </label>
+          </label>}
           <label>{t('Временно отключить')}
             <select value={mute} disabled={activity === 'saving'} onChange={event => setMute(event.target.value as typeof mute)}>
               {(Object.keys(muteLabels) as FriendsNotificationMute[]).map(value =>
@@ -203,6 +204,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
           {mutedUntil && !Number.isNaN(mutedUntil.getTime()) &&
             <p>{t('Уведомления отключены до {0}', mutedUntil.toLocaleString(language))}</p>}
           {peerScope && <p>{t('Общие ограничения действуют во всех диалогах.')}</p>}
+          {windowsNotices && <p>{t('Windows может показать уведомление о сообщении, полученном при активном окне Paw. Прочитать сообщение или ответить можно в диалоге.')}</p>}
         </>}
         {receiptPreferences && <label>{t('Квитанции прочтения')}
           <select className="friends-read-receipt-mode" value={receiptPreferences.mode} disabled={saving}

@@ -147,7 +147,7 @@ async function directNativeExchange({ api, sender, recipient, route, signal, ope
   }
 }
 
-function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnostics, readOwnProfileDetails) {
+function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnostics, readOwnProfileDetails, onNotificationCandidate) {
   return createFriendsHistoryService({
     readIdentity: () => party.identity.get(),
     openStore: async profileId => {
@@ -160,6 +160,7 @@ function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnosti
     attachmentFiles,
     readRelayDiagnostics,
     readOwnProfileDetails,
+    onNotificationCandidate,
   });
 }
 

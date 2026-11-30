@@ -132,6 +132,7 @@ export function ServerApp() {
   const [voiceDropChannel, setVoiceDropChannel] = useState<string>();
   const [servers, setServers] = useState<ServerRecord[]>([]), [states, setStates] = useState<Record<string, ServerState>>({}), [selected, setSelected] = useState(''), [chatIDs, setChatIDs] = useState<Record<string, string>>(()=>storedJSON('pawtalk.v2.channels',{}));
   const [friendsPage, setFriendsPage] = useState<FriendsPage>('friends');
+  const [friendsNotificationTarget, setFriendsNotificationTarget] = useState<{ peerId: string; messageId: string }>();
   const returnFromRelayNodes = useRef<FriendsPage>('friends');
   const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
   const { access: friendsSystemAccess, retry: retryFriendsAccess } = useFriendsSystemAccess();
@@ -806,6 +807,14 @@ export function ServerApp() {
       if (value.protected) setProtectedChannelIds(previous => ({ ...previous, [value.serverId]: value.channelId }));
       else setChatIDs(previous => ({ ...previous, [value.serverId]: value.channelId }));
     });
+    const openFriendsNotification = window.desktop?.onFriendsNotificationOpen?.(target => {
+      if (onboardingActive.current || document.hidden || !document.hasFocus() ||
+          ![target?.peerId, target?.messageId].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) return;
+      setFriendsNotificationTarget(target);
+      setFriendsPage('friends');
+      setSelected('');
+    });
+    const clearFriendsNotification = window.desktop?.onFriendsHistoryCleared?.(() => setFriendsNotificationTarget(undefined));
     const focus = window.desktop?.onWindowActive?.(value=>{if(!value)current.current.focused=false;setFocused(value);}); void window.desktop?.windowActive?.().then(setFocused);
     const online = () => { void refresh(); };
     window.addEventListener('online', online);
@@ -814,6 +823,7 @@ export function ServerApp() {
       clearInterval(timer);
       clearTimeout(mentionRefresh);
       protectedEvent?.(); changed?.(); serverEvent?.(); liveStatus?.(); invitation?.(); open?.(); focus?.();
+      openFriendsNotification?.(); clearFriendsNotification?.();
       window.removeEventListener('online', online);
     };
   }, [refresh]);
@@ -1710,6 +1720,8 @@ export function ServerApp() {
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
     </div> : showFriends ? <div className="friends-workspace">
       <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} railSearchHost={friendsRailSearchHost}
+        notificationTarget={friendsNotificationTarget}
+        onNotificationHandled={messageId => setFriendsNotificationTarget(target => target?.messageId === messageId ? undefined : target)}
         onCreated={() => setFriendsPage('profile')} onOpenFriends={() => openFriendsPage('friends')}
         onOpenRelayNodes={() => openFriendsPage('relay-nodes')} onLeaveRelayNodes={() => openFriendsPage(returnFromRelayNodes.current)}/>
     </div> : pawRestricted ? <div className="member-welcome friends-access-gate">

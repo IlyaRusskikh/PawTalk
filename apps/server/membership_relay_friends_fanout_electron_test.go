@@ -33,6 +33,11 @@ func TestRelayFriendsTextExpiryRetryElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsNotificationPolicyElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_FRIENDS_TOAST", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
+}
+
 func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
 }
@@ -327,11 +332,12 @@ type relayFanoutNativeReceipt struct {
 }
 
 type relayFanoutNativeResult struct {
-	MessageID           string                       `json:"fanoutMessageId"`
-	Receipts            []relayFanoutNativeReceipt   `json:"fanoutReceipts"`
-	InteractiveReceipts [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
-	ReadReceipt         *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
-	TextRetryReceipts   []relayFanoutNativeReceipt   `json:"textRetryReceipts"`
+	MessageID                   string                       `json:"fanoutMessageId"`
+	Receipts                    []relayFanoutNativeReceipt   `json:"fanoutReceipts"`
+	InteractiveReceipts         [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
+	ReadReceipt                 *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
+	TextRetryReceipts           []relayFanoutNativeReceipt   `json:"textRetryReceipts"`
+	NotificationPolicyQualified bool                         `json:"notificationPolicyQualified"`
 }
 
 type relayFanoutReadReceipt struct {
@@ -365,6 +371,9 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	}
 	if os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" && len(result.TextRetryReceipts) != 2 {
 		t.Fatal("native Relay fanout did not complete the expired text retry")
+	}
+	if os.Getenv("PAWTALK_QUALIFY_FRIENDS_TOAST") == "1" && !result.NotificationPolicyQualified {
+		t.Fatal("native Relay fanout did not qualify protected notification policy")
 	}
 }
 
