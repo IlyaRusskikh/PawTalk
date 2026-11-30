@@ -1252,6 +1252,17 @@ def relay_authority_command(controller, args):
         controller.reset_relay_authority(args.previous_relay_id, args.previous_generation,
                                          args.relay_id, args.generation)
         return 0
+    if args.action == 'room-candidate':
+        from .relay_checkpoint_archive import prepare_relay_recovery_room
+        if not 1 <= args.timeout_seconds <= 3600:
+            raise ValueError('Invalid Relay room candidate timeout')
+        receipt = prepare_relay_recovery_room(controller, args.checkpoint,
+                                               deadline=time.monotonic() + args.timeout_seconds,
+                                               attachment_limit=args.attachment_limit, byte_limit=args.relay_byte_limit,
+                                               room_byte_limit=args.room_byte_limit, verify_only=args.verify_only)
+        print(json.dumps({'status': 'prepared', 'checkpointOperation': receipt['checkpointOperation'],
+                          'candidateVolume': receipt['volume'], 'selected': False}))
+        return 0
     _require_relay_systemd(args)
     if args.action == 'status':
         print(json.dumps(_relay_authority_status(controller)))
@@ -1339,6 +1350,13 @@ def arguments(argv):
         relay_reset.add_argument('--'+name, required=True)
     relay_reset.add_argument('--generation', help='resume only the reset with this recorded generation')
     relay_reset.add_argument('--yes', action='store_true', required=True)
+    room_candidate = relay_action.add_parser('room-candidate')
+    room_candidate.add_argument('--checkpoint', required=True)
+    room_candidate.add_argument('--verify-only', action='store_true')
+    room_candidate.add_argument('--timeout-seconds', type=int, default=300)
+    room_candidate.add_argument('--attachment-limit', type=int, default=4096)
+    room_candidate.add_argument('--relay-byte-limit', type=int, default=64 * 1024**3)
+    room_candidate.add_argument('--room-byte-limit', type=int, default=64 * 1024**3)
     for name in ('register', 'start', 'stop', 'restart', 'status', 'supervise'):
         relay_action.add_parser(name)
     uninstall = sub.add_parser('uninstall')

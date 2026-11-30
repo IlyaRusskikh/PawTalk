@@ -541,6 +541,10 @@ class NativeRuntime:
                 parent = parent.parent
             for part in reversed(pending):
                 part.mkdir()
+                if part.parent == write_root and re.fullmatch(r'relay-payload-[a-f0-9]{64}-[a-f0-9]{64}', part.name):
+                    # The verifier pins this directory and requires its own protected DACL.
+                    # Secure it while empty so the host never walks long ciphertext paths.
+                    secure(part)
                 created.add(part)
             if content is None:
                 return

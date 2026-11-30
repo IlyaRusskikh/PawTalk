@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
@@ -39,9 +39,9 @@ class WindowsRelayCandidateTests(unittest.TestCase):
             self.enterContext(patch(f'pawtalk_manager.{module}.secure'))
         self.host = self.enterContext(patch('pawtalk_manager.native.host', side_effect=AssertionError('unexpected SCM request')))
 
-    def archive(self, *, files=None, members=(), mode='w'):
+    def archive(self, *, files=None, members=(), mode='w', archive_format=tarfile.USTAR_FORMAT):
         stream = io.BytesIO()
-        with tarfile.open(fileobj=stream, mode=mode, format=tarfile.USTAR_FORMAT) as archive:
+        with tarfile.open(fileobj=stream, mode=mode, format=archive_format) as archive:
             for name, body in (self.room_files if files is None else files).items():
                 entry = tarfile.TarInfo(name)
                 entry.size = len(body)
@@ -75,8 +75,50 @@ class WindowsRelayCandidateTests(unittest.TestCase):
             self.assertEqual((self.data / name).read_bytes(), body)
         self.assert_room_unchanged()
 
+    def candidate_write_root(self):
+        return Path('\\\\?\\' + str(self.data)) if sys.platform == 'win32' else self.data
+
+    def test_protects_exact_generation_directory_before_writing_long_ciphertext(self):
+        generation = 'relay-payload-' + 'a' * 64 + '-' + 'b' * 64
+        write_root = self.candidate_write_root()
+        filename = generation + '/' + 'c' * 64
+        protected_generation = write_root / generation
+        self.addCleanup((write_root / filename).unlink, missing_ok=True)
+
+        def secure(path):
+            self.assertFalse(self.owner.exists())
+            self.assertEqual(list(path.iterdir()), [])
+
+        files = {**self.room_files, 'ordinary/notes': b'room data', filename: b'ciphertext'}
+        with (self.archive(files=files, archive_format=tarfile.GNU_FORMAT) as source,
+              patch('pawtalk_manager.native.secure', side_effect=secure) as protect):
+            self.stage(source)
+        self.assertEqual(protect.call_args_list, [call(self.data), call(protected_generation)])
+        self.assertEqual((write_root / filename).read_bytes(), b'ciphertext')
+        self.assertEqual(self.owner.read_text(), self.project)
+        self.assert_room_unchanged()
+
+    def test_generation_acl_failure_never_writes_ciphertext_or_publishes_owner(self):
+        generation = 'relay-payload-' + 'a' * 64 + '-' + 'b' * 64
+        protected_generation = self.candidate_write_root() / generation
+        files = {**self.room_files, generation + '/' + 'c' * 64: b'ciphertext'}
+
+        def secure(path):
+            if path == protected_generation:
+                raise ValueError('generation ACL rejected')
+
+        with (self.archive(files=files, archive_format=tarfile.GNU_FORMAT) as source,
+              patch('pawtalk_manager.native.secure', side_effect=secure) as protect,
+              self.assertRaisesRegex(ValueError, 'generation ACL rejected')):
+            self.stage(source)
+        self.assertEqual(protect.call_args_list, [call(self.data), call(protected_generation)])
+        self.assertEqual(list(protected_generation.iterdir()), [])
+        self.assertFalse(self.owner.exists())
+        self.assert_room_unchanged()
+
     def test_rejects_case_conflicts_and_noncanonical_windows_member_names(self):
-        rejected = ('STATE.JSON', 'loose/CON.txt', 'loose/name:metadata', 'loose\\item', 'loose/name.', 'loose/name ')
+        payload_alias = 'RELAY-PAYLOAD-' + 'a' * 64 + '-' + 'b' * 64 + '/' + 'c' * 64 + '.blob'
+        rejected = ('STATE.JSON', 'loose/CON.txt', 'loose/name:metadata', 'loose\\item', 'loose/name.', 'loose/name ', payload_alias)
         for name in rejected:
             with self.subTest(name=name), self.archive(files={**self.room_files, name: b'fixture'}) as source:
                 with self.assertRaises(ValueError):

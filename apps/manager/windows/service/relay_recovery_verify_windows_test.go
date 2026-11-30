@@ -231,3 +231,52 @@ func TestWindowsRelayRecoveryVerifiesPrivateImportWithCompiledServer(t *testing.
 		}
 	}
 }
+
+func TestWindowsRelayRecoveryVerifyProtectsExtendedPayloadACL(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("actual Windows payload DACL requires an elevated disposable runner")
+	}
+	root := filepath.Join(t.TempDir(), strings.Repeat("x", 52))
+	candidate := filepath.Join(root, "var", "lib", "pawtalk-data", "pawtalk-012345abcdef-restore-abcdef012345")
+	if err := os.MkdirAll(candidate, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".pawtalk-manager-root"), []byte("pawtalk-manager-v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureTree(candidate); err != nil {
+		t.Fatalf("protect disposable candidate: %v", err)
+	}
+	payload := filepath.Join(candidate, "relay-payload-"+strings.Repeat("a", 64)+"-"+strings.Repeat("b", 64))
+	if len(payload) <= 260 {
+		t.Fatal("expected a payload directory beyond MAX_PATH")
+	}
+	extended := "\\\\?\\" + payload
+	if err := os.Mkdir(extended, 0700); err != nil {
+		t.Fatal(err)
+	}
+	qualified := func(path string) bool {
+		t.Helper()
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(handle)
+		return windowsRelayPlanDataOwnerSecurity(handle)
+	}
+	if !qualified(candidate) || qualified(extended) {
+		t.Fatal("ordinary inheritance unexpectedly satisfied the payload DACL requirement")
+	}
+	if err := secureTree(extended); err != nil {
+		t.Fatalf("protect the empty extended payload directory: %v", err)
+	}
+	if !qualified(extended) {
+		t.Fatal("explicitly protected extended directory did not satisfy the verifier's DACL requirement")
+	}
+}

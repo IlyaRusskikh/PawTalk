@@ -16,7 +16,7 @@ import tempfile
 from types import MappingProxyType
 from typing import BinaryIO, Mapping
 
-from .config import lock
+from .config import lock, save
 from .controller import _relay_observation_integer, _remaining_relay_host_window
 from .relay_checkpoint import (
     RelayCheckpointComponent, _check_host, _check_host_checkpoint_scope_locked, _check_host_locked, _check_owner, _hex,
@@ -33,6 +33,9 @@ _ARCHIVE_FORMAT = 'pawtalk-relay-recovery-evidence-v2'
 _METADATA_LIMIT = _STATE_LIMIT + 128
 _PAIR_FORMAT = 'pawtalk-relay-room-recovery-pair-v1'
 _PAIR_LIMIT = 1024
+_ROOM_CANDIDATE_FILE = 'relay-room-candidate.json'
+_ROOM_CANDIDATE_LIMIT = 4096
+_WINDOWS_PAYLOAD_PREFIX = 'relay-payload-'
 
 
 class RelayCheckpointExportResumeUnknown(RuntimeError):
@@ -413,6 +416,7 @@ class _VerifiedRelayCheckpointArchive:
     archive_sha256: str
     _staged: BinaryIO
     _offsets: Mapping[tuple[str, ...], tuple[int, int]]
+    room_sha256: str | None = None
 
     @contextmanager
     def open_component(self, path):
@@ -553,6 +557,8 @@ def _verify_room_archive_members(stream, deadline, *, addfile=None, windows=Fals
             if windows and name:
                 if any('\\' in part or ntpath.isreserved(part) for part in parts):
                     raise ValueError('Unsafe Windows paired Community archive name')
+                if parts[0].casefold().startswith(_WINDOWS_PAYLOAD_PREFIX) and parts[0] != parts[0].lower():
+                    raise ValueError('Noncanonical Windows Relay payload directory')
                 for index in range(1, len(parts) + 1):
                     path = '/'.join(parts[:index])
                     if windows_paths.setdefault(path.casefold(), path) != path:
@@ -648,7 +654,7 @@ def verify_relay_process_recovery_pair(controller, operation_id, *, deadline, at
                     or relay.checkpoint.revision + 1 != receipt['checkpointRevision']):
                 raise ValueError('Relay archive does not match its recovery pair')
             with open(f'/proc/self/fd/{staged.fileno()}', 'rb') as room:
-                yield relay, room
+                yield replace(relay, room_sha256=receipt['roomSHA256']), room
 
 
 class _BoundedRoomArchiveOutput:
@@ -672,8 +678,107 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
     Hold the existing pair/Host locks through extraction. No broker snapshot,
     installed configuration or active recovery receipt is applied here.
     """
+    receipt = prepare_relay_recovery_room(controller, operation_id, deadline=deadline, attachment_limit=attachment_limit,
+                                          byte_limit=byte_limit, room_byte_limit=room_byte_limit)
+    return receipt['volume'], receipt['restoreOperation']
+
+
+def _candidate_receipt_scope(relay, state):
+    return {'format': 'pawtalk-relay-room-candidate-v1', 'checkpointOperation': relay.checkpoint.request.operation_id,
+            'checkpointRevision': relay.checkpoint.revision + 1, 'installedSHA256': relay.checkpoint.request.state_binding,
+            'project': state['project'], 'image': state['image'], 'sourceVolume': state['volume'],
+            'roomSHA256': relay.room_sha256, 'relaySHA256': relay.archive_sha256}
+
+
+def _read_room_candidate(controller):
+    manager = os.open(controller.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            stream = _open_retained_file(manager, _ROOM_CANDIDATE_FILE, _mount_identity(manager))
+        except FileNotFoundError:
+            return None
+        with stream:
+            raw = stream.read(_ROOM_CANDIDATE_LIMIT + 1)
+            if len(raw) > _ROOM_CANDIDATE_LIMIT:
+                raise ValueError('Oversized Relay room candidate record')
+            receipt = loads(raw.decode('utf-8'))
+    finally:
+        os.close(manager)
+    if (type(receipt) is not dict or receipt.keys() != {'format', 'phase', 'checkpointOperation', 'checkpointRevision', 'installedSHA256',
+            'project', 'image', 'sourceVolume', 'roomSHA256', 'relaySHA256', 'volume', 'restoreOperation'}
+            or receipt['format'] != 'pawtalk-relay-room-candidate-v1'
+            or receipt['phase'] not in ('importing', 'prepared')
+            or not _hex(receipt['checkpointOperation'], 32)
+            or any(not _hex(receipt[name], 64) for name in ('installedSHA256', 'roomSHA256', 'relaySHA256', 'restoreOperation'))
+            or not _relay_observation_integer(receipt['checkpointRevision'])
+            or not all(isinstance(receipt[name], str) for name in ('project', 'image', 'sourceVolume', 'volume'))):
+        raise ValueError('Invalid Relay room candidate record')
+    return receipt
+
+
+def _verify_room_candidate_membership(controller, relay, candidate, restore_operation, deadline):
+    request = relay.checkpoint.request
+    operation = request.operation_id
+    path = ('checkpoint-' + operation, operation, 'membership.sqlite')
+    component = next(item for item in relay.components if item.path == path)
+    attachments = [{'ID': item.path[-1], 'Size': item.size, 'SHA256': item.digest}
+                   for item in relay.components if len(item.path) == 3 and item.path[1] == 'attachments-' + operation]
+    with tempfile.TemporaryDirectory(dir=controller.directory) as directory, relay.open_component(path) as source:
+        snapshot = os.path.join(directory, 'membership.sqlite')
+        with open(snapshot, 'xb') as destination:
+            while chunk := source.read(64 * 1024):
+                _remaining_relay_host_window(deadline, 'Community membership verification')
+                if destination.write(chunk) != len(chunk):
+                    raise OSError('Incomplete Community membership verification snapshot')
+        os.chmod(snapshot, 0o444)
+        controller.runtime.verify_recovered_relay_membership(candidate, snapshot, restore_operation=restore_operation,
+                                                            request=request, digest=component.digest,
+                                                            attachments=attachments, deadline=deadline)
+
+
+def prepare_relay_recovery_room(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit, verify_only=False):
+    """Prepare or recheck one private Community volume for the exact retired checkpoint."""
+    if type(verify_only) is not bool:
+        raise ValueError('Invalid Relay candidate operation')
     with verify_relay_process_recovery_pair(controller, operation_id, deadline=deadline, attachment_limit=attachment_limit,
                                            byte_limit=byte_limit, room_byte_limit=room_byte_limit) as (relay, room):
+        state = controller.state()
+        controller.runtime.names(state)
+        scope = _candidate_receipt_scope(relay, state)
+        previous = _read_room_candidate(controller)
+        path = controller.directory / _ROOM_CANDIDATE_FILE
+        if previous is not None and previous['checkpointOperation'] == operation_id:
+            volume, token = previous['volume'], previous['restoreOperation']
+            prefix = state['project'] + '-restore-'
+            if (any(previous[key] != value for key, value in scope.items()) or volume == state['volume']
+                    or not volume.startswith(prefix) or not _hex(volume[len(prefix):], 12)):
+                raise ValueError('Relay room candidate does not match the retired checkpoint')
+            candidate = {**state, 'volume': volume}
+            if previous['phase'] == 'prepared':
+                _verify_room_candidate_membership(controller, relay, candidate, token, deadline)
+                return previous
+            if verify_only:
+                raise ValueError('No prepared room candidate for this Relay checkpoint')
+            try:
+                _verify_room_candidate_membership(controller, relay, candidate, token, deadline)
+            except (OSError, RuntimeError, ValueError):
+                # Import can only create a fresh volume at this exact reservation.
+                # A partial, attached, or foreign volume must never be overwritten.
+                pass
+            else:
+                receipt = {**previous, 'phase': 'prepared'}
+                _remaining_relay_host_window(deadline, 'Community candidate receipt publication')
+                save(path, receipt)
+                return receipt
+            restore_operation = token
+        else:
+            if verify_only:
+                raise ValueError('No prepared room candidate for this Relay checkpoint')
+            volume = state['project'] + '-restore-' + secrets.token_hex(6)
+            restore_operation = secrets.token_hex(32)
+            candidate = {**state, 'volume': volume}
+            previous = {**scope, 'phase': 'importing', 'volume': volume, 'restoreOperation': restore_operation}
+            save(path, previous)
         with tempfile.TemporaryFile(dir=controller.directory) as normalized:
             # A USTAR prefix may expand to a GNU long-name record. Account for
             # that expansion and the final block of archive padding.
@@ -682,27 +787,10 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
             with tarfile.open(fileobj=output, mode='w|', format=tarfile.GNU_FORMAT, copybufsize=64 * 1024) as archive:
                 _verify_room_archive_members(room, deadline, addfile=archive.addfile)
             normalized.seek(0)
-            state = controller.state()
-            volume = state['project'] + '-restore-' + secrets.token_hex(6)
-            restore_operation = secrets.token_hex(32)
-            candidate = {**state, 'volume': volume}
             _remaining_relay_host_window(deadline, 'Community candidate import')
             controller.runtime.import_backup(candidate, normalized, restore_operation=restore_operation, deadline=deadline)
-            request = relay.checkpoint.request
-            operation = request.operation_id
-            path = ('checkpoint-' + operation, operation, 'membership.sqlite')
-            component = next(item for item in relay.components if item.path == path)
-            attachments = [{'ID': item.path[-1], 'Size': item.size, 'SHA256': item.digest}
-                           for item in relay.components if len(item.path) == 3 and item.path[1] == 'attachments-' + operation]
-            with tempfile.TemporaryDirectory(dir=controller.directory) as directory, relay.open_component(path) as source:
-                snapshot = os.path.join(directory, 'membership.sqlite')
-                with open(snapshot, 'xb') as destination:
-                    while chunk := source.read(64 * 1024):
-                        _remaining_relay_host_window(deadline, 'Community membership verification')
-                        if destination.write(chunk) != len(chunk):
-                            raise OSError('Incomplete Community membership verification snapshot')
-                os.chmod(snapshot, 0o444)
-                controller.runtime.verify_recovered_relay_membership(candidate, snapshot, restore_operation=restore_operation,
-                                                                    request=request, digest=component.digest,
-                                                                    attachments=attachments, deadline=deadline)
-            return volume, restore_operation
+            _verify_room_candidate_membership(controller, relay, candidate, restore_operation, deadline)
+            _remaining_relay_host_window(deadline, 'Community candidate receipt publication')
+            receipt = {**previous, 'phase': 'prepared'}
+            save(path, receipt)
+            return receipt

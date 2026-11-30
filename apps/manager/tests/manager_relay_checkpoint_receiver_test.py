@@ -46,6 +46,7 @@ class RelayCheckpointReceiverTests(unittest.TestCase):
              {'schema': 1, 'project': self.binding['project']})
         self.write_host(self.authority)
         save(self.manager.state_file, {'project': self.binding['project'], 'image': release.IMAGE + '@' + image_digest,
+                                       'volume': self.binding['project'],
                                        'windows': {'sha256': executable_digest}})
         self.state_binding = hashlib.sha256(self.manager.state_file.read_bytes()).hexdigest()
         self.secret = bytes(range(32))

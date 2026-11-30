@@ -86,6 +86,25 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         atomic.assert_not_called()
         run.assert_not_called()
 
+    def test_room_candidate_uses_local_host_and_never_starts_a_service(self):
+        operation = 'a' * 32
+        volume = 'pawtalk-012345abcdef-restore-012345abcdef'
+        args = self.arguments('room-candidate', '--checkpoint', operation, '--verify-only', no_systemd=True)
+        stack, atomic, run = self.host_operations()
+        output = io.StringIO()
+        with (stack, redirect_stdout(output), patch('pawtalk_manager.relay_checkpoint_archive.prepare_relay_recovery_room',
+              return_value={'checkpointOperation': operation, 'volume': volume, 'restoreOperation': 'b' * 64}) as prepare):
+            self.assertEqual(cli.relay_authority_command(self.controller, args), 0)
+            self.assertEqual(prepare.call_args.args, (self.controller, operation))
+            self.assertTrue(prepare.call_args.kwargs['verify_only'])
+            with patch.object(cli, 'admin', return_value=False), self.assertRaisesRegex(ValueError, 'local Linux host Manager'):
+                cli.relay_authority_command(self.controller, args)
+            prepare.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue()), {'status': 'prepared', 'checkpointOperation': operation,
+                                                       'candidateVolume': volume, 'selected': False})
+        atomic.assert_not_called()
+        run.assert_not_called()
+
     def test_windows_operator_can_provision_without_starting_a_service(self):
         args = self.arguments('provision', '--relay-id', self.relay_id, '--generation', self.generation)
         with (patch.object(cli, 'WINDOWS', True), patch.object(cli, 'admin', return_value=True),

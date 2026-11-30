@@ -31,7 +31,7 @@ from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
     _verify_room_archive_members, _with_current_relay_checkpoint_archive,
     export_relay_process_checkpoint, export_relay_process_recovery_pair,
-    stage_relay_recovery_room, verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
+    prepare_relay_recovery_room, stage_relay_recovery_room, verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
@@ -635,6 +635,64 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         archive = raised.exception.archive_path
         self.assertTrue(archive.is_file())
         self.assertEqual(list(archive.parent.glob('relay-room-*')), [])
+
+    def test_prepared_candidate_reopens_and_requires_exact_archive_and_detached_volume(self):
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(self.room_tar()))
+        operation = json.loads(path.read_bytes())['checkpointOperation']
+        manager = self.scope.manager
+        options = dict(deadline=time.monotonic()+8, attachment_limit=2, byte_limit=2**24, room_byte_limit=64*1024)
+        candidate_file = manager.directory / 'relay-room-candidate.json'
+        state = manager.state_file.read_bytes()
+
+        with (patch.object(manager.runtime, 'import_backup') as imported,
+              patch.object(manager.runtime, 'verify_recovered_relay_membership') as verify):
+            with self.assertRaisesRegex(ValueError, 'No prepared room candidate'):
+                prepare_relay_recovery_room(manager, operation, **options, verify_only=True)
+            imported.assert_not_called()
+            verify.side_effect = ValueError('fixture import verification failed')
+            with self.assertRaisesRegex(ValueError, 'fixture import verification failed'):
+                prepare_relay_recovery_room(manager, operation, **options)
+            attempt = json.loads(candidate_file.read_bytes())
+            self.assertEqual(attempt['phase'], 'importing')
+            with self.assertRaisesRegex(ValueError, 'No prepared room candidate'):
+                prepare_relay_recovery_room(manager, operation, **options, verify_only=True)
+            imported.side_effect = ValueError('Restore requires a fresh Docker volume')
+            with self.assertRaisesRegex(ValueError, 'Restore requires a fresh Docker volume'):
+                prepare_relay_recovery_room(manager, operation, **options)
+            self.assertEqual(json.loads(candidate_file.read_bytes()), attempt)
+            self.assertEqual([call.args[0]['volume'] for call in imported.call_args_list], [attempt['volume']] * 2)
+            self.assertEqual([call.kwargs['restore_operation'] for call in imported.call_args_list], [attempt['restoreOperation']] * 2)
+            verify.side_effect = None
+            expected = prepare_relay_recovery_room(manager, operation, **options)
+            self.assertEqual(expected, {**attempt, 'phase': 'prepared'})
+            self.assertEqual(imported.call_count, 2)
+            self.assertEqual(candidate_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(candidate_file.read_bytes()), expected)
+            self.assertEqual(expected['roomSHA256'], json.loads(path.read_bytes())['roomSHA256'])
+            self.assertEqual(expected['installedSHA256'], hashlib.sha256(state).hexdigest())
+            self.assertEqual(expected['restoreOperation'], imported.call_args.kwargs['restore_operation'])
+
+        reopened = controller.Controller(manager.root)
+        with (patch.object(reopened.runtime, 'import_backup') as imported,
+              patch.object(reopened.runtime, 'verify_recovered_relay_membership') as verify,
+              patch.object(reopened.runtime, 'start') as start):
+            self.assertEqual(prepare_relay_recovery_room(reopened, operation, **options, verify_only=True), expected)
+            self.assertEqual(prepare_relay_recovery_room(reopened, operation, **options), expected)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(verify.call_args.args[0]['volume'], expected['volume'])
+            verify.side_effect = ValueError('candidate token or detached check failed')
+            with self.assertRaisesRegex(ValueError, 'candidate token or detached check failed'):
+                prepare_relay_recovery_room(reopened, operation, **options, verify_only=True)
+            save(candidate_file, {**expected, 'roomSHA256': '0' * 64})
+            with self.assertRaisesRegex(ValueError, 'does not match the retired checkpoint'):
+                prepare_relay_recovery_room(reopened, operation, **options, verify_only=True)
+            save(candidate_file, expected)
+            save(reopened.relay_reset_journal, {'phase': 'prepared'})
+            with self.assertRaisesRegex(ValueError, 'pending Relay generation reset'):
+                prepare_relay_recovery_room(reopened, operation, **options, verify_only=True)
+            imported.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(reopened.state_file.read_bytes(), state)
 
     def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
         path, deadline = self.terminal_export(fail_stop=True)
