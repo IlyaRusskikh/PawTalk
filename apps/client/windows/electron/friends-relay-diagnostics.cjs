@@ -13,6 +13,18 @@ const sameRoute = (left, right) => left === right || (left && right && routeFiel
 
 class DiagnosticScopeLost extends Error {}
 
+// Conversation openings read this one scoped local fact. The manual
+// diagnostics action remains the only probe of Relay reachability.
+async function isFriendsRelaySelectionMissing(tx, { devices, profileId, peerId, requireCurrent }) {
+  if (!requireCurrent()) return false;
+  const device = await devices.get(profileId);
+  if (device?.profileId !== profileId || !isId(device.deviceId) || !requireCurrent()) return false;
+  const selected = await readFriendsRelaySelectionFromTransaction(tx, {
+    localProfileId: profileId, localDeviceId: device.deviceId, peerProfileId: peerId,
+  });
+  return requireCurrent() && selected.route === null;
+}
+
 function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, elapsedTime = () => performance.now() }) {
   return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, signal, requireCurrent }) => {
     const live = () => !signal.aborted && requireCurrent() === true;
@@ -119,4 +131,4 @@ function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, ela
   };
 }
 
-module.exports = { createFriendsRelayDiagnostics };
+module.exports = { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing };

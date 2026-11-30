@@ -7,6 +7,8 @@ import consentRevocations from '../electron/friends-consent-revocations.cjs';
 import firstContactIntents from '../electron/friends-first-contact-intent.cjs';
 import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
+import diagnostics from '../electron/friends-relay-diagnostics.cjs';
+import selections from '../electron/friends-relay-selections.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import outgoing from '../electron/dm-outgoing-text.cjs';
@@ -793,7 +795,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics) {
+  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -804,6 +806,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       messaging,
       attachmentFiles,
       readRelayDiagnostics,
+      readRelaySelectionMissing,
     });
     t.after(() => service.close());
     return service;
@@ -846,6 +849,53 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     },
   };
 }
+
+test('conversation reports only a known missing Relay selection for this device and friend', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(friend, 99_000);
+  await setup.setFriend(other, 99_000);
+  let localDevice = { profileId, deviceId: id('4') };
+  const devices = { get: async owner => { assert.equal(owner, profileId); return localDevice; } };
+  const read = t.mock.fn((tx, scope) => diagnostics.isFriendsRelaySelectionMissing(tx, { ...scope, devices }));
+  const stage = t.mock.fn(() => assert.fail('reading conversation status never stages a message'));
+  const manualDiagnostics = t.mock.fn(() => assert.fail('opening a conversation never probes the Relay'));
+  const service = setup.start({ stage }, undefined, undefined, manualDiagnostics, read);
+  const open = peerId => service.conversation({ peerId });
+  const first = await open(friend.id);
+  assert.equal(first.deliveryRouteMissing, true);
+  assert.ok(first.sendToken);
+  assert.ok(first.draftToken);
+  await service.saveConversationDraft({ peerId: friend.id, token: first.draftToken, text: 'Keep the local draft' });
+  const routes = new selections.FriendsRelaySelections({ storage: setup.store, localProfileId: profileId, clock: () => 100_000 });
+  assert.equal((await routes.select({ localDeviceId: localDevice.deviceId, peerProfileId: friend.id, expectedRevision: 0,
+    route: { origin: 'https://relay.pawtalk.net', relayId: id('5'), generationId: id('6'), tlsFingerprint: id('7') },
+    requireCurrent: () => true })).status, 'selected');
+  const selected = await open(friend.id);
+  assert.equal(selected.deliveryRouteMissing, undefined);
+  assert.equal(selected.draft, 'Keep the local draft');
+  assert.equal((await open(other.id)).deliveryRouteMissing, true);
+  localDevice = null;
+  assert.equal((await open(friend.id)).deliveryRouteMissing, undefined, 'unknown device is not a missing choice');
+  devices.get = async () => { throw new Error('protected device identity unavailable'); };
+  const unavailable = await open(friend.id);
+  assert.equal(unavailable.status, 'ready');
+  assert.equal(unavailable.deliveryRouteMissing, undefined);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  devices.get = async () => { entered.resolve(); return release.promise; };
+  const opening = open(other.id);
+  await entered.promise;
+  setup.setForeground(false);
+  release.resolve({ profileId, deviceId: id('4') });
+  assert.deepEqual(await opening, { status: 'locked' });
+  const count = read.mock.callCount();
+  assert.equal((await open(friend.id)).status, 'locked');
+  assert.equal(read.mock.callCount(), count);
+  assert.equal(stage.mock.callCount(), 0);
+  assert.equal(manualDiagnostics.mock.callCount(), 0);
+});
 
 test('the first-contact outbox resumes the saved intent and aborts before closing storage', async t => {
   const setup = conversationFixture(t);

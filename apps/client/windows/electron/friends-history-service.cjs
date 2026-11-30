@@ -543,7 +543,8 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged, readRelayDiagnostics,
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
+  readRelayDiagnostics, readRelaySelectionMissing,
   messaging, attachmentFiles }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
@@ -2565,6 +2566,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
+      if (!seek && typeof messaging?.stage === 'function' && typeof readRelaySelectionMissing === 'function') {
+        try {
+          if (await readRelaySelectionMissing(tx, { profileId, peerId, requireCurrent: () => allowed(epoch) }) === true) {
+            reply.deliveryRouteMissing = true;
+          }
+        } catch { /* Unverified selection does not make local history unavailable. */ }
+        if (!allowed(epoch)) return { status: 'locked' };
+      }
       const canReply = typeof messaging?.authorizeReply === 'function' && typeof tx.hasOutgoingReplyTarget === 'function';
       return { payload: reply, cursor, friendSinceMs, pairRevision: pair.revision, unread: snapshot, markThrough, updateHead, canReply };
     });

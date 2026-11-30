@@ -71,6 +71,7 @@ type HistoryView = Page & {
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  deliveryRouteMissing?: true;
   attachmentToken?: string;
   canReply?: true;
   canInteract?: true;
@@ -184,6 +185,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     ...previous, alias: confirmed?.alias, favorite: confirmed?.favorite, hidden: confirmed?.hidden,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
+    deliveryRouteMissing: firstPage ? confirmed?.deliveryRouteMissing : previous.deliveryRouteMissing,
     attachmentToken: firstPage ? confirmed?.attachmentToken : previous.attachmentToken,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
     canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
@@ -465,7 +467,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               ...(peerId && { acceptanceQueued: true }),
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, attachmentToken: page.attachmentToken, canReply: page.canReply, deliveryToken: page.deliveryToken,
+              sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, attachmentToken: page.attachmentToken,
+              canReply: page.canReply, deliveryToken: page.deliveryToken,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -1774,6 +1777,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openBookmarks(event.currentTarget)}>{t('Закладки сообщений')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && view.draftToken && readRelayDiagnostics &&
+            !(view.deliveryRouteMissing === true && saveDraft) &&
             <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openRelayDiagnostics(event.currentTarget)}>{t('Диагностика доставки')}</Button>}
@@ -2013,6 +2017,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
+            deliveryRouteMissing={view.deliveryRouteMissing === true}
+            deliveryDiagnostics={readRelayDiagnostics && view.status === 'ready' && view.deliveryRouteMissing === true
+              ? { open: openRelayDiagnostics, disabled: writingConversation || searching } : undefined}
             queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,

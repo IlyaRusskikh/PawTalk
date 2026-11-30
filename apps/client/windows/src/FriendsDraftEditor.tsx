@@ -10,7 +10,7 @@ import { Button } from './ui/Button';
 const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
-export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, queueAttachment, attachmentToken,
+export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, queueAttachment, attachmentToken,
   createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend }: {
   peerId: string;
   token: string;
@@ -18,6 +18,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   save: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   sendToken?: string;
+  deliveryRouteMissing?: boolean;
+  deliveryDiagnostics?: { open(trigger: HTMLButtonElement): void; disabled: boolean };
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   attachmentToken?: string;
   createInteractive?(kind: 'poll' | 'checklist'): void;
@@ -56,6 +58,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const previousToken = useRef(token);
   const id = useId();
   const canSend = Boolean(send && sendToken);
+  const deliveryHint = deliveryRouteMissing ? t('Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.') :
+    canSend ? null : t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.');
   const canAttach = Boolean(queueAttachment && attachmentToken);
   const canSendAlternate = canSend && !!alternateSend && !reply;
   const showAlternateConfirm = canSendAlternate && alternateChoice && alternateChoice === alternateSend?.target;
@@ -235,7 +239,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           <MessageText text={text} preview allowRemotePreview={false}/>
         </div>}
         <FormattingTextarea ref={input} id={id + '-input'} rows={3} maxLength={draftLimit} value={text} dir="auto"
-          autoComplete="off" spellCheck={false} aria-describedby={canSend ? undefined : id}
+          autoComplete="off" spellCheck={false} aria-describedby={deliveryHint ? id : undefined}
           readOnly={showPreview} aria-hidden={showPreview || undefined} tabIndex={showPreview ? -1 : undefined}
           onChange={event => {
             if (!sendPending.current) setSendStatus('idle');
@@ -260,8 +264,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       <Button type="button" onClick={() => createInteractive('checklist')}>{t('Интерактивный список')}</Button>
       <Button type="button" onClick={() => createInteractive('poll')}>{t('Создать опрос')}</Button>
     </div>}
-    {canSend
-      ? <div className="friends-draft-send-actions">
+    {canSend && <div className="friends-draft-send-actions">
         <Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button>
         {canSendAlternate && <Button type="button" className="friends-alternate-send"
           aria-haspopup="dialog" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}
@@ -271,8 +274,13 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
               setAlternateChoice(alternateSend?.target);
             }
           }}>{t('Отправить на другое устройство')}</Button>}
-      </div>
-      : <p id={id}>{t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.')}</p>}
+      </div>}
+    {deliveryHint && <p id={id}>{deliveryHint}</p>}
+    {deliveryDiagnostics && <div>
+      <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
+        aria-disabled={deliveryDiagnostics.disabled || undefined}
+        onClick={event => deliveryDiagnostics.open(event.currentTarget)}>{t('Диагностика доставки')}</Button>
+    </div>}
     {sendStatus === 'sending' && <p role="status">{t('Сохраняем сообщение в очереди…')}</p>}
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
     {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}

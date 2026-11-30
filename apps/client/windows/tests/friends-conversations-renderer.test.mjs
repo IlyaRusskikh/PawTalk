@@ -2165,16 +2165,23 @@ async function run() {
   const diagnosticSendOpen = opens.length;
   await click(peerId);
   const diagnosticDraft = 'Обычная отправка после диагностики';
+  const noDeliveryRoute = 'Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.';
   const diagnosticSendToken = 'diagnostic-test-ordinary-send';
   const newestDiagnosticDraftToken = 'diagnostic-newest-draft-token';
   (await request(opens, diagnosticSendOpen, [peerId, null])).resolve({
     ...firstMessage, peerId, draft:diagnosticDraft, draftToken:newestDiagnosticDraftToken, sendToken:diagnosticSendToken,
+    deliveryRouteMissing:true,
   });
-  (await until(diagnosticButton, 'Diagnostics was missing beside normal send')).click();
+  const inlineDiagnostic = await until(diagnosticButton, 'Diagnostics was missing beside the draft without a Relay');
+  const routeHint = () => document.getElementById(draftEditor()?.getAttribute('aria-describedby'));
+  check(inlineDiagnostic.closest('.friends-draft-editor') && routeHint()?.textContent === noDeliveryRoute && exactDraft(diagnosticDraft) &&
+    diagnosticReads.length === 3 && button('Отправить'), 'Missing selection hid the draft or Send, lacked accessible copy, or probed automatically');
+  inlineDiagnostic.click();
   (await request(diagnosticReads, 3, [peerId, newestDiagnosticDraftToken])).resolve({ status:'unavailable' });
   await until(() => diagnosticDialog()?.textContent.includes('Не удалось проверить доставку.'), 'Unavailable probe status was missing');
   diagnosticAction('Закрыть').click();
-  await until(() => !diagnosticDialog() && exactDraft(diagnosticDraft), 'Closing diagnostics changed the ordinary send draft');
+  await until(() => !diagnosticDialog() && exactDraft(diagnosticDraft) && document.activeElement === inlineDiagnostic,
+    'Closing diagnostics changed the ordinary send draft or lost inline focus');
   check(sendEnter(), 'Ordinary Enter was changed by diagnostics');
   (await request(conversationSends, diagnosticOrdinarySend, [peerId, diagnosticDraft, diagnosticSendToken])).resolve({
     status:'retry-ready', sendToken:diagnosticSendToken,
@@ -2189,7 +2196,7 @@ async function run() {
     pendingTexts:3, preparedPackets:4,
   });
   await delay(30);
-  check(!diagnosticDialog() && !shown('late private diagnostic response') && !shown(diagnosticDraft) &&
+  check(!diagnosticDialog() && !shown('late private diagnostic response') && !shown(diagnosticDraft) && !shown(noDeliveryRoute) &&
     draftSaves.length === diagnosticDraftSaves, 'Late diagnostics response leaked after the protected conversation locked');
   delete window.desktop.readFriendsRelayDiagnostics;
 
@@ -2290,9 +2297,11 @@ async function run() {
   const openedAccepted = await request(opens, acceptedOpen, [peerId, null]);
   check(resumes.length === previousResumes && contacts.length === previousContacts && requests.length === actionPage + 4 &&
     !button('Отклонить запрос'), 'Accept opened a competing list, resumed a different peer or refreshed Requests');
-  openedAccepted.resolve({ ...history('d', 'Durably accepted peer history'), peerId, alias:'Accepted friend' });
-  await until(() => shown('Accepted friend') && shown('Durably accepted peer history') && shown('Ответ на запрос добавлен в очередь.'),
-    'Accept did not open the exact confirmed conversation with its response queue state');
+  openedAccepted.resolve({ ...history('d', 'Durably accepted peer history'), peerId, alias:'Accepted friend',
+    draft:'Draft for the accepted friend', draftToken:'accepted-draft-token', sendToken:'accepted-send-token', deliveryRouteMissing:true });
+  await until(() => shown('Accepted friend') && shown('Durably accepted peer history') && shown('Ответ на запрос добавлен в очередь.') &&
+    shown(noDeliveryRoute) && exactDraft('Draft for the accepted friend'),
+    'Accept did not open the exact confirmed conversation with its queue state and local no-route information');
   check(document.activeElement?.textContent === 'Accepted friend', 'Accepted conversation did not receive heading focus');
 
   const liveReads = [];
@@ -2319,6 +2328,7 @@ async function run() {
     items:pastRows, nextCursor:olderCursor, deliveryToken:liveDeliveryToken, updateCursor:firstCursor,
     draft:textToSend, draftToken:liveDraftToken, sendToken:liveSendToken });
   const initialRefresh = await request(liveReads, 0, [peerId, liveDeliveryToken, firstCursor]);
+  check(!shown(noDeliveryRoute), 'A newly opened conversation with unknown route state retained the previous no-route notice');
   check(!messages().querySelector('[aria-label="Ответить"]'), 'A conversation without an authorized reply capability exposed reply actions');
   publishDirectoryChange();
   publishDirectoryChange();

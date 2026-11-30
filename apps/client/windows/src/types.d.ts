@@ -108,6 +108,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   draft?: string;
   draftToken?: string;
   sendToken?: string;
+  deliveryRouteMissing?: true;
   attachmentToken?: string;
   canReply?: true;
   canInteract?: true;

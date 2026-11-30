@@ -40,7 +40,7 @@ const { createFriendsSiblingConsentReceiver, createFriendsAlternateConsentReceiv
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
-const { createFriendsRelayDiagnostics } = require('./friends-relay-diagnostics.cjs');
+const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = require('./friends-relay-diagnostics.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
@@ -221,6 +221,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onTimelineChanged: publishFriendsActivity,
     messaging: protectedMessaging,
     readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent }),
+    readRelaySelectionMissing: (tx, scope) => isFriendsRelaySelectionMissing(tx, { ...scope, devices: relayDevice }),
     attachmentFiles: {
       directory: attachmentDirectory,
       async pick(originalName) {
