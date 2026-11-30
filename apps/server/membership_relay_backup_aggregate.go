@@ -337,7 +337,7 @@ func checkRelayBrokerCheckpointLedger(ctx context.Context, operation *os.Root, c
 		return err
 	}
 	defer tx.Rollback()
-	manifest, err := readRelayAttachmentCheckpointManifest(ctx, tx, gate.authority.scope, attachments.limits)
+	manifest, err := readRelayAttachmentCheckpointManifest(ctx, tx, gate.authority.scope, attachments.limits, false)
 	if err != nil {
 		return err
 	}

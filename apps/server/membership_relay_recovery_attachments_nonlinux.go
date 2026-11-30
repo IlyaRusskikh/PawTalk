@@ -9,6 +9,8 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func verifyRecoveredRelayAttachments(context.Context, string, relaypolicy.FriendCodeScope, io.Reader) error {
+func verifyRecoveredRelayPayload(context.Context, string, relaypolicy.FriendCodeScope, io.Reader,
+	func([]relayAttachmentCheckpointEntry) error,
+) error {
 	return errRelayAttachmentCheckpointInvalid
 }

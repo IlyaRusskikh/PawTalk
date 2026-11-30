@@ -1,19 +1,69 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"pawtalk/server/internal/relaypolicy"
 )
 
 var errRelayRecoveredMembershipMismatch = errors.New("recovered membership does not match the retired Relay checkpoint")
+
+func verifyRecoveredRelayRoom(ctx context.Context, dataDir, checkpoint string, scope relaypolicy.FriendCodeScope,
+	head relayHostAuthorityHead, checkpointDigest string, manifest io.Reader,
+) error {
+	restored := filepath.Join(dataDir, membershipDatabaseFile)
+	return verifyRecoveredRelayPayload(ctx, dataDir, scope, manifest, func(entries []relayAttachmentCheckpointEntry) error {
+		if err := verifyRecoveredRelayMembership(ctx, restored, checkpoint, scope, head, checkpointDigest); err != nil {
+			return err
+		}
+		return compareRecoveredAttachmentLedger(ctx, restored, scope, entries)
+	})
+}
+
+func compareRecoveredAttachmentLedger(ctx context.Context, restored string, scope relaypolicy.FriendCodeScope,
+	entries []relayAttachmentCheckpointEntry,
+) error {
+	limits := relaypolicy.AttachmentLimits{MaxReservations: int64(len(entries)), MaxRetainedReservations: int64(len(entries))}
+	for _, entry := range entries {
+		if entry.Size > relayHostSafeInteger-limits.MaxReservedBytes {
+			return errRelayAttachmentCheckpointInvalid
+		}
+		limits.MaxReservedBytes += entry.Size
+		limits.MaxAttachmentBytes = max(limits.MaxAttachmentBytes, entry.Size)
+	}
+	db, err := openExistingMembershipDatabase(restored, url.Values{
+		"mode": {"ro"}, "immutable": {"1"}, "_pragma": {"trusted_schema(OFF)"},
+	})
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := readRelayAttachmentCheckpointManifest(ctx, tx, scope, limits, true)
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(current, func(a, b relayAttachmentCheckpointEntry) int { return cmp.Compare(a.ID, b.ID) })
+	if !slices.Equal(current, entries) {
+		return errRelayAttachmentCheckpointInvalid
+	}
+	return tx.Commit()
+}
 
 // The stopped Community volume can be newer than the Relay capture. Compare
 // the logical shared database, leaving both copies untouched when they differ.

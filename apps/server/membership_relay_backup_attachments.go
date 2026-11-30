@@ -122,7 +122,7 @@ func (mailbox *relayAttachmentMailbox) stageAttachmentCheckpoint(held context.Co
 	var manifest []relayAttachmentCheckpointEntry
 	if err := gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		manifest, err = readRelayAttachmentCheckpointManifest(ctx, tx, scope, mailbox.limits)
+		manifest, err = readRelayAttachmentCheckpointManifest(ctx, tx, scope, mailbox.limits, false)
 		return err
 	}); err != nil {
 		return zero, err
@@ -196,13 +196,24 @@ func (mailbox *relayAttachmentMailbox) stageAttachmentCheckpoint(held context.Co
 	return checkpoint, nil
 }
 
-// The same projection can be read from a staged SQLite component when a
-// future aggregate checkpoint validates both outputs from a single freeze.
+// Recovery has already compared retained tombstones with the checkpoint. Its
+// second pass only needs live rows, including any unexpected unfinished ones.
 func readRelayAttachmentCheckpointManifest(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
-	limits relaypolicy.AttachmentLimits) ([]relayAttachmentCheckpointEntry, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT a.object_id,a.ciphertext_bytes,a.ciphertext_digest,a.state,p.committed_bytes
-		FROM main.relay_attachments a LEFT JOIN main.relay_attachment_upload_progress p USING (relay_id,generation_id,object_id)
-		WHERE a.relay_id=? AND a.generation_id=? ORDER BY a.object_id`, scope.RelayID, scope.GenerationID)
+	limits relaypolicy.AttachmentLimits, recovering bool) ([]relayAttachmentCheckpointEntry, error) {
+	query := `SELECT a.object_id,a.ciphertext_bytes,a.ciphertext_digest,a.state,p.committed_bytes FROM main.relay_attachments a`
+	if recovering {
+		query += ` INDEXED BY relay_attachments_expiry`
+	}
+	query += ` LEFT JOIN main.relay_attachment_upload_progress p USING (relay_id,generation_id,object_id)
+		WHERE a.relay_id=? AND a.generation_id=?`
+	args := []any{scope.RelayID, scope.GenerationID}
+	if recovering {
+		query += ` AND a.state != ` + strconv.Itoa(int(relaypolicy.AttachmentReleased)) + ` ORDER BY a.expires_at_ms,a.object_id LIMIT ?`
+		args = append(args, limits.MaxRetainedReservations+1)
+	} else {
+		query += ` ORDER BY a.object_id`
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

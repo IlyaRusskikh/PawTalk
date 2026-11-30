@@ -232,13 +232,12 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 		defer cancel()
 		dir := stateDir()
 		scope := relaypolicy.FriendCodeScope{RelayID: args[1], GenerationID: args[2]}
-		err = verifyRecoveredRelayMembership(ctx, filepath.Join(dir, membershipDatabaseFile),
-			"/run/pawtalk/recovery/membership.sqlite", scope,
-			relayHostAuthorityHead{Revision: revision, Operation: args[4], Digest: args[5]}, args[6])
-		if err != nil || !attachments {
-			return err
+		head := relayHostAuthorityHead{Revision: revision, Operation: args[4], Digest: args[5]}
+		const checkpoint = "/run/pawtalk/recovery/membership.sqlite"
+		if attachments {
+			return verifyRecoveredRelayRoom(ctx, dir, checkpoint, scope, head, args[6], os.Stdin)
 		}
-		return verifyRecoveredRelayAttachments(ctx, dir, scope, os.Stdin)
+		return verifyRecoveredRelayMembership(ctx, filepath.Join(dir, membershipDatabaseFile), checkpoint, scope, head, args[6])
 	}
 	if len(args) > 0 && args[0] == "relay-genesis-plan" {
 		if len(args) != 4 {

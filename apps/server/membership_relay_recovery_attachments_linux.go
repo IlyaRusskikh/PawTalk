@@ -9,9 +9,11 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-// The caller has already matched the recovered SQLite to the retired
-// checkpoint. The manifest comes from the separately verified Relay archive.
-func verifyRecoveredRelayAttachments(ctx context.Context, dataDir string, scope relaypolicy.FriendCodeScope, input io.Reader) error {
+// Hold the candidate lease through the caller's SQLite checks and file reads.
+// The manifest comes from the separately verified Relay archive.
+func verifyRecoveredRelayPayload(ctx context.Context, dataDir string, scope relaypolicy.FriendCodeScope, input io.Reader,
+	verifyMembership func([]relayAttachmentCheckpointEntry) error,
+) error {
 	const limit = relayCheckpointWireFrameLimit
 	raw, err := io.ReadAll(io.LimitReader(input, limit+1))
 	var entries []relayAttachmentCheckpointEntry
@@ -61,5 +63,8 @@ func verifyRecoveredRelayAttachments(ctx context.Context, dataDir string, scope 
 		return err
 	}
 	defer attachments.Close()
+	if err := verifyMembership(entries); err != nil {
+		return err
+	}
 	return verifyRelayAttachmentEntries(ctx, attachments, entries)
 }
