@@ -242,6 +242,9 @@ func (publisher relayDirectConsentPublisher) confirmAuthenticated(ctx context.Co
 			committed = record.confirmations == 3
 			return errRelayDirectConsentUnchanged
 		}
+		if publisher.gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		if err := publisher.verifyTerms(ctx, tx, now, pair, terms); err != nil {
 			return err
 		}

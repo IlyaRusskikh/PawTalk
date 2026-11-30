@@ -31,6 +31,7 @@ type standaloneRelayPolicy struct {
 	ownRosterRead       bool
 	enrollment          *relayEnrollmentHTTPPolicy
 	pausedIngress       *relayIngressPausePolicy
+	intakeControl       *relayIngressPausePolicy
 	resourcePressure    *relayPressurePolicy
 	trackGrantActivity  bool // selected only by a qualified embedded owner
 }
@@ -137,12 +138,18 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
 		return nil, nil, errRelayHostObservationDenied
 	}
-	if policy.pausedIngress != nil {
-		pause := *policy.pausedIngress
+	if policy.intakeControl != nil && (policy.pausedIngress != nil || !policy.embeddedBroker) {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	for _, option := range []**relayIngressPausePolicy{&policy.pausedIngress, &policy.intakeControl} {
+		if *option == nil {
+			continue
+		}
+		pause := **option
 		if pause.maxResponseBytes <= 0 || pause.maxResponseBytes > min(policy.queue.MaxEnvelopeBytes, relayMailboxCiphertextLimit) {
 			return nil, nil, errRelayHostObservationDenied
 		}
-		policy.pausedIngress = &pause
+		*option = &pause
 	}
 	if policy.resourcePressure != nil {
 		pressure := *policy.resourcePressure
@@ -209,6 +216,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	gate := &relayAuthorityGate{
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition, pausedIngress: policy.pausedIngress,
+		intakeControl: policy.intakeControl,
 	}
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
@@ -225,6 +233,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
 		time.Now, transport.observe, transport.genesis); err != nil {
 		return nil, nil, fmt.Errorf("verify Relay Host authority: %w", err)
+	}
+	if err := gate.loadRelayIntakeMode(ctx); err != nil {
+		return nil, nil, fmt.Errorf("verify Relay intake mode: %w", err)
 	}
 	if err := gate.ensureRelayProfileBanSchema(ctx); err != nil {
 		return nil, nil, fmt.Errorf("open Relay profile ban ledger: %w", err)

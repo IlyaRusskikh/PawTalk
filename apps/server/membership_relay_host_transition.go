@@ -96,7 +96,8 @@ type relayAuthorityGate struct {
 	clock            func() time.Time
 	observe          exchangeRelayHostObservation
 	transition       exchangeRelayHostTransition
-	pausedIngress    *relayIngressPausePolicy // selected by the qualified owner before this runtime starts serving
+	pausedIngress    *relayIngressPausePolicy // read and changed only under the room effect fence
+	intakeControl    *relayIngressPausePolicy // immutable bound selected by the qualified launch owner
 	resourcePressure *relayPressureState
 	operations       *relayOperations
 	grantActivity    *relayGrantActivityBuffer

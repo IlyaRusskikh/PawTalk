@@ -148,6 +148,30 @@ func TestRelayOperationsAndGrantInventoryUnixOffersBindExactPeerHeadAndPurpose(t
 	if frame, _ := offer(7, true); len(frame) != 0 {
 		t.Fatal("undeclared offer received a reply")
 	}
+	command := testRelayIntakeCommand(t, binding, host.confirmed, gate.secret, 1, strings.Repeat("9", 64))
+	nonce = command[1:33]
+	if frame, _ := offer(relayIntakeControlOffer, true, command[33:]...); len(frame) != 0 || host.transitions != transitions {
+		t.Fatal("an unconfigured intake control changed authority")
+	}
+	gate.intakeControl = &relayIngressPausePolicy{maxResponseBytes: 32}
+	if frame, _ := offer(relayIntakeControlOffer, false, command[33:]...); len(frame) != 0 || host.transitions != transitions {
+		t.Fatal("the wrong Unix process changed intake")
+	}
+	frame, err = offer(relayIntakeControlOffer, true, command[33:]...)
+	var intake relayIntakeResult
+	if err != nil || len(frame) <= 32 || json.Unmarshal(frame[32:], &intake) != nil || !intake.Changed || intake.Mode != relayIntakePaused ||
+		intake.Revision != host.confirmed.Revision || intake.HeadID != host.confirmed.Operation || host.transitions != transitions+2 {
+		t.Fatalf("Unix intake offer did not commit the expected pause: %s (%v)", frame, err)
+	}
+	digest := sha256.Sum256(frame[32:])
+	mac, err := relayIntakeControlReplyMAC(gate.secret, binding, host.confirmed, command, digest[:])
+	if err != nil || !hmac.Equal(frame[:32], mac) {
+		t.Fatal("Unix intake reply was not authenticated")
+	}
+	transitions = host.transitions
+	if frame, _ := offer(relayIntakeControlOffer, true, command[33:]...); len(frame) != 0 || host.transitions != transitions {
+		t.Fatal("stale intake command changed authority")
+	}
 	host.confirmed.Digest = strings.Repeat("7", 64)
 	if frame, _ := offer(relayOperationsOffer, true); len(frame) != 0 || host.transitions != transitions {
 		t.Fatal("stale Host head received operational counters or mutated authority")

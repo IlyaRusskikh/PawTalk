@@ -143,6 +143,8 @@ var relayOptionalAuthorityProjection = []struct {
 	{relaypolicy.GrantActivityTable, relayAuthorityRows{"relay-grant-activity", `
 		SELECT json_array(grant_id,connected_ms,sent_ms,received_ms)
 		FROM main.relay_grant_activity WHERE relay_id=? AND generation_id=? ORDER BY grant_id`, true}},
+	{relayIntakeModeTable, relayAuthorityRows{"relay-intake-mode", `
+		SELECT json_array(mode,operation) FROM main.relay_intake_mode WHERE relay_id=? AND generation_id=?`, true}},
 }
 
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
@@ -243,8 +245,12 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			continue
 		}
 		budget := &remaining
-		if projection.table == relaypolicy.ProfileBanTable {
+		lifecycleRemaining := 1
+		switch projection.table {
+		case relaypolicy.ProfileBanTable:
 			budget = &banRemaining
+		case relayIntakeModeTable:
+			budget = &lifecycleRemaining
 		}
 		if err := project(projection.rows, true, budget); err != nil {
 			return "", err

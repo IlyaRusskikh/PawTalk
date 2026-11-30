@@ -75,9 +75,6 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 		if err != nil {
 			return err
 		}
-		if gate.pausedIngress != nil {
-			return errRelayIngressPaused
-		}
 		now := gate.clock()
 		if now.UnixMilli() < started.UnixMilli() || !input.ExpiresAt.After(now) {
 			return relaypolicy.ErrFriendCodeUnavailable
@@ -135,6 +132,9 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 		}
 		admitted, err = relaypolicy.ReserveFriendRequest(ctx, tx, gate.authority.scope, now,
 			input.FriendCode, policy.limits, envelope)
+		if gate.pausedIngress != nil && (err != nil || !admitted.Duplicate) {
+			return errRelayIngressPaused
+		}
 		if err != nil {
 			return err
 		}

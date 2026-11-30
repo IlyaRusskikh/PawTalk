@@ -67,6 +67,7 @@ func runWindowsInstalledRelayDispatchFixture(args []string) error {
 			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 		},
 		embeddedBroker: true, maxTTL: time.Minute, maxInFlight: 2,
+		intakeControl: &relayIngressPausePolicy{maxResponseBytes: 32},
 		queue: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2,
 			DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{
 				MaxRecords: 8, MaxBytes: 8 << 10, PayloadOverheadBytes: 512, MarkerBytes: 512,

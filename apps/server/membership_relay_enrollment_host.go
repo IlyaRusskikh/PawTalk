@@ -95,6 +95,9 @@ func (gate *relayAuthorityGate) enrollProtectedCommunityRelay(ctx context.Contex
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		if constrained {
 			return errRelayResourcePressure
 		}

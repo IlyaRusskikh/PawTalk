@@ -33,6 +33,9 @@ func (mailbox relayDeviceMailbox) issueFriendCode(ctx context.Context, binding [
 	return mailbox.changeFriendCode(ctx, binding, credential, codeID,
 		func(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, now time.Time,
 			session relayResolvedSession) (time.Time, error) {
+			if mailbox.gate.pausedIngress != nil {
+				return time.Time{}, errRelayIngressPaused
+			}
 			var err error
 			expires, err = relaypolicy.RecordFriendCode(ctx, tx, scope, now, *policy.issuance,
 				relaypolicy.FriendCodeIssue{CodeID: codeID, RecipientID: session.Claim.ProfileID,

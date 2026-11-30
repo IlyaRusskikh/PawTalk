@@ -25,6 +25,7 @@ const (
 	windowsRelayStatusObservation windowsRelayObservation = iota + 1
 	windowsRelayOperationsObservation
 	windowsRelayInventoryObservation
+	windowsRelayIntakeObservation
 )
 
 func validWindowsRelayInventoryCursor(cursor string) bool {
@@ -103,6 +104,9 @@ func (owner *windowsRelayResidentOwner) observeRuntimePage(ctx context.Context, 
 
 func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHostPipe, binding windowsRelayWorkerBinding,
 	stateBinding string, secret [32]byte, observation windowsRelayObservation, cursor string) []byte {
+	if observation == windowsRelayIntakeObservation {
+		return controlWindowsRelayChildIntake(ctx, host, binding, stateBinding, secret, cursor)
+	}
 	const statusDomain = "pawtalk-relay-runtime-status-reply-v1"
 	var extended [33]byte
 	domain := statusDomain
@@ -185,16 +189,9 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 	operation, digest := hex.EncodeToString(response[8:40]), hex.EncodeToString(response[40:72])
 	payload := response[104:count]
 	digestPayload := sha256.Sum256(payload)
-	mac := hmac.New(sha256.New, secret[:])
-	for _, value := range []string{domain, binding.Project, binding.RelayID,
-		binding.Generation, binding.RuntimeID, strconv.FormatUint(revision, 10), operation, digest,
-		hex.EncodeToString(nonce), hex.EncodeToString(digestPayload[:])} {
-		var size [4]byte
-		binary.BigEndian.PutUint32(size[:], uint32(len(value)))
-		mac.Write(size[:])
-		mac.Write([]byte(value))
-	}
-	if !hmac.Equal(mac.Sum(nil), response[72:104]) {
+	mac := windowsRelayRuntimeMAC(secret, domain, binding, strconv.FormatUint(revision, 10), operation, digest,
+		hex.EncodeToString(nonce), hex.EncodeToString(digestPayload[:]))
+	if !hmac.Equal(mac, response[72:104]) {
 		return nil, false
 	}
 	// This private envelope goes to the installed Manager decoder for exact

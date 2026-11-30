@@ -102,6 +102,9 @@ func (mailbox relayDeviceMailbox) submitFriendResolution(ctx context.Context, bi
 		if err != nil {
 			return err
 		}
+		if gate.pausedIngress != nil && !duplicate {
+			return errRelayIngressPaused
+		}
 		deadline = earlierRelayDeadline(admission.liveUntil, accepted.ExpiresAt)
 		if !gate.clock().Before(deadline) || !gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {
 			return errRelaySessionDenied

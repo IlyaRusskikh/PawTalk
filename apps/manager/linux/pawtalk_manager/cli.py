@@ -142,6 +142,14 @@ MESSAGES = {
  'tui_relay_mode_stopped':('остановка','stopped'),
  'tui_relay_mode_disabled':('отключён','disabled'),
  'tui_relay_mode_unknown':('не подтверждён','unconfirmed'),
+ 'tui_relay_intake_pause':('Приостановить приём','Pause intake'),
+ 'tui_relay_intake_resume':('Возобновить приём','Resume intake'),
+ 'tui_relay_intake_pause_confirm':('Уже принятые сообщения останутся доступными для доставки. Приём новых сообщений приостановится.',
+                                    'Accepted messages will stay eligible for delivery. Intake of new messages will pause.'),
+ 'tui_relay_intake_resume_confirm':('Relay снова будет принимать новые сообщения.','Relay will accept new messages again.'),
+ 'tui_relay_intake_pause_applied':('Приём приостановлен.','Intake paused.'),
+ 'tui_relay_intake_resume_applied':('Приём возобновлён.','Intake resumed.'),
+ 'tui_relay_intake_unconfirmed':('Relay не подтвердил изменение. Проверьте текущий режим.','Relay did not confirm the change. Check the current mode.'),
  'tui_relay_delivery_unconfirmed':('Доставка Relay не подтверждена.','Relay delivery is unconfirmed.'),
  'tui_relay_health_healthy':('Relay исправен','Relay healthy'),
  'tui_relay_health_degraded':('Работа Relay нарушена','Relay degraded'),
@@ -1034,6 +1042,20 @@ def tui_relay_reset_progress(lang,execute):
     return '\n'.join([*rows,'',live])
 
 
+def _tui_relay_intake_action(execute):
+    code, output = execute('relay-intake', 'status')
+    if code != 0:
+        return None
+    try:
+        result = json.loads(output)
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(result, dict) or set(result) != {'mode', 'runtimeId', 'changed'} or result['changed'] is not False
+            or result['mode'] not in ('running', 'paused-ingress') or not valid_checkpoint_id(result['runtimeId'])):
+        return None
+    return ('resume' if result['mode'] == 'paused-ingress' else 'pause'), result['runtimeId']
+
+
 def tui_relay_overview(execute, ui):
     lang = ui.lang
     guide_label = text('tui_relay_guide',lang)
@@ -1055,18 +1077,23 @@ def tui_relay_overview(execute, ui):
             actions = tui_relay_supervisor_actions(snapshot)
             archive_actions = tui_relay_archive_actions(execute,snapshot)
             reset = tui_relay_reset_action(execute,snapshot)
+            observes_intake = (_tui_relay_observation_fresh(observation) and observation.get('state', {}).get('appliedMode')
+                               in ('running', 'paused-ingress'))
+            intake = (_tui_relay_intake_action(execute) if observes_intake and state == 'checkpoint'
+                      and (WINDOWS or service == 'active') else None)
         items = [text('tui_refresh',lang), guide_label]
         if WINDOWS or service != 'unsupported':
             items.append(progress)
         base_items = len(items)
-        available = (*actions, *archive_actions, *((reset[0],) if reset is not None else ()))
+        available = (*actions, *archive_actions, *((reset[0],) if reset is not None else ()),
+                     *(('intake_' + intake[0],) if intake is not None else ()))
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
         capacity_index = len(items)
         items.append(capacity)
         details = (community, host, supervisor, *_tui_relay_runtime_state(observation, lang))
-        if not actions:
+        if not actions and intake is None:
             details += (text('tui_relay_control_unavailable', lang),)
-        else:
+        elif intake is None:
             details += (text('tui_relay_pause_unavailable', lang),)
         if _tui_relay_observation_fresh(observation):
             if observation['metrics'] or 'disk' in observation:
@@ -1111,6 +1138,14 @@ def tui_relay_overview(execute, ui):
         else:
             action = available[choice-base_items]
             label = items[choice]
+            if intake is not None and action == 'intake_' + intake[0]:
+                if ui.approve(label, text(f'tui_relay_{action}_confirm', lang)):
+                    code, _ = execute('relay-intake', intake[0], '--runtime', intake[1])
+                    message = f'tui_relay_{action}_applied' if code == 0 else 'tui_relay_intake_unconfirmed'
+                    ui.show(label, text(message, lang))
+                    selected = 0
+                    refresh = True
+                continue
             if reset is not None and action == reset[0]:
                 _, proposal, generation = reset
                 if ui.approve(label,text(f'tui_relay_{action}_confirm',lang).format(generation=generation)):
@@ -1734,6 +1769,39 @@ def relay_grant_inventory_command(controller, cursor):
     return 0
 
 
+def relay_intake_command(controller, action, expected_runtime=None):
+    if expected_runtime is not None and not valid_checkpoint_id(expected_runtime):
+        raise ValueError('Invalid Relay runtime identity')
+    if WINDOWS:
+        from .relay_status import control_windows_relay_intake
+
+        def call(verb, *, input=None):
+            response = host(verb, controller.root, input=input, timeout=4)
+            if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
+                raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
+            return response.stdout
+
+        result = control_windows_relay_intake(controller, action, call, expected_runtime)
+        print(json.dumps(result, separators=(',', ':')))
+        return 0
+    _require_relay_host_manager(controller)
+    from .relay_checkpoint_operator import observe_relay_checkpoint_operator, request_relay_intake
+
+    # The Server needs operation.lock for the protected Host transition.
+    # The supervisor checks the exact head on each side of the socket call.
+    if not _registered_relay_unit(controller, required=False) or _relay_supervisor_state() != 'active':
+        raise ValueError('The local Relay supervisor is unavailable')
+    pid = _relay_supervisor_main_pid()
+    runtime_id = observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, pid)
+    if expected_runtime is not None and expected_runtime != runtime_id:
+        raise ValueError('The Relay runtime changed. Read its current state before retrying.')
+    result = request_relay_intake(_RELAY_SUPERVISOR_RUNTIME, pid, runtime_id, action)
+    if _relay_supervisor_main_pid() != pid:
+        raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
+    print(json.dumps(result | {'runtimeId': runtime_id}, separators=(',', ':')))
+    return 0
+
+
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
     if WINDOWS and args.action == 'provision':
@@ -1918,6 +1986,9 @@ def arguments(argv):
     sub.add_parser('relay-operations', help='Read recent local Relay diagnostics')
     inventory = sub.add_parser('relay-grant-inventory', help='Read active Relay grants as local host operator')
     inventory.add_argument('--cursor', default='')
+    intake = sub.add_parser('relay-intake', help='Control intake on the active qualified local Relay')
+    intake.add_argument('action', choices=('status', 'pause', 'resume'))
+    intake.add_argument('--runtime')
     relay_authority = sub.add_parser('relay-authority')
     relay_action = relay_authority.add_subparsers(dest='action', required=True)
     relay_provision = relay_action.add_parser('provision')
@@ -2219,6 +2290,8 @@ def main(argv=None):
             raise ValueError(text('tui_admin_windows',lang) if WINDOWS and args.command == 'tui' else 'Run with sudo/root')
         if args.command == 'relay-grant-inventory':
             return relay_grant_inventory_command(Controller(args.root), args.cursor)
+        if args.command == 'relay-intake':
+            return relay_intake_command(Controller(args.root), args.action, args.runtime)
         if WINDOWS:
             protect(args.root)
         controller = Controller(args.root)

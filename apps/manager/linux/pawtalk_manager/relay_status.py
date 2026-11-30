@@ -3,10 +3,17 @@
 The host adapter verifies the transport and authority. The projection retains
 only the authenticated status and counters needed by Manager views.
 """
+import hashlib
+import hmac
+import secrets
+import struct
 import json
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+
+from .controller import _relay_authority_head, _relay_host_binding_scope, _relay_host_mac, read_windows_relay_control_scope
+from .release import loads
 
 
 _MAX_DOCUMENT_BYTES = 4096
@@ -251,3 +258,76 @@ def validate_runtime_projection(value, *, now_ms):
     if 'disk' in value and _validate_disk(value['disk'], value['observedAtMs'])['expiresAtMs'] <= now_ms:
         return {key: entry for key, entry in value.items() if key != 'disk'}
     return value
+
+
+# The private intake frame has independent request and reply purposes.
+INTAKE_WIRE_OFFER = b'\x05'
+INTAKE_MODES = {'resume': 0, 'pause': 1, 'status': 2}
+INTAKE_RESULT_MODES = {'resume': 'running', 'pause': 'paused-ingress'}
+
+
+def build_relay_intake_command(action, binding, head, secret):
+    scope = _relay_host_binding_scope(binding, 'intake control')
+    head = _relay_authority_head(head)
+    operation = secrets.token_bytes(32)
+    body = (INTAKE_WIRE_OFFER + secrets.token_bytes(32) + bytes([INTAKE_MODES[action]])
+            + struct.pack('>Q', head['revision']) + bytes.fromhex(head['operation'] + head['digest']) + operation)
+    mac = _relay_host_mac(secret, 'pawtalk-relay-intake-control-request-v1', (*scope, body.hex()))
+    return body + bytes.fromhex(mac), operation.hex()
+
+
+def decode_relay_intake_result(raw, action, operation, predecessor):
+    result = loads(raw)
+    if (not isinstance(result, dict) or set(result) != {'mode', 'operation', 'changed', 'revision', 'headOperation', 'digest'}
+            or result['mode'] not in INTAKE_RESULT_MODES.values() or result['operation'] != operation
+            or type(result['changed']) is not bool):
+        raise ValueError('Invalid Relay intake reply')
+    if result['mode'] != INTAKE_RESULT_MODES.get(action, result['mode']) or (action == 'status' and result['changed']):
+        raise ValueError('Relay confirmed a different intake mode')
+    head = _relay_authority_head(dict(revision=result['revision'], operation=result['headOperation'], digest=result['digest']))
+    if result['changed']:
+        if head['revision'] != predecessor['revision'] + 1 or head['operation'] != operation:
+            raise ValueError('Relay intake did not confirm the exact transition')
+    elif head != predecessor:
+        raise ValueError('Relay intake status did not match the requested authority')
+    return result, head
+
+
+def authenticate_relay_intake_reply(frame, command, secret, binding, action, operation, predecessor):
+    mac, raw = frame[:32], frame[32:]
+    result, head = decode_relay_intake_result(raw, action, operation, predecessor)
+    scope = _relay_host_binding_scope(binding, 'intake control')
+    expected = _relay_host_mac(secret, 'pawtalk-relay-intake-control-reply-v1',
+                               (*scope, str(head['revision']), head['operation'], head['digest'], command.hex(),
+                                hashlib.sha256(raw).hexdigest()))
+    if not hmac.compare_digest(mac.hex(), expected):
+        raise ValueError('Relay intake reply did not authenticate the command')
+    return result, head
+
+
+def control_windows_relay_intake(controller, action, call, expected_runtime=None):
+    def require_envelope(raw, scope):
+        reply = loads(raw)
+        if not isinstance(reply, dict) or set(reply) != {'binding', 'stateBinding', 'head', 'sample'}:
+            raise ValueError('Invalid local Relay Worker reply')
+        project, relay_id, generation, runtime = _relay_host_binding_scope(reply['binding'], 'intake control')
+        if (project, relay_id, generation, reply['stateBinding']) != tuple(
+                scope[key] for key in ('project', 'relayId', 'generation', 'stateBinding')):
+            raise ValueError('Relay intake no longer belongs to the selected installation')
+        return reply, runtime
+
+    before = read_windows_relay_control_scope(controller.directory)
+    if before is None:
+        raise ValueError('The local Relay supervisor is unavailable')
+    status, runtime = require_envelope(call('relay-runtime-status'), before)
+    if _relay_authority_head(status['head']) != before['head'] or (expected_runtime is not None and runtime != expected_runtime):
+        raise ValueError('Relay intake requires a fresh authority observation')
+    operation = secrets.token_hex(32)
+    command = dict(action=action, runtimeId=runtime, operation=operation, head=before['head'])
+    raw = json.dumps(command, sort_keys=True, separators=(',', ':')).encode('ascii')
+    reply, current_runtime = require_envelope(call('relay-intake-native', input=raw), before)
+    result, successor = decode_relay_intake_result(json.dumps(reply['sample']).encode(), action, operation, before['head'])
+    if (_relay_authority_head(reply['head']) != successor or current_runtime != runtime
+            or read_windows_relay_control_scope(controller.directory) != (before | {'head': successor})):
+        raise ValueError('Relay intake authority changed during the operation')
+    return {'mode': result['mode'], 'changed': result['changed'], 'runtimeId': runtime}

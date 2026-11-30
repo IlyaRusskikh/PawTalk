@@ -30,6 +30,7 @@ _STATUS = b'pawtalk-terminal-checkpoint-status-v1'
 _RUNTIME_STATUS = b'pawtalk-runtime-observation-v1'
 _OPERATIONS = b'pawtalk-relay-operations-v1'
 _GRANT_INVENTORY = b'pawtalk-relay-grant-inventory-v1:'
+_INTAKE_CONTROL = b'pawtalk-relay-intake-v1:'
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
 _RUNTIME_STATUS_TIMEOUT = 2
@@ -112,6 +113,46 @@ def observe_relay_grant_inventory(runtime_root, supervisor_pid, cursor=''):
     if not data or data == b'null' or flags & socket.MSG_TRUNC:
         raise ValueError('Relay grant inventory is unavailable. Restart from the first page.')
     return decode_relay_grant_inventory(data, now_ms=time.time_ns() // 1_000_000, continuation=bool(cursor))
+
+
+def request_relay_intake(runtime_root, supervisor_pid, runtime_id, action):
+    from .relay_status import INTAKE_MODES
+
+    if not valid_checkpoint_id(runtime_id) or action not in INTAKE_MODES:
+        raise ValueError('Invalid Relay intake command')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.settimeout(_RUNTIME_STATUS_TIMEOUT + 1)
+        channel.sendall(_INTAKE_CONTROL + runtime_id.encode('ascii') + b':' + action.encode('ascii'))
+        data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
+    if not data or data == b'null' or flags & socket.MSG_TRUNC:
+        raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
+    result = json.loads(data)
+    if (not isinstance(result, dict) or set(result) != {'mode', 'changed'} or type(result['changed']) is not bool
+            or result['mode'] not in ('running', 'paused-ingress')):
+        raise ValueError('Invalid Relay intake result')
+    return result
+
+
+def _control_current_intake(listener_factory, process, binding, secret, read_head, cancellation, action):
+    from .relay_status import authenticate_relay_intake_reply, build_relay_intake_command
+
+    deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
+    process.require_live()
+    predecessor = read_head(deadline)
+    command, operation = build_relay_intake_command(action, binding, predecessor, secret)
+    with listener_factory() as listener, accept_relay_checkpoint_peer(listener, process, deadline) as channel:
+        _send_frame(channel, command[1:33], deadline)
+        channel.sendall(command[:1] + command[33:])
+        channel.shutdown(socket.SHUT_WR)
+        frame = _read_frame(channel, _MAX_RUNTIME_STATUS, deadline)
+        channel.settimeout(_remaining_relay_host_window(deadline, 'intake control'))
+        if channel.recv(1) or len(frame) <= 32:
+            raise ValueError('Invalid Relay intake reply')
+    result, successor = authenticate_relay_intake_reply(frame, command, secret, binding, action, operation, predecessor)
+    if cancellation.is_set() or read_head(deadline) != successor:
+        raise ValueError('Relay intake authority changed during the operation')
+    process.require_live()
+    return {'mode': result['mode'], 'changed': result['changed']}
 
 
 def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation, *,
@@ -305,6 +346,18 @@ class RelayCheckpointOperator:
                                                          cancellation, inventory_cursor=cursor)
                                 channel.sendall(page if page is not None else b'null')
                                 continue
+                            if request.startswith(_INTAKE_CONTROL):
+                                from .relay_status import INTAKE_MODES
+
+                                runtime_id, _, name = request[len(_INTAKE_CONTROL):].partition(b':')
+                                action = name.decode('ascii')
+                                result = None
+                                if (runtime_id == current and action in INTAKE_MODES and status_listener is not None
+                                        and not cancellation.is_set()):
+                                    result = self._observe(status_listener, process, binding, secret, state_binding,
+                                                           cancellation, intake_action=action)
+                                channel.sendall(json.dumps(result, separators=(',', ':')).encode('ascii'))
+                                continue
                             if request != _REQUEST:
                                 action, _, runtime_id = request.partition(b':')
                                 if action != _REQUEST or not valid_checkpoint_id(runtime_id.decode('ascii')):
@@ -330,7 +383,7 @@ class RelayCheckpointOperator:
                 os.unlink(_SOCKET, dir_fd=descriptor)
 
     def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation, *,
-                 operations=False, inventory_cursor=None):
+                 operations=False, inventory_cursor=None, intake_action=None):
         controller = self.controller
 
         def exact_head(deadline):
@@ -347,6 +400,8 @@ class RelayCheckpointOperator:
                 return _relay_authority_head(authority['committed'])
 
         try:
+            if intake_action is not None:
+                return _control_current_intake(listener_factory, process, binding, secret, exact_head, cancellation, intake_action)
             return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation,
                                             operations=operations, inventory_cursor=inventory_cursor)
         except (ImportError, OSError, ValueError, RuntimeError, RecursionError):

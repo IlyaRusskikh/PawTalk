@@ -159,7 +159,7 @@ func (handler *protectedRelayEnrollmentHTTP) serve(w http.ResponseWriter, r *htt
 	case errors.Is(err, errRelayEnrollmentCapacity):
 		handler.gate.recordOperationError(err, true)
 		memberFail(w, memberError(http.StatusTooManyRequests, "RELAY_ENROLLMENT_CAPACITY"))
-	case errors.Is(err, errRelayResourcePressure):
+	case errors.Is(err, errRelayResourcePressure), errors.Is(err, errRelayIngressPaused):
 		memberFail(w, memberError(http.StatusServiceUnavailable, "RELAY_UNAVAILABLE"))
 	default:
 		memberFail(w, memberError(http.StatusForbidden, "RELAY_ENROLLMENT_DENIED"))
@@ -226,6 +226,9 @@ func (handler *protectedRelayEnrollmentHTTP) prepare(ctx context.Context, bearer
 		if err := handler.bindCommunitySession(ctx, tx, bearer, &intent); err != nil {
 			return err
 		}
+		if gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		var sessionExpires int64
 		if err := tx.QueryRowContext(ctx, `SELECT expires_at FROM main.protected_runtime_sessions WHERE session_id=? AND binding=?`,
 			intent.CommunitySessionID, store.protectedBinding).Scan(&sessionExpires); err != nil {
@@ -239,6 +242,9 @@ func (handler *protectedRelayEnrollmentHTTP) prepare(ctx context.Context, bearer
 		}
 		return nil
 	})
+	if errors.Is(err, errRelayIngressPaused) {
+		return nil, err
+	}
 	if err != nil || held.Err() != nil {
 		return nil, errRelayEnrollmentDenied
 	}
@@ -304,7 +310,7 @@ func (handler *protectedRelayEnrollmentHTTP) commit(ctx context.Context, bearer 
 	}
 	grant, err := handler.gate.enrollProtectedCommunityRelay(ctx, intent, bearer, communitySignature, friendsSignature, proof, handler.authorizeIssued)
 	handler.gate.recordOperationError(err, true)
-	if errors.Is(err, errRelayResourcePressure) {
+	if errors.Is(err, errRelayResourcePressure) || errors.Is(err, errRelayIngressPaused) {
 		return nil, err
 	}
 	if err != nil {

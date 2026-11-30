@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -103,7 +105,18 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 	}
 	withPressure := policy
 	withPressure.resourcePressure = &pressurePolicy
+	withPressure.intakeControl = &relayIngressPausePolicy{maxResponseBytes: 32}
 	active, stopActive := selected(withPressure)
+	control := func(gate *relayAuthorityGate, action byte, operation string) relayIntakeResult {
+		t.Helper()
+		command := testRelayIntakeCommand(t, binding, host.confirmed, secret, action, operation)
+		head, raw, err := collectRelayIntakeControlReply(ctx, gate, command, func() bool { return true })
+		var result relayIntakeResult
+		if err != nil || json.Unmarshal(raw, &result) != nil || head != host.confirmed || result.Operation != operation || result.Revision != head.Revision {
+			t.Fatalf("intake action %d did not attest its committed head: %s (%v)", action, raw, err)
+		}
+		return result
+	}
 	waitPressure := func(want bool) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
@@ -197,11 +210,20 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 		t.Fatal(err)
 	}
 	priorCredential := sender.credential
+	command := testRelayIntakeCommand(t, binding, host.confirmed, secret, 1, strings.Repeat("1", 64))
+	command[len(command)-1] ^= 0x80
+	if _, _, err := collectRelayIntakeControlReply(ctx, active.mailbox.gate, command, func() bool { return true }); !errors.Is(err, errRelayHostObservationDenied) || active.mailbox.gate.pausedIngress != nil {
+		t.Fatalf("invalid intake command changed the runtime: %v", err)
+	}
+	if result := control(active.mailbox.gate, 1, strings.Repeat("1", 64)); !result.Changed || result.Mode != relayIntakePaused {
+		t.Fatalf("pause was not applied: %+v", result)
+	}
+	readRelayAttachmentHTTPTestResponse(t, open(activeDial, 0).post(t, ctx, makeSubmission(1, strings.Repeat("e", 64), 8, expiry)), http.StatusServiceUnavailable, nil)
 	stopActive()
 
 	binding.RuntimeID = strings.Repeat("4", 32)
 	pause := policy
-	pause.pausedIngress = &relayIngressPausePolicy{maxResponseBytes: 32}
+	pause.intakeControl = &relayIngressPausePolicy{maxResponseBytes: 32}
 	wrongGeneration := binding
 	wrongGeneration.Generation = strings.Repeat("7", 64)
 	if handler, stop, err := prepareStandaloneRelay(ctx, fixture.store, wrongGeneration, "", secret, host, pause); err == nil {
@@ -209,6 +231,12 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 		t.Fatalf("another generation acquired the pause owner: %t", handler != nil)
 	}
 	paused, _ := selected(pause)
+	if result := control(paused.mailbox.gate, 2, strings.Repeat("2", 64)); result.Changed || result.Mode != relayIntakePaused {
+		t.Fatalf("restart did not retain the verified pause: %+v", result)
+	}
+	if result := control(paused.mailbox.gate, 1, strings.Repeat("2", 64)); result.Changed || result.Mode != relayIntakePaused {
+		t.Fatalf("repeated pause changed the authority: %+v", result)
+	}
 	observation := func(_ context.Context, state verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
 		if state.head != host.confirmed || snapshot.DesiredMode != "paused-ingress" || snapshot.AppliedMode == nil ||
 			*snapshot.AppliedMode != "paused-ingress" || snapshot.Health != "unknown" {
@@ -287,6 +315,10 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 	if count, err := paused.mailbox.reconcile(ctx, &sweep, 4); err != nil || count != 2 {
 		t.Fatalf("pause blocked settled queue cleanup: count=%d, error=%v", count, err)
 	}
+	if result := control(paused.mailbox.gate, 0, strings.Repeat("3", 64)); !result.Changed || result.Mode != relayIntakeRunning {
+		t.Fatalf("intake was not resumed: %+v", result)
+	}
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, makeSubmission(1, strings.Repeat("d", 64), 8, expiry)), http.StatusOK, nil)
 	revokedAt := time.Now()
 	if _, err := paused.mailbox.gate.change(ctx, strings.Repeat("e", 64), func(ctx context.Context, tx *sql.Tx) error {
 		return relaypolicy.Revoke(ctx, tx, revokedAt, relaypolicy.Revocation{GrantID: actors[1].GrantID})
@@ -294,4 +326,24 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 		t.Fatal(err)
 	}
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, response), http.StatusForbidden, nil)
+}
+
+func testRelayIntakeCommand(t *testing.T, binding relayHostBinding, head relayHostAuthorityHead,
+	secret [32]byte, action byte, operation string) []byte {
+	t.Helper()
+	command := append([]byte{relayIntakeControlOffer}, bytes.Repeat([]byte{42}, 32)...)
+	command = binary.BigEndian.AppendUint64(append(command, action), uint64(head.Revision))
+	for _, value := range []string{head.Operation, head.Digest, operation} {
+		decoded, err := hex.DecodeString(value)
+		if err != nil || len(decoded) != 32 {
+			t.Fatalf("invalid command fixture: %v", err)
+		}
+		command = append(command, decoded...)
+	}
+	mac, err := relayHostMAC(secret, "pawtalk-relay-intake-control-request-v1", binding.Project, binding.RelayID,
+		binding.Generation, binding.RuntimeID, hex.EncodeToString(command))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(command, mac...)
 }

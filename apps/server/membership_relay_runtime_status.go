@@ -71,6 +71,16 @@ func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relay
 
 func collectRelayPrivateStatusReply(ctx context.Context, mailbox relayDeviceMailbox, broker *embeddedRelayBroker,
 	challenge []byte, samePeer func() bool) (relayHostAuthorityHead, []byte, error) {
+	if len(challenge) == relayIntakeCommandBytes && challenge[0] == relayIntakeControlOffer {
+		gate := mailbox.gate
+		head, raw, err := collectRelayIntakeControlReply(ctx, gate, challenge, samePeer)
+		if err != nil {
+			return relayHostAuthorityHead{}, nil, err
+		}
+		digest := sha256.Sum256(raw)
+		mac, err := relayIntakeControlReplyMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, challenge, digest[:])
+		return head, append(mac, raw...), err
+	}
 	offer, valid := relayRuntimeStatusOffer(challenge)
 	cursor := ""
 	if len(challenge) >= 33 && len(challenge) <= 33+relayGrantInventoryCursorLimit && challenge[0] == relayGrantInventoryOffer {
@@ -145,6 +155,8 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 		Health: "unknown", Pressure: "unknown", Metrics: make(map[string]relayRuntimeMetric)}
 	if gate.pausedIngress != nil {
 		snapshot.DesiredMode = "paused-ingress"
+	}
+	if gate.pausedIngress != nil || gate.intakeControl != nil {
 		snapshot.AppliedMode = new(snapshot.DesiredMode)
 	}
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {

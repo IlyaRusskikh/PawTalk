@@ -115,6 +115,62 @@ class RelayRuntimeStatusTests(unittest.TestCase):
         self.assertEqual({key: status['disk'][key] for key in ('freeBytes', 'minimum', 'recovery')},
                          {'freeBytes': 0, 'minimum': 20, 'recovery': 40})
 
+    def test_intake_waits_for_exact_successor_and_never_uses_legacy_fallback(self):
+        for scenario in ('confirmed', 'old-server', 'stale-head'):
+            with self.subTest(scenario=scenario), ExitStack() as cleanup:
+                queue = Queue()
+                pending = Queue()
+                fd = os.pidfd_open(os.getpid())
+                cleanup.callback(os.close, fd)
+                process = SimpleNamespace(peer=(os.getpid(), os.getuid(), os.getgid()),
+                                          require_live=lambda: None, fileno=lambda: fd)
+                head = dict(self.head)
+
+                @contextmanager
+                def listen():
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                        path = str(Path(self.tmp.name) / f'intake-{scenario}.sock')
+                        listener.bind(path)
+                        listener.listen(1)
+                        listener.setblocking(False)
+                        queue.put(path)
+                        yield listener
+
+                def peer():
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                        connection.connect(queue.get(timeout=1))
+                        deadline = time.monotonic() + 1
+                        nonce = _read_frame(connection, 32, deadline)
+                        tail = connection.makefile('rb').read(138)
+                        command = tail[:1] + nonce + tail[1:]
+                        pending.put(command)
+                        if scenario == 'old-server':
+                            return
+                        operation = command[106:138].hex()
+                        successor = dict(revision=head['revision'] + 1, operation=operation, digest='7' * 64)
+                        raw = json.dumps(dict(mode='paused-ingress', operation=operation, changed=True,
+                            revision=successor['revision'], headOperation=operation, digest=successor['digest'])).encode()
+                        fields = (*self.binding.values(), str(successor['revision']), operation, successor['digest'],
+                                  command.hex(), hashlib.sha256(raw).hexdigest())
+                        digest = _relay_host_mac(self.secret, 'pawtalk-relay-intake-control-reply-v1', fields)
+                        if scenario == 'confirmed':
+                            head.update(successor)
+                        _send_frame(connection, bytes.fromhex(digest) + raw, deadline)
+
+                thread = threading.Thread(target=peer, daemon=True)
+                thread.start()
+                cleanup.callback(thread.join, 2)
+                control = lambda: operator._control_current_intake(
+                    listen, process, self.binding, self.secret, lambda _: dict(head), self.cancel, 'pause')
+                if scenario == 'confirmed':
+                    self.assertEqual(control(), {'mode': 'paused-ingress', 'changed': True})
+                else:
+                    with self.assertRaises((OSError, ValueError)):
+                        control()
+                command = pending.get(timeout=1)
+                self.assertEqual((len(command), command[0], command[33]), (170, 5, 1))
+                self.assertTrue(queue.empty())
+
     def test_operations_uses_its_own_authenticated_purpose_without_fallback(self):
         observations = json.loads(self.run_observation(operations=True))
         self.assertEqual(observations['windows'][0]['counts'], {'started': 1})

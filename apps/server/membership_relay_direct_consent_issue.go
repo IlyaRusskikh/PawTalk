@@ -163,6 +163,9 @@ func (mailbox relayDeviceMailbox) issueDirectConsentHTTP(ctx context.Context, co
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		terms, err := publisher.prepareSettledConsentOffer(ctx, tx, now, actor, key, window)
 		if err != nil {
 			return err

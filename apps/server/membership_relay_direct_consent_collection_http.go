@@ -178,6 +178,9 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 	if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
 		return denied, time.Time{}, err
 	}
+	if mailbox.gate.pausedIngress != nil {
+		return denied, time.Time{}, errRelayIngressPaused
+	}
 	if err := insertRelaySiblingCollection(ctx, tx, scope, row, now, mailbox.directConsent.sibling.maxCollections); err != nil {
 		return denied, time.Time{}, err
 	}
@@ -208,6 +211,9 @@ func (mailbox relayDeviceMailbox) acceptSiblingCollection(ctx context.Context, t
 			deadline = earlierRelayDeadline(deadline, anchorExpires)
 		}
 		return reply, deadline, err
+	}
+	if mailbox.gate.pausedIngress != nil {
+		return denied, time.Time{}, errRelayIngressPaused
 	}
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
 	window := relayDirectConsentIssueWindow{challenge: challenge, challengeEnds: issued.Add(publisher.limits.challengeTTL),

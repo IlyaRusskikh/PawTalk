@@ -719,6 +719,16 @@ func main() {
 		if err == nil {
 			_, err = fmt.Fprintln(os.Stdout, observation)
 		}
+	} else if len(args) == 2 && args[0] == "relay-intake-native" {
+		var input []byte
+		input, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayInventoryCursorLimit+1))
+		if err == nil {
+			var result string
+			result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayControlIntake, string(input))
+			if err == nil {
+				_, err = fmt.Fprintln(os.Stdout, result)
+			}
+		}
 	} else if len(args) == 2 && args[0] == "relay-grant-inventory-native" {
 		var cursor []byte
 		cursor, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayInventoryCursorLimit+1))

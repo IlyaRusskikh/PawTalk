@@ -450,6 +450,29 @@ def read_relay_overview(directory):
     return {'hostState': state}
 
 
+def _read_windows_relay_attestation_scope(directory, authority):
+    try:
+        if _read_relay_record(directory / 'transaction.json', 256 * 1024, 'Manager transaction') is not None:
+            return None
+        installed = _read_relay_file(directory / 'installed.json', 4 * 1024 * 1024, 'Windows installed Server state')
+        parsed = loads(installed.decode('utf-8')) if installed is not None else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict) or not _relay_observation_matches(parsed.get('project'), r'pawtalk-[a-f0-9]{12}'):
+        return None
+    return {'project': parsed['project'], 'relayId': authority['relayId'], 'generation': authority['generation'],
+            'head': _relay_authority_head(authority['committed']), 'stateBinding': hashlib.sha256(installed).hexdigest()}
+
+
+def read_windows_relay_control_scope(directory):
+    """Capture the exact durable scope while releasing operation.lock before IPC."""
+    def read(directory):
+        state, authority = _read_relay_overview_locked(directory, windows=True)
+        return _read_windows_relay_attestation_scope(directory, authority) if state == 'checkpoint' else None
+
+    return _read_relay_view(directory, read, None, None)
+
+
 def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None, inventory_cursor=None):
     """Project the Windows host evidence and reset journal under the same lock."""
     def read(directory):
@@ -463,17 +486,7 @@ def read_windows_relay_overview(directory, observe=None, *, operations=False, re
         view = {'hostState': state, 'recovery': recovery}
         if observe is None or state != 'checkpoint':
             return view, None
-        try:
-            if _read_relay_record(directory / 'transaction.json', 256 * 1024, 'Manager transaction') is not None:
-                return view, None
-            installed = _read_relay_file(directory / 'installed.json', 4 * 1024 * 1024, 'Windows installed Server state')
-            parsed = loads(installed.decode('utf-8')) if installed is not None else None
-        except (OSError, ValueError, RecursionError):
-            return view, None
-        if not isinstance(parsed, dict) or not _relay_observation_matches(parsed.get('project'), r'pawtalk-[a-f0-9]{12}'):
-            return view, None
-        return view, {'project': parsed['project'], 'relayId': authority['relayId'], 'generation': authority['generation'],
-                      'head': _relay_authority_head(authority['committed']), 'stateBinding': hashlib.sha256(installed).hexdigest()}
+        return view, _read_windows_relay_attestation_scope(directory, authority)
 
     not_installed = {'hostState': 'not-installed', 'recovery': _relay_progress(True)}, None
     unavailable = {'hostState': 'unavailable', 'recovery': _relay_progress(False)}, None

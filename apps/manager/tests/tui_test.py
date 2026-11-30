@@ -17,6 +17,43 @@ from pawtalk_manager import cli
 
 
 class TerminalMenuTests(unittest.TestCase):
+    def test_relay_intake_accepts_only_a_confirmed_current_runtime(self):
+        runtime = 'a' * 32
+        for mode, action in (('running', 'pause'), ('paused-ingress', 'resume')):
+            valid = {'runtimeId': runtime, 'mode': mode, 'changed': False}
+            self.assertEqual(cli._tui_relay_intake_action(lambda *args: (0, json.dumps(valid))), (action, runtime))
+            for invalid in (valid | {'changed': True}, valid | {'runtimeId': '0' * 32}, valid | {'mode': 'stopped'}):
+                self.assertIsNone(cli._tui_relay_intake_action(lambda *args: (0, json.dumps(invalid))))
+        self.assertIsNone(cli._tui_relay_intake_action(lambda *args: (1, 'unsupported')))
+
+    def test_relay_intake_menu_confirms_the_observed_runtime_and_localizes_result(self):
+        runtime = 'd' * 32
+        for lang in ('ru', 'en'):
+            calls, messages = [], []
+
+            def execute(*args):
+                calls.append(args)
+                if args == ('relay-intake', 'status'):
+                    return 0, json.dumps({'mode': 'running', 'runtimeId': runtime, 'changed': False})
+                self.assertEqual(args, ('relay-intake', 'pause', '--runtime', runtime))
+                return 0, json.dumps({'mode': 'paused-ingress', 'runtimeId': runtime, 'changed': True})
+
+            label = cli.text('tui_relay_intake_pause', lang)
+            def choose(_, items, **kwargs):
+                return items.index(label) if len(calls) == 1 else None
+
+            observation = {'observedAtMs': time.time_ns() // 1_000_000, 'metrics': {},
+                           'state': {'desiredMode': 'running', 'appliedMode': 'running', 'health': 'unknown', 'pressure': 'unknown'}}
+            ui = SimpleNamespace(lang=lang, choose=choose, approve=lambda *_: True,
+                                 show=lambda title, body: messages.append((title, body)))
+            with (patch.object(cli, '_tui_relay_supervisor_read', return_value=(('checkpoint', 'active', False, False), observation)),
+                  patch.object(cli, 'tui_status', return_value='community'),
+                  patch.object(cli, 'tui_relay_archive_actions', return_value={}),
+                  patch.object(cli, 'tui_relay_reset_action', return_value=None)):
+                cli.tui_relay_overview(execute, ui)
+            self.assertIn(('relay-intake', 'pause', '--runtime', runtime), calls)
+            self.assertEqual(messages, [(label, cli.text('tui_relay_intake_pause_applied', lang))])
+
     def test_restore_confirmation_shows_the_rollback_detection_limit(self):
         for lang in ('ru', 'en'):
             with self.subTest(lang=lang):
@@ -102,6 +139,8 @@ def execute(*command):
         return 0, '{"hostState":"quarantined","supervisorState":"active","startAllowed":false,"mailboxReadiness":"unverified"}'
     if command == ('relay-authority','archive-status'):
         return 0, '{"captureRuntime":null,"retryOperation":null}'
+    if command == ('relay-intake','status'):
+        return 1, 'This older fixture has no intake control'
     return 0, {'status':'{"installed":false}', 'doctor':'KEYBOARD_ACTION_RESULT',
                'logs':'MOUSE_ACTION_RESULT', 'tui-relay-overview':'{"hostState":"quarantined"}'}[command[0]]
 raise SystemExit(fullscreen_tui('en',execute))
