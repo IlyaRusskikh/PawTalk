@@ -119,9 +119,9 @@ requirement	dag_area	status	verification_reference	revision
 В118	A3, A7	partial	E-28, E-38, E-46	-
 В119	A3, A7	partial	E-28, E-38, E-46	-
 В120	A3, A7	partial	E-28, E-38, E-46	-
-В121	A3, A7	open	-	-
-В122	A3, A7	partial	E-447	b408989
-В123	A3, A7	partial	E-447	b408989
+В121	A3, A7	partial	E-459	920f1a3
+В122	A3, A7	partial	E-447, E-459	b408989, 920f1a3
+В123	A3, A7	partial	E-447, E-459	b408989, 920f1a3
 В124	A3, A7	open	-	-
 В125	A3, A7	partial	E-28, E-38, E-46, E-447	b408989
 В126	A3	open	-	-
@@ -144,7 +144,7 @@ requirement	dag_area	status	verification_reference	revision
 В143	A4, A8	open	-	-
 В144	A4, A8	open	-	-
 В145	A1, A8	partial	E-35, E-43, E-452, E-458	-
-В146	A2, A8	partial	E-412, E-414	-
+В146	A2, A8	partial	E-412, E-414, E-459	920f1a3
 В147	A2, A5, A7, A8	partial	E-412, E-413, E-414	-
 В148	A1, A8	partial	E-35, E-43, E-458	-
 В149	A1, A8	partial	E-139, E-427, E-433, E-436, E-444, E-447, E-449, E-450	27c1628
