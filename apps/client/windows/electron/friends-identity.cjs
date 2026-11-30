@@ -159,6 +159,22 @@ class FriendsIdentity {
     return root.reauthorized ? root.linked.device.deviceId : null;
   }
 
+  async canIssueRosterWriterTransfer(profileId) {
+    const root = await this.#loadBoundRoot(profileId);
+    return Boolean(root.privateKey && !root.recovered);
+  }
+
+  async issueRosterWriterTransfer({ profileId, targetDeviceId, expectedRosterHead, devices, rosters, requireCurrent,
+    clock = Date.now }) {
+    if (typeof requireCurrent !== 'function' || typeof clock !== 'function') return null;
+    if (requireCurrent(Object.freeze({ profileId, targetDeviceId, expectedRosterHead })) !== true) return null;
+    const root = await this.#loadBoundRoot(profileId);
+    if (!root.privateKey || root.recovered) return null;
+    return devices.issueRosterWriterTransfer({ profileId, targetDeviceId, expectedRosterHead, rosters, requireCurrent, clock },
+      (profileKey, approval) => profileKey === root.profileKey
+        ? sign(null, friendsRosterWriterFrame(profileKey, approval), root.privateKey).toString('base64url') : null);
+  }
+
   prepareDeviceLink(input) { return this.#link.prepare(input); }
   signDeviceLinkResponse(input) { return this.#link.signResponse(input); }
   cancelPreparedDeviceLink(input) { return this.#link.cancel(input); }

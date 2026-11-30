@@ -311,6 +311,25 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, devices: relayDevice, rosters: rosterReader,
+    writerTransfer: {
+      credentials,
+      async confirm({ role, profileId, profileKey, targetDeviceId, expectedRosterHead, transferFingerprint, retry }) {
+        const title = t(role === 'recipient' ? 'Принять право обновлять реестр Paw'
+          : retry ? 'Повторно показать код передачи' : 'Передать право обновлять реестр Paw');
+        const instructions = role === 'recipient' ? t('Сверьте код сверки с прежним автором реестра, прежде чем принять право обновлять реестр.')
+          : retry ? t('Передайте этот код только выбранному устройству.')
+            : t('После подтверждения это устройство сразу потеряет право обновлять реестр. Отменить передачу нельзя.');
+        const detail = [instructions, ...(transferFingerprint ? ['', t('Код сверки устройств'), transferFingerprint.match(/.{8}/g).join(' ')] : []),
+          '', t('ID профиля'), profileId, t('Открытый ключ профиля'), profileKey,
+          t('ID устройства-получателя'), targetDeviceId, t('Текущая ревизия реестра'), expectedRosterHead].join('\n');
+        const result = await dialog.showMessageBox(win, { type: 'warning', title, message: title, detail,
+          buttons: [t('Отмена'), t(role === 'recipient' ? 'Код совпадает' : retry ? 'Показать код' : 'Подтвердить передачу')],
+          cancelId: 0, defaultId: 0, noLink: true });
+        await new Promise(resolve => setImmediate(resolve));
+        return result.response === 1;
+      },
+      onAccepted: publishFriendsActivity,
+    },
     refreshRoster: request => withRelaySelection(async scope => {
       const { profileId, localDeviceId, storage, signal } = scope;
       const requireCurrent = () => request.requireCurrent() && scope.requireCurrent();

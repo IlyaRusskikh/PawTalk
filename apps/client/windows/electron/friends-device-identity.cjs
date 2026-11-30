@@ -12,6 +12,8 @@ const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cj
 const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs } = require('./friends-read-receipt-capability.cjs');
 const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
+const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
+  require('./friends-roster-writer-transfer.cjs');
 
 const runningByCredentials = new WeakMap();
 const slotPrefix = 'pawtalk:friends:device:v1:';
@@ -62,8 +64,7 @@ function publicIdentity(profileId, key) {
 
 function signedRosterSuccessor({ proof, predecessor, devices, key }) {
   const { root, approval } = proof;
-  const authority = createHash('sha256').update(friendsRosterWriterFrame(root, approval))
-    .update(Buffer.from(approval.signature, 'base64url')).digest('hex');
+  const authority = rosterWriterAuthorityId(root, approval);
   const record = { revision: proof.record.revision + 1, predecessor, expiresAtMs: proof.record.expiresAtMs, devices };
   record.signature = sign(null, friendsRosterRecordFrame(root, authority, record), key).toString('base64url');
   return { ...proof, record };
@@ -150,7 +151,10 @@ class FriendsDeviceIdentity {
       const rootKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: root.profileKey }, format: 'jwk' });
       const bytes = Buffer.from(signature, 'base64url');
       if (bytes.toString('base64url') !== signature || !verify(null, frame, rootKey, bytes)) return null;
-      const authorityId = createHash('sha256').update(frame).update(bytes).digest('hex');
+      if (await rosterWriterFenced(this.#credentials, profileId, root.profileKey, approval)) return null;
+      const now = clock();
+      if (!Number.isSafeInteger(now) || now < at || now >= expiresAtMs || requireCurrent() !== true) return null;
+      const authorityId = rosterWriterAuthorityId(root.profileKey, approval);
       const record = { revision: 1, predecessor: null, expiresAtMs, devices: [{ deviceId: writerDevice, deviceKey: writerKey }] };
       record.signature = sign(null, friendsRosterRecordFrame(root.profileKey, authorityId, record), key).toString('base64url');
       return { version: 2, root: root.profileKey, approval, record };
@@ -170,6 +174,7 @@ class FriendsDeviceIdentity {
       const device = publicIdentity(profileId, key);
       if (!stored || stored.approval.writerDevice !== device.deviceId || stored.approval.writerKey !== device.deviceKey ||
           requireCurrent() !== true) return null;
+      if (await rosterWriterFenced(this.#credentials, profileId, root.profileKey, stored.approval)) return null;
       const issuedAtMs = clock();
       const prepared = prepareFriendsDeviceLinkInvitation({ headProof: stored, nonce: randomBytes(32).toString('hex'), issuedAtMs,
         expiresAtMs: Math.min(stored.record.expiresAtMs, issuedAtMs + friendsDeviceLinkLifetimeMs) });
@@ -201,6 +206,7 @@ class FriendsDeviceIdentity {
       const device = publicIdentity(profileId, key);
       if (device.deviceId !== pair.writer.deviceId || device.deviceKey !== pair.writer.deviceKey) return null;
       const scope = { localProfileId: profileId, pinnedRoot: pair.profileKey };
+      if (await rosterWriterFenced(this.#credentials, profileId, pair.profileKey, pair.headProof.approval)) return null;
       const proof = await rosters.readStoredProof({ ...scope, nowMs: clock() });
       if (!proof || !live()) return null;
       let prepared = prepareFriendsDeviceLinkResult({ pair, proof, nowMs: clock() });
@@ -254,6 +260,7 @@ class FriendsDeviceIdentity {
       const proof = rosterPublicationWire(await rosters.readStoredProof({ ...scope, nowMs: clock() }));
       if (!proof || proof.approval.writerDevice !== device.deviceId || proof.approval.writerKey !== device.deviceKey ||
           !live(proof.record.expiresAtMs)) return null;
+      if (await rosterWriterFenced(this.#credentials, profileId, root.profileKey, proof.approval)) return null;
       const writer = readSignedRosterDevice({ ...deviceScope, proof, nowMs: clock() });
       if (!writer || !live(writer.expiresAtMs)) return null;
       let successor = proof;
@@ -288,6 +295,22 @@ class FriendsDeviceIdentity {
     });
   }
 
+  async issueRosterWriterTransfer({ profileId, targetDeviceId, expectedRosterHead, rosters, requireCurrent, clock = Date.now }, signApproval) {
+    if (typeof requireCurrent !== 'function' || typeof clock !== 'function') return null;
+    return this.#use(profileId, async (_slot, key) => {
+      const root = await this.#friendsIdentity.get();
+      if (!key || root?.profileId !== profileId || root.recoveryRequired) return null;
+      const proof = await rosters.readStoredProof({ localProfileId: profileId, pinnedRoot: root.profileKey, nowMs: clock() });
+      return issueRosterWriterTransfer({ credentials: this.#credentials, profileId, proof, local: publicIdentity(profileId, key), key,
+        targetDeviceId, expectedRosterHead, rosters, requireCurrent, clock, signApproval });
+    });
+  }
+
+  async acceptRosterWriterTransfer({ profileId, handoff, confirmedFingerprint, rosters, requireCurrent, clock = Date.now }) {
+    return this.#use(profileId, (_slot, key) => key ? acceptRosterWriterTransfer({ credentials: this.#credentials,
+      profileId, handoff, confirmedFingerprint, local: publicIdentity(profileId, key), key, rosters, requireCurrent, clock }) : null);
+  }
+
   async signRosterPublication({ socket, expected, grantId, roster, rosters, clock = Date.now, signal }) {
     signal?.throwIfAborted();
     const selected = { ...expected };
@@ -299,6 +322,7 @@ class FriendsDeviceIdentity {
       if (!key || root?.profileKey !== proof.root || root.profileId !== profileId) return null;
       const device = publicIdentity(profileId, key);
       if (device.deviceId !== deviceId || device.deviceKey !== proof.approval.writerKey) return null;
+      if (await rosterWriterFenced(this.#credentials, profileId, proof.root, proof.approval)) return null;
       const checkedAt = clock();
       return rosters.useCurrentDevice({ localProfileId: profileId, pinnedRoot: root.profileKey, proof,
         deviceId, nowMs: checkedAt }, current => {

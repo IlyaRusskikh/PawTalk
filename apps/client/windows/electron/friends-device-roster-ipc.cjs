@@ -1,9 +1,21 @@
 'use strict';
 
+const { readRosterWriterTransferFence } = require('./friends-roster-writer-transfer.cjs');
+const { registerFriendsRosterWriterTransferIPC } = require('./friends-roster-writer-transfer-ipc.cjs');
+
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
 function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  identity, devices, rosters, confirmRevocation, publishRoster, refreshRoster, clock = Date.now }) {
+  identity, devices, rosters, confirmRevocation, publishRoster, refreshRoster, writerTransfer, clock = Date.now }) {
+  let busy = false;
+  if (writerTransfer) registerFriendsRosterWriterTransferIPC({ ipcMain, authorized, captureDocument, captureForeground,
+    identity, devices, rosters, clock, ...writerTransfer,
+    begin() {
+      if (busy) return null;
+      busy = true;
+      return () => { busy = false; };
+    },
+  });
   ipcMain.handle('friends-device-roster-list', async (event, profileId, ...extra) => {
     authorized(event);
     if (extra.length !== 0 || !isId(profileId)) {
@@ -34,15 +46,24 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
       if (!current()) return { status: 'locked' };
       if (!proof) return { status: 'unavailable' };
       const snapshot = await rosters.useCurrentDevice({ ...scope, proof, deviceId: local.deviceId, nowMs: started,
-        allowExpired: true }, checked => {
+        allowExpired: true }, async checked => {
         const now = clock();
         if (!current()) return { status: 'locked' };
         if (checked.deviceKey !== local.deviceKey || !Number.isSafeInteger(now) || now < started) return { status: 'unavailable' };
         if (now >= checked.expiresAtMs) return { status: 'roster-expired' };
+        const isWriter = proof.approval.writerDevice === local.deviceId && proof.approval.writerKey === local.deviceKey;
+        let transfer;
+        if (writerTransfer) {
+          const fence = isWriter ? await readRosterWriterTransferFence(writerTransfer.credentials, profileId, proof, checked.rosterHead, now)
+            : { fenced: false, retryTargetDeviceId: null };
+          const canIssue = isWriter && !fence.fenced && await identity.canIssueRosterWriterTransfer(profileId);
+          if (!current()) return { status: 'locked' };
+          transfer = { canIssue, canAccept: !isWriter, ...fence };
+        }
         return {
           status: 'ready', expiresAtMs: checked.expiresAtMs, rosterHead: checked.rosterHead,
-          canRevoke: typeof confirmRevocation === 'function' && proof.approval.writerDevice === local.deviceId &&
-            proof.approval.writerKey === local.deviceKey && now < proof.approval.validUntilMs,
+          canRevoke: typeof confirmRevocation === 'function' && isWriter && !transfer?.fenced && now < proof.approval.validUntilMs,
+          ...(transfer && { transfer }),
           devices: proof.record.devices.map(({ deviceId }) => ({ deviceId, current: deviceId === local.deviceId })),
         };
       });
@@ -59,7 +80,6 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
       return { status: current() ? 'unavailable' : 'locked' };
     }
   });
-  let busy = false;
   if (typeof publishRoster === 'function') ipcMain.handle('friends-device-roster-publish', async (event, profileId, expectedRosterHead, ...extra) => {
     authorized(event);
     if (extra.length || busy || !isId(profileId) || !isId(expectedRosterHead)) return { status: 'unavailable' };

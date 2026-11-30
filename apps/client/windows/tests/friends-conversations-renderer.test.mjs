@@ -276,10 +276,13 @@ async function run() {
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
   const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [];
+  const rosterTransferIssues = [], rosterTransferAccepts = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
   window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
   window.desktop.publishFriendsOwnRoster = (...args) => deferred(ownDevicePublications, args);
   window.desktop.refreshFriendsOwnRoster = (...args) => deferred(ownDeviceChecks, args);
+  window.desktop.issueFriendsRosterTransfer = (...args) => deferred(rosterTransferIssues, args);
+  window.desktop.acceptFriendsRosterTransfer = (...args) => deferred(rosterTransferAccepts, args);
   showPage('profile');
   await click('Мои устройства Paw');
   const rosterDialog = await until(() => document.querySelector('dialog.friends-device-roster'), 'Own-device list did not open');
@@ -324,10 +327,59 @@ async function run() {
     'A retained device did not load the new writer roster');
   document.querySelector('dialog.friends-device-roster').dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !document.querySelector('dialog.friends-device-roster'), 'Roster did not close after revocation');
+
+  const writableRoster = { ...deviceRoster, transfer:{ canIssue:true, canAccept:false, fenced:false, retryTargetDeviceId:null } };
+  const fencedRoster = { ...deviceRoster, canRevoke:false, devices:[...deviceRoster.devices, { deviceId:'3'.repeat(64), current:false }],
+    transfer:{ canIssue:false, canAccept:false, fenced:true, retryTargetDeviceId:linkedDevice } };
+  const readerRoster = { ...deviceRoster, canRevoke:false, transfer:{ canIssue:false, canAccept:true, fenced:false, retryTargetDeviceId:null } };
+  const transferResult = { status:'issued', code:'pawtalk-friends-writer-transfer-v1.signed-fixture',
+    fingerprint:'a'.repeat(64), expiresAtMs:Date.now() + 30000 };
+  const transferDialog = () => document.querySelector('dialog.friends-device-roster');
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 5, [profileId])).resolve(writableRoster);
+  await click('Передать право обновлять реестр');
+  const lateTransfer = await request(rosterTransferIssues, 0, [profileId, linkedDevice, deviceRoster.rosterHead]);
+  for (const listener of listeners) listener();
+  await until(() => shown('Ожидаем подтверждения передачи…') && !shown(linkedDevice), 'Transfer exposed roster during native confirmation');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  lateTransfer.resolve(transferResult);
+  await until(() => !transferDialog(), 'Late handoff response reopened a dismissed dialog');
+
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 6, [profileId])).resolve(fencedRoster);
+  const showAgain = await until(() => button('Повторно показать код передачи'), 'Fenced writer cannot reopen its transfer code');
+  check(showAgain.getAttribute('aria-label').includes(linkedDevice) && !button('Отозвать устройство') &&
+    !button('Обновить реестр на моих Relay') &&
+    [...transferDialog().querySelectorAll('button')].filter(item => item.textContent.trim() === 'Повторно показать код передачи').length === 1,
+    'Fenced writer exposed another transfer or a superseded author action');
+  showAgain.click();
+  (await request(rosterTransferIssues, 1, [profileId, linkedDevice, deviceRoster.rosterHead])).resolve(transferResult);
+  (await request(ownDeviceReads, 7, [profileId])).resolve(fencedRoster);
+  const transferOutput = await until(() => transferDialog()?.querySelector('textarea[readonly]'), 'Transfer code was not shown');
+  check(transferOutput.value === transferResult.code && [...transferDialog().querySelectorAll('textarea[readonly]')][1].value
+    .replace(/ /g, '') === transferResult.fingerprint, 'Issued code and exact fingerprint did not render together');
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !transferDialog() && !document.querySelector('textarea[readonly]'), 'Blur left the transfer code visible');
+
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 8, [profileId])).resolve(readerRoster);
+  const transferInput = await until(() => transferDialog()?.querySelector('textarea:not([readonly])'), 'Linked reader cannot enter a transfer code');
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(transferInput, transferResult.code);
+  transferInput.dispatchEvent(new Event('input', { bubbles:true }));
+  await click('Проверить код передачи');
+  (await request(rosterTransferAccepts, 0, [profileId, transferResult.code])).resolve({ status:'accepted' });
+  (await request(ownDeviceReads, 9, [profileId])).resolve({ ...deviceRoster, rosterHead:'7'.repeat(64),
+    transfer:{ canIssue:false, canAccept:false, fenced:false, retryTargetDeviceId:null } });
+  await until(() => shown('Это устройство теперь может обновлять реестр Paw.') && button('Отозвать устройство'),
+    'Accepted authority did not expose current author actions');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !transferDialog(), 'Transfer roster did not close');
   delete window.desktop.listFriendsOwnDevices;
   delete window.desktop.revokeFriendsOwnDevice;
   delete window.desktop.publishFriendsOwnRoster;
   delete window.desktop.refreshFriendsOwnRoster;
+  delete window.desktop.issueFriendsRosterTransfer;
+  delete window.desktop.acceptFriendsRosterTransfer;
   const deviceLinks = [];
   window.desktop.linkFriendsDevice = (...args) => deferred(deviceLinks, args);
   showPage('profile');

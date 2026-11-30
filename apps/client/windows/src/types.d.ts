@@ -25,12 +25,16 @@ type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-requ
 type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
 type FriendsDeviceRosterResult = { status: 'ready'; expiresAtMs: number; rosterHead: string; canRevoke: boolean;
+  transfer?: { canIssue: boolean; canAccept: boolean; fenced: boolean; retryTargetDeviceId: string | null };
   devices: Array<{ deviceId: string; current: boolean }> }
   | { status: 'roster-expired' | 'locked' | 'unavailable' };
 type FriendsDeviceRevocationResult = { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' };
 type FriendsRosterPublicationResult = { status: 'checked'; accepted: number; pending: number; quarantined: number }
   | { status: 'locked' | 'unavailable' };
 type FriendsRosterRefreshResult = { status: 'updated' | 'unchanged' | 'locked' | 'unavailable' };
+type FriendsRosterTransferIssueResult = { status: 'issued'; code: string; fingerprint: string; expiresAtMs: number }
+  | { status: 'cancelled' | 'locked' | 'unavailable' };
+type FriendsRosterTransferAcceptResult = { status: 'accepted' | 'cancelled' | 'locked' | 'unavailable' };
 type FriendsDeviceLinkRequest = ['issue' | 'respond' | 'adopt', string] | ['approve', string, string, string] | ['cancel'];
 type FriendsDeviceLinkResult = { status: 'invitation' | 'approved'; code: string; expiresAtMs: number }
   | { status: 'response'; code: string; fingerprint: string; expiresAtMs: number }
@@ -240,6 +244,8 @@ interface Window {
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;
     refreshFriendsOwnRoster?(profileId: string): Promise<FriendsRosterRefreshResult>;
+    issueFriendsRosterTransfer?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsRosterTransferIssueResult>;
+    acceptFriendsRosterTransfer?(profileId: string, code: string): Promise<FriendsRosterTransferAcceptResult>;
     linkFriendsDevice?(...args: FriendsDeviceLinkRequest): Promise<FriendsDeviceLinkResult>;
     friendsFirstDeviceSetupApply?(token: string): Promise<FriendsFirstDeviceSetupResult>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
