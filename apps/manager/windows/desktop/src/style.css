@@ -4,4 +4,11 @@
 
 .danger{color:#f3b9c8;border-color:#663e50}.danger:hover:not(:disabled){background:#38242e}
 
+.relay-overview h3{font-size:14px;margin:17px 0 7px}
+.relay-actions{margin-top:16px}
+.relay-facts{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:10px 18px;margin:10px 0 0;font-size:13px;line-height:1.5}
+.relay-facts dt{color:var(--muted)}
+.relay-facts dd{margin:0;overflow-wrap:anywhere}
+.relay-facts code{font-size:12px}
+
 .setup-sources{display:flex;flex-direction:column;gap:16px;margin:24px 0}.setup-sources>label{display:flex;flex-direction:row;align-items:center;gap:10px;cursor:pointer}.setup-sources input{width:16px;height:16px;flex:none}.setup-package{display:flex;flex-direction:column;gap:16px}.setup-package code{overflow-wrap:anywhere;font-size:12px}.first-setup .form-fields{display:flex;flex-direction:column;gap:20px}

@@ -5,12 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
-from pawtalk_manager import release
+from pawtalk_manager import cli, release
 from pawtalk_manager.config import lock
-from pawtalk_manager.controller import read_relay_overview
+from pawtalk_manager.controller import read_relay_overview, read_windows_relay_overview
 
 
 class RelayOverviewTest(unittest.TestCase):
@@ -105,6 +106,79 @@ class RelayOverviewTest(unittest.TestCase):
         os.link(unrelated, self.directory / 'operation.lock')
         self.check('unavailable')
         self.assertEqual(unrelated.read_bytes(), b'private fixture')
+
+    def test_windows_overview_qualifies_only_windows_artifact_and_projects_history(self):
+        checksum = 'b' * 64
+        windows_installed = self.installed | {'windows': {'sha256': checksum}}
+        empty = {'available': True, 'current': None, 'lastConfirmed': None}
+        unavailable = {'hostState': 'unavailable', 'recovery': empty | {'available': False}}
+        self.assertEqual(read_windows_relay_overview(self.directory), {'hostState': 'not-installed', 'recovery': empty})
+        self.write('installed.json', windows_installed)
+        self.assertEqual(read_windows_relay_overview(self.directory), {'hostState': 'not-configured', 'recovery': empty})
+        self.floor(quarantined=True)
+        # The same installation qualifies as Compose but requires its own Windows package approval.
+        self.assertEqual(read_windows_relay_overview(self.directory), unavailable)
+        outcome = {'schema': 1, 'project': self.project, 'relayId': self.authority['relayId'],
+                   'generation': self.authority['generation'], 'operationId': self.head['operation'],
+                   'recordedAtMs': 1700000000000}
+        self.write('relay-reset-result.json', outcome)
+        controller = SimpleNamespace(directory=self.directory)
+        with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {checksum: 2}):
+            expected = empty | {'lastConfirmed': {'id': outcome['operationId'], 'generation': outcome['generation'],
+                                                   'recordedAtMs': outcome['recordedAtMs']}}
+            self.assertEqual(cli.desktop_execute(controller, 'relay-overview', {}),
+                             {'hostState': 'quarantined', 'recovery': expected})
+            def check_terminal(lang, execute):
+                self.assertEqual(lang, 'en')
+                self.assertEqual(cli.tui_relay_supervisor_snapshot(execute), ('quarantined', 'unsupported', False, False))
+                self.assertIn(outcome['operationId'], cli.tui_relay_reset_progress(lang, execute))
+                return 0
+
+            controller.root = self.directory.parent
+            args = SimpleNamespace(lang='en', no_systemd=False)
+            with (patch.object(cli,'WINDOWS',True), patch.object(cli.sys.stdin,'isatty',return_value=True),
+                  patch.object(cli.sys.stdout,'isatty',return_value=True),
+                  patch.object(cli,'fullscreen_tui',side_effect=check_terminal)):
+                self.assertEqual(cli.tui_main(args,'en',controller),0)
+            with self.assertRaisesRegex(ValueError, 'Invalid Relay overview request'):
+                cli.desktop_execute(controller, 'relay-overview', {'path': 'ignored'})
+            with lock(self.directory / 'operation.lock', timeout=0):
+                self.assertEqual(read_windows_relay_overview(self.directory), unavailable)
+            (self.directory / 'relay-reset-operation.json').write_text('{', encoding='utf-8')
+            self.assertEqual(read_windows_relay_overview(self.directory),
+                             {'hostState': 'quarantined', 'recovery': empty | {'available': False}})
+            self.write('installed.json', windows_installed | {'localPackage': checksum})
+            self.assertEqual(read_windows_relay_overview(self.directory), unavailable)
+
+    def test_windows_current_reset_requires_exact_authority(self):
+        checksum = 'b' * 64
+        operation = {'schema': 1, **self.installed, 'resume': True,
+                     'previousRelayId': self.authority['relayId'], 'previousGeneration': self.authority['generation'],
+                     'relayId': 'c' * 64, 'generation': 'd' * 64, 'head': self.head}
+        result = {'schema': 1, 'project': self.project, 'relayId': operation['relayId'], 'generation': operation['generation'],
+                  'operationId': self.head['operation'], 'recordedAtMs': 1700000000000}
+        self.write('installed.json', self.installed | {'windows': {'sha256': checksum}})
+        self.write('relay-reset-operation.json', operation)
+        self.write('relay-reset-result.json', result)
+        current = {'id': result['operationId'], 'generation': result['generation']}
+        last = current | {'recordedAtMs': result['recordedAtMs']}
+        with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {checksum: 2}):
+            intent = {'relayId': operation['relayId'], 'generation': operation['generation'],
+                      'head': self.head, 'phase': 'issued'}
+            cases = [
+                ({'quarantined': True}, 'quarantined', current),
+                ({'quarantined': True, 'reset': intent}, 'quarantined', current),
+                ({'quarantined': True, 'reset': intent | {'head': self.head | {'digest': 'e' * 64}}}, 'quarantined', None),
+                ({'quarantined': True, 'generation': 'f' * 64}, 'quarantined', None),
+                ({'relayId': operation['relayId'], 'generation': operation['generation']}, 'checkpoint', current),
+                ({'relayId': operation['relayId'], 'generation': operation['generation'],
+                  'committed': self.successor}, 'checkpoint', None),
+            ]
+            for authority, state, pending in cases:
+                with self.subTest(authority=authority):
+                    self.floor(**authority)
+                    self.assertEqual(read_windows_relay_overview(self.directory),
+                                     {'hostState': state, 'recovery': {'available': True, 'current': pending, 'lastConfirmed': last}})
 
 
 if __name__ == '__main__':

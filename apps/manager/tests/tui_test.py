@@ -250,19 +250,31 @@ raise SystemExit(fullscreen_tui('en',execute))
             with self.subTest(code=code,output=output):
                 self.assertEqual(cli.tui_relay_host_state(lambda *_: (code,output)),'unavailable')
 
-    def test_windows_tui_shows_read_only_relay_without_calling_local_backend(self):
+    def test_windows_tui_reads_relay_and_recovery_without_service_control(self):
         output = io.StringIO()
+        commands = []
+        operation = 'a' * 64
 
         def execute(*command):
+            commands.append(command)
+            if command == ('tui-relay-overview',):
+                return 0, '{"hostState":"quarantined"}'
+            if command == ('tui-relay-reset-progress',):
+                return 0, json.dumps({'available': True, 'current': {'id': operation, 'generation': 'b' * 64},
+                                      'lastConfirmed': None})
             self.assertEqual(command,('status',))
             return 0,'{"installed":false}'
 
-        with patch.object(cli,'WINDOWS',True), patch('builtins.input',side_effect=['7','2','','0','0']), contextlib.redirect_stdout(output):
+        with patch.object(cli,'WINDOWS',True), patch('builtins.input',side_effect=['7','3','','0','0']), contextlib.redirect_stdout(output):
             self.assertEqual(cli.tui('en',execute),0)
         self.assertIn('DM Relay',output.getvalue())
         self.assertIn(cli.text('tui_relay_service_unsupported','en'),output.getvalue())
         self.assertNotIn(cli.text('tui_relay_start','en'),output.getvalue())
-        self.assertNotIn(cli.text('tui_relay_progress','en'),output.getvalue())
+        self.assertIn(cli.text('tui_relay_quarantined','en'),output.getvalue())
+        self.assertIn(cli.text('tui_relay_progress_unknown','en'),output.getvalue())
+        self.assertIn(operation,output.getvalue())
+        self.assertEqual([command for command in commands if command != ('status',)],
+                         [('tui-relay-overview',), ('tui-relay-reset-progress',)])
 
     def test_relay_overview_confirms_refreshes_and_rechecks_scoped_service_actions(self):
         def snapshot(host,service,allowed):

@@ -307,17 +307,17 @@ def record_relay_reset_result(directory, project, relay_id, generation, operatio
     save(Path(directory) / _RELAY_RESET_RESULT_FILE, result)
 
 
-def _read_relay_overview_locked(directory):
+def _read_relay_overview_locked(directory, *, windows=False):
     installed = read_relay_installation(directory)
     floor = read_relay_recovery_floor(directory)
     if floor is None:
         marker = read_relay_provisioning_marker(directory)
         if marker is not None or (installed or {}).get('relayRecoveryActivated', False) is not False:
-            return 'unavailable'
+            return 'unavailable', None
         if installed is None:
-            return 'not-installed'
+            return 'not-installed', None
     if installed is None:
-        return 'unavailable'
+        return 'unavailable', None
 
     project, volume, image = (installed.get(key) for key in ('project', 'volume', 'image'))
     image_prefix = IMAGE + '@'
@@ -326,41 +326,54 @@ def _read_relay_overview_locked(directory):
             or not isinstance(image, str) or not image.startswith(image_prefix)
             or not DIGEST.fullmatch(image[len(image_prefix):])
             or type(installed.get('relayRecoveryActivated', False)) is not bool):
-        return 'unavailable'
+        return 'unavailable', None
     if floor is None:
-        return 'not-configured'
+        return 'not-configured', None
     if floor['schema'] != 2:
-        return 'unavailable'
-    require_relay_recovery_artifact(floor, installed, windows=False)
+        return 'unavailable', None
+    require_relay_recovery_artifact(floor, installed, windows=windows)
 
     authority = floor['authority']
     required = {'relayId', 'generation', 'committed', 'pending'}
     if (not required <= authority.keys() <= required | {'genesisAvailable', 'quarantined', 'reset'}
             or any(not _relay_observation_matches(authority[key], r'[a-f0-9]{64}')
                    for key in ('relayId', 'generation'))):
-        return 'unavailable'
+        return 'unavailable', None
     committed = _relay_authority_head(authority['committed'])
     pending = authority['pending']
     if pending is not None:
         _require_relay_successor(committed, _relay_authority_head(pending))
     genesis = 'genesisAvailable' in authority
     if genesis and (authority['genesisAvailable'] is not True or committed['revision'] != 1 or pending is not None):
-        return 'unavailable'
+        return 'unavailable', None
     quarantined = _relay_authority_quarantined(authority)
     if 'reset' in authority:
         if not quarantined:
-            return 'unavailable'
+            return 'unavailable', None
         _relay_reset_intent(authority)
     if quarantined:
-        return 'quarantined'
-    return 'transition' if genesis or pending is not None else 'checkpoint'
+        return 'quarantined', authority
+    return ('transition' if genesis or pending is not None else 'checkpoint'), authority
 
 
 def _relay_progress(available, current=None, last_confirmed=None):
     return {'available': available, 'current': current, 'lastConfirmed': last_confirmed}
 
 
-def _read_relay_reset_progress_locked(directory):
+def _relay_reset_matches_authority(operation, head, authority):
+    observed = authority['relayId'], authority['generation']
+    if _relay_authority_quarantined(authority):
+        if observed != (operation['previousRelayId'], operation['previousGeneration']):
+            return False
+        if 'reset' not in authority:
+            return True
+        intent = _relay_reset_intent(authority)
+        return (intent['relayId'], intent['generation'], intent['head']) == (operation['relayId'], operation['generation'], head)
+    return (observed == (operation['relayId'], operation['generation']) and authority['committed'] == head
+            and authority['pending'] is None and 'genesisAvailable' not in authority)
+
+
+def _read_relay_reset_progress_locked(directory, *, authority=None):
     operation = _read_relay_record(directory / 'relay-reset-operation.json', _RELAY_HOST_SOCKET_LIMIT,
                                    'Relay reset operation')
     result = read_relay_reset_result(directory)
@@ -390,7 +403,10 @@ def _read_relay_reset_progress_locked(directory):
                 or operation['generation'] == operation['previousGeneration']):
             return _relay_progress(False)
         head = _relay_reset_head(operation['head'])
-        current = {'id': head['operation'], 'generation': operation['generation']}
+        restore_operation = operation.get('restoreOperation')
+        if authority is None or (installed.get('relayRoomRestoreOperation', restore_operation) == restore_operation
+                                 and _relay_reset_matches_authority(operation, head, authority)):
+            current = {'id': head['operation'], 'generation': operation['generation']}
 
     last_confirmed = None
     if result is not None:
@@ -430,7 +446,25 @@ def _read_relay_view(directory, reader, missing, unavailable):
 
 def read_relay_overview(directory):
     """Read host evidence without inspecting the room volume or live Relay."""
-    return {'hostState': _read_relay_view(directory, _read_relay_overview_locked, 'not-installed', 'unavailable')}
+    state, _ = _read_relay_view(directory, _read_relay_overview_locked, ('not-installed', None), ('unavailable', None))
+    return {'hostState': state}
+
+
+def read_windows_relay_overview(directory):
+    """Project the Windows host evidence and reset journal under the same lock."""
+    def read(directory):
+        state, authority = _read_relay_overview_locked(directory, windows=True)
+        recovery = _relay_progress(state in ('not-installed', 'not-configured'))
+        if authority is not None:
+            try:
+                recovery = _read_relay_reset_progress_locked(directory, authority=authority)
+            except (OSError, ValueError, RecursionError):
+                pass  # An unreadable reset journal does not erase the host checkpoint.
+        return {'hostState': state, 'recovery': recovery}
+
+    not_installed = {'hostState': 'not-installed', 'recovery': _relay_progress(True)}
+    unavailable = {'hostState': 'unavailable', 'recovery': _relay_progress(False)}
+    return _read_relay_view(directory, read, not_installed, unavailable)
 
 
 def read_relay_reset_progress(directory):

@@ -34,6 +34,46 @@ app.whenReady().then(async()=>{
 
    const geometry=await run(`(()=>{const group=document.querySelector('.form-fields');const fields=Array.from(group.children);return {gap:fields[1].getBoundingClientRect().top-fields[0].getBoundingClientRect().bottom,inside:fields[1].closest('.form-fields')===group};})()`);
    assert.ok(geometry.inside&&Math.abs(geometry.gap-20)<1,'network inputs share the 20px field container');
+   const relayText=key=>`document.querySelector('.relay-overview')?.textContent.includes(${JSON.stringify(t(key))})`;
+   const currentId='a'.repeat(64),historicId='b'.repeat(64);
+   const current={id:currentId,generation:'c'.repeat(64)};
+   const lastConfirmed={id:historicId,generation:'d'.repeat(64),recordedAtMs:1794448800000};
+   await run(`window.managerFixture.relay(${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})})`);
+   await setInput('input[type=number]','18445');
+   const beforeRelay=await run('window.managerFixture.calls().length');
+   await run('window.managerFixture.state({busy:"snapshot"})');
+   await click(t('relay'));await until(relayText('relayWaiting'),'Relay defers during settings snapshot');
+   assert.equal(await run('document.querySelector(".relay-actions button").disabled'),true);
+   assert.equal(await run('window.managerFixture.calls().length'),beforeRelay);
+   await run('window.managerFixture.state({busy:null})');
+   await until(relayText('relayQuarantined'),'Relay host quarantine');
+   assert.ok(await run(`document.querySelector('.relay-overview dd').textContent===${JSON.stringify(t('states').stopped)}`),'Community has an independent state');
+   assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'host evidence does not prove delivery');
+   assert.ok(await run(relayText('relayCurrentOutcomeUnconfirmed')),'another operation does not confirm this outcome');
+   assert.ok(await run(`document.querySelector('.relay-overview').textContent.includes('${currentId}')`));
+   const relayTimes=await run(`Array.from(document.querySelectorAll('.relay-overview time'),el=>el.dateTime)`);
+   assert.equal(relayTimes.length,2,'last host read and recorded outcome have separate timestamps');
+   assert.equal(relayTimes[1],new Date(lastConfirmed.recordedAtMs).toISOString(),'history shows the time of the saved result');
+   await run(`window.managerFixture.relay(${JSON.stringify({hostState:'checkpoint',recovery:{available:true,current,lastConfirmed:{...current,recordedAtMs:lastConfirmed.recordedAtMs}}})})`);
+   await click(t('refresh'));await until(relayText('relayCurrentOutcomeRecorded'),'outcome matches the exact current operation');
+   await run(`window.managerFixture.relay(${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})})`);
+   await click(t('refresh'));await until(relayText('relayCurrentOutcomeUnconfirmed'),'historical outcome retained separately');
+   await run('window.managerFixture.failNext("disconnected")');await click(t('refresh'));
+   await until(relayText('relayRecordUnavailable'),'Relay transport failure');
+   assert.ok(await run(relayText('relayStaleRecord')),'transport failure retains historical outcome');
+   assert.equal(await run(`document.querySelector('.relay-overview').textContent.includes('${currentId}')`),false,'previous current operation stops being presented as current');
+   assert.ok(await run(`document.querySelector('.relay-overview').textContent.includes('${historicId}')`));
+   await run(`window.managerFixture.relay({hostState:'unavailable',recovery:{available:false,current:null,lastConfirmed:null}})`);
+   await click(t('refresh'));await until(relayText('relayRecordUnavailable'),'unavailable host read');
+   assert.ok(await run(relayText('relayStaleRecord')),'unavailable host read retains historical outcome');
+   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null}})`);
+   await click(t('refresh'));await until(relayText('relayCheckpointRecorded'),'successful host refresh');
+   assert.ok(await run(relayText('relayNoHistory')),'verified empty history replaces stale evidence');
+   assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'checkpoint does not prove delivery');
+   assert.deepEqual(await run(`window.managerFixture.calls().slice(${beforeRelay})`),Array.from({length:6},()=>({action:'relay-overview',payload:{}})),'Relay overview only reads its own payload-free endpoint');
+   await click(t('relayOpenDiagnostics'));await until(`document.querySelector('h1').textContent===${JSON.stringify(t('diagnostics'))}`,'open diagnostics from Relay');
+   await click(t('network'));assert.equal(await run(`document.querySelector('input[type=number]').value`),'18445','Relay refresh preserves unsaved settings');
+   await setInput('input[type=number]','18443');
    await click(t('security'));await delay(50);
    assert.equal(await run(`document.querySelectorAll('[role=switch],.monospace').length`),0,'mandatory E2EE has no toggle or manual key field');
    await capture(`release/qa/manager-${language}-${reduced?'reduced':'normal'}-security.png`);
@@ -110,6 +150,10 @@ app.whenReady().then(async()=>{
    await until('!!document.querySelector(".first-setup")','first-run wizard');
    await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:reduced?'reduce':'no-preference'}]});
    assert.deepEqual(await run('window.managerFixture.calls().filter(c=>c.action!=="snapshot")'),[],'first render does not install, start or discover releases');
+   await click(t('relay'));
+   await until(`document.querySelector('.relay-overview')?.textContent.includes(${JSON.stringify(t('relayServerMissing'))})`,'Relay explains uninstalled server before setup');
+   await click(t('overview'));
+   await until('!!document.querySelector(".first-setup")','first-run wizard restored');
    assert.equal(await run('document.querySelector(".first-setup .modal-actions button").disabled'),true,'local source requires a selected package');
    const geometry=await run('(()=>{const fields=Array.from(document.querySelector(".first-setup .form-fields").children);return fields.slice(1).map((el,i)=>el.getBoundingClientRect().top-fields[i].getBoundingClientRect().bottom)})()');
    assert.ok(geometry.every(gap=>Math.abs(gap-20)<1),'first-run shared field geometry');
@@ -132,7 +176,7 @@ app.whenReady().then(async()=>{
    assert.equal(request.source,'local');assert.equal(request.id,'a'.repeat(64));assert.equal(request.values.PAWTALK_PUBLIC_IP,'203.0.113.20');
    await click(t('network'));await setInput('.form-fields input','203.0.113.21');await click(t('save'));await until('!!document.querySelector("dialog[open]")','later network edit');await click(t('confirm'));await until('!!document.querySelector(".banner.success")','network edit saved');
   }
-  assert.deepEqual(errors,[]);console.log('PASS Manager React UI: RU/EN, motion, startup busy retry, stopped save/retry, access actions, field/button geometry, page-scoped checks, backups/logs during checks and explicit local package approval. Management transport is synthetic.');
+  assert.deepEqual(errors,[]);console.log('PASS Manager React UI: RU/EN, motion, startup busy retry, stopped save/retry, access actions, field/button geometry, page-scoped checks, backups/logs during checks, explicit local package approval, Relay overview and stale recovery results. Management transport is synthetic.');
   win.destroy();app.exit(0);
  }catch(error){console.error(error,errors);win.destroy();app.exit(1);}
 });

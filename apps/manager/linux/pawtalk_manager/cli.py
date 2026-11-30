@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from . import bundles, preflight, release
 from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file
-from .controller import Controller, read_relay_overview, read_relay_reset_progress
+from .controller import Controller, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
 from .runtime import run
 from .platforms import WINDOWS, TerminalMaintenance, WindowsConsole, admin, default_root, host, protect
 
@@ -70,7 +70,7 @@ MESSAGES = {
  'tui_relay_service_changing':('меняет состояние','changing state'),
  'tui_relay_service_unregistered':('не зарегистрирована','not registered'),
  'tui_relay_service_unavailable':('нет подтверждённых сведений','no confirmed status'),
- 'tui_relay_service_unsupported':('управление с этого хоста недоступно','host control unavailable on this platform'),
+ 'tui_relay_service_unsupported':('управление здесь недоступно','controls unavailable here'),
  'tui_relay_register':('Зарегистрировать службу Relay','Register Relay service'),
  'tui_relay_start':('Запустить службу Relay','Start Relay service'),
  'tui_relay_stop':('Остановить службу Relay','Stop Relay service'),
@@ -87,8 +87,10 @@ MESSAGES = {
                                'The service command completed. Delivery status is checked separately.'),
  'tui_relay_registration_finished':('Служба зарегистрирована. Для запуска выберите отдельное действие в обзоре.',
                                     'The service is registered. Use the separate start action in the overview.'),
- 'tui_relay_guide_unsupported':('Windows Manager показывает состояние Community. Локальное управление службой Relay доступно в Linux Manager.',
-                                'Windows Manager shows Community status. Local Relay service control is available in Linux Manager.'),
+ 'tui_relay_guide_unsupported':('Локальная проверка Relay недоступна на этой платформе.',
+                              'Local Relay inspection is unavailable on this platform.'),
+ 'tui_relay_guide_windows':('В этом терминале доступны запись хоста и журнал восстановления. Проверьте локальные сведения или передайте код диагностики оператору.',
+                          'This terminal can read the host record and recovery history. Check the local evidence or share the diagnostic code with the operator.'),
  'tui_relay_live':('Режим, приём и доставка Relay не подтверждены.','Relay mode, intake and delivery are unconfirmed.'),
  'tui_relay_guide':('Что делать','What to do'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
@@ -608,7 +610,9 @@ def tui_relay_host_state(execute):
 
 
 def tui_relay_supervisor_snapshot(execute):
-    if WINDOWS or sys.platform != 'linux':
+    if WINDOWS:
+        return tui_relay_host_state(execute), 'unsupported', False, False
+    if sys.platform != 'linux':
         return 'unavailable', 'unsupported', False, False
     code, output = execute('relay-authority', 'status')
     if code == 0:
@@ -708,7 +712,7 @@ def tui_relay_overview(execute, ui):
             community = text('tui_relay_community',lang).format(status=tui_status(lang,execute))
             actions = tui_relay_supervisor_actions(snapshot)
         items = [text('tui_refresh',lang), guide_label]
-        if service != 'unsupported':
+        if WINDOWS or service != 'unsupported':
             items.append(progress)
         base_items = len(items)
         items.extend(text(f'tui_relay_{action}',lang) for action in actions)
@@ -720,10 +724,13 @@ def tui_relay_overview(execute, ui):
         if refresh:
             continue
         if choice == 1:
-            if service == 'unsupported':
+            if service == 'unsupported' and not WINDOWS:
                 ui.show(guide_label,text('tui_relay_guide_unsupported',lang))
                 continue
-            guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
+            if service == 'unsupported':
+                guide = text('tui_relay_guide_windows',lang)
+            else:
+                guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
             while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
                 ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{live}')
@@ -1041,10 +1048,16 @@ def tui_main(args,lang,controller):
                 return 0,json.dumps(_relay_authority_status(controller))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 return 1,''
-        if command == ('tui-relay-overview',) and sys.platform == 'linux' and not WINDOWS:
-            return 0,json.dumps(read_relay_overview(controller.directory))
-        if command == ('tui-relay-reset-progress',) and sys.platform == 'linux' and not WINDOWS:
-            return 0,json.dumps(read_relay_reset_progress(controller.directory))
+        if command == ('tui-relay-overview',):
+            if WINDOWS:
+                return 0,json.dumps({'hostState': read_windows_relay_overview(controller.directory)['hostState']})
+            if sys.platform == 'linux':
+                return 0,json.dumps(read_relay_overview(controller.directory))
+        if command == ('tui-relay-reset-progress',):
+            if WINDOWS:
+                return 0,json.dumps(read_windows_relay_overview(controller.directory)['recovery'])
+            if sys.platform == 'linux':
+                return 0,json.dumps(read_relay_reset_progress(controller.directory))
         if command[0] == 'tui-language':
             options[3] = command[1]
             return 0,''
@@ -1324,7 +1337,7 @@ def arguments(argv):
     settings = sub.add_parser('settings')
     settings.add_argument('--apply',action='store_true')
     desktop = sub.add_parser('desktop')
-    desktop.add_argument('action',choices=['snapshot','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
+    desktop.add_argument('action',choices=['snapshot','relay-overview','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
     sub.add_parser('manager-install')
     config = sub.add_parser('configure')
     config.add_argument('values',nargs='+',help='PAWTALK_FIELD=value')
@@ -1471,6 +1484,10 @@ def publish_desktop_status(controller):
 
 
 def desktop_execute(controller,action,request):
+    if action == 'relay-overview':
+        if request:
+            raise ValueError('Invalid Relay overview request')
+        return read_windows_relay_overview(controller.directory)
     if action == 'snapshot':
         publish_desktop_status(controller)
         if WINDOWS and (not controller.state_file.exists() or (controller.directory/'setup.json').exists()):
@@ -1553,8 +1570,8 @@ def desktop_main(root,action):
         if not isinstance(request,dict): raise ValueError('Invalid request')
         protect(root)
         controller=Controller(root)
-        if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('snapshot','apply','setup-server','inspect-server-package','logs','diagnostics'): raise ValueError('No installed room')
-        if action in ('snapshot','logs','diagnostics'):
+        if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('snapshot','relay-overview','apply','setup-server','inspect-server-package','logs','diagnostics'): raise ValueError('No installed room')
+        if action in ('snapshot','relay-overview','logs','diagnostics'):
             # Atomic documents and read-only diagnostics do not need to wait for
             # a backup, service health probe or an installer holding the lock.
             value=desktop_execute(controller,action,request)

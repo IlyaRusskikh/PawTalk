@@ -5,6 +5,7 @@ let values={PAWTALK_PUBLIC_IP:'203.0.113.10',PAWTALK_PORT:'18443',PAWTALK_CHAT_M
 let setupRequired=new URL(location.href).searchParams.has('setup');if(setupRequired){view.state='not-configured';view.language=new URL(location.href).searchParams.get('lang')||'ru';values.PAWTALK_LANGUAGE=view.language;}
 const listeners=new Set(),calls=[];let failure='',hold=false,holdAction='apply',release,startupBusy=1;
 let serverUpdate={status:'idle'},backups=[{name:'backup-0123456789ab',created:1794448800}];
+let relayOverview=null;
 const emit=()=>listeners.forEach(fn=>fn({...view,operations:[...(view.busy?[view.busy]:[]),...(view.operations||[])]}));
 const snapshot=()=>({setupRequired,initialized:view.initialized,values:{...values},serverVersion:'0.10.1',managerVersion:'0.4.0',update:view.update,serverUpdate,backups:backups.map(value=>({...value}))});
 contextBridge.exposeInMainWorld('manager',{
@@ -19,6 +20,7 @@ contextBridge.exposeInMainWorld('manager',{
    if(hold&&action===holdAction){hold=false;await new Promise(resolve=>release=resolve);}
    if(failure){const code=failure;failure='';throw Error(code);}
    if(action==='snapshot'){if(startupBusy-->0)throw Error('busy');return snapshot();}
+   if(action==='relay-overview')return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
    if(action==='setup-server'){setupRequired=false;view.state='running';values={...values,...payload.values};return snapshot();}
    if(action==='apply'){values={...values,...payload.values};return snapshot();}
    if(action==='start'||action==='stop'){view.state=action==='start'?'running':'stopped';return true;}
@@ -40,6 +42,7 @@ contextBridge.exposeInMainWorld('manager',{
 contextBridge.exposeInMainWorld('managerFixture',{
  calls:()=>calls,
  state:value=>{view={...view,...value};emit();},
+ relay:value=>{relayOverview=value;},
  failNext:code=>failure=code,
  holdNext:(action='apply')=>{hold=true;holdAction=action;},
  release:()=>release?.(),
