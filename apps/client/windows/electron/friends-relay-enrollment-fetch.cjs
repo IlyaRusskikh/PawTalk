@@ -45,9 +45,11 @@ async function fetchCheckedFriendsRelayEnrollment(address, options, { requireCur
     await withSend(() => {
       if (!open || pending || signal?.aborted || requireCurrent() !== true) return;
       pending = new Promise((resolve, reject) => {
+        const rejectClosed = () => reject(unavailable());
         const request = https.request(url, { method, agent, signal, headers: {
           ...headers, ...(body !== undefined && { 'Content-Length': Buffer.byteLength(body) }),
         } }, response => {
+          request.removeListener('close', rejectClosed);
           if (response.statusCode < 200 || (response.statusCode >= 300 && response.statusCode < 400)) {
             response.destroy();
             reject(unavailable());
@@ -59,6 +61,11 @@ async function fetchCheckedFriendsRelayEnrollment(address, options, { requireCur
           resolve({ status, ok: status < 300, headers: responseHeaders, body: Readable.toWeb(response) });
         });
         request.once('error', reject);
+        request.once('close', rejectClosed);
+        request.once('upgrade', (_response, upgradedSocket) => {
+          upgradedSocket.destroy();
+          rejectClosed();
+        });
         request.end(body);
       });
       pending.catch(() => {});

@@ -60,8 +60,8 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
       authorized(event);
       if (applying || turn !== revision || !snapshot) return unavailable();
       const token = randomBytes(16).toString('hex');
-      const { routeLease: _routeLease, ...details } = snapshot;
-      pending = { token, peerProfileId, snapshot: details, foreground, document };
+      const { routeLease, ...details } = snapshot;
+      pending = { token, peerProfileId, snapshot: details, foreground, document, policySignal: routeLease.policySignal };
       return { status: 'ready', token, route: snapshot.selection.route };
     } catch {
       authorized(event);
@@ -72,7 +72,7 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
   ipcMain.handle('friends-relay-enrollment-apply', async (event, token, ...extra) => {
     authorized(event);
     if (applying || extra.length || typeof token !== 'string' || !pending || pending.token !== token) return unavailable();
-    const { peerProfileId, snapshot, foreground, document } = pending;
+    const { peerProfileId, snapshot, foreground, document, policySignal } = pending;
     pending = undefined;
     applying = true;
     try {
@@ -83,7 +83,7 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
       const rechecked = await withSelectionAccess(scope => inspect(scope, peerProfileId));
       foreground();
       confirmDocument();
-      if (!sameSnapshot(snapshot, rechecked)) return unavailable();
+      if (policySignal.aborted || !sameSnapshot(snapshot, rechecked)) return unavailable();
       const approved = await confirmEnrollment({ profileId, serverId, route });
       authorized(event);
       document();
@@ -91,10 +91,10 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
       if (approved !== true) return { status: 'cancelled' };
       const result = await withSelectionAccess(async scope => {
         const current = await inspect(scope, peerProfileId);
-        if (!sameSnapshot(snapshot, current)) return unavailable();
+        if (policySignal.aborted || !sameSnapshot(snapshot, current)) return unavailable();
         const requireCurrent = () => {
           try { document(); confirmDocument(); } catch { return false; }
-          return scope.requireCurrent() && current.routeLease.policyCurrent();
+          return !policySignal.aborted && scope.requireCurrent() && current.routeLease.policyCurrent();
         };
         const withCurrentRoute = work => current.routeLease.withCurrent(snapshot => requireCurrent() ? work(snapshot) : null);
         const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({
@@ -102,7 +102,7 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
         }, () => requireCurrent() ? work() : null);
         const withSend = work => withCurrentRoute(() => withCurrentCommunity(work));
         const { storage } = scope;
-        const signal = scope.signal ? AbortSignal.any([scope.signal, current.routeLease.policySignal]) : current.routeLease.policySignal;
+        const signal = AbortSignal.any([policySignal, current.routeLease.policySignal, ...(scope.signal ? [scope.signal] : [])]);
         if (!requireCurrent()) return unavailable();
         const connection = await membership.openFriendsRelayCommunity({ route, serverId, requireCurrent, withSend, signal, clock });
         if (!connection || connection.cutoverDigest !== snapshot.cutoverDigest ||

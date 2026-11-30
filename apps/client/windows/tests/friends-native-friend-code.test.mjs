@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import nativeCode from '../electron/friends-native-friend-code.cjs';
 import relayAdmissions from '../electron/friends-relay-admissions.cjs';
+import relayPolicy from '../electron/friends-relay-policy.cjs';
 
 const { changeCurrentFriendsCode } = nativeCode;
 const { FriendsRelayAdmissions } = relayAdmissions;
@@ -33,7 +34,8 @@ async function fixture(t) {
   const openTLS = t.mock.fn(async () => { assert.fail('invalid local authority must not dial Relay'); });
   const input = { identity, devices, admissions, rosters: { readStoredProof, readCurrentDevice }, profileId,
     route, codeId, operation: 'issue', clock, requireCurrent, openTLS };
-  return { input, readStoredProof, openTLS, result, setTime(value) { now = value; } };
+  return { input, readStoredProof, openTLS, result, setTime(value) { now = value; },
+    setDenied: denied => relayPolicy.changeFriendsRelayDenylist({ storage, profileId, relayId: route.relayId, denied, requireCurrent }) };
 }
 
 test('code issue and revoke require a current saved admission for the exact route', async t => {
@@ -71,5 +73,24 @@ test('an expired grant, stale roster, or regressing clock cannot open the mailbo
       return { deviceKey: 'fixture-device', rosterHead: id('2'), expiresAtMs: 100_001 };
     },
   } }), unavailable);
+  assert.equal(f.openTLS.mock.callCount(), 0);
+});
+
+test('blocking a Relay cancels Friends code work that is waiting for its roster', async t => {
+  const f = await fixture(t);
+  const rosterRead = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const issue = changeCurrentFriendsCode({ ...f.input, rosters: {
+    ...f.input.rosters,
+    async readCurrentDevice() {
+      rosterRead.resolve();
+      await resume.promise;
+      return { deviceKey: 'fixture-device', rosterHead: id('2'), expiresAtMs: 100_999 };
+    },
+  } });
+  await rosterRead.promise;
+  try { assert.equal(await f.setDenied(true), 'updated'); }
+  finally { resume.resolve(); }
+  assert.deepEqual(await issue, unavailable);
   assert.equal(f.openTLS.mock.callCount(), 0);
 });

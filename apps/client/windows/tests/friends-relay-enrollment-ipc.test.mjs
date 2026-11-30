@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import register from '../electron/friends-relay-enrollment-ipc.cjs';
+import relayPolicy from '../electron/friends-relay-policy.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
@@ -128,6 +129,8 @@ async function setup(t, initial = true) {
     confirmWith(value) { approve = value; },
     blur() { focus++; }, navigate() { document++; }, changeRoster() { rosterHead = id('7'); },
     revoke: () => choices.revoke({ ...scope, expectedRevision: 1 }),
+    setDenied: denied => relayPolicy.changeFriendsRelayDenylist({ storage, profileId, relayId: route.relayId,
+      denied, requireCurrent: scope.requireCurrent }),
     failPublication() { mayPublish = false; }, revokeDuringPolicy() { changeDuringPolicy = true; },
     leaveDuringEnrollment() { changeDuringEnrollment = true; },
     linkedDevice({ reuse = false, read = true, wrongHead = false } = {}) {
@@ -178,6 +181,16 @@ test('unselected routes, stale previews, revocation and closed documents cannot 
   left.leaveDuringEnrollment();
   assert.deepEqual(await left.apply((await left.preview()).token), { status: 'unavailable' });
   assert.deepEqual(left.operation, ['confirm', 'session', 'policy', 'unavailable']);
+});
+
+test('changing Relay policy retires the enrollment preview even if the route becomes usable again', async t => {
+  const f = await setup(t);
+  const preview = await f.preview();
+  assert.equal(await f.setDenied(true), 'updated');
+  assert.equal(await f.setDenied(false), 'updated');
+  assert.deepEqual(await f.apply(preview.token), { status: 'unavailable' });
+  assert.deepEqual(f.operation, []);
+  assert.deepEqual(await f.apply((await f.preview()).token), { status: 'admitted' });
 });
 
 test('a saved grant with failed roster publication remains visibly pending', async t => {

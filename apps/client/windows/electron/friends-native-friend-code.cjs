@@ -20,10 +20,11 @@ async function changeCurrentFriendsCode({ identity, devices, rosters, admissions
   if (![relayId, generationId, fingerprint].every(hexId)) return unavailable;
 
   let mailbox;
+  let relaySignal = signal;
   let handedOff = false;
   let lastTime = 0;
   function currentTime() {
-    if (signal?.aborted || requireCurrent() !== true) return null;
+    if (relaySignal?.aborted || requireCurrent() !== true) return null;
     const time = clock();
     if (!Number.isSafeInteger(time) || time <= 0 || time < lastTime) return null;
     lastTime = time;
@@ -41,8 +42,10 @@ async function changeCurrentFriendsCode({ identity, devices, rosters, admissions
     const grant = Object.freeze({ origin, relayId, generationId, fingerprint, grantId: admissionRecord.result.grantId,
       profileId, deviceId: local.deviceId });
     const admission = await admissions.acquire({ scope: grant, requireCurrent: () => currentTime() !== null, signal });
+    if (!admission) return unavailable;
+    if (admission.policySignal) relaySignal = signal ? AbortSignal.any([signal, admission.policySignal]) : admission.policySignal;
     const at = currentTime();
-    if (!admission || at === null) return unavailable;
+    if (at === null) return unavailable;
     const device = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: local.deviceId };
     const proof = await rosters.readStoredProof({ ...device, nowMs: at });
     if (!proof) return unavailable;
@@ -66,7 +69,7 @@ async function changeCurrentFriendsCode({ identity, devices, rosters, admissions
       });
     }
 
-    mailbox = await openRelayMailbox({ origin, signal, ...(openTLS && { openTLS }),
+    mailbox = await openRelayMailbox({ origin, signal: relaySignal, ...(openTLS && { openTLS }),
       expected: { profileId, deviceId: local.deviceId, rosterHead: signed.rosterHead,
         relayId, generationId, fingerprint, scopes: requestReceiveScope },
       async signChallenge(challenge) {
@@ -80,7 +83,7 @@ async function changeCurrentFriendsCode({ identity, devices, rosters, admissions
     if (authenticated?.origin !== origin || authenticated?.relayId !== relayId ||
         authenticated?.generationId !== generationId || authenticated?.tlsFingerprint !== fingerprint) return unavailable;
 
-    const send = { signal, withSend: start => withCurrent(() => {
+    const send = { signal: relaySignal, withSend: start => withCurrent(() => {
       if (handedOff) throw new Error('Friends code operation already started');
       start();
       handedOff = true;
