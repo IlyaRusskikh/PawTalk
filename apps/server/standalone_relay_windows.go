@@ -52,6 +52,11 @@ func prepareStandaloneWindowsRelay(ctx context.Context, store *membershipStore, 
 
 func prepareStandaloneWindowsRelayBootstrap(ctx context.Context, store *membershipStore, owner *windows.SID,
 	binding relayHostBinding, genesis string, policy standaloneRelayPolicy, bootstrap *relayWindowsBootstrap) (*relayMailboxHTTPHandler, func(), error) {
+	// The existing bootstrap handle authorizes attachments only. It cannot
+	// authorize opening JetStream by a path derived from that handle.
+	if policy.embeddedBroker || policy.openEmbeddedPayload != nil {
+		return nil, nil, errRelayHostObservationDenied
+	}
 	var payload *windowsRelayAttachmentLease
 	if bootstrap.payload != 0 {
 		if policy.attachments == nil || policy.attachments.files != nil || !windowsRelayPayloadMatchesScope(bootstrap.payload, binding) {

@@ -183,24 +183,32 @@ func provisionResetTestMailboxBudget(ctx context.Context, tx *sql.Tx, scope rela
 	return budget, relaypolicy.ProvisionDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
 }
 
-func seedResetTestMailboxBrokerSlot(t *testing.T, fixture relayResetTestFixture, scope relaypolicy.FriendCodeScope) {
-	t.Helper()
-	ctx := t.Context()
-	tx := fixture.tx(t)
-	defer tx.Rollback()
+func writeResetTestMailboxBrokerSlot(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope) error {
 	if _, err := provisionResetTestMailboxBudget(ctx, tx, scope); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	// A retained broker slot can outlive its mailbox envelope.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_device_mailbox_broker_slots
+	_, err := tx.ExecContext(ctx, `INSERT INTO relay_device_mailbox_broker_slots
 		(relay_id, generation_id, sender_id, sender_device_id, envelope_id, charged_bytes)
 		VALUES (?, ?, ?, ?, ?, 40)`, scope.RelayID, scope.GenerationID,
-		strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)); err != nil {
+		strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64))
+	return err
+}
+
+func seedResetTestMailboxBrokerSlot(t *testing.T, fixture relayResetTestFixture, predecessor relayHostAuthorityHead) relayHostAuthorityHead {
+	t.Helper()
+	ctx := t.Context()
+	mutation := func(ctx context.Context, tx *sql.Tx) error {
+		return writeResetTestMailboxBrokerSlot(ctx, tx, fixture.previous.scope)
+	}
+	head, err := fixture.previous.plan(ctx, predecessor, strings.Repeat("d", 64), mutation)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := fixture.previous.commitPrepared(ctx, predecessor, head, mutation); err != nil {
 		t.Fatal(err)
 	}
+	return head
 }
 
 func expectRelayResetMailboxBrokerRows(t *testing.T, fixture relayResetTestFixture, budgets, slots int) {
@@ -368,7 +376,7 @@ func TestRelayResetPreflightsUnexpectedDeleteActions(t *testing.T) {
 func TestRelayResetRollsBackAllDeletesIfNextGenesisCannotCommit(t *testing.T) {
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
-	seedResetTestMailboxBrokerSlot(t, fixture, fixture.previous.scope)
+	old = seedResetTestMailboxBrokerSlot(t, fixture, old)
 	ctx := t.Context()
 	// A synthetic deferred reference fails only when the entire reset commits.
 	if _, err := fixture.store.db.ExecContext(ctx, `CREATE TABLE relay_reset_test_guard (
@@ -496,10 +504,17 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 func TestRelayResetRejectsForeignMailboxBrokerScope(t *testing.T) {
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
-	seedResetTestMailboxBrokerSlot(t, fixture, fixture.previous.scope)
+	old = seedResetTestMailboxBrokerSlot(t, fixture, old)
 	foreign := fixture.previous.scope
 	foreign.GenerationID = strings.Repeat("3", 64)
-	seedResetTestMailboxBrokerSlot(t, fixture, foreign)
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	if err := writeResetTestMailboxBrokerSlot(t.Context(), tx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := fixture.successor.resetGeneration(t.Context(), fixture.previous.scope, fixture.approved); !errors.Is(err, errRelayServerAuthorityMismatch) {
 		t.Fatalf("reset with foreign mailbox broker metadata = %v", err)

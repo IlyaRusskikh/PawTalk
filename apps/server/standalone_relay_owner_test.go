@@ -97,6 +97,107 @@ func TestStandaloneRelayOwnerRejectsInvalidConsentPolicyBeforeStartup(t *testing
 	}
 }
 
+func TestStandaloneRelayEmbeddedBrokerPinsBudgetBeforeOpeningMailbox(t *testing.T) {
+	ctx := t.Context()
+	fixture := newRelayRosterTestFixture(t)
+	binding := testRelayStartupBinding(fixture)
+	initial := testRelayAuthorityDigest(t, fixture, startupRelayAuthority(fixture.store, binding), nil)
+	_, _, secret, _ := relayHostObservationFixture()
+	head := relayHostAuthorityHead{Revision: 1, Operation: strings.Repeat("a", 64), Digest: initial}
+	if _, err := fixture.store.db.ExecContext(ctx, `INSERT INTO relay_server_authority (id,relay_id,generation_id,revision,operation,digest)
+		VALUES (1,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID, head.Revision, head.Operation, head.Digest); err != nil {
+		t.Fatal(err)
+	}
+	_, budget := testEmbeddedRelayBrokerConfig(t, "b")
+	budget.StreamID = "" // bound to the actual Manager-verified scope at startup
+	policy := standaloneConsentFixturePolicy()
+	policy.broker = nil
+	policy.friendRequest = nil
+	policy.directConsent = nil
+	policy.authorize = func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
+		return relaySessionAuthority{}, errRelaySessionDenied
+	}
+	policy.directRoute = authorizeStoredRelayDirectRoute
+	policy.embeddedBroker = true
+	policy.queue.DeviceBrokerBudget = &budget
+	directory := t.TempDir()
+	openCount, closeCount := 0, 0
+	var broker *embeddedRelayBroker
+	policy.openEmbeddedPayload = func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+		if scope != fixture.scope {
+			t.Fatal("payload opened for a foreign scope")
+		}
+		openCount++
+		return standaloneRelayEmbeddedPayload{brokerDir: directory, close: func() {
+			if broker != nil && broker.server != nil {
+				t.Error("payload lease released before broker shutdown")
+			}
+			closeCount++
+		}}, nil
+	}
+	host := &standaloneConsentFixtureHost{t: t, secret: secret}
+	start := func(policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
+		return prepareStandaloneRelay(ctx, fixture.store, binding, "", secret, host, policy)
+	}
+	requireDenied := func(policy standaloneRelayPolicy, wantOpens int) {
+		t.Helper()
+		handler, stop, err := start(policy)
+		if stop != nil {
+			stop()
+		}
+		if err == nil || handler != nil || openCount != wantOpens || closeCount != wantOpens {
+			t.Fatalf("unsafe or leaked startup: handler=%t err=%v opens=%d closes=%d", handler != nil, err, openCount, closeCount)
+		}
+	}
+	requireDenied(policy, 0)
+	host.confirmed = head
+	unsupported := policy
+	unsupported.friendRequest = standaloneConsentFixturePolicy().friendRequest
+	requireDenied(unsupported, 0)
+	unsupported = policy
+	unsupported.checkpoint = &relayCheckpointWirePolicy{}
+	requireDenied(unsupported, 0)
+
+	handler, stop, err := start(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker = handler.mailbox.broker.(*embeddedRelayBroker)
+	if host.confirmed.Revision != head.Revision+1 || host.confirmed.Digest == head.Digest ||
+		!embeddedRelayBrokerLocal(broker.server) || budget.StreamID != "" {
+		t.Error("startup did not pin the exact private policy in host authority")
+	}
+	key := relayJetStreamTestKey("standalone embedded owner persistence")
+	ciphertext := []byte("test ciphertext")
+	if err := broker.PutIfAbsent(ctx, key, ciphertext, time.Now().Add(time.Minute).Truncate(time.Millisecond)); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	stop()
+
+	handler, stop, err = start(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker = handler.mailbox.broker.(*embeddedRelayBroker)
+	persisted, lookupErr := broker.Lookup(ctx, key)
+	stop()
+	if lookupErr != nil || persisted == nil || host.confirmed.Revision != head.Revision+1 {
+		t.Fatalf("reopen lost exact stream or changed authority: %v", lookupErr)
+	}
+	changedBudget := budget
+	changedBudget.MaxRecords++
+	changed := policy
+	changed.queue.DeviceBrokerBudget = &changedBudget
+	requireDenied(changed, 2)
+	directory = t.TempDir()
+	requireDenied(policy, 3) // pinned policy cannot recreate a missing stream
+	if _, err := fixture.store.db.ExecContext(ctx, "DELETE FROM relay_device_mailbox_broker_budget"); err != nil {
+		t.Fatal(err)
+	}
+	requireDenied(policy, 3) // a SQLite-only rollback must fail before touching payload
+}
+
 func TestStandaloneRelayQualifiedOwnerUsesAndReleasesConfiguredWriter(t *testing.T) {
 	ctx := t.Context()
 	store := testMembershipStore(t)

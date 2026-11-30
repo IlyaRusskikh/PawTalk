@@ -33,39 +33,49 @@ func (budget DeviceMailboxBrokerBudget) valid(scope FriendCodeScope) bool {
 		budget.MarkerBytes > 0 && budget.MarkerBytes <= budget.MaxBytes
 }
 
+// InspectDeviceMailboxBrokerBudget reports whether the exact policy is pinned.
+// A generation with an unbudgeted mailbox cannot be provisioned as new.
+func InspectDeviceMailboxBrokerBudget(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, budget DeviceMailboxBrokerBudget) (bool, error) {
+	if tx == nil || !budget.valid(scope) {
+		return false, ErrDeviceEnvelopeUnavailable
+	}
+	pinned, found, err := loadDeviceMailboxBrokerBudget(ctx, tx, scope)
+	if err != nil {
+		return false, err
+	}
+	if found {
+		if pinned != budget {
+			return false, ErrDeviceMailboxJournal
+		}
+		return true, verifyDeviceMailboxBrokerReservations(ctx, tx, scope, pinned)
+	}
+	var occupied bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM main.relay_device_mailbox WHERE relay_id = ? AND generation_id = ?)
+		    OR EXISTS (SELECT 1 FROM main.relay_device_mailbox_broker_slots WHERE relay_id = ? AND generation_id = ?)
+		    OR EXISTS (SELECT 1 FROM main.relay_device_mailbox_released WHERE relay_id = ? AND generation_id = ?)`,
+		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID).Scan(&occupied)
+	if err == nil && occupied {
+		err = ErrDeviceMailboxJournal
+	}
+	return false, err
+}
+
 // ProvisionDeviceMailboxBrokerBudget pins a stream policy before submissions.
 // The caller owns an immediate transaction and must authorize this exact
 // generation. It must verify an empty, newly authorized stream before first
 // provisioning and verify the pinned stream and policy on subsequent startup.
 func ProvisionDeviceMailboxBrokerBudget(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, budget DeviceMailboxBrokerBudget) error {
-	if tx == nil || !budget.valid(scope) {
-		return ErrDeviceEnvelopeUnavailable
-	}
-	pinned, found, err := loadDeviceMailboxBrokerBudget(ctx, tx, scope)
-	if err != nil {
+	pinned, err := InspectDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+	if err != nil || pinned {
 		return err
 	}
-	if found {
-		if pinned != budget {
-			return ErrDeviceMailboxJournal
-		}
-		return verifyDeviceMailboxBrokerReservations(ctx, tx, scope, pinned)
-	}
-	result, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO main.relay_device_mailbox_broker_budget
 		    (relay_id, generation_id, stream_id, max_records, max_bytes, payload_overhead_bytes, marker_bytes)
-		SELECT ?, ?, ?, ?, ?, ?, ?
-		 WHERE NOT EXISTS (SELECT 1 FROM main.relay_device_mailbox WHERE relay_id = ? AND generation_id = ?)
-		   AND NOT EXISTS (SELECT 1 FROM main.relay_device_mailbox_broker_slots WHERE relay_id = ? AND generation_id = ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		scope.RelayID, scope.GenerationID, budget.StreamID, budget.MaxRecords, budget.MaxBytes,
-		budget.PayloadOverheadBytes, budget.MarkerBytes, scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err == nil && count != 1 {
-		return ErrDeviceMailboxJournal
-	}
+		budget.PayloadOverheadBytes, budget.MarkerBytes)
 	return err
 }
 

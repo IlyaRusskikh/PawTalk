@@ -23,6 +23,47 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
+func TestLinuxStandaloneEmbeddedBrokerUsesExclusivePinnedPayload(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	scope, budget := testEmbeddedRelayBrokerConfig(t, "b")
+	open := func(allowCreate bool) (*embeddedRelayBroker, func()) {
+		t.Helper()
+		payload, err := openLinuxStandaloneRelayPayload(dir, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broker, err := openEmbeddedRelayBroker(ctx, payload.brokerDir, scope, budget, 512, allowCreate)
+		if err != nil {
+			payload.close()
+			t.Fatal(err)
+		}
+		return broker, func() {
+			broker.Close()
+			payload.close()
+		}
+	}
+	broker, stop := open(true)
+	if concurrent, err := openLinuxStandaloneRelayPayload(dir, scope); !errors.Is(err, errRelayPayloadBusy) {
+		if concurrent.close != nil {
+			concurrent.close()
+		}
+		stop()
+		t.Fatalf("second launcher was not fenced from the active generation: %v", err)
+	}
+	key := relayJetStreamTestKey("descriptor-pinned local payload")
+	err := broker.PutIfAbsent(ctx, key, []byte("test ciphertext"), time.Now().Add(time.Minute).Truncate(time.Millisecond))
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker, stop = open(false)
+	defer stop()
+	if row, err := broker.Lookup(ctx, key); err != nil || row == nil {
+		t.Fatalf("reopened lease lost committed ciphertext: %v", err)
+	}
+}
+
 // Run only in the explicit two-container fixture with the real Manager in
 // the ancestor namespace. Neither the fixture admission nor any fixture
 // setting is compiled into the production Server executable.

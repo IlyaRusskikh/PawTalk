@@ -39,24 +39,38 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		return nil, nil, err
 	}
 	defer clear(secret[:])
-	if policy.attachments != nil {
+	if policy.openEmbeddedPayload != nil {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	openPayload := func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+		return openLinuxStandaloneRelayPayload(roomDir, scope)
+	}
+	if policy.embeddedBroker {
+		policy.openEmbeddedPayload = openPayload
+	} else if policy.attachments != nil {
 		if policy.attachments.files != nil || policy.attachments.openFiles != nil {
 			return nil, nil, errRelayHostObservationDenied
 		}
 		policy.attachments = &standaloneRelayAttachmentPolicy{
 			limits: policy.attachments.limits,
 			openFiles: func(scope relaypolicy.FriendCodeScope) (relayAttachmentStore, func(), error) {
-				lease, err := acquireRelayPayloadLease(roomDir)
-				if err != nil {
-					return nil, nil, err
-				}
-				if _, err := lease.openGeneration(scope); err != nil {
-					_ = lease.close()
-					return nil, nil, err
-				}
-				return lease, func() { _ = lease.close() }, nil
+				payload, err := openPayload(scope)
+				return payload.files, payload.close, err
 			},
 		}
 	}
 	return prepareStandaloneRelay(ctx, store, binding, genesis, secret, transport, policy)
+}
+
+func openLinuxStandaloneRelayPayload(roomDir string, scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+	lease, err := acquireRelayPayloadLease(roomDir)
+	if err != nil {
+		return standaloneRelayEmbeddedPayload{}, err
+	}
+	dirs, err := lease.openGeneration(scope)
+	if err != nil {
+		_ = lease.close()
+		return standaloneRelayEmbeddedPayload{}, err
+	}
+	return standaloneRelayEmbeddedPayload{brokerDir: dirs.broker, files: lease, close: func() { _ = lease.close() }}, nil
 }

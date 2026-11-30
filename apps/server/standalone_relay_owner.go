@@ -11,20 +11,22 @@ import (
 // The verified launcher supplies the qualified policies and broker. Proving
 // the current host authority does not grant mailbox use.
 type standaloneRelayPolicy struct {
-	sessions          relaySessionLimits
-	authorize         authorizeRelaySession
-	directRoute       authorizeRelayDirectRoute
-	broker            relayDeviceBroker
-	queue             relaypolicy.FriendRequestQueueLimits
-	maxTTL            time.Duration
-	maxInFlight       int
-	friendRequest     *relayFriendRequestPolicy
-	signalPreKeys     *relaySignalPreKeyPolicy
-	attachments       *standaloneRelayAttachmentPolicy
-	checkpoint        *relayCheckpointWirePolicy
-	directConsent     *standaloneRelayDirectConsentPolicy
-	rosterPublication *relayRosterPublicationPolicy
-	enrollment        *relayEnrollmentHTTPPolicy
+	sessions            relaySessionLimits
+	authorize           authorizeRelaySession
+	directRoute         authorizeRelayDirectRoute
+	broker              relayDeviceBroker
+	embeddedBroker      bool // explicitly selected by a qualified launch owner
+	openEmbeddedPayload func(relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error)
+	queue               relaypolicy.FriendRequestQueueLimits
+	maxTTL              time.Duration
+	maxInFlight         int
+	friendRequest       *relayFriendRequestPolicy
+	signalPreKeys       *relaySignalPreKeyPolicy
+	attachments         *standaloneRelayAttachmentPolicy
+	checkpoint          *relayCheckpointWirePolicy
+	directConsent       *standaloneRelayDirectConsentPolicy
+	rosterPublication   *relayRosterPublicationPolicy
+	enrollment          *relayEnrollmentHTTPPolicy
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -78,6 +80,12 @@ type standaloneRelayAttachmentPolicy struct {
 	limits    relaypolicy.AttachmentLimits
 }
 
+type standaloneRelayEmbeddedPayload struct {
+	brokerDir string
+	files     relayAttachmentStore
+	close     func()
+}
+
 type standaloneRelayHostTransport interface {
 	observe(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error)
 	genesis(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error)
@@ -119,8 +127,21 @@ func prepareStandaloneRelayForOwner(ctx context.Context, store *membershipStore,
 
 func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
 	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
-	if policy.broker == nil || transport == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
+	if transport == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	if policy.embeddedBroker {
+		// First-contact publishes use separate ledgers that do not reserve
+		// embedded stream capacity. Terminal backup also has its own contract.
+		if policy.broker != nil || policy.openEmbeddedPayload == nil || policy.queue.DeviceBrokerBudget == nil ||
+			policy.friendRequest != nil || policy.directConsent != nil || policy.checkpoint != nil ||
+			(policy.attachments != nil && (policy.attachments.files != nil || policy.attachments.openFiles != nil)) {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		budget := *policy.queue.DeviceBrokerBudget
+		policy.queue.DeviceBrokerBudget = &budget
+	} else if policy.broker == nil || policy.openEmbeddedPayload != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
 	if policy.rosterPublication != nil && !policy.rosterPublication.valid(relayStartupMaxAuthorityRows) {
@@ -144,6 +165,19 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if err != nil {
 		return nil, nil, err
 	}
+	var closePayload func()
+	stop := func() {
+		sessions.stop()
+		if closePayload != nil {
+			closePayload()
+		}
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			stop()
+		}
+	}()
 	gate := &relayAuthorityGate{
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition,
@@ -155,53 +189,55 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if consent != nil && consent.sibling != nil &&
 		(!mailbox.siblingConsentHTTPEnabled() || !mailbox.consentSignalIdentityHTTPEnabled() ||
 			!mailbox.consentPreKeyHTTPEnabled() || !mailbox.consentReceiptHTTPEnabled()) {
-		sessions.stop()
 		return nil, nil, errRelayHostObservationDenied
 	}
 	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
 		time.Now, transport.observe, transport.genesis); err != nil {
-		sessions.stop()
 		return nil, nil, err
 	}
 	if consent != nil && consent.sibling != nil {
 		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {
-			sessions.stop()
 			return nil, nil, err
 		}
 	}
 	if consent != nil && consent.readReceiptCapability {
 		if err := gate.withCurrent(ctx, requireRelayReadReceiptCapabilitySchema); err != nil {
-			sessions.stop()
 			return nil, nil, err
 		}
 	}
 	if policy.rosterPublication != nil {
 		mailbox.rosterPublisher = &relayRosterPublisher{gate: gate, policy: *policy.rosterPublication}
 	}
-	stop := sessions.stop
+	var embeddedFiles relayAttachmentStore
+	if policy.embeddedBroker {
+		broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
+		if err != nil {
+			return nil, nil, err
+		}
+		mailbox.broker = broker
+		embeddedFiles = payload.files
+		closePayload = func() {
+			broker.Close()
+			payload.close()
+		}
+	}
 	if policy.attachments != nil {
 		files := policy.attachments.files
-		if open := policy.attachments.openFiles; open != nil {
-			var closeFiles func()
-			files, closeFiles, err = open(gate.authority.scope)
+		if policy.embeddedBroker {
+			files = embeddedFiles
+		} else if open := policy.attachments.openFiles; open != nil {
+			files, closePayload, err = open(gate.authority.scope)
 			if err != nil {
-				stop()
 				return nil, nil, err
-			}
-			stop = func() {
-				sessions.stop()
-				closeFiles()
 			}
 		}
 		mailbox.attachments, err = newRelayAttachmentMailbox(gate, files, directRoute, policy.attachments.limits)
 		if err != nil {
-			stop()
 			return nil, nil, err
 		}
 	}
 	stopCheckpoint, err := startStandaloneRelayCheckpoint(ctx, mailbox, policy.checkpoint)
 	if err != nil {
-		stop()
 		return nil, nil, err
 	}
 	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
@@ -210,11 +246,69 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		enrollment := *policy.enrollment
 		handler.enrollment = &enrollment
 	}
+	ready = true
 	return handler, func() {
 		stopCheckpoint()
 		stopMaintenance()
 		stop()
 	}, nil
+}
+
+func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGate,
+	policy standaloneRelayPolicy) (*embeddedRelayBroker, standaloneRelayEmbeddedPayload, error) {
+	var empty standaloneRelayEmbeddedPayload
+	scope, budget := gate.authority.scope, *policy.queue.DeviceBrokerBudget
+	if budget.StreamID == "" {
+		name, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
+		if err != nil {
+			return nil, empty, err
+		}
+		budget.StreamID = name
+		*policy.queue.DeviceBrokerBudget = budget
+	}
+	var pinned bool
+	inspect := func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		pinned, err = relaypolicy.InspectDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+		return err
+	}
+	if err := gate.withCurrent(ctx, inspect); err != nil {
+		return nil, empty, err
+	}
+	payload, err := policy.openEmbeddedPayload(scope)
+	if err != nil || payload.close == nil {
+		if payload.close != nil {
+			payload.close()
+		}
+		if err == nil {
+			err = errRelayHostObservationDenied
+		}
+		return nil, empty, err
+	}
+	broker, err := openEmbeddedRelayBroker(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, !pinned)
+	if err != nil {
+		payload.close()
+		return nil, empty, err
+	}
+	if pinned {
+		err = gate.withCurrent(ctx, inspect)
+		if err == nil && !pinned {
+			err = errRelayHostObservationDenied
+		}
+	} else {
+		var operation string
+		if operation, err = randomHex(32); err == nil {
+			_, err = gate.change(ctx, operation, func(ctx context.Context, tx *sql.Tx) error {
+				return relaypolicy.ProvisionDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+			})
+		}
+	}
+	if err != nil {
+		broker.Close()
+		payload.close()
+		return nil, empty, err
+	}
+	return broker, payload, nil
 }
 
 func requireStandaloneSiblingBootstrapSchema(ctx context.Context, tx *sql.Tx) error {

@@ -303,6 +303,20 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	// The durable budget pin determines whether startup may create a stream.
+	// Anchor it so that rolling back SQLite cannot re-enable first provisioning.
+	present, err = relayStrictRouteTablePresent(ctx, tx, relayDeviceMailboxBudgetTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"device-mailbox-broker-budget", `
+			SELECT json_array(stream_id,max_records,max_bytes,payload_overhead_bytes,marker_bytes)
+			FROM main.relay_device_mailbox_broker_budget WHERE relay_id=? AND generation_id=?`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

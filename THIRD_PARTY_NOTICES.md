@@ -45,6 +45,7 @@ No endorsement or affiliation with Krisp or Discord is implied.
 - `@silentbot1/nat-api` 0.4.9: Brad Marsden and contributors, MIT. See `licenses/nat-api.MIT.txt`. Used for temporary UPnP and NAT-PMP mappings.
 - Go runtime and standard library: The Go Authors, BSD 3-clause. See the bundled `apps/server/GO-LICENSE`.
 - SQLite and its Go driver (`modernc.org/sqlite`) store the chat ciphertext. See `licenses/go-runtime.txt` for their notices and those of the Go dependencies pinned in `apps/server/go.mod`.
+- The DM Relay broker embeds NATS Server 2.15.3 and the Go client nats.go 1.55.0, both under Apache License 2.0. Their upstream licenses and applicable dependency notices are included in `licenses/go-runtime.txt`. [NATS Server source](https://github.com/nats-io/nats-server/tree/v2.15.3) · [nats.go source](https://github.com/nats-io/nats.go/tree/v1.55.0).
 
 ## Notification recordings
 
