@@ -134,21 +134,25 @@ def _check_host(controller, proof, require_live, deadline):
 
 
 def _check_host_locked(controller, proof, require_live, deadline):
-    project, relay_id, generation, _ = proof.binding
     _check_owner(require_live, deadline)
+    _check_host_checkpoint_scope_locked(controller, proof)
+    _check_owner(require_live, deadline)
+
+
+def _check_host_checkpoint_scope_locked(controller, checkpoint):
+    project, relay_id, generation, _ = checkpoint.binding
     if _read_relay_record(controller.journal, 256 * 1024, 'Manager transaction') is not None:
         raise ValueError('Complete the Manager transaction before checking Relay evidence')
     state, authority = controller._qualified_relay_authority_locked(relay_id=relay_id)
     head = _relay_authority_head(authority['committed'])
     if (state['project'] != project or authority.get('relayId') != relay_id or authority['generation'] != generation
             or authority.get('genesisAvailable') is True
-            or (head['revision'], head['operation'], head['digest']) != proof.head):
+            or (head['revision'], head['operation'], head['digest']) != checkpoint.head):
         raise ValueError('Relay checkpoint does not match current Host Anchor')
     installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Server state')
     if (installed is None or loads(installed.decode('utf-8')) != state
-            or hashlib.sha256(installed).hexdigest() != proof.state_binding):
+            or hashlib.sha256(installed).hexdigest() != checkpoint.state_binding):
         raise ValueError('Relay checkpoint does not match current installed Server state')
-    _check_owner(require_live, deadline)
 
 
 def _verify_component(component, open_component, require_live, deadline):

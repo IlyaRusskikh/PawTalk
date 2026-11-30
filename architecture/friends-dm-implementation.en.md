@@ -438,6 +438,8 @@ The private Linux export packs a live final checkpoint into a version 2 USTAR ar
 
 The reader admits only the exact ordered members, verifies all component lengths and hashes, and keeps the verified bytes in an unnamed private file. Later operations can read that file even if the source archive is replaced. This verifies archive integrity. Restore still requires independent Host authority, and the installed import and activation paths are pending.
 
+The private restore preparation scope compares the archive to the exact durable final checkpoint under the checkpoint and Host Anchor locks. It also checks the committed authority head, generation and installed Server state. An export remains readable as historical evidence after the supervised writer resumes, but cannot pass this freshness check. A match supplies evidence for a later restore operation that must establish that no later writer ran, prove writer retirement and verify the imported components before opening Relay.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

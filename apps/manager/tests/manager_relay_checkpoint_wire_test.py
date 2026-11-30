@@ -25,7 +25,8 @@ from manager_relay_checkpoint_storage_test import stage_checkpoint
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_archive import (
-    RelayCheckpointExportResumeUnknown, export_relay_process_checkpoint, verify_relay_checkpoint_archive,
+    RelayCheckpointExportResumeUnknown, _with_current_relay_checkpoint_archive, export_relay_process_checkpoint,
+    verify_relay_checkpoint_archive,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
@@ -412,6 +413,9 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                         self.assertEqual(stream.read(), self.scope.files[component.path])
             with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
                 self.assertEqual(_read_record(database).phase, 'writable')
+            with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), _with_current_relay_checkpoint_archive(
+                    self.scope.manager, path, deadline=deadline, attachment_limit=2, byte_limit=2**24):
+                self.fail('Archive remained current after Server resumed writing')
 
     def test_pinned_process_reports_archive_path_if_resume_ack_is_lost(self):
         expected = self.request.wire()

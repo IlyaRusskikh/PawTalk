@@ -1,6 +1,7 @@
 """Private Linux archive reader checks using real Manager exports."""
 
 from copy import copy
+from dataclasses import replace
 import hashlib
 from io import UnsupportedOperation
 import os
@@ -10,7 +11,9 @@ import time
 import unittest
 
 import manager_relay_checkpoint_archive_test as exporter
-from pawtalk_manager.relay_checkpoint_archive import verify_relay_checkpoint_archive
+from pawtalk_manager.config import lock, save
+from pawtalk_manager.relay_checkpoint_archive import _with_current_relay_checkpoint_archive, verify_relay_checkpoint_archive
+from pawtalk_manager.relay_final_checkpoint import _LOCK_FILE, _STATE_FILE, _checkpoint_transaction, _write_record
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'Linux host root required')
@@ -28,6 +31,10 @@ class RelayCheckpointArchiveReaderTests(unittest.TestCase):
         options = dict(deadline=time.monotonic()+5, attachment_limit=2, byte_limit=1024)
         options.update(overrides)
         return verify_relay_checkpoint_archive(self.manager, self.archive, **options)
+
+    def current(self):
+        return _with_current_relay_checkpoint_archive(self.manager, self.archive, deadline=time.monotonic()+5,
+                                                      attachment_limit=2, byte_limit=1024)
 
     def expect_rejected(self, **overrides):
         with self.assertRaises((OSError, ValueError, tarfile.TarError)):
@@ -153,6 +160,45 @@ class RelayCheckpointArchiveReaderTests(unittest.TestCase):
         self.expect_rejected(byte_limit=bytes_required - 1)
         with self.verify(byte_limit=bytes_required, attachment_limit=1) as verified:
             self.assertEqual(sum(component.size for component in verified.components), bytes_required)
+
+    def test_fresh_scope_holds_both_manager_locks_while_staged_bytes_are_in_use(self):
+        original = self.manager.relay_recovery.path.read_bytes()
+        locks = (self.manager.directory / _LOCK_FILE, self.manager.relay_recovery.lock_file)
+        with self.current() as verified:
+            for path in locks:
+                with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'), lock(path):
+                    self.fail('Competing writer acquired a restore preparation lock')
+            with verified.open_component(self.scope.broker) as stream:
+                self.assertEqual(stream.read(), self.scope.files[self.scope.broker])
+        with lock(locks[0]), lock(locks[1]):
+            self.assertEqual(self.manager.relay_recovery.path.read_bytes(), original)
+
+    def test_advanced_authority_pending_authority_and_quarantine_deny_freshness(self):
+        changed = replace(self.exporter.record.request, head=(3, '8' * 64, '9' * 64))
+        following = changed.wire()['Head']
+        for updates in ({'committed': following}, {'pending': following}, {'quarantined': True}):
+            with self.subTest(updates=updates):
+                self.scope.write_host({**self.scope.authority, **updates})
+                with self.assertRaises(ValueError), self.current():
+                    self.fail('Unqualified Host Anchor admitted an archive')
+                with self.verify() as historical:
+                    self.assertEqual(historical.checkpoint, self.exporter.record)
+
+    def test_installed_state_and_exact_durable_checkpoint_are_independent_requirements(self):
+        initial = self.manager.state_file.read_bytes()
+        self.manager.state_file.write_bytes(initial + b'\n')
+        with self.assertRaisesRegex(ValueError, 'installed Server state'), self.current():
+            self.fail('Changed installed bytes admitted an archive')
+        self.manager.state_file.write_bytes(initial)
+        save(self.manager.journal, {'schema': 1})
+        with self.assertRaisesRegex(ValueError, 'Manager transaction'), self.current():
+            self.fail('Pending Manager operation admitted an archive')
+        self.manager.journal.unlink()
+        record = self.exporter.record
+        with _checkpoint_transaction(self.manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
+            _write_record(database, record, replace(record, manifest_digest='a' * 64))
+        with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), self.current():
+            self.fail('Different durable manifest admitted an archive')
 
 
 if __name__ == '__main__':

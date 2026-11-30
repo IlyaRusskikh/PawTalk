@@ -17,7 +17,9 @@ from typing import BinaryIO, Mapping
 
 from .config import lock
 from .controller import _relay_observation_integer, _remaining_relay_host_window
-from .relay_checkpoint import RelayCheckpointComponent, _check_host, _check_host_locked, _check_owner, _hex
+from .relay_checkpoint import (
+    RelayCheckpointComponent, _check_host, _check_host_checkpoint_scope_locked, _check_host_locked, _check_owner, _hex,
+)
 from .relay_checkpoint_storage import _mount_identity, _open_directory, _valid_component
 from .relay_checkpoint_wire import _CONTROL_LIMIT, _MAC_SIZE, _WIRE_FRAME_LIMIT, with_relay_process_checkpoint
 from .relay_final_checkpoint import (
@@ -390,3 +392,24 @@ def verify_relay_checkpoint_archive(controller, path, *, deadline, attachment_li
         staged.flush()
         _remaining_relay_host_window(deadline, 'archive verification')
         yield _VerifiedRelayCheckpointArchive(checkpoint, components, archive_sha256, staged, MappingProxyType(offsets))
+
+
+@contextmanager
+def _with_current_relay_checkpoint_archive(controller, path, *, deadline, attachment_limit, byte_limit):
+    """Hold a match to the local final record for private restore preparation.
+
+    Call without either Manager lock held. Only use the staged streams within
+    this scope, and do not start or wait on Server. A match does not establish
+    writer continuity or authorize opening a Relay.
+    """
+    with verify_relay_checkpoint_archive(controller, path, deadline=deadline, attachment_limit=attachment_limit,
+                                         byte_limit=byte_limit) as archive:
+        with (lock(controller.directory / _LOCK_FILE,
+                   timeout=_remaining_relay_host_window(deadline, 'checkpoint restore')),
+              lock(controller.relay_recovery.lock_file,
+                   timeout=_remaining_relay_host_window(deadline, 'checkpoint restore'))):
+            if _read_durable_checkpoint_record(controller, deadline) != archive.checkpoint:
+                raise ValueError('Relay archive does not match the exact durable final checkpoint')
+            _check_host_checkpoint_scope_locked(controller, archive.checkpoint.request)
+            _remaining_relay_host_window(deadline, 'checkpoint restore')
+            yield archive
