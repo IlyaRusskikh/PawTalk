@@ -32,9 +32,13 @@ type relayNativeInteractiveReceipt struct {
 	Digest         string `json:"digest"`
 }
 
-// The real mailbox processes both submissions. The fixture discards only the
-// first successful submit reply after publication and the first receipt
-// acknowledgement before that request can enter the mailbox.
+type relayNativeResolutionTransfer struct {
+	request, response [sha256.Size]byte
+	status            int
+}
+
+// The real mailbox processes both submissions. The fixture injects reply loss
+// to exercise durable retries through the native client's ordinary workers.
 type relayFirstContactLostReply struct {
 	next                 http.Handler
 	bilateralConsent     bool
@@ -52,6 +56,9 @@ type relayFirstContactLostReply struct {
 	acknowledgements     []relayNativeFirstContactAttempt
 	resolved             []relayNativeFirstContactAttempt
 	resolutionACKs       []relayNativeFirstContactAttempt
+	retryResolution      bool
+	resolutionTransfers  []relayNativeResolutionTransfer
+	resolutionACKLost    bool
 	fetches              int
 	identityReads        int
 	halfConfirmed        string
@@ -170,10 +177,34 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		// verified ciphertext. Pass it through without a reply interceptor.
 		fixture.next.ServeHTTP(w, r)
 		return
+	case "fetchFriendResolution":
+		if fixture.retryResolution {
+			fixture.mu.Lock()
+			retried := len(fixture.resolutionTransfers) >= 2
+			fixture.mu.Unlock()
+			if !retried {
+				// Delay handing off the committed resolution until its sender
+				// has retried the lost broker acceptance response.
+				_ = writeRelayMailboxHTTP(w, http.StatusForbidden, map[string]string{"error": "unavailable"})
+				return
+			}
+		}
 	case "acknowledgeFriendResolution":
 		fixture.mu.Lock()
+		drop := fixture.retryResolution && len(fixture.resolutionACKs) == 0
 		fixture.resolutionACKs = append(fixture.resolutionACKs, relayNativeFirstContactAttempt{request.requestID, request.digest})
 		fixture.mu.Unlock()
+		if drop {
+			reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: true}
+			fixture.next.ServeHTTP(reply, r)
+			if reply.discard {
+				fixture.mu.Lock()
+				fixture.resolutionACKLost = true
+				fixture.mu.Unlock()
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
 	case "acknowledge":
 		if fixture.historyInteractive {
 			fixture.mu.Lock()
@@ -217,9 +248,22 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	attempt := relayNativeFirstContactAttempt{request.requestID, hex.EncodeToString(digest[:])}
 	fixture.mu.Lock()
 	if request.op == "submitFriendResolution" {
+		drop := fixture.retryResolution && len(fixture.resolved) == 0
 		fixture.resolved = append(fixture.resolved, attempt)
 		fixture.mu.Unlock()
-		fixture.next.ServeHTTP(w, r)
+		if !fixture.retryResolution {
+			fixture.next.ServeHTTP(w, r)
+			return
+		}
+		reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
+		fixture.next.ServeHTTP(reply, r)
+		fixture.mu.Lock()
+		fixture.resolutionTransfers = append(fixture.resolutionTransfers,
+			relayNativeResolutionTransfer{request: sha256.Sum256(raw), response: sha256.Sum256(reply.body.Bytes()), status: reply.status})
+		fixture.mu.Unlock()
+		if reply.discard {
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 	drop := len(fixture.attempts) == 0
@@ -491,6 +535,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	acknowledgements := append([]relayNativeFirstContactAttempt(nil), lost.acknowledgements...)
 	resolutions := append([]relayNativeFirstContactAttempt(nil), lost.resolved...)
 	resolutionACKs := append([]relayNativeFirstContactAttempt(nil), lost.resolutionACKs...)
+	resolutionTransfers := append([]relayNativeResolutionTransfer(nil), lost.resolutionTransfers...)
+	resolutionACKLost := lost.resolutionACKLost
 	fetches, identityReads := lost.fetches, lost.identityReads
 	consentReplies := append([]bool(nil), lost.consentReplies...)
 	directSubmits := append([]int(nil), lost.directSubmits...)
@@ -526,8 +572,22 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		}
 	}
 	wantResolution := relayNativeFirstContactAttempt{result.RequestID, result.ResolutionDigest}
-	if len(resolutions) != 1 || resolutions[0] != wantResolution || len(resolutionACKs) == 0 {
+	wantResolutions := 1
+	if lost.retryResolution {
+		wantResolutions = 2
+		if len(resolutionTransfers) != 2 || resolutionTransfers[0].status != http.StatusOK ||
+			resolutionTransfers[0] != resolutionTransfers[1] || !resolutionACKLost || len(resolutionACKs) != 2 {
+			t.Fatalf("expected byte-identical reverse submit and acceptance and an exact ACK retry: transfers=%d, ACKs=%d", len(resolutionTransfers), len(resolutionACKs))
+		}
+		t.Log("native acceptance retried the exact encrypted response and original broker sequence, then retried the durable ACK")
+	}
+	if len(resolutions) != wantResolutions || len(resolutionACKs) == 0 {
 		t.Fatalf("acceptance responses=%d, acknowledgements=%d", len(resolutions), len(resolutionACKs))
+	}
+	for _, resolution := range resolutions {
+		if resolution != wantResolution {
+			t.Fatal("native acceptance retry did not match the addressed encrypted response")
+		}
 	}
 	for _, acknowledgement := range resolutionACKs {
 		if acknowledgement != wantResolution {

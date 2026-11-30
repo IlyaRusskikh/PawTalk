@@ -534,10 +534,12 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   }
   const senderActions = createActions(sender);
   let received;
+  let committedResolution;
   const observeSenderActions = { ...senderActions,
     async receiveResolution(input) {
       const result = await senderActions.receiveResolution(input);
-      if (result?.acknowledged) received = result;
+      if (result?.status === 'committed') committedResolution = result;
+      if (result?.acknowledged && committedResolution) received = { ...committedResolution, acknowledged: true };
       return result;
     },
   };
@@ -780,7 +782,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
 
 async function exercise(fixture, api, native) {
   const signal = AbortSignal.timeout(fixture.historyProfile ? 85_000
-    : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout) ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
+    : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout || fixture.retryResolution)
+      ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
   const parties = [];
   let mailbox;
   let receiver;

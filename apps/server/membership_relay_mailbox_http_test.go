@@ -69,6 +69,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	t.Helper()
 	revokeConsent := revocationMode != ""
 	historyDirect := nativeHistoryMode != ""
+	embeddedLive := nativeHistoryMode == "embedded-live"
 	historyRecovery := nativeHistoryMode == "recover"
 	recoverAfterExpiry := nativeHistoryMode == "attachments-recovery"
 	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
@@ -96,7 +97,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyRecovery {
 		timeout = 40 * time.Second
 	}
-	if historyFiles || historyInteractive || historyFanout {
+	if historyFiles || historyInteractive || historyFanout || embeddedLive {
 		timeout = 55 * time.Second
 	}
 	if historyProfile != "" {
@@ -286,8 +287,10 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	}
 	var nativeBroker relaySignalQualificationBroker
 	if electron != "" {
-		nativeBroker = newRelaySignalQualificationBroker(t, ctx)
-		mailbox.broker = nativeBroker
+		if !embeddedLive {
+			nativeBroker = newRelaySignalQualificationBroker(t, ctx)
+			mailbox.broker = nativeBroker
+		}
 		mailbox.limits = relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 8}
 		if historyInteractive {
 			// Five authored events and five reverse receipts remain reserved
@@ -319,6 +322,14 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		mailbox.directConsent = &relayDirectConsentHTTPPolicy{maxOffers: 2, limits: relayDirectConsentLimits{
 			maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: time.Minute, policy: strings.Repeat("a", 64),
 		}}
+	}
+	initialTransitions := len(transitions)
+	if embeddedLive {
+		nativeBroker = prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
+		initialTransitions = len(transitions)
+		if initialTransitions != 2 || prepared != (relayHostAuthorityHead{}) {
+			t.Fatal("native fixture did not finalize the combined broker budget before HTTPS startup")
+		}
 	}
 	if historyRecovery {
 		mailbox.friendRequests.maxTTL = 15 * time.Second
@@ -363,6 +374,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
 			historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive,
 			historyProfile: historyProfile, directory: directory}
+		lostFirstContact.retryResolution = embeddedLive
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -417,6 +429,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"recoverAfterExpiry":  recoverAfterExpiry,
 			"historyInteractive":  historyInteractive,
 			"historyProfile":      historyProfile,
+			"retryResolution":     embeddedLive,
 			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})
 		wantTransitions, wantRoutes := 10, 0
@@ -427,7 +440,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		if revokeConsent {
 			wantTransitions, wantRevoked = 18, 2
 		}
-		if len(transitions) != wantTransitions || runtime.authorityUncertain {
+		if len(transitions)-initialTransitions != wantTransitions || runtime.authorityUncertain {
 			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
 				len(transitions), runtime.authorityUncertain)
 		}
