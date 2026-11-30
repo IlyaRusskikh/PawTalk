@@ -151,6 +151,8 @@ def require_compatible_relay_server(directory, state, *, windows):
         installed = read_relay_installation(directory)
         if (read_relay_provisioning_marker(directory) is not None
                 or state.get('relayRecoveryActivated', False) is not False
+                or 'relayRoomRestoreOperation' in state
+                or 'relayRoomRestoreOperation' in (installed or {})
                 or (installed or {}).get('relayRecoveryActivated', False) is not False):
             raise ValueError('Missing Relay recovery floor for an activated installation')
         return False

@@ -1,6 +1,6 @@
 """Private Manager framing and authentication tests with an in-memory channel."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from io import BytesIO
 import hashlib
@@ -25,7 +25,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager_relay_checkpoint_receiver_test as fixture
 from manager_relay_checkpoint_storage_test import stage_checkpoint
-from pawtalk_manager import controller, release
+from pawtalk_manager import controller, release, runtime
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
@@ -714,7 +714,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
               patch.object(manager.runtime, 'start') as start,
               patch.object(manager, 'config', return_value={})):
             candidate = prepare_relay_recovery_room(manager, operation, **options)
-            selected = {**previous, 'volume': candidate['volume']}
+            selected = {**previous, 'volume': candidate['volume'], 'relayRoomRestoreOperation': candidate['restoreOperation']}
             retired.side_effect = ValueError('source is running')
             with self.assertRaisesRegex(ValueError, 'source is running'):
                 manager.select_relay_recovery_community(operation, **options)
@@ -750,6 +750,27 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             token.assert_called_once_with(selected, candidate['restoreOperation'], deadline=options['deadline'])
             imported.assert_called_once()
             start.assert_not_called()
+
+    def test_ordinary_community_launch_invalidates_retired_checkpoint_before_docker_starts(self):
+        path, deadline = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(self.room_tar()))
+        manager = self.scope.manager
+
+        def docker(args, **_options):
+            self.assertEqual(args[-4:], ['up', '-d', '--no-deps', 'server'])
+            with _checkpoint_transaction(manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'writable')
+            return SimpleNamespace(returncode=0, stdout=b'')
+
+        with (patch.object(manager.runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(manager.runtime, 'assert_no_reset_worker'),
+              patch.object(runtime, '_RELAY_DOCKER_SCOPE', SimpleNamespace(get=lambda: True)),
+              patch.object(runtime.subprocess, 'run', side_effect=docker)):
+            manager.runtime.compose(manager.state(), {}, 'up', '-d', '--no-deps', 'server')
+
+        operation = json.loads(path.read_bytes())['checkpointOperation']
+        with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'):
+            prepare_relay_recovery_room(manager, operation, deadline=deadline, attachment_limit=2,
+                                        byte_limit=2**24, room_byte_limit=64*1024)
 
     def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
         path, deadline = self.terminal_export(fail_stop=True)

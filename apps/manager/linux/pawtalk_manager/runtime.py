@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
+from .config import lock
 from .release import (DIGEST, IMAGE, loads, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
                       require_relay_recovery_artifact)
 
@@ -817,6 +818,7 @@ class Runtime:
 
     def compose(self, state, config, *args, _override=None):
         image = self.pinned_image(state)
+        launch_guard = nullcontext()
         if self.control is not None and args[0] in ('up', 'start', 'restart'):
             fenced = require_compatible_relay_server(self.control, state, windows=False)
             if fenced:
@@ -824,13 +826,22 @@ class Runtime:
                     with self.relay_reset_daemon():
                         return self.compose(state, config, *args, _override=_override)
                 self.assert_no_reset_worker(state)
+                if 'relayRoomRestoreOperation' in state:
+                    self.verify_restored_volume(state, state['relayRoomRestoreOperation'])
+                # The authority supervisor owns the checkpoint lock for
+                # Relay's explicit overlay launch.
+                if _override is None:
+                    launch_guard = self._community_writer_launch()
             if fenced and args[0] != 'up':
                 # Compose starts or restarts an existing container regardless
                 # of the digest selected in the desired room configuration.
-                installed = self.container(state, config).get('Image')
+                installed = self.container(state, config)
                 expected = _docker_run('image', 'inspect', '--format', '{{.Id}}', image).decode().strip()
-                if not DIGEST.fullmatch(expected) or installed != expected:
-                    raise ValueError('Existing Server container does not match the qualified image')
+                data = [mount for mount in installed.get('Mounts', []) if mount.get('Destination') == '/data']
+                if (not DIGEST.fullmatch(expected) or installed.get('Image') != expected or len(data) != 1
+                        or data[0].get('Type') != 'volume' or data[0].get('Name') != state['volume']
+                        or data[0].get('RW') is not True):
+                    raise ValueError('Existing Server container does not match the qualified image or data volume')
         # Config travels only through the child environment; never execute/source it.
         env = {'PATH':os.environ.get('PATH','/usr/bin:/bin'), 'HOME':os.environ.get('HOME','/root'),
                **config,'PAWTALK_IMAGE':image,'PAWTALK_DATA_VOLUME':state['volume']}
@@ -844,7 +855,8 @@ class Runtime:
             options['input'] = _override
         command.extend(('--env-file', '/dev/null', *args))
         try:
-            p = subprocess.run(command, **options)
+            with launch_guard:
+                p = subprocess.run(command, **options)
         except subprocess.TimeoutExpired:
             if _override is None:
                 raise
@@ -852,6 +864,16 @@ class Runtime:
         if p.returncode:
             raise RuntimeError('Compose command failed: '+args[0]+'; run pawtalkctl doctor')
         return p.stdout
+
+    @contextmanager
+    def _community_writer_launch(self):
+        from .relay_final_checkpoint import _LOCK_FILE, _invalidate_durable_checkpoint_locked
+
+        # Manager mutations already hold operation.lock. The supervisor can
+        # acquire the checkpoint lock first, so an ordinary start never waits.
+        with lock(self.control / _LOCK_FILE, timeout=0):
+            _invalidate_durable_checkpoint_locked(self.control, time.monotonic() + 5)
+            yield
 
     def pinned_image(self,state):
         self.names(state)

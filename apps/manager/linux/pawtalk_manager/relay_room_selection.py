@@ -38,7 +38,7 @@ def _prepared_candidate(controller, relay, previous, deadline, *, expected=None)
     controller.runtime.names(previous)
     selected = _candidate_state(previous, _candidate_receipt_scope(relay, previous), receipt)
     _verify_room_candidate_membership(controller, relay, selected, receipt['restoreOperation'], deadline)
-    return receipt, selected
+    return receipt, {**selected, 'relayRoomRestoreOperation': receipt['restoreOperation']}
 
 
 def _check_selection_scope_locked(controller, request, previous, selected, selected_already):
@@ -96,6 +96,7 @@ def _resume_selection(controller, entry, deadline):
     controller.runtime.names(previous)
     selected = _candidate_state(previous, {'sourceVolume': previous['volume'], 'image': previous['image'],
                                            'project': previous['project']}, receipt)
+    selected['relayRoomRestoreOperation'] = receipt['restoreOperation']
 
     def check_scope(request):
         _check_selection_scope_locked(controller, request, previous, selected, selected_already=True)

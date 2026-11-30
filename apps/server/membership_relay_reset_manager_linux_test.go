@@ -20,12 +20,13 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from pawtalk_manager import controller, release
+from pawtalk_manager import cli, controller, release
 from pawtalk_manager.config import save
 from pawtalk_manager.controller import read_relay_reset_result
 from pawtalk_manager.runtime import _canonical_relay_reset_bootstrap
@@ -37,8 +38,12 @@ manager.directory.mkdir(parents=True)
 image = 'sha256:' + 'a' * 64
 base = fixture['input']
 scope = base['binding']
+restore_operation = base.get('restoreOperation') if fixture.get('managed') else None
+volume = scope['project'] + '-restore-123456789abc' if restore_operation else scope['project']
 installed_state = dict(project=scope['project'], image=release.IMAGE + '@' + image,
-                       volume=scope['project'], identity='synthetic Community room')
+                       volume=volume, identity='synthetic Community room')
+if restore_operation:
+    installed_state['relayRoomRestoreOperation'] = restore_operation
 save(manager.state_file, installed_state)
 
 def exchange_worker(config, manager_drive=None):
@@ -82,6 +87,8 @@ class PrivateCompose:
     running = True
     plans = 0
     attempts = 0
+    starts = 0
+    restore_checks = 0
 
     def relay_reset_daemon(self):
         return nullcontext()
@@ -104,6 +111,7 @@ class PrivateCompose:
 
     def start(self, state, config):
         assert state == installed_state and config == {} and not self.running
+        self.starts += 1
         self.running = True
 
     def healthy(self, state, config, identity):
@@ -115,6 +123,10 @@ class PrivateCompose:
     def recover_relay_reset_worker(self, state, head):
         assert state == installed_state and head == self.saved['head']
 
+    def verify_restored_volume(self, state, operation, **options):
+        assert state == installed_state and restore_operation is not None and operation == restore_operation
+        self.restore_checks += 1
+
     def run_relay_reset_worker(self, state, config, manager_drive):
         assert state == installed_state and not self.running
         self.attempts += 1
@@ -123,6 +135,7 @@ class PrivateCompose:
         assert journal['relayId'] == config['binding']['relayId'] == scope['relayId']
         assert journal['previousRelayId'] == config['previousRelayId'] == base['previousRelayId']
         assert journal['previousGeneration'] == config['previousGeneration'] == base['previousGeneration']
+        assert journal.get('restoreOperation') == config.get('restoreOperation') == restore_operation
         if self.attempts == 1:
             self.saved = journal
             raise FixtureInterruption('fixture stopped after the Manager wrote its generation')
@@ -134,6 +147,22 @@ def run_managed_reset():
     manager.runtime = runtime
     request = (base['previousRelayId'], base['previousGeneration'], scope['relayId'])
     with patch.object(manager, 'config', return_value={}):
+        if restore_operation:
+            runtime.running = False
+            receipt = {'schema': 1, 'phase': 'complete', 'project': installed_state['project'],
+                       'image': installed_state['image'], 'volume': installed_state['volume'],
+                       'archiveSha256': 'b' * 64, 'previousRelayId': request[0],
+                       'previousGeneration': request[1], 'restoreOperation': restore_operation}
+            save(manager.relay_restore_receipt, receipt)
+            with (patch.object(cli, 'Controller', return_value=manager),
+                  patch.object(cli, 'admin', return_value=True),
+                  redirect_stdout(StringIO())):
+                assert cli.main(['--root', str(manager.root), '--lang', 'en', '--no-systemd', 'start']) == 0
+            assert runtime.running and runtime.starts == 1 and runtime.plans == runtime.attempts == 0
+            host = release.read_relay_recovery_floor(manager.directory)['authority']
+            assert host['generation'] == request[1] and host['relayId'] == request[0] and host['quarantined'] is True
+            assert json.loads(manager.relay_restore_receipt.read_bytes()) == receipt
+            assert read_relay_reset_result(manager.directory) is None
         try:
             manager.reset_relay_authority(*request)
         except FixtureInterruption:
@@ -151,6 +180,11 @@ def run_managed_reset():
     result = read_relay_reset_result(manager.directory)
     assert result == dict(schema=1, project=scope['project'], relayId=scope['relayId'], generation=saved['generation'],
                           operationId=saved['head']['operation'], recordedAtMs=result['recordedAtMs'])
+    if restore_operation:
+        assert runtime.restore_checks >= 2
+        assert json.loads(manager.relay_restore_receipt.read_bytes()) == dict(receipt, phase='consumed')
+        assert manager.state()['relayRoomRestoreOperation'] == restore_operation
+        assert manager.state() == installed_state
     print(json.dumps({'generation': saved['generation'], 'head': saved['head']}))
 
 with patch.object(controller, 'admin', return_value=True), patch.object(
@@ -198,6 +232,7 @@ func TestRelayResetWorkerWithRealManager(t *testing.T) {
 	t.Run("exact predecessor", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, false, false) })
 	t.Run("restored older generation", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, true, false) })
 	t.Run("managed minted generation and retry", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, false, true) })
+	t.Run("managed restored volume after Community start", func(t *testing.T) { testRelayResetWorkerWithRealManager(t, true, true) })
 }
 
 func testRelayResetWorkerWithRealManager(t *testing.T, restored, managed bool) {
@@ -332,7 +367,7 @@ func testRelayResetWorkerWithRealManager(t *testing.T, restored, managed bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		retired := filepath.Join(data, relayRetiredPayloadPrefix+operation+"-"+nextName)
+		retired := filepath.Join(data, relayRetiredPayloadPrefix+target.Operation+"-"+nextName)
 		retainedAttachment = filepath.Join(retired, dirName, "active", "attachments", "opaque")
 		oldBroker, err := os.ReadFile(filepath.Join(retired, extraName, "active", "broker", "opaque"))
 		if err != nil || string(oldBroker) != "older queued ciphertext" {

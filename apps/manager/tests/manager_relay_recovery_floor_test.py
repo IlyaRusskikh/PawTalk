@@ -283,7 +283,9 @@ class RecoveryFloorTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, 'does not match the qualified image'):
                                 compose.compose(self.state, {}, action, 'server')
                         compose_run.assert_not_called()
-                        container.return_value = {'Image': expected_id}
+                        container.return_value = {'Image': expected_id, 'Mounts': [
+                            {'Destination': '/data', 'Type': 'volume', 'Name': self.state['volume'], 'RW': True},
+                        ]}
                         compose_run.return_value.returncode = 0
                         compose_run.return_value.stdout = b''
                         compose.compose(self.state, {}, 'restart', 'server')
@@ -1091,6 +1093,42 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
         self.assertEqual(command, ['docker', 'compose', '--project-name', self.project, '--file', str(compose.template),
                                    '--env-file', '/dev/null', 'up', '-d', '--no-deps', 'server'])
         self.assertNotIn('input', launch.call_args.kwargs)
+
+    @requires_linux_root
+    def test_selected_community_start_and_restart_verify_exact_volume(self):
+        self.write_floor()
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        state = dict(self.state, volume=self.project + '-restore-' + '2' * 12,
+                     relayRoomRestoreOperation='3' * 64)
+        labels = {'io.pawtalk.project': self.project, runtime._RELAY_RESTORE_CREATION_LABEL: '4' * 64}
+        container = {'Image': self.digest, 'Mounts': [{'Destination': '/data', 'Type': 'volume',
+                                                       'Name': self.state['volume'], 'RW': True}]}
+
+        def docker(*args, **_options):
+            if args[:2] == ('volume', 'inspect'):
+                self.assertEqual(args[2], state['volume'])
+                return json.dumps([{'Name': state['volume'], 'Labels': labels}]).encode()
+            self.assertEqual(args[:2], ('image', 'inspect'))
+            return self.digest.encode()
+
+        with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 2}, 'windows': {}}),
+              patch.object(runtime, 'run', return_value=LOCAL_CONTEXT),
+              patch.object(runtime, '_docker_run', side_effect=docker),
+              patch.object(compose, 'assert_no_reset_worker'),
+              patch.object(compose, 'container', return_value=container),
+              patch.object(runtime.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=b'')) as launch):
+            with self.assertRaisesRegex(ValueError, 'volume creation could not be verified'):
+                compose.compose(state, {}, 'up', '-d', '--no-deps', 'server')
+            launch.assert_not_called()
+            labels[runtime._RELAY_RESTORE_CREATION_LABEL] = state['relayRoomRestoreOperation']
+            compose.compose(state, {}, 'up', '-d', '--no-deps', 'server')
+            self.assertEqual(launch.call_count, 1)
+            with self.assertRaisesRegex(ValueError, 'qualified image or data volume'):
+                compose.compose(state, {}, 'restart', 'server')
+            self.assertEqual(launch.call_count, 1)
+            container['Mounts'][0]['Name'] = state['volume']
+            compose.compose(state, {}, 'restart', 'server')
+            self.assertEqual(launch.call_count, 2)
 
     def relay_process_fixture(self, *, preserve_floor=False):
         if not preserve_floor:

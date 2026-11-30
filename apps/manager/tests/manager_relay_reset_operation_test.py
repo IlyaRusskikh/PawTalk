@@ -496,6 +496,11 @@ class RelayResetOperationTests(unittest.TestCase):
             self.assertFalse(self.manager.relay_restore_receipt.exists())
             self.installed = self.manager._restore_snapshot(meta, archive, resume=False)
         receipt = self.read_restore_receipt()
+        updated = {**self.installed, 'image': release.IMAGE + '@sha256:' + '7' * 64}
+        self.assertEqual(self.manager._relay_restore_for_reset(updated, self.args[0], self.args[1], None), receipt)
+        with self.assertRaisesRegex(ValueError, 'does not match a completed import'):
+            self.manager._relay_restore_for_reset({**updated, 'relayRoomRestoreOperation': '0' * 64},
+                                                  self.args[0], self.args[1], None)
         for change in (dict(image='unsupported-image'), dict(volume=self.project+'-restore-'+'a'*12),
                        dict(previousGeneration='0'*64), dict(restoreOperation='invalid')):
             with self.subTest(change=change):
@@ -549,10 +554,10 @@ class RelayResetOperationTests(unittest.TestCase):
         self.assertFalse(self.result_path.exists())
 
         self.manager.relay_restore_receipt.unlink()
-        with self.assertRaisesRegex(ValueError, 'reset operation belongs'):
+        with self.assertRaisesRegex(ValueError, 'Missing managed Relay restore receipt'):
             self.manager.reset_relay_authority(*self.args)
         save(self.manager.relay_restore_receipt, {**receipt, 'restoreOperation': '0' * 64})
-        with self.assertRaisesRegex(ValueError, 'reset operation belongs'):
+        with self.assertRaisesRegex(ValueError, 'does not match a completed import'):
             self.manager.reset_relay_authority(*self.args)
 
         self.unbound_restore_receipt = None

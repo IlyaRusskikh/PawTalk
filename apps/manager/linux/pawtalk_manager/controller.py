@@ -1057,6 +1057,8 @@ class Controller:
     def _relay_restore_for_reset(self, state, previous_relay_id, previous_generation, operation):
         receipt = _read_relay_record(self.relay_restore_receipt, _RELAY_HOST_SOCKET_LIMIT, 'managed Relay restore receipt')
         if receipt is None:
+            if 'relayRoomRestoreOperation' in state:
+                raise ValueError('Missing managed Relay restore receipt for the selected volume')
             return None
         identifiers = ('archiveSha256', 'previousRelayId', 'previousGeneration', 'restoreOperation')
         if (receipt.keys() != {*identifiers, 'schema', 'phase', 'project', 'image', 'volume'}
@@ -1064,11 +1066,16 @@ class Controller:
                 or receipt['phase'] not in ('prepared', 'complete', 'consumed')
                 or receipt['project'] != state['project']
                 or not isinstance(receipt['image'], str)
+                or not receipt['image'].startswith(IMAGE+'@') or not DIGEST.fullmatch(receipt['image'][len(IMAGE)+1:])
                 or not _relay_observation_matches(receipt['volume'], re.escape(state['project']) + r'-restore-[a-f0-9]{12}')
                 or any(not _relay_observation_matches(receipt[key], r'[a-f0-9]{64}') for key in identifiers)):
             raise ValueError('Invalid managed Relay restore receipt')
-        exact = ((receipt['image'], receipt['volume'], receipt['previousRelayId'], receipt['previousGeneration'])
-                 == (state['image'], state['volume'], previous_relay_id, previous_generation))
+        # A qualified Server update keeps the same selected volume and its
+        # creation binding. A volume change always requires its own receipt.
+        binding_matches = (state['relayRoomRestoreOperation'] == receipt['restoreOperation']
+                           if 'relayRoomRestoreOperation' in state else receipt['image'] == state['image'])
+        exact = binding_matches and ((receipt['volume'], receipt['previousRelayId'], receipt['previousGeneration'])
+                                     == (state['volume'], previous_relay_id, previous_generation))
         if receipt['phase'] == 'consumed':
             # A crash can retain the exact journal after marking its receipt consumed.
             if operation is None or 'restoreOperation' not in operation:
@@ -1534,6 +1541,9 @@ class Controller:
         if volume is None:
             volume = previous['project']+'-restore-'+uuid.uuid4().hex[:12]
         restored = {**previous,'volume':volume}
+        restored.pop('relayRoomRestoreOperation', None)
+        if restore_operation is not None:
+            restored['relayRoomRestoreOperation'] = restore_operation
         if self.state_file.exists() and self.state().get('relayRecoveryActivated', False) is not False:
             restored['relayRecoveryActivated'] = True
         if restore_operation is None:

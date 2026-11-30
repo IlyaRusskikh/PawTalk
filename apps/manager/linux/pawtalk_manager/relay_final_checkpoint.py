@@ -150,7 +150,11 @@ def _invalidate_checkpoint_for_writer_launch_locked(controller, deadline):
     through launch. A failed launch leaves the old archive ineligible.
     """
     controller.relay_recovery._require_admin()
-    path = controller.directory / _STATE_FILE
+    _invalidate_durable_checkpoint_locked(controller.directory, deadline)
+
+
+def _invalidate_durable_checkpoint_locked(directory, deadline):
+    path = directory / _STATE_FILE
     if _file_info(path) is None:
         for suffix in ('-journal', '-wal', '-shm'):
             if _file_info(path.with_name(path.name + suffix)) is not None:
