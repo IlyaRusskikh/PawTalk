@@ -61,7 +61,10 @@ def _read_record(database):
     result = database.execute('SELECT value FROM checkpoint_state WHERE id = 1 AND length(value) <= ?', (_STATE_LIMIT,)).fetchone()
     if result is None:
         raise ValueError('Missing durable Relay checkpoint state')
-    state = loads(result[0])
+    return _parse_checkpoint_record(loads(result[0]))
+
+
+def _parse_checkpoint_record(state):
     _exact(state, {'revision', 'phase', 'request', 'receiptMAC', 'manifestSHA256'})
     if (not _relay_observation_integer(state['revision']) or state['phase'] not in ('final', 'writable', 'invalid')
             or not _hex(state['receiptMAC'], 64) or not _hex(state['manifestSHA256'], 64)):

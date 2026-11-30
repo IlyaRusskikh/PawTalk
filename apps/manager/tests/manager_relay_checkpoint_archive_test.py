@@ -24,13 +24,17 @@ class RelayCheckpointArchiveTests(unittest.TestCase):
         self.scope = fixture.RelayCheckpointReceiverTests('test_scoped_exact_streams_return_immutable_evidence')
         self.addCleanup(self.scope.doCleanups)
         self.scope.setUp()
+        attachment_size = getattr(self, '_fixture_attachment_size', None)
+        if attachment_size is not None:
+            self.scope.files[self.scope.media] = b'c' * attachment_size
         self.manager = self.scope.manager
         self.target = self.manager.directory / 'relay-exports'
         self.record = self.persist()
 
     def persist(self):
         with stage_checkpoint(self.scope.files) as (_source, fd), retain_relay_checkpoint(self.manager, fd) as copy:
-            proof = self.scope.verify(open_component=copy.open_component)
+            proof = self.scope.verify(open_component=copy.open_component,
+                                      total_limit=max(1024, sum(map(len, self.scope.files.values()))))
             wire = self.scope.receipt()
             request = _request_record({key: wire[key] for key in ('Binding', 'Head', 'OperationID', 'StateBinding')})
             deadline = time.monotonic()+5
@@ -55,7 +59,7 @@ class RelayCheckpointArchiveTests(unittest.TestCase):
             for name, data in archived.items():
                 self.assertEqual(stream.extractfile(name).read(), data)
             metadata = json.load(stream.extractfile('checkpoint.json'))
-            self.assertEqual(metadata['format'], 'pawtalk-relay-recovery-evidence-v1')
+            self.assertEqual(metadata['format'], 'pawtalk-relay-recovery-evidence-v2')
             self.assertEqual(metadata['checkpoint'], json.loads(self.record.encode()))
         initial = path.read_bytes()
         with self.assertRaises(FileExistsError):

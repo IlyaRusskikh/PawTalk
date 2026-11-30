@@ -434,7 +434,9 @@ A qualified standalone owner can opt into the sibling-device bootstrap capabilit
 
 An opted-in Manager supervisor opens the private checkpoint socket for one job while the authority responder remains available. It passes the exact installed-state digest into the qualified Compose launch for the authenticated exchange. Server attempts each current socket once and rechecks its identity before sending a challenge. Manager cancels and joins the worker before releasing the process and socket references. The ordinary launcher leaves the operation disabled.
 
-The private Linux export packs a live final checkpoint into an archive under Manager state. It reopens the SQLite record, verifies the retained manifest and hashes the same component streams it writes to the archive. Publication syncs the archive and its directory while the pause is still current. The operation confirms full success after Server acknowledges resumption. If the acknowledgment is lost, Manager retains the archive and reports its path with the unconfirmed write status. The archive records the point-in-time Relay state for recovery and carries no host credentials. Import and installed-service activation are still pending.
+The private Linux export packs a live final checkpoint into a version 2 USTAR archive under Manager state. It reopens the SQLite record, verifies the retained manifest and hashes the same component streams it writes to the archive. Publication syncs the archive and its directory while the pause is still current. The operation confirms full success after Server acknowledges resumption. If the acknowledgment is lost, Manager retains the archive and reports its path with the unconfirmed write status.
+
+The reader admits only the exact ordered members, verifies all component lengths and hashes, and keeps the verified bytes in an unnamed private file. Later operations can read that file even if the source archive is replaced. This verifies archive integrity. Restore still requires independent Host authority, and the installed import and activation paths are pending.
 
 ### Linux Manager DM Relay overview
 

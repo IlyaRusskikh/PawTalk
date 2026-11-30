@@ -1,21 +1,33 @@
 """Export one verified Relay checkpoint from private Manager storage."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import hashlib
-from io import BytesIO
+from io import BufferedReader, BytesIO, RawIOBase
 import json
+import math
 import os
 import secrets
 import stat
 import sys
 import tarfile
+import tempfile
+from types import MappingProxyType
+from typing import BinaryIO, Mapping
 
 from .config import lock
 from .controller import _relay_observation_integer, _remaining_relay_host_window
 from .relay_checkpoint import RelayCheckpointComponent, _check_host, _check_host_locked, _check_owner, _hex
 from .relay_checkpoint_storage import _mount_identity, _open_directory, _valid_component
 from .relay_checkpoint_wire import _CONTROL_LIMIT, _MAC_SIZE, _WIRE_FRAME_LIMIT, with_relay_process_checkpoint
-from .relay_final_checkpoint import _CheckpointRecord, _LOCK_FILE, _manifest_bytes, _read_durable_checkpoint_record
+from .relay_final_checkpoint import (
+    _CheckpointRecord, _LOCK_FILE, _STATE_LIMIT, _manifest_bytes, _parse_checkpoint_record, _read_durable_checkpoint_record,
+)
+from .release import loads
+
+
+_ARCHIVE_FORMAT = 'pawtalk-relay-recovery-evidence-v2'
+_METADATA_LIMIT = _STATE_LIMIT + 128
 
 
 class RelayCheckpointExportResumeUnknown(RuntimeError):
@@ -39,11 +51,19 @@ def _open_retained_file(parent, name, mount):
         raise
 
 
+def _manifest_limit(attachment_limit):
+    return 4096 + 256 * attachment_limit
+
+
 def _read_manifest(source, mount, checkpoint, attachment_limit, byte_limit):
-    limit = 4096 + 256 * attachment_limit
+    limit = _manifest_limit(attachment_limit)
     with _open_retained_file(source, 'manifest.json', mount) as stream:
         raw = stream.read(limit + 1)
-    if len(raw) > limit or hashlib.sha256(raw).hexdigest() != checkpoint.manifest_digest:
+    return raw, _parse_manifest(raw, checkpoint, attachment_limit, byte_limit)
+
+
+def _parse_manifest(raw, checkpoint, attachment_limit, byte_limit):
+    if len(raw) > _manifest_limit(attachment_limit) or hashlib.sha256(raw).hexdigest() != checkpoint.manifest_digest:
         raise ValueError('Retained Relay archive manifest does not match the committed record')
     entries = json.loads(raw.decode('ascii'))
     if type(entries) is not list or not 2 <= len(entries) <= attachment_limit + 2:
@@ -68,14 +88,36 @@ def _read_manifest(source, mount, checkpoint, attachment_limit, byte_limit):
     if (raw != _manifest_bytes(files) or (root, operation, 'membership.sqlite') not in paths
             or (root, 'broker.snapshot') not in paths):
         raise ValueError('Incomplete retained Relay archive manifest')
-    return raw, files
+    return tuple(files)
 
 
-def _archive_entry(archive, name, size, stream):
+def _archive_header(name, size):
     entry = tarfile.TarInfo(name)
     entry.size = size
     entry.mode = 0o600
-    archive.addfile(entry, stream)
+    return entry
+
+
+def _archive_entry(archive, name, size, stream):
+    archive.addfile(_archive_header(name, size), stream)
+
+
+def _archive_metadata(checkpoint):
+    return json.dumps({'format': _ARCHIVE_FORMAT, 'checkpoint': json.loads(checkpoint.encode())},
+                      separators=(',', ':'), sort_keys=True).encode('ascii')
+
+
+def _archive_component_name(path):
+    return '/'.join(('data', *path[1:]))
+
+
+def _valid_archive_limits(attachment_limit, byte_limit):
+    return (_relay_observation_integer(byte_limit) and type(attachment_limit) is int
+            and 0 < attachment_limit <= (_WIRE_FRAME_LIMIT - _CONTROL_LIMIT - _MAC_SIZE) // 192)
+
+
+def _valid_archive_deadline(deadline):
+    return type(deadline) in (int, float) and math.isfinite(deadline)
 
 
 class _VerifiedArchiveInput:
@@ -102,7 +144,7 @@ def _copy_component(archive, source, mount, component, require_current, deadline
         if os.fstat(stream.fileno()).st_size != component.size:
             raise ValueError('Retained Relay archive component changed size')
         verified = _VerifiedArchiveInput(stream, require_current, deadline)
-        _archive_entry(archive, '/'.join(('data', *component.path[1:])), component.size, verified)
+        _archive_entry(archive, _archive_component_name(component.path), component.size, verified)
         if verified.read(1) or verified.digest.hexdigest() != component.digest:
             raise ValueError('Retained Relay archive component changed bytes')
 
@@ -117,9 +159,8 @@ def export_relay_checkpoint(controller, checkpoint, require_current, *, deadline
         raise PermissionError('Relay checkpoint export requires Linux host Manager')
     controller.relay_recovery._require_admin()
     if (not isinstance(checkpoint, _CheckpointRecord) or checkpoint.phase != 'final'
-            or not callable(require_current) or not _relay_observation_integer(byte_limit)
-            or type(attachment_limit) is not int
-            or not 0 < attachment_limit <= (_WIRE_FRAME_LIMIT - _CONTROL_LIMIT - _MAC_SIZE) // 192):
+            or not callable(require_current) or not _valid_archive_deadline(deadline)
+            or not _valid_archive_limits(attachment_limit, byte_limit)):
         raise ValueError('Invalid Relay checkpoint export scope')
 
     def check_state():
@@ -156,10 +197,8 @@ def export_relay_checkpoint(controller, checkpoint, require_current, *, deadline
         pending = True
         try:
             with os.fdopen(fd, 'wb') as stream:
-                with tarfile.open(fileobj=stream, mode='w|', copybufsize=64 * 1024) as archive:
-                    envelope = json.dumps({'format': 'pawtalk-relay-recovery-evidence-v1',
-                                           'checkpoint': json.loads(checkpoint.encode())},
-                                          separators=(',', ':'), sort_keys=True).encode('ascii')
+                with tarfile.open(fileobj=stream, mode='w|', format=tarfile.USTAR_FORMAT, copybufsize=64 * 1024) as archive:
+                    envelope = _archive_metadata(checkpoint)
                     _archive_entry(archive, 'checkpoint.json', len(envelope), BytesIO(envelope))
                     _archive_entry(archive, 'manifest.json', len(raw), BytesIO(raw))
                     for component in components:
@@ -204,3 +243,150 @@ def export_relay_process_checkpoint(controller, listener, process, *, binding, h
             raise RelayCheckpointExportResumeUnknown(archive) from error
         raise
     return archive
+
+
+class _ArchiveReader:
+    def __init__(self, stream, deadline):
+        self.stream = stream
+        self.deadline = deadline
+        self.position = 0
+        self.digest = hashlib.sha256()
+
+    def read(self, count):
+        _remaining_relay_host_window(self.deadline, 'archive verification')
+        data = self.stream.read(count)
+        if len(data) != count:
+            raise ValueError('Truncated Relay checkpoint archive')
+        self.position += len(data)
+        self.digest.update(data)
+        return data
+
+    def member(self, expected, maximum, size=None):
+        raw = self.read(tarfile.BLOCKSIZE)
+        try:
+            info = tarfile.TarInfo.frombuf(raw, 'ascii', 'strict')
+        except (tarfile.HeaderError, UnicodeError) as error:
+            raise ValueError('Invalid Relay checkpoint archive header') from error
+        if (info.name != expected or not info.isreg() or not 0 < info.size <= maximum
+                or (size is not None and info.size != size)
+                or raw != _archive_header(expected, info.size).tobuf(tarfile.USTAR_FORMAT, 'ascii', 'strict')):
+            raise ValueError('Unexpected or noncanonical Relay checkpoint archive member')
+        return info.size
+
+    def end_member(self, size):
+        padding = (-size) % tarfile.BLOCKSIZE
+        if self.read(padding) != bytes(padding):
+            raise ValueError('Invalid Relay checkpoint archive padding')
+
+    def finish(self):
+        minimum = 2 * tarfile.BLOCKSIZE
+        padding = minimum + (-(self.position + minimum)) % tarfile.RECORDSIZE
+        if self.read(padding) != bytes(padding) or self.stream.read(1):
+            raise ValueError('Unexpected data after Relay checkpoint archive')
+        return self.digest.hexdigest()
+
+
+class _StagedComponentReader(RawIOBase):
+    def __init__(self, staged, offset, size):
+        self._staged = staged
+        self._offset = offset
+        self._remaining = size
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.closed or self._staged.closed:
+            raise ValueError('Private Relay checkpoint stage is closed')
+        count = min(self._remaining, 64 * 1024, len(buffer))
+        if count == 0:
+            return 0
+        data = os.pread(self._staged.fileno(), count, self._offset)
+        if len(data) != count:
+            raise ValueError('Truncated private Relay checkpoint stage')
+        buffer[:count] = data
+        self._offset += count
+        self._remaining -= count
+        return count
+
+
+@dataclass(frozen=True)
+class _VerifiedRelayCheckpointArchive:
+    checkpoint: _CheckpointRecord
+    components: tuple[RelayCheckpointComponent, ...]
+    archive_sha256: str
+    _staged: BinaryIO
+    _offsets: Mapping[tuple[str, ...], tuple[int, int]]
+
+    @contextmanager
+    def open_component(self, path):
+        if self._staged.closed or path not in self._offsets:
+            raise ValueError('No such staged Relay checkpoint component')
+        offset, size = self._offsets[path]
+        with BufferedReader(_StagedComponentReader(self._staged, offset, size)) as stream:
+            yield stream
+
+
+@contextmanager
+def verify_relay_checkpoint_archive(controller, path, *, deadline, attachment_limit, byte_limit):
+    """Stage the exact bounded archive bytes as historical recovery evidence.
+
+    The returned component streams refer only to the unnamed private stage.
+    Archive integrity cannot authenticate its origin or authorize restore.
+    """
+    if sys.platform != 'linux' or os.geteuid() != 0:
+        raise PermissionError('Relay checkpoint archive verification requires Linux host Manager')
+    controller.relay_recovery._require_admin()
+    if not _valid_archive_deadline(deadline) or not _valid_archive_limits(attachment_limit, byte_limit):
+        raise ValueError('Invalid Relay checkpoint archive limits')
+    _remaining_relay_host_window(deadline, 'archive verification')
+    with ExitStack() as resources:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stream = resources.enter_context(os.fdopen(fd, 'rb'))
+        original = os.fstat(fd)
+        overhead = _METADATA_LIMIT + _manifest_limit(attachment_limit) + (attachment_limit + 4) * 1024 + 2 * tarfile.RECORDSIZE
+        if (not stat.S_ISREG(original.st_mode) or original.st_nlink != 1 or not 0 < original.st_size <= byte_limit + overhead):
+            raise ValueError('Unqualified or oversized Relay checkpoint archive')
+        reader = _ArchiveReader(stream, deadline)
+        size = reader.member('checkpoint.json', _METADATA_LIMIT)
+        envelope = reader.read(size)
+        reader.end_member(size)
+        metadata = loads(envelope.decode('ascii'))
+        if type(metadata) is not dict or metadata.keys() != {'format', 'checkpoint'} or metadata['format'] != _ARCHIVE_FORMAT:
+            raise ValueError('Invalid Relay checkpoint archive metadata')
+        checkpoint = _parse_checkpoint_record(metadata['checkpoint'])
+        if checkpoint.phase != 'final' or envelope != _archive_metadata(checkpoint):
+            raise ValueError('Invalid historical Relay checkpoint record')
+        size = reader.member('manifest.json', _manifest_limit(attachment_limit))
+        components = _parse_manifest(reader.read(size), checkpoint, attachment_limit, byte_limit)
+        reader.end_member(size)
+
+        manager = os.open(controller.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, manager)
+        current = os.fstat(manager)
+        if (current.st_uid, current.st_gid) != (0, 0) or current.st_mode & 0o022:
+            raise ValueError('Unqualified Relay checkpoint Manager directory')
+        staged = resources.enter_context(tempfile.TemporaryFile(dir=f'/proc/self/fd/{manager}'))
+        offsets = {}
+        for component in components:
+            reader.member(_archive_component_name(component.path), component.size, component.size)
+            offsets[component.path] = (staged.tell(), component.size)
+            remaining = component.size
+            digest = hashlib.sha256()
+            while remaining:
+                data = reader.read(min(64 * 1024, remaining))
+                if staged.write(data) != len(data):
+                    raise OSError('Incomplete private Relay checkpoint stage')
+                digest.update(data)
+                remaining -= len(data)
+            if digest.hexdigest() != component.digest:
+                raise ValueError('Relay checkpoint archive component digest mismatch')
+            reader.end_member(component.size)
+        archive_sha256 = reader.finish()
+        observed = os.fstat(fd)
+        if (reader.position != original.st_size or original.st_size != observed.st_size
+                or original.st_mtime_ns != observed.st_mtime_ns or original.st_ctime_ns != observed.st_ctime_ns):
+            raise ValueError('Relay checkpoint archive changed during verification')
+        staged.flush()
+        _remaining_relay_host_window(deadline, 'archive verification')
+        yield _VerifiedRelayCheckpointArchive(checkpoint, components, archive_sha256, staged, MappingProxyType(offsets))

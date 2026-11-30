@@ -24,7 +24,9 @@ import manager_relay_checkpoint_receiver_test as fixture
 from manager_relay_checkpoint_storage_test import stage_checkpoint
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
-from pawtalk_manager.relay_checkpoint_archive import RelayCheckpointExportResumeUnknown, export_relay_process_checkpoint
+from pawtalk_manager.relay_checkpoint_archive import (
+    RelayCheckpointExportResumeUnknown, export_relay_process_checkpoint, verify_relay_checkpoint_archive,
+)
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
     relay_compose_checkpoint_listener,
@@ -401,6 +403,13 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             self.assertEqual(child.stdout.read(2), b'RA')
             with tarfile.open(path) as archive:
                 self.assertEqual(archive.extractfile('data/broker.snapshot').read(), self.scope.files[self.scope.broker])
+            with verify_relay_checkpoint_archive(self.scope.manager, path, deadline=deadline,
+                                                 attachment_limit=2, byte_limit=2**24) as verified:
+                self.assertEqual(verified.checkpoint.phase, 'final')
+                self.assertEqual(verified.archive_sha256, hashlib.sha256(path.read_bytes()).hexdigest())
+                for component in verified.components:
+                    with verified.open_component(component.path) as stream:
+                        self.assertEqual(stream.read(), self.scope.files[component.path])
             with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
                 self.assertEqual(_read_record(database).phase, 'writable')
 
