@@ -504,10 +504,12 @@ func serveWindowsRelayChildWithTerminal(ctx context.Context, child *windowsRelay
 		return err
 	}
 	var requests <-chan windowsRelayCheckpointRequest
+	var observations <-chan windowsRelayRuntimeStatusRequest
 	if terminal == nil {
 		clear(secret[:])
 	} else {
 		requests = terminal.requests
+		observations = terminal.status
 	}
 	gracefulStop := func(ctx context.Context) error {
 		grace, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -522,6 +524,19 @@ func serveWindowsRelayChildWithTerminal(ctx context.Context, child *windowsRelay
 	defer ticker.Stop()
 	for {
 		select {
+		case request := <-observations:
+			var reply []byte
+			if sourceLive() && worker.context.Err() == nil && ctx.Err() == nil {
+				call, cancel := context.WithTimeout(request.ctx, windowsRelayRuntimeStatusTimeout)
+				cancelOnStop := context.AfterFunc(ctx, cancel)
+				reply = observeWindowsRelayChildRuntime(call, host, binding, terminal.stateBinding, secret)
+				cancelOnStop()
+				cancel()
+				if !sourceLive() || worker.context.Err() != nil || ctx.Err() != nil {
+					reply = nil
+				}
+			}
+			request.reply <- reply
 		case request := <-requests:
 			capture, cancel := context.WithTimeout(ctx, 30*time.Second)
 			stopWithCaller := context.AfterFunc(request.ctx, cancel)

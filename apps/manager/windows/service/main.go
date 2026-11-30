@@ -707,6 +707,12 @@ func main() {
 		err = secureTree(args[1])
 	} else if len(args) == 2 && args[0] == "publish-desktop-status" {
 		err = publishDesktopStatus(args[1], os.Stdin)
+	} else if len(args) == 2 && args[0] == "relay-runtime-status" {
+		var observation string
+		observation, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayObserveRuntime, "")
+		if err == nil {
+			_, err = fmt.Fprintln(os.Stdout, observation)
+		}
 	} else if len(args) == 2 && args[0] == "start-recovered-community" {
 		err = startWindowsRelayRecoveredCommunity(args[1])
 	} else if len(args) == 3 && args[0] == "select-recovered-community" {

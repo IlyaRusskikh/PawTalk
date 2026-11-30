@@ -102,7 +102,9 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 		return nil, nil, errRelayCheckpointWireDenied
 	}
 	stopCheckpoint := checkpoint.start(ctx, relay.mailbox, checkpointPolicy)
+	stopRuntimeStatus := startInstalledWindowsRelayRuntimeStatus(ctx, relay.mailbox, &bootstrap.relayWindowsBootstrap, owner)
 	return relay, func() {
+		stopRuntimeStatus()
 		stopCheckpoint()
 		stopRelay()
 	}, nil

@@ -284,6 +284,17 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 	mailbox := waitManagedRelayExchangeMailbox(t, ctx, ready)
 	if embedded {
 		verifyManagedStandaloneRelayExchange(t, ctx, listener.Addr().String(), certificate, mailbox, exchangeDevices)
+		broker, ok := mailbox.broker.(*embeddedRelayBroker)
+		if !ok {
+			t.Fatal("expected qualified embedded broker")
+		}
+		info, err := broker.stream.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(directory, "fixture-runtime-broker-limit"), []byte(strconv.FormatInt(info.Config.MaxBytes, 10)), 0600); err != nil {
+			t.Fatal(err)
+		}
 	} else {
 		peer := managedRelayExchangePeer(t, ctx, listener.Addr().String(), certificate)
 		if err := peer.connection.Close(); err != nil {

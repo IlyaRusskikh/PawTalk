@@ -50,6 +50,7 @@ type windowsRelayTerminalCapture struct {
 	stateBinding string
 	limits       windowsRelayCheckpointLimits
 	requests     chan windowsRelayCheckpointRequest
+	status       chan windowsRelayRuntimeStatusRequest
 	command      func(context.Context, []string) *exec.Cmd
 }
 

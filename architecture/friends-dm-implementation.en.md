@@ -590,9 +590,11 @@ The Windows native runtime can stage a private, already verified Community archi
 
 The private NTFS importer uses an extended path for validated nested writes so generation files can exceed the standard Windows path length. A native Windows harness imported a test archive and passed a pinned directory handle from Manager to a compiled Server. Server accepted the matching SQLite state and payload and rejected an authority mismatch, a missing manifest entry and changed ciphertext. The live volume selection stayed in place. Installed service activation and broker restoration remain open.
 
-### Linux Manager DM Relay overview
+### Manager DM Relay overview
 
 The Linux TUI shows Community status, host recovery evidence and separately sampled Relay counters. The protected Linux supervisor and embedded Server exchange a bounded local challenge tied to the exact runtime and current Host head. The interface displays time-stamped aggregate counts and measured quotas when this check succeeds. A missing, unsupported or stale observation leaves the counters unavailable. Delivery readiness has its own check. A quarantined Host record is shown separately from the running room's health.
+
+Windows Manager Desktop and TUI can read the same counters from a managed Server. The private named-pipe exchange verifies the running child in the Manager job, the current host authority record and a fresh challenge. The staged Windows runtime test exercised the real process job, Server and JetStream and verified the projection through the Manager. The interfaces show unavailable values when the check fails and keep delivery readiness separate. Elevated installed SCM and power-loss tests remain open.
 
 The section follows the v2.3 handoff for layout and navigation. Recovery follows the approved operator-confirmed generation reset. Supervisor controls use the local Manager service. Automatic reset and mailbox controls from the mockup still require their own contracts.
 

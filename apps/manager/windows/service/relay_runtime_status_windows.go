@@ -1,0 +1,133 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+const windowsRelayRuntimeStatusLimit = 4096
+const windowsRelayRuntimeStatusTimeout = 2 * time.Second
+
+type windowsRelayRuntimeStatusRequest struct {
+	ctx   context.Context
+	reply chan []byte
+}
+
+func (launch *windowsRelayManagedLaunch) observeRuntime(ctx context.Context) []byte {
+	if launch.status == nil || ctx.Err() != nil {
+		return nil
+	}
+	request := windowsRelayRuntimeStatusRequest{ctx: ctx, reply: make(chan []byte, 1)}
+	select {
+	case launch.status <- request:
+	case <-launch.done:
+		return nil
+	case <-ctx.Done():
+		return nil
+	}
+	select {
+	case result := <-request.reply:
+		return result
+	case <-launch.done:
+		return nil
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context) []byte {
+	owner.mu.Lock()
+	run := owner.run
+	owned := !owner.closing && run != nil && run.state() == windowsRelayResidentOwned
+	owner.mu.Unlock()
+	if !owned {
+		return nil
+	}
+	result := run.launch.observeRuntime(ctx)
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.closing || owner.run != run || run.state() != windowsRelayResidentOwned || ctx.Err() != nil {
+		return nil
+	}
+	return result
+}
+
+func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHostPipe, binding windowsRelayWorkerBinding,
+	stateBinding string, secret [32]byte) []byte {
+	if ctx.Err() != nil || !windowsRelayProcessAlive(host.process) || !windowsRelayLaunchHex(stateBinding, 64) {
+		return nil
+	}
+	descriptor, err := windows.GetSecurityInfo(host.pipe, windows.SE_KERNEL_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return nil
+	}
+	pipe, err := createWindowsRelayRecoveryPipe(host.name+".status", descriptor)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(pipe)
+	transport := windowsRelayHostPipe{pipe: pipe, process: host.process, pid: host.pid}
+	if _, err := transport.overlapped(ctx, func(io *windows.Overlapped, _ *uint32) error {
+		err := windows.ConnectNamedPipe(pipe, io)
+		if errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+			return nil
+		}
+		return err
+	}); err != nil || !transport.matchesPeer() {
+		return nil
+	}
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil
+	}
+	if count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
+		return windows.WriteFile(pipe, nonce[:], count, io)
+	}); err != nil || count != uint32(len(nonce)) {
+		return nil
+	}
+	var response [windowsRelayRuntimeStatusLimit + 1]byte
+	count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
+		return windows.ReadFile(pipe, response[:], count, io)
+	})
+	if err != nil || count <= 104 || count > windowsRelayRuntimeStatusLimit || ctx.Err() != nil || !transport.matchesPeer() {
+		return nil
+	}
+	revision := binary.BigEndian.Uint64(response[:8])
+	if revision == 0 || revision > 1<<53-1 {
+		return nil
+	}
+	operation, digest := hex.EncodeToString(response[8:40]), hex.EncodeToString(response[40:72])
+	payload := response[104:count]
+	digestPayload := sha256.Sum256(payload)
+	mac := hmac.New(sha256.New, secret[:])
+	for _, value := range []string{"pawtalk-relay-runtime-status-reply-v1", binding.Project, binding.RelayID,
+		binding.Generation, binding.RuntimeID, strconv.FormatUint(revision, 10), operation, digest,
+		hex.EncodeToString(nonce[:]), hex.EncodeToString(digestPayload[:])} {
+		var size [4]byte
+		binary.BigEndian.PutUint32(size[:], uint32(len(value)))
+		mac.Write(size[:])
+		mac.Write([]byte(value))
+	}
+	if !hmac.Equal(mac.Sum(nil), response[72:104]) {
+		return nil
+	}
+	// This private envelope goes to the installed Manager decoder for exact
+	// comparison with its fresh durable room and Host Authority state.
+	encoded, err := json.Marshal(map[string]any{"binding": binding, "stateBinding": stateBinding,
+		"head": map[string]any{"revision": revision, "operation": operation, "digest": digest}, "sample": json.RawMessage(payload)})
+	if err != nil || len(encoded) > windowsRelayRuntimeStatusLimit {
+		return nil
+	}
+	return encoded
+}

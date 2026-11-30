@@ -89,7 +89,7 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 							return errors.New("not the retired checkpoint")
 						}
 						return nil
-					})
+					}, nil)
 				})
 			}()
 			defer func() { stopServer(); <-done }()

@@ -665,17 +665,28 @@ def tui_status(lang,execute):
 
 
 def tui_relay_host_state(execute):
+    return _tui_relay_host_observation(execute)[0]
+
+
+def _tui_relay_host_observation(execute):
     code, output = execute('tui-relay-overview')
     if code == 0:
         try:
             result = json.loads(output)
-            if isinstance(result, dict) and set(result) == {'hostState'}:
+            if isinstance(result, dict) and {'hostState'} <= result.keys() <= {'hostState', 'runtimeObservation'}:
                 state = result['hostState']
                 if isinstance(state, str) and state in TUI_RELAY_STATES:
-                    return state
+                    observation = None
+                    if state == 'checkpoint' and 'runtimeObservation' in result:
+                        try:
+                            from .relay_status import validate_runtime_projection
+                            observation = validate_runtime_projection(result['runtimeObservation'], now_ms=time.time_ns() // 1_000_000)
+                        except (ImportError, ValueError):
+                            pass
+                    return state, observation
         except (ValueError, RecursionError):
             pass
-    return 'unavailable'
+    return 'unavailable', None
 
 
 def tui_relay_supervisor_snapshot(execute):
@@ -684,7 +695,8 @@ def tui_relay_supervisor_snapshot(execute):
 
 def _tui_relay_supervisor_read(execute):
     if WINDOWS:
-        return (tui_relay_host_state(execute), 'unsupported', False, False), None
+        state, observation = _tui_relay_host_observation(execute)
+        return (state, 'unsupported', False, False), observation
     if sys.platform != 'linux':
         return ('unavailable', 'unsupported', False, False), None
     code, output = execute('relay-authority', 'status')
@@ -843,7 +855,7 @@ def tui_relay_overview(execute, ui):
         details = (community, host, supervisor, live)
         if observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000:
             details += (_tui_relay_metrics(observation, lang),)
-        elif not WINDOWS and state == 'checkpoint' and service == 'active':
+        elif state == 'checkpoint' and (WINDOWS or service == 'active'):
             details += (text('tui_relay_metrics_unavailable', lang),)
         choice = ui.choose(text('tui_relay',lang),items,status=details,selected=selected)
         if choice is None:
@@ -1190,7 +1202,8 @@ def tui_main(args,lang,controller):
                 return 1,''
         if command == ('tui-relay-overview',):
             if WINDOWS:
-                return 0,json.dumps({'hostState': read_windows_relay_overview(controller.directory)['hostState']})
+                view = _windows_relay_runtime_overview(controller)
+                return 0,json.dumps({key: value for key, value in view.items() if key != 'recovery'})
             if sys.platform == 'linux':
                 return 0,json.dumps(read_relay_overview(controller.directory))
         if command == ('tui-relay-reset-progress',):
@@ -1711,11 +1724,24 @@ def publish_desktop_status(controller):
         raise ValueError('Unable to publish Manager status')
 
 
+def _windows_relay_runtime_overview(controller):
+    def observe():
+        try:
+            response = host('relay-runtime-status', controller.root, timeout=4)
+            if response.returncode == 0 and 0 < len(response.stdout) <= 4097:
+                return json.loads(response.stdout)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            pass
+        return None
+
+    return read_windows_relay_overview(controller.directory, observe if WINDOWS else None)
+
+
 def desktop_execute(controller,action,request):
     if action == 'relay-overview':
         if request:
             raise ValueError('Invalid Relay overview request')
-        return read_windows_relay_overview(controller.directory)
+        return _windows_relay_runtime_overview(controller)
     if action == 'snapshot':
         publish_desktop_status(controller)
         if WINDOWS and (not controller.state_file.exists() or (controller.directory/'setup.json').exists()):

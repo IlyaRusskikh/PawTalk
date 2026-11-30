@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -149,6 +151,41 @@ class RelayOverviewTest(unittest.TestCase):
                              {'hostState': 'quarantined', 'recovery': empty | {'available': False}})
             self.write('installed.json', windows_installed | {'localPackage': checksum})
             self.assertEqual(read_windows_relay_overview(self.directory), unavailable)
+
+    def test_windows_runtime_observation_checks_installed_scope_and_redacts_attestation(self):
+        checksum = 'b' * 64
+        self.write('installed.json', self.installed | {'windows': {'sha256': checksum}})
+        self.floor()
+        installed = (self.directory / 'installed.json').read_bytes()
+        sample = {
+            'version': 1, 'serverId': 'c' * 32, 'observedAtMs': time.time_ns() // 1_000_000,
+            'desiredMode': 'running', 'appliedMode': None, 'health': 'unknown', 'pressure': 'unknown',
+            'metrics': {'profiles': {'value': 2}},
+        }
+        signed = {'binding': {'project': self.project, 'relayId': self.authority['relayId'],
+                              'generation': self.authority['generation'], 'runtimeId': 'a' * 32},
+                  'stateBinding': hashlib.sha256(installed).hexdigest(), 'head': self.head, 'sample': sample}
+        with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {checksum: 2}):
+            baseline = read_windows_relay_overview(self.directory)
+            self.assertEqual(read_windows_relay_overview(self.directory, lambda: None), baseline)
+            result = read_windows_relay_overview(self.directory, lambda: signed)
+            self.assertEqual(result, baseline | {'runtimeObservation': {
+                'observedAtMs': sample['observedAtMs'], 'metrics': sample['metrics'],
+            }})
+            self.assertEqual(read_windows_relay_overview(self.directory, lambda: signed | {'head': self.successor}), baseline)
+            self.write('transaction.json', {'state': 'validation'})
+            deferred = lambda: self.fail('transaction or quarantine contacted the owner')
+            self.assertEqual(read_windows_relay_overview(self.directory, deferred), baseline)
+            (self.directory / 'transaction.json').unlink()
+
+            def quarantine():
+                self.floor(quarantined=True)
+                return signed
+
+            after = read_windows_relay_overview(self.directory, quarantine)
+            self.assertEqual(after['hostState'], 'quarantined')
+            self.assertNotIn('runtimeObservation', after)
+            self.assertEqual(read_windows_relay_overview(self.directory, deferred), after)
 
     def test_windows_current_reset_requires_exact_authority(self):
         checksum = 'b' * 64

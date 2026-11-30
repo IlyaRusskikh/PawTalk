@@ -200,6 +200,7 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		terminal = &windowsRelayTerminalCapture{launch: capability, stateBinding: stateBinding,
 			limits:   windowsRelayCheckpointLimits{AttachmentLimit: 2, TotalLimit: 16 << 20, BrokerLimit: brokerLimit},
 			requests: make(chan windowsRelayCheckpointRequest),
+			status:   make(chan windowsRelayRuntimeStatusRequest),
 			command: func(ctx context.Context, args []string) *exec.Cmd {
 				cmd := exec.CommandContext(ctx, python, append([]string{"-B", "-I", fixture}, args...)...)
 				cmd.Stderr = os.Stderr
@@ -268,6 +269,7 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		})
 		if terminal != nil {
 			launch.terminal = terminal.requests
+			launch.status = terminal.status
 		}
 		defer func() {
 			launch.cancel(errWindowsRelayManagedStopRequested)
@@ -361,7 +363,25 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 			time.Sleep(30 * time.Millisecond)
 		}
 		client.CloseIdleConnections()
-		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, func(ctx context.Context, operation string) error {
+		var runtimeBrokerLimit int64
+		if embedded && os.Getenv("PAWTALK_TEST_RELAY_LEGACY_RUNTIME_STATUS") != "1" {
+			raw, err := os.ReadFile(filepath.Join(dir, "fixture-runtime-broker-limit"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtimeBrokerLimit, err = strconv.ParseInt(string(raw), 10, 64)
+			if err != nil || runtimeBrokerLimit <= 0 {
+				t.Fatal("missing fixture stream limit", err)
+			}
+		}
+		projectRuntimeStatus := func(attestation string) {
+			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "runtime-projection-fixture", root)
+			cmd.Stdin = strings.NewReader(attestation)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("installed Manager did not project the exact runtime sample: %v\n%s", err, output)
+			}
+		}
+		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, runtimeBrokerLimit, projectRuntimeStatus, func(ctx context.Context, operation string) error {
 			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
 			if output, err := cmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("publish, verify and import captured room pair: %w\n%s", err, output)
@@ -491,7 +511,7 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 }
 
 func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user string, launch *windowsRelayManagedLaunch,
-	child *windowsRelaySuspendedChild, publish func(context.Context, string) error) {
+	child *windowsRelaySuspendedChild, runtimeBrokerLimit int64, projectRuntimeStatus func(string), publish func(context.Context, string) error) {
 	t.Helper()
 	sid, err := windows.StringToSid(user)
 	if err != nil {
@@ -516,6 +536,7 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	finished := make(chan struct{})
 	transport := &windowsRelayHostPipe{pipe: pipe, process: parent}
 	callbackErrors := make(chan error, 2)
+	owner := windowsRelayResidentOwner{root: root, life: ctx, run: &windowsRelayResidentRun{launch: launch}}
 	go func() {
 		defer close(finished)
 		defer windows.CloseHandle(pipe)
@@ -536,7 +557,7 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 				err := publish(ctx, operation)
 				callbackErrors <- err
 				return err
-			})
+			}, owner.observeRuntime)
 		})
 	}()
 	defer func() { cancel(); <-finished }()
@@ -545,6 +566,36 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 			var pid uint32
 			return windows.GetNamedPipeServerProcessId(pipe, &pid) == nil && pid == windows.GetCurrentProcessId()
 		})
+	}
+	sample, err := call(windowsRelayObserveRuntime, "")
+	if runtimeBrokerLimit > 0 {
+		var result struct {
+			Sample struct {
+				ObservedAt int64 `json:"observedAtMs"`
+				Sampled    map[string]struct {
+					Value int64  `json:"value"`
+					Limit *int64 `json:"limit"`
+				} `json:"metrics"`
+			} `json:"sample"`
+		}
+		if err != nil || json.Unmarshal([]byte(sample), &result) != nil || result.Sample.ObservedAt <= 0 || len(result.Sample.Sampled) != 5 {
+			t.Fatalf("current installed writer did not authenticate runtime counters: %v", err)
+		}
+		for _, measured := range []string{"profiles", "externalProfiles", "grantRecords", "queueBytes", "attachmentBytes"} {
+			if _, present := result.Sample.Sampled[measured]; !present {
+				t.Fatalf("missing measured %s", measured)
+			}
+		}
+		if usage := result.Sample.Sampled["queueBytes"]; usage.Limit == nil || *usage.Limit != runtimeBrokerLimit || usage.Value <= 0 || usage.Value > runtimeBrokerLimit {
+			t.Fatalf("unexpected exact broker result: %+v", usage)
+		}
+		if result.Sample.Sampled["profiles"].Value != 2 || result.Sample.Sampled["externalProfiles"].Value != 2 ||
+			result.Sample.Sampled["grantRecords"].Value != 2 || result.Sample.Sampled["attachmentBytes"].Value != 0 {
+			t.Fatal("runtime sample does not describe the exact fixture occupancy")
+		}
+		projectRuntimeStatus(sample)
+	} else if err == nil || sample != "" {
+		t.Fatal("an unsupported installed Server supplied a runtime observation")
 	}
 	operation, err := call(windowsRelayCaptureRoom, "")
 	if !errors.Is(err, errWindowsRelayCheckpointPair) || !windowsRelayLaunchHex(operation, 32) {
@@ -558,6 +609,9 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	<-callbackErrors // The completed capture sent a result before returning its operation.
 	if drained, err := observeWindowsRelayChildDrained(child.process.Process, child.job); !drained || err != nil {
 		t.Fatalf("retirement completed without a drained Job: %v", err)
+	}
+	if observed, err := call(windowsRelayObserveRuntime, ""); observed != "" || err == nil {
+		t.Fatal("a retired writer supplied a runtime observation")
 	}
 	retry, err := call(windowsRelayPublishRoom, operation)
 	if err != nil || retry != operation {

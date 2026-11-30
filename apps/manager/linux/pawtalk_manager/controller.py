@@ -450,7 +450,7 @@ def read_relay_overview(directory):
     return {'hostState': state}
 
 
-def read_windows_relay_overview(directory):
+def read_windows_relay_overview(directory, observe=None):
     """Project the Windows host evidence and reset journal under the same lock."""
     def read(directory):
         state, authority = _read_relay_overview_locked(directory, windows=True)
@@ -460,11 +460,44 @@ def read_windows_relay_overview(directory):
                 recovery = _read_relay_reset_progress_locked(directory, authority=authority)
             except (OSError, ValueError, RecursionError):
                 pass  # An unreadable reset journal does not erase the host checkpoint.
-        return {'hostState': state, 'recovery': recovery}
+        view = {'hostState': state, 'recovery': recovery}
+        if observe is None or state != 'checkpoint':
+            return view, None
+        try:
+            if _read_relay_record(directory / 'transaction.json', 256 * 1024, 'Manager transaction') is not None:
+                return view, None
+            installed = _read_relay_file(directory / 'installed.json', 4 * 1024 * 1024, 'Windows installed Server state')
+            parsed = loads(installed.decode('utf-8')) if installed is not None else None
+        except (OSError, ValueError, RecursionError):
+            return view, None
+        if not isinstance(parsed, dict) or not _relay_observation_matches(parsed.get('project'), r'pawtalk-[a-f0-9]{12}'):
+            return view, None
+        return view, {'project': parsed['project'], 'relayId': authority['relayId'], 'generation': authority['generation'],
+                      'head': _relay_authority_head(authority['committed']), 'stateBinding': hashlib.sha256(installed).hexdigest()}
 
-    not_installed = {'hostState': 'not-installed', 'recovery': _relay_progress(True)}
-    unavailable = {'hostState': 'unavailable', 'recovery': _relay_progress(False)}
-    return _read_relay_view(directory, read, not_installed, unavailable)
+    not_installed = {'hostState': 'not-installed', 'recovery': _relay_progress(True)}, None
+    unavailable = {'hostState': 'unavailable', 'recovery': _relay_progress(False)}, None
+    view, before = _read_relay_view(directory, read, not_installed, unavailable)
+    if before is None:
+        return view
+    reply = observe()
+    view, after = _read_relay_view(directory, read, not_installed, unavailable)
+    if reply is None or before != after:
+        return view
+    fields = {'binding', 'stateBinding', 'head', 'sample'}
+    try:
+        if not isinstance(reply, dict) or set(reply) != fields:
+            return view
+        project, relay_id, generation, _ = _relay_host_binding_scope(reply['binding'], 'runtime status')
+        if (project, relay_id, generation, _relay_authority_head(reply['head']), reply['stateBinding']) != (
+                after['project'], after['relayId'], after['generation'], after['head'], after['stateBinding']):
+            return view
+        from .relay_status import decode_verified_runtime_projection, validate_runtime_projection
+        projection = decode_verified_runtime_projection(json.dumps(reply['sample'], separators=(',', ':')).encode())
+        view['runtimeObservation'] = validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
+    except (ImportError, ValueError, RecursionError):
+        pass
+    return view
 
 
 def read_relay_reset_progress(directory):

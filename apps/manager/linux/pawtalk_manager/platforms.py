@@ -25,11 +25,11 @@ def sync_directory(path):
         os.close(fd)
 
 
-def host(*args,input=None):
+def host(*args,input=None,timeout=180):
     executable = os.environ.get('PAWTALK_MANAGER_HOST')
     if not executable or not Path(executable).is_absolute():
         raise ValueError('Run through the installed pawtalkctl.exe')
-    return subprocess.run([executable,*map(str,args)],input=input,capture_output=True,timeout=180)
+    return subprocess.run([executable,*map(str,args)],input=input,capture_output=True,timeout=timeout)
 
 
 def secure(path):

@@ -56,8 +56,17 @@ app.whenReady().then(async()=>{
    assert.equal(relayTimes[1],new Date(lastConfirmed.recordedAtMs).toISOString(),'history shows the time of the saved result');
    await run(`window.managerFixture.relay(${JSON.stringify({hostState:'checkpoint',recovery:{available:true,current,lastConfirmed:{...current,recordedAtMs:lastConfirmed.recordedAtMs}}})})`);
    await click(t('refresh'));await until(relayText('relayCurrentOutcomeRecorded'),'outcome matches the exact current operation');
-   await run(`window.managerFixture.relay(${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})})`);
+   assert.ok(await run(relayText('relayRuntimeCountersUnavailable')),'an older Server leaves counters unavailable');
+   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now()-4000,metrics:{profiles:{value:2},queueBytes:{value:83,limit:65536}}}})`);
+   await click(t('refresh'));await until(relayText('relayObservedAt'),'live aggregate timestamp');
+   assert.ok(await run(relayText('relayMetricProfiles')));
+   assert.ok(await run(relayText('relayMetricQueueBytes')));
+   assert.equal(await run(relayText('relayMetricAttachmentBytes')),false,'an unmeasured counter is omitted');
+   assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'sample does not imply delivery readiness');
+   await until(relayText('relayRuntimeCountersUnavailable'),'old sample expires without a new read');
+   await run(`window.managerFixture.relay({...${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2}}}})`);
    await click(t('refresh'));await until(relayText('relayCurrentOutcomeUnconfirmed'),'historical outcome retained separately');
+   assert.equal(await run(relayText('relayObservedAt')),false,'quarantine omits even a fresh sample');
    await run('window.managerFixture.failNext("disconnected")');await click(t('refresh'));
    await until(relayText('relayRecordUnavailable'),'Relay transport failure');
    assert.ok(await run(relayText('relayStaleRecord')),'transport failure retains historical outcome');
@@ -70,7 +79,7 @@ app.whenReady().then(async()=>{
    await click(t('refresh'));await until(relayText('relayCheckpointRecorded'),'successful host refresh');
    assert.ok(await run(relayText('relayNoHistory')),'verified empty history replaces stale evidence');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'checkpoint does not prove delivery');
-   assert.deepEqual(await run(`window.managerFixture.calls().slice(${beforeRelay})`),Array.from({length:6},()=>({action:'relay-overview',payload:{}})),'Relay overview only reads its own payload-free endpoint');
+   assert.deepEqual(await run(`window.managerFixture.calls().slice(${beforeRelay})`),Array.from({length:7},()=>({action:'relay-overview',payload:{}})),'Relay overview only reads its own payload-free endpoint');
    await click(t('relayOpenDiagnostics'));await until(`document.querySelector('h1').textContent===${JSON.stringify(t('diagnostics'))}`,'open diagnostics from Relay');
    await click(t('network'));assert.equal(await run(`document.querySelector('input[type=number]').value`),'18445','Relay refresh preserves unsaved settings');
    await setInput('input[type=number]','18443');

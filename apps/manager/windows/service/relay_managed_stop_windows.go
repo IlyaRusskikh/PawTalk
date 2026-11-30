@@ -28,6 +28,7 @@ type windowsRelayManagedLaunch struct {
 	done     chan struct{}
 	err      error
 	terminal chan windowsRelayCheckpointRequest
+	status   chan windowsRelayRuntimeStatusRequest
 }
 
 // The resident owner must keep this lease for the exact run until its outcome
@@ -39,7 +40,7 @@ func startWindowsRelayManagedLaunch(ctx context.Context, plan windowsRelayVerifi
 	}
 	if plan.checkpoint != nil {
 		plan.terminal = &windowsRelayTerminalCapture{launch: plan.checkpoint, stateBinding: plan.stateBinding,
-			limits: plan.checkpointLimits, requests: make(chan windowsRelayCheckpointRequest)}
+			limits: plan.checkpointLimits, requests: make(chan windowsRelayCheckpointRequest), status: make(chan windowsRelayRuntimeStatusRequest)}
 	}
 	launch := superviseWindowsRelayManagedLaunch(ctx, func(ctx context.Context) error {
 		if plan.checkpoint != nil {
@@ -49,6 +50,7 @@ func startWindowsRelayManagedLaunch(ctx context.Context, plan windowsRelayVerifi
 	})
 	if plan.terminal != nil {
 		launch.terminal = plan.terminal.requests
+		launch.status = plan.terminal.status
 	}
 	return launch, nil
 }

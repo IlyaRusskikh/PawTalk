@@ -1,10 +1,18 @@
-import {useEffect, useRef, useState} from 'react';
+import {Fragment, useEffect, useRef, useState} from 'react';
 
 type Checkpoint = {id: string; generation: string};
 type ConfirmedCheckpoint = Checkpoint & {recordedAtMs: number};
+const metricLabels = {
+  profiles: 'relayMetricProfiles', externalProfiles: 'relayMetricExternalProfiles', grantRecords: 'relayMetricGrantRecords',
+  queueBytes: 'relayMetricQueueBytes', attachmentBytes: 'relayMetricAttachmentBytes',
+};
+type MetricName = keyof typeof metricLabels;
+type RuntimeObservation = {observedAtMs: number; metrics: Partial<Record<MetricName, {value: number; limit?: number}>>};
+const runtimeObservationLifetimeMs = 5000;
 type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
   recovery: {available: boolean; current: Checkpoint | null; lastConfirmed: ConfirmedCheckpoint | null};
+  runtimeObservation?: RuntimeObservation;
 };
 
 type Props = {
@@ -29,6 +37,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const [lastConfirmed, setLastConfirmed] = useState<ConfirmedCheckpoint | null>(null);
   const [attemptedAt, setAttemptedAt] = useState<Date | null>(null);
   const [request, setRequest] = useState<'idle' | 'reading' | 'ready' | 'failed'>('idle');
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const requestId = useRef(0);
 
   async function refresh() {
@@ -59,6 +68,24 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   }, [blocked, request]);
 
   const record = request === 'ready' && snapshot?.hostState !== 'unavailable' ? snapshot : null;
+  const observation = record?.hostState === 'checkpoint' ? record.runtimeObservation : undefined;
+  useEffect(() => {
+    setExpiresAt(null);
+    if (!observation || !Number.isSafeInteger(observation.observedAtMs)) return;
+    const now = Date.now();
+    const expiry = observation.observedAtMs + runtimeObservationLifetimeMs;
+    if (observation.observedAtMs > now || expiry <= now) return;
+    setExpiresAt(expiry);
+    const timeout = window.setTimeout(() => setExpiresAt(null), expiry - now);
+    return () => window.clearTimeout(timeout);
+  }, [observation]);
+  const metrics = observation && expiresAt === observation.observedAtMs + runtimeObservationLifetimeMs && Date.now() < expiresAt ?
+    (Object.keys(metricLabels) as MetricName[]).map(name => {
+      const metric = observation.metrics?.[name];
+      if (!metric || !Number.isSafeInteger(metric.value) || metric.value < 0 ||
+          (metric.limit !== undefined && (!Number.isSafeInteger(metric.limit) || metric.limit < 0))) return null;
+      return {name, ...metric};
+    }).filter(metric => metric !== null) : [];
   const hostStatus = request === 'idle' ? 'relayWaiting' : request === 'reading' ? 'relayReading' :
     record ? hostStatusKeys[record.hostState] : 'relayRecordUnavailable';
   const current = record?.recovery.available ? record.recovery.current : null;
@@ -72,6 +99,16 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <dt>Community</dt><dd>{communityStatus}</dd>
           <dt>{t('relayDelivery')}</dt><dd>{t('relayDeliveryUnconfirmed')}</dd>
         </dl>
+        {record?.hostState === 'checkpoint' && (observation && metrics.length ? <>
+          <h3>{t('relayRuntimeCounters')}</h3>
+          <dl className="relay-facts">
+            <dt>{t('relayObservedAt')}</dt>
+            <dd><time dateTime={new Date(observation.observedAtMs).toISOString()}>{new Intl.DateTimeFormat(language, {timeStyle: 'medium'}).format(observation.observedAtMs)}</time></dd>
+            {metrics.map(({name, value, limit}) => <Fragment key={name}>
+              <dt>{t(metricLabels[name])}</dt><dd>{value}{limit !== undefined && ` / ${limit}`}</dd>
+            </Fragment>)}
+          </dl>
+        </> : <p>{t('relayRuntimeCountersUnavailable')}</p>)}
       </section>
       <section className="card" aria-labelledby="relay-host-heading">
         <h2 id="relay-host-heading">{t('relayHostRecord')}</h2>

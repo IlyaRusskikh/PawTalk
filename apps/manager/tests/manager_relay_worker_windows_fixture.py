@@ -90,6 +90,16 @@ def publish_retired_fixture(root, operation):
     return 0
 
 
+def project_runtime_status_fixture(root):
+    checkpoint_fixture_setup()
+    instance = controller.Controller(Path(root))
+    attestation = json.load(sys.stdin)
+    overview = controller.read_windows_relay_overview(instance.directory, lambda: attestation)
+    expected = {key: attestation['sample'][key] for key in ('observedAtMs', 'metrics')}
+    if overview['hostState'] != 'checkpoint' or overview['runtimeObservation'] != expected:
+        raise ValueError('Unable to project the exact runtime attestation')
+
+
 def _open_peer(name):
     deadline = time.monotonic() + 2
     while True:
@@ -165,6 +175,8 @@ if __name__ == '__main__':
         raise SystemExit(0)
     if sys.argv[1] == 'publish-retired-fixture':
         raise SystemExit(publish_retired_fixture(*sys.argv[2:]))
+    if sys.argv[1] == 'runtime-projection-fixture':
+        raise SystemExit(project_runtime_status_fixture(*sys.argv[2:]))
     if sys.argv[1:] == ['server']:
         raise SystemExit(server())
     if len(sys.argv) == 3 and sys.argv[1] == 'lease':
