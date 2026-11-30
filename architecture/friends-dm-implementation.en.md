@@ -456,6 +456,8 @@ Private candidate extraction rebuilds a bounded GNU tar from verified file data 
 
 Before returning the candidate, Manager invokes the pinned Server image with the candidate volume and the archived SQLite file mounted read-only. Server verifies the archived digest, checks database integrity and compares both SQLite copies against the retired authority head. It compares their logical schemas, typed rows and the row order used for Community retention and migration, allowing differences in page layout and SQLite planner statistics. Other database differences or an unresolved SQLite journal block this same-generation preparation path. Community recovery with Relay quarantined remains available through the ordinary restore path. Candidate selection, broker restoration and installed Relay activation remain pending.
 
+A disposable Docker fixture runs the actual Linux Server verifier as UID 65532 with read-only named volumes and a bounded scratch mount. The verifier accepted a matching candidate and rejected a changed candidate against the same archived database of about 28 MiB. The fixture uses the development binary and synthetic membership data.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
