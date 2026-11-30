@@ -683,6 +683,8 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
             operation = request.operation_id
             path = ('checkpoint-' + operation, operation, 'membership.sqlite')
             component = next(item for item in relay.components if item.path == path)
+            attachments = [{'ID': item.path[-1], 'Size': item.size, 'SHA256': item.digest}
+                           for item in relay.components if len(item.path) == 3 and item.path[1] == 'attachments-' + operation]
             with tempfile.TemporaryDirectory(dir=controller.directory) as directory, relay.open_component(path) as source:
                 snapshot = os.path.join(directory, 'membership.sqlite')
                 with open(snapshot, 'xb') as destination:
@@ -692,5 +694,6 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
                             raise OSError('Incomplete Community membership verification snapshot')
                 os.chmod(snapshot, 0o444)
                 controller.runtime.verify_recovered_relay_membership(candidate, snapshot, restore_operation=restore_operation,
-                                                                    request=request, digest=component.digest, deadline=deadline)
+                                                                    request=request, digest=component.digest,
+                                                                    attachments=attachments, deadline=deadline)
             return volume, restore_operation

@@ -458,6 +458,8 @@ Before returning the candidate, Manager invokes the pinned Server image with the
 
 A disposable Docker fixture runs the actual Linux Server verifier as UID 65532 with read-only named volumes and a bounded scratch mount. The verifier accepted a matching candidate and rejected a changed candidate against the same archived database of about 28 MiB. The fixture uses the development binary and synthetic membership data.
 
+The Linux candidate check also compares the active generation's ciphertext files with the verified archive manifest. Server holds the room payload lease and checks the exact names, lengths and digests. Missing objects, changed bytes and leftover staged uploads block preparation. Membership comparison accepts matching pairs of the qualified Community and protected standalone schema versions. Broker restoration and selection of the candidate volume remain pending.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

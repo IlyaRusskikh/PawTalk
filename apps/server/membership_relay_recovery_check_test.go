@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -117,5 +118,25 @@ func writeRecoveredMembershipDockerFile(t *testing.T, output, name, source strin
 	_, copyErr := io.Copy(out, in)
 	if err := errors.Join(copyErr, out.Close()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRecoveredRelayMembershipChecksQualifiedProtectedSchema(t *testing.T) {
+	gate, _, request, staging := testRelaySQLiteCheckpointGate(t)
+	ctx := t.Context()
+	if _, err := gate.authority.db.ExecContext(ctx, "PRAGMA user_version="+strconv.Itoa(protectedStandaloneSchemaVersion)); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := gate.produceSQLiteCheckpoint(ctx, staging, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived := filepath.Join(staging.Name(), request.OperationID, relaySQLiteCheckpointFile)
+	restored := filepath.Join(t.TempDir(), membershipDatabaseFile)
+	if _, err := gate.authority.db.ExecContext(ctx, "VACUUM INTO ?", restored); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRecoveredRelayMembership(ctx, restored, archived, gate.authority.scope, request.Head, checkpoint.SHA256); err != nil {
+		t.Fatalf("equivalent qualified protected copies were refused: %v", err)
 	}
 }

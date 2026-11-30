@@ -59,11 +59,15 @@ func verifyRecoveredRelayMembership(ctx context.Context, restored, checkpoint st
 		return err
 	}
 	defer right.Close()
+	schemaVersion := 0
 	for _, db := range []*sql.DB{left, right} {
 		var version int
-		if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != membershipSchemaVersion {
+		if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil ||
+			(version != membershipSchemaVersion && version != protectedStandaloneSchemaVersion) ||
+			(schemaVersion != 0 && version != schemaVersion) {
 			return errRelayRecoveredMembershipMismatch
 		}
+		schemaVersion = version
 		var check string
 		if err := db.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&check); err != nil || check != "ok" {
 			return errRelayRecoveredMembershipMismatch

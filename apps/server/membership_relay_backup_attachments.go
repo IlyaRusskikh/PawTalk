@@ -301,17 +301,21 @@ func verifyRelayAttachmentCheckpoint(ctx context.Context, staging *os.Root, requ
 	if err := checkRelaySQLiteCheckpointDirectory(operation); err != nil {
 		return err
 	}
+	return verifyRelayAttachmentEntries(ctx, operation, checkpoint.Files)
+}
+
+func verifyRelayAttachmentEntries(ctx context.Context, operation *os.Root, entries []relayAttachmentCheckpointEntry) error {
 	directory, err := operation.Open(".")
 	if err != nil {
 		return err
 	}
 	defer directory.Close()
-	if err := matchRelayAttachmentCheckpointNames(checkpoint.Files, func(visit func(string) error) error {
+	if err := matchRelayAttachmentCheckpointNames(entries, func(visit func(string) error) error {
 		return scanRelayAttachmentCheckpointNames(ctx, directory, visit)
 	}); err != nil {
 		return err
 	}
-	for _, entry := range checkpoint.Files {
+	for _, entry := range entries {
 		info, err := operation.Lstat(entry.ID)
 		if err != nil || !info.Mode().IsRegular() || info.Size() != entry.Size {
 			return errRelayAttachmentCheckpointInvalid

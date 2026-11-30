@@ -601,13 +601,16 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                     with archive.extractfile(item) as content:
                         self.assertEqual(content.read(), payloads[item.name])
 
-        def verify_membership(candidate, snapshot, *, restore_operation, request, digest, deadline):
+        def verify_membership(candidate, snapshot, *, restore_operation, request, digest, attachments, deadline):
             self.assertEqual(candidate, imported.call_args.args[0])
             self.assertEqual(restore_operation, imported.call_args.kwargs['restore_operation'])
             self.assertEqual(request.wire(), self.request.wire())
             expected = self.scope.files[self.scope.sqlite]
             self.assertEqual(Path(snapshot).read_bytes(), expected)
             self.assertEqual(digest, hashlib.sha256(expected).hexdigest())
+            media = self.scope.files[self.scope.media]
+            self.assertEqual(attachments, [{'ID': self.scope.media[-1], 'Size': len(media),
+                                            'SHA256': hashlib.sha256(media).hexdigest()}])
 
         with (patch.object(manager.runtime, 'import_backup', side_effect=import_backup) as imported,
               patch.object(manager.runtime, 'verify_recovered_relay_membership', side_effect=verify_membership) as verified,
