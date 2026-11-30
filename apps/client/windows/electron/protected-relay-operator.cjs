@@ -51,21 +51,67 @@ function readRelayOperatorPage(value, cursor) {
   return value;
 }
 
-function prepareRelayOperatorExpiry(access, entry, expiresAtMs, operationId, validUntilMs) {
-  if (!hex(entry.profileId, 64) || !grantId(entry.grantId) || !time(entry.expiresAtMs) || !time(expiresAtMs) ||
-      expiresAtMs === entry.expiresAtMs || !hex(operationId, 64) || !time(validUntilMs)) return null;
-  const body = {
+function operatorMutationBody(access, operationId, profileId, validUntilMs) {
+  return {
     serverId: access.serverId, cutoverDigest: access.cutoverDigest, relayId: access.relayId, generationId: access.generationId,
     originalProfileId: access.originalProfileId, effectiveProfileId: access.effectiveProfileId, deviceId: access.deviceId,
     headRevision: access.head.revision, headOperation: access.head.operation, headDigest: access.head.digest,
-    operationId, grantId: entry.grantId, profileId: entry.profileId, expectedExpiresAtMs: entry.expiresAtMs, expiresAtMs, validUntilMs,
+    operationId, profileId, validUntilMs,
   };
-  const frame = signatureFrame('pawtalk-protected-relay-grant-expiry-v1', body.serverId, body.cutoverDigest,
-    body.relayId, body.generationId, body.originalProfileId, body.effectiveProfileId, body.deviceId,
-    body.headOperation, body.headDigest, String(body.headRevision), body.operationId, body.profileId, body.grantId,
+}
+
+function operatorMutationScope(body) {
+  return [body.serverId, body.cutoverDigest, body.relayId, body.generationId, body.originalProfileId, body.effectiveProfileId,
+    body.deviceId, body.headOperation, body.headDigest, String(body.headRevision), body.operationId, body.profileId];
+}
+
+function prepareRelayOperatorExpiry(access, entry, expiresAtMs, operationId, validUntilMs) {
+  if (!hex(entry.profileId, 64) || !grantId(entry.grantId) || !time(entry.expiresAtMs) || !time(expiresAtMs) ||
+      expiresAtMs === entry.expiresAtMs || !hex(operationId, 64) || !time(validUntilMs)) return null;
+  const body = { ...operatorMutationBody(access, operationId, entry.profileId, validUntilMs),
+    grantId: entry.grantId, expectedExpiresAtMs: entry.expiresAtMs, expiresAtMs };
+  const frame = signatureFrame('pawtalk-protected-relay-grant-expiry-v1', ...operatorMutationScope(body), body.grantId,
     String(body.expectedExpiresAtMs), String(body.expiresAtMs), String(body.validUntilMs));
   return { body, frame };
 }
 
+function readRelayOperatorProfileStatus(value, profileId) {
+  if (!exact(value, ['head', 'profileId', 'banRevision', 'banned']) || !validHead(value.head) ||
+      !hex(profileId, 64) || value.profileId !== profileId || !Number.isSafeInteger(value.banRevision) || value.banRevision < 0 ||
+      typeof value.banned !== 'boolean' || value.banned && value.banRevision === 0) return null;
+  return value;
+}
+
+function prepareRelayOperatorAction(access, review, operationId) {
+  if (review.kind === 'expiry') {
+    const operation = prepareRelayOperatorExpiry(access, review.entry, review.expiresAtMs, operationId, review.validUntilMs);
+    return operation && { ...operation, path: 'grants/expiry' };
+  }
+  if (!hex(review.profileId, 64) || !hex(operationId, 64) || !time(review.validUntilMs)) return null;
+  const body = operatorMutationBody(access, operationId, review.profileId, review.validUntilMs);
+  const scope = operatorMutationScope(body);
+  const deadline = String(body.validUntilMs);
+  switch (review.kind) {
+    case 'issue': {
+      if (!hex(review.grantId, 64) || !time(review.expiresAtMs)) return null;
+      return { path: 'grants/issue', body: { ...body, grantId: review.grantId, expiresAtMs: review.expiresAtMs },
+        frame: signatureFrame('pawtalk-protected-relay-grant-issue-v1', ...scope, review.grantId, String(review.expiresAtMs), deadline) };
+    }
+    case 'revoke': {
+      if (!grantId(review.entry?.grantId) || !time(review.entry.expiresAtMs) || review.entry.profileId !== review.profileId) return null;
+      return { path: 'grants/revoke', body: { ...body, grantId: review.entry.grantId, expectedExpiresAtMs: review.entry.expiresAtMs },
+        frame: signatureFrame('pawtalk-protected-relay-grant-revoke-v1', ...scope, review.entry.grantId, String(review.entry.expiresAtMs), deadline) };
+    }
+    case 'ban':
+    case 'lift': {
+      if (!Number.isSafeInteger(review.expectedBanRevision) || review.expectedBanRevision < 0) return null;
+      const banned = review.kind === 'ban';
+      return { path: 'profiles/ban', body: { ...body, expectedBanRevision: review.expectedBanRevision, banned },
+        frame: signatureFrame('pawtalk-protected-relay-profile-ban-v1', ...scope, String(review.expectedBanRevision), String(banned), deadline) };
+    }
+    default: return null;
+  }
+}
+
 module.exports = { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorIntentMs, hasScope,
-  sameHead, sameRelayOperator, validCursor, validHead, readRelayOperatorAccess, readRelayOperatorPage, prepareRelayOperatorExpiry };
+  sameHead, sameRelayOperator, validCursor, validHead, readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction };

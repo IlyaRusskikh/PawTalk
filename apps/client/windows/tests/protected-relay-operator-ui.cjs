@@ -35,18 +35,31 @@ app.whenReady().then(async () => {
       const profile = '8'.repeat(64);
       const now = Date.now();
       const expiry = now + 86_400_000;
+      let banned = false;
+      let staged;
       window.relayCalls = [];
       window.desktop.membership = async (action, input) => {
         if (!action.startsWith('relay.operator.')) return saved(action, input);
         window.relayCalls.push({ action, input });
         if (action.endsWith('.access')) return { value: role === 'community' ? null : { canList: role !== 'view' } };
-        if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), hasMore: !input.pageId, canEdit: role === 'manage', entries: [
+        if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), hasMore: !input.pageId, canEdit: role === 'manage' || role === 'mutate',
+          ...(role === 'mutate' && { canReadProfileStatus: true, canMutate: true }), entries: [
           { profileId: profile, grantId: 'grant-1', source: 1, issuedAtMs: now, expiresAtMs: expiry },
           { profileId: 'old_profile', grantId: 'old_grant', source: 2, issuedAtMs: now, expiresAtMs: expiry },
         ] } };
         if (action.endsWith('.previewExpiry')) return { value: { previewId: 'b'.repeat(32), profileId: input.profileId, grantId: input.grantId,
           oldExpiresAtMs: expiry, expiresAtMs: input.expiresAtMs, validUntilMs: now + 45_000 } };
         if (action.endsWith('.commitExpiry')) return { error: { code: 'RELAY_GRANT_CHANGED' } };
+        if (action.endsWith('.profileStatus')) return { value: { profileId: input.profileId, banned } };
+        if (action.endsWith('.previewAction')) {
+          staged = input;
+          return { value: { previewId: 'c'.repeat(32), profileId: input.profileId, grantId: input.grantId || (input.kind === 'issue' ? 'd'.repeat(64) : undefined),
+            expiresAtMs: input.expiresAtMs, validUntilMs: now + 45_000 } };
+        }
+        if (action.endsWith('.commitAction')) {
+          if (staged.kind === 'ban' || staged.kind === 'lift') banned = staged.kind === 'ban';
+          return { value: { kind: staged.kind } };
+        }
         return { value: undefined };
       };
     })()`);
@@ -116,6 +129,41 @@ app.whenReady().then(async () => {
       await until(`document.querySelector(${JSON.stringify(content + ' [role=alert]')})?.textContent.includes(${JSON.stringify(changed)})`, 'Stale commit clears the list and asks for refresh');
       assert.equal(await run(`!!${button(edit)}`), false);
       assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('.commitExpiry')).length"), 1);
+      await openFixture(language, 'mutate');
+      await until(`!!${button('Relay', nav)}`, 'Expanded Relay panel appears');
+      await click('Relay', nav);
+      const checkProfile = word('Проверить профиль Relay', 'Check Relay profile');
+      await until(`!!${button(checkProfile)}`, 'Status lookup available after capability projection');
+      await run(`(() => {
+        const input = document.querySelector(${JSON.stringify(content)} + ' input:not([type=datetime-local])');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '8'.repeat(64));
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      async function act(kind, label, expected, withDate = false) {
+        const selector = `${content} .modal-actions button`;
+        await until(`!!${button(label, selector)}`, 'Explicit action becomes available: ' + kind);
+        await click(label, selector);
+        if (withDate) await enterDate();
+        await click(review);
+        await until(`!!${button(confirm)}`, 'Explicit confirmation for ' + kind);
+        const lastReview = await run("window.relayCalls.filter(call => call.action.endsWith('.previewAction')).at(-1).input");
+        assert.equal(lastReview.kind, kind);
+        assert.equal(lastReview.profileId, '8'.repeat(64));
+        if (kind === 'revoke') assert.equal(lastReview.grantId, 'grant-1');
+        const commits = await run("window.relayCalls.filter(call => call.action.endsWith('.commitAction')).length");
+        await click(confirm);
+        await until(`document.querySelector(${JSON.stringify(content + ' [role=status]')})?.textContent.includes(${JSON.stringify(expected)})`, 'Confirmation receipt for ' + kind);
+        assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('.commitAction')).length"), commits + 1);
+        assert.deepEqual(await run("Object.keys(window.relayCalls.filter(call => call.action.endsWith('.commitAction')).at(-1).input).sort()"), ['previewId', 'serverId']);
+        await until(`!!${button(checkProfile)}`, 'List refreshed after ' + kind);
+      }
+      await click(checkProfile);
+      await act('issue', word('Выдать допуск Relay', 'Issue Relay grant'), word('Допуск Relay выдан.', 'Relay grant issued.'), true);
+      await act('revoke', word('Отозвать допуск Relay', 'Revoke Relay grant'), word('Допуск Relay отозван.', 'Relay grant revoked.'));
+      await click(checkProfile);
+      await act('ban', word('Заблокировать профиль в Relay', 'Ban profile from Relay'), word('Профиль заблокирован в Relay.', 'Profile is banned from Relay.'));
+      await click(checkProfile);
+      await act('lift', word('Снять блокировку профиля в Relay', 'Lift Relay profile ban'), word('Блокировка профиля в Relay снята.', 'Relay profile ban lifted.'));
       console.log(`PASS Relay operator settings (${language})`);
     }
   } finally { win.destroy(); }

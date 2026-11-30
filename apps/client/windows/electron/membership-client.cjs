@@ -12,7 +12,7 @@ const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, hasScope: hasRelayOperatorScope,
   sameHead: sameRelayHostHead, sameRelayOperator, validCursor: validRelayOperatorCursor, validHead: validRelayHostHead,
-  readRelayOperatorAccess, readRelayOperatorPage, prepareRelayOperatorExpiry } = require('./protected-relay-operator.cjs');
+  readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction } = require('./protected-relay-operator.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
@@ -502,6 +502,9 @@ class MembershipClient {
             [...details.reason].length <= maxReasonLength && !/[\p{Cc}\p{Cs}]/u.test(details.reason)) error.details.reason = details.reason;
       }
       throw error;
+    }
+    if (path === '/api/v3/relay/operator/access') {
+      return { result, mutations: response.headers?.get?.('PawTalk-Relay-Operator-Actions') === 'issue,revoke,ban' };
     }
     return result;
   }
@@ -2476,9 +2479,9 @@ class MembershipClient {
       if (error.status === 404 || error.status === 403 && error.code === 'RELAY_OPERATOR_DENIED') return null;
       throw error;
     }
-    const access = readRelayOperatorAccess(result, connection);
+    const access = readRelayOperatorAccess(result?.result, connection);
     if (!access) throw failure('INVALID_API_RESPONSE');
-    return access;
+    return { ...access, mutations: result.mutations };
   }
 
   async listProtectedRelayGrants(connection, access, cursor, requireCurrent) {
@@ -2492,12 +2495,25 @@ class MembershipClient {
     return page.grants;
   }
 
+  async readProtectedRelayProfileStatus(connection, access, profileId, requireCurrent) {
+    if (!access.mutations || !hasRelayOperatorScope(access, relayOperatorView | relayOperatorUsersView)) throw failure('RELAY_OPERATOR_DENIED');
+    const result = await this.#relayOperatorRequest(connection, 'profiles/status', { profileId }, requireCurrent);
+    const status = readRelayOperatorProfileStatus(result, profileId);
+    if (!status) throw failure('INVALID_API_RESPONSE');
+    if (!sameRelayHostHead(status.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    return { profileId, banned: status.banned, revision: status.banRevision };
+  }
+
   async changeProtectedRelayGrantExpiry(connection, review, requireCurrent) {
+    await this.changeProtectedRelayOperator(connection, { ...review, kind: 'expiry' }, requireCurrent);
+    return { expiresAtMs: review.expiresAtMs };
+  }
+
+  async changeProtectedRelayOperator(connection, review, requireCurrent) {
     const { access, entry, expiresAtMs, openedAt, validUntilMs } = review;
     const fresh = await this.readProtectedRelayOperator(connection, requireCurrent);
-    if (!fresh || !hasRelayOperatorScope(fresh, relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage)) {
-      throw failure('RELAY_OPERATOR_DENIED');
-    }
+    if (!fresh || !hasRelayOperatorScope(fresh, relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage) ||
+        (review.kind !== 'expiry' && !fresh.mutations)) throw failure('RELAY_OPERATOR_DENIED');
     if (!sameRelayOperator(access, fresh) || !sameRelayHostHead(access.head, fresh.head)) throw failure('RELAY_GRANT_CHANGED');
     const session = this.#relayOperatorSession(connection);
     const saved = await this.credentials.load('pawtalk:identity:v2', { required: true });
@@ -2506,17 +2522,17 @@ class MembershipClient {
     const now = Date.now();
     if (!requireCurrent() || this.#relayOperatorSession(connection) !== session || local.deviceId !== fresh.deviceId ||
         local.profileId !== fresh.originalProfileId || now < openedAt || now >= validUntilMs ||
-        entry.expiresAtMs <= now || expiresAtMs <= now || connection.expiresAt < validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
+        (entry && entry.expiresAtMs <= now) || (expiresAtMs !== undefined && expiresAtMs <= now) ||
+        connection.expiresAt < validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
     const operationId = randomBytes(32).toString('hex');
-    const operation = prepareRelayOperatorExpiry(fresh, entry, expiresAtMs, operationId, validUntilMs);
+    const operation = prepareRelayOperatorAction(fresh, review, operationId);
     if (!operation) throw failure('INVALID_INPUT');
-    const receipt = await this.#relayOperatorRequest(connection, 'grants/expiry', {
+    const receipt = await this.#relayOperatorRequest(connection, operation.path, {
       ...operation.body, signature: sign(null, operation.frame, local.device).toString('base64url'),
     }, requireCurrent);
     if (!validRelayHostHead(receipt) || receipt.revision !== fresh.head.revision + 1 || receipt.operation !== operationId) {
       throw failure('INVALID_API_RESPONSE');
     }
-    return { expiresAtMs };
   }
 
   async readProtectedAudit(connection, before) {

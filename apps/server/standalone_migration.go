@@ -150,6 +150,9 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 	}
 	gate := relay.mailbox.gate
 	operator := newProtectedRelayOperatorHTTP(runtime, gate)
+	if operator != nil {
+		operator.mailbox = &relay.mailbox
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Pass the request unchanged before the Community mux can clean the path.
 		if r.URL.Path == relayMailboxHTTPPath {

@@ -59,12 +59,12 @@ func (gate *relayAuthorityGate) setRelayProfileBan(ctx context.Context, scope re
 		gate.recordOperation(relayOperationGrantRevoked, int64(len(grants)))
 	}
 	if result.Banned {
-		gate.runtime.retireBannedProfile(profile, grants)
+		gate.runtime.retireRelayGrantSessions(profile, grants)
 	}
 	return result, nil
 }
 
-func (runtime *relaySessionRuntime) retireBannedProfile(profile string, grants []string) {
+func (runtime *relaySessionRuntime) retireRelayGrantSessions(bannedProfile string, grants []string) {
 	revoked := make(map[string]struct{}, len(grants))
 	for _, grant := range grants {
 		revoked[grant] = struct{}{}
@@ -72,12 +72,12 @@ func (runtime *relaySessionRuntime) retireBannedProfile(profile string, grants [
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	for nonce, pending := range runtime.pending {
-		if _, found := revoked[pending.admissionGrantID]; found || pending.Claim.ProfileID == profile {
+		if _, found := revoked[pending.admissionGrantID]; found || pending.Claim.ProfileID == bannedProfile {
 			delete(runtime.pending, nonce)
 		}
 	}
 	for digest, session := range runtime.active {
-		if _, found := revoked[session.GrantID]; found || session.Claim.ProfileID == profile {
+		if _, found := revoked[session.GrantID]; found || session.Claim.ProfileID == bannedProfile {
 			delete(runtime.active, digest)
 		}
 	}

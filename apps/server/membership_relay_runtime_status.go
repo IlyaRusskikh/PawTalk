@@ -24,15 +24,17 @@ type relayRuntimeMetric struct {
 }
 
 type relayRuntimeStatus struct {
-	Version      int                           `json:"version"`
-	ServerID     string                        `json:"serverId"`
-	ObservedAtMS int64                         `json:"observedAtMs"`
-	DesiredMode  string                        `json:"desiredMode"`
-	AppliedMode  *string                       `json:"appliedMode"`
-	Health       string                        `json:"health"`
-	Pressure     string                        `json:"pressure"`
-	Metrics      map[string]relayRuntimeMetric `json:"metrics"`
-	Disk         *relayRuntimeDiskObservation  `json:"disk,omitempty"`
+	Version            int                           `json:"version"`
+	ServerID           string                        `json:"serverId"`
+	ObservedAtMS       int64                         `json:"observedAtMs"`
+	DesiredMode        string                        `json:"desiredMode"`
+	AppliedMode        *string                       `json:"appliedMode"`
+	Health             string                        `json:"health"`
+	Pressure           string                        `json:"pressure"`
+	Metrics            map[string]relayRuntimeMetric `json:"metrics"`
+	Disk               *relayRuntimeDiskObservation  `json:"disk,omitempty"`
+	brokerSampleFailed bool
+	ingressConstrained *bool
 }
 
 type relayRuntimeDiskObservation struct {
@@ -143,7 +145,15 @@ func (gate *relayAuthorityGate) marshalRelayRuntimeStatus(offer byte, status rel
 
 func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, broker *embeddedRelayBroker,
 	send func(context.Context, verifiedRelayHostObservation, relayRuntimeStatus) error) error {
+	return collectRelayRuntimeStatusAuthorized(ctx, mailbox, broker, nil, send)
+}
+
+func collectRelayRuntimeStatusAuthorized(ctx context.Context, mailbox relayDeviceMailbox, broker *embeddedRelayBroker,
+	authorize func(context.Context, *sql.Tx) error, send func(context.Context, verifiedRelayHostObservation, relayRuntimeStatus) error) error {
 	gate := mailbox.gate
+	if gate == nil || gate.runtime == nil || send == nil {
+		return errRelayHostObservationDenied
+	}
 	fence := gate.runtime.store.relayEffectFence()
 	if !fence.TryLock() {
 		return errRelayHostObservationDenied
@@ -165,6 +175,11 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
+		}
+		if authorize != nil {
+			if err := authorize(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT server_id FROM main.server_state WHERE id=1`).Scan(&snapshot.ServerID); err != nil {
 			return err
@@ -205,6 +220,9 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 		return err
 	}
 	snapshot.Disk = gate.resourcePressure.diskObservation(now)
+	if gate.resourcePressure != nil {
+		snapshot.ingressConstrained = new(gate.resourcePressure.constrained(now))
+	}
 	sessionSample, cancelSessions := context.WithTimeout(held, relayRuntimeStatusSessionLimit)
 	var sessionMetric relayRuntimeMetric
 	sessionErr := gate.authorityTransaction(sessionSample, func(ctx context.Context, tx *sql.Tx) error {
@@ -216,14 +234,16 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 	if sessionErr == nil {
 		snapshot.Metrics["connections"] = sessionMetric
 	}
-	if broker.mu.TryRLock() {
+	if broker != nil && broker.mu.TryRLock() {
 		if broker.stream != nil {
 			brokerRead, cancelBrokerRead := context.WithTimeout(held, 250*time.Millisecond)
 			info, infoErr := broker.stream.Info(brokerRead)
 			cancelBrokerRead()
-			if infoErr == nil && info.State.Bytes <= relayHostSafeInteger && info.Config.MaxBytes > 0 &&
+			if infoErr == nil && info != nil && info.State.Bytes <= relayHostSafeInteger && info.Config.MaxBytes > 0 &&
 				info.Config.MaxBytes <= relayHostSafeInteger && info.Config.MaxBytes == broker.backupMaxStoreBytes {
 				snapshot.Metrics["queueBytes"] = relayRuntimeMetric{Value: int64(info.State.Bytes), Limit: new(info.Config.MaxBytes)}
+			} else {
+				snapshot.brokerSampleFailed = true
 			}
 		}
 		broker.mu.RUnlock()

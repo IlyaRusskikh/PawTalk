@@ -88,12 +88,20 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	}
 	before := fixture.transitions
 	invoke("manage")
-	if fixture.transitions != before+2 {
-		t.Fatalf("wanted one Host prepare/commit, transitions %d→%d", before, fixture.transitions)
+	if fixture.transitions != before+10 {
+		t.Fatalf("wanted one Host prepare/finalize per approved action, transitions %d→%d", before, fixture.transitions)
 	}
 	var actual int64
 	if err := runtime.store.db.QueryRowContext(ctx, `SELECT expires_at_ms FROM relay_admission_grants WHERE grant_id=?`, grant.ID).Scan(&actual); err != nil ||
 		actual != input["afterMs"] {
 		t.Fatalf("signed requested expiry did not persist: %d %v", actual, err)
+	}
+	var count, banRevision int
+	var banned bool
+	if err := runtime.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_admission_grants WHERE profile_id=? AND revoked_at_ms IS NOT NULL`, grant.ProfileID).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("the exact granted branches were not durably retired: %d %v", count, err)
+	}
+	if err := runtime.store.db.QueryRowContext(ctx, `SELECT revision,banned FROM relay_admission_profile_bans WHERE profile_id=?`, grant.ProfileID).Scan(&banRevision, &banned); err != nil || banRevision != 2 || banned {
+		t.Fatalf("expected successful ban and lift, revision %d banned %v err %v", banRevision, banned, err)
 	}
 }

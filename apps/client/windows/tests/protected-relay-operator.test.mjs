@@ -148,3 +148,86 @@ test('pagination hides the cursor, binds it to the current page and restarts on 
   fixtureState.view.head = { ...head, revision: 4 };
   await assert.rejects(fixtureState.call('list', { pageId: refreshed.pageId }), { code: 'RELAY_GRANT_CHANGED' });
 });
+
+test('expanded operator actions require a verified advertisement and preserve exact typed target confirmations', async () => {
+  const state = await fixture();
+  const { call, start, view, local, requests } = state;
+  const unmanaged = await start();
+  assert.equal(unmanaged.canMutate, undefined);
+  await assert.rejects(call('previewAction', { pageId: unmanaged.pageId, kind: 'issue', profileId: target.profileId, expiresAtMs: expiry }),
+    { code: 'RELAY_OPERATOR_DENIED' });
+  let banned = false;
+  let revision = 0;
+  let advertise = true;
+  const operations = [];
+  state.replaceVisit(({ path, body }) => {
+    if (path === '/access') return Response.json(view, { headers: advertise ? { 'PawTalk-Relay-Operator-Actions': 'issue,revoke,ban' } : {} });
+    if (path === '/grants/list') return Response.json({ head: view.head, grants: { version: 1, observedAtMs: now, entries: [target] } });
+    if (path === '/profiles/status') {
+      assert.deepEqual(body, { profileId: target.profileId });
+      return Response.json({ head: view.head, ...body, banRevision: revision, banned });
+    }
+    const common = [serverId, cutoverDigest, view.relayId, view.generationId, local.profileId, effectiveProfileId, local.deviceId,
+      view.head.operation, view.head.digest, String(view.head.revision), body.operationId, target.profileId];
+    assert.equal(body.profileId, target.profileId);
+    let frame;
+    if (path === '/grants/issue') {
+      assert.match(body.grantId, /^[0-9a-f]{64}$/);
+      assert.equal(body.expiresAtMs, expiry);
+      frame = shared.signatureFrame('pawtalk-protected-relay-grant-issue-v1', ...common, body.grantId, String(expiry), String(body.validUntilMs));
+    } else if (path === '/grants/revoke') {
+      assert.equal(body.grantId, target.grantId);
+      assert.equal(body.expectedExpiresAtMs, target.expiresAtMs);
+      frame = shared.signatureFrame('pawtalk-protected-relay-grant-revoke-v1', ...common, target.grantId, String(target.expiresAtMs), String(body.validUntilMs));
+    } else {
+      assert.equal(path, '/profiles/ban');
+      assert.equal(body.banned, !banned);
+      assert.equal(body.expectedBanRevision, revision);
+      frame = shared.signatureFrame('pawtalk-protected-relay-profile-ban-v1', ...common, String(revision), String(!banned), String(body.validUntilMs));
+      banned = body.banned;
+      revision++;
+    }
+    assert.equal(verify(null, frame, createPublicKey(local.device), Buffer.from(body.signature, 'base64url')), true);
+    operations.push({ path, body });
+    view.head = { revision: view.head.revision + 1, operation: body.operationId, digest: 'c'.repeat(64) };
+    return Response.json(view.head);
+  });
+  const action = (page, kind, input = {}) => call('previewAction', { pageId: page.pageId, kind, profileId: target.profileId, ...input });
+  const complete = async (kind, input) => {
+    const page = await start();
+    assert.equal(page.canMutate, true);
+    assert.equal(page.canReadProfileStatus, true);
+    const preview = await action(page, kind, input);
+    assert.equal(preview.kind, kind);
+    assert.equal(preview.profileId, target.profileId);
+    assert.deepEqual(await call('commitAction', { previewId: preview.previewId, kind: 'issue', profileId: legacy.profileId }), { kind });
+    await assert.rejects(call('commitAction', { previewId: preview.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+    return preview;
+  };
+  const page = await start();
+  assert.deepEqual(await call('profileStatus', { pageId: page.pageId, profileId: target.profileId }), { profileId: target.profileId, banned: false });
+  await assert.rejects(action(page, 'revoke', { grantId: 'stale-other-grant' }), { code: 'RELAY_GRANT_CHANGED' });
+  const stale = await action(page, 'issue', { expiresAtMs: expiry });
+  advertise = false;
+  await assert.rejects(call('commitAction', { previewId: stale.previewId }), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal(operations.length, 0);
+  advertise = true;
+  const issued = await complete('issue', { expiresAtMs: expiry });
+  assert.equal(operations[0].body.grantId, issued.grantId);
+  await complete('revoke', { grantId: target.grantId });
+  await complete('ban');
+  await assert.rejects(action(await start(), 'issue', { expiresAtMs: expiry }), { code: 'RELAY_PROFILE_BANNED' });
+  await complete('lift');
+  assert.deepEqual(operations.map(event => event.path), ['/grants/issue', '/grants/revoke', '/profiles/ban', '/profiles/ban']);
+  const readOnly = await fixture();
+  readOnly.view.scopes = 3;
+  readOnly.replaceVisit(({ path, body }, standard) => path === '/access' ? Response.json(readOnly.view, {
+    headers: { 'PawTalk-Relay-Operator-Actions': 'issue,revoke,ban' },
+  }) : standard({ path, body }));
+  const readPage = await readOnly.start();
+  assert.equal(readPage.canReadProfileStatus, true);
+  assert.equal(readPage.canMutate, false);
+  await assert.rejects(readOnly.call('previewAction', { pageId: readPage.pageId, kind: 'ban', profileId: target.profileId }),
+    { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal(requests.filter(({ path }) => path === '/profiles/ban').length, 2);
+});

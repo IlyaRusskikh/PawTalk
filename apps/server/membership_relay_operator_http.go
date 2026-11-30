@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -17,12 +18,17 @@ const (
 	relayOperatorAccessPath = "/api/v3/relay/operator/access"
 	relayOperatorListPath   = "/api/v3/relay/operator/grants/list"
 	relayOperatorExpiryPath = "/api/v3/relay/operator/grants/expiry"
+	relayOperatorIssuePath  = "/api/v3/relay/operator/grants/issue"
+	relayOperatorRevokePath = "/api/v3/relay/operator/grants/revoke"
+	relayOperatorBanPath    = "/api/v3/relay/operator/profiles/ban"
+	relayOperatorStatusPath = "/api/v3/relay/operator/profiles/status"
 	relayOperatorIntentTTL  = time.Minute
 )
 
 type protectedRelayOperatorHTTP struct {
 	community *protectedRuntime
 	gate      *relayAuthorityGate
+	mailbox   *relayDeviceMailbox
 	rate      *relayRequestRate
 	slots     chan struct{}
 }
@@ -38,7 +44,13 @@ func newProtectedRelayOperatorHTTP(runtime *protectedRuntime, gate *relayAuthori
 }
 
 func relayOperatorHTTPPath(value string) bool {
-	return value == relayOperatorAccessPath || value == relayOperatorListPath || value == relayOperatorExpiryPath
+	switch value {
+	case relayOperatorAccessPath, relayOperatorListPath, relayOperatorExpiryPath, relayOperatorIssuePath,
+		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath:
+		return true
+	default:
+		return false
+	}
 }
 
 func relayOperatorHTTPNamespace(value string) bool {
@@ -52,8 +64,15 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if (r.URL.Path == relayOperatorHealthPath && handler.mailbox == nil) ||
+		(r.URL.Path == relayOperatorAuditPath && handler.gate.operations == nil) {
+		http.NotFound(w, r)
+		return
+	}
 	method := http.MethodGet
-	if r.URL.Path != relayOperatorAccessPath {
+	switch r.URL.Path {
+	case relayOperatorAccessPath, relayOperatorHealthPath, relayOperatorAuditPath:
+	default:
 		method = http.MethodPost
 	}
 	if r.Method != method {
@@ -100,10 +119,14 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 	// query the Host. All reads and writes recheck the grant under that fence.
 	required := relaypolicy.RelayOperatorView
 	switch r.URL.Path {
-	case relayOperatorListPath:
+	case relayOperatorAuditPath:
+		required |= relaypolicy.RelayOperatorAuditView
+	case relayOperatorListPath, relayOperatorStatusPath:
 		required |= relaypolicy.RelayOperatorUsersView
 	case relayOperatorExpiryPath:
 		required |= relaypolicy.RelayOperatorUsersManage
+	case relayOperatorIssuePath, relayOperatorRevokePath, relayOperatorBanPath:
+		required = relayOperatorMutationScopes
 	}
 	if err := handler.gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, _, err := handler.gate.RequireRelayOperator(ctx, tx, memberBearer(r), required)
@@ -269,12 +292,37 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 	switch r.URL.Path {
 	case relayOperatorAccessPath:
 		result, err = handler.access(r.Context(), memberBearer(r))
+	case relayOperatorHealthPath:
+		result, err = collectRelayOperatorHealth(r.Context(), *handler.mailbox, memberBearer(r))
+	case relayOperatorAuditPath:
+		result, err = collectRelayOperatorAudit(r.Context(), handler.gate, memberBearer(r))
 	case relayOperatorListPath:
 		result, err = handler.inventory(r)
 	case relayOperatorExpiryPath:
 		result, err = handler.expire(r)
+	case relayOperatorIssuePath:
+		result, err = handler.mutate(r, relayOperatorIssueGrant)
+	case relayOperatorRevokePath:
+		result, err = handler.mutate(r, relayOperatorRevokeGrant)
+	case relayOperatorBanPath:
+		result, err = handler.mutate(r, relayOperatorSetBan)
+	case relayOperatorStatusPath:
+		result, err = handler.profileStatus(r)
 	}
 	if err == nil {
+		if r.URL.Path == relayOperatorAccessPath {
+			w.Header().Set("PawTalk-Relay-Operator-Actions", "issue,revoke,ban")
+			var observations []string
+			if handler.mailbox != nil {
+				observations = append(observations, "health")
+			}
+			if handler.gate.operations != nil {
+				observations = append(observations, "audit")
+			}
+			if len(observations) != 0 {
+				w.Header().Set("PawTalk-Relay-Operator-Observations", strings.Join(observations, ","))
+			}
+		}
 		_ = writeRelayMailboxHTTP(w, http.StatusOK, result)
 		return
 	}

@@ -5,9 +5,22 @@ import { Button } from './ui/Button';
 
 type RelayView = { canList: boolean };
 type Grant = { profileId: string; grantId: string; source: 1 | 2 | 3; issuedAtMs: number; expiresAtMs: number };
-type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean };
-type ExpiryPreview = { previewId: string; profileId: string; grantId: string; oldExpiresAtMs: number; expiresAtMs: number; validUntilMs: number };
+type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canMutate?: boolean };
+type Mutation = 'expiry' | 'issue' | 'revoke' | 'ban' | 'lift';
+type Draft = { kind: Mutation; profileId: string; grantId?: string };
+type Preview = { previewId: string; profileId: string; grantId?: string; oldExpiresAtMs?: number; expiresAtMs?: number; validUntilMs: number };
+type ProfileStatus = { profileId: string; banned: boolean };
 const sources = { 1: 'Независимый допуск', 2: 'Участие в Community', 3: 'Делегированный допуск' } as const;
+const labels: Record<Mutation, string> = {
+  expiry: 'Изменить срок допуска', issue: 'Выдать допуск Relay', revoke: 'Отозвать допуск Relay',
+  ban: 'Заблокировать профиль в Relay', lift: 'Снять блокировку профиля в Relay',
+};
+const results: Record<Mutation, string> = {
+  expiry: 'Срок допуска Relay изменён.', issue: 'Допуск Relay выдан.', revoke: 'Допуск Relay отозван.',
+  ban: 'Профиль заблокирован в Relay.', lift: 'Блокировка профиля в Relay снята.',
+};
+const validProfile = (value: string) => /^[0-9a-f]{64}$/.test(value);
+const requiresDate = (kind: Mutation) => kind === 'expiry' || kind === 'issue';
 
 export function useProtectedRelayAccess(serverId: string, enabled: boolean) {
   const [result, setResult] = useState<{ serverId: string; view: RelayView }>();
@@ -26,9 +39,11 @@ export function useProtectedRelayAccess(serverId: string, enabled: boolean) {
 export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: string; access: RelayView }) {
   const language = useLanguage();
   const [page, setPage] = useState<GrantPage>();
-  const [target, setTarget] = useState<Grant>();
+  const [target, setTarget] = useState<Draft>();
+  const [profileInput, setProfileInput] = useState('');
+  const [profile, setProfile] = useState<ProfileStatus>();
   const [newDate, setNewDate] = useState('');
-  const [preview, setPreview] = useState<ExpiryPreview>();
+  const [preview, setPreview] = useState<Preview>();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -44,6 +59,7 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     const request = ++generation.current;
     pageRef.current = undefined;
     setPage(undefined);
+    setProfile(undefined);
     setTarget(undefined);
     setPreview(undefined);
     setError('');
@@ -80,14 +96,44 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
   }, [preview]);
 
   function cancelPreview() {
-    if (preview) void membership('relay.operator.cancelExpiry', { serverId, previewId: preview.previewId }).catch(() => {});
+    if (preview && target) {
+      const action = target.kind === 'expiry' ? 'relay.operator.cancelExpiry' : 'relay.operator.cancelAction';
+      void membership(action, { serverId, previewId: preview.previewId }).catch(() => {});
+    }
     setPreview(undefined);
   }
 
-  async function reviewExpiry() {
+  function selectDraft(draft: Draft) {
+    cancelPreview();
+    setTarget(draft);
+    setNewDate('');
+    setStatus('');
+    setError('');
+  }
+
+  async function checkProfile() {
+    if (!page || busy || !validProfile(profileInput)) return;
+    cancelPreview();
+    setTarget(undefined);
+    const request = ++generation.current;
+    setBusy(true);
+    setError('');
+    setStatus('');
+    setProfile(undefined);
+    try {
+      const checked = await membership<ProfileStatus>('relay.operator.profileStatus', { serverId, pageId: page.pageId, profileId: profileInput });
+      if (generation.current === request) setProfile(checked);
+    } catch (failure) {
+      if (generation.current === request) setError((failure as Error).message);
+    } finally {
+      if (generation.current === request) setBusy(false);
+    }
+  }
+
+  async function reviewAction() {
     if (!target || !page || busy) return;
-    const expiresAtMs = new Date(newDate).getTime();
-    if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now()) {
+    const expiresAtMs = requiresDate(target.kind) ? new Date(newDate).getTime() : undefined;
+    if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now())) {
       setError(t('Укажите новую дату окончания допуска в будущем.'));
       return;
     }
@@ -96,8 +142,11 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     setError('');
     setStatus('');
     try {
-      const checked = await membership<ExpiryPreview>('relay.operator.previewExpiry', {
-        serverId, pageId: page.pageId, profileId: target.profileId, grantId: target.grantId, expiresAtMs,
+      const action = target.kind === 'expiry' ? 'relay.operator.previewExpiry' : 'relay.operator.previewAction';
+      const checked = await membership<Preview>(action, {
+        serverId, pageId: page.pageId, profileId: target.profileId,
+        ...(target.kind !== 'expiry' && { kind: target.kind }), ...(target.grantId && { grantId: target.grantId }),
+        ...(expiresAtMs !== undefined && { expiresAtMs }),
       });
       if (generation.current === request) setPreview(checked);
     } catch (failure) {
@@ -107,29 +156,42 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     }
   }
 
-  async function saveExpiry() {
-    if (!preview || busy) return;
+  async function saveAction() {
+    if (!target || !preview || busy) return;
+    const { kind } = target;
     const request = ++generation.current;
     setBusy(true);
     setPreview(undefined);
     setTarget(undefined);
     setError('');
     try {
-      await membership('relay.operator.commitExpiry', { serverId, previewId: preview.previewId });
+      const action = kind === 'expiry' ? 'relay.operator.commitExpiry' : 'relay.operator.commitAction';
+      await membership(action, { serverId, previewId: preview.previewId });
       if (generation.current !== request) return;
-      setStatus(t('Срок допуска Relay изменён.'));
+      setStatus(t(results[kind]));
       await load(false);
     } catch (failure) {
       if (generation.current !== request) return;
       if (pageRef.current) clear(pageRef.current.pageId);
       pageRef.current = undefined;
       setPage(undefined);
+      setProfile(undefined);
       setError((failure as Error).message);
       setBusy(false);
     }
   }
 
   const date = (ms: number) => ms <= 8_640_000_000_000_000 ? new Date(ms).toLocaleString(language) : String(ms);
+  function effect(kind: Mutation, reviewed: Preview) {
+    switch (kind) {
+      case 'expiry': return t('Изменить срок с {0} на {1}? При сокращении изменятся и сроки зависимых допусков.', date(reviewed.oldExpiresAtMs!), date(reviewed.expiresAtMs!));
+      case 'issue': return t('Выдать независимый допуск до {0}?', date(reviewed.expiresAtMs!));
+      case 'revoke': return t('Будут отозваны этот допуск и выданные на его основе допуски. Другие основания доступа сохраняются.');
+      case 'ban': return t('Новые допуски для профиля будут запрещены. Его текущие и зависимые допуски будут отозваны.');
+      case 'lift': return t('Профиль снова сможет получить новый допуск. Ранее отозванные допуски не восстановятся.');
+    }
+  }
+
   if (!access.canList) return <p>{t('У вас есть доступ к разделу Relay. Для просмотра списка допусков требуется отдельное разрешение.')}</p>;
   return <div className="form-fields" aria-busy={busy}>
     <div className="modal-actions">
@@ -146,23 +208,41 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
         <span>{t('Профиль Friends · {0}', entry.profileId)}</span>
         <span>{t('Допуск · {0}', entry.grantId)}</span>
         <time>{t('До {0}', date(entry.expiresAtMs))}</time>
-        {page.canEdit && /^[0-9a-f]{64}$/.test(entry.profileId) && <div><Button disabled={busy} onClick={() => {
-          setTarget(entry); cancelPreview(); setNewDate(''); setStatus(''); setError('');
-        }}>{t('Изменить срок допуска')}</Button></div>}
+        {page.canEdit && validProfile(entry.profileId) && <div className="modal-actions">
+          <Button disabled={busy} onClick={() => selectDraft({ kind: 'expiry', profileId: entry.profileId, grantId: entry.grantId })}>
+            {t(labels.expiry)}</Button>
+          {page.canMutate && <Button disabled={busy} onClick={() => selectDraft({ kind: 'revoke', profileId: entry.profileId, grantId: entry.grantId })}>
+            {t(labels.revoke)}</Button>}
+        </div>}
       </li>)}
     </ul>}
-    {target && <div className="form-fields" aria-label={t('Изменить срок допуска')}>
-      <div>{t('Допуск · {0}', target.grantId)}</div>
+    {page?.canReadProfileStatus && <div className="form-fields">
+      <label>{t('ID профиля Friends')}<input value={profileInput} disabled={busy} onChange={event => {
+        setProfileInput(event.target.value); setProfile(undefined); setTarget(undefined); cancelPreview();
+      }} /></label>
+      <div className="modal-actions"><Button disabled={busy || !validProfile(profileInput)} onClick={() => void checkProfile()}>
+        {t('Проверить профиль Relay')}</Button></div>
+      {profile && <>
+        <p>{t(profile.banned ? 'Профиль заблокирован в Relay.' : 'Профиль не заблокирован в Relay.')}</p>
+        {page.canMutate && <div className="modal-actions">
+          {!profile.banned && <Button disabled={busy} onClick={() => selectDraft({ kind: 'issue', profileId: profile.profileId })}>{t(labels.issue)}</Button>}
+          {profile.banned
+            ? <Button disabled={busy} onClick={() => selectDraft({ kind: 'lift', profileId: profile.profileId })}>{t(labels.lift)}</Button>
+            : <Button disabled={busy} onClick={() => selectDraft({ kind: 'ban', profileId: profile.profileId })}>{t(labels.ban)}</Button>}
+        </div>}
+      </>}
+    </div>}
+    {target && <div className="form-fields" aria-label={t(labels[target.kind])}>
+      {(preview?.grantId || target.grantId) && <div>{t('Допуск · {0}', preview?.grantId || target.grantId)}</div>}
       <div>{t('Профиль Friends · {0}', target.profileId)}</div>
-      {preview
-        ? <p>{t('Изменить срок с {0} на {1}? При сокращении изменятся и сроки зависимых допусков.', date(preview.oldExpiresAtMs), date(preview.expiresAtMs))}</p>
-        : <label>{t('Новый срок допуска')}<input type="datetime-local" disabled={busy} value={newDate}
-            onChange={event => setNewDate(event.target.value)} /></label>}
+      {preview ? <p>{effect(target.kind, preview)}</p> : (requiresDate(target.kind) &&
+        <label>{t('Новый срок допуска')}<input type="datetime-local" disabled={busy} value={newDate}
+          onChange={event => setNewDate(event.target.value)} /></label>)}
       <div className="modal-actions">
         <Button disabled={busy} onClick={() => { cancelPreview(); setTarget(undefined); setError(''); }}>{t('Отмена')}</Button>
         {preview
-          ? <Button disabled={busy} onClick={() => void saveExpiry()}>{t('Подтвердить изменение')}</Button>
-          : <Button disabled={busy || !newDate} onClick={() => void reviewExpiry()}>{t('Проверить изменение')}</Button>}
+          ? <Button disabled={busy} onClick={() => void saveAction()}>{t('Подтвердить изменение')}</Button>
+          : <Button disabled={busy || requiresDate(target.kind) && !newDate} onClick={() => void reviewAction()}>{t('Проверить изменение')}</Button>}
       </div>
     </div>}
   </div>;

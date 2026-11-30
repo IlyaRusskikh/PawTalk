@@ -368,12 +368,23 @@ func issueGrant(ctx context.Context, tx *sql.Tx, now time.Time, policy Admission
 // capacity check, so an independent basis can survive as over-limit external
 // access. Failures must roll back the enclosing Community operation.
 func Revoke(ctx context.Context, tx *sql.Tx, now time.Time, request Revocation) error {
+	_, err := revoke(ctx, tx, now, request, false)
+	return err
+}
+
+// RevokeGrantLineage yields only the grant IDs actually revoked by this exact
+// operation, for invalidating the corresponding in-memory sessions.
+func RevokeGrantLineage(ctx context.Context, tx *sql.Tx, now time.Time, grantID string) ([]string, error) {
+	return revoke(ctx, tx, now, Revocation{GrantID: grantID}, true)
+}
+
+func revoke(ctx context.Context, tx *sql.Tx, now time.Time, request Revocation, collect bool) ([]string, error) {
 	nowMS := now.UnixMilli()
 	byMembership := request.MembershipIncarnation != ""
 	if nowMS <= 0 || (request.GrantID != "" && byMembership) ||
 		(byMembership && !validGrantID(request.MembershipIncarnation)) ||
 		(!byMembership && !validGrantID(request.GrantID)) {
-		return ErrInvalidRevocation
+		return nil, ErrInvalidRevocation
 	}
 
 	seedQuery := "SELECT grant_id FROM relay_admission_grants WHERE grant_id = :key"
@@ -385,29 +396,45 @@ func Revoke(ctx context.Context, tx *sql.Tx, now time.Time, request Revocation) 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO relay_membership_revocations (incarnation, revoked_at_ms) VALUES (?, ?)
 			ON CONFLICT(incarnation) DO NOTHING`, key, nowMS); err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE relay_community_memberships SET ended_at_ms=?
 			WHERE incarnation=? AND ended_at_ms IS NULL`, nowMS, key); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		var found bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM relay_admission_grants WHERE grant_id = ?)", key).Scan(&found); err != nil {
-			return err
+			return nil, err
 		}
 		if !found {
-			return ErrGrantNotFound
+			return nil, ErrGrantNotFound
 		}
 	}
 
-	_, err := tx.ExecContext(ctx, `WITH RECURSIVE revoked_grants(grant_id) AS (`+seedQuery+`
+	query := `WITH RECURSIVE revoked_grants(grant_id) AS (` + seedQuery + `
 		UNION
 		SELECT g.grant_id FROM relay_admission_grants g JOIN revoked_grants p ON g.parent_grant_id = p.grant_id
 	)
 	UPDATE relay_admission_grants SET revoked_at_ms = :now_ms
-	WHERE revoked_at_ms IS NULL AND grant_id IN (SELECT grant_id FROM revoked_grants)`,
-		sql.Named("key", key), sql.Named("now_ms", nowMS),
-	)
-	return err
+	WHERE revoked_at_ms IS NULL AND grant_id IN (SELECT grant_id FROM revoked_grants)`
+	args := []any{sql.Named("key", key), sql.Named("now_ms", nowMS)}
+	if !collect {
+		_, err := tx.ExecContext(ctx, query, args...)
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, query+` RETURNING grant_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var revoked []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		revoked = append(revoked, id)
+	}
+	return revoked, rows.Err()
 }
