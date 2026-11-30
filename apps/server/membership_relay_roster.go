@@ -325,33 +325,67 @@ func relayRosterSessionAuthority(policy authorizeRelayRosterPolicy) authorizeRel
 		if err != nil {
 			return relaySessionAuthority{}, err
 		}
-		if window.Scope != scope || window.Head != claim.RosterHead || window.Allowed&required != required ||
-			window.ExpiresMS <= now.UnixMilli() || (required&(relayRequestReceive|relayDirectSend|relayDirectReceive) != 0 && window.GrantID == "") {
-			return relaySessionAuthority{}, errRelayRosterDenied
+		authority, err := verifyRelayRosterSessionWindow(ctx, tx, scope, claim, required, window, now)
+		if err != nil {
+			return relaySessionAuthority{}, err
 		}
-		current, err := loadRelayRoster(ctx, tx, scope, claim.ProfileID)
-		if err != nil || current.quarantined || current.head != window.Head || current.proof.Record.ExpiresMS <= now.UnixMilli() {
-			return relaySessionAuthority{}, errRelayRosterDenied
-		}
-		expiry := min(window.ExpiresMS, current.proof.Record.ExpiresMS)
 		if window.GrantID != "" {
 			grantExpiry, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), claim.ProfileID, window.GrantID)
 			if err != nil {
 				return relaySessionAuthority{}, errRelayRosterDenied
 			}
-			expiry = min(expiry, grantExpiry)
+			authority.ExpiresMS = min(authority.ExpiresMS, grantExpiry)
 		}
-		for _, entry := range current.proof.Record.Devices {
-			if entry.DeviceID == claim.DeviceID {
-				// The loaded proof has already verified the canonical key and ID.
-				key, err := decodeFixed(entry.DeviceKey, ed25519.PublicKeySize)
-				if err != nil {
-					return relaySessionAuthority{}, errRelayRosterDenied
-				}
-				return relaySessionAuthority{Scope: scope, GrantID: window.GrantID, DeviceKey: [ed25519.PublicKeySize]byte(key),
-					Allowed: required, ExpiresMS: expiry}, nil
-			}
-		}
+		return authority, nil
+	}
+}
+
+func verifyRelayRosterSessionWindow(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+	claim relaySessionClaim, required relayRequestScope, window relayRosterSessionWindow, now time.Time) (relaySessionAuthority, error) {
+	if window.Scope != scope || window.Head != claim.RosterHead || window.Allowed&required != required ||
+		window.ExpiresMS <= now.UnixMilli() || (required&(relayRequestReceive|relayDirectSend|relayDirectReceive) != 0 && window.GrantID == "") {
 		return relaySessionAuthority{}, errRelayRosterDenied
+	}
+	current, err := loadRelayRoster(ctx, tx, scope, claim.ProfileID)
+	if err != nil || current.quarantined || current.head != window.Head || current.proof.Record.ExpiresMS <= now.UnixMilli() {
+		return relaySessionAuthority{}, errRelayRosterDenied
+	}
+	for _, entry := range current.proof.Record.Devices {
+		if entry.DeviceID == claim.DeviceID {
+			// The loaded proof has already verified the canonical key and ID.
+			key, err := decodeFixed(entry.DeviceKey, ed25519.PublicKeySize)
+			if err != nil {
+				return relaySessionAuthority{}, errRelayRosterDenied
+			}
+			return relaySessionAuthority{Scope: scope, GrantID: window.GrantID, DeviceKey: [ed25519.PublicKeySize]byte(key),
+				Allowed: required, ExpiresMS: min(window.ExpiresMS, current.proof.Record.ExpiresMS)}, nil
+		}
+	}
+	return relaySessionAuthority{}, errRelayRosterDenied
+}
+
+// The owner supplies the allowed scopes and the session gate supplies the
+// verified Host snapshot. A session establishes a device under one exact
+// grant; each mailbox operation still checks its own addressed permission.
+func relayLedgerSessionAuthority(allowed relayRequestScope) authorizeSelectedRelaySession {
+	return func(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+		claim relaySessionClaim, required relayRequestScope, selection relaySessionGrantSelection, now time.Time) (relaySessionAuthority, error) {
+		if !allowed.valid() || allowed.ownDevice() || !required.valid() || required.ownDevice() ||
+			allowed&required != required {
+			return relaySessionAuthority{}, errRelayRosterDenied
+		}
+		grant := selection.issuedGrantID
+		var expiry int64
+		var err error
+		if grant == "" {
+			grant, expiry, err = relaypolicy.UniqueActiveGrant(ctx, tx, now.UnixMilli(), claim.ProfileID)
+		} else {
+			expiry, err = relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), claim.ProfileID, grant)
+		}
+		if err != nil {
+			return relaySessionAuthority{}, errRelayRosterDenied
+		}
+		return verifyRelayRosterSessionWindow(ctx, tx, scope, claim, required,
+			relayRosterSessionWindow{Scope: scope, Head: claim.RosterHead, GrantID: grant, Allowed: allowed, ExpiresMS: expiry}, now)
 	}
 }

@@ -55,13 +55,14 @@ func (claim relaySessionClaim) valid() bool {
 }
 
 type relaySessionChallenge struct {
-	Scope     relaypolicy.FriendCodeScope
-	RuntimeID string
-	Claim     relaySessionClaim
-	Nonce     string
-	IssuedMS  int64
-	ExpiresMS int64
-	binding   [32]byte // local TLS exporter; the client derives its own copy
+	Scope            relaypolicy.FriendCodeScope
+	RuntimeID        string
+	Claim            relaySessionClaim
+	Nonce            string
+	IssuedMS         int64
+	ExpiresMS        int64
+	binding          [32]byte // local TLS exporter; the client derives its own copy
+	admissionGrantID string   // Optional grant observed at begin, held only by the server.
 }
 
 func (challenge relaySessionChallenge) frame() ([]byte, error) {
@@ -85,6 +86,15 @@ type relaySessionAuthority struct {
 // writer snapshot. Issuing a session cannot grant a target or admit a request.
 type authorizeRelaySession func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
 	relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error)
+
+// A selection is derived inside the runtime. In particular the V1 challenge
+// and claim have no client-controlled grant selection.
+type relaySessionGrantSelection struct {
+	issuedGrantID string
+}
+
+type authorizeSelectedRelaySession func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
+	relaySessionClaim, relayRequestScope, relaySessionGrantSelection, time.Time) (relaySessionAuthority, error)
 
 func relayConnectionBinding(conn *tls.Conn) ([32]byte, error) {
 	if conn == nil {
@@ -139,7 +149,8 @@ type relaySessionRuntime struct {
 	limits             relaySessionLimits
 	clock              func() time.Time
 	authorize          authorizeRelaySession
-	ownDeviceSync      bool // qualified owner sets before serving; disabled by default
+	authorizeSelected  authorizeSelectedRelaySession // Optional verified owner policy, set before serving.
+	ownDeviceSync      bool                          // qualified owner sets before serving; disabled by default
 	closed             bool
 	lastMS             int64
 	pending            map[string]relaySessionChallenge
@@ -213,6 +224,10 @@ func (runtime *relaySessionRuntime) stopFenced() {
 }
 
 func (runtime *relaySessionRuntime) begin(claim relaySessionClaim, binding [32]byte) (relaySessionChallenge, error) {
+	return runtime.beginWithGrant(claim, binding, "")
+}
+
+func (runtime *relaySessionRuntime) beginWithGrant(claim relaySessionClaim, binding [32]byte, admissionGrantID string) (relaySessionChallenge, error) {
 	if !claim.valid() || binding == [32]byte{} || (claim.Scopes.ownDevice() && !runtime.ownDeviceSync) {
 		return relaySessionChallenge{}, errRelaySessionDenied
 	}
@@ -238,21 +253,29 @@ func (runtime *relaySessionRuntime) begin(claim relaySessionClaim, binding [32]b
 		return relaySessionChallenge{}, errRelaySessionCapacity
 	}
 	challenge := relaySessionChallenge{Scope: runtime.scope, RuntimeID: runtime.id, Claim: claim,
-		Nonce: nonce, IssuedMS: nowMS, ExpiresMS: now.Add(runtime.limits.ChallengeTTL).UnixMilli(), binding: binding}
+		Nonce: nonce, IssuedMS: nowMS, ExpiresMS: now.Add(runtime.limits.ChallengeTTL).UnixMilli(),
+		binding: binding, admissionGrantID: admissionGrantID}
 	runtime.pending[nonce] = challenge
 	return challenge, nil
 }
 
 func (runtime *relaySessionRuntime) checkAuthority(ctx context.Context, tx membershipIdentityQuery, claim relaySessionClaim,
-	scope relayRequestScope, now time.Time) (relaySessionAuthority, error) {
-	authorize := runtime.authorize
+	scope relayRequestScope, selection relaySessionGrantSelection, now time.Time) (relaySessionAuthority, error) {
+	var authority relaySessionAuthority
+	var err error
 	if claim.Scopes.ownDevice() {
 		if !runtime.ownDeviceSync || scope != claim.Scopes {
 			return relaySessionAuthority{}, errRelaySessionDenied
 		}
-		authorize = authorizeRelayOwnDeviceSession
+		authority, err = authorizeRelayOwnDeviceSession(ctx, tx, runtime.scope, claim, scope, now)
+	} else if runtime.authorizeSelected != nil {
+		authority, err = runtime.authorizeSelected(ctx, tx, runtime.scope, claim, scope, selection, now)
+		if err == nil && authority.GrantID == "" {
+			return relaySessionAuthority{}, errRelaySessionDenied
+		}
+	} else {
+		authority, err = runtime.authorize(ctx, tx, runtime.scope, claim, scope, now)
 	}
-	authority, err := authorize(ctx, tx, runtime.scope, claim, scope, now)
 	if err != nil {
 		return relaySessionAuthority{}, err
 	}
@@ -298,9 +321,12 @@ func (runtime *relaySessionRuntime) finishProof(ctx context.Context, tx *sql.Tx,
 	if !found || challenge.binding != binding || now.UnixMilli() < challenge.IssuedMS || now.UnixMilli() >= challenge.ExpiresMS {
 		return "", errRelaySessionDenied
 	}
-	authority, err := runtime.checkAuthority(ctx, tx, challenge.Claim, challenge.Claim.Scopes, now)
+	authority, err := runtime.checkAuthority(ctx, tx, challenge.Claim, challenge.Claim.Scopes, relaySessionGrantSelection{}, now)
 	if err != nil {
 		return "", err
+	}
+	if challenge.admissionGrantID != "" && authority.GrantID != challenge.admissionGrantID {
+		return "", errRelaySessionDenied
 	}
 	frame, err := challenge.frame()
 	if err != nil || !ed25519.Verify(authority.DeviceKey[:], frame, signature) {
@@ -386,7 +412,7 @@ func (runtime *relaySessionRuntime) resolveAuthorized(ctx context.Context, tx *s
 		now.UnixMilli() < entry.IssuedMS || now.UnixMilli() >= entry.ExpiresMS {
 		return relayResolvedSession{}, errRelaySessionDenied
 	}
-	authority, err := runtime.checkAuthority(ctx, tx, entry.Claim, required, now)
+	authority, err := runtime.checkAuthority(ctx, tx, entry.Claim, required, relaySessionGrantSelection{issuedGrantID: entry.GrantID}, now)
 	if err != nil {
 		return relayResolvedSession{}, err
 	}

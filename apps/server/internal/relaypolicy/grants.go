@@ -13,6 +13,7 @@ var (
 	ErrInvalidGrant      = errors.New("invalid relay admission grant")
 	ErrGrantExists       = errors.New("relay admission grant identifier already used")
 	ErrGrantNotFound     = errors.New("relay admission grant not found")
+	ErrGrantAmbiguous    = errors.New("multiple active relay admission grants")
 	ErrMembershipEnded   = errors.New("relay admission membership has ended")
 	ErrParentInactive    = errors.New("relay admission parent grant is inactive")
 	ErrDelegationDenied  = errors.New("relay admission delegation denied")
@@ -206,6 +207,40 @@ const grantLineageEnd = `
 const profileTierQuery = grantLineageStart + `g.profile_id = :profile` + grantLineageEnd + `
 	SELECT COALESCE(MAX(CASE WHEN base_source = :membership_source THEN :member ELSE :external END), 0)
 	FROM valid_bases`
+
+const uniqueActiveGrantQuery = grantLineageStart + `g.profile_id = :profile` + grantLineageEnd + `
+	SELECT COUNT(*), COALESCE(MIN(grant_id), ''), COALESCE(MIN(expires_at_ms), 0)
+	FROM (
+		SELECT g.grant_id, g.expires_at_ms
+		FROM valid_bases b JOIN relay_admission_grants g ON g.grant_id = b.base_grant_id
+		LIMIT 2
+	)`
+
+// UniqueActiveGrant resolves an implicit grant for legacy sessions only when
+// the profile has one live lineage. An ambiguous result supplies no grant.
+// Callers with an authenticated grant selection use ActiveGrantExpiry instead.
+func UniqueActiveGrant(ctx context.Context, tx grantIdentityQuery, nowMS int64, profileID string) (string, int64, error) {
+	if tx == nil || nowMS <= 0 || !validGrantID(profileID) {
+		return "", 0, ErrInvalidGrant
+	}
+	var count int
+	var grantID string
+	var expiry int64
+	err := tx.QueryRowContext(ctx, uniqueActiveGrantQuery,
+		sql.Named("now_ms", nowMS), sql.Named("max_depth", MaxGrantDelegationDepth),
+		sql.Named("profile", profileID)).Scan(&count, &grantID, &expiry)
+	if err != nil {
+		return "", 0, err
+	}
+	switch count {
+	case 0:
+		return "", 0, ErrGrantNotFound
+	case 1:
+		return grantID, expiry, nil
+	default:
+		return "", 0, ErrGrantAmbiguous
+	}
+}
 
 // TierAt reports admission provenance. Runtime policy, sessions, bans and
 // operation-specific authorization remain the caller's responsibility.

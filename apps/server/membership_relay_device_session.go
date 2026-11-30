@@ -35,11 +35,15 @@ func (gate *relayAuthorityGate) beginDeviceSession(ctx context.Context, binding 
 	}
 	var challenge relaySessionChallenge
 	err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := gate.runtime.checkAuthority(ctx, tx, claim, claim.Scopes, gate.clock()); err != nil {
+		authority, err := gate.runtime.checkAuthority(ctx, tx, claim, claim.Scopes, relaySessionGrantSelection{}, gate.clock())
+		if err != nil {
 			return err
 		}
-		var err error
-		challenge, err = gate.runtime.begin(claim, binding)
+		grant := ""
+		if gate.runtime.authorizeSelected != nil && !claim.Scopes.ownDevice() {
+			grant = authority.GrantID
+		}
+		challenge, err = gate.runtime.beginWithGrant(claim, binding, grant)
 		return err
 	})
 	if err != nil {
