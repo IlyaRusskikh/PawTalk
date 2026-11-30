@@ -210,8 +210,13 @@ func rebindRoom(state *serverState, ip string) error {
 }
 
 func standalone(args []string) error {
+	if len(args) > 0 && args[0] == standaloneWindowsInstalledRelayCommand {
+		return runStandaloneWindowsInstalledRelay(args[1:])
+	}
 	return standaloneWithRelayOwner(args, nil)
 }
+
+const standaloneWindowsInstalledRelayCommand = "relay-installed-windows-v1"
 
 // Only a qualified executable launch owner supplies an already selected Relay
 // policy and transport. Ordinary command-line and environment input select none.
@@ -603,8 +608,12 @@ type standaloneMediaProcess struct {
 }
 
 func startStandaloneMedia(ctx context.Context, state serverState) (*standaloneMediaProcess, error) {
+	return startStandaloneMediaInDirectory(ctx, state, "")
+}
+
+func startStandaloneMediaInDirectory(ctx context.Context, state serverState, directory string) (*standaloneMediaProcess, error) {
 	// Runtime config stays in tmpfs, separate from persistent state.
-	f, err := os.CreateTemp("", "pawtalk-livekit-*.yaml")
+	f, err := os.CreateTemp(directory, "pawtalk-livekit-*.yaml")
 	if err != nil {
 		return nil, err
 	}

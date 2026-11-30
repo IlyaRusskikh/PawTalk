@@ -21,12 +21,14 @@ const windowsRelayInstalledStateLimit = 4 * 1024 * 1024
 type windowsRelayInstalledSnapshot struct {
 	handles []*os.File
 	digest  string
+	fields  map[string]json.RawMessage
 }
 
 func (snapshot *windowsRelayInstalledSnapshot) close() {
 	for index := len(snapshot.handles) - 1; index >= 0; index-- {
 		_ = snapshot.handles[index].Close()
 	}
+	snapshot.handles = nil
 }
 
 // Called only by a trusted Windows standalone owner which supplies the
@@ -69,19 +71,27 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 	if bootstrap.metadata != expected || ctx.Err() != nil {
 		return nil, nil, fmt.Errorf("bind installed Windows Relay state: %w", errRelayHostObservationDenied)
 	}
+	return prepareScopedWindowsInstalledRelay(ctx, store, root, roomDir, owner, binding, genesis, policy, &bootstrap, nil)
+}
+
+func prepareScopedWindowsInstalledRelay(ctx context.Context, store *membershipStore, root, roomDir string,
+	owner *windows.SID, binding relayHostBinding, genesis string, policy standaloneRelayPolicy,
+	bootstrap *relayWindowsScopedBootstrap, checkpoint *windowsRelayCheckpoint) (*relayMailboxHTTPHandler, func(), error) {
 	if policy.embeddedBroker != (bootstrap.brokerDirectory != 0) {
 		return nil, nil, fmt.Errorf("match Windows Relay broker policy to launch capability: %w", errRelayHostObservationDenied)
 	}
 	if bootstrap.checkpointPipe == 0 && bootstrap.checkpointStage == 0 {
 		return prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap.relayWindowsBootstrap)
 	}
-	checkpointPolicy, err := qualifyWindowsRelayCheckpoint(policy, snapshot.digest)
+	checkpointPolicy, err := qualifyWindowsRelayCheckpoint(policy, bootstrap.metadata.StateBinding)
 	if err != nil {
 		return nil, nil, err
 	}
-	checkpoint, err := openWindowsRelayCheckpoint(root, binding.RuntimeID, bootstrap.checkpointPipe, bootstrap.checkpointStage, owner)
-	if err != nil {
-		return nil, nil, err
+	if checkpoint == nil {
+		checkpoint, err = openWindowsRelayCheckpoint(root, binding.RuntimeID, bootstrap.checkpointPipe, bootstrap.checkpointStage, owner)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open installed Windows Relay checkpoint channel: %w", err)
+		}
 	}
 	policy.checkpoint = nil
 	var openBroker func() (*windowsRelayBrokerLease, error)
@@ -135,7 +145,11 @@ func pinWindowsRelayInstalledSnapshot(root, roomDir, project string, authorize f
 		return nil, errRelayHostObservationDenied
 	}
 	defer clear(body)
-	volume, err := decodeWindowsRelayInstalledVolume(body, project)
+	snapshot.fields, err = decodeWindowsRelayInstalledFields(body)
+	if err != nil {
+		return nil, err
+	}
+	volume, err := windowsRelayInstalledVolume(snapshot.fields, project)
 	if err != nil || !strings.EqualFold(roomDir, filepath.Join(root, "var", "lib", "pawtalk-data", volume)) {
 		return nil, errRelayHostObservationDenied
 	}
@@ -170,14 +184,21 @@ func (snapshot *windowsRelayInstalledSnapshot) open(path string, directory, data
 }
 
 func openWindowsRelayPinnedObject(path string, directory bool) (*os.File, error) {
+	share := uint32(windows.FILE_SHARE_READ)
+	if directory {
+		share |= windows.FILE_SHARE_WRITE
+	}
+	return openWindowsRelayPinnedObjectWithShare(path, directory, share)
+}
+
+func openWindowsRelayPinnedObjectWithShare(path string, directory bool, share uint32) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, errRelayHostObservationDenied
 	}
-	flags, share := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT), uint32(windows.FILE_SHARE_READ)
+	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
 	if directory {
 		flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
-		share |= windows.FILE_SHARE_WRITE
 	}
 	handle, err := windows.CreateFile(name, windows.GENERIC_READ, share, nil, windows.OPEN_EXISTING, flags, 0)
 	if err != nil {
@@ -204,29 +225,41 @@ func openWindowsRelayPinnedObject(path string, directory bool) (*os.File, error)
 }
 
 func decodeWindowsRelayInstalledVolume(body []byte, project string) (string, error) {
+	fields, err := decodeWindowsRelayInstalledFields(body)
+	if err != nil {
+		return "", err
+	}
+	return windowsRelayInstalledVolume(fields, project)
+}
+
+func decodeWindowsRelayInstalledFields(body []byte) (map[string]json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return "", errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	fields := make(map[string]json.RawMessage)
 	for decoder.More() {
 		token, err := decoder.Token()
 		key, valid := token.(string)
 		if err != nil || !valid || fields[key] != nil {
-			return "", errRelayHostObservationDenied
+			return nil, errRelayHostObservationDenied
 		}
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
-			return "", errRelayHostObservationDenied
+			return nil, errRelayHostObservationDenied
 		}
 		fields[key] = raw
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
-		return "", errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return "", errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
+	return fields, nil
+}
+
+func windowsRelayInstalledVolume(fields map[string]json.RawMessage, project string) (string, error) {
 	var storedProject, volume string
 	if json.Unmarshal(fields["project"], &storedProject) != nil || storedProject != project ||
 		json.Unmarshal(fields["volume"], &volume) != nil {

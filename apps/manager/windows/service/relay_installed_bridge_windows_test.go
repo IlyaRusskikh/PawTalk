@@ -208,6 +208,14 @@ func exerciseWindowsRelayInstalledChild(plan windowsRelayVerifiedLaunchPlan, des
 	if err := plan.releaseStartup(); err != nil {
 		return err
 	}
+	controlDir := filepath.Join(plan.root, "var", "lib", "pawtalk-manager")
+	temporary := filepath.Join(controlDir, "fixture-host-anchor.tmp")
+	if err := os.WriteFile(temporary, []byte("synthetic anchor"), 0600); err != nil {
+		return fmt.Errorf("stage temporary Host Anchor after startup: %w", err)
+	}
+	if err := os.Rename(temporary, filepath.Join(controlDir, "fixture-host-anchor.json")); err != nil {
+		return fmt.Errorf("publish Host Anchor after startup: %w", err)
+	}
 	liveKit := filepath.Join(plan.workDir, "livekit-server.exe")
 	handle, err := windows.CreateFile(wide(liveKit), windows.GENERIC_WRITE, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
 	if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {

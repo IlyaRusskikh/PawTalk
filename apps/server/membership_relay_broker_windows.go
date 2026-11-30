@@ -38,8 +38,7 @@ func openWindowsRelayBrokerLease(root, roomDir string, binding relayHostBinding,
 	}
 	// Keep the live broker out of the Community room export. Its separate
 	// checkpoint is bound to the installed volume as well as the generation.
-	key := sha256.Sum256([]byte(binding.RelayID + ":" + binding.Generation + ":" + strings.ToLower(filepath.Base(roomDir))))
-	path := filepath.Join(root, "var", "lib", "pawtalk-manager", "relay-broker-"+hex.EncodeToString(key[:]))
+	path := windowsRelayInstalledBrokerPath(root, roomDir, binding)
 	lease := &windowsRelayBrokerLease{path: path}
 	defer func() {
 		if result != nil {
@@ -80,6 +79,11 @@ func openWindowsRelayBrokerLease(root, roomDir string, binding relayHostBinding,
 		return nil, errRelayHostObservationDenied
 	}
 	return lease, nil
+}
+
+func windowsRelayInstalledBrokerPath(root, roomDir string, binding relayHostBinding) string {
+	key := sha256.Sum256([]byte(binding.RelayID + ":" + binding.Generation + ":" + strings.ToLower(filepath.Base(roomDir))))
+	return filepath.Join(root, "var", "lib", "pawtalk-manager", "relay-broker-"+hex.EncodeToString(key[:]))
 }
 
 func sameWindowsRelayBrokerDirectory(a, b windows.Handle) bool {

@@ -79,11 +79,24 @@ func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive str
 
 func serveStandaloneRuntimeForOwner(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
 	roomDir string, relayOwner standaloneRelayOwner, listener net.Listener) error {
+	return serveStandaloneRuntime(ctx, runtime, state, certificate, roomDir, relayOwner, listener, standaloneRuntimeOptions{})
+}
+
+type standaloneRuntimeOptions struct {
+	requireRelay       bool
+	mediaTempDirectory string
+}
+
+func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
+	roomDir string, relayOwner standaloneRelayOwner, listener net.Listener, options standaloneRuntimeOptions) error {
 	if listener != nil {
 		defer listener.Close()
 	}
 	var relay *relayMailboxHTTPHandler
 	if relayOwner == nil {
+		if options.requireRelay {
+			return errRelayHostObservationDenied
+		}
 		stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 		defer stopRelayCheck()
 	} else {
@@ -91,12 +104,15 @@ func serveStandaloneRuntimeForOwner(ctx context.Context, runtime *protectedRunti
 		var err error
 		relay, release, err = prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, relayOwner)
 		if err != nil {
+			if options.requireRelay {
+				return err
+			}
 			log.Print("DM Relay standalone authority is unavailable.")
 		} else {
 			defer release()
 		}
 	}
-	media, err := startStandaloneMedia(ctx, state)
+	media, err := startStandaloneMediaInDirectory(ctx, state, options.mediaTempDirectory)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
