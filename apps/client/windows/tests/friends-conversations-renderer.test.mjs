@@ -277,6 +277,7 @@ async function run() {
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
   const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [];
   const rosterTransferIssues = [], rosterTransferAccepts = [], deviceNameEdits = [];
+  const ownRelayChoices = [], ownRelayActions = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
   window.desktop.renameFriendsOwnDevice = (...args) => deferred(deviceNameEdits, args);
   window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
@@ -284,6 +285,8 @@ async function run() {
   window.desktop.refreshFriendsOwnRoster = (...args) => deferred(ownDeviceChecks, args);
   window.desktop.issueFriendsRosterTransfer = (...args) => deferred(rosterTransferIssues, args);
   window.desktop.acceptFriendsRosterTransfer = (...args) => deferred(rosterTransferAccepts, args);
+  window.desktop.listFriendsOwnDeviceRelays = (...args) => deferred(ownRelayChoices, args);
+  window.desktop.applyFriendsOwnDeviceRelay = (...args) => deferred(ownRelayActions, args);
   showPage('profile');
   await click('Мои устройства Paw');
   const rosterDialog = await until(() => document.querySelector('dialog.friends-device-roster'), 'Own-device list did not open');
@@ -294,6 +297,22 @@ async function run() {
   (await request(ownDeviceReads, 0, [profileId])).resolve(deviceRoster);
   await until(() => rosterDialog.textContent.includes(linkedDevice), 'Checked linked device was missing');
   check(rosterDialog.textContent.includes(selfDevice) && rosterDialog.textContent.includes('Это устройство'), 'Local device is not recognizable');
+  check(rosterDialog.querySelectorAll('button[aria-label^="Relay для синхронизации устройства"]').length === 1,
+    'Only the other verified device should expose its Relay preference');
+  await click('Relay для синхронизации устройства');
+  const routeChoice = { origin: 'https://chosen-relay.example', relayId: '5'.repeat(64), generationId: '6'.repeat(64), tlsFingerprint: '7'.repeat(64) };
+  const ownRelayPage = { status:'ready', choices:[{ token:'choice-one', route:routeChoice, selected:false }],
+    clearToken:null, nextCursor:null, selected:null, phase:'off' };
+  (await request(ownRelayChoices, 0, [profileId, linkedDevice, deviceRoster.rosterHead, null])).resolve(ownRelayPage);
+  await click('Выбрать Relay');
+  (await request(ownRelayActions, 0, ['choice-one'])).resolve({ status:'selected' });
+  (await request(ownRelayChoices, 1, [profileId, linkedDevice, deviceRoster.rosterHead, null])).resolve({ ...ownRelayPage,
+    phase:'awaiting-permission', selected:routeChoice, choices:[{ ...ownRelayPage.choices[0], selected:true }], clearToken:'clear-one' });
+  await until(() => shown('Ожидаем разрешения на синхронизацию между устройствами.'), 'Selected route hid the pending permission state');
+  await click('Убрать выбранный Relay');
+  (await request(ownRelayActions, 1, ['clear-one'])).resolve({ status:'cleared' });
+  (await request(ownRelayChoices, 2, [profileId, linkedDevice, deviceRoster.rosterHead, null])).resolve(ownRelayPage);
+  await until(() => shown('Relay для этого устройства не выбран.'), 'Clearing the route did not refresh the protected preference');
   rosterDialog.dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !document.querySelector('dialog.friends-device-roster') && document.activeElement === button('Мои устройства Paw'),
     'Closing the device list did not restore focus');

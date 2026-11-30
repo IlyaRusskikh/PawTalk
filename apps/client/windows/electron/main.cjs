@@ -28,6 +28,8 @@ const { refreshCurrentFriendsOwnRoster } = require('./friends-native-own-roster-
 const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
+const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
+const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
 const { registerFriendsDeviceLinkIPC } = require('./friends-device-link-ipc.cjs');
 const { registerFriendsRecoveryIPC } = require('./friends-recovery-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
@@ -174,6 +176,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   } : messaging;
   let documentReady = false;
   let foregroundRevision = 0;
+  let ownDeviceRelay;
   function isBound() {
     return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
   }
@@ -188,6 +191,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       if (state === 'available') queueMicrotask(() => {
         badges.refresh();
         void history.resumeOutbox();
+        ownDeviceRelay?.wake();
       });
     },
   });
@@ -271,10 +275,13 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   let clearFirstContactPreview;
   let clearOwnInvitePreview;
+  let clearOwnDeviceRelayPreview;
   function revokeHistory() {
     foregroundRevision++;
     clearFirstContactPreview?.();
     clearOwnInvitePreview?.();
+    clearOwnDeviceRelayPreview?.();
+    void ownDeviceRelay?.stop();
     badges.clear();
     void history.invalidate();
     try {
@@ -290,7 +297,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   }
   for (const event of ['blur', 'hide', 'minimize', 'close']) win.on(event, revokeHistory);
   win.on('focus', access.refresh);
-  for (const event of ['show', 'restore']) win.on(event, () => { void history.resumeOutbox(); });
+  for (const event of ['show', 'restore']) win.on(event, () => {
+    void history.resumeOutbox();
+    ownDeviceRelay?.wake();
+  });
   contents.on('did-start-navigation', details => {
     if (details.isMainFrame && !details.isSameDocument) revokeDocument();
   });
@@ -309,6 +319,23 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
+  if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({ withAccess: withRelaySelection,
+    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, mayRun: mayRead });
+  clearOwnDeviceRelayPreview = registerFriendsOwnDeviceRelayIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, captureAccess: access.capture, withSelectionAccess: withRelaySelection, identity, devices: relayDevice, rosters: rosterReader,
+    readStatus: ownDeviceRelay?.status,
+    onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
+    async confirmChoice({ route, peerDeviceId }) {
+      const action = t('Выбрать Relay для устройства');
+      const detail = [t('ID устройства-получателя') + ' ' + peerDeviceId, t('Адрес Relay') + ' ' + route.origin,
+        t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
+        t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action, detail,
+        buttons: [t('Отмена'), t('Выбрать Relay')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, devices: relayDevice, rosters: rosterReader, deviceNames: credentials,
     writerTransfer: {
@@ -350,7 +377,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         cursor = page.nextCursor;
       } while (cursor !== null && requireCurrent());
       if (!requireCurrent()) return null;
-      if (status === 'updated') publishFriendsActivity();
+      if (status === 'updated') {
+        publishFriendsActivity();
+        ownDeviceRelay?.wake();
+      }
       return status;
     }),
     publishRoster: request => withRelaySelection(async scope => {
@@ -394,6 +424,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onLinked() {
       void history.resumeOutbox();
       publishFriendsActivity();
+      void ownDeviceRelay?.stop().then(() => ownDeviceRelay.wake());
     },
   });
   registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
@@ -811,6 +842,7 @@ module.exports = Object.freeze({
     const { outbox, fileOutbox, requestActions, firstContactRequests, inbox, authorizeReply, interactiveOutbox, readFirstDeviceRosterPolicy } = messaging;
     const nativeSignal = firstContactRequests?.nativeSignal;
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
+    const ownDeviceSync = nativeSignal?.ownDeviceSync;
     const directTextTTL = nativeSignal?.directTextTTL;
     const requireCompleteTextRoster = nativeSignal?.requireCompleteTextRoster;
     const attachments = nativeSignal?.attachments;
@@ -859,7 +891,9 @@ module.exports = Object.freeze({
         (attachments.acceptRecoveryRequests === undefined || typeof attachments.acceptRecoveryRequests === 'boolean') &&
         (attachments.supportsRecoveryPeer === undefined || typeof attachments.supportsRecoveryPeer === 'function'))) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
-        Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16));
+        Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16)) &&
+      (ownDeviceSync === undefined || (Number.isSafeInteger(ownDeviceSync?.packetTTL) && ownDeviceSync.packetTTL > 0 &&
+        Number.isSafeInteger(ownDeviceSync.preKeyTTL) && ownDeviceSync.preKeyTTL > 0));
     if (firstContactRequests !== undefined &&
         (nativeSignal === undefined ? typeof openFirstContactWorker !== 'function' : !validNativeSignal || openFirstContactWorker !== undefined)) {
       throw new Error('Development Friends first-contact requests cannot be configured');
@@ -926,7 +960,8 @@ module.exports = Object.freeze({
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
-          ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }) }) }
+          ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
+          ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),
             openReceiver: openFirstContactReceiver?.bind(firstContactRequests) }) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),

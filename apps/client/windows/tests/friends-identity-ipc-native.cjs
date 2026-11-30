@@ -100,6 +100,7 @@ client.then(async window => {
     for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
       'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard',
       'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
+      'listFriendsOwnDeviceRelays', 'applyFriendsOwnDeviceRelay',
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
       'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
       'previewFriendsFirstContact', 'queueFriendsFirstContact',
@@ -122,6 +123,9 @@ client.then(async window => {
   assert.match(created.profileId, /^[a-f0-9]{64}$/);
   assert.deepEqual(concurrentlyCreated, created);
   assert.deepEqual(await run('window.desktop.getFriendsIdentity()'), created);
+  const noDeviceRelays = await run(`window.desktop.listFriendsOwnDeviceRelays('${created.profileId}', '${'a'.repeat(64)}', '${'b'.repeat(64)}', null)`);
+  assert.deepEqual(Object.keys(noDeviceRelays), ['status']);
+  assert.ok(['locked', 'unavailable'].includes(noDeviceRelays.status), 'a profile without a valid local roster must not expose Relay choices');
   const afterCreate = await credentialNames();
   assert.equal(afterCreate.length, 1, 'explicit creation adds one protected credential');
   assert.match(afterCreate[0], /^[a-f0-9]{64}\.secret$/);

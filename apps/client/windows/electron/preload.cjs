@@ -27,6 +27,9 @@ contextBridge.exposeInMainWorld('desktop', {
   friendsFirstDeviceSetupPreview: profileId => ipcRenderer.invoke('friends-first-device-setup-preview', profileId),
   friendsFirstDeviceSetupApply: token => ipcRenderer.invoke('friends-first-device-setup-apply', token),
   listFriendsOwnDevices: profileId => ipcRenderer.invoke('friends-device-roster-list', profileId),
+  listFriendsOwnDeviceRelays: (profileId, peerDeviceId, rosterHead, cursor) =>
+    ipcRenderer.invoke('friends-own-device-relay-list', profileId, peerDeviceId, rosterHead, cursor),
+  applyFriendsOwnDeviceRelay: token => ipcRenderer.invoke('friends-own-device-relay-apply', token),
   renameFriendsOwnDevice: (profileId, deviceId, rosterHead, name) => ipcRenderer.invoke('friends-device-roster-rename', profileId, deviceId, rosterHead, name),
   revokeFriendsOwnDevice: (profileId, deviceId, rosterHead) => ipcRenderer.invoke('friends-device-roster-revoke', profileId, deviceId, rosterHead),
   publishFriendsOwnRoster: (profileId, rosterHead) => ipcRenderer.invoke('friends-device-roster-publish', profileId, rosterHead),

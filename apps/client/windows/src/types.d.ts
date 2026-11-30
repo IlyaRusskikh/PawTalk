@@ -43,6 +43,10 @@ type FriendsDeviceLinkResult = { status: 'invitation' | 'approved'; code: string
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string; canQueueFirstContact?: true }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsRelayChoice = { token: string; route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string } };
+type FriendsOwnDeviceRelayPage = { status: 'ready'; choices: Array<FriendsRelayChoice & { selected: boolean }>;
+  clearToken: string | null; nextCursor: string | null; selected: FriendsRelayChoice['route'] | null;
+  phase: 'off' | 'awaiting-permission' | 'establishing' | 'ready' | 'unavailable' } | { status: 'locked' | 'unavailable' };
+type FriendsOwnDeviceRelayResult = { status: 'selected' | 'cleared' | 'cancelled' | 'locked' | 'unavailable' };
 type FriendsOwnInviteRoutes = { status: 'ready'; routes: FriendsRelayChoice[]; nextCursor: string | null } |
   { status: 'unavailable' };
 type FriendsOwnInviteList = { status: 'ready'; invites: { token: string; createdAtMs: number; expiresAtMs: number | null }[];
@@ -242,6 +246,8 @@ interface Window {
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
+    listFriendsOwnDeviceRelays?(profileId: string, peerDeviceId: string, rosterHead: string, cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
+    applyFriendsOwnDeviceRelay?(token: string): Promise<FriendsOwnDeviceRelayResult>;
     renameFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string, name: string): Promise<FriendsDeviceRenameResult>;
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;

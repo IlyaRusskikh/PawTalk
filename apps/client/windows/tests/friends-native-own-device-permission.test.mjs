@@ -14,6 +14,9 @@ import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { createAdmittedOwnDeviceSyncPermissionReader, readAdmittedOwnDeviceSyncPermission } from '../electron/friends-native-own-device-permission.cjs';
 import { createFriendsOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
+import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
+import { readOwnDeviceRelayChoice } from '../electron/friends-own-device-relay-choice.cjs';
+import { createFriendsOwnDeviceRelayRuntime } from '../electron/friends-own-device-relay-runtime.cjs';
 
 function keyPair() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -30,7 +33,7 @@ async function fixture(t) {
   });
   let now = 1_800_000_000_000;
   const clock = () => now;
-  const root = keyPair(), local = keyPair(), peer = keyPair();
+  const root = keyPair(), local = keyPair(), peer = keyPair(), secondPeer = keyPair();
   const profileKey = root.deviceKey;
   const profileId = friendsProfileIdForRoot(profileKey);
   const approval = { writerDevice: local.deviceId, writerKey: local.deviceKey,
@@ -39,7 +42,7 @@ async function fixture(t) {
   const signed = sign(null, frame, root.privateKey);
   approval.signature = signed.toString('base64url');
   const authority = createHash('sha256').update(frame).update(signed).digest('hex');
-  const devicesInRoster = [local, peer].map(({ deviceKey, deviceId }) => ({ deviceKey, deviceId }))
+  const devicesInRoster = [local, peer, secondPeer].map(({ deviceKey, deviceId }) => ({ deviceKey, deviceId }))
     .sort((a, b) => a.deviceId.localeCompare(b.deviceId));
   const record = { revision: 1, predecessor: null, expiresAtMs: now + 30_000, devices: devicesInRoster };
   record.signature = sign(null, friendsRosterRecordFrame(profileKey, authority, record), local.privateKey).toString('base64url');
@@ -69,7 +72,7 @@ async function fixture(t) {
   const input = { identity, devices, rosters, admissions, storage, api, profileId, role: 'sender', deviceId: local.deviceId,
     senderDeviceId: local.deviceId, recipientDeviceId: peer.deviceId, route, clock, requireCurrent, signal: new AbortController().signal };
   const response = { rosterHead, routeRevision: 4, expiresAtMs: now + 15_000, peerSignalProof };
-  return { input, admission, response, localProof, advance(ms) { now += ms; } };
+  return { input, admission, response, localProof, secondPeerId: secondPeer.deviceId, advance(ms) { now += ms; } };
 }
 
 test('the validated lookup grants only the exact current admitted direction and stops after grant retirement', async t => {
@@ -125,4 +128,114 @@ test('a protected live lease reuses one network lookup without widening access a
   windowActive = false;
   assert.equal(await first.withCurrent(() => assert.fail('window allowed a stale grant')), null);
   assert.equal(queries, 1);
+});
+
+test('own-device choice IPC binds the verified roster, admitted route, modal generation and one-shot local revision', async t => {
+  const { input, admission, response, advance } = await fixture(t);
+  const handlers = new Map();
+  const event = {};
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
+    requireCurrent: () => true };
+  let action = () => true;
+  let systemEpoch = 0;
+  let focusEpoch = 0;
+  let documents = 0;
+  const capture = read => () => {
+    const epoch = read();
+    return () => { if (epoch !== read()) throw new Error('retired'); };
+  };
+  let changes = [];
+  registerFriendsOwnDeviceRelayIPC({ ...input, ipcMain: { handle: (name, work) => handlers.set(name, work) },
+    authorized: candidate => { if (candidate !== event) throw new Error('unauthorized'); },
+    captureForeground: capture(() => focusEpoch), captureDocument: capture(() => documents),
+    captureAccess: capture(() => systemEpoch), withSelectionAccess: work => work(scope), confirmChoice: preview => {
+      assert.deepEqual(preview, { route: input.route, peerDeviceId: input.recipientDeviceId });
+      return action();
+    }, onChanged: peerId => changes.push(peerId), readStatus: () => 'awaiting-permission' });
+  const list = (peerDeviceId = input.recipientDeviceId, head = response.rosterHead) =>
+    handlers.get('friends-own-device-relay-list')(event, input.profileId, peerDeviceId, head, null);
+  const apply = token => handlers.get('friends-own-device-relay-apply')(event, token);
+  assert.deepEqual(await list(input.deviceId), { status: 'unavailable' });
+  assert.deepEqual(await list('a'.repeat(64)), { status: 'unavailable' });
+  assert.deepEqual(await list(input.recipientDeviceId, 'b'.repeat(64)), { status: 'unavailable' });
+  await assert.rejects(handlers.get('friends-own-device-relay-list')({}, input.profileId), /unauthorized/);
+  const initial = await list();
+  assert.deepEqual(initial.choices.map(({ route, selected }) => ({ route, selected })), [{ route: input.route, selected: false }]);
+  assert.equal(initial.phase, 'off');
+  action = () => { systemEpoch++; return true; };
+  assert.deepEqual(await apply(initial.choices[0].token), { status: 'locked' });
+  assert.deepEqual(await readOwnDeviceRelayChoice(scope, input.recipientDeviceId), { route: null, revision: 0 });
+  action = () => { documents++; return true; };
+  assert.deepEqual(await apply((await list()).choices[0].token), { status: 'unavailable' });
+  action = () => { focusEpoch++; return true; };
+  const choose = (await list()).choices[0].token;
+  assert.deepEqual(await apply(choose), { status: 'selected' });
+  assert.deepEqual(await apply(choose), { status: 'unavailable' });
+  assert.deepEqual(await readOwnDeviceRelayChoice(scope, input.recipientDeviceId), { route: input.route, revision: 1 });
+  const selected = await list();
+  assert.equal(selected.phase, 'awaiting-permission');
+  assert.deepEqual(selected.selected, input.route);
+  assert.equal(selected.choices[0].selected, true);
+  assert.equal((await input.admissions.retire({ result: admission, expectedRevision: 1, requireCurrent: input.requireCurrent })).status, 'retired');
+  assert.deepEqual(await apply(selected.choices[0].token), { status: 'unavailable' });
+  const inactive = await list();
+  assert.equal(inactive.selected, null);
+  assert.equal(inactive.phase, 'unavailable');
+  assert.deepEqual(inactive.choices, []);
+  assert.deepEqual(await apply(inactive.clearToken), { status: 'cleared' });
+  assert.deepEqual(await readOwnDeviceRelayChoice(scope, input.recipientDeviceId), { route: null, revision: 2 });
+  assert.deepEqual(changes, [input.recipientDeviceId, input.recipientDeviceId]);
+  advance(31_000);
+  assert.deepEqual(await list(), { status: 'unavailable' });
+});
+
+test('the foreground runtime joins the cleared pair before opening another retained choice', async t => {
+  const { input, response, secondPeerId } = await fixture(t);
+  const controller = new AbortController();
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: controller.signal,
+    requireCurrent: () => !controller.signal.aborted };
+  const { changeOwnDeviceRelayChoice, readOwnDeviceRelayRoster } = await import('../electron/friends-own-device-relay-choice.cjs');
+  const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+  assert.equal(roster.rosterHead, response.rosterHead);
+  const choice = { route: input.route, expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 };
+  const [first, second] = [input.recipientDeviceId, secondPeerId].sort();
+  for (const peerDeviceId of [first, second]) {
+    assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId, ...choice }),
+      { status: 'selected' });
+  }
+  const started = Promise.withResolvers();
+  const ended = Promise.withResolvers();
+  const next = Promise.withResolvers();
+  let calls = 0;
+  let open = 0;
+  const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
+    policy: { packetTTL: 1000, preKeyTTL: 2000 }, openWorker: async ({ selection, signal }) => {
+      calls++;
+      open++;
+      assert.equal(open, 1, 'worker sockets cannot overlap between own-device pairs');
+      assert.equal(selection.peerDeviceId, calls === 1 ? first : second);
+      assert.deepEqual(selection.route, input.route);
+      assert.equal(await selection.withCurrent(() => true), true);
+      return { poll: async () => {
+        (calls === 1 ? started : next).resolve(selection);
+        if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        return { status: 'unavailable' };
+      }, async close() { open--; ended.resolve(); } };
+    } });
+  t.after(() => runtime.stop());
+  runtime.wake();
+  const active = await started.promise;
+  assert.equal(calls, 1);
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId: first,
+    expected: { revision: 1, route: input.route }, route: null }), { status: 'cleared' });
+  assert.equal(await active.withCurrent(() => assert.fail('superseded choice reached guarded operation')), null);
+  runtime.wake(first);
+  await ended.promise;
+  // The runtime's pacing timer is intentionally unreferenced in production.
+  const watchdog = setTimeout(() => next.reject(new Error('the other selected pair never received a turn')), 2000);
+  try { assert.equal((await next.promise).peerDeviceId, second); } finally { clearTimeout(watchdog); }
+  controller.abort();
+  await runtime.stop();
+  assert.equal(open, 0);
+  assert.equal(runtime.status({ ...scope, peerDeviceId: first, revision: 1 }), 'unavailable');
 });

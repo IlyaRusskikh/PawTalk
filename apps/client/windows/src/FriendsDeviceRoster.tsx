@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
 import { t, useLanguage } from './i18n';
+import { FriendsOwnDeviceRelay } from './FriendsOwnDeviceRelay';
 
 export type FriendsDeviceRosterAccess = {
   list(profileId: string): Promise<FriendsDeviceRosterResult>;
@@ -11,10 +12,12 @@ export type FriendsDeviceRosterAccess = {
   refreshRoster?(profileId: string): Promise<FriendsRosterRefreshResult>;
   issueTransfer?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsRosterTransferIssueResult>;
   acceptTransfer?(profileId: string, code: string): Promise<FriendsRosterTransferAcceptResult>;
+  listRelays?(profileId: string, peerDeviceId: string, rosterHead: string, cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
+  applyRelay?(token: string): Promise<FriendsOwnDeviceRelayResult>;
   onClear(callback: () => void): () => void;
 };
 
-export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, onClear }:
+export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, onClear }:
   FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
@@ -32,6 +35,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
   const [nameDraft, setNameDraft] = useState<{ deviceId: string; rosterHead: string; name: string }>();
   const [savingName, setSavingName] = useState(false);
   const [nameNotice, setNameNotice] = useState<'invalid' | 'unavailable'>();
+  const [relayDevice, setRelayDevice] = useState<string>();
   const session = useRef<object | null>(null);
   const confirmation = useRef<object | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -56,6 +60,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       session.current = null;
       setRoster(undefined);
       setNameDraft(undefined);
+      setRelayDevice(undefined);
       setTransferCode(undefined);
       setTransferEntry('');
       setOpen(false);
@@ -74,6 +79,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       if (remaining <= 0) {
         setRoster({ status: 'roster-expired' });
         setNameDraft(undefined);
+        setRelayDevice(undefined);
         setTransferCode(undefined);
         setTransferEntry('');
       }
@@ -104,6 +110,18 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [list, onClear, open, profileId, refresh]);
+
+  async function chooseDeviceRelay(token: string): Promise<FriendsOwnDeviceRelayResult> {
+    const scope = session.current;
+    if (!scope || !applyRelay || confirmation.current) return { status: 'unavailable' };
+    confirmation.current = scope;
+    try {
+      const outcome = await applyRelay(token);
+      return session.current === scope && !document.hidden && document.hasFocus() ? outcome : { status: 'locked' };
+    } finally {
+      if (confirmation.current === scope) confirmation.current = null;
+    }
+  }
 
   async function revokeDevice(deviceId: string) {
     const scope = session.current;
@@ -269,6 +287,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       setCheckResult(undefined);
       setNameDraft(undefined);
       setNameNotice(undefined);
+      setRelayDevice(undefined);
       setTransferEntry('');
       setTransferCode(undefined);
       setTransferNotice(undefined);
@@ -279,6 +298,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       session.current = null;
       setRoster(undefined);
       setNameDraft(undefined);
+      setRelayDevice(undefined);
       setTransferEntry('');
       setTransferCode(undefined);
       setOpen(false);
@@ -299,6 +319,15 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
             {name && current && <> · {t('Это устройство')}</>}<br/>
             <code>{deviceId}</code>
             {activity && <div>{t(current && activity === 'foreground-local' ? 'Paw открыт на этом устройстве' : 'Активность неизвестна')}</div>}
+            {!current && listRelays && applyRelay && <Button type="button" variant="quiet"
+              aria-expanded={relayDevice === deviceId} aria-label={`${t('Relay для синхронизации устройства')} ${deviceId}`}
+              disabled={pending || savingName || publishing || checking || transferring}
+              onClick={() => setRelayDevice(openDevice => openDevice === deviceId ? undefined : deviceId)}>
+              {t('Relay для синхронизации устройства')}
+            </Button>}
+            {!current && listRelays && applyRelay && relayDevice === deviceId && <FriendsOwnDeviceRelay key={roster.rosterHead + deviceId}
+              load={cursor => listRelays(profileId, deviceId, roster.rosterHead, cursor)}
+              apply={chooseDeviceRelay} onClose={() => setRelayDevice(undefined)}/>}
             {(rename || (!current && ((revoke && roster.canRevoke) || (issueTransfer && (roster.transfer?.canIssue ||
               roster.transfer?.retryTargetDeviceId === deviceId))))) && <div>
               {rename && nameDraft?.deviceId !== deviceId && <Button type="button" variant="quiet"

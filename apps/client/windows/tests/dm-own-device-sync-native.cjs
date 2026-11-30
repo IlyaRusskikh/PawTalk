@@ -6,13 +6,16 @@ const { mkdtempSync, mkdirSync, readFileSync } = require('node:fs');
 const { mkdir, open, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
-const { app, safeStorage } = require('electron');
+const { app, safeStorage, BrowserWindow, ipcMain } = require('electron');
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { createDMOwnDeviceBootstrap } = require('../electron/dm-own-device-bootstrap.cjs');
 const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/friends-native-own-device-bootstrap.cjs');
+const { registerFriendsOwnDeviceRelayIPC } = require('../electron/friends-own-device-relay-ipc.cjs');
+const { readOwnDeviceRelayChoice, retainOwnDeviceRelayChoice } = require('../electron/friends-own-device-relay-choice.cjs');
+const { createFriendsOwnDeviceRelayRuntime } = require('../electron/friends-own-device-relay-runtime.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
@@ -38,6 +41,7 @@ mkdirSync(userData);
 app.setPath('userData', userData);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-background-networking');
+app.on('window-all-closed', () => {}); // The temporary IPC fixture window is not the lifetime owner.
 const id = () => randomBytes(32).toString('hex');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 let openedPermissions = 0;
@@ -476,19 +480,65 @@ async function exercise() {
       let selected = false;
       let heldSelection = false;
       let workerOpens = 0;
-      const createWorker = (party, selectedPeer = party === writer ? ownDevice.deviceId : mainDevice.deviceId) => {
+      const peerFor = party => party === writer ? ownDevice.deviceId : mainDevice.deviceId;
+      const scopeFor = party => ({ storage: party.storage, profileId: profile.profileId, localDeviceId: party.local.deviceId,
+        signal, requireCurrent: () => active });
+      const createWorker = async (party, selectedPeer = peerFor(party)) => {
         const store = party.storage;
+        const scope = scopeFor(party);
+        const choice = await readOwnDeviceRelayChoice(scope, peerFor(party));
         const requireCurrent = () => active && selected && store === party.storage;
         return createNativeFriendsOwnDeviceBootstrapWorker({ api, identity: { get: () => profile }, devices: party.devices,
           rosters: party.rosters, storage: store, clock, signal, packetTTL: 15_000, preKeyTTL: 30_000,
-          selection: { profileId: profile.profileId, deviceId: party.local.deviceId, route: context.route,
+          selection: { profileId: profile.profileId, deviceId: party.local.deviceId, route: choice.route,
             peerDeviceId: selectedPeer, requireCurrent,
-            withCurrent: work => requireCurrent() && heldSelection ? work() : null },
+            withCurrent: work => requireCurrent() && heldSelection ?
+              retainOwnDeviceRelayChoice({ ...scope, requireCurrent }, peerFor(party), choice, work) : null },
           openTLS: (...args) => { workerOpens++; return rawControlTLS(...args); } });
       };
       assert.equal(await createWorker(writer), null, 'no current selection means no permission lookups or prekey work');
       assert.equal(workerOpens, 0);
       selected = true;
+      const panel = new BrowserWindow({ show: false, webPreferences: {
+        preload: path.resolve(__dirname, '../electron/preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false,
+      } });
+      let selectedParty = writer;
+      let confirmed = 0;
+      registerFriendsOwnDeviceRelayIPC({ ipcMain,
+        authorized: event => assert.equal(event.senderFrame, panel.webContents.mainFrame),
+        captureDocument: () => () => assert.equal(panel.isDestroyed(), false),
+        captureForeground: () => () => assert.equal(panel.isDestroyed(), false),
+        captureAccess: () => () => assert.equal(active, true),
+        withSelectionAccess: select => select(scopeFor(selectedParty)),
+        identity: { get: () => profile }, devices: { get: key => selectedParty.devices.get(key) },
+        rosters: { readStoredProof: input => selectedParty.rosters.readStoredProof(input),
+          useCurrentDevice: (input, work) => selectedParty.rosters.useCurrentDevice(input, work) },
+        async confirmChoice(choice) {
+          assert.deepEqual(choice, { route: context.route, peerDeviceId: peerFor(selectedParty) });
+          confirmed++;
+          return true;
+        },
+      });
+      const run = script => panel.webContents.executeJavaScript(script);
+      const listChoices = party => run(`window.desktop.listFriendsOwnDeviceRelays(${JSON.stringify(profile.profileId)},
+        ${JSON.stringify(peerFor(party))}, ${JSON.stringify(context.rosterHead)}, null)`);
+      try {
+        await panel.loadURL('data:text/html,' + encodeURIComponent('<!doctype html><title>Paw own-device Relay</title>'));
+        for (const party of [writer, replica]) {
+          selectedParty = party;
+          const page = await listChoices(party);
+          assert.equal(page.status, 'ready');
+          assert.equal(page.choices.length, 1);
+          assert.deepEqual(page.choices[0].route, context.route);
+          const choiceToken = JSON.stringify(page.choices[0].token);
+          assert.deepEqual(await run(`window.desktop.applyFriendsOwnDeviceRelay(${choiceToken})`), { status: 'selected' });
+          assert.deepEqual(await run(`window.desktop.applyFriendsOwnDeviceRelay(${choiceToken})`), { status: 'unavailable' });
+          assert.deepEqual(await readOwnDeviceRelayChoice(scopeFor(party), peerFor(party)), { revision: 1, route: context.route });
+        }
+        assert.equal(confirmed, 2);
+      } finally {
+        panel.destroy();
+      }
       const staleSelection = await createWorker(writer);
       try {
         assert.deepEqual(await staleSelection.poll(), { status: 'unavailable' });
@@ -556,6 +606,28 @@ async function exercise() {
         assert.deepEqual(await initiator.poll(), { status: 'ready' });
         assert.deepEqual(await responder.poll(), { status: 'ready' });
         assert.equal(workerOpens, stable, 'a completed pair does not churn role sessions');
+        const checked = Promise.withResolvers();
+        const resumedScope = scopeFor(writer);
+        const desktopRuntime = createFriendsOwnDeviceRelayRuntime({ withAccess: run => run(resumedScope),
+          identity: { get: () => profile }, devices: writer.devices, rosters: writer.rosters, api, clock,
+          policy: { packetTTL: 15_000, preKeyTTL: 30_000 }, mayRun: () => active && selected, openTLS: rawControlTLS,
+          async openWorker(input) {
+            const worker = await createNativeFriendsOwnDeviceBootstrapWorker(input);
+            assert.ok(worker);
+            return { ...worker, async poll() { const outcome = await worker.poll(); checked.resolve(outcome); return outcome; } };
+          },
+        });
+        let resumeDeadline;
+        try {
+          desktopRuntime.wake();
+          const expired = new Promise((_resolve, reject) => {
+            resumeDeadline = setTimeout(() => reject(new Error('Main supervisor did not resume the retained choice')), 8000);
+          });
+          assert.deepEqual(await Promise.race([checked.promise, expired]), { status: 'ready' });
+        } finally {
+          clearTimeout(resumeDeadline);
+          await desktopRuntime.stop();
+        }
         selected = false;
         assert.deepEqual(await initiator.poll(), { status: 'unavailable' });
         assert.equal(workerOpens, stable, 'a revoked selection performs no further handoff');
@@ -577,7 +649,7 @@ async function exercise() {
           devicePrivateKey: ownDevice.privateKey });
         assert.deepEqual(await renewedProgress(changedSignalProof), { status: 'unavailable' });
         mailbox.resetAndLoseNextAnswers();
-        console.log(`PASS native worker provisioned prekey, retried exact PreKey, and settled authenticated reverse Whisper after both stores reopened (${workerOpens} worker TLS opens)`);
+        console.log(`PASS protected Relay selection through native preload, then native worker PreKey/Whisper restart and Main supervisor ready resume (${workerOpens} worker TLS opens)`);
       } finally {
         responseViewer?.close();
         await Promise.all([initiator?.close(), responder?.close()]);
