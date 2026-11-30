@@ -893,6 +893,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             },
           } : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
+            ...(peer.tracksIncomingTextRead === true && { readReceiptFriendSinceMs: pair.friendSinceMs }),
             ...(typeof peer.isEstablishedPacket === 'function' && { isEstablishedPacket: peer.isEstablishedPacket.bind(peer) }),
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
@@ -2826,7 +2827,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else if (mark) {
         page = await updateFriend(current.store, profileId, mark.peerId, epoch, async (tx, pairs, pair) => {
           if (pair.friendSinceMs !== mark.friendSinceMs) return { status: 'none' };
-          await tx.markIncomingRead({ profileId, peerId: mark.peerId, through: mark.through });
+          await tx.markIncomingRead({ profileId, peerId: mark.peerId, through: mark.through,
+            readReceiptFriendSinceMs: pair.friendSinceMs });
           return { status: 'marked' };
         });
       } else if (conversation) {

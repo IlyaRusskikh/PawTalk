@@ -48,10 +48,11 @@ function decodeDMText(address, plaintext) {
   return reply ? { messageId, text, replyTo: reply } : { messageId, text };
 }
 
-async function saveDMText(tx, target, plaintext, digestOfMessage) {
+async function saveDMText(tx, target, plaintext, digestOfMessage, readReceiptContext) {
   const message = decodeDMText(target, plaintext);
   const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
-  await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt) });
+  await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt),
+    ...(readReceiptContext && { readReceiptContext }) });
   return receipt;
 }
 
@@ -205,7 +206,8 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, signal, requireExistingAttachment = false,
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext,
+  signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
   const original = reverseAddress(target);
@@ -278,7 +280,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       checkBytes(plaintext, maxPlaintextBytes);
       const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
       if (kind === 'text' && pending === null) {
-        const receipt = await saveDMText(tx, target, plaintext, packetDigest);
+        const receipt = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext);
         requireCurrent();
         return { kind, duplicate: false, receipt };
       }

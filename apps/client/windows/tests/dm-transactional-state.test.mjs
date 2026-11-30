@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import storage from '../electron/dm-transactional-state.cjs';
 import delivery from '../electron/dm-message-delivery.cjs';
+import preferences from '../electron/friends-read-receipt-preferences.cjs';
 
 const { DMTransactionalState, openDMTransactionalState } = storage;
 const { receiveDMText, acceptDMReceipt, encodeDMText, encodeDMReceipt } = delivery;
@@ -213,6 +218,7 @@ test('a new outgoing envelope cannot reuse a reserved physical receipt slot', as
     recipientProfileId: address.senderProfileId, recipientDeviceId: address.senderDeviceId };
   await store.transaction(tx => tx.saveIncoming(address, {
     messageId: hex('a'), text: 'existing', digest: digest(packet), receipt,
+    readReceiptContext: { friendSinceMs: 1000, expiresAtMs: 10_000 },
   }));
   await assert.rejects(store.transaction(tx => tx.saveOutgoing(reversed, packet)), /already used/);
   assert.equal(await store.transaction(tx => tx.getOutgoing(reversed)), null);
@@ -229,3 +235,87 @@ test('a new outgoing envelope cannot reuse a reserved physical receipt slot', as
     { ciphertext: packet, receiptDigest: null });
   await other.close();
 });
+
+async function verifyReadReceiptAuthorization(t, open, cleanup) {
+  const scope = { profileId: address.recipientProfileId, peerId: address.senderProfileId };
+  const friendSinceMs = 1000;
+  const expiresAtMs = 10_000;
+  const early = hex('a');
+  const second = hex('b');
+  const third = hex('c');
+  const late = { ...address, senderDeviceId: hex('b'), envelopeId: hex('8') };
+  const whileOff = { ...address, envelopeId: hex('9') };
+  const afterOn = { ...address, envelopeId: hex('7') };
+  let store;
+  t.after(async () => {
+    await store?.close();
+    await cleanup?.();
+  });
+  store = open('initialize');
+  const receive = (address, messageId) => delivery.acceptDiscoveredDMEnvelope({ address, ciphertext: packet,
+    storage: store.delivery(() => ({ async decryptMessage() { return encodeDMText(address, messageId, 'test text'); },
+      async encryptReceipt() { return receipt; } })), readReceiptContext: { friendSinceMs, expiresAtMs } });
+  const mark = through => store.transaction(tx => tx.markIncomingRead({ ...scope, through, readReceiptFriendSinceMs: friendSinceMs }));
+  const lookup = (address, messageId, overrides = {}) => store.transaction(tx => tx.readIncomingTextReadEvidence({
+    address, messageId, friendSinceMs, nowMs: 2000, ...overrides,
+  }));
+  const page = (after = 0) => store.transaction(tx => tx.readIncomingTextReadCandidates({ ...scope, friendSinceMs, nowMs: 2000, after, limit: 1 }));
+  const set = mode => store.transaction(tx => preferences.writeFriendsReadReceiptPreference(tx, { ...scope, mode }));
+  await receive(address, early);
+  assert.equal(await lookup(address, early), null);
+  await assert.rejects(store.transaction(async tx => {
+    await tx.markIncomingRead({ ...scope, through: 1, readReceiptFriendSinceMs: friendSinceMs });
+    throw new Error('abort read mark');
+  }), /abort read mark/);
+  assert.equal(await lookup(address, early), null);
+  await mark(1);
+  const accepted = await lookup(address, early);
+  assert.deepEqual(accepted, { address, messageId: early, ciphertextDigest: digest(packet), expiresAtMs,
+    privacyEpoch: accepted.privacyEpoch });
+  assert.match(accepted.privacyEpoch, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await page(), { candidates: [accepted], nextAfter: null });
+  assert.equal(await lookup(address, early, { nowMs: expiresAtMs }), null);
+  assert.equal(await lookup(address, early, { friendSinceMs: friendSinceMs + 1 }), null);
+  assert.equal(await lookup(address, early, { privacyEpoch: hex('d') }), null);
+  await receive(late, early);
+  assert.equal(await lookup(late, early), null);
+  await set('off');
+  assert.deepEqual(await receive(whileOff, second), { kind: 'text', duplicate: false, receipt });
+  await mark(2);
+  assert.equal(await lookup(address, early), null);
+  await set('on');
+  assert.equal(await lookup(whileOff, second), null);
+  assert.equal(await lookup(address, early), null);
+  await receive(afterOn, third);
+  await mark(3);
+  const newest = await lookup(afterOn, third);
+  assert.notEqual(newest.privacyEpoch, accepted.privacyEpoch);
+  if (cleanup) {
+    await store.close();
+    store = open('open');
+  }
+  assert.deepEqual(await page(), { candidates: [newest], nextAfter: null });
+  assert.equal(await lookup(afterOn, third, { privacyEpoch: accepted.privacyEpoch }), null);
+  assert.equal(await lookup(whileOff, second), null);
+  await store.transaction(tx => preferences.writeFriendsReadReceiptPreference(tx, { ...scope, peerId: null, mode: 'off' }));
+  assert.deepEqual(await lookup(afterOn, third), newest, 'a dialog override stays in effect when the global setting changes');
+  if (cleanup) {
+    await store.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId: third }));
+    assert.equal(await lookup(afterOn, third), null);
+  }
+}
+
+test('read authorization stays tied to the marked physical copy, friendship and privacy generation', async t => {
+  await verifyReadReceiptAuthorization(t, () => new DMTransactionalState({ ...memoryConnection(), listInbox: async () => [] },
+    address.recipientProfileId));
+});
+
+const readReceiptNative = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('native SQLCipher preserves exact read authorization across reopen without reviving previously disabled copies',
+  { skip: !readReceiptNative }, async t => {
+    const native = createRequire(import.meta.url)(readReceiptNative);
+    const directory = await mkdtemp(join(tmpdir(), 'pawtalk-read-authorization-'));
+    await verifyReadReceiptAuthorization(t, mode => new DMTransactionalState(
+      native.open(join(directory, 'friends.db'), Buffer.alloc(32, 17), mode), address.recipientProfileId),
+    () => rm(directory, { recursive: true, force: true }));
+  });

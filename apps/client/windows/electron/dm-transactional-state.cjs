@@ -8,6 +8,7 @@ const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanc
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readDMReadReceiptEvidenceFromTransaction } = require('./dm-read-receipt.cjs');
+const { readFriendsReadReceiptAuthorization } = require('./friends-read-receipt-preferences.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
@@ -21,6 +22,8 @@ const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const historyPageLimit = 40;
 const historyClearBatchSize = 25;
+const incomingTextCopyBytes = 144;
+const maxIncomingTextCopies = 10;
 const maxManagedMedia = 4096;
 const maxMediaPerMessage = 100;
 const maxMediaDescriptorBytes = 512;
@@ -99,6 +102,7 @@ function inboxKeys({ recipientProfileId, senderProfileId }) {
     activityHead: activityHeadKey(recipientProfileId), activity: 'history-activity.' + pair,
     receivedAt: 'history-received-at.' + pair + '.', deleted: 'history-deleted.' + pair + '.',
     indexedDeletion: 'history-deleted-index.' + pair, bookmark: 'bookmark.' + pair + '.',
+    readReceiptWindow: 'read-receipt-window.' + pair, readReceiptCopies: 'read-receipt-copies.' + pair + '.',
     media: 'friends-media-locator.' + pair + '.incoming.' };
 }
 
@@ -566,6 +570,85 @@ function openTransaction(connection, profileId) {
     await connection.put(history.readThrough, record, false);
   }
 
+  async function readTextCopyRecords(history, messageId) {
+    const rows = await read(history.readReceiptCopies + messageId, maxIncomingTextCopies * incomingTextCopyBytes, incomingTextCopyBytes);
+    if (rows === null) return Buffer.alloc(0);
+    if (rows.length % incomingTextCopyBytes !== 0) throw new Error('Invalid DM text read receipt copies');
+    return rows;
+  }
+
+  async function rememberIncomingTextCopy(history, address, messageId, digest, context) {
+    const sequence = await readSequence(history.order + messageId);
+    if (sequence === 0 || sequence <= await readSequence(history.readThrough)) return;
+    const copies = await readTextCopyRecords(history, messageId);
+    if (copies.length === maxIncomingTextCopies * incomingTextCopyBytes) return;
+    const exact = Buffer.from(address.senderDeviceId + address.recipientDeviceId + address.envelopeId + digest, 'hex');
+    const record = Buffer.alloc(incomingTextCopyBytes);
+    record.writeBigUInt64BE(BigInt(context.friendSinceMs));
+    record.writeBigUInt64BE(BigInt(context.expiresAtMs), 8);
+    exact.copy(record, 16);
+    await connection.put(history.readReceiptCopies + messageId, Buffer.concat([copies, record]), false);
+  }
+
+  async function getReadReceiptWindow(history) {
+    const record = await read(history.readReceiptWindow, 56, 56);
+    if (record === null) return null;
+    const friendSinceMs = Number(record.readBigUInt64BE());
+    const after = Number(record.readBigUInt64BE(8));
+    const through = Number(record.readBigUInt64BE(16));
+    const privacyEpoch = record.toString('hex', 24);
+    if (!validHistoryTime(friendSinceMs) || !Number.isSafeInteger(after) || !Number.isSafeInteger(through) || through <= after) {
+      throw new Error('Invalid DM read receipt window');
+    }
+    return { friendSinceMs, after, through, privacyEpoch };
+  }
+
+  function readReceiptPolicy(owner, peerId) {
+    return readFriendsReadReceiptAuthorization({ getState: (namespace, key) => read(stateKey(namespace, key), maxStateBytes) },
+      { profileId: owner, peerId });
+  }
+
+  async function activeReadReceiptWindow(history, owner, peerId, friendSinceMs, privacyEpoch) {
+    const window = await getReadReceiptWindow(history);
+    if (window?.friendSinceMs !== friendSinceMs || (privacyEpoch !== undefined && window.privacyEpoch !== privacyEpoch) ||
+        await readReceiptPolicy(owner, peerId) !== window.privacyEpoch) return null;
+    const { readThrough } = await readInboxProgress(history);
+    if (window.through > readThrough) throw new Error('Invalid DM read receipt progress');
+    return window;
+  }
+
+  async function readPhysicalTextCopy(row, owner, peerId, messageId, window, nowMs) {
+    if (row.readBigUInt64BE() !== BigInt(window.friendSinceMs)) return null;
+    const expiresAtMs = Number(row.readBigUInt64BE(8));
+    if (!validHistoryTime(expiresAtMs) || nowMs >= expiresAtMs) return null;
+    const address = { senderProfileId: peerId, recipientProfileId: owner, senderDeviceId: row.toString('hex', 16, 48),
+      recipientDeviceId: row.toString('hex', 48, 80), envelopeId: row.toString('hex', 80, 112) };
+    const physical = await read('in.' + addressKey(address), 64 + maxEnvelopeBytes, 65);
+    const ciphertextDigest = row.toString('hex', 112);
+    if (physical?.toString('hex', 0, 64) !== messageId + ciphertextDigest) throw new Error('Invalid incoming DM read receipt proof');
+    return { address, messageId, ciphertextDigest, expiresAtMs, privacyEpoch: window.privacyEpoch };
+  }
+
+  async function authorizeReadReceiptWindow(history, profileId, peerId, friendSinceMs, readThrough, through) {
+    let privacyEpoch;
+    try {
+      privacyEpoch = await readReceiptPolicy(profileId, peerId);
+    } catch {
+      // An unavailable preference can never authorize a disclosure. The local read still succeeds.
+      return;
+    }
+    if (privacyEpoch === null) return;
+    const prior = await getReadReceiptWindow(history);
+    const after = prior?.privacyEpoch === privacyEpoch && prior.friendSinceMs === friendSinceMs && prior.through === readThrough
+      ? prior.after : readThrough;
+    const record = Buffer.alloc(56);
+    record.writeBigUInt64BE(BigInt(friendSinceMs));
+    record.writeBigUInt64BE(BigInt(after), 8);
+    record.writeBigUInt64BE(BigInt(through), 16);
+    record.write(privacyEpoch, 24, 32, 'hex');
+    await connection.put(history.readReceiptWindow, record, false);
+  }
+
   async function readSequence(key) {
     const record = await read(key, 8, 8);
     return record === null ? 0 : sequenceNumber(record.readBigUInt64BE());
@@ -763,6 +846,7 @@ function openTransaction(connection, profileId) {
       await connection.remove('file-pending.' + history.legacy + messageId);
     }
     await connection.remove(history.legacy + messageId);
+    await connection.remove(history.readReceiptCopies + messageId);
     await connection.remove(history.receivedAt + messageId);
     await connection.remove(history.bookmark + messageId);
     return { removed: true, indexed: order > 0 };
@@ -1158,7 +1242,7 @@ function openTransaction(connection, profileId) {
         };
       });
     },
-    saveIncoming(address, { messageId, text, digest, receipt, replyTo }) {
+    saveIncoming(address, { messageId, text, digest, receipt, replyTo, readReceiptContext }) {
       const physical = addressKey(address);
       const key = 'in.' + physical;
       const logical = logicalMessageKey(address, messageId);
@@ -1167,6 +1251,11 @@ function openTransaction(connection, profileId) {
       const interactiveHistory = interactiveHistoryKey(address.recipientProfileId, address.senderProfileId, 'incoming', messageId);
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
       const history = inboxKeys(address);
+      const trackReadReceipt = hasInboxHistory && readReceiptContext !== undefined;
+      if (trackReadReceipt && (!validHistoryTime(readReceiptContext?.friendSinceMs) ||
+          !validHistoryTime(readReceiptContext.expiresAtMs) || readReceiptContext.expiresAtMs <= readReceiptContext.friendSinceMs)) {
+        throw new Error('Invalid DM incoming read receipt context');
+      }
       if (typeof text !== 'string' || !text.length || Buffer.byteLength(text) > maxTextBytes) {
         throw new Error('Invalid DM message text');
       }
@@ -1193,6 +1282,7 @@ function openTransaction(connection, profileId) {
           await insertIncomingBody(address, messageId, content);
         }
         await connection.put(key, record, true);
+        if (trackReadReceipt && deleted === null) await rememberIncomingTextCopy(history, address, messageId, digest, readReceiptContext);
       });
     },
     readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false,
@@ -1748,13 +1838,66 @@ function openTransaction(connection, profileId) {
       if (profileId === null || identifier(owner) !== profileId) throw new Error('Wrong DM inbox profile');
       return run(() => readSequence(activityHeadKey(owner)));
     },
-    markIncomingRead({ profileId: owner, peerId, through }) {
+    markIncomingRead({ profileId: owner, peerId, through, readReceiptFriendSinceMs }) {
       const history = unreadKeys(owner, peerId);
-      if (!Number.isSafeInteger(through) || through <= 0) throw new Error('Invalid DM read progress');
+      if (!Number.isSafeInteger(through) || through <= 0 ||
+          (readReceiptFriendSinceMs !== undefined && !validHistoryTime(readReceiptFriendSinceMs))) throw new Error('Invalid DM read progress');
       return run(async () => {
         const { head, readThrough } = await readInboxProgress(history);
         if (through > head) throw new Error('DM read progress exceeds history');
-        if (through > readThrough) await writeReadThrough(history, through);
+        if (through <= readThrough) return;
+        if (readReceiptFriendSinceMs !== undefined) {
+          await authorizeReadReceiptWindow(history, owner, peerId, readReceiptFriendSinceMs, readThrough, through);
+        }
+        await writeReadThrough(history, through);
+      });
+    },
+    readIncomingTextReadEvidence({ address: input, messageId, friendSinceMs, nowMs, privacyEpoch }) {
+      const address = copyDMAddress(input);
+      const { recipientProfileId: owner, senderProfileId: peerId } = address;
+      const history = unreadKeys(owner, peerId);
+      identifier(messageId);
+      if (!validHistoryTime(friendSinceMs) || !validHistoryTime(nowMs)) throw new Error('Invalid DM read receipt time');
+      if (privacyEpoch !== undefined) identifier(privacyEpoch);
+      return run(async () => {
+        const window = await activeReadReceiptWindow(history, owner, peerId, friendSinceMs, privacyEpoch);
+        if (!window) return null;
+        const sequence = await readSequence(history.order + messageId);
+        if (sequence <= window.after || sequence > window.through ||
+            await read(history.deleted + messageId, 32, 32) !== null ||
+            await read(history.legacy + messageId, maxTextBytes) === null) return null;
+        const copies = await readTextCopyRecords(history, messageId);
+        const exact = address.senderDeviceId + address.recipientDeviceId + address.envelopeId;
+        for (let offset = 0; offset < copies.length; offset += incomingTextCopyBytes) {
+          const row = copies.subarray(offset, offset + incomingTextCopyBytes);
+          if (row.toString('hex', 16, 112) === exact) return readPhysicalTextCopy(row, owner, peerId, messageId, window, nowMs);
+        }
+        return null;
+      });
+    },
+    readIncomingTextReadCandidates({ profileId: owner, peerId, friendSinceMs, nowMs, after = 0, limit = 8 }) {
+      const history = unreadKeys(owner, peerId);
+      if (!validHistoryTime(friendSinceMs) || !validHistoryTime(nowMs) || !Number.isSafeInteger(after) || after < 0 ||
+          !Number.isSafeInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM read receipt page');
+      return run(async () => {
+        const window = await activeReadReceiptWindow(history, owner, peerId, friendSinceMs);
+        if (!window || after >= window.through) return { candidates: [], nextAfter: null };
+        const begin = Math.max(after, window.after);
+        const through = begin + Math.min(limit, window.through - begin);
+        const candidates = [];
+        for (let position = begin + 1; position <= through; position++) {
+          const indexed = await read(history.recent + sequenceSuffix(position), 32, 32);
+          if (!indexed) throw new Error('Missing DM read receipt inbox position');
+          const messageId = indexed.toString('hex');
+          if (await read(history.deleted + messageId, 32, 32) !== null ||
+              await read(history.legacy + messageId, maxTextBytes) === null) continue;
+          const copies = await readTextCopyRecords(history, messageId);
+          for (let offset = 0; offset < copies.length; offset += incomingTextCopyBytes) {
+            const proof = await readPhysicalTextCopy(copies.subarray(offset, offset + incomingTextCopyBytes), owner, peerId, messageId, window, nowMs);
+            if (proof) candidates.push(proof);
+          }
+        }
+        return { candidates, nextAfter: through < window.through ? through : null };
       });
     },
     listIncomingConversations({ profileId: owner, cursor = null, limit = 25 }) {
