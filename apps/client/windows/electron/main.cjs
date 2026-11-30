@@ -22,6 +22,8 @@ const { FriendsIdentity } = require('./friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
+const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
+const { publishFriendsRosterToAdmittedRelays } = require('./friends-roster-dissemination.cjs');
 const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
@@ -294,8 +296,27 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials });
+  const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, devices: relayDevice, rosters: rosterReader,
+    publishRoster: request => withRelaySelection(async scope => {
+      const { profileId, localDeviceId, expectedRosterHead } = request;
+      const requireCurrent = () => request.requireCurrent() && scope.requireCurrent();
+      if (scope.profileId !== profileId || scope.localDeviceId !== localDeviceId || !requireCurrent()) return null;
+      const admissions = new FriendsRelayAdmissions({ storage: scope.storage, profileId });
+      const totals = { accepted: 0, pending: 0, quarantined: 0 };
+      let cursor = null;
+      do {
+        const page = await publishFriendsRosterToAdmittedRelays({ identity, devices: relayDevice, rosters: rosterReader,
+          admissions, profileId, localDeviceId, expectedRosterHead, cursor, requireCurrent, signal: scope.signal });
+        if (!page) return null;
+        totals.accepted += page.accepted;
+        totals.pending += page.pending;
+        totals.quarantined += page.quarantined;
+        cursor = page.nextCursor;
+      } while (cursor !== null && requireCurrent());
+      return requireCurrent() ? totals : null;
+    }),
     async confirmRevocation({ targetDeviceId }) {
       const action = t('Отозвать устройство Paw');
       const result = await dialog.showMessageBox(win, { type: 'warning', title: action, message: action,
@@ -328,7 +349,6 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     return () => { authorized(event); verifyAccess(); };
   }
   let setupForeground;
-  const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   const signalSetup = nativeSignal && {
     async readSignalStatus({ profileId, deviceId, requireCurrent }) {
       try {

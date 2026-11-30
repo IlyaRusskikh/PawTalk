@@ -203,6 +203,15 @@ type authorizeRelayRosterObservation func(context.Context, membershipIdentityQue
 func observeRelayRoster(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, profileID string,
 	now time.Time, maxWindow time.Duration, maxStoredProfiles int, proof relayRosterProof,
 	authorize authorizeRelayRosterObservation) (relayRosterDecision, error) {
+	return observeRelayRosterWithWindow(ctx, tx, scope, profileID, now, maxWindow, maxStoredProfiles, proof, false, authorize)
+}
+
+// Only a verified ancestry batch may use an expired proof as an intermediate
+// record. The same transaction must install a live terminal proof so the
+// intermediate record is never observable as an authorized directory head.
+func observeRelayRosterWithWindow(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, profileID string,
+	now time.Time, maxWindow time.Duration, maxStoredProfiles int, proof relayRosterProof,
+	historical bool, authorize authorizeRelayRosterObservation) (relayRosterDecision, error) {
 	if tx == nil || authorize == nil || !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
 		!validHexID(profileID, 64) || now.UnixMilli() <= 0 || maxWindow.Milliseconds() <= 0 || maxStoredProfiles <= 0 {
 		return "", errRelayRosterDenied
@@ -253,7 +262,7 @@ func observeRelayRoster(ctx context.Context, tx *sql.Tx, scope relaypolicy.Frien
 		return relayRosterQuarantined, err
 	}
 	nowMS := now.UnixMilli()
-	if proof.Record.ExpiresMS <= nowMS || proof.Record.ExpiresMS-nowMS > maxWindow.Milliseconds() {
+	if (!historical && proof.Record.ExpiresMS <= nowMS) || proof.Record.ExpiresMS-nowMS > maxWindow.Milliseconds() {
 		return "", errRelayRosterDenied
 	}
 	if candidate.head == known.head {

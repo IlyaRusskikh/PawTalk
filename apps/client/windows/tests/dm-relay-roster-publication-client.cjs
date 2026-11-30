@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
 const { connect } = require('node:tls');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
@@ -12,6 +13,7 @@ const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-st
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { publishCurrentFriendsRoster } = require('../electron/friends-native-roster-publication.cjs');
+const { publishFriendsRosterToAdmittedRelays } = require('../electron/friends-roster-dissemination.cjs');
 const { assertRelayTLSPin } = require('../electron/dm-relay-connection.cjs');
 
 // Real disk CredentialStore with an isolated fixture protector; no Electron
@@ -96,6 +98,31 @@ async function main() {
       return;
     }
 
+    if (input.mode === 'advance') {
+      const requireCurrent = () => true;
+      const { profileId, deviceId, rosterHead: previousHead } = input.expected;
+      const { profileKey } = await identity.get();
+      const scope = { localProfileId: profileId, pinnedRoot: profileKey };
+      const previous = await rosters.readCheckpoint(scope);
+      assert.equal(previous.head.digest, previousHead);
+      const invitation = await devices.issueDeviceLinkInvitation({ profileId, rosters, clock, requireCurrent });
+      assert.ok(invitation);
+      const joiningCredentials = new CredentialStore(join(input.directory, 'joining', previousHead), fixtureProtector(key));
+      const joining = new FriendsIdentity(joiningCredentials);
+      const prepared = await joining.prepareDeviceLink({ requireCurrent });
+      assert.equal(prepared.status, 'ready');
+      const pairing = await joining.signDeviceLinkResponse({ invite: invitation, requireCurrent, clock });
+      assert.ok(pairing);
+      const linked = await devices.confirmDeviceLink({ profileId, invitation, response: pairing.response,
+        confirmedFingerprint: pairing.pairingFingerprint, rosters, clock, requireCurrent });
+      assert.ok(linked);
+      const checkpoint = await rosters.readCheckpoint(scope);
+      assert.equal(checkpoint.head.revision, previous.head.revision + 1);
+      assert.notEqual(checkpoint.head.digest, previousHead);
+      process.stdout.write(JSON.stringify({ profileId, deviceId, rosterHead: checkpoint.head.digest }));
+      return;
+    }
+
     const approvedOrigin = 'https://relay.pawtalk.net';
     const signal = AbortSignal.timeout(8000);
     const openTLS = fixtureTLS(input, approvedOrigin, input.expected.fingerprint);
@@ -119,6 +146,7 @@ async function main() {
         if (++checks === 2 && input.mode === 'fence-denied') current = false;
         return rosters.useCurrentDevice(...args);
       },
+      readPublicationAncestors(...args) { return rosters.readPublicationAncestors(...args); },
     };
     const publish = () => publishCurrentFriendsRoster({
       identity, devices, rosters: checkedRosters, admissions, profileId, route, clock, signal, openTLS,
@@ -129,9 +157,12 @@ async function main() {
     } else if (input.mode === 'fence-denied') {
       await assert.rejects(publish(), { code: 'DM_RELAY_MAILBOX_INVALID' });
     } else {
-      assert.deepEqual(await publish(), { decision: input.mode, rosterHead });
+      assert.deepEqual(await publishFriendsRosterToAdmittedRelays({ identity, devices, rosters: checkedRosters,
+        admissions, profileId, localDeviceId: deviceId, expectedRosterHead: rosterHead,
+        requireCurrent: () => current, clock, signal, openTLS }),
+      { accepted: 1, pending: 0, quarantined: 0, nextCursor: null });
     }
-    assert.equal(checks, 2);
+    assert.equal(checks, input.mode === 'accepted-after-gap' ? 5 : ['denied', 'fence-denied'].includes(input.mode) ? 2 : 3);
     process.stdout.write(`PASS ${input.mode} Relay roster through protected Node publication`);
   } finally {
     key.fill(0);

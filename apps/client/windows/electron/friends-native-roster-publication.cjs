@@ -33,7 +33,7 @@ async function publishCurrentFriendsRoster({ identity, devices, rosters, admissi
 
   const expected = Object.freeze({ profileId, deviceId: local.deviceId, rosterHead: signed.rosterHead,
     relayId, generationId, fingerprint });
-  return publishRelayRoster({
+  const publication = {
     origin, expected, grantId: grant.grantId, roster, clock, signal, openTLS,
     signPublication: input => devices.signRosterPublication({ ...input, rosters, clock }),
     withSend: handoff => withCurrentRoute(() => admission.withCurrentGrant(grant, requireGrant => {
@@ -46,7 +46,14 @@ async function publishCurrentFriendsRoster({ identity, devices, rosters, admissi
             requireGrant() === true) handoff();
       }));
     })),
-  });
+  };
+  const response = await publishRelayRoster(publication);
+  if (response.decision !== 'ancestry-required') return response;
+  if (signal?.aborted || requireCurrent() !== true) return null;
+  const ancestors = await rosters.readPublicationAncestors({ ...scope, rosterHead: expected.rosterHead,
+    knownHead: response.rosterHead, knownRevision: response.revision, nowMs: clock() });
+  if (!ancestors || signal?.aborted || requireCurrent() !== true) return null;
+  return publishRelayRoster({ ...publication, ancestors });
 }
 
 module.exports = { publishCurrentFriendsRoster };

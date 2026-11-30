@@ -242,6 +242,30 @@ class DMRosterReader {
     });
   }
 
+  async readPublicationAncestors({ localProfileId, pinnedRoot, rosterHead, knownHead, knownRevision, nowMs }) {
+    if (!positiveTime(nowMs) || !positiveTime(knownRevision) || !isHex(rosterHead, 64) || !isHex(knownHead, 64)) return null;
+    return this.#checkpoints.useCurrentProof({ localProfileId, pinnedRoot }, (state, saved, history) => {
+      if (!state || state.quarantined || state.head.digest !== rosterHead) return null;
+      let next = verifiedV2Proof(pinnedRoot, saved);
+      if (!namesHead(next, state.head.revision, rosterHead) || next.expiresAtMs <= nowMs) return null;
+      const distance = state.head.revision - knownRevision;
+      if (distance < 2 || distance > maximumRosterChainProofs || distance > history.length) return null;
+      const ancestors = [];
+      for (let index = 1; index <= distance; index++) {
+        const proof = rosterPublicationWire(history.at(-index));
+        const older = verifiedV2Proof(pinnedRoot, proof);
+        if (!namesHead(older, next.checkpoint.revision - 1, next.checkpoint.predecessor) ||
+            verifyAuthority(older, next)) return null;
+        if (index === distance) {
+          return older.checkpoint.digest === knownHead ? Object.freeze(ancestors.reverse()) : null;
+        }
+        ancestors.push(proof);
+        next = older;
+      }
+      return null;
+    });
+  }
+
   async readCurrentDevice(input) {
     const lookup = this.#lookupDevice(input);
     if (!lookup) return null;

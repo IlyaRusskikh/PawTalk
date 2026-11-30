@@ -566,6 +566,16 @@ test('catch-up verifies expired intermediate rosters and applies a transferred w
   assert.equal((await reader.observeChain({ ...f.scope, proof: third, chain: [initial, second], nowMs })).decision, 'rollback');
   assert.equal((await reader.observeChain({ ...f.scope, proof: terminal, chain: [initial, second, third], nowMs })).decision, 'unchanged');
   assert.equal(await reader.readCheckpoint({ ...f.scope, localProfileId: 'b'.repeat(64) }), null);
+
+  const published = { ...f.scope, rosterHead: terminal.digest, knownHead: initial.digest, knownRevision: 1, nowMs };
+  const ancestors = await new DMRosterReader(f.makeStore()).readPublicationAncestors(published);
+  assert.deepEqual(ancestors.map(proof => proof.record.signature), [second.record.signature, third.record.signature]);
+  assert.deepEqual((await reader.readPublicationAncestors({ ...published, knownHead: second.digest, knownRevision: 2 }))
+    .map(proof => proof.record.signature), [third.record.signature]);
+  for (const invalid of [{ knownHead: '0'.repeat(64) }, { knownRevision: 2 }, { rosterHead: third.digest },
+    { knownRevision: 3, knownHead: third.digest }, { nowMs: terminal.record.expiresAtMs }]) {
+    assert.equal(await reader.readPublicationAncestors({ ...published, ...invalid }), null);
+  }
 });
 
 test('invalid, oversized, or expired catch-up does not save a partially verified history', async t => {

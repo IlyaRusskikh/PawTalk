@@ -3,7 +3,7 @@
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
 function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  identity, devices, rosters, confirmRevocation, clock = Date.now }) {
+  identity, devices, rosters, confirmRevocation, publishRoster, clock = Date.now }) {
   ipcMain.handle('friends-device-roster-list', async (event, profileId, ...extra) => {
     authorized(event);
     if (extra.length !== 0 || !isId(profileId)) {
@@ -59,12 +59,53 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
       return { status: current() ? 'unavailable' : 'locked' };
     }
   });
+  let publishing = false;
+  let confirming = false;
+  if (typeof publishRoster === 'function') ipcMain.handle('friends-device-roster-publish', async (event, profileId, expectedRosterHead, ...extra) => {
+    authorized(event);
+    if (extra.length || publishing || confirming || !isId(profileId) || !isId(expectedRosterHead)) return { status: 'unavailable' };
+    let document;
+    let foreground;
+    try {
+      document = captureDocument(event);
+      foreground = captureForeground();
+    } catch { return { status: 'locked' }; }
+    const requireCurrent = () => {
+      try { document(); foreground(); return true; } catch { return false; }
+    };
+    publishing = true;
+    try {
+      const root = await identity.get();
+      const local = await devices.get(profileId);
+      if (!requireCurrent()) return { status: 'locked' };
+      if (root?.profileId !== profileId || !local) return { status: 'unavailable' };
+      const scope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: local.deviceId };
+      const nowMs = clock();
+      const proof = await rosters.readStoredProof({ ...scope, nowMs });
+      if (!requireCurrent()) return { status: 'locked' };
+      if (!proof || proof.approval.writerDevice !== local.deviceId || proof.approval.writerKey !== local.deviceKey) {
+        return { status: 'unavailable' };
+      }
+      const selected = await rosters.useCurrentDevice({ ...scope, proof, nowMs },
+        checked => checked.rosterHead === expectedRosterHead && checked.deviceKey === local.deviceKey && requireCurrent());
+      if (!requireCurrent()) return { status: 'locked' };
+      if (selected !== true) return { status: 'unavailable' };
+      const totals = await publishRoster({ profileId, localDeviceId: local.deviceId, expectedRosterHead, requireCurrent });
+      authorized(event);
+      if (!requireCurrent()) return { status: 'locked' };
+      if (!totals) return { status: 'unavailable' };
+      const { accepted, pending, quarantined } = totals;
+      return { status: 'checked', accepted, pending, quarantined };
+    } catch {
+      authorized(event);
+      return { status: requireCurrent() ? 'unavailable' : 'locked' };
+    } finally { publishing = false; }
+  });
   if (typeof confirmRevocation !== 'function') return;
 
-  let confirming = false;
   ipcMain.handle('friends-device-roster-revoke', async (event, profileId, targetDeviceId, expectedRosterHead, ...extra) => {
     authorized(event);
-    if (extra.length || confirming || ![profileId, targetDeviceId, expectedRosterHead].every(isId)) return { status: 'unavailable' };
+    if (extra.length || confirming || publishing || ![profileId, targetDeviceId, expectedRosterHead].every(isId)) return { status: 'unavailable' };
     let document;
     let foreground;
     try {

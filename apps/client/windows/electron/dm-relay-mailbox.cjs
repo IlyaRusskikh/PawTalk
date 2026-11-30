@@ -567,7 +567,7 @@ async function guardedSend(run, beforeSend, withSend, requireLive) {
 
 // Publication uses a dedicated pinned socket and needs no mailbox credential.
 // The protected caller must supply the grant and recheck local authority at handoff.
-async function publishRelayRoster({ origin, expected, grantId, roster, signPublication, withSend, signal,
+async function publishRelayRoster({ origin, expected, grantId, roster, ancestors, signPublication, withSend, signal,
   openTLS = openAutomaticRelayTLS, clock = Date.now }) {
   const selected = Object.freeze({ ...expected });
   const target = mailboxTarget(origin, selected);
@@ -575,6 +575,16 @@ async function publishRelayRoster({ origin, expected, grantId, roster, signPubli
   if (!proof || proof.approval.writerDevice !== selected.deviceId || !validRelayPublicationGrant(grantId) ||
       typeof signPublication !== 'function' || typeof withSend !== 'function' || typeof openTLS !== 'function' ||
       typeof clock !== 'function' || (signal !== undefined && !(signal instanceof AbortSignal))) throw mailboxError('INVALID');
+  let path;
+  if (ancestors !== undefined) {
+    if (!Array.isArray(ancestors) || ancestors.length < 1 || ancestors.length >= maximumRosterChainProofs) throw mailboxError('INVALID');
+    path = Array.from(ancestors, (entry, index) => {
+      const supplied = rosterPublicationWire(entry);
+      if (supplied?.root !== proof.root || supplied.record.revision !== proof.record.revision - ancestors.length + index ||
+          Buffer.byteLength(JSON.stringify(supplied)) > maxRosterProofBytes) throw mailboxError('INVALID');
+      return supplied;
+    });
+  }
 
   const timeout = AbortSignal.timeout(requestTimeoutMs);
   const operation = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -591,8 +601,9 @@ async function publishRelayRoster({ origin, expected, grantId, roster, signPubli
   try {
     const signature = await signPublication({ socket, expected: selected, grantId, roster: proof, signal: operation });
     if (!base64url(signature, 64)) throw mailboxError('DENIED');
-    const body = Buffer.from(JSON.stringify({ op: 'publishRoster', grantId, roster: proof, signature }));
-    if (body.length > maxRosterProofBytes + 512) throw mailboxError('INVALID');
+    const body = Buffer.from(JSON.stringify({ op: 'publishRoster', grantId, roster: proof, signature, ...(path && { ancestors: path }) }));
+    const limit = path ? maximumRosterChainProofs * maxRosterProofBytes + 530 : maxRosterProofBytes + 512;
+    if (body.length > limit) throw mailboxError('INVALID');
     const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
     const reply = await guardedSend(() => new Promise((resolve, reject) => {
       const request = https.request(new URL(endpoint, target), {
@@ -607,6 +618,8 @@ async function publishRelayRoster({ origin, expected, grantId, roster, signPubli
     }), undefined, withSend, requireLive);
     requireLive();
     if (isShape(reply, ['decision']) && reply.decision === 'quarantined') return Object.freeze(reply);
+    if (!path && isShape(reply, ['decision', 'rosterHead', 'revision']) && reply.decision === 'ancestry-required' &&
+        hex(reply.rosterHead) && timestamp(reply.revision) && proof.record.revision - reply.revision >= 2) return Object.freeze(reply);
     if (!isShape(reply, ['decision', 'rosterHead']) || !['accepted', 'unchanged'].includes(reply.decision) ||
         reply.rosterHead !== selected.rosterHead) throw mailboxError('PROTOCOL');
     return Object.freeze(reply);

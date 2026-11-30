@@ -12,10 +12,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -149,7 +152,36 @@ func TestRelayRosterPublicationFromProtectedNodeIdentity(t *testing.T) {
 		maxWindow: 5 * time.Minute, maxStoredProfiles: 4,
 	}}
 	handler := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate, rosterPublisher: publisher}, 4)
-	server, certificate := newRelayAttachmentHTTPTestServer(t, handler)
+	type attempt struct {
+		candidate int64
+		ancestors []int64
+	}
+	var observedMu sync.Mutex
+	var observed []attempt
+	server, certificate := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error("could not observe fixture publication request", err)
+			return
+		}
+		var request struct {
+			Roster    relayRosterProof   `json:"roster"`
+			Ancestors []relayRosterProof `json:"ancestors"`
+		}
+		if err = json.Unmarshal(body, &request); err != nil {
+			t.Error("could not decode the observed fixture publication request", err)
+			return
+		}
+		observedMu.Lock()
+		current := attempt{candidate: request.Roster.Record.Revision}
+		for _, ancestor := range request.Ancestors {
+			current.ancestors = append(current.ancestors, ancestor.Record.Revision)
+		}
+		observed = append(observed, current)
+		observedMu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handler.ServeHTTP(w, r)
+	}))
 	certDER := certificate.Certificate[0]
 	pin := sha256.Sum256(certDER)
 	secret := make([]byte, 32)
@@ -220,5 +252,53 @@ func TestRelayRosterPublicationFromProtectedNodeIdentity(t *testing.T) {
 	stored, err := loadRelayRoster(ctx, fixture.store.db, fixture.scope, enrolled.ProfileID)
 	if err != nil || stored.head != enrolled.RosterHead || stored.quarantined || stored.proof.Approval.WriterDevice != enrolled.DeviceID {
 		t.Fatalf("published Node roster did not match stored signed authority: %v", err)
+	}
+	advance := func() string {
+		t.Helper()
+		var advanced struct {
+			ProfileID  string `json:"profileId"`
+			DeviceID   string `json:"deviceId"`
+			RosterHead string `json:"rosterHead"`
+		}
+		expected := input["expected"].(map[string]string)
+		if err := json.Unmarshal(run("advance"), &advanced); err != nil || advanced.ProfileID != enrolled.ProfileID ||
+			advanced.DeviceID != enrolled.DeviceID || !validHexID(advanced.RosterHead, 64) || advanced.RosterHead == expected["rosterHead"] {
+			t.Fatalf("Node did not produce a protected successor of the published roster: %v", err)
+		}
+		expected["rosterHead"] = advanced.RosterHead
+		return advanced.RosterHead
+	}
+	secondHead := advance()
+	assertPublication("accepted")
+	assertPublication("unchanged")
+	if host.transitions != 6 {
+		t.Fatalf("expected exactly one additional successor commit; got %d Manager transitions", host.transitions)
+	}
+	stored, err = loadRelayRoster(ctx, fixture.store.db, fixture.scope, enrolled.ProfileID)
+	if err != nil || stored.head != secondHead || stored.quarantined || stored.proof.Record.Revision != 2 ||
+		stored.proof.Record.Predecessor != enrolled.RosterHead || stored.proof.Approval.WriterDevice != enrolled.DeviceID ||
+		len(stored.proof.Record.Devices) != 2 {
+		t.Fatalf("published Node successor did not match stored signed authority: %v", err)
+	}
+
+	thirdHead := advance()
+	fourthHead := advance()
+	assertPublication("accepted-after-gap")
+	assertPublication("unchanged")
+	if host.transitions != 8 {
+		t.Fatalf("expected one atomic authority commit to import the missing ancestor and terminal proof; got %d Manager transitions", host.transitions)
+	}
+	stored, err = loadRelayRoster(ctx, fixture.store.db, fixture.scope, enrolled.ProfileID)
+	if err != nil || stored.head != fourthHead || stored.quarantined || stored.proof.Record.Revision != 4 ||
+		stored.proof.Record.Predecessor != thirdHead || stored.proof.Approval.WriterDevice != enrolled.DeviceID ||
+		len(stored.proof.Record.Devices) != 4 {
+		t.Fatalf("published Node gap successor did not match stored signed authority: %v", err)
+	}
+	observedMu.Lock()
+	defer observedMu.Unlock()
+	want := []attempt{{candidate: 1}, {candidate: 1}, {candidate: 1}, {candidate: 2}, {candidate: 2},
+		{candidate: 4}, {candidate: 4, ancestors: []int64{3}}, {candidate: 4}}
+	if !reflect.DeepEqual(observed, want) {
+		t.Fatalf("Node sent ancestry before the verified gap hint, an unexpected revision, or excess history: got %+v", observed)
 	}
 }

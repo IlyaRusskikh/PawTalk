@@ -25,6 +25,8 @@ type FriendsDeviceRosterResult = { status: 'ready'; expiresAtMs: number; rosterH
   devices: Array<{ deviceId: string; current: boolean }> }
   | { status: 'roster-expired' | 'locked' | 'unavailable' };
 type FriendsDeviceRevocationResult = { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' };
+type FriendsRosterPublicationResult = { status: 'checked'; accepted: number; pending: number; quarantined: number }
+  | { status: 'locked' | 'unavailable' };
 type FriendsDeviceLinkRequest = ['issue' | 'respond' | 'adopt', string] | ['approve', string, string, string] | ['cancel'];
 type FriendsDeviceLinkResult = { status: 'invitation' | 'approved'; code: string; expiresAtMs: number }
   | { status: 'response'; code: string; fingerprint: string; expiresAtMs: number }
@@ -231,6 +233,7 @@ interface Window {
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
+    publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;
     linkFriendsDevice?(...args: FriendsDeviceLinkRequest): Promise<FriendsDeviceLinkResult>;
     friendsFirstDeviceSetupApply?(token: string): Promise<FriendsFirstDeviceSetupResult>;
     copyFriendsContactCard?(profileId: string): Promise<void>;

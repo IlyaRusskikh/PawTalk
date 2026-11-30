@@ -80,6 +80,7 @@ type relayMailboxHTTPRequest struct {
 	siblingDeviceID, replacesDigest      string
 	grantID                              string
 	rosterPublicationProof               json.RawMessage
+	rosterPublicationAncestors           []json.RawMessage
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -97,7 +98,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
-		"objectId": &request.objectID, "attachmentIds": &request.attachmentIDs,
+		"ancestors": &request.rosterPublicationAncestors,
+		"objectId":  &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
 	decoder := json.NewDecoder(body)
@@ -145,6 +147,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"nonce", "signature"}
 	case "publishRoster":
 		expected = []string{"grantId", "roster", "signature"}
+		if seen["ancestors"] {
+			if count := len(request.rosterPublicationAncestors); count == 0 || count > relayRosterPublicationAncestorLimit {
+				return request, errRelayRosterDenied
+			}
+			expected = append(expected, "ancestors")
+		}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitOwnDeviceSync":
@@ -364,7 +372,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	if request.op != "submitWithAttachments" && r.ContentLength > relayMailboxRequestLimit {
 		parseErr = errRelaySessionDenied
 	}
-	if request.op == "publishRoster" && r.ContentLength > relayRosterProofLimit+512 {
+	if request.op == "publishRoster" && r.ContentLength > relayRosterPublicationBodyLimit(len(request.rosterPublicationAncestors)) {
 		parseErr = errRelaySessionDenied
 	}
 	headers := r.Header.Values("Authorization")
@@ -478,7 +486,14 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		if err != nil {
 			return err
 		}
-		return mailbox.rosterPublisher.publish(ctx, binding, request.grantID, proof, request.signature,
+		ancestors := make([]relayRosterProof, len(request.rosterPublicationAncestors))
+		for i, raw := range request.rosterPublicationAncestors {
+			ancestors[i], err = readRelayRosterPublicationProof(raw)
+			if err != nil {
+				return err
+			}
+		}
+		return mailbox.rosterPublisher.publish(ctx, binding, request.grantID, proof, ancestors, request.signature,
 			func(handoff context.Context, result relayRosterPublicationResult) error {
 				return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
 			})

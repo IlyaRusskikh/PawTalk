@@ -6,15 +6,18 @@ import { t, useLanguage } from './i18n';
 export type FriendsDeviceRosterAccess = {
   list(profileId: string): Promise<FriendsDeviceRosterResult>;
   revoke?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
+  publish?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;
   onClear(callback: () => void): () => void;
 };
 
-export function FriendsDeviceRoster({ profileId, list, revoke, onClear }: FriendsDeviceRosterAccess & { profileId: string }) {
+export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear }: FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
   const [refresh, setRefresh] = useState(0);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<'revoked' | 'unavailable'>();
+  const [publishing, setPublishing] = useState(false);
+  const [publication, setPublication] = useState<FriendsRosterPublicationResult>();
   const session = useRef<object | null>(null);
   const revocation = useRef<object | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -80,10 +83,11 @@ export function FriendsDeviceRoster({ profileId, list, revoke, onClear }: Friend
 
   async function revokeDevice(deviceId: string) {
     const scope = session.current;
-    if (!scope || revocation.current || !revoke || roster?.status !== 'ready' || !roster.canRevoke) return;
+    if (!scope || publishing || revocation.current || !revoke || roster?.status !== 'ready' || !roster.canRevoke) return;
     revocation.current = scope;
     setPending(true);
     setNotice(undefined);
+    setPublication(undefined);
     let reply: FriendsDeviceRevocationResult;
     try {
       reply = await revoke(profileId, deviceId, roster.rosterHead);
@@ -103,11 +107,42 @@ export function FriendsDeviceRoster({ profileId, list, revoke, onClear }: Friend
     setRefresh(value => value + 1);
   }
 
+  async function publishRoster() {
+    const scope = session.current;
+    if (!scope || publishing || revocation.current || !publish || roster?.status !== 'ready' || !roster.canRevoke) return;
+    setPublishing(true);
+    setPublication(undefined);
+    try {
+      const outcome = await publish(profileId, roster.rosterHead);
+      if (session.current !== scope) return;
+      if (outcome.status === 'locked' || document.hidden || !document.hasFocus()) {
+        setRoster(undefined);
+        setOpen(false);
+        return;
+      }
+      setPublication(outcome);
+    } catch {
+      if (session.current === scope) setPublication({ status: 'unavailable' });
+    } finally {
+      setPublishing(false);
+    }
+  }
+
+  function publicationMessage() {
+    if (publishing) return t('Публикуем реестр устройств…');
+    if (publication?.status === 'unavailable') return t('Не удалось опубликовать реестр устройств.');
+    if (publication?.status !== 'checked') return null;
+    const { accepted, pending, quarantined } = publication;
+    if (!accepted && !pending && !quarantined) return t('На этом устройстве нет действующих допусков к Relay.');
+    return t('Подтвердили реестр: {0}. Ожидают обновления: {1}. В карантине: {2}.', accepted, pending, quarantined);
+  }
+
   return <>
     <Button type="button" aria-haspopup="dialog" onClick={event => {
       trigger.current = event.currentTarget;
       setRoster(undefined);
       setNotice(undefined);
+      setPublication(undefined);
       setOpen(true);
     }}>{t('Мои устройства Paw')}</Button>
     {open && <Modal title={t('Мои устройства Paw')} className="friends-device-roster" onClose={() => {
@@ -126,11 +161,14 @@ export function FriendsDeviceRoster({ profileId, list, revoke, onClear }: Friend
             <strong>{t(current ? 'Это устройство' : 'Подтверждённое устройство')}</strong><br/>
             <code>{deviceId}</code>
             {revoke && roster.canRevoke && !current && <div>
-              <Button type="button" variant="quiet" aria-label={`${t('Отозвать устройство')} ${deviceId}`}
+              <Button type="button" variant="quiet" disabled={publishing} aria-label={`${t('Отозвать устройство')} ${deviceId}`}
                 onClick={() => void revokeDevice(deviceId)}>{t('Отозвать устройство')}</Button>
             </div>}
           </li>)}
         </ul>
+        {publish && roster.canRevoke && <Button type="button" variant="quiet" disabled={publishing}
+          onClick={() => void publishRoster()}>{t('Обновить реестр на моих Relay')}</Button>}
+        {(publishing || publication) && <p role="status">{publicationMessage()}</p>}
       </> : <p role="status">{t(roster?.status === 'roster-expired' ? 'Срок действия реестра устройств истёк.'
         : roster ? 'Реестр устройств Paw недоступен.' : 'Загружаем список устройств…')}</p>}
     </Modal>}

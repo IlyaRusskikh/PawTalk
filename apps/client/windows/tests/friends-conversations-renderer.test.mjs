@@ -275,9 +275,10 @@ async function run() {
 
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
-  const ownDeviceReads = [], ownDeviceRevokes = [];
+  const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
   window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
+  window.desktop.publishFriendsOwnRoster = (...args) => deferred(ownDevicePublications, args);
   showPage('profile');
   await click('Мои устройства Paw');
   const rosterDialog = await until(() => document.querySelector('dialog.friends-device-roster'), 'Own-device list did not open');
@@ -310,10 +311,16 @@ async function run() {
     devices:[{ deviceId:selfDevice, current:true }] });
   await until(() => shown('Устройство отозвано в локальном реестре Paw.') && !button('Отозвать устройство'),
     'Verified roster was not refreshed after local revocation');
+  await click('Обновить реестр на моих Relay');
+  (await request(ownDevicePublications, 0, [profileId, '5'.repeat(64)])).resolve({
+    status:'checked', accepted:2, pending:1, quarantined:1,
+  });
+  await until(() => shown('Подтвердили реестр: 2. Ожидают обновления: 1. В карантине: 1.'), 'Publication was not reported by outcome');
   document.querySelector('dialog.friends-device-roster').dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !document.querySelector('dialog.friends-device-roster'), 'Roster did not close after revocation');
   delete window.desktop.listFriendsOwnDevices;
   delete window.desktop.revokeFriendsOwnDevice;
+  delete window.desktop.publishFriendsOwnRoster;
   const deviceLinks = [];
   window.desktop.linkFriendsDevice = (...args) => deferred(deviceLinks, args);
   showPage('profile');
