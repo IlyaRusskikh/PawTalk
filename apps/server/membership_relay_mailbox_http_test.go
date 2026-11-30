@@ -74,11 +74,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
 	historyInteractive := nativeHistoryMode == "interactive"
 	fanoutInteractive := nativeHistoryMode == "fanout-interactive"
+	fanoutReadReceipts := nativeHistoryMode == "fanout-read-receipts"
 	fanoutRecoverReceipt := nativeHistoryMode == "fanout-recover-receipt"
 	fanoutAlternateRetained := nativeHistoryMode == "fanout-alternate-retained"
 	fanoutAlternate := nativeHistoryMode == "fanout-alternate" || fanoutAlternateRetained
 	fanoutCollectSibling := nativeHistoryMode == "fanout-collect" || fanoutRecoverReceipt || fanoutAlternate
-	historyFanout := nativeHistoryMode == "fanout" || fanoutCollectSibling || fanoutInteractive
+	historyFanout := nativeHistoryMode == "fanout" || fanoutCollectSibling || fanoutInteractive || fanoutReadReceipts
 	var node string
 	if electron == "" {
 		var err error
@@ -330,7 +331,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		}
 		runRelayFriendsFanoutFixture(t, ctx, electron, fixture, mailbox, nativeBroker,
 			relayFanoutRoster{sender, senderProof, senderGrantID},
-			relayFanoutRoster{recipient, recipientProof, recipientGrantID}, sibling, fanoutCollectSibling, fanoutRecoverReceipt, fanoutInteractive, fanoutAlternate, fanoutAlternateRetained)
+			relayFanoutRoster{recipient, recipientProof, recipientGrantID}, sibling, fanoutCollectSibling, fanoutRecoverReceipt, fanoutInteractive,
+			fanoutAlternate, fanoutAlternateRetained, fanoutReadReceipts)
 		return
 	}
 	certificate, _, err := roomCertificate(nil)

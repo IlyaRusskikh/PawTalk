@@ -26,6 +26,7 @@ const { signFriendsSignalIdentityProof, verifyFriendsSignalIdentityProof } = req
 const { readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { prepareFriendsSignalPreKey, markFriendsSignalPreKeyPublished } = require('../electron/friends-signal-prekey-pool.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
+const { dmReadReceiptAddress, readDMReadReceiptRecord, readDMReadReceiptEvidenceFromTransaction } = require('../electron/dm-read-receipt.cjs');
 
 const newId = () => randomBytes(32).toString('hex');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -182,6 +183,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
       requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true,
       enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true,
+      enableReadReceipts: fixture.fanoutReadReceipts === true && party !== recipients[1],
       enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock, interactive });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
@@ -762,6 +764,30 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     assert.equal(delivered.items[0].messageId, messageId);
     assert.equal(delivered.items[0].deliveryStatus, 'device-delivered');
 
+    let fanoutReadReceipt;
+    if (fixture.fanoutReadReceipts === true) {
+      const firstPage = await firstHistory.conversation({ peerId: sender.local.profileId });
+      assert.match(firstPage.readToken, /^[a-f0-9]{32}$/);
+      assert.deepEqual(await firstHistory.markConversationRead(firstPage.readToken), { status: 'marked' });
+      const evidence = { messageId, ciphertextDigest: digest(firstDelivered.ciphertext) };
+      const readAddress = dmReadReceiptAddress(addresses[0], evidence);
+      const deadline = Date.now() + 17_000;
+      for (;;) {
+        const accepted = await sender.storage.transaction(tx => readDMReadReceiptEvidenceFromTransaction(tx, addresses[0]));
+        if (accepted) {
+          assert.deepEqual(accepted, evidence);
+          const record = await sender.storage.transaction(tx => readDMReadReceiptRecord(tx, readAddress));
+          assert.ok(Buffer.isBuffer(record));
+          fanoutReadReceipt = { envelopeId: readAddress.envelopeId, digest: record.toString('hex', 1, 33) };
+          record.fill(0);
+          break;
+        }
+        if (Date.now() >= deadline) assert.fail('The active pair did not exchange a native read control');
+        await delay(45, undefined, { signal });
+      }
+      assert.equal((await history.conversation({ peerId })).items[0].deliveryStatus, 'read');
+    }
+
     await Promise.all([stopHistory(sender), stopHistory(first), second.storage.close()]);
     for (const party of parties) party.storage = party.open('open');
     assert.deepEqual(await readOutgoing(addresses[0]), firstDelivered);
@@ -772,6 +798,12 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     if (fixture.fanoutRecoverReceipt) assert.ok(secondExpiry > clock());
     const secondDelivered = await waitForReceipt(second, addresses[1], secondHistory, secondExpiry);
     assert.notEqual(firstDelivered.receiptDigest, secondDelivered.receiptDigest);
+    if (fixture.fanoutReadReceipts === true) {
+      assert.equal((await history.conversation({ peerId })).items[0].deliveryStatus, 'read');
+      const secondPage = await secondHistory.conversation({ peerId: sender.local.profileId });
+      assert.deepEqual(await secondHistory.markConversationRead(secondPage.readToken), { status: 'marked' });
+      assert.equal(await sender.storage.transaction(tx => readDMReadReceiptEvidenceFromTransaction(tx, addresses[1])), null);
+    }
     await Promise.all([stopHistory(sender), stopHistory(second), first.storage.close()]);
     for (const party of parties) party.storage = party.open('open');
     if (fixture.fanoutCollectSibling) {
@@ -795,7 +827,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       return { recipientDeviceId: address.recipientDeviceId, envelopeId: address.envelopeId,
         ciphertextDigest: received.digest, receiptDigest: persisted.receiptDigest };
     }));
-    return { fanoutMessageId: messageId, fanoutReceipts: transfers };
+    return { fanoutMessageId: messageId, fanoutReceipts: transfers, ...(fanoutReadReceipt && { fanoutReadReceipt }) };
   } finally {
     for (const mailbox of setupMailboxes) mailbox.close();
     await Promise.allSettled(parties.map(stopHistory));

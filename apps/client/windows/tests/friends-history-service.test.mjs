@@ -2389,6 +2389,43 @@ test('accepted consent runs only with a trusted provider and wakes after local a
   await service.close();
 });
 
+test('a committed read wakes the capability worker, and locking aborts its native delivery lease', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setup = conversationFixture(t);
+  const peer = setup.peer();
+  await setup.setFriend(peer, 10);
+  setup.setMailbox(peer.id, 1);
+  observeConsentReads(setup.store);
+  setup.store.delivery = () => setup.store;
+  const started = Promise.withResolvers();
+  const events = [];
+  const observations = [{ status: 'active-snapshot', expiresAtMs: 200_000 }];
+  const refreshActiveRoutes = t.mock.fn(async ({ storage, signal }) => {
+    assert.equal(typeof storage.delivery, 'function');
+    const saved = await storage.transaction(tx => tx.readIncomingUnread({ profileId, peerId: peer.id }));
+    if (saved.readThrough === 0) return { activeSnapshots: observations };
+    started.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    events.push('read worker stopped');
+    return {};
+  });
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({ acceptedConsent: { authorize: async () => null, sendReadReceipts: true, refreshActiveRoutes,
+    onActiveSnapshot: async () => false } });
+  const open = await service.conversation({ peerId: peer.id });
+  t.mock.timers.tick(0);
+  await nextTurn();
+  assert.equal(refreshActiveRoutes.mock.callCount(), 1);
+  t.mock.timers.tick(0);
+  await nextTurn();
+  assert.equal(refreshActiveRoutes.mock.callCount(), 1, 'the same route observation does not start another pass');
+  assert.deepEqual(await service.markConversationRead(open.readToken), { status: 'marked' });
+  t.mock.timers.tick(0);
+  await started.promise;
+  await service.invalidate();
+  assert.deepEqual(events, ['read worker stopped', 'store closed']);
+});
+
 test('accepted consent coalesces route wakes and joins both a running pass and its subscription before profile close',
   { timeout: 5000 }, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

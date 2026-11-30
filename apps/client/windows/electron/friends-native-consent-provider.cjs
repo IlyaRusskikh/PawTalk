@@ -235,6 +235,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       async verifyPair(tx) {
         return pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId));
       },
+      ...(!alternate && !discover && !localOnly && { issueReadReceiptCapability: ({ api, signal: operationSignal, routeExpiresAtMs, requireRoute }) =>
+        devices.issueReadReceiptCapability({ profileId: localProfileId, deviceId: localDeviceId, rosterProof: proofs[0], rosters, storage, api,
+          clock: now, signal: operationSignal }, { relayId: route.relayId, generationId: route.generationId,
+          rosterHead: localRoster.rosterHead, authorityExpiresAtMs: Math.min(expiresAtMs, routeExpiresAtMs),
+          requireCurrent: () => current() && requireRoute() === true }) }),
       ...(alternate && { alternateDeviceIds: Object.freeze(proofs[1].record.devices
         .map(device => device.deviceId).filter(deviceId => deviceId !== peerDeviceId)) }),
       ...(discover && { rosterDiscovery: Object.freeze({

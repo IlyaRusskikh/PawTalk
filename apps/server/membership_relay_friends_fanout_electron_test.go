@@ -32,6 +32,10 @@ func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
 }
 
+func TestRelayFriendsReadReceiptsElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-read-receipts")
+}
+
 func TestRelayFriendsFanoutCollectorElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-collect")
 }
@@ -119,7 +123,7 @@ func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDi
 
 func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron string, fixture *relaySessionTestFixture,
 	mailbox relayDeviceMailbox, broker relaySignalQualificationBroker, sender, recipient relayFanoutRoster, sibling ed25519.PrivateKey,
-	collectSibling, recoverReceipt, interactive, alternate, alternateRetained bool,
+	collectSibling, recoverReceipt, interactive, alternate, alternateRetained, readReceipts bool,
 ) {
 	t.Helper()
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
@@ -138,6 +142,12 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		policy.consentReceipt = recoverReceipt
 		mailbox.directConsent = &policy
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2}
+	}
+	if readReceipts {
+		policy := *mailbox.directConsent
+		policy.signalIdentity = true
+		policy.readReceiptCapability = true
+		mailbox.directConsent = &policy
 	}
 	var alternateDeadline int64
 	siblingRoster := recipient
@@ -221,6 +231,7 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		"historyFanout": true, "fanoutCollectSibling": collectSibling, "origin": server.URL, "fanoutConsents": consents,
 		"fanoutRecoverReceipt": recoverReceipt,
 		"fanoutInteractive":    interactive,
+		"fanoutReadReceipts":   readReceipts,
 		"certPem":              string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"sender":               senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
 		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": siblingAuthority,
@@ -241,6 +252,9 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	}
 	var result relayFanoutNativeResult
 	runRelayFanoutElectron(t, ctx, electron, input, &result)
+	if readReceipts != (result.ReadReceipt != nil) {
+		t.Fatal("unexpected native read receipt result")
+	}
 	if alternate {
 		verifyRelayAlternateFanout(t, ctx, fixture, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
 		return
@@ -311,6 +325,12 @@ type relayFanoutNativeResult struct {
 	MessageID           string                       `json:"fanoutMessageId"`
 	Receipts            []relayFanoutNativeReceipt   `json:"fanoutReceipts"`
 	InteractiveReceipts [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
+	ReadReceipt         *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
+}
+
+type relayFanoutReadReceipt struct {
+	EnvelopeID string `json:"envelopeId"`
+	Digest     string `json:"digest"`
 }
 
 func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, input map[string]any, result *relayFanoutNativeResult) {
@@ -465,6 +485,9 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 	if recoveredReceiptDigest != "" {
 		expectedPackets--
 	}
+	if result.ReadReceipt != nil {
+		expectedPackets++
+	}
 	if err != nil || len(packets) != expectedPackets {
 		t.Fatalf("expected %d ciphertexts, got %d, %v", expectedPackets, len(packets), err)
 	}
@@ -498,6 +521,14 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 		expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
 		if !recovered {
 			expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
+		}
+		if control := result.ReadReceipt; control != nil && device == recipient.DeviceID {
+			address := receipt.EnvelopeID + sender.ProfileID + sender.DeviceID + recipient.ProfileID + device + result.MessageID + receipt.CiphertextDigest
+			want := fanoutPhysicalEnvelopeID("pawtalk-friends-read-receipt-v1\x00", address)
+			if control.EnvelopeID != want || !brokerDigests[control.Digest] {
+				t.Fatal("read control was not tied to the original exact addressed text copy")
+			}
+			expected[relayNativeHistoryPacket{control.EnvelopeID, sender.ProfileID, sender.DeviceID, control.Digest, 1}] = true
 		}
 	}
 	if len(expected) != expectedPackets || len(brokerDigests) != expectedPackets || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {

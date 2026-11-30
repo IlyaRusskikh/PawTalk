@@ -54,10 +54,12 @@ test('a dedicated inbox mailbox closes without lookup handoff if the saved offer
   const unrelated = t.mock.fn();
   direct.inbox.subscribeRoutes({ profileId: id('d'), deviceId: localDeviceId,
     signal: subscriber.signal, replaceRoutes: unrelated });
-  await direct.acceptedConsent.onActiveSnapshot({
+  const observation = {
     snapshot: { status: 'active-snapshot', digest, binding, context, ...active },
     storage, leaseSignal: lease.signal, requireCurrent: () => true,
-  });
+  };
+  assert.equal(await direct.acceptedConsent.onActiveSnapshot(observation), true);
+  assert.equal(await direct.acceptedConsent.onActiveSnapshot(observation), false, 'the same route must not trigger another immediate worker pass');
   assert.deepEqual(unrelated.mock.calls.at(-1).arguments, [[]]);
   const [candidate] = routes.mock.calls.at(-1).arguments[0];
   assert.equal(await storage.transaction(tx => retireFriendsDirectRouteFromTransaction(tx, {

@@ -1898,8 +1898,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (now() >= snapshot.expiresAtMs) continue;
             // Private observation only. The consumer reauthorizes any use.
             try {
-              await provider.onActiveSnapshot({ snapshot, signal: passSignal, requireCurrent,
+              const installed = await provider.onActiveSnapshot({ snapshot, signal: passSignal, requireCurrent,
                 storage: store, leaseSignal: controller.signal });
+              if (installed === true && provider.sendReadReceipts === true && requireCurrent()) pending = true;
             } catch { /* A consumer may cancel. */ }
           }
         }
@@ -1916,7 +1917,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!live()) return;
         pending = false;
         nextRosterCheckAtMs = undefined;
-        running = runOutsideWriter(() => runRequestJob(lease, epoch, run, provider.recoverSiblingReceipts === true))
+        running = runOutsideWriter(() => runRequestJob(lease, epoch, run,
+          provider.recoverSiblingReceipts === true || provider.sendReadReceipts === true))
           .catch(error => !(error instanceof RequestActionRevoked))
           .then(retry => {
             running = undefined;
@@ -2831,6 +2833,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             readReceiptFriendSinceMs: pair.friendSinceMs });
           return { status: 'marked' };
         });
+        if (page.status === 'marked' && acceptedConsentProvider()?.sendReadReceipts === true && allowed(epoch)) {
+          current.acceptedConsent?.wake();
+        }
       } else if (conversation) {
         if (!seek) {
           deliverySlot = undefined;
