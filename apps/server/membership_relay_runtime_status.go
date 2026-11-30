@@ -71,6 +71,9 @@ func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relay
 
 func collectRelayPrivateStatusReply(ctx context.Context, mailbox relayDeviceMailbox, broker *embeddedRelayBroker,
 	challenge []byte, samePeer func() bool) (relayHostAuthorityHead, []byte, error) {
+	if len(challenge) == relayOperatorCommandBytes && challenge[0] == relayOperatorControlOffer {
+		return collectRelayHostOperatorReply(ctx, mailbox.gate, challenge, samePeer)
+	}
 	if len(challenge) == relayIntakeCommandBytes && challenge[0] == relayIntakeControlOffer {
 		gate := mailbox.gate
 		head, raw, err := collectRelayIntakeControlReply(ctx, gate, challenge, samePeer)

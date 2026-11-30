@@ -56,6 +56,7 @@ func runWindowsInstalledRelayDispatchFixture(args []string) error {
 		return err
 	}
 	defer listener.Close()
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
 	policy := standaloneRelayPolicy{
 		sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2, ChallengeTTL: 10 * time.Second, SessionTTL: 20 * time.Second},
 		authorize: func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, relaySessionClaim,
@@ -67,7 +68,8 @@ func runWindowsInstalledRelayDispatchFixture(args []string) error {
 			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 		},
 		embeddedBroker: true, maxTTL: time.Minute, maxInFlight: 2,
-		intakeControl: &relayIngressPausePolicy{maxResponseBytes: 32},
+		intakeControl:  &relayIngressPausePolicy{maxResponseBytes: 32},
+		operatorAccess: &admission,
 		queue: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2,
 			DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{
 				MaxRecords: 8, MaxBytes: 8 << 10, PayloadOverheadBytes: 512, MarkerBytes: 512,
@@ -150,6 +152,10 @@ func TestWindowsRelayInstalledDispatchPrepareFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(room, "fixture-tls.pem"), []byte(state.Certificate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	device := publicKeyID(signer.device.Public().(ed25519.PublicKey))
+	if err := os.WriteFile(filepath.Join(room, "fixture-operator-device"), []byte(device), 0600); err != nil {
 		t.Fatal(err)
 	}
 	head, err := planRelayGenesis(t.Context(), relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}, os.Args[6])

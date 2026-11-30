@@ -193,12 +193,23 @@ func (s *membershipStore) verifyRelayEnrollmentMember(ctx context.Context, tx *s
 }
 
 func (s *membershipStore) verifyProtectedRelayEnrollmentCutover(ctx context.Context, tx *sql.Tx, schema int, intent relayEnrollmentIntent) error {
+	cutover, err := s.readProtectedRelayCutover(ctx, tx, schema, intent.ServerID)
+	if err != nil {
+		return err
+	}
+	if cutover != intent.CutoverDigest {
+		return errRelayEnrollmentDenied
+	}
+	return nil
+}
+
+func (s *membershipStore) readProtectedRelayCutover(ctx context.Context, tx *sql.Tx, schema int, expectedServerID string) (string, error) {
 	var cutover string
 	switch schema {
 	case protectedDataSchemaVersion:
 		if err := tx.QueryRowContext(ctx, `SELECT json_extract(record,'$.cutoverDigest')
-			FROM main.protected_runtime_activation WHERE id=1`).Scan(&cutover); err != nil {
-			return err
+			FROM main.protected_runtime_activation WHERE id=1 AND json_extract(record,'$.serverId')=?`, expectedServerID).Scan(&cutover); err != nil {
+			return "", err
 		}
 	case protectedStandaloneSchemaVersion:
 		var serverID, binding string
@@ -209,16 +220,16 @@ func (s *membershipStore) verifyProtectedRelayEnrollmentCutover(ctx context.Cont
 			FROM main.protected_standalone_bootstrap b JOIN main.protected_policy_proofs p
 			ON p.revision=1 AND p.digest=json_extract(b.receipt,'$.anchorDigest')
 			WHERE b.id=1 AND b.receipt IS NOT NULL AND b.token_hash='' AND b.expires_at=0`).Scan(&cutover, &serverID, &binding); err != nil {
-			return err
+			return "", err
 		}
-		if serverID != intent.ServerID || binding != s.protectedBinding {
-			return errRelayEnrollmentDenied
+		if serverID != expectedServerID || binding != s.protectedBinding {
+			return "", errRelayEnrollmentDenied
 		}
 	default:
-		return errRelayEnrollmentDenied
+		return "", errRelayEnrollmentDenied
 	}
-	if cutover != intent.CutoverDigest {
-		return errRelayEnrollmentDenied
+	if !validHexID(cutover, 64) {
+		return "", errRelayEnrollmentDenied
 	}
-	return nil
+	return cutover, nil
 }

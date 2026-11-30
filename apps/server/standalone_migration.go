@@ -148,6 +148,8 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 	if relay.enrollment != nil {
 		enrollment, _ = newProtectedRelayEnrollmentHTTP(runtime, relay.mailbox.gate, *relay.enrollment)
 	}
+	gate := relay.mailbox.gate
+	operator := newProtectedRelayOperatorHTTP(runtime, gate)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Pass the request unchanged before the Community mux can clean the path.
 		if r.URL.Path == relayMailboxHTTPPath {
@@ -159,6 +161,14 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 				http.NotFound(w, r)
 			} else {
 				enrollment.ServeHTTP(w, r)
+			}
+			return
+		}
+		if relayOperatorHTTPNamespace(r.URL.Path) {
+			if operator == nil {
+				http.NotFound(w, r)
+			} else {
+				operator.ServeHTTP(w, r)
 			}
 			return
 		}

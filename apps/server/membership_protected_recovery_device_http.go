@@ -212,8 +212,13 @@ func (p *protectedRuntime) recoverDeviceHTTP(w http.ResponseWriter, r *http.Requ
 		}
 		return err
 	}
-	proof, err := access.NewStoreWithClock(p.store.db, p.store.now).CommitRecoveryDevice(ctx, intent,
-		verifyIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft, p.invalidateRecoveredDeviceSessions)
+	proof, err := func() (access.PolicyProof, error) {
+		fence := p.store.relayEffectFence()
+		fence.Lock()
+		defer fence.Unlock()
+		return p.store.protectedRelayPolicyWriter().CommitRecoveryDevice(ctx, intent,
+			verifyIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft, p.invalidateRecoveredDeviceSessions)
+	}()
 	var ban access.MemberBanError
 	switch {
 	case errors.Is(err, access.ErrPolicyConflict):

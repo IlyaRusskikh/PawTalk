@@ -1802,6 +1802,51 @@ def relay_intake_command(controller, action, expected_runtime=None):
     return 0
 
 
+def relay_operator_command(controller, args):
+    import secrets
+    from .relay_status import RELAY_OPERATOR_SCOPES, control_windows_relay_operator, require_relay_operator_intent
+
+    if args.action == 'show':
+        if args.scope or args.binding is not None or args.expected_revision is not None:
+            raise ValueError('Reading a Relay operator does not accept an assignment')
+    elif (args.runtime is None or args.binding is None or args.expected_revision is None
+          or (args.action == 'revoke' and args.scope) or (args.action == 'set' and not args.scope)):
+        raise ValueError('Use the exact binding, assignment revision and runtime from relay-operator show')
+    if len(set(args.scope)) != len(args.scope) or any(scope not in RELAY_OPERATOR_SCOPES for scope in args.scope):
+        raise ValueError('Choose distinct Relay scopes: ' + ', '.join(RELAY_OPERATOR_SCOPES))
+    mask = sum(1 << RELAY_OPERATOR_SCOPES.index(scope) for scope in args.scope)
+    intent = dict(action=args.action, deviceId=args.device, binding=args.binding or '',
+                  expectedRevision=args.expected_revision if args.expected_revision is not None else 0,
+                  runtimeId=args.runtime, scopes=mask, operation=secrets.token_hex(32))
+    if WINDOWS:
+        def call(verb, *, input=None):
+            response = host(verb, controller.root, input=input, timeout=4)
+            if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
+                raise ValueError('Relay operator assignment was not confirmed. Read its current state before retrying.')
+            return response.stdout
+
+        result = control_windows_relay_operator(controller, intent, call)
+    else:
+        _require_relay_host_manager(controller)
+        from .relay_checkpoint_operator import observe_relay_checkpoint_operator, request_relay_operator
+
+        # The supervised Server acquires operation.lock during the Host
+        # transition. Each peer revalidates the protected scope around IPC.
+        if not _registered_relay_unit(controller, required=False) or _relay_supervisor_state() != 'active':
+            raise ValueError('The local Relay supervisor is unavailable')
+        pid = _relay_supervisor_main_pid()
+        runtime = observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, pid)
+        if intent['runtimeId'] is not None and intent['runtimeId'] != runtime:
+            raise ValueError('The Relay runtime changed. Read the operator assignment before retrying.')
+        intent['runtimeId'] = runtime
+        require_relay_operator_intent(intent)
+        result = request_relay_operator(_RELAY_SUPERVISOR_RUNTIME, pid, intent)
+        if _relay_supervisor_main_pid() != pid:
+            raise ValueError('Relay operator assignment was not confirmed. Read its current state before retrying.')
+    print(json.dumps(result, separators=(',', ':')))
+    return 0
+
+
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
     if WINDOWS and args.action == 'provision':
@@ -1989,6 +2034,13 @@ def arguments(argv):
     intake = sub.add_parser('relay-intake', help='Control intake on the active qualified local Relay')
     intake.add_argument('action', choices=('status', 'pause', 'resume'))
     intake.add_argument('--runtime')
+    operator = sub.add_parser('relay-operator', help='Read or change explicit Relay scopes for a protected device on this host')
+    operator.add_argument('action', choices=('show', 'set', 'revoke'))
+    operator.add_argument('device', help='Exact protected Community device ID')
+    operator.add_argument('--runtime', help='Runtime ID returned by relay-operator show')
+    operator.add_argument('--binding', help='Device binding returned by relay-operator show')
+    operator.add_argument('--expected-revision', type=int, help='Assignment revision returned by relay-operator show')
+    operator.add_argument('--scope', action='append', default=[], help='An explicit Relay scope, repeat once per permission')
     relay_authority = sub.add_parser('relay-authority')
     relay_action = relay_authority.add_subparsers(dest='action', required=True)
     relay_provision = relay_action.add_parser('provision')
@@ -2292,6 +2344,8 @@ def main(argv=None):
             return relay_grant_inventory_command(Controller(args.root), args.cursor)
         if args.command == 'relay-intake':
             return relay_intake_command(Controller(args.root), args.action, args.runtime)
+        if args.command == 'relay-operator':
+            return relay_operator_command(Controller(args.root), args)
         if WINDOWS:
             protect(args.root)
         controller = Controller(args.root)

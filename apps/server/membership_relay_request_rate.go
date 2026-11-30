@@ -79,7 +79,9 @@ func (rate *relayRequestRate) admitIngress(ctx context.Context, operation, remot
 		return ctx, nil
 	}
 	switch operation {
-	case "begin", "finish", "claimPreKey", "submitFriend", "submitDeviceFriend", "claimConsentPreKey", "claimOwnDeviceSyncPreKey":
+	case "begin", "finish":
+		return ctx, rate.admitAuthentication(remote)
+	case "claimPreKey", "submitFriend", "submitDeviceFriend", "claimConsentPreKey", "claimOwnDeviceSyncPreKey":
 	default:
 		return ctx, nil
 	}
@@ -89,20 +91,25 @@ func (rate *relayRequestRate) admitIngress(ctx context.Context, operation, remot
 	rate.rollWindow()
 	// A new entry is created only after the global count admits the attempt,
 	// so distinct addresses cannot grow the maps beyond the room ceilings.
-	if operation == "begin" || operation == "finish" {
-		if rate.authCount >= rate.limits.authTotal || rate.authByIP[address] >= rate.limits.authIP {
-			return ctx, errRelayRequestRate
-		}
-		rate.authCount++
-		rate.authByIP[address]++
-		return ctx, nil
-	}
 	if rate.contactCount >= rate.limits.contactTotal || rate.contactByIP[address] >= rate.limits.contactIP {
 		return ctx, errRelayRequestRate
 	}
 	rate.contactCount++
 	rate.contactByIP[address]++
 	return context.WithValue(ctx, relayContactRateKey{}, &relayContactRateTicket{rate: rate}), nil
+}
+
+func (rate *relayRequestRate) admitAuthentication(remote string) error {
+	address := relayRequestAddress(remote)
+	rate.mu.Lock()
+	defer rate.mu.Unlock()
+	rate.rollWindow()
+	if rate.authCount >= rate.limits.authTotal || rate.authByIP[address] >= rate.limits.authIP {
+		return errRelayRequestRate
+	}
+	rate.authCount++
+	rate.authByIP[address]++
+	return nil
 }
 
 func (rate *relayRequestRate) allowNewContact(actor relayRequestDevice) bool {

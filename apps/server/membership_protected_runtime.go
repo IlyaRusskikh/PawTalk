@@ -364,7 +364,7 @@ func (s *membershipStore) readRuntimeSessionIdentity(ctx context.Context, query 
 	return member, principal, err
 }
 
-func (p *protectedRuntime) resolveDevice(ctx context.Context, query access.SessionQuery, device string) (access.Principal, error) {
+func (s *membershipStore) resolveRuntimeDevice(ctx context.Context, query access.SessionQuery, device string) (memberAccess, bool, error) {
 	id := memberIdentity{DeviceID: device}
 	imported := false
 	err := query.QueryRowContext(ctx, "SELECT profile_id FROM protected_invite_admissions WHERE device_id=?", device).Scan(&id.ProfileID)
@@ -379,9 +379,14 @@ func (p *protectedRuntime) resolveDevice(ctx context.Context, query access.Sessi
 			Scan(&id.ProfileID)
 	}
 	if err != nil {
-		return access.Principal{}, err
+		return memberAccess{}, false, err
 	}
-	identity, err := p.store.resolveRuntimeMember(ctx, query, id, imported)
+	identity, err := s.resolveRuntimeMember(ctx, query, id, imported)
+	return identity, imported, err
+}
+
+func (p *protectedRuntime) resolveDevice(ctx context.Context, query access.SessionQuery, device string) (access.Principal, error) {
+	identity, imported, err := p.store.resolveRuntimeDevice(ctx, query, device)
 	if err != nil {
 		return access.Principal{}, err
 	}

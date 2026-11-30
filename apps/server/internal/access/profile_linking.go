@@ -260,6 +260,11 @@ func (s *Store) CommitProfileLinking(ctx context.Context, resolve ResolveSession
 	if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, s.now(), 3, retiredRelayProfiles); err != nil {
 		return PolicyProof{}, err
 	}
+	if s.retireRelayOperators != nil {
+		if err := s.retireRelayOperators(ctx, tx, retiredRelayProfiles, ""); err != nil {
+			return PolicyProof{}, err
+		}
+	}
 	if _, err := profileLinkingClaim(input.Action, input.ResourceChange, s.now().UnixMilli()); err != nil {
 		return PolicyProof{}, err
 	}

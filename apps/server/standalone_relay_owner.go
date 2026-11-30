@@ -30,6 +30,7 @@ type standaloneRelayPolicy struct {
 	rosterPublication   *relayRosterPublicationPolicy
 	ownRosterRead       bool
 	enrollment          *relayEnrollmentHTTPPolicy
+	operatorAccess      *relaypolicy.AdmissionPolicy
 	pausedIngress       *relayIngressPausePolicy
 	intakeControl       *relayIngressPausePolicy
 	resourcePressure    *relayPressurePolicy
@@ -183,6 +184,17 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		}
 		policy.enrollment = &enrollment
 	}
+	if policy.operatorAccess != nil {
+		operatorAccess := *policy.operatorAccess
+		limits := operatorAccess.Grants
+		if limits.ActivePerProfile <= 0 || limits.ActivePerIssuer <= 0 || limits.StoredRecords < 2 ||
+			limits.StoredRecords > relayStartupMaxAuthorityRows || limits.MaxLifetime.Milliseconds() <= 0 ||
+			operatorAccess.Capacity.TotalProfiles <= 0 ||
+			operatorAccess.Capacity.CheckAdmission(relaypolicy.Occupancy{}, relaypolicy.NoAccess, relaypolicy.NoAccess) != nil {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.operatorAccess = &operatorAccess
+	}
 	consent, err := policy.consentMailboxPolicy()
 	if err != nil {
 		return nil, nil, fmt.Errorf("validate Relay consent policy: %w", err)
@@ -216,7 +228,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	gate := &relayAuthorityGate{
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition, pausedIngress: policy.pausedIngress,
-		intakeControl: policy.intakeControl,
+		intakeControl: policy.intakeControl, operatorAccess: policy.operatorAccess,
 	}
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,

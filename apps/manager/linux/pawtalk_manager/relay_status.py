@@ -111,8 +111,8 @@ _HEALTH_REASONS = {
 }
 
 
-def _bounded_integer(value, *, minimum=0):
-    return type(value) is int and minimum <= value <= _MAX_INTEGER
+def _bounded_integer(value, *, minimum=0, maximum=_MAX_INTEGER):
+    return type(value) is int and minimum <= value <= maximum
 
 
 def _unique_fields(pairs):
@@ -305,29 +305,127 @@ def authenticate_relay_intake_reply(frame, command, secret, binding, action, ope
     return result, head
 
 
-def control_windows_relay_intake(controller, action, call, expected_runtime=None):
-    def require_envelope(raw, scope):
-        reply = loads(raw)
-        if not isinstance(reply, dict) or set(reply) != {'binding', 'stateBinding', 'head', 'sample'}:
-            raise ValueError('Invalid local Relay Worker reply')
-        project, relay_id, generation, runtime = _relay_host_binding_scope(reply['binding'], 'intake control')
-        if (project, relay_id, generation, reply['stateBinding']) != tuple(
-                scope[key] for key in ('project', 'relayId', 'generation', 'stateBinding')):
-            raise ValueError('Relay intake no longer belongs to the selected installation')
-        return reply, runtime
+def _require_windows_relay_control_envelope(raw, scope):
+    reply = loads(raw)
+    if not isinstance(reply, dict) or set(reply) != {'binding', 'stateBinding', 'head', 'sample'}:
+        raise ValueError('Invalid local Relay Worker reply')
+    project, relay_id, generation, runtime = _relay_host_binding_scope(reply['binding'], 'operator control')
+    if (project, relay_id, generation, reply['stateBinding']) != tuple(
+            scope[key] for key in ('project', 'relayId', 'generation', 'stateBinding')):
+        raise ValueError('Relay no longer belongs to the selected installation')
+    return reply, runtime
 
+
+def control_windows_relay_intake(controller, action, call, expected_runtime=None):
     before = read_windows_relay_control_scope(controller.directory)
     if before is None:
         raise ValueError('The local Relay supervisor is unavailable')
-    status, runtime = require_envelope(call('relay-runtime-status'), before)
+    status, runtime = _require_windows_relay_control_envelope(call('relay-runtime-status'), before)
     if _relay_authority_head(status['head']) != before['head'] or (expected_runtime is not None and runtime != expected_runtime):
         raise ValueError('Relay intake requires a fresh authority observation')
     operation = secrets.token_hex(32)
     command = dict(action=action, runtimeId=runtime, operation=operation, head=before['head'])
     raw = json.dumps(command, sort_keys=True, separators=(',', ':')).encode('ascii')
-    reply, current_runtime = require_envelope(call('relay-intake-native', input=raw), before)
+    reply, current_runtime = _require_windows_relay_control_envelope(call('relay-intake-native', input=raw), before)
     result, successor = decode_relay_intake_result(json.dumps(reply['sample']).encode(), action, operation, before['head'])
     if (_relay_authority_head(reply['head']) != successor or current_runtime != runtime
             or read_windows_relay_control_scope(controller.directory) != (before | {'head': successor})):
         raise ValueError('Relay intake authority changed during the operation')
     return {'mode': result['mode'], 'changed': result['changed'], 'runtimeId': runtime}
+
+
+RELAY_OPERATOR_SCOPES = ('relay.view', 'relay.users.view', 'relay.users.manage', 'relay.invites.manage',
+                         'relay.policy.manage', 'relay.audit.view')
+_OPERATOR_REQUEST_DOMAIN = 'pawtalk-relay-operator-assignment-request-v1'
+_OPERATOR_REPLY_DOMAIN = 'pawtalk-relay-operator-assignment-reply-v1'
+
+
+def _nonzero_hex(value, size):
+    return (isinstance(value, str) and len(value) == size and bool(re.fullmatch(r'[a-f0-9]+', value))
+            and value != '0' * size)
+
+
+def require_relay_operator_intent(intent):
+    if (not isinstance(intent, dict) or set(intent) != {'action', 'binding', 'deviceId', 'expectedRevision', 'operation', 'runtimeId', 'scopes'}
+            or intent['action'] not in ('show', 'set', 'revoke') or not _nonzero_hex(intent['deviceId'], 64)
+            or not _nonzero_hex(intent['operation'], 64) or not _nonzero_hex(intent['runtimeId'], 32)
+            or not _bounded_integer(intent['expectedRevision']) or not _bounded_integer(intent['scopes'], maximum=63)):
+        raise ValueError('Invalid Relay operator assignment command')
+    if intent['action'] == 'show':
+        if intent['binding'] != '' or intent['expectedRevision'] != 0 or intent['scopes'] != 0:
+            raise ValueError('Reading a Relay operator cannot change the assignment')
+    elif not _nonzero_hex(intent['binding'], 64) or ((intent['action'] == 'revoke') != (intent['scopes'] == 0)):
+        raise ValueError('Relay operator changes require the exact binding and explicit scopes')
+    return intent
+
+
+def build_relay_operator_command(intent, binding, head, secret):
+    require_relay_operator_intent(intent)
+    scope = _relay_host_binding_scope(binding, 'operator assignment')
+    head = _relay_authority_head(head)
+    if scope[3] != intent['runtimeId'] or intent['operation'] == head['operation']:
+        raise ValueError('Relay operator assignment belongs to a different authority')
+    body = (b'\x06' + secrets.token_bytes(32) + bytes([intent['action'] != 'show', intent['scopes']])
+            + struct.pack('>QQ', intent['expectedRevision'], head['revision'])
+            + bytes.fromhex(head['operation'] + head['digest'] + intent['operation'] + intent['deviceId'] + (intent['binding'] or '0' * 64)))
+    return body + bytes.fromhex(_relay_host_mac(secret, _OPERATOR_REQUEST_DOMAIN, (*scope, body.hex())))
+
+
+def _decode_relay_operator_result(raw, intent, predecessor):
+    result = loads(raw)
+    if (not isinstance(result, dict) or set(result) != {'deviceId', 'binding', 'assignmentRevision', 'scopes', 'changed',
+            'operation', 'revision', 'headOperation', 'digest'} or result['deviceId'] != intent['deviceId']
+            or result['operation'] != intent['operation'] or not _nonzero_hex(result['binding'], 64)
+            or not _bounded_integer(result['assignmentRevision']) or not _bounded_integer(result['scopes'], maximum=63)
+            or type(result['changed']) is not bool):
+        raise ValueError('Invalid Relay operator assignment reply')
+    changed = result['changed']
+    if intent['action'] == 'show':
+        if changed:
+            raise ValueError('Relay operator read unexpectedly changed the assignment')
+    elif (result['binding'] != intent['binding'] or result['scopes'] != intent['scopes']
+          or result['assignmentRevision'] != intent['expectedRevision'] + int(changed)):
+        raise ValueError('Relay did not confirm the requested operator assignment')
+    head = _relay_authority_head(dict(revision=result['revision'], operation=result['headOperation'], digest=result['digest']))
+    if changed:
+        if head['revision'] != predecessor['revision'] + 1 or head['operation'] != intent['operation']:
+            raise ValueError('Relay did not confirm the exact operator transition')
+    elif head != predecessor:
+        raise ValueError('Relay operator status did not match the requested authority')
+    return result, head
+
+
+def authenticate_relay_operator_reply(frame, command, secret, binding, intent, predecessor):
+    mac, raw = frame[:32], frame[32:]
+    result, head = _decode_relay_operator_result(raw, intent, predecessor)
+    scope = _relay_host_binding_scope(binding, 'operator assignment')
+    expected = _relay_host_mac(secret, _OPERATOR_REPLY_DOMAIN, (*scope, str(head['revision']), head['operation'],
+                              head['digest'], command.hex(), hashlib.sha256(raw).hexdigest()))
+    if not hmac.compare_digest(mac.hex(), expected):
+        raise ValueError('Relay operator reply did not authenticate the command')
+    return result, head
+
+
+def project_relay_operator_result(result, runtime_id):
+    return {'deviceId': result['deviceId'], 'binding': result['binding'], 'assignmentRevision': result['assignmentRevision'],
+            'scopes': [scope for i, scope in enumerate(RELAY_OPERATOR_SCOPES) if result['scopes'] & (1 << i)],
+            'runtimeId': runtime_id, 'changed': result['changed']}
+
+
+def control_windows_relay_operator(controller, intent, call):
+    before = read_windows_relay_control_scope(controller.directory)
+    if before is None:
+        raise ValueError('The local Relay supervisor is unavailable')
+    status, runtime = _require_windows_relay_control_envelope(call('relay-runtime-status'), before)
+    if intent['action'] == 'show' and intent['runtimeId'] is None:
+        intent = intent | {'runtimeId': runtime}
+    require_relay_operator_intent(intent)
+    if _relay_authority_head(status['head']) != before['head'] or runtime != intent['runtimeId']:
+        raise ValueError('Relay operator assignment requires the exact current runtime')
+    command = json.dumps(intent | {'head': before['head']}, sort_keys=True, separators=(',', ':')).encode('ascii')
+    reply, current_runtime = _require_windows_relay_control_envelope(call('relay-operator-native', input=command), before)
+    result, successor = _decode_relay_operator_result(json.dumps(reply['sample']).encode(), intent, before['head'])
+    if (_relay_authority_head(reply['head']) != successor or current_runtime != runtime
+            or read_windows_relay_control_scope(controller.directory) != (before | {'head': successor})):
+        raise ValueError('Relay operator authority changed during the operation')
+    return project_relay_operator_result(result, runtime)

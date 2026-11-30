@@ -77,10 +77,13 @@ func serveRelayRuntimeStatusOffer(ctx context.Context, transport relayHostUnixTr
 	n, err := connection.Read(trailing[:])
 	if n == 1 {
 		nonce = append([]byte{trailing[0]}, nonce...)
-		if trailing[0] == relayGrantInventoryOffer || trailing[0] == relayIntakeControlOffer {
+		if trailing[0] == relayGrantInventoryOffer || trailing[0] == relayIntakeControlOffer || trailing[0] == relayOperatorControlOffer {
 			limit := relayGrantInventoryCursorLimit
-			if trailing[0] == relayIntakeControlOffer {
+			switch trailing[0] {
+			case relayIntakeControlOffer:
 				limit = relayIntakeCommandBytes - len(nonce)
+			case relayOperatorControlOffer:
+				limit = relayOperatorCommandBytes - len(nonce)
 			}
 			extra, extraErr := io.ReadAll(io.LimitReader(connection, int64(limit)+1))
 			if extraErr != nil || len(extra) > limit {

@@ -868,6 +868,9 @@ func (s *Store) commitPolicyInTransaction(ctx context.Context, tx *sql.Tx, actor
 			return PolicyProof{}, err
 		}
 	}
+	if err := s.retireRelayOperatorDevices(ctx, tx, input, actor); err != nil {
+		return PolicyProof{}, err
+	}
 	if err := recordPolicyAudit(ctx, tx, s.now().UnixMilli(), actor, input, beforeRoles, state.RoleSnapshot, replacesRecovery, deletedResourceName); err != nil {
 		return PolicyProof{}, err
 	}
@@ -888,6 +891,27 @@ func (s *Store) commitPolicyInTransaction(ctx context.Context, tx *sql.Tx, actor
 		}
 	}
 	return proof, nil
+}
+
+func (s *Store) retireRelayOperatorDevices(ctx context.Context, tx *sql.Tx, input PolicyDraft, actor Principal) error {
+	if s.retireRelayOperators == nil {
+		return nil
+	}
+	switch input.Action {
+	case RevokePolicyDevice:
+		return s.retireRelayOperators(ctx, tx, nil, input.DeviceChange.DeviceID)
+	case RecoverPolicyDevice:
+		return s.retireRelayOperators(ctx, tx, []string{actor.ProfileID}, "")
+	case BindPolicyDevice:
+		if input.ResourceChange.DeviceBinding.RebindAt != 0 {
+			applicant, err := deviceBindingApplicant(input.ResourceChange)
+			if err != nil {
+				return err
+			}
+			return s.retireRelayOperators(ctx, tx, nil, applicant.DeviceID)
+		}
+	}
+	return nil
 }
 
 // ReadPolicyHead verifies the stored proof commitment and its match to the

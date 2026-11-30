@@ -145,6 +145,10 @@ var relayOptionalAuthorityProjection = []struct {
 		FROM main.relay_grant_activity WHERE relay_id=? AND generation_id=? ORDER BY grant_id`, true}},
 	{relayIntakeModeTable, relayAuthorityRows{"relay-intake-mode", `
 		SELECT json_array(mode,operation) FROM main.relay_intake_mode WHERE relay_id=? AND generation_id=?`, true}},
+	{relaypolicy.RelayOperatorTable, relayAuthorityRows{"relay-operator-scopes", `
+		SELECT json_array(cutover_digest,original_profile_id,effective_profile_id,device_id,revision,scopes,retired)
+		FROM main.relay_operator_scopes WHERE relay_id=? AND generation_id=?
+		ORDER BY cutover_digest,original_profile_id,effective_profile_id,device_id`, true}},
 }
 
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {

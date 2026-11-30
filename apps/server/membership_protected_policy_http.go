@@ -221,17 +221,29 @@ func (p *protectedRuntime) policyCommitHTTP(w http.ResponseWriter, r *http.Reque
 			return nil
 		}
 	}
-	if input.ScopeAttestation != nil {
-		var confirm access.ConfirmInviteAdmission
-		if draft.Action == access.AdmitInviteMember {
-			confirm = p.confirmInviteAdmission
+	commit := func(store *access.Store) (access.PolicyProof, error) {
+		if input.ScopeAttestation != nil {
+			var confirm access.ConfirmInviteAdmission
+			if draft.Action == access.AdmitInviteMember {
+				confirm = p.confirmInviteAdmission
+			}
+			return store.CommitPolicyWithScopeAttestation(r.Context(), resolve, verify,
+				draft, confirm, input.ScopeAttestation, verifyProtectedPolicyAttestation)
 		}
-		proof, err = store.CommitPolicyWithScopeAttestation(r.Context(), resolve, verify,
-			draft, confirm, input.ScopeAttestation, verifyProtectedPolicyAttestation)
-	} else if draft.Action == access.AdmitInviteMember {
-		proof, err = store.CommitInviteAdmissionPolicy(r.Context(), resolve, verifyProtectedPolicyDraft, draft, p.confirmInviteAdmission)
+		if draft.Action == access.AdmitInviteMember {
+			return store.CommitInviteAdmissionPolicy(r.Context(), resolve, verifyProtectedPolicyDraft, draft, p.confirmInviteAdmission)
+		}
+		return store.CommitPolicy(r.Context(), resolve, verify, draft)
+	}
+	if draft.Action == access.RevokePolicyDevice {
+		proof, err = func() (access.PolicyProof, error) {
+			fence := p.store.relayEffectFence()
+			fence.Lock()
+			defer fence.Unlock()
+			return commit(p.store.protectedRelayPolicyWriter())
+		}()
 	} else {
-		proof, err = store.CommitPolicy(r.Context(), resolve, verify, draft)
+		proof, err = commit(store)
 	}
 	if err != nil {
 		protectedPolicyFail(w, err)

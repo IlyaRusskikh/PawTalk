@@ -39,20 +39,30 @@ func relayGrantInventoryCursorMAC(secret [32]byte, binding relayHostBinding, hea
 		b64.EncodeToString(body))
 }
 
-func (gate *relayAuthorityGate) grantInventoryCursor(head relayHostAuthorityHead, cursor relayGrantInventoryCursor) (string, error) {
+func (gate *relayAuthorityGate) grantInventoryCursorMAC(head relayHostAuthorityHead, audience string, body []byte) ([]byte, error) {
+	binding := gate.runtime.hostBinding(gate.project)
+	if audience == "" {
+		return relayGrantInventoryCursorMAC(gate.secret, binding, head, body)
+	}
+	return relayHostMAC(gate.secret, "pawtalk-relay-operator-inventory-cursor-v1", binding.Project, binding.RelayID,
+		binding.Generation, binding.RuntimeID, strconv.FormatInt(head.Revision, 10), head.Operation, head.Digest,
+		audience, b64.EncodeToString(body))
+}
+
+func (gate *relayAuthorityGate) grantInventoryCursor(head relayHostAuthorityHead, audience string, cursor relayGrantInventoryCursor) (string, error) {
 	body := binary.BigEndian.AppendUint64(nil, uint64(cursor.atMS))
 	body = binary.BigEndian.AppendUint64(body, uint64(cursor.expiresMS))
 	body = append(body, byte(len(cursor.after.ProfileID)))
 	body = append(body, cursor.after.ProfileID...)
 	body = append(body, cursor.after.GrantID...)
-	mac, err := relayGrantInventoryCursorMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, body)
+	mac, err := gate.grantInventoryCursorMAC(head, audience, body)
 	if err != nil {
 		return "", err
 	}
 	return b64.EncodeToString(append(body, mac...)), nil
 }
 
-func (gate *relayAuthorityGate) openGrantInventoryCursor(encoded string, head relayHostAuthorityHead, nowMS int64) (relayGrantInventoryCursor, error) {
+func (gate *relayAuthorityGate) openGrantInventoryCursor(encoded string, head relayHostAuthorityHead, audience string, nowMS int64) (relayGrantInventoryCursor, error) {
 	if len(encoded) > relayGrantInventoryCursorLimit {
 		return relayGrantInventoryCursor{}, errRelayHostObservationDenied
 	}
@@ -61,7 +71,7 @@ func (gate *relayAuthorityGate) openGrantInventoryCursor(encoded string, head re
 		return relayGrantInventoryCursor{}, errRelayHostObservationDenied
 	}
 	body, mac := data[:len(data)-sha256.Size], data[len(data)-sha256.Size:]
-	expected, err := relayGrantInventoryCursorMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, body)
+	expected, err := gate.grantInventoryCursorMAC(head, audience, body)
 	if err != nil || !hmac.Equal(mac, expected) {
 		return relayGrantInventoryCursor{}, errRelayHostObservationDenied
 	}
@@ -80,6 +90,12 @@ func (gate *relayAuthorityGate) openGrantInventoryCursor(encoded string, head re
 // The callback may frame a reply but must not write it while the fence is held.
 func collectRelayGrantInventory(ctx context.Context, gate *relayAuthorityGate, continuation string,
 	send func(context.Context, verifiedRelayHostObservation, relayGrantInventoryPage) error) error {
+	return collectRelayGrantInventoryForAudience(ctx, gate, continuation, nil, send)
+}
+
+func collectRelayGrantInventoryForAudience(ctx context.Context, gate *relayAuthorityGate, continuation string,
+	authorize func(context.Context, *sql.Tx) (string, error),
+	send func(context.Context, verifiedRelayHostObservation, relayGrantInventoryPage) error) error {
 	if gate == nil || gate.runtime == nil || send == nil || len(continuation) > relayGrantInventoryCursorLimit {
 		return errRelayHostObservationDenied
 	}
@@ -97,12 +113,7 @@ func collectRelayGrantInventory(ctx context.Context, gate *relayAuthorityGate, c
 		return errRelayHostObservationDenied
 	}
 	cursor := relayGrantInventoryCursor{atMS: nowMS, expiresMS: nowMS + relayGrantInventoryCursorTTL.Milliseconds()}
-	if continuation != "" {
-		cursor, err = gate.openGrantInventoryCursor(continuation, observation.head, nowMS)
-		if err != nil {
-			return err
-		}
-	}
+	var audience string
 	var entries []relaypolicy.GrantInventoryEntry
 	var firstExpiry int64
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
@@ -110,6 +121,21 @@ func collectRelayGrantInventory(ctx context.Context, gate *relayAuthorityGate, c
 			return err
 		}
 		var err error
+		if authorize != nil {
+			audience, err = authorize(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if audience == "" {
+				return errRelayHostObservationDenied
+			}
+		}
+		if continuation != "" {
+			cursor, err = gate.openGrantInventoryCursor(continuation, observation.head, audience, nowMS)
+			if err != nil {
+				return err
+			}
+		}
 		entries, firstExpiry, err = relaypolicy.ReadGrantInventory(ctx, tx, cursor.atMS, cursor.after, relayGrantInventoryPageSize+1)
 		return err
 	})
@@ -131,7 +157,7 @@ func collectRelayGrantInventory(ctx context.Context, gate *relayAuthorityGate, c
 	if len(entries) > relayGrantInventoryPageSize {
 		page.Entries = entries[:relayGrantInventoryPageSize]
 		cursor.after = page.Entries[len(page.Entries)-1].GrantInventoryKey
-		page.Next, err = gate.grantInventoryCursor(observation.head, cursor)
+		page.Next, err = gate.grantInventoryCursor(observation.head, audience, cursor)
 		if err != nil {
 			return err
 		}

@@ -13,15 +13,24 @@ var ErrPolicyConflict = errors.New("protected policy revision conflict")
 // Store uses the existing SQLite transaction model. Its schema is installed
 // explicitly by the protected-protocol initializer, outside API 2 startup.
 type Store struct {
-	db               *sql.DB
-	now              func() time.Time
-	storageOverLimit func(context.Context, *sql.Tx) (bool, error)
+	db                   *sql.DB
+	now                  func() time.Time
+	storageOverLimit     func(context.Context, *sql.Tx) (bool, error)
+	retireRelayOperators func(context.Context, *sql.Tx, []string, string) error
 }
 
 func NewStore(db *sql.DB) *Store { return NewStoreWithClock(db, time.Now) }
 
 func NewStoreWithClock(db *sql.DB, now func() time.Time) *Store {
 	return &Store{db: db, now: now}
+}
+
+// WithRelayOperatorRetirement joins the optional Relay ledger to protected
+// identity transitions. The callback never contacts Host authority.
+func (s *Store) WithRelayOperatorRetirement(retire func(context.Context, *sql.Tx, []string, string) error) *Store {
+	writer := *s
+	writer.retireRelayOperators = retire
+	return &writer
 }
 
 func (s *Store) Initialize(ctx context.Context, initial State) error {

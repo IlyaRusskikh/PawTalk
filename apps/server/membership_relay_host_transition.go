@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"strconv"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 const (
@@ -96,8 +98,9 @@ type relayAuthorityGate struct {
 	clock            func() time.Time
 	observe          exchangeRelayHostObservation
 	transition       exchangeRelayHostTransition
-	pausedIngress    *relayIngressPausePolicy // read and changed only under the room effect fence
-	intakeControl    *relayIngressPausePolicy // immutable bound selected by the qualified launch owner
+	pausedIngress    *relayIngressPausePolicy     // read and changed only under the room effect fence
+	intakeControl    *relayIngressPausePolicy     // immutable bound selected by the qualified launch owner
+	operatorAccess   *relaypolicy.AdmissionPolicy // immutable policy selected by the qualified launch owner
 	resourcePressure *relayPressureState
 	operations       *relayOperations
 	grantActivity    *relayGrantActivityBuffer

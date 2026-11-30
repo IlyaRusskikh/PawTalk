@@ -26,6 +26,7 @@ const (
 	windowsRelayOperationsObservation
 	windowsRelayInventoryObservation
 	windowsRelayIntakeObservation
+	windowsRelayOperatorObservation
 )
 
 func validWindowsRelayInventoryCursor(cursor string) bool {
@@ -106,6 +107,9 @@ func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHost
 	stateBinding string, secret [32]byte, observation windowsRelayObservation, cursor string) []byte {
 	if observation == windowsRelayIntakeObservation {
 		return controlWindowsRelayChildIntake(ctx, host, binding, stateBinding, secret, cursor)
+	}
+	if observation == windowsRelayOperatorObservation {
+		return controlWindowsRelayChildOperator(ctx, host, binding, stateBinding, secret, cursor)
 	}
 	const statusDomain = "pawtalk-relay-runtime-status-reply-v1"
 	var extended [33]byte

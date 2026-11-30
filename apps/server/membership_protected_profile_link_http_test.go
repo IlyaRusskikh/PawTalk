@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"pawtalk/server/internal/access"
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func TestProtectedProfileLinkHTTP(t *testing.T) {
@@ -206,6 +209,95 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	}
 	assertDevices(primarySession, primarySession.DeviceID)
 	assertDevices(secondarySession, secondarySession.DeviceID)
+	policyOnlyKey := newTestMemberSigner(11).device
+	policyOnlyDevice := publicKeyID(policyOnlyKey.Public().(ed25519.PublicKey))
+	secondaryResolver := runtime.resolveSession(secondarySession.Token)
+	policyOnlyEnroll, err := policy.PreviewPolicy(ctx, secondaryResolver, access.PolicyDraft{Action: access.EnrollPolicyDevice,
+		OperationID: strings.Repeat("9", 32), DeviceChange: &access.PolicyDeviceChange{DeviceID: policyOnlyDevice, PublicKey: testSigningKey(11)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondaryPrincipal := access.Principal{ProfileID: secondarySession.ProfileID, DeviceID: secondarySession.DeviceID}
+	consent, err := protectedDeviceConsentFrame(serverID, secondaryPrincipal, policyOnlyEnroll, *policyOnlyEnroll.DeviceChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyOnlyEnroll.DeviceChange.Consent = ed25519.Sign(policyOnlyKey, consent)
+	frameToEnroll, err := protectedPolicyFrame(serverID, secondaryPrincipal, policyOnlyEnroll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyOnlyEnroll.Signature = ed25519.Sign(newTestMemberSigner(3).device, frameToEnroll)
+	if _, err := policy.CommitPolicy(ctx, secondaryResolver, verifyProtectedPolicyDraft, policyOnlyEnroll); err != nil {
+		t.Fatal(err)
+	}
+	// This preexisting API 3 fixture represents an imported room. Seed its
+	// local cutover record and Relay writer, without a running Host peer.
+	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: 100}
+	gate := relayAuthorityGate{authority: authority}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=`+strconv.Itoa(protectedDataSchemaVersion)+`;
+			CREATE TABLE main.protected_runtime_activation (id INTEGER PRIMARY KEY CHECK(id=1),record BLOB NOT NULL) STRICT`); err != nil {
+			return err
+		}
+		activation, err := json.Marshal(protectedActivation{ServerID: serverID, CutoverDigest: runtime.cutoverDigest})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.protected_runtime_activation(id,record) VALUES(1,?)`, activation); err != nil {
+			return err
+		}
+		if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
+			return err
+		}
+		digest, err := authority.authorityDigest(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := authority.installGenesis(ctx, tx, relayHostAuthorityHead{Revision: 1, Operation: strings.Repeat("c", 64), Digest: digest}); err != nil {
+			return err
+		}
+		return relaypolicy.EnsureRelayOperatorSchema(ctx, tx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assignOperator := func(session protectedSessionReceipt, original string) relaypolicy.RelayOperatorBinding {
+		t.Helper()
+		var result relaypolicy.RelayOperatorBinding
+		if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			binding, err := store.relayOperatorBinding(ctx, tx, scope, session.DeviceID)
+			if err != nil {
+				return err
+			}
+			if binding.OriginalProfileID != original || binding.EffectiveProfileID != session.ProfileID {
+				t.Fatalf("operator did not bind the exact linked origin: %+v", binding)
+			}
+			result = binding
+			_, _, err = relaypolicy.SetRelayOperatorScopes(ctx, tx, binding, 0, relaypolicy.RelayOperatorUsersView)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	assertOperator := func(binding relaypolicy.RelayOperatorBinding, retired bool) {
+		t.Helper()
+		if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			want := relaypolicy.RelayOperatorAssignment{Revision: 1, Scopes: relaypolicy.RelayOperatorUsersView}
+			if retired {
+				want = relaypolicy.RelayOperatorAssignment{Revision: 2, Retired: true}
+			}
+			if actual, err := relaypolicy.ReadRelayOperator(ctx, tx, binding); err != nil || actual != want {
+				t.Fatalf("operator binding %+v = %+v, %v, want %+v", binding, actual, err, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primaryOperator := assignOperator(primarySession, primarySession.ProfileID)
+	secondaryOperator := assignOperator(secondarySession, secondarySession.ProfileID)
 	oldInvite := strings.Repeat("5", 32)
 	oldCapability := issueInvite(secondarySession, 3, 32, oldInvite)
 	assertChannel := func(session protectedSessionReceipt, expected string) {
@@ -230,7 +322,7 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	var preview access.ProfileLinkPreview
 	call(http.MethodPost, "/profiles/link/preview", primarySession.Token, participant(secondarySession, 3), http.StatusOK, "", &preview)
 	if preview.PrimaryProfileID != primary.Access.EffectiveProfileID || preview.SecondaryProfileID != secondary.ProfileID ||
-		!slices.Equal(preview.PrimaryRoles, []string{"reader"}) || !slices.Equal(preview.SecondaryRoles, []string{"writer"}) || preview.MovedDevices != 1 {
+		!slices.Equal(preview.PrimaryRoles, []string{"reader"}) || !slices.Equal(preview.SecondaryRoles, []string{"writer"}) || preview.MovedDevices != 2 {
 		t.Fatalf("profile link preview = %+v", preview)
 	}
 	request := protectedProfileLinkApplyRequest{OperationID: strings.Repeat("6", 32), PolicyHead: preview.PolicyHead,
@@ -250,6 +342,8 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	}
 	var originalLink, repeatedLink linkReceipt
 	callSerialized("/profiles/link/apply", primarySession.Token, request, &originalLink)
+	assertOperator(primaryOperator, false)
+	assertOperator(secondaryOperator, true)
 	call(http.MethodPost, "/profiles/link/apply", primarySession.Token, request, http.StatusOK, "", &repeatedLink)
 	if originalLink.OperationID != request.OperationID || originalLink.Revision != preview.PolicyRevision+1 || originalLink != repeatedLink {
 		t.Fatal("exact profile-link retry did not return the original receipt")
@@ -260,8 +354,11 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	if linked.ProfileID != primarySession.ProfileID || linked.DeviceID != secondarySession.DeviceID {
 		t.Fatalf("reopened linked device profile=%s device=%s", linked.ProfileID, linked.DeviceID)
 	}
-	assertDevices(primarySession, primarySession.DeviceID, linked.DeviceID)
-	assertDevices(linked, primarySession.DeviceID, linked.DeviceID)
+	linkedOperator := assignOperator(linked, secondarySession.ProfileID)
+	policyOnly := open(11, http.StatusCreated, "")
+	policyOnlyOperator := assignOperator(policyOnly, secondarySession.ProfileID)
+	assertDevices(primarySession, primarySession.DeviceID, linked.DeviceID, policyOnly.DeviceID)
+	assertDevices(linked, primarySession.DeviceID, linked.DeviceID, policyOnly.DeviceID)
 	assertDevices(ownerSession, ownerSession.DeviceID)
 	call(http.MethodGet, "/devices/self", secondarySession.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
 	assertChannel(linked, primaryChannel)
@@ -283,6 +380,9 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	assertChannel(linked, primaryChannel)
 	unlink.Proof = signFrame(newTestMemberSigner(2).device, unlinkFrame...)
 	callSerialized("/profiles/unlink/apply", primarySession.Token, unlink, nil)
+	assertOperator(primaryOperator, false)
+	assertOperator(linkedOperator, true)
+	assertOperator(policyOnlyOperator, true)
 	call(http.MethodGet, "/devices/self", linked.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
 	assertDevices(primarySession, primarySession.DeviceID)
 	call(http.MethodGet, "/state", linked.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
@@ -301,6 +401,16 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 		len(state.Members[secondary.ProfileID].Roles) != 0 || state.KeyRecipients[secondary.DeviceID].PublicKey != testRecipientKey(t, 42) {
 		t.Fatalf("detached profile did not readmit with fresh recipient and baseline rights: %v", err)
 	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		binding, err := store.relayOperatorBinding(ctx, tx, scope, newSession.DeviceID)
+		if err != nil || binding != secondaryOperator {
+			t.Fatalf("readmitted operator target = %+v, %v", binding, err)
+		}
+		_, _, err = relaypolicy.SetRelayOperatorScopes(ctx, tx, binding, 2, relaypolicy.RelayOperatorUsersView)
+		return err
+	}); !errors.Is(err, relaypolicy.ErrRelayOperatorRetired) {
+		t.Fatalf("readmission revived a retired Relay assignment: %v", err)
+	}
 
 	request.OperationID, request.PolicyHead = strings.Repeat("c", 32), head().Digest
 	frame = []string{"pawtalk-protected-profile-link-consent-v1", serverID, runtime.cutoverDigest, request.PolicyHead, request.OperationID,
@@ -317,6 +427,7 @@ func TestProtectedProfileLinkHTTP(t *testing.T) {
 	ban.Signature = signFrame(newTestMemberSigner(1).device, "pawtalk-protected-member-moderation-v1", serverID, runtime.cutoverDigest,
 		ban.ProfileID, ban.DeviceID, ban.OperationID, ban.PolicyHead, access.BanPolicyMember, ban.Target, ban.Reason, strconv.FormatInt(ban.ExpiresAt, 10))
 	callSerialized("/moderation/member/ban", ownerSession.Token, ban, nil)
+	assertOperator(primaryOperator, true)
 	for _, session := range []protectedSessionReceipt{primarySession, linked} {
 		call(http.MethodGet, "/state", session.Token, nil, http.StatusUnauthorized, "INVALID_PROTECTED_SESSION", nil)
 	}

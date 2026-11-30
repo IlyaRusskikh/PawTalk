@@ -240,8 +240,13 @@ func (p *protectedRuntime) deviceBindingApplyHTTP(w http.ResponseWriter, r *http
 		}
 		return nil
 	}
-	proof, err := access.NewStoreWithClock(p.store.db, p.store.now).CommitDeviceBinding(ctx,
-		resolve, draft, verifyIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft)
+	proof, err := func() (access.PolicyProof, error) {
+		fence := p.store.relayEffectFence()
+		fence.Lock()
+		defer fence.Unlock()
+		return p.store.protectedRelayPolicyWriter().CommitDeviceBinding(ctx,
+			resolve, draft, verifyIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft)
+	}()
 	if errors.Is(err, access.ErrRecoveryChallengeExpired) {
 		err = memberError(http.StatusUnauthorized, "EXPIRED_CHALLENGE")
 	} else if errors.Is(err, access.ErrRecipientKey) {

@@ -122,7 +122,7 @@ func (p *protectedRuntime) changeMemberMembershipHTTP(w http.ResponseWriter, r *
 		fence := p.store.relayEffectFence()
 		fence.Lock()
 		defer fence.Unlock()
-		_, err := access.NewStoreWithClock(p.store.db, p.store.now).CommitMemberDeparture(r.Context(), actor, intent,
+		_, err := p.store.protectedRelayPolicyWriter().CommitMemberDeparture(r.Context(), actor, intent,
 			resolve, hasInheritedBan, verifyProtectedDepartureIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft)
 		return err
 	}()

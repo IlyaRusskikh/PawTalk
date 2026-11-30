@@ -301,6 +301,11 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 		if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, s.now(), 3, relayProfiles); err != nil {
 			return PolicyProof{}, err
 		}
+		if s.retireRelayOperators != nil {
+			if err := s.retireRelayOperators(ctx, tx, relayProfiles, ""); err != nil {
+				return PolicyProof{}, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return PolicyProof{}, err

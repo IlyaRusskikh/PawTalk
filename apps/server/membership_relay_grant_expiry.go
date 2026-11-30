@@ -27,7 +27,11 @@ func (gate *relayAuthorityGate) changeRelayGrantExpiry(ctx context.Context, inte
 		!validHexID(intent.Operation, 64) || !validHexID(intent.ProfileID, 64) {
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
 	}
-	held, observation, release, err := gate.holdCurrent(ctx)
+	fence := gate.runtime.store.relayEffectFence()
+	if !fence.TryLock() {
+		return relayHostAuthorityHead{}, errRelayHostObservationDenied
+	}
+	held, observation, release, err := gate.holdCurrentFenced(ctx, fence.Unlock)
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}

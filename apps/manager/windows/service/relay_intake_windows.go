@@ -11,15 +11,22 @@ import (
 	"strings"
 )
 
-type windowsRelayIntakeCommand struct {
-	Action string `json:"action"`
-	Head   struct {
-		Digest    string `json:"digest"`
-		Operation string `json:"operation"`
-		Revision  uint64 `json:"revision"`
-	} `json:"head"`
+type windowsRelayAuthorityHead struct {
+	Digest    string `json:"digest"`
 	Operation string `json:"operation"`
-	RuntimeID string `json:"runtimeId"`
+	Revision  uint64 `json:"revision"`
+}
+
+func (head windowsRelayAuthorityHead) valid() bool {
+	return windowsRelayLaunchHex(head.Digest, 64) && windowsRelayLaunchHex(head.Operation, 64) &&
+		head.Revision > 0 && head.Revision <= 1<<53-1
+}
+
+type windowsRelayIntakeCommand struct {
+	Action    string                    `json:"action"`
+	Head      windowsRelayAuthorityHead `json:"head"`
+	Operation string                    `json:"operation"`
+	RuntimeID string                    `json:"runtimeId"`
 }
 
 func parseWindowsRelayIntakeCommand(raw string) (windowsRelayIntakeCommand, bool) {
@@ -27,9 +34,9 @@ func parseWindowsRelayIntakeCommand(raw string) (windowsRelayIntakeCommand, bool
 	if len(raw) > windowsRelayInventoryCursorLimit || json.Unmarshal([]byte(raw), &command) != nil ||
 		(command.Action != "status" && command.Action != "pause" && command.Action != "resume") ||
 		!windowsRelayLaunchHex(command.RuntimeID, 32) || command.RuntimeID == strings.Repeat("0", 32) ||
-		!windowsRelayLaunchHex(command.Head.Digest, 64) || !windowsRelayLaunchHex(command.Head.Operation, 64) ||
+		!command.Head.valid() ||
 		!windowsRelayLaunchHex(command.Operation, 64) || command.Operation == strings.Repeat("0", 64) ||
-		command.Operation == command.Head.Operation || command.Head.Revision == 0 || command.Head.Revision > 1<<53-1 {
+		command.Operation == command.Head.Operation {
 		return windowsRelayIntakeCommand{}, false
 	}
 	canonical, err := json.Marshal(command)
