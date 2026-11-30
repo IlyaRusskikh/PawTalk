@@ -213,9 +213,10 @@ def _pin_candidate_directory(directory):
     api.CloseHandle.argtypes = (w.HANDLE,)
     api.CloseHandle.restype = w.BOOL
 
-    read_attributes, share_read_write, open_existing = 0x80, 3, 3
+    # Attribute-only handles do not enforce Windows share-mode exclusion.
+    list_and_read_attributes, share_read_write, open_existing = 0x81, 3, 3
     open_directory, open_reparse_point = 0x02000000, 0x00200000
-    handle = api.CreateFileW(str(directory), read_attributes, share_read_write, None, open_existing,
+    handle = api.CreateFileW(str(directory), list_and_read_attributes, share_read_write, None, open_existing,
                              open_directory | open_reparse_point, None)
     if handle == w.HANDLE(-1).value:
         raise WinError(get_last_error())

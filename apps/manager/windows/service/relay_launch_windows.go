@@ -17,9 +17,11 @@ import (
 const windowsRelayBootstrapMagic = "PTRLYW01"
 const windowsRelayAttachmentBootstrapMagic = "PTRLYW02"
 const windowsRelayScopedBootstrapMagic = "PTRLYW03"
+const windowsRelayCheckpointBootstrapMagic = "PTRLYW04"
 const windowsRelayBootstrapPrefixSize = 72
+const windowsRelayCheckpointBootstrapPrefixSize = windowsRelayBootstrapPrefixSize + 16
 const windowsRelayBootstrapScopeLimit = 2048
-const windowsRelayBootstrapBufferSize = windowsRelayBootstrapPrefixSize + 2 + windowsRelayBootstrapScopeLimit
+const windowsRelayBootstrapBufferSize = windowsRelayCheckpointBootstrapPrefixSize + 2 + windowsRelayBootstrapScopeLimit
 const windowsRelayFileAllAccess = windows.DELETE | windows.READ_CONTROL | windows.WRITE_DAC | windows.WRITE_OWNER | windows.SYNCHRONIZE | 0x1ff
 const windowsRelayDirectoryDeleteChild = 0x0040
 const windowsRelayPayloadAccess = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
@@ -80,6 +82,7 @@ type windowsRelaySuspendedChild struct {
 	stopInput             windows.Handle
 	inheritedManagerValue uint64
 	inheritedPayloadValue uint64
+	inheritedCheckpoint   [2]uint64
 	resumed               bool
 }
 
@@ -102,11 +105,21 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 func createWindowsRelaySuspendedChildWithInput(exe string, command func(readHandle windows.Handle) []string,
 	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
 	payload windows.Handle, service *windows.SID, managedInput bool) (*windowsRelaySuspendedChild, error) {
+	return createWindowsRelaySuspendedChildWithCheckpoint(exe, command, workDir, environment, token, descriptor, payload, service, managedInput, nil)
+}
+
+func createWindowsRelaySuspendedChildWithCheckpoint(exe string, command func(readHandle windows.Handle) []string,
+	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
+	payload windows.Handle, service *windows.SID, managedInput bool, checkpoint *windowsRelayCheckpointLaunch) (*windowsRelaySuspendedChild, error) {
 	if !filepath.IsAbs(exe) || !filepath.IsAbs(workDir) || command == nil || descriptor == nil {
 		return nil, errWindowsRelayBootstrap
 	}
 	if (token != 0) != (service != nil) || (payload != 0 && !windowsRelayLaunchPayloadMatches(payload, descriptor, service)) {
 		return nil, errWindowsRelayBootstrap
+	}
+	if checkpoint != nil && (!managedInput || checkpoint.parent == nil || checkpoint.peer == 0 || checkpoint.stage == 0 ||
+		checkpoint.peer == checkpoint.stage || checkpoint.peer == payload || checkpoint.stage == payload) {
+		return nil, errWindowsRelayCheckpointLaunch
 	}
 	var primary windows.Token
 	if token != 0 {
@@ -184,6 +197,17 @@ func createWindowsRelaySuspendedChildWithInput(exe string, command func(readHand
 		handles = append(handles, payloadHandle)
 		holder.inheritedPayloadValue = uint64(payloadHandle)
 	}
+	if checkpoint != nil {
+		for i, source := range [2]windows.Handle{checkpoint.peer, checkpoint.stage} {
+			var inherited windows.Handle
+			if err := windows.DuplicateHandle(current, source, current, &inherited, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+				return nil, err
+			}
+			defer windows.CloseHandle(inherited)
+			handles = append(handles, inherited)
+			holder.inheritedCheckpoint[i] = uint64(inherited)
+		}
+	}
 	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
 	startup.Cb = uint32(unsafe.Sizeof(startup))
 	if managedInput {
@@ -242,6 +266,12 @@ func createWindowsRelaySuspendedChildWithInput(exe string, command func(readHand
 	runtime.KeepAlive(handles)
 	if err != nil {
 		return nil, err
+	}
+	if checkpoint != nil {
+		if err := windows.CloseHandle(checkpoint.peer); err != nil {
+			return nil, err
+		}
+		checkpoint.peer = 0
 	}
 	holder.inheritedManagerValue = uint64(managerHandle)
 	success = true
@@ -334,6 +364,9 @@ func (child *windowsRelaySuspendedChild) resumeWithScope(pipe string, secret [32
 	if scope != nil && (len(scope) == 0 || len(scope) > windowsRelayBootstrapScopeLimit) {
 		return errWindowsRelayBootstrap
 	}
+	if child.inheritedCheckpoint[0] != 0 && scope == nil {
+		return errWindowsRelayCheckpointLaunch
+	}
 	var frame [windowsRelayBootstrapBufferSize]byte
 	magic, end := windowsRelayBootstrapMagic, 64
 	if child.inheritedPayloadValue != 0 {
@@ -341,9 +374,17 @@ func (child *windowsRelaySuspendedChild) resumeWithScope(pipe string, secret [32
 		binary.BigEndian.PutUint64(frame[64:72], child.inheritedPayloadValue)
 	}
 	if scope != nil {
-		magic, end = windowsRelayScopedBootstrapMagic, windowsRelayBootstrapPrefixSize+2+len(scope)
-		binary.BigEndian.PutUint16(frame[72:74], uint16(len(scope)))
-		copy(frame[74:end], scope)
+		prefix := windowsRelayBootstrapPrefixSize
+		magic = windowsRelayScopedBootstrapMagic
+		if child.inheritedCheckpoint[0] != 0 {
+			magic = windowsRelayCheckpointBootstrapMagic
+			prefix = windowsRelayCheckpointBootstrapPrefixSize
+			binary.BigEndian.PutUint64(frame[72:80], child.inheritedCheckpoint[0])
+			binary.BigEndian.PutUint64(frame[80:88], child.inheritedCheckpoint[1])
+		}
+		end = prefix + 2 + len(scope)
+		binary.BigEndian.PutUint16(frame[prefix:prefix+2], uint16(len(scope)))
+		copy(frame[prefix+2:end], scope)
 	}
 	copy(frame[:8], magic)
 	binary.BigEndian.PutUint64(frame[8:16], child.inheritedManagerValue)

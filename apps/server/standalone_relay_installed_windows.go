@@ -54,7 +54,7 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 	if err != nil {
 		return nil, nil, err
 	}
-	defer bootstrap.relayWindowsBootstrap.close()
+	defer bootstrap.close()
 	if ctx.Err() != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
@@ -68,7 +68,28 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 	if bootstrap.metadata != expected || ctx.Err() != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
-	return prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap.relayWindowsBootstrap)
+	if bootstrap.checkpointPipe == 0 && bootstrap.checkpointStage == 0 {
+		return prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap.relayWindowsBootstrap)
+	}
+	checkpointPolicy, err := qualifyWindowsRelayCheckpoint(policy, snapshot.digest)
+	if err != nil {
+		return nil, nil, err
+	}
+	checkpoint, err := openWindowsRelayCheckpoint(root, binding.RuntimeID, bootstrap.checkpointPipe, bootstrap.checkpointStage, owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	policy.checkpoint = nil
+	relay, stopRelay, err := prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap.relayWindowsBootstrap)
+	if err != nil {
+		checkpoint.close()
+		return nil, nil, err
+	}
+	stopCheckpoint := checkpoint.start(ctx, relay.mailbox, checkpointPolicy)
+	return relay, func() {
+		stopCheckpoint()
+		stopRelay()
+	}, nil
 }
 
 func pinWindowsRelayInstalledSnapshot(root, roomDir, project string, authorize func(windows.Handle, bool) bool) (_ *windowsRelayInstalledSnapshot, result error) {

@@ -36,6 +36,7 @@ type windowsRelayVerifiedLaunchPlan struct {
 	binding                    windowsRelayWorkerBinding
 	genesis, stateBinding      string
 	payload                    windows.Handle
+	checkpoint                 *windowsRelayCheckpointLaunch
 }
 
 func windowsRelayLaunchHex(value string, size int) bool {
@@ -144,6 +145,9 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 		!windowsRelayLaunchPayloadMatches(plan.payload, descriptor, account)) {
 		return errWindowsRelayLaunchPlan
 	}
+	if plan.checkpoint != nil && !plan.checkpoint.matches(root, plan.binding, descriptor, account) {
+		return errWindowsRelayCheckpointLaunch
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -200,8 +204,8 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	if !live() {
 		return errWindowsRelayPeer
 	}
-	child, err := createWindowsRelaySuspendedChildWithInput(image.Name(), plan.serverArgs, plan.workDir,
-		&environment[0], token, descriptor, plan.payload, account, true)
+	child, err := createWindowsRelaySuspendedChildWithCheckpoint(image.Name(), plan.serverArgs, plan.workDir,
+		&environment[0], token, descriptor, plan.payload, account, true, plan.checkpoint)
 	if err != nil {
 		return err
 	}

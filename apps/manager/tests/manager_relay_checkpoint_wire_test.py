@@ -200,6 +200,16 @@ class WindowsTerminalCheckpointTests(unittest.TestCase):
         self.assertEqual(self.wire.sent, [])
         self.assertFalse((self.scope.manager.directory / _STATE_FILE).exists())
 
+    def test_staging_pin_blocks_rename_until_released(self):
+        from pawtalk_manager.native import _pin_candidate_directory
+
+        destination = self.staging.with_name('different-stage')
+        with _pin_candidate_directory(self.staging):
+            with self.assertRaises(OSError):
+                self.staging.rename(destination)
+        self.staging.rename(destination)
+        self.assertTrue(destination.is_dir())
+
 
 @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd required')
 class CheckpointPeerTests(unittest.TestCase):
