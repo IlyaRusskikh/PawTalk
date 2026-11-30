@@ -50,6 +50,8 @@ func main() {
 			err = standalone(os.Args[2:])
 		case "selfhost":
 			err = selfhost()
+		case "relay-recovery-verify-windows":
+			err = runWindowsRelayRecoveryVerifier(os.Args[2:])
 		default:
 			log.Fatal("usage: pawtalk-api serve [info|status|healthcheck|initial-admin|rebind], or selfhost over the private client pipe")
 		}

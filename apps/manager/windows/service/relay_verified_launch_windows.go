@@ -278,7 +278,8 @@ func pinWindowsRelayLaunchDirectories(path string) (windowsRelayLaunchDirectorie
 		if err != nil {
 			return nil, errWindowsRelayLaunchPlan
 		}
-		handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil,
+		// The Manager also uses these pins to verify directory owners and DACLs.
+		handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, windows.FILE_SHARE_READ, nil,
 			windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		if err != nil {
 			return nil, err

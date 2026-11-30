@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"pawtalk/server/internal/relaypolicy"
@@ -92,6 +97,54 @@ func TestRecoveredWindowsRelayRoomVerifiesPinnedNTFSInventory(t *testing.T) {
 			if err := verify(t, handle, fixture.scope, entries); err != nil {
 				t.Fatalf("exact pinned attachment pass %d failed: %v", pass, err)
 			}
+		}
+	})
+	t.Run("one-shot worker verifies only the inherited candidate", func(t *testing.T) {
+		directory := makePayload(t, leaf)
+		writeCiphertext(t, directory, entry.ID, body)
+		handle := openRecoveredWindowsPayloadForTest(t, directory)
+		current := windows.CurrentProcess()
+		var inherited windows.Handle
+		if err := windows.DuplicateHandle(current, handle, current, &inherited, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = windows.CloseHandle(inherited) })
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range []struct {
+			name, handle, revision string
+			manifest               []byte
+			wantSuccess            bool
+		}{
+			{"exact", strconv.FormatUint(uint64(inherited), 10), strconv.FormatInt(request.Head.Revision, 10), entries, true},
+			{"invalid handle", "0", strconv.FormatInt(request.Head.Revision, 10), entries, false},
+			{"noncanonical revision", strconv.FormatUint(uint64(inherited), 10), "0" + strconv.FormatInt(request.Head.Revision, 10), entries, false},
+			{"unmatched manifest", strconv.FormatUint(uint64(inherited), 10), strconv.FormatInt(request.Head.Revision, 10), []byte("[]"), false},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				limit, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				command := exec.CommandContext(limit, exe, "-test.run=^TestRecoveredWindowsRelayVerifierWorkerProcess$", "--",
+					"relay-recovery-verify-windows", test.handle, dataDir, archived, fixture.scope.RelayID, fixture.scope.GenerationID,
+					test.revision, request.Head.Operation, request.Head.Digest, checkpoint.SHA256)
+				command.Stdin = bytes.NewReader(test.manifest)
+				command.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(inherited)}}
+				var stderr bytes.Buffer
+				command.Stderr = &stderr
+				stdout, err := command.Output()
+				if test.wantSuccess {
+					if err != nil || string(stdout) != "pawtalk-relay-recovery-verified-v1\n" {
+						t.Fatalf("worker output %q, stderr %q, error %v", stdout, stderr.String(), err)
+					}
+					return
+				}
+				var failure *exec.ExitError
+				if !errors.As(err, &failure) || failure.ExitCode() != 1 || len(stdout) != 0 {
+					t.Fatalf("worker output %q, stderr %q, error %v", stdout, stderr.String(), err)
+				}
+			})
 		}
 	})
 	t.Run("database pins exclude writers and linked checkpoints", func(t *testing.T) {
@@ -187,4 +240,15 @@ func TestRecoveredWindowsRelayRoomVerifiesPinnedNTFSInventory(t *testing.T) {
 			t.Fatal("a handle at the wrong generation path verified")
 		}
 	})
+}
+
+func TestRecoveredWindowsRelayVerifierWorkerProcess(t *testing.T) {
+	for index, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{os.Args[0]}, os.Args[index+1:]...)
+			main()
+			os.Exit(0)
+		}
+	}
+	t.Skip("worker subprocess fixture")
 }
