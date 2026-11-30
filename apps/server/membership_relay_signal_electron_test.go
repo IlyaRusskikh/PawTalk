@@ -59,6 +59,10 @@ func TestRelayFriendsAttachmentElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "attachments")
 }
 
+func TestRelayFriendsAttachmentRecoveryElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "attachments-recovery")
+}
+
 func TestRelayFriendsInteractiveElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "interactive")
 }

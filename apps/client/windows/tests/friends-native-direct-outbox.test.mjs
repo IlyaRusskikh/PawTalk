@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import directOutbox from '../electron/friends-native-direct-outbox.cjs';
 import outgoingText from '../electron/dm-outgoing-text.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
@@ -9,7 +13,7 @@ import binding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { createNativeFriendsDirectOutbox } = directOutbox;
-const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = outgoingText;
+const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction } = outgoingText;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
 const { provisionDMSignalIdentity } = binding;
@@ -29,6 +33,12 @@ const friendSinceMs = baseTime - 100;
 const textTTL = 15_000;
 const address = { senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId,
   recipientDeviceId: peerDeviceId, envelopeId: messageId };
+const original = { senderProfileId: peerId, senderDeviceId: peerDeviceId, recipientProfileId: profileId,
+  recipientDeviceId: localDeviceId, envelopeId: id('7') };
+const recoverySource = { address: original, messageId, manifestDigest: id('a') };
+const recoveryMetadata = { name: 'fixture.bin', bytes: 4, kind: 'file', mediaType: 'application/octet-stream' };
+const relayRoute = Object.freeze({ origin: 'https://trusted.invalid', relayId: id('d'), generationId: id('e'), tlsFingerprint: id('f') });
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]);
 const bindingNamespace = 'dm-native-text-consent';
 const bindingKey = [profileId, peerId, messageId].join('.');
@@ -40,10 +50,12 @@ class Record {
   equals(other) { return this.bytes.equals(other.bytes); }
 }
 
-async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false } = {}) {
+async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false,
+  fileRecovery = false, native } = {}) {
   let saved = new Map();
   let pending;
-  const db = new DMTransactionalState({
+  const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-file-recovery-outbox-'));
+  const open = mode => new DMTransactionalState(native ? native.open(path.join(directory, 'messenger.db'), Buffer.alloc(32, 18), mode) : {
     begin() { pending = new Map(saved); },
     commit() { saved = pending; },
     rollback() { pending = undefined; },
@@ -57,7 +69,14 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     listConversationTimeline() { return []; },
     close() {},
   }, profileId);
-  t.after(() => db.close());
+  let db = open('initialize');
+  t.after(async () => {
+    await db.close();
+    if (directory) {
+      for (const name of await fs.readdir(directory)) await fs.unlink(path.join(directory, name));
+      await fs.rmdir(directory);
+    }
+  });
   const pairs = new FriendsPairStore({ storage: db, localProfileId: profileId });
   const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0, revision: 1,
     changedAtMs: friendSinceMs, friendSinceMs, requests: [{ requestId: id('5'), requestDigest: id('6'), senderProfileId: profileId,
@@ -95,14 +114,18 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       if (!session) throw new Error('Existing Signal session is missing');
       const decoded = JSON.parse(plaintext.toString());
       const target = multi ? remote.name().split('.').at(-1) : peerDeviceId;
-      if (multi) {
+      if (multi || fileRecovery) {
         assert.match(decoded.envelopeId, /^[0-9a-f]{64}$/);
         assert.notEqual(decoded.envelopeId, messageId);
       }
-      assert.deepEqual(decoded, {
-        version: 1, kind: 'text', ...address, recipientDeviceId: target, envelopeId: multi ? decoded.envelopeId : messageId,
-        messageId, text: 'обычный текст',
-      });
+      if (fileRecovery) {
+        assert.deepEqual(decoded, { version: 1, kind: 'friends-file-recovery', ...address, envelopeId: decoded.envelopeId,
+          originalEnvelopeId: original.envelopeId, messageId, manifestDigest: recoverySource.manifestDigest,
+          expiresAtMs: Math.min(baseTime + textTTL, expiresAtMs) });
+      } else {
+        assert.deepEqual(decoded, { version: 1, kind: 'text', ...address, recipientDeviceId: target,
+          envelopeId: multi ? decoded.envelopeId : messageId, messageId, text: 'обычный текст' });
+      }
       await sessions.saveSession(remote, new Record(Buffer.of(8)));
       if (state.expireDuringEncryption) state.time = baseTime + textTTL;
       return { type: () => packetType, serialize: () => createHash('sha256').update(plaintext).digest() };
@@ -113,7 +136,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     assert.equal(local, profileId);
     assert.equal(peer, peerId);
     const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: state.peerDeviceId,
-      pairRevision: state.revision, friendSinceMs };
+      pairRevision: state.revision, friendSinceMs, ...(fileRecovery && { route: relayRoute }) };
     return { context, ...(!localOnly && { mailbox }), expiresAtMs, pin: state.pin, routeBinding: state.routeBinding,
       requireCurrent: () => state.current && requireCurrent(), release,
       async withCurrent(work) {
@@ -152,10 +175,100 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     held = true;
     try { return await work(guardedSet); } finally { held = false; }
   });
-  return { stage, outbox, deps, input, store, db, snapshot, pairs, mailbox, state, controller, acquireRoute, release, read, readSession,
+  return { stage, outbox, deps, input, store, get db() { return db; }, snapshot, pairs, mailbox, state, controller, acquireRoute, release, read, readSession,
+    async reopen() { await db.close(); db = open('open'); },
     guarded, guardedSet,
     encryptions: () => api.signalEncrypt.mock.callCount() };
 }
+
+async function announceRecoveryFixture(f) {
+  const { messageId, manifestDigest } = recoverySource;
+  await f.db.transaction(async tx => {
+    await tx.reserveIncomingFile(original, { messageId, manifestDigest, record: Buffer.of(1) });
+    await tx.publishIncomingFileHistory(original, { messageId, manifestDigest, pending: true, expiresAtMs: baseTime - 1,
+      metadata: recoveryMetadata });
+  });
+}
+
+function recoveryInput(f) {
+  const { store, profileId, peerId, friendSinceMs, expectedPairRevision, signal, requireCurrent } = f.input;
+  return { store, profileId, peerId, friendSinceMs, expectedPairRevision, signal, requireCurrent, source: recoverySource };
+}
+
+async function stageExactRecovery(t, native) {
+  const f = await fixture(t, { fileRecovery: true, expiresAtMs: baseTime + 5000, native });
+  await announceRecoveryFixture(f);
+  assert.equal(createNativeFriendsDirectOutbox(f.deps).stageFileRecovery, undefined);
+  let supported = false;
+  const capability = t.mock.fn(scope => {
+    assert.deepEqual(scope, { localProfileId: profileId, localDeviceId, peerProfileId: peerId, peerDeviceId,
+      route: relayRoute, consentDigest: f.state.routeBinding.digest });
+    return supported;
+  });
+  const { stageFileRecovery, outbox } = createNativeFriendsDirectOutbox({ ...f.deps, supportsFileRecovery: capability });
+  const input = recoveryInput(f);
+  assert.deepEqual(await stageFileRecovery(input), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+  supported = true;
+  const expected = { status: 'recovering', expiresAtMs: baseTime + 5000 };
+  assert.deepEqual(await stageFileRecovery(input), expected);
+  await f.reopen();
+  f.state.time += 1;
+  assert.deepEqual(await stageFileRecovery(input), expected);
+  assert.deepEqual(await stageFileRecovery({ ...input, source: { ...recoverySource,
+    address: { ...original, recipientDeviceId: siblingId } } }), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 1);
+  assert.ok(f.acquireRoute.mock.calls.every(call => call.arguments[0].peerDeviceId === peerDeviceId && call.arguments[0].localOnly));
+  const list = () => listStagedOutgoingDMText({ storage: f.db, senderProfileId: profileId, senderDeviceId: localDeviceId, nowMs: f.state.time });
+  const { items } = await list();
+  assert.equal(items.length, 1);
+  const [staged] = items;
+  assert.equal(staged.messageId, messageId);
+  assert.equal(staged.expiresAtMs, expected.expiresAtMs);
+  assert.equal(staged.address.recipientDeviceId, peerDeviceId);
+  assert.equal((await f.db.transaction(tx => readOutgoingDMTextEvidenceFromTransaction(tx, staged.address))), null);
+  assert.equal((await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time }))), null);
+
+  const route = await outbox.resolveRoute(staged.address, input.signal, { storage: f.db, requireCurrent: input.requireCurrent });
+  assert.equal(await f.db.transaction(route.checkRouteBinding), true);
+  supported = false;
+  assert.equal(await f.db.transaction(route.checkRouteBinding), false);
+  supported = true;
+  const legacy = createNativeFriendsDirectOutbox(f.deps);
+  const disabled = await legacy.outbox.resolveRoute(staged.address, input.signal, { storage: f.db, requireCurrent: input.requireCurrent });
+  assert.equal(await f.db.transaction(disabled.checkRouteBinding), false);
+  await route.release();
+  await disabled.release();
+
+  if (native) await f.db.transaction(tx => tx.removeIncomingHistory({ profileId, peerId, messageId }));
+  else await f.db.transaction(tx => tx.publishIncomingFileHistory(original, { messageId,
+    manifestDigest: recoverySource.manifestDigest, metadata: recoveryMetadata }));
+  assert.deepEqual((await list()).items, []);
+  assert.ok(await f.db.transaction(tx => tx.getOutgoing(staged.address)), 'no previously staged ciphertext is replaced');
+}
+
+test('file recovery stages one exact Whisper envelope offline without adding message history', t => stageExactRecovery(t));
+test('native SQLCipher reopens the exact recovery packet and blocks handoff after deletion', { skip: !nativePath }, t =>
+  stageExactRecovery(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('a pre-key result or revoked commit rolls back both the recovery permit and ratchet', async t => {
+  for (const packetType of [2, 3]) {
+    const f = await fixture(t, { fileRecovery: true, packetType });
+    await announceRecoveryFixture(f);
+    const { stageFileRecovery } = createNativeFriendsDirectOutbox({ ...f.deps, supportsFileRecovery: () => true });
+    if (packetType === 2) {
+      f.state.dropBeforeCommit = true;
+      assert.deepEqual(await stageFileRecovery(recoveryInput(f)), { status: 'unavailable' });
+    } else {
+      await assert.rejects(stageFileRecovery(recoveryInput(f)), /established Signal session/);
+    }
+    assert.deepEqual(await f.readSession(), Buffer.of(7));
+    const pending = await f.db.transaction(tx => tx.readIncomingFileDownloadHistoryItem({ profileId, peerId, messageId, nowMs: baseTime }));
+    assert.equal(pending.attachmentDownload, 'expired');
+    assert.deepEqual((await listStagedOutgoingDMText({ storage: f.db, senderProfileId: profileId, senderDeviceId: localDeviceId,
+      nowMs: baseTime })).items, []);
+  }
+});
 
 test('native stage binds the selected roster device and exact consent before changing a ratchet', async t => {
   const f = await fixture(t);

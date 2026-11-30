@@ -211,7 +211,7 @@ async function sendThroughHistory({ sender, recipient, senderHistory, recipientH
   return { messageId: queued.messageId, text };
 }
 
-function historyAttachments(sender, recipient, route, observations) {
+function historyAttachments(sender, recipient, route, observations, recoverAfterExpiry) {
   const source = path.join(temporary, 'native-transfer.png');
   const destination = path.join(temporary, 'saved-transfer.png');
   const protectedRoot = path.join(temporary, 'protected-media');
@@ -227,10 +227,15 @@ function historyAttachments(sender, recipient, route, observations) {
   for (const party of [sender, recipient]) mkdirSync(directory(party.local.profileId), { recursive: true });
   const metadata = { name: path.basename(source), bytes: bytes.length, mediaType: 'image/png', kind: 'image' };
   return {
-    metadata,
+    metadata, recoverAfterExpiry,
     async requestOriginal(history, target) {
       writeFileSync(path.join(temporary, 'attachment-requested'), '1', { flag: 'wx' });
-      assert.deepEqual(await history.requestAttachmentDownload(target, requireCurrent), { status: 'queued' });
+      const result = await history.requestAttachmentDownload({ ...target, ...(recoverAfterExpiry && { recover: true }) }, requireCurrent);
+      if (recoverAfterExpiry) {
+        assert.equal(result.status, 'recovering');
+        assert.ok(result.expiresAtMs > Date.now());
+        assert.deepEqual(await history.requestAttachmentDownload({ ...target, recover: true }, requireCurrent), result);
+      } else assert.deepEqual(result, { status: 'queued' });
     },
     onFileRead() {
       const saved = readFileSync(destination);
@@ -265,16 +270,16 @@ function historyAttachments(sender, recipient, route, observations) {
     },
     transport(party) {
       const peer = party === sender ? recipient : sender;
-      return { fileTTL: 30_000, directory,
-        ...(party === recipient && { deferOriginals: true }),
-        supportsPeer({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, route: actual, consentDigest }) {
-          const snapshot = observations.get(party);
-          return !!snapshot && snapshot.digest === consentDigest && localProfileId === party.local.profileId &&
-            localDeviceId === party.local.deviceId && peerProfileId === peer.local.profileId && peerDeviceId === peer.local.deviceId &&
-            actual.origin === route.origin && actual.relayId === route.relayId && actual.generationId === route.generationId &&
-            actual.tlsFingerprint === route.tlsFingerprint;
-        },
-      };
+      function supportsPeer({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, route: actual, consentDigest }) {
+        const snapshot = observations.get(party);
+        return !!snapshot && snapshot.digest === consentDigest && localProfileId === party.local.profileId &&
+          localDeviceId === party.local.deviceId && peerProfileId === peer.local.profileId && peerDeviceId === peer.local.deviceId &&
+          actual.origin === route.origin && actual.relayId === route.relayId && actual.generationId === route.generationId &&
+          actual.tlsFingerprint === route.tlsFingerprint;
+      }
+      return { fileTTL: recoverAfterExpiry ? 12_000 : 30_000, directory,
+        ...(party === recipient && { deferOriginals: true, ...(recoverAfterExpiry && { supportsRecoveryPeer: supportsPeer }) }),
+        ...(recoverAfterExpiry && party === sender && { acceptRecoveryRequests: true }), supportsPeer };
     },
   };
 }
@@ -301,6 +306,7 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
   let delivered;
   let incoming;
   let requested = false;
+  let announced = false;
   try {
     while (delivered !== 'device-delivered' || !incoming) {
       const result = await senderHistory.deliveryStatuses(query);
@@ -314,7 +320,12 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
       if (incoming && !requested) {
         assert.notEqual(delivered, 'device-delivered');
         assert.deepEqual(incoming.attachment, attachment.metadata);
-        assert.equal(incoming.attachmentDownload, 'remote');
+        if (incoming.attachmentDownload === 'remote') announced = true;
+        if (attachment.recoverAfterExpiry && (incoming.attachmentDownload !== 'expired' || delivered !== 'expired')) {
+          await delay(100, undefined, { signal });
+          continue;
+        }
+        assert.equal(incoming.attachmentDownload, attachment.recoverAfterExpiry ? 'expired' : 'remote');
         assert.deepEqual(await recipientHistory.previewAttachment({ ...from, messageId }, requireCurrent), { status: 'none' });
         await attachment.requestOriginal(recipientHistory, { ...from, messageId });
         requested = true;
@@ -325,6 +336,7 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
     throw new Error(`Native attachment did not settle (delivery=${delivered}, incoming=${!!incoming})`, { cause: error });
   }
   assert.equal(incoming.direction, undefined);
+  assert.equal(announced, true);
   assert.equal(requested, true);
   assert.equal(incoming.attachmentDownload, undefined);
   const reread = await recipientHistory.conversation(from);
@@ -417,7 +429,7 @@ async function readInteractiveReceipts(authored) {
 }
 
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
-  selectionRevocation, historyDirect, historyRecovery, historyFiles, historyInteractive, clockAdvanceMs }) {
+  selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, clockAdvanceMs }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
   let allowRecipientConsent = false;
@@ -426,7 +438,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let revocationError = '';
   const observations = new Map();
   const authoredInteractive = new Map();
-  const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations) : undefined;
+  const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations, recoverAfterExpiry) : undefined;
   const createConsent = party => {
     const provider = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: revokeConsent || historyDirect });
@@ -461,7 +473,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         permission.route.generationId === route.generationId;
     } } : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive,
-      textTTL: historyRecovery ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
+      textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
       consent.onActiveSnapshot(input);
@@ -839,6 +851,7 @@ async function exercise(fixture, api, native) {
     const exchange = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS,
       bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent, historyDirect: fixture.historyDirect,
       selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
+      recoverAfterExpiry: fixture.recoverAfterExpiry,
       historyInteractive: fixture.historyInteractive, clockAdvanceMs: fixture.clockAdvanceMs });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {

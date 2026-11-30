@@ -495,6 +495,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
+      ...(typeof attachments?.supportsRecoveryPeer === 'function' && { supportsFileRecovery: attachments.supportsRecoveryPeer }),
       ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
       ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),
       ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) }),

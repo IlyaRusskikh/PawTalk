@@ -698,7 +698,8 @@ module.exports = Object.freeze({
       (requireCompleteTextRoster === undefined || (typeof requireCompleteTextRoster === 'boolean' && directTextTTL !== undefined)) &&
       (attachments === undefined || (directTextTTL !== undefined && Number.isSafeInteger(attachments?.fileTTL) &&
         attachments.fileTTL > 0 && typeof attachments.supportsPeer === 'function' &&
-        (attachments.acceptRecoveryRequests === undefined || typeof attachments.acceptRecoveryRequests === 'boolean'))) &&
+        (attachments.acceptRecoveryRequests === undefined || typeof attachments.acceptRecoveryRequests === 'boolean') &&
+        (attachments.supportsRecoveryPeer === undefined || typeof attachments.supportsRecoveryPeer === 'function'))) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
         Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16));
     if (firstContactRequests !== undefined &&
@@ -764,7 +765,8 @@ module.exports = Object.freeze({
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           interactive: nativeInteractive,
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
-            supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true }),
+            supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
+            ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),
             openReceiver: openFirstContactReceiver?.bind(firstContactRequests) }) }) }),

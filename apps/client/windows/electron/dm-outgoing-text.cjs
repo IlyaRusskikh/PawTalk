@@ -2,11 +2,13 @@
 
 const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMText } = require('./dm-message-delivery.cjs');
+const { encodeDMFileRecoveryRequest } = require('./dm-file-recovery-control.cjs');
 const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const namespace = 'dm-outgoing-text';
 const markerVersion = 1;
+const fileRecoveryMarkerVersion = 2;
 const digestOffset = 33;
 const expiryOffset = 65;
 const revisionOffset = 73;
@@ -41,18 +43,18 @@ async function currentRevision(tx, storage, { senderProfileId, recipientProfileI
 async function readMarker(tx, key) {
   const marker = await tx.getState(namespace, key);
   if (marker === null) return null;
-  if (!Buffer.isBuffer(marker) || marker.length !== markerBytes || marker[0] !== markerVersion) {
+  if (!Buffer.isBuffer(marker) || marker.length !== markerBytes || ![markerVersion, fileRecoveryMarkerVersion].includes(marker[0])) {
     throw new Error('Invalid outgoing DM text marker');
   }
   const expiresAtMs = Number(marker.readBigUInt64BE(expiryOffset));
   const revision = Number(marker.readBigUInt64BE(revisionOffset));
   if (!isPositiveInteger(expiresAtMs) || !isPositiveInteger(revision)) throw new Error('Invalid outgoing DM text marker');
-  return { marker, expiresAtMs, revision };
+  return { marker, expiresAtMs, revision, fileRecovery: marker[0] === fileRecoveryMarkerVersion };
 }
 
-function encodeMarker(messageId, digest, expiresAtMs, revision) {
+function encodeMarker(messageId, digest, expiresAtMs, revision, fileRecovery) {
   const record = Buffer.alloc(markerBytes);
-  record[0] = markerVersion;
+  record[0] = fileRecovery ? fileRecoveryMarkerVersion : markerVersion;
   record.write(messageId, 1, 32, 'hex');
   digest.copy(record, digestOffset);
   record.writeBigUInt64BE(BigInt(expiresAtMs), expiryOffset);
@@ -77,6 +79,11 @@ function invalidQueue() {
   return new Error('Invalid outgoing DM text queue');
 }
 
+async function currentFileRecovery(tx, address, messageId, nowMs) {
+  return await tx.isIncomingFileRecoveryCurrent?.({ profileId: address.senderProfileId, peerId: address.recipientProfileId,
+    messageId, requestEnvelopeId: address.envelopeId, sourceDeviceId: address.recipientDeviceId, nowMs }) === true;
+}
+
 async function readQueue(tx, owner) {
   const record = await tx.getState(queueNamespace, queueKey(owner));
   if (record === null) return [];
@@ -98,6 +105,7 @@ async function readQueue(tx, owner) {
 async function readPrepared(tx, storage, address, key, nowMs) {
   const staged = await readMarker(tx, key);
   if (!staged || staged.expiresAtMs <= nowMs || staged.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
+  if (staged.fileRecovery && !await currentFileRecovery(tx, address, staged.marker.toString('hex', 1, digestOffset), nowMs)) return null;
   const packet = await tx.getOutgoing(address);
   return packet ? { packet, staged } : null;
 }
@@ -141,6 +149,20 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, r
   const { address, key } = addressScope(input);
   const reply = replyTo === undefined ? undefined : readDMReplyReference(replyTo, messageId);
   const plaintext = encodeDMText(address, messageId, text, reply);
+  return stageOutgoingDMPacket({ storage, address, key, messageId, plaintext, expiresAtMs, requireCurrent, allowInitialPreKey, now,
+    history: { text, reply } });
+}
+
+async function stageOutgoingDMFileRecovery({ storage, address: input, recovery, requireCurrent, now = Date.now }) {
+  if (typeof requireCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid outgoing DM recovery authorization');
+  const { address, key } = addressScope(input);
+  const plaintext = encodeDMFileRecoveryRequest(address, recovery);
+  return stageOutgoingDMPacket({ storage, address, key, messageId: recovery.messageId, plaintext,
+    expiresAtMs: recovery.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, fileRecovery: true });
+}
+
+async function stageOutgoingDMPacket({ storage, address, key, messageId, plaintext, expiresAtMs, requireCurrent,
+  allowInitialPreKey, now, history, fileRecovery = false }) {
   const digest = createHash('sha256').update(plaintext).digest();
   let observedAt = 0;
   function authorizedTime() {
@@ -154,9 +176,11 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, r
 
   try {
     return await storage.transaction(async tx => {
-      const revision = await currentRevision(tx, storage, address, authorizedTime());
+      const nowMs = authorizedTime();
+      const revision = await currentRevision(tx, storage, address, nowMs);
       if (revision === null) return { status: 'unavailable' };
-      const expected = encodeMarker(messageId, digest, expiresAtMs, revision);
+      if (fileRecovery && !await currentFileRecovery(tx, address, messageId, nowMs)) return { status: 'unavailable' };
+      const expected = encodeMarker(messageId, digest, expiresAtMs, revision, fileRecovery);
       const previous = await readMarker(tx, key);
       const packet = await tx.getOutgoing(address);
       if (previous || packet) {
@@ -169,14 +193,16 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, r
         return { status: 'already-staged' };
       }
       if (typeof tx.encryptMessage !== 'function') return { status: 'unavailable' };
-      if (reply !== undefined && (typeof tx.hasOutgoingReplyTarget !== 'function' ||
-          !await tx.hasOutgoingReplyTarget(address, messageId, reply))) return { status: 'unavailable' };
+      if (history?.reply !== undefined && (typeof tx.hasOutgoingReplyTarget !== 'function' ||
+          !await tx.hasOutgoingReplyTarget(address, messageId, history.reply))) return { status: 'unavailable' };
       if (!await ensureQueued(tx, storage, address, authorizedTime())) return { status: 'unavailable' };
       const sentAtMs = authorizedTime();
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: !allowInitialPreKey });
       await tx.saveOutgoing(address, ciphertext);
       await tx.insertState(namespace, key, expected);
-      if (tx.saveOutgoingHistory) await tx.saveOutgoingHistory(address, { messageId, text, sentAtMs, expiresAtMs, replyTo: reply });
+      if (history && tx.saveOutgoingHistory) {
+        await tx.saveOutgoingHistory(address, { messageId, text: history.text, sentAtMs, expiresAtMs, replyTo: history.reply });
+      }
       authorizedTime();
       return { status: 'staged' };
     });
@@ -219,11 +245,11 @@ async function listStagedOutgoingDMText({ storage, senderProfileId, senderDevice
 async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
   const { address, key } = addressScope(input);
   const stored = await readMarker(tx, key);
-  const packet = stored && await tx.getOutgoing(address);
+  const packet = stored && !stored.fileRecovery && await tx.getOutgoing(address);
   if (!packet) return null;
   return { messageId: stored.marker.toString('hex', 1, digestOffset), expiresAtMs: stored.expiresAtMs,
     ciphertextDigest: createHash('sha256').update(packet.ciphertext).digest('hex'), acknowledged: isHexId(packet.receiptDigest) };
 }
 
-module.exports = { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
+module.exports = { stageOutgoingDMText, stageOutgoingDMFileRecovery, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
   readOutgoingDMTextEvidenceFromTransaction };

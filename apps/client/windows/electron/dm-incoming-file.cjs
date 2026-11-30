@@ -78,6 +78,13 @@ async function readPendingDMIncomingFileTransfer(tx, selection) {
     senderDeviceId: address.senderDeviceId, envelopeId: address.envelopeId, expiresAtMs: reference.expiresAtMs, packetDigest };
 }
 
+async function readExpiredDMIncomingFileRecoverySource(tx, selection, nowMs) {
+  if (typeof selection.deviceId !== 'string' || !id.test(selection.deviceId) || !Number.isSafeInteger(nowMs) || nowMs <= 0) return null;
+  const record = await readStoredDMIncomingFileRecord(tx, selection);
+  if (!record || record.complete || record.address.recipientDeviceId !== selection.deviceId || record.reference.expiresAtMs > nowMs) return null;
+  return { address: record.address, messageId: selection.messageId, manifestDigest: manifestDigest(record.manifest) };
+}
+
 // Instantiated by trusted main for the exact addressed packet and TLS route.
 // Session decrypt and candidate storage share a transaction. Transport and
 // file publication run after commit, outside the shared ratchet writer.
@@ -250,4 +257,4 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
   });
 }
 
-module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile, readPendingDMIncomingFileTransfer };
+module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile, readPendingDMIncomingFileTransfer, readExpiredDMIncomingFileRecoverySource };

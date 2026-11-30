@@ -96,7 +96,8 @@ async function click(label) {
 }
 async function request(queue, index, args) {
   const pending = await until(() => queue[index], 'Missing request at ' + index);
-  check(JSON.stringify(pending.args) === JSON.stringify(args), 'Unexpected request arguments at ' + index);
+  check(JSON.stringify(pending.args) === JSON.stringify(args), 'Unexpected request arguments at ' + index +
+    ': got ' + JSON.stringify(pending.args) + ', expected ' + JSON.stringify(args));
   return pending;
 }
 async function openPeers(index, peers, cursor = null) {
@@ -2481,7 +2482,10 @@ async function run() {
   const remoteImage = { ...fileItem, attachmentDownload:'remote' };
   const expiredDownload = { ...genericImage, attachmentDownload:'expired' };
   const timedFile = { ...genericImage, messageId:'6'.repeat(64), attachmentDownload:'remote' };
-  const olderFiles = Array.from({ length:18 }, (_, index) => ({ ...expiredDownload, messageId:(300 + index).toString(16).padStart(64, '0') }));
+  const olderFiles = Array.from({ length:18 }, (_, index) => ({ ...expiredDownload, messageId:(300 + index).toString(16).padStart(64, '0'),
+    ...(index === 1 || index === 2 ? { attachmentRecoveryAvailable:true, attachmentExpiresAtMs:Date.now() - 1000 } : {}) }));
+  const recoverable = olderFiles[1];
+  const expiringRecovery = olderFiles[2];
   const remoteRows = [remoteImage, expiredDownload, timedFile, ...olderFiles];
   const firstAttachmentIds = remoteRows.slice(0, 20).map(row => row.messageId);
   const remainingAttachmentIds = remoteRows.slice(20).map(row => row.messageId);
@@ -2489,6 +2493,8 @@ async function run() {
   const attachmentCursor = 'download-update-cursor';
   const downloadButton = row => [...(attachmentRow(row)?.querySelectorAll('.friends-attachment-actions button') ?? [])]
     .find(control => control.textContent === 'Загрузить файл');
+  const recoveryButton = row => [...(attachmentRow(row)?.querySelectorAll('.friends-attachment-actions button') ?? [])]
+    .find(control => control.textContent === 'Запросить копию');
   const saveButtonFor = row => [...(attachmentRow(row)?.querySelectorAll('.friends-attachment-actions button') ?? [])]
     .find(control => control.textContent === 'Сохранить файл');
   const downloadStatus = row => attachmentRow(row)?.querySelector('.friends-attachment [role=status]')?.textContent;
@@ -2501,11 +2507,15 @@ async function run() {
     deliveryToken:attachmentToken, updateCursor:attachmentCursor });
   const firstAvailability = await request(attachmentReads, 0, [peerId, attachmentToken, attachmentCursor, firstAttachmentIds]);
   check(downloadButton(remoteImage) && noLocalActions(remoteImage) && noLocalActions(expiredDownload) && !downloadButton(expiredDownload) &&
+    !recoveryButton(expiredDownload) && !recoveryButton(remoteImage) && recoveryButton(recoverable) && noLocalActions(recoverable) &&
     downloadStatus(expiredDownload) === 'Срок загрузки файла истёк.' && previewRequests.length === beforeLocalPreview,
     'A deferred or expired attachment exposed locally available actions');
   firstAvailability.resolve({ status:'ready', items:[], hasMore:false, updateCursor:attachmentCursor });
+  const lastAttachment = olderFiles.at(-1);
   (await request(attachmentReads, 1, [peerId, attachmentToken, attachmentCursor, remainingAttachmentIds]))
-    .resolve({ status:'ready', items:[], hasMore:false, updateCursor:attachmentCursor });
+    .resolve({ status:'ready', items:[], changedItems:[{ ...lastAttachment, attachmentDownload:'remote',
+      attachmentExpiresAtMs:Date.now() + 20_000 }], hasMore:false, updateCursor:attachmentCursor });
+  await until(() => downloadButton(lastAttachment), 'The last initial readback did not commit before the download action');
   downloadButton(remoteImage).focus();
   downloadButton(remoteImage).click();
   const queuedDownload = await request(downloadRequests, 0, [{ peerId, messageId:remoteImage.messageId }]);
@@ -2516,13 +2526,28 @@ async function run() {
   check(noLocalActions(remoteImage) && !downloadButton(remoteImage) && document.activeElement === attachmentRow(remoteImage),
     'Queue acknowledgement exposed bytes, left a repeated action, or lost the row focus');
 
+  recoveryButton(recoverable).focus();
+  recoveryButton(recoverable).click();
+  const queuedRecovery = await request(downloadRequests, 1, [{ peerId, messageId:recoverable.messageId, recover:true }]);
+  recoveryButton(recoverable).click();
+  check(downloadRequests.length === 2, 'Repeated recovery action duplicated the protected request');
+  queuedRecovery.resolve({ status:'recovering', expiresAtMs:Date.now() + 20_000 });
+  await until(() => downloadStatus(recoverable) === 'Запрос копии в очереди.', 'Recovery acknowledgement did not show a pending request');
+  check(noLocalActions(recoverable) && !downloadButton(recoverable) && !recoveryButton(recoverable) &&
+    document.activeElement === attachmentRow(recoverable), 'A recovery request exposed bytes, kept its button or lost focus');
+
+  recoveryButton(expiringRecovery).click();
+  (await request(downloadRequests, 2, [{ peerId, messageId:expiringRecovery.messageId, recover:true }]))
+    .resolve({ status:'recovering', expiresAtMs:Date.now() + 500 });
+  await until(() => downloadStatus(expiringRecovery) === 'Запрос копии в очереди.', 'Second recovery never reached a pending state');
   publishDirectoryChange();
   const completedCursor = 'download-complete-cursor';
   const deadline = Date.now() + 180;
   const alternate = { ...olderFiles[0], attachmentDownload:'queued', attachmentRequestExpiresAtMs:deadline,
     attachmentExpiresAtMs:deadline + 20_000 };
+  const recoveredCopy = { ...genericImage, messageId:recoverable.messageId };
   (await request(attachmentReads, 2, [peerId, attachmentToken, attachmentCursor, firstAttachmentIds])).resolve({
-    status:'ready', items:[], changedItems:[fileItem, { ...timedFile, attachmentExpiresAtMs:deadline }, alternate],
+    status:'ready', items:[], changedItems:[fileItem, { ...timedFile, attachmentExpiresAtMs:deadline }, alternate, recoveredCopy],
     hasMore:false, updateCursor:completedCursor,
   });
   (await request(attachmentReads, 3, [peerId, attachmentToken, completedCursor, remainingAttachmentIds]))
@@ -2531,10 +2556,14 @@ async function run() {
     .resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
   await until(() => previewToggleFor(remoteImage) && saveButtonFor(remoteImage) && thumbnailImages()[0]?.naturalWidth === 1,
     'A locally completed download failed to restore verified image actions');
+  check(saveButtonFor(recoverable) && !recoveryButton(recoverable), 'A recovered copy did not become locally available from history');
   await until(() => downloadStatus(timedFile) === 'Срок загрузки файла истёк.', 'The pending attachment did not expire locally');
   check(downloadButton(alternate) && noLocalActions(alternate), 'A live alternate copy did not allow a new download selection');
   check(!downloadButton(timedFile) && noLocalActions(timedFile) && attachmentReads.length === 4,
     'The expiry timer exposed attachment bytes or started a new IPC request');
+  await until(() => recoveryButton(expiringRecovery), 'An expired recovery request did not return to the explicit copy action');
+  check(noLocalActions(expiringRecovery) && downloadRequests.length === 3 && attachmentReads.length === 4,
+    'Recovery expiry exposed attachment bytes or started another IPC request');
   const downloadedSave = attachmentSaves.length;
   saveButtonFor(remoteImage).click();
   (await request(attachmentSaves, downloadedSave, [{ peerId, messageId:remoteImage.messageId }])).resolve({ status:'cancelled' });

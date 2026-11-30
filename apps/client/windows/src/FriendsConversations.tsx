@@ -92,7 +92,8 @@ type Removal = {
   status: 'confirm' | 'removing' | 'refreshing' | 'error';
 };
 type ReplyDraft = { peerId: string; draftToken: string; target: FriendsReplyTarget };
-type AttachmentFeedback = { peerId: string; messageId: string; status: 'saving' | 'saved' | 'failed' | 'requesting' | 'request-failed' };
+type AttachmentFeedback = { peerId: string; messageId: string; deliveryToken?: string; status: 'saving' | 'saved' | 'failed' | 'requesting' | 'request-failed' |
+  'requesting-copy' | 'request-copy-failed' };
 type AttachmentPreview = FriendsReplyTarget & { peerId: string } &
   ({ status: 'loading' | 'failed' } | { status: 'ready'; src: string; epoch: number });
 const previewImageLimit = 16 * 1024 * 1024;
@@ -118,8 +119,13 @@ function canPreviewAttachment(item: HistoryItem | undefined) {
 function attachmentAvailability(item: HistoryItem | undefined, time: number) {
   const status = item?.attachmentDownload;
   const deadline = item?.attachmentExpiresAtMs;
-  if (status && deadline !== undefined && Number.isSafeInteger(deadline) && deadline > 0 && time >= deadline) return 'expired';
+  const expired = deadline !== undefined && Number.isSafeInteger(deadline) && deadline > 0 && time >= deadline;
   const requestDeadline = item?.attachmentRequestExpiresAtMs;
+  if (status === 'recovering') {
+    if (requestDeadline === undefined || time < requestDeadline) return 'recovering';
+    return expired || deadline === undefined ? 'expired' : 'remote';
+  }
+  if (status && expired) return 'expired';
   if (status === 'queued' && requestDeadline !== undefined && time >= requestDeadline) return 'remote';
   return status;
 }
@@ -709,6 +715,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               if (item.attachment && changed.attachment) return {
                 ...item, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
                 attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
+                attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable,
               };
               return { ...item, interactive: changed.interactive };
             }) : previous.items;
@@ -1181,26 +1188,38 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
-  function requestCurrentAttachmentDownload(messageId: string, trigger: HTMLButtonElement) {
+  function requestCurrentAttachmentDownload(messageId: string, trigger: HTMLButtonElement, recover: boolean) {
     const key = historyKey({ messageId });
     const item = timelineItems?.get(key);
+    const selectedAt = Math.max(attachmentTime, Date.now());
+    const availability = attachmentAvailability(item, selectedAt);
     if (!downloadAttachment || view?.kind !== 'conversation' || view.status !== 'ready' || !item?.attachment ||
-        attachmentAvailability(item, Math.max(attachmentTime, Date.now())) !== 'remote' ||
+        (recover ? availability !== 'expired' || item.attachmentRecoveryAvailable !== true || !view.deliveryToken : availability !== 'remote') ||
         pending.current || writeInFlight.current || searchInFlight.current ||
         document.hidden || !document.hasFocus()) return;
-    const { peerId } = view;
-    setAttachmentFeedback({ peerId, messageId, status: 'requesting' });
-    void runHistoryOperation(() => downloadAttachment({ peerId, messageId }), ({ status }) => {
-      if (status !== 'queued' && status !== 'expired') {
-        setAttachmentFeedback({ peerId, messageId, status: 'request-failed' });
+    const { peerId, deliveryToken } = view;
+    setAttachmentFeedback({ peerId, messageId, deliveryToken, status: recover ? 'requesting-copy' : 'requesting' });
+    void runHistoryOperation(() => downloadAttachment({ peerId, messageId, ...(recover && { recover: true }) }), result => {
+      const latest = liveView.current;
+      if (latest?.kind !== 'conversation' || latest.peerId !== peerId || latest.deliveryToken !== deliveryToken) return;
+      let update: Pick<HistoryItem, 'attachmentDownload' | 'attachmentRequestExpiresAtMs'> | undefined;
+      if (recover) {
+        if (result.status === 'recovering' && Number.isSafeInteger(result.expiresAtMs) && result.expiresAtMs > selectedAt) {
+          update = { attachmentDownload: 'recovering', attachmentRequestExpiresAtMs: result.expiresAtMs };
+        }
+      } else if (result.status === 'queued' || result.status === 'expired') {
+        update = { attachmentDownload: result.status, attachmentRequestExpiresAtMs: undefined };
+      }
+      if (!update) {
+        setAttachmentFeedback({ peerId, messageId, deliveryToken, status: recover ? 'request-copy-failed' : 'request-failed' });
         return;
       }
       setAttachmentFeedback(null);
       if (document.activeElement === trigger) trigger.closest('li')?.focus({ preventScroll: true });
-      setView(current => current?.kind === 'conversation' && current.peerId === peerId ? {
+      setView(current => current?.kind === 'conversation' && current.peerId === peerId && current.deliveryToken === deliveryToken ? {
         ...current,
-        items: current.items.map(row => historyKey(row) === key && row.attachmentDownload === 'remote'
-          ? { ...row, attachmentDownload: status, attachmentRequestExpiresAtMs: undefined } : row),
+        items: current.items.map(row => historyKey(row) === key && attachmentAvailability(row, selectedAt) === availability
+          ? { ...row, ...update } : row),
       } : current);
     });
   }
@@ -1570,9 +1589,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const canPreview = previewAttachment && view.status === 'ready' && canPreviewAttachment(item);
               const canDownload = item.direction !== 'outgoing' && item.attachment && downloadStatus === 'remote' &&
                 view.kind === 'conversation' && view.status === 'ready' && downloadAttachment;
+              const canRecoverAttachment = item.direction !== 'outgoing' && item.attachment && downloadStatus === 'expired' &&
+                item.attachmentRecoveryAvailable === true && view.kind === 'conversation' && view.status === 'ready' && view.deliveryToken && downloadAttachment;
               const rowHasActions = item.direction === 'outgoing' ?
                 canPreview || (view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item))) :
-                canDownload || canSaveAttachment || canPreview || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
+                canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
               const contextHandlers = {
                 tabIndex: copyText && item.text && view.status === 'ready' && !rowHasActions ? 0 : -1,
                 onContextMenu(event: MouseEvent<HTMLLIElement>) {
@@ -1599,7 +1620,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 <Icon name="reply" size={16}/>
               </button>;
               const fileStatus = item.direction !== 'outgoing' && attachmentFeedback?.peerId === view.peerId &&
-                attachmentFeedback.messageId === item.messageId ? attachmentFeedback.status : undefined;
+                attachmentFeedback.messageId === item.messageId && (attachmentFeedback.deliveryToken === undefined ||
+                  (view.kind === 'conversation' && attachmentFeedback.deliveryToken === view.deliveryToken)) ? attachmentFeedback.status : undefined;
               const preview = attachmentPreview?.peerId === view.peerId && historyKey(attachmentPreview) === key
                 ? attachmentPreview : null;
               const previewExpanded = preview !== null && preview.status !== 'failed';
@@ -1610,9 +1632,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 <div className="member-message-text"><bdi>{item.attachment.name}</bdi>{' · '}
                   <small>{Math.ceil(item.attachment.bytes / 1024)} {t('КБ')}</small></div>
                 {thumbnail && <FriendsAttachmentThumbnail thumbnail={thumbnail} bindImage={bindThumbnail}/>}
-                {(canDownload || canSaveAttachment || canPreview) && <div className="friends-attachment-actions">
+                {(canDownload || canRecoverAttachment || canSaveAttachment || canPreview) && <div className="friends-attachment-actions">
                   {canDownload && <Button type="button" aria-disabled={writingConversation || searching || undefined}
-                    onClick={event => requestCurrentAttachmentDownload(item.messageId, event.currentTarget)}>{t('Загрузить файл')}</Button>}
+                    onClick={event => requestCurrentAttachmentDownload(item.messageId, event.currentTarget, false)}>{t('Загрузить файл')}</Button>}
+                  {canRecoverAttachment && <Button type="button" aria-disabled={writingConversation || searching || undefined}
+                    onClick={event => requestCurrentAttachmentDownload(item.messageId, event.currentTarget, true)}>{t('Запросить копию')}</Button>}
                   {canSaveAttachment && <Button type="button" aria-disabled={writingConversation || searching || undefined}
                     onClick={() => saveCurrentAttachment(item.messageId)}>{t('Сохранить файл')}</Button>}
                   {canPreview && <Button type="button" aria-expanded={previewExpanded} aria-controls={previewExpanded ? previewId : undefined}
@@ -1622,11 +1646,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   </Button>}
                 </div>}
                 {downloadStatus === 'queued' && <p role="status">{t('Файл в очереди на загрузку.')}</p>}
-                {downloadStatus === 'expired' && <p role="status">{t('Срок загрузки файла истёк.')}</p>}
+                {downloadStatus === 'recovering' && <p role="status">{t('Запрос копии в очереди.')}</p>}
+                {downloadStatus === 'expired' && <p role="status">{t(fileStatus === 'requesting-copy'
+                  ? 'Ставим запрос копии в очередь…' : 'Срок загрузки файла истёк.')}</p>}
                 {downloadStatus === 'remote' && fileStatus === 'requesting' &&
                   <p role="status">{t('Ставим файл в очередь на загрузку…')}</p>}
                 {downloadStatus === 'remote' && fileStatus === 'request-failed' &&
                   <p role="alert" className="text-error">{t('Не удалось поставить файл в очередь на загрузку.')}</p>}
+                {downloadStatus === 'expired' && fileStatus === 'request-copy-failed' &&
+                  <p role="alert" className="text-error">{t('Не удалось запросить копию файла.')}</p>}
                 {preview?.status === 'loading' && <p id={previewId} role="status">{t('Загрузка изображения…')}</p>}
                 {preview?.status === 'ready' && <img id={previewId} ref={bindPreviewImage} className="friends-attachment-preview" src={preview.src}
                   alt={item.attachment.name} draggable={false} onError={() => {

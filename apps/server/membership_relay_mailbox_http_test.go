@@ -70,7 +70,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	revokeConsent := revocationMode != ""
 	historyDirect := nativeHistoryMode != ""
 	historyRecovery := nativeHistoryMode == "recover"
-	historyFiles := nativeHistoryMode == "attachments"
+	recoverAfterExpiry := nativeHistoryMode == "attachments-recovery"
+	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
 	historyInteractive := nativeHistoryMode == "interactive"
 	fanoutInteractive := nativeHistoryMode == "fanout-interactive"
 	fanoutRecoverReceipt := nativeHistoryMode == "fanout-recover-receipt"
@@ -314,6 +315,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Fatal("native Windows attachment lease fixture is unavailable")
 		}
 		mailbox.attachments = newNativeRelayAttachmentMailbox(t, gate)
+		if recoverAfterExpiry {
+			// Keep the one-object quota. Exercise the production attachment
+			// sweep before the renewed upload rather than increasing fixture limits.
+			defer startStandaloneRelayMaintenance(ctx, relayDeviceMailbox{attachments: mailbox.attachments}, time.Second)()
+		}
 	}
 	if historyFanout {
 		mailbox.directConsent.limits.maxLease = 2 * time.Minute
@@ -340,7 +346,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
 			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
-			historyFiles: historyFiles, historyInteractive: historyInteractive, directory: directory}
+			historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive, directory: directory}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -392,6 +398,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"historyDirect":       historyDirect,
 			"historyRecovery":     historyRecovery,
 			"historyFiles":        historyFiles,
+			"recoverAfterExpiry":  recoverAfterExpiry,
 			"historyInteractive":  historyInteractive,
 			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})

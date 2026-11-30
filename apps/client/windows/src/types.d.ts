@@ -29,13 +29,15 @@ type FriendsAttachmentPreviewResult = {
 } | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };
-type FriendsAttachmentDownloadResult = { status: 'queued' | 'expired' | 'none' | 'locked' | 'unavailable' };
+type FriendsAttachmentDownloadResult = { status: 'queued' | 'expired' | 'none' | 'locked' | 'unavailable' } |
+  { status: 'recovering'; expiresAtMs: number };
 type FriendsHistoryContent = {
   text: string;
   attachment?: FriendsAttachment;
-  attachmentDownload?: 'remote' | 'queued' | 'expired';
+  attachmentDownload?: 'remote' | 'queued' | 'expired' | 'recovering';
   attachmentExpiresAtMs?: number;
   attachmentRequestExpiresAtMs?: number;
+  attachmentRecoveryAvailable?: boolean;
   interactive?: import('./FriendsInteractiveCard').FriendsInteractiveSnapshot;
 };
 type FriendsOutgoingMessage = {
@@ -155,7 +157,7 @@ interface Window {
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
     previewFriendsAttachment?(input: { peerId: string; messageId: string; direction?: 'outgoing'; thumbnail?: true }): Promise<FriendsAttachmentPreviewResult>;
-    requestFriendsAttachmentDownload?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentDownloadResult>;
+    requestFriendsAttachmentDownload?(input: { peerId: string; messageId: string; recover?: true }): Promise<FriendsAttachmentDownloadResult>;
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     actOnFriendsInteractiveMessage?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing';
       action: import('./FriendsInteractiveCard').FriendsInteractiveAction }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;

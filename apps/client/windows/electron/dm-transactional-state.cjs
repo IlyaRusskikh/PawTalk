@@ -71,7 +71,8 @@ function logicalMessageKey(address, messageId) {
 }
 
 function incomingFileDownloadKeys(logical) {
-  return { awaiting: 'file-pending.' + logical, expiry: 'file-pending-expiry.' + logical, request: 'file-download.' + logical };
+  return { awaiting: 'file-pending.' + logical, expiry: 'file-pending-expiry.' + logical, request: 'file-download.' + logical,
+    recovery: 'file-recovery.' + logical };
 }
 
 function validHistoryTime(value) {
@@ -566,6 +567,33 @@ function openTransaction(connection, profileId) {
     return { manifestDigest: record.toString('hex', 0, 32), pairRevision, friendSinceMs, expiresAtMs };
   }
 
+  async function readIncomingFileRecovery(key) {
+    // The original and requesting physical envelopes remain distinct. Store
+    // both device IDs so a new device cannot inherit the old device's grant.
+    const record = await read(key, 184, 184);
+    if (record === null) return null;
+    const pairRevision = sequenceNumber(record.readBigUInt64BE(32));
+    const friendSinceMs = sequenceNumber(record.readBigUInt64BE(40));
+    const expiresAtMs = sequenceNumber(record.readBigUInt64BE(48));
+    if (!validDownloadPair({ pairRevision, friendSinceMs }) || !validHistoryTime(expiresAtMs)) {
+      throw new Error('Invalid DM file recovery request');
+    }
+    return { manifestDigest: record.toString('hex', 0, 32), pairRevision, friendSinceMs, expiresAtMs,
+      sourceDeviceId: record.toString('hex', 56, 88), recipientDeviceId: record.toString('hex', 88, 120),
+      originalEnvelopeId: record.toString('hex', 120, 152), requestEnvelopeId: record.toString('hex', 152, 184) };
+  }
+
+  async function readIncomingFileAddress(owner, peerId, logical) {
+    const stored = await read('file-source.' + logical, 324, 324);
+    if (!stored) throw new Error('Missing DM attachment locator');
+    const [senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId] = stored.toString('ascii').split('.');
+    const address = { senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId };
+    if (senderProfileId !== peerId || recipientProfileId !== owner || !stored.equals(Buffer.from(addressKey(address), 'ascii'))) {
+      throw new Error('Invalid DM attachment locator');
+    }
+    return address;
+  }
+
   async function projectIncomingFileDownload(history, item, nowMs, downloadPair) {
     if (!item.attachment) return;
     const keys = incomingFileDownloadKeys(history.legacy + item.messageId);
@@ -573,11 +601,15 @@ function openTransaction(connection, profileId) {
     if (!pending) return;
     const { expiresAtMs } = pending;
     const request = expiresAtMs > nowMs ? await readIncomingFileRequest(keys.request) : null;
+    const recovery = downloadPair && await readIncomingFileRecovery(keys.recovery);
+    const recovering = recovery?.expiresAtMs > nowMs && recovery.pairRevision === downloadPair.pairRevision &&
+      recovery.friendSinceMs === downloadPair.friendSinceMs;
     const queued = request?.expiresAtMs > nowMs && request.expiresAtMs <= expiresAtMs && (!downloadPair ||
       (request.pairRevision === downloadPair.pairRevision && request.friendSinceMs === downloadPair.friendSinceMs));
     if (expiresAtMs > 0) item.attachmentExpiresAtMs = expiresAtMs;
-    if (queued) item.attachmentRequestExpiresAtMs = request.expiresAtMs;
-    item.attachmentDownload = expiresAtMs > 0 && expiresAtMs <= nowMs ? 'expired' : queued ? 'queued' : 'remote';
+    if (recovering) item.attachmentRequestExpiresAtMs = recovery.expiresAtMs;
+    else if (queued) item.attachmentRequestExpiresAtMs = request.expiresAtMs;
+    item.attachmentDownload = recovering ? 'recovering' : expiresAtMs > 0 && expiresAtMs <= nowMs ? 'expired' : queued ? 'queued' : 'remote';
   }
 
   async function clearIncomingFileDownload(keys) {
@@ -585,6 +617,7 @@ function openTransaction(connection, profileId) {
     await connection.remove(keys.awaiting);
     await connection.remove(keys.expiry);
     await connection.remove(keys.request);
+    await connection.remove(keys.recovery);
   }
 
   function requireMediaProfile(owner) {
@@ -912,7 +945,61 @@ function openTransaction(connection, profileId) {
         return 'queued';
       });
     },
-    isIncomingFileDownloadRequested({ address, messageId, manifestDigest, pairRevision, friendSinceMs, nowMs }) {
+    reserveIncomingFileRecovery({ profileId: owner, peerId, messageId, sourceDeviceId, originalEnvelopeId,
+      manifestDigest, pairRevision, friendSinceMs, nowMs, expiresAtMs, requestEnvelopeId }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = history.legacy + identifier(messageId);
+      const keys = incomingFileDownloadKeys(logical);
+      const digest = identifier(manifestDigest);
+      identifier(sourceDeviceId);
+      identifier(originalEnvelopeId);
+      identifier(requestEnvelopeId);
+      if (!validDownloadPair({ pairRevision, friendSinceMs }) || !validHistoryTime(nowMs) || !validHistoryTime(expiresAtMs) ||
+          expiresAtMs <= nowMs || friendSinceMs > nowMs || originalEnvelopeId === requestEnvelopeId) {
+        throw new Error('Invalid DM file recovery reservation');
+      }
+      return run(async () => {
+        if (await read(history.deleted + messageId, 32, 32) !== null) return { status: 'none' };
+        const pending = await readIncomingFileDownload(keys);
+        if (!pending || pending.expiresAtMs === 0) return { status: 'none' };
+        const content = await read(logical, maxTextBytes);
+        const storedDigest = await read('file.' + logical, 32, 32);
+        if (!content || !historyBody(content).attachment || !storedDigest) throw new Error('Invalid pending DM file');
+        const address = await readIncomingFileAddress(owner, peerId, logical);
+        if (address.senderDeviceId !== sourceDeviceId || address.envelopeId !== originalEnvelopeId ||
+            storedDigest.toString('hex') !== digest || !await hasIncomingFile(addressKey(address))) return { status: 'none' };
+        const active = await readIncomingFileRecovery(keys.recovery);
+        if (active?.expiresAtMs > nowMs && active.pairRevision === pairRevision && active.friendSinceMs === friendSinceMs) {
+          const sameSource = active.sourceDeviceId === sourceDeviceId && active.recipientDeviceId === address.recipientDeviceId &&
+            active.originalEnvelopeId === originalEnvelopeId && active.manifestDigest === digest;
+          return sameSource ? { status: 'recovering', expiresAtMs: active.expiresAtMs } : { status: 'none' };
+        }
+        if (pending.expiresAtMs > nowMs) return { status: 'none' };
+        const header = Buffer.alloc(24);
+        header.writeBigUInt64BE(BigInt(pairRevision), 0);
+        header.writeBigUInt64BE(BigInt(friendSinceMs), 8);
+        header.writeBigUInt64BE(BigInt(expiresAtMs), 16);
+        const record = Buffer.concat([storedDigest, header,
+          Buffer.from(sourceDeviceId + address.recipientDeviceId + originalEnvelopeId + requestEnvelopeId, 'hex')]);
+        await connection.put(keys.recovery, record, false);
+        return { status: 'reserved', expiresAtMs };
+      });
+    },
+    isIncomingFileRecoveryCurrent({ profileId: owner, peerId, messageId, requestEnvelopeId, sourceDeviceId, nowMs }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = history.legacy + identifier(messageId);
+      const keys = incomingFileDownloadKeys(logical);
+      identifier(requestEnvelopeId);
+      identifier(sourceDeviceId);
+      if (!validHistoryTime(nowMs)) throw new Error('Invalid DM file recovery time');
+      return run(async () => {
+        if (await read(history.deleted + messageId, 32, 32) !== null || !await readIncomingFileDownload(keys)) return false;
+        const recovery = await readIncomingFileRecovery(keys.recovery);
+        return recovery?.expiresAtMs > nowMs && recovery.requestEnvelopeId === requestEnvelopeId &&
+          recovery.sourceDeviceId === sourceDeviceId && (await read('file.' + logical, 32, 32))?.toString('hex') === recovery.manifestDigest;
+      });
+    },
+    isIncomingFileDownloadRequested({ address, messageId, manifestDigest, pairRevision, friendSinceMs, nowMs, expiresAtMs }) {
       const history = unreadKeys(address.recipientProfileId, address.senderProfileId);
       const logical = logicalMessageKey(address, messageId);
       const keys = incomingFileDownloadKeys(logical);
@@ -924,10 +1011,18 @@ function openTransaction(connection, profileId) {
       return run(async () => {
         if (await read(history.deleted + messageId, 32, 32) !== null) return false;
         const pending = await readIncomingFileDownload(keys);
-        if (!pending || pending.expiresAtMs <= nowMs) return false;
-        const saved = await readIncomingFileRequest(keys.request);
-        if (!saved || saved.expiresAtMs <= nowMs || saved.expiresAtMs > pending.expiresAtMs || saved.manifestDigest !== digest ||
-            saved.pairRevision !== pairRevision || saved.friendSinceMs !== friendSinceMs) return false;
+        if (!pending) return false;
+        const saved = pending.expiresAtMs > nowMs && await readIncomingFileRequest(keys.request);
+        const chosen = saved?.expiresAtMs > nowMs && saved.expiresAtMs <= pending.expiresAtMs && saved.manifestDigest === digest &&
+          saved.pairRevision === pairRevision && saved.friendSinceMs === friendSinceMs;
+        if (!chosen) {
+          const recovery = await readIncomingFileRecovery(keys.recovery);
+          if (!(recovery?.expiresAtMs > nowMs) || recovery.manifestDigest !== digest || recovery.pairRevision !== pairRevision ||
+              recovery.friendSinceMs !== friendSinceMs || recovery.sourceDeviceId !== address.senderDeviceId ||
+              recovery.recipientDeviceId !== address.recipientDeviceId || recovery.originalEnvelopeId === address.envelopeId ||
+              recovery.requestEnvelopeId === address.envelopeId ||
+              !validHistoryTime(expiresAtMs) || expiresAtMs <= nowMs) return false;
+        }
         return (await read('file.' + logical, 32, 32))?.toString('hex') === digest && await hasIncomingFile(physical);
       });
     },
@@ -957,13 +1052,7 @@ function openTransaction(connection, profileId) {
         if (content === null || await read(history.deleted + messageId, 32, 32) !== null) return null;
         const { attachment } = historyBody(content);
         if (!attachment) return null;
-        const stored = await read('file-source.' + logical, 324, 324);
-        if (!stored) throw new Error('Missing DM attachment locator');
-        const [senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId] = stored.toString('ascii').split('.');
-        const address = { senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId };
-        if (senderProfileId !== peerId || recipientProfileId !== owner || !stored.equals(Buffer.from(addressKey(address), 'ascii'))) {
-          throw new Error('Invalid DM attachment locator');
-        }
+        const address = await readIncomingFileAddress(owner, peerId, logical);
         const manifestDigest = await read('file.' + logical, 32, 32);
         if (!manifestDigest) throw new Error('Missing DM attachment digest');
         return { address, metadata: attachment, manifestDigest: manifestDigest.toString('hex') };

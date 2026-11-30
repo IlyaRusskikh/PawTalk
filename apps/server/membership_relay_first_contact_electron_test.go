@@ -43,6 +43,7 @@ type relayFirstContactLostReply struct {
 	historyDirect        bool
 	historyRecovery      bool
 	historyFiles         bool
+	recoverAfterExpiry   bool
 	historyInteractive   bool
 	directory            string
 	mu                   sync.Mutex
@@ -125,7 +126,7 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	}
 	switch request.op {
 	case "pending":
-		if fixture.historyFiles && fixture.markerExists("attachment-requested") {
+		if fixture.historyFiles && !fixture.recoverAfterExpiry && fixture.markerExists("attachment-requested") {
 			fixture.hideSelectedAttachmentFromSweep(w, r)
 			return
 		}
@@ -581,6 +582,36 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		}
 		t.Log("native Paw poll vote and close plus checklist mark projected on both devices after SQLCipher reopen")
 		t.Log("five native encrypted event receipts matched protected sender delivery state; one exact receipt replay followed a lost reply and recipient reopen")
+	} else if lost.recoverAfterExpiry {
+		wantPackets += 5
+		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected
+		recipient := fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
+		if prematureAttachment != 0 || !lost.markerExists("attachment-requested") || len(historyPackets) != 5 ||
+			result.AttachmentBytes <= 1024*1024 || attachmentBytes != result.AttachmentBytes+16 || uploads < 4 || downloads == 0 {
+			t.Fatalf("expected an expired original, recovery request and renewed delivery: packets=%d uploads=%d downloads=%d premature=%d", len(historyPackets), uploads, downloads, prematureAttachment)
+		}
+		original, request := historyPackets[0], historyPackets[1]
+		if original.envelopeID == request.envelopeID || original.envelopeID == attachmentEnvelope || request.envelopeID == attachmentEnvelope ||
+			original.recipientID != recipient.ProfileID || original.recipientDeviceID != recipient.DeviceID ||
+			request.recipientID != sender.ProfileID || request.recipientDeviceID != sender.DeviceID {
+			t.Fatal("recovery did not use an independent packet addressed to the original sender device")
+		}
+		want := map[[2]string]string{
+			{original.envelopeID, recipient.DeviceID}: recipient.ProfileID,
+			{request.envelopeID, sender.DeviceID}:     sender.ProfileID,
+			{request.envelopeID, recipient.DeviceID}:  recipient.ProfileID,
+			{attachmentEnvelope, recipient.DeviceID}:  recipient.ProfileID,
+			{attachmentEnvelope, sender.DeviceID}:     sender.ProfileID,
+		}
+		for _, item := range historyPackets {
+			key := [2]string{item.envelopeID, item.recipientDeviceID}
+			if expected, exists := want[key]; !exists || expected != item.recipientID ||
+				countRelayPacketDigest(packets, item.digest) != 1 {
+				t.Fatal("recovery packet or receipt did not match the exact addressed Relay copy")
+			}
+			delete(want, key)
+		}
+		t.Log("native Paw requested an expired original once, received the renewed copy, and saved the exact file using Signal, SQLite and HTTPS")
 	} else if lost.historyDirect {
 		wantPackets += 2
 		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected
