@@ -93,6 +93,7 @@ function transport(setup, native = false) {
   const counts = { claim: 0, seal: 0, submit: 0, close: 0, release: 0 };
   const packets = [];
   let hasPreKey = false;
+  let temporaryClaimPause = false;
   let lostAck = false;
   let temporaryPause = false;
   let revoked = false;
@@ -238,6 +239,7 @@ function transport(setup, native = false) {
             assert.equal(localHeld || peerHeld, false);
             assert.deepEqual(args, { recipientId: intent.peerProfileId, recipientDeviceId: intent.peerDeviceId,
               requestId: intent.proof.requestId, friendCode: intent.friendCode });
+            if (temporaryClaimPause) throw Object.assign(new Error('fixture Relay claim limited'), { code: 'DM_RELAY_MAILBOX_BUSY' });
             return hasPreKey ? signedPreKey : null;
           },
           async submitDeviceFriendRequest(args, { withSend }) {
@@ -263,6 +265,7 @@ function transport(setup, native = false) {
     });
   }
   return { worker, counts, packets, trace, publish: () => { hasPreKey = true; },
+    setClaimPaused(value) { temporaryClaimPause = value; },
     pause: () => { temporaryPause = true; }, resumeIngress: () => { temporaryPause = false; },
     loseAck: () => { lostAck = true; }, restoreAck: () => { lostAck = false; },
     revoke: () => { revoked = true; }, resumeRoute: () => { revoked = false; },
@@ -276,6 +279,28 @@ function transport(setup, native = false) {
     beforeSenderProof(callback) { beforeSenderProof = callback; },
     setTime(value) { time = value; } };
 }
+
+test('a busy prekey claim keeps the first-contact intent eligible without committing Signal state', async () => {
+  const setup = example();
+  const { intent } = setup;
+  const requestId = intent.proof.requestId;
+  const relay = transport(setup);
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  try {
+    await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+    relay.publish();
+    relay.setClaimPaused(true);
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'retry', requestId });
+    assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+    assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
+    relay.setClaimPaused(false);
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }),
+      { status: 'relay-accepted', requestId, expiresAtMs: intent.admissionExpiresAtMs });
+    assert.deepEqual(relay.counts, { claim: 2, seal: 1, submit: 1, close: 2, release: 2 });
+  } finally {
+    await storage.close();
+  }
+});
 
 test('persisted waiting can resume after a temporary hold and lost Relay ACK with the exact saved ciphertext', async () => {
   const setup = example();

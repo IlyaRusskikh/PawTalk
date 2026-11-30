@@ -25,6 +25,7 @@ const (
 
 type relayMailboxHTTPHandler struct {
 	mailbox          relayDeviceMailbox
+	requestRate      *relayRequestRate
 	enrollment       *relayEnrollmentHTTPPolicy
 	slots            chan struct{}
 	transferSlots    chan struct{}
@@ -40,7 +41,8 @@ func newRelayMailboxHTTPHandler(mailbox relayDeviceMailbox, maxInFlight int) htt
 	if maxInFlight <= 0 {
 		return http.NotFoundHandler()
 	}
-	handler := &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight)}
+	handler := &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight),
+		requestRate: newRelayRequestRate(standardRelayRequestRateLimits(), time.Now)}
 	if mailbox.attachments != nil && maxInFlight >= 2 {
 		// Reserve capacity within the existing total for short mailbox requests.
 		handler.transferSlots = make(chan struct{}, maxInFlight/2)
@@ -450,18 +452,21 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	if parseErr == nil && bindErr == nil {
 		var err error
-		switch request.op {
-		case "fetchAttachment":
-			err = handler.serveAttachmentDownloadHTTP(w, r, controller, request, binding, &written)
-		case "attachmentUploadOffset", "finishAttachmentUpload":
-			err = handler.serveAttachmentUploadStatusHTTP(w, r, ctx, controller, request, binding, &written)
-		default:
-			err = handler.handle(ctx, controller, request, headers, binding, reply)
+		ctx, err = handler.requestRate.admitIngress(ctx, request.op, r.RemoteAddr)
+		if err == nil {
+			switch request.op {
+			case "fetchAttachment":
+				err = handler.serveAttachmentDownloadHTTP(w, r, controller, request, binding, &written)
+			case "attachmentUploadOffset", "finishAttachmentUpload":
+				err = handler.serveAttachmentUploadStatusHTTP(w, r, ctx, controller, request, binding, &written)
+			default:
+				err = handler.handle(ctx, controller, request, headers, binding, reply)
+			}
 		}
 		if err == nil {
 			return
 		}
-		if errors.Is(err, errRelayIngressPaused) && !written && ctx.Err() == nil {
+		if (errors.Is(err, errRelayIngressPaused) || errors.Is(err, errRelayRequestRate)) && !written && ctx.Err() == nil {
 			if err := writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"}); err != nil {
 				panic(http.ErrAbortHandler)
 			}

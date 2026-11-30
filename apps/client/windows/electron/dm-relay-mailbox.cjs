@@ -398,6 +398,11 @@ class MailboxAgent extends https.Agent {
   }
 }
 
+function mailboxRateLimitedOperation(op) {
+  return ['begin', 'finish', 'submitFriend', 'submitDeviceFriend', 'claimPreKey', 'claimConsentPreKey',
+    'claimOwnDeviceSyncPreKey'].includes(op);
+}
+
 function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy = false) {
   response.once('aborted', () => reject(mailboxError('CLOSED')));
   response.once('error', () => reject(mailboxError('CLOSED')));
@@ -688,11 +693,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (authorize) headers.Authorization = 'Bearer ' + credential;
     const finishUpload = payload.op === 'finishAttachmentUpload';
     const attachmentControl = finishUpload || payload.op === 'attachmentUploadOffset';
-    const submission = authorize && (
-      (payload.op === 'submit' && (selected.scopes & directScopes.send) !== 0) ||
-      (payload.op === 'submitDeviceFriend' && (selected.scopes & friendRequestScopes.submit) !== 0)
-    );
-    const allowBusy = attachmentControl || submission;
+    const submission = authorize && payload.op === 'submit' && (selected.scopes & directScopes.send) !== 0;
+    const allowBusy = attachmentControl || submission || mailboxRateLimitedOperation(payload.op);
     try {
       const reply = await new Promise((resolve, reject) => {
         const signals = [lifetime.signal, AbortSignal.timeout(finishUpload ? transferTimeoutMs : requestTimeoutMs)];

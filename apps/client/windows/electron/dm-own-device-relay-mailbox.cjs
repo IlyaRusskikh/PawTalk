@@ -68,7 +68,8 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
           const preKey = response.headersDistinct['pawtalk-own-device-prekey'];
           supportsPreKey = preKey?.length === 1 && preKey[0] === '1';
         }
-        readMailboxResponse(response, socket, limit, resolve, reject);
+        const allowBusy = payload.op === 'begin' || payload.op === 'finish' || payload.op === 'claimOwnDeviceSyncPreKey';
+        readMailboxResponse(response, socket, limit, resolve, reject, allowBusy);
       });
       request.once('socket', actual => {
         if (actual !== socket) request.destroy(mailboxError('CLOSED'));

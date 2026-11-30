@@ -16,6 +16,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -29,6 +30,40 @@ type managedRelayExchangeDevice struct {
 	proof   relayRosterProof
 	roster  verifiedRelayRoster
 	grantID string
+}
+
+func TestManagedRelayRateLimitsKeepAcceptedFriendRequestDeliverable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	fixture := newRelayRosterTestFixture(t)
+	binding := testRelayStartupBinding(fixture)
+	authority := startupRelayAuthority(fixture.store, binding)
+	head, err := planRelayGenesis(ctx, fixture.scope, strings.Repeat("c", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testInstallRelayAuthorityGenesis(t, fixture, authority, head, nil)
+	_, _, secret, _ := relayHostObservationFixture()
+	host := &standaloneConsentFixtureHost{t: t, secret: secret, confirmed: head}
+	policy, devices := enhancedManagedRelayExchangePolicy(t, standaloneConsentFixturePolicy(), fixture.scope)
+	files, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	policy.attachments = &standaloneRelayAttachmentPolicy{files: files, limits: relaypolicy.AttachmentLimits{MaxAttachmentBytes: 32,
+		MaxReservedBytes: 64, MaxReservations: 4, MaxRetainedReservations: 8, MaxSenderReservedBytes: 64,
+		MaxSenderReservations: 4, MaxSenderRetained: 8, MaxTTL: time.Minute}}
+	mailboxReady := make(chan relayDeviceMailbox, 1)
+	owner := provisionedManagedRelayExchangeOwner(func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+		return prepareStandaloneRelay(ctx, store, binding, "", secret, host, policy)
+	}, devices, mailboxReady)
+	handler, stop, err := owner(ctx, fixture.store, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13}
+	server.StartTLS()
+	defer server.Close()
+	verifyManagedStandaloneRelayExchange(t, ctx, server.Listener.Addr().String(), server.TLS.Certificates[0], <-mailboxReady, devices)
 }
 
 func enhancedManagedRelayExchangePolicy(t *testing.T, policy standaloneRelayPolicy, scope relaypolicy.FriendCodeScope) (standaloneRelayPolicy, [2]managedRelayExchangeDevice) {
@@ -96,6 +131,12 @@ func provisionedManagedRelayExchangeOwner(owner standaloneRelayOwner, devices [2
 			release()
 			return nil, nil, err
 		}
+		rate := standardRelayRequestRateLimits()
+		rate.newDevice = 2 // One ordinary prekey claim and one first-contact packet.
+		// Freeze only the test limiter's window. Signed deadlines still use
+		// the real clock, and the fixture can exercise it under the race detector.
+		now := time.Now()
+		handler.requestRate = newRelayRequestRate(rate, func() time.Time { return now })
 		ready <- handler.mailbox
 		return handler, release, nil
 	}
@@ -237,9 +278,42 @@ func verifyManagedStandaloneRelayExchange(t *testing.T, ctx context.Context, add
 	}
 	identitySignature := b64.EncodeToString(ed25519.Sign(left.signer.device, identityFrame))
 	request, response := []byte("opaque first-contact ciphertext"), []byte("opaque accepted contact ciphertext")
-	post(0, map[string]any{"op": "submitDeviceFriend", "recipientId": right.roster.profileID, "recipientDeviceId": right.proof.Approval.WriterDevice,
+	friendSubmit := map[string]any{"op": "submitDeviceFriend", "recipientId": right.roster.profileID, "recipientDeviceId": right.proof.Approval.WriterDevice,
 		"requestId": requestID, "friendCode": code.FriendCode, "expiresAtMs": expires, "ciphertext": asWire(request),
-		"rosterHead": left.roster.head, "signalPublicKey": identityKey, "signature": identitySignature}, acceptedStatus, nil)
+		"rosterHead": left.roster.head, "signalPublicKey": identityKey, "signature": identitySignature}
+	var first, exactRetry struct {
+		Sequence    string `json:"sequence"`
+		ExpiresAtMS int64  `json:"expiresAtMs"`
+	}
+	post(0, friendSubmit, acceptedStatus, &first)
+	post(0, friendSubmit, acceptedStatus, &exactRetry)
+	if first.Sequence == "" || exactRetry != first {
+		t.Fatal("the saturated device could not recover its exact first-contact receipt")
+	}
+	secondKey := prekey
+	secondKey.ECPreKeyID, secondKey.PQPreKeyID = 5, 6
+	secondFrame, err := relaySignalPreKeyFrame(secondKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey.Signature = b64.EncodeToString(ed25519.Sign(right.signer.device, secondFrame))
+	post(1, map[string]any{"op": "publishPreKey", "proof": secondKey}, acceptedStatus, nil)
+	var secondCode relayIssuedFriendCode
+	post(1, map[string]any{"op": "issueFriendCode", "codeId": strings.Repeat("8", 64)}, acceptedStatus, &secondCode)
+	blockedRequest := strings.Repeat("7", 64)
+	post(0, map[string]any{"op": "claimPreKey", "recipientId": right.roster.profileID, "recipientDeviceId": right.proof.Approval.WriterDevice,
+		"requestId": blockedRequest, "friendCode": secondCode.FriendCode}, http.StatusServiceUnavailable, nil)
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var count int
+		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_signal_prekey_claims WHERE request_id=?`,
+			blockedRequest).Scan(&count)
+		if err == nil && count != 0 {
+			t.Fatal("a refused claim consumed the recipient's key")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var received relayMailboxCiphertextReply
 	post(1, map[string]any{"op": "fetchFriend", "senderId": left.roster.profileID, "requestId": requestID}, acceptedStatus, &received)
 	if !bytes.Equal(received.Ciphertext, request) {

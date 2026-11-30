@@ -140,7 +140,8 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         const signed = await lease.signChallenge(input);
         if (!live(routeDeadline)) throw staleAuthority();
         return signed;
-      }, ...(lease.withCurrent && { withHandshakeSend: beforeLookup }), signal });
+      }, ...(lease.withCurrent && { withHandshakeSend: beforeLookup }),
+      signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal]) : signal });
       if (!live(routeDeadline)) return { status: 'authority-expired' };
 
       const record = await readRosterProof({ route, mailbox, pinnedRoot, localProfileId: sender.profileId, peerProfileId, peerDeviceId,
@@ -174,8 +175,14 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       let packet = await readOutgoingFriendPacket(packetArgs);
       if (!packet) {
         const beforeClaim = start => handoff(withPeer, start, tx => expectedPair(tx, intent.expectedPairRevision));
-        const preKeyProof = await mailbox.claimSignalPreKey({ recipientId: peerProfileId,
-          recipientDeviceId: peerDeviceId, requestId, friendCode: intent.friendCode }, { withSend: beforeClaim, signal });
+        let preKeyProof;
+        try {
+          preKeyProof = await mailbox.claimSignalPreKey({ recipientId: peerProfileId,
+            recipientDeviceId: peerDeviceId, requestId, friendCode: intent.friendCode }, { withSend: beforeClaim, signal });
+        } catch (error) {
+          if (error?.code !== 'DM_RELAY_MAILBOX_BUSY') throw error;
+          return live(deadline) ? { status: 'retry', requestId } : { status: 'authority-expired' };
+        }
         if (!live(deadline)) return { status: 'authority-expired' };
         if (preKeyProof === null) return { status: 'waiting-for-prekeys', requestId };
         const senderCard = await readSenderCard({ local: sender, signal });

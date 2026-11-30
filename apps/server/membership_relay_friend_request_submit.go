@@ -152,6 +152,9 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			// plan rolls back and does not request another host transition.
 			return errRelayFriendRequestAlreadyReserved
 		}
+		if err := chargeRelayNewContact(ctx, session.Claim.ProfileID, session.Claim.DeviceID); err != nil {
+			return err
+		}
 		if addressed && mailbox.directConsentIssueHTTPEnabled() {
 			return recordRelayDirectConsentContact(ctx, tx, gate.authority.scope, envelope)
 		}

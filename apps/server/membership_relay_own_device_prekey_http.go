@@ -119,7 +119,7 @@ func (mailbox relayDeviceMailbox) claimOwnDeviceSyncPreKey(ctx context.Context, 
 		if !claim.Inserted {
 			return errRelaySignalPreKeyClaimUnchanged
 		}
-		return nil
+		return chargeRelayNewContact(ctx, session.Claim.ProfileID, session.Claim.DeviceID)
 	})
 	if err != nil && (!errors.Is(err, errRelaySignalPreKeyClaimUnchanged) || gate.runtime.authorityUncertain) {
 		return err

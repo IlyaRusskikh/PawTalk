@@ -3193,6 +3193,21 @@ test('ordinary prekey claim sends the exact request and permits waiting on the p
   assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
 });
 
+test('ordinary prekey claim can retry after a canonical busy response on the pinned socket', async t => {
+  let claims = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.equal(input.op, 'claimPreKey');
+    if (++claims === 1) reply(response, 503, { error: 'unavailable' });
+    else reply(response, 200, { proof: null });
+    return true;
+  }, undefined, { scopes: 1 });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.claimSignalPreKey(preKeyClaim), busy);
+  assert.equal(await mailbox.claimSignalPreKey(preKeyClaim), null);
+  assert.deepEqual(relay.seen.slice(2), [relay.seen[2], relay.seen[2]]);
+  assert.equal(relay.counts().connects, 1);
+});
+
 test('ordinary prekey claim checks authorization and input before sending the bearer', async t => {
   const receivingRelay = await fixture(t, undefined, undefined, { scopes: 2 });
   await assert.rejects((await receivingRelay.open()).claimSignalPreKey(preKeyClaim), denied);

@@ -92,7 +92,7 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 		if !claim.Inserted {
 			return errRelaySignalPreKeyClaimUnchanged
 		}
-		return nil
+		return chargeRelayNewContact(ctx, retained.Device.ProfileID, retained.Device.DeviceID)
 	})
 	if err != nil && (!errors.Is(err, errRelaySignalPreKeyClaimUnchanged) || gate.runtime.authorityUncertain) {
 		return err

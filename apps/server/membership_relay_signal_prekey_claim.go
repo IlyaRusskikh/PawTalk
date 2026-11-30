@@ -88,7 +88,7 @@ func (mailbox relayDeviceMailbox) claimSignalPreKey(ctx context.Context, binding
 		if !claim.Inserted {
 			return errRelaySignalPreKeyClaimUnchanged
 		}
-		return nil
+		return chargeRelayNewContact(ctx, session.Claim.ProfileID, session.Claim.DeviceID)
 	})
 	// An empty pool and an exact retry both stop at planning, with no new
 	// checkpoint. No response is authorized after an ambiguous commit.
