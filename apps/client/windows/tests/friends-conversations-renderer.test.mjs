@@ -4899,7 +4899,9 @@ test('Friends renderer only shows current list and addressed history while open'
         '--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
         '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--no-proxy-server',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=32000',
+        // The combined flow now includes reporting and an actual typing-expiry
+        // wait. Leave room for both without changing per-action deadlines.
+        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=36000',
         `http://127.0.0.1:${port}${fixturePath}`,
       ], { cwd: appDirectory, windowsHide: true, stdio: ['ignore', outputFile, errorFile] });
     } finally {
