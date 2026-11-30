@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 
 const relayRuntimeStatusLimit = 4096
 const relayRuntimeStatusSampleLimit = time.Second
+const relayRuntimeStatusSessionLimit = 200 * time.Millisecond
+const relayRuntimeStatusDiskOffer byte = 2
 
 type relayRuntimeMetric struct {
 	Value int64  `json:"value"`
@@ -28,6 +31,27 @@ type relayRuntimeStatus struct {
 	Health       string                        `json:"health"`
 	Pressure     string                        `json:"pressure"`
 	Metrics      map[string]relayRuntimeMetric `json:"metrics"`
+	Disk         *relayRuntimeDiskObservation  `json:"disk,omitempty"`
+}
+
+type relayRuntimeDiskObservation struct {
+	ObservedAtMS int64 `json:"observedAtMs"`
+	ExpiresAtMS  int64 `json:"expiresAtMs"`
+	FreeBytes    int64 `json:"freeBytes"`
+	Minimum      int64 `json:"minimum"`
+	Recovery     int64 `json:"recovery"`
+}
+
+func relayRuntimeStatusOffer(challenge []byte) (disk, valid bool) {
+	switch len(challenge) {
+	case 32:
+		return false, [32]byte(challenge) != ([32]byte{})
+	case 33:
+		return challenge[0] == relayRuntimeStatusDiskOffer,
+			challenge[0] == relayRuntimeStatusDiskOffer && [32]byte(challenge[1:]) != ([32]byte{})
+	default:
+		return false, false
+	}
 }
 
 func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relayHostAuthorityHead, nonce, body []byte) ([]byte, error) {
@@ -98,6 +122,18 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 	if err != nil {
 		return err
 	}
+	snapshot.Disk = gate.resourcePressure.diskObservation(now)
+	sessionSample, cancelSessions := context.WithTimeout(held, relayRuntimeStatusSessionLimit)
+	var sessionMetric relayRuntimeMetric
+	sessionErr := gate.authorityTransaction(sessionSample, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		sessionMetric, err = gate.runtime.sampleAuthorizedSessions(ctx, tx)
+		return err
+	})
+	cancelSessions()
+	if sessionErr == nil {
+		snapshot.Metrics["connections"] = sessionMetric
+	}
 	if broker.mu.TryRLock() {
 		if broker.stream != nil {
 			brokerRead, cancelBrokerRead := context.WithTimeout(held, 250*time.Millisecond)
@@ -123,4 +159,85 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 		return held.Err()
 	}
 	return send(held, observation, snapshot)
+}
+
+// Count credentials that can still authorize at least one of their scopes.
+// The room fence is held, but the session table mutex must not cover SQL.
+func (runtime *relaySessionRuntime) sampleAuthorizedSessions(ctx context.Context, tx *sql.Tx) (relayRuntimeMetric, error) {
+	if !runtime.mu.TryLock() {
+		return relayRuntimeMetric{}, errRelaySessionDenied
+	}
+	// Admission may observe the clock between the room sample and this lock.
+	// Take the session timestamp under the lock without advancing its clock.
+	now := runtime.clock().Truncate(time.Millisecond)
+	nowMS := now.UnixMilli()
+	if runtime.closed || nowMS < runtime.lastMS {
+		runtime.mu.Unlock()
+		return relayRuntimeMetric{}, errRelaySessionDenied
+	}
+	live := make(map[[sha256.Size]byte]relaySessionEntry, len(runtime.active))
+	for digest, entry := range runtime.active {
+		if nowMS >= entry.IssuedMS && nowMS < entry.ExpiresMS {
+			live[digest] = entry
+		}
+	}
+	runtime.mu.Unlock()
+	type sessionIdentity struct {
+		claim  relaySessionClaim
+		grant  string
+		device [32]byte
+	}
+	authorized := make(map[sessionIdentity]bool)
+	for digest, entry := range live {
+		if err := ctx.Err(); err != nil {
+			return relayRuntimeMetric{}, err
+		}
+		scope := sessionIdentity{entry.Claim, entry.GrantID, entry.DeviceKey}
+		allowed, checked := authorized[scope]
+		if !checked {
+			var err error
+			allowed, err = runtime.sessionAuthorityLive(ctx, tx, entry, now)
+			if err != nil {
+				return relayRuntimeMetric{}, err
+			}
+			authorized[scope] = allowed
+		}
+		if !allowed {
+			delete(live, digest)
+		}
+	}
+	if !runtime.mu.TryLock() {
+		return relayRuntimeMetric{}, errRelaySessionDenied
+	}
+	defer runtime.mu.Unlock()
+	finishedMS := runtime.clock().UnixMilli()
+	if runtime.closed || finishedMS < nowMS || finishedMS < runtime.lastMS || ctx.Err() != nil {
+		return relayRuntimeMetric{}, errRelaySessionDenied
+	}
+	count := int64(0)
+	for digest, entry := range live {
+		if runtime.active[digest] == entry {
+			count++
+		}
+	}
+	return relayRuntimeMetric{Value: count, Limit: new(int64(runtime.limits.MaxActive))}, nil
+}
+
+func (runtime *relaySessionRuntime) sessionAuthorityLive(ctx context.Context, tx *sql.Tx, entry relaySessionEntry, now time.Time) (bool, error) {
+	selection := relaySessionGrantSelection{issuedGrantID: entry.GrantID}
+	for scopes := entry.Claim.Scopes; scopes != 0; scopes &= scopes - 1 {
+		scope := scopes & -scopes
+		authority, err := runtime.checkAuthority(ctx, tx, entry.Claim, scope, selection, now)
+		switch {
+		case err == nil:
+			if authority.DeviceKey == entry.DeviceKey && authority.GrantID == entry.GrantID {
+				return true, nil
+			}
+		case errors.Is(err, errRelaySessionDenied), errors.Is(err, errRelayRosterDenied), errors.Is(err, sql.ErrNoRows),
+			errors.Is(err, relaypolicy.ErrGrantNotFound), errors.Is(err, relaypolicy.ErrGrantAmbiguous):
+		default:
+			return false, err
+		}
+	}
+	return false, nil
 }

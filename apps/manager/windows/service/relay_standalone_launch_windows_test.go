@@ -572,16 +572,29 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 		var result struct {
 			Sample struct {
 				ObservedAt int64 `json:"observedAtMs"`
-				Sampled    map[string]struct {
+				Disk       *struct {
+					ObservedAt int64 `json:"observedAtMs"`
+					ExpiresAt  int64 `json:"expiresAtMs"`
+					Free       int64 `json:"freeBytes"`
+					Minimum    int64 `json:"minimum"`
+					Recovery   int64 `json:"recovery"`
+				} `json:"disk"`
+				Sampled map[string]struct {
 					Value int64  `json:"value"`
 					Limit *int64 `json:"limit"`
 				} `json:"metrics"`
 			} `json:"sample"`
 		}
-		if err != nil || json.Unmarshal([]byte(sample), &result) != nil || result.Sample.ObservedAt <= 0 || len(result.Sample.Sampled) != 5 {
-			t.Fatalf("current installed writer did not authenticate runtime counters: %v", err)
+		legacy := os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1"
+		names := []string{"profiles", "externalProfiles", "grantRecords", "queueBytes", "attachmentBytes"}
+		if !legacy {
+			names = append(names, "connections")
 		}
-		for _, measured := range []string{"profiles", "externalProfiles", "grantRecords", "queueBytes", "attachmentBytes"} {
+		if err != nil || json.Unmarshal([]byte(sample), &result) != nil || result.Sample.ObservedAt <= 0 || len(result.Sample.Sampled) != len(names) {
+			t.Fatalf("current installed writer did not authenticate runtime counters: %v, observedAt=%d, metrics=%v, disk=%+v",
+				err, result.Sample.ObservedAt, result.Sample.Sampled, result.Sample.Disk)
+		}
+		for _, measured := range names {
 			if _, present := result.Sample.Sampled[measured]; !present {
 				t.Fatalf("missing measured %s", measured)
 			}
@@ -593,7 +606,24 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 			result.Sample.Sampled["grantRecords"].Value != 2 || result.Sample.Sampled["attachmentBytes"].Value != 0 {
 			t.Fatal("runtime sample does not describe the exact fixture occupancy")
 		}
+		if !legacy {
+			sessions, disk := result.Sample.Sampled["connections"], result.Sample.Disk
+			if sessions.Limit == nil || *sessions.Limit != 6 || sessions.Value < 1 || sessions.Value > *sessions.Limit ||
+				disk == nil || disk.Minimum != 64<<20 || disk.Recovery != 128<<20 || disk.Free <= 0 ||
+				disk.ObservedAt > result.Sample.ObservedAt || disk.ExpiresAt <= result.Sample.ObservedAt {
+				t.Fatalf("missing exact session or disk evidence: %+v %+v", sessions, disk)
+			}
+			t.Logf("authorized sessions %d / %d; minimum-volume bytes free %d, admission threshold %d, recovery threshold %d",
+				sessions.Value, *sessions.Limit, disk.Free, disk.Minimum, disk.Recovery)
+		} else if result.Sample.Disk != nil {
+			t.Fatal("legacy worker supplied disk evidence")
+		}
 		projectRuntimeStatus(sample)
+		if legacy {
+			// This optional run qualifies the older peer's status protocol.
+			// The current-peer run below covers terminal archive publication.
+			t.Logf("older writer authenticated and projected %d legacy counters", len(names))
+		}
 	} else if err == nil || sample != "" {
 		t.Fatal("an unsupported installed Server supplied a runtime observation")
 	}
@@ -612,6 +642,9 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	}
 	if observed, err := call(windowsRelayObserveRuntime, ""); observed != "" || err == nil {
 		t.Fatal("a retired writer supplied a runtime observation")
+	}
+	if os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1" {
+		return
 	}
 	retry, err := call(windowsRelayPublishRoom, operation)
 	if err != nil || retry != operation {

@@ -31,7 +31,7 @@ func TestRelayRuntimeStatusSamplesOnlyVerifiedAggregateCounters(t *testing.T) {
 		t.Helper()
 		if observation.head != revision || snapshot.Version != 1 || !validHexID(snapshot.ServerID, 32) ||
 			snapshot.ObservedAtMS != fixture.now.UnixMilli() || snapshot.AppliedMode != nil ||
-			snapshot.Health != "unknown" || snapshot.Pressure != "unknown" || len(snapshot.Metrics) != 3 {
+			snapshot.Health != "unknown" || snapshot.Pressure != "unknown" || len(snapshot.Metrics) != 4 || snapshot.Disk != nil {
 			t.Fatalf("unexpected scope or unsupported measurements: %+v", snapshot)
 		}
 		for _, name := range []string{"profiles", "externalProfiles", "grantRecords"} {
@@ -39,6 +39,10 @@ func TestRelayRuntimeStatusSamplesOnlyVerifiedAggregateCounters(t *testing.T) {
 			if !present || metric.Value < 1 || metric.Limit != nil {
 				t.Fatalf("invalid aggregate %q: %+v", name, metric)
 			}
+		}
+		sessions := snapshot.Metrics["connections"]
+		if sessions.Value != 0 || sessions.Limit == nil || *sessions.Limit != int64(gate.runtime.limits.MaxActive) {
+			t.Fatalf("unexpected empty authorized session sample: %+v", sessions)
 		}
 		sampled = true
 		return nil
@@ -82,5 +86,102 @@ func TestRelayRuntimeStatusSamplesOnlyVerifiedAggregateCounters(t *testing.T) {
 	fence.Unlock()
 	if !errors.Is(err, errRelayHostObservationDenied) || sampled {
 		t.Fatalf("read competed with an existing Relay effect: %v", err)
+	}
+}
+
+func TestRelayRuntimeStatusCountsOnlyCurrentlyAuthorizedCredentials(t *testing.T) {
+	fixture := newRelaySessionTestFixture(t)
+	runtime := fixture.runtime(t, nil)
+	ctx := t.Context()
+	mint := func() {
+		t.Helper()
+		challenge, err := runtime.begin(fixture.claim, fixture.binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := fixture.tx(t)
+		defer tx.Rollback()
+		if _, err := runtime.finish(ctx, tx, challenge.Nonce, signRelaySessionTestChallenge(t, challenge, fixture.key), fixture.binding); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample := func(want int64) {
+		t.Helper()
+		tx := fixture.tx(t)
+		defer tx.Rollback()
+		metric, err := runtime.sampleAuthorizedSessions(ctx, tx)
+		if err != nil || metric.Value != want || metric.Limit == nil || *metric.Limit != int64(fixture.limits.MaxActive) {
+			t.Fatalf("authorized sessions = %+v, %v, want %d", metric, err, want)
+		}
+	}
+	mint()
+	fixture.now = fixture.now.Add(30 * time.Second)
+	mint()
+	if _, err := runtime.begin(fixture.claim, fixture.binding); err != nil {
+		t.Fatal(err)
+	}
+	sample(2) // The pending challenge provides no credential.
+	fixture.now = fixture.now.Add(90 * time.Second)
+	sample(1) // Reached the first issued credential's exclusive expiry.
+	if _, err := fixture.store.db.ExecContext(ctx, "UPDATE relay_session_test_authority SET enabled=0"); err != nil {
+		t.Fatal(err)
+	}
+	sample(0) // The remaining map entry has lost its exact authority.
+	runtime.mu.Lock()
+	entries := len(runtime.active)
+	runtime.mu.Unlock()
+	if entries != 2 {
+		t.Fatal("sampling mutated the established sessions")
+	}
+}
+
+func TestRelayRuntimeStatusDoesNotPublishAnIncompleteSessionCount(t *testing.T) {
+	publisher, _, _, fixture := newDirectConsentPublisherFixture(t)
+	gate := publisher.gate
+	gate.runtime.mu.Lock()
+	gate.runtime.active[[32]byte{1}] = relaySessionEntry{
+		Claim: relaySessionClaim{ProfileID: strings.Repeat("a", 64), DeviceID: strings.Repeat("b", 64),
+			RosterHead: strings.Repeat("c", 64), Scopes: relayRequestReceive},
+		Binding: [32]byte{1}, IssuedMS: fixture.now.UnixMilli(), ExpiresMS: fixture.now.Add(time.Minute).UnixMilli(),
+	}
+	gate.runtime.mu.Unlock()
+	gate.runtime.authorize = func(ctx context.Context, _ membershipIdentityQuery, _ relaypolicy.FriendCodeScope,
+		_ relaySessionClaim, _ relayRequestScope, _ time.Time) (relaySessionAuthority, error) {
+		<-ctx.Done()
+		return relaySessionAuthority{}, ctx.Err()
+	}
+	sampled := false
+	err := collectRelayRuntimeStatus(t.Context(), relayDeviceMailbox{gate: gate}, &embeddedRelayBroker{},
+		func(_ context.Context, _ verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
+			if _, present := snapshot.Metrics["connections"]; present {
+				t.Fatal("incomplete credential recheck supplied a session count")
+			}
+			_, sampled = snapshot.Metrics["profiles"]
+			return nil
+		})
+	if err != nil || !sampled {
+		t.Fatalf("short session-sample timeout prevented the other observations: %v", err)
+	}
+}
+
+func TestRelayRuntimeStatusDiskSampleIsOptionalAndIndependentlyFresh(t *testing.T) {
+	state := &relayPressureState{maxSampleAge: 3 * time.Second}
+	policy := relayPressurePolicy{cpuHigh: 80, cpuLow: 50, memoryHigh: 80, memoryLow: 50, diskLow: 12, diskHigh: 20}
+	now := time.Now().Truncate(time.Millisecond)
+	if (*relayPressureState)(nil).diskObservation(now) != nil || state.diskObservation(now) != nil {
+		t.Fatal("unobserved disk space supplied a value")
+	}
+	state.observe(now, policy, relayPressureSample{cpuUsedPercent: 99, diskFreeBytes: 0}, nil)
+	disk := state.diskObservation(now)
+	if disk == nil || disk.ObservedAtMS != now.UnixMilli() || disk.ExpiresAtMS != now.Add(3*time.Second).UnixMilli() ||
+		disk.FreeBytes != 0 || disk.Minimum != 12 || disk.Recovery != 20 {
+		t.Fatalf("disk snapshot did not preserve the exact measurement and thresholds: %+v", disk)
+	}
+	if state.diskObservation(now.Add(3*time.Second)) != nil || state.diskObservation(now.Add(-time.Millisecond)) != nil {
+		t.Fatal("an expired or future measurement remained current")
+	}
+	state.observe(now.Add(time.Second), policy, relayPressureSample{}, errRelayResourcePressure)
+	if state.diskObservation(now.Add(time.Second)) != nil {
+		t.Fatal("failed resource measurement retained a disk snapshot")
 	}
 }

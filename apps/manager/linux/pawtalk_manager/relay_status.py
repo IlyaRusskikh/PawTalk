@@ -15,7 +15,8 @@ _REQUIRED_FIELDS = frozenset({
     'version', 'serverId', 'observedAtMs', 'desiredMode', 'appliedMode',
     'health', 'pressure',
 })
-_OPTIONAL_FIELDS = frozenset({'reason', 'metrics'})
+_OPTIONAL_FIELDS = frozenset({'reason', 'metrics', 'disk'})
+_DISK_FIELDS = frozenset({'observedAtMs', 'expiresAtMs', 'freeBytes', 'minimum', 'recovery'})
 
 
 class RelayStatusState(StrEnum):
@@ -80,6 +81,7 @@ class RelaySnapshot:
     reason: RelayHealthReason | None
     pressure: RelayPressure
     metrics: tuple[RelayMetric, ...]
+    disk: dict[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +136,16 @@ def _decode_metrics(metrics):
     return tuple(result)
 
 
+def _validate_disk(value, observed_at_ms):
+    if (not isinstance(value, dict) or set(value) != _DISK_FIELDS
+            or any(not _bounded_integer(value[field]) for field in _DISK_FIELDS)
+            or not 0 < value['observedAtMs'] <= observed_at_ms
+            or not 0 < value['expiresAtMs'] - value['observedAtMs'] <= 90_000
+            or not 0 < value['minimum'] < value['recovery']):
+        raise ValueError('Invalid Relay disk observation')
+    return value
+
+
 def _decode_snapshot(value, expected_server_id):
     if not _REQUIRED_FIELDS <= value.keys() <= _REQUIRED_FIELDS | _OPTIONAL_FIELDS:
         raise ValueError('Invalid relay status fields')
@@ -169,7 +181,8 @@ def _decode_snapshot(value, expected_server_id):
     if (pressure == RelayPressure.OVER_LIMIT) != above_limit:
         raise ValueError('Pressure and measured limits disagree')
 
-    return RelaySnapshot(server_id, observed_at_ms, desired_mode, applied_mode, health, reason, pressure, metrics)
+    disk = _validate_disk(value['disk'], observed_at_ms) if 'disk' in value else None
+    return RelaySnapshot(server_id, observed_at_ms, desired_mode, applied_mode, health, reason, pressure, metrics, disk)
 
 
 def decode_relay_status(raw: bytes | None, *, expected_server_id: str) -> RelayStatus:
@@ -205,14 +218,20 @@ def decode_verified_runtime_projection(raw):
     status = _decode_status(raw, None)
     if status.state != RelayStatusState.AVAILABLE or not status.snapshot.metrics:
         raise ValueError('Verified Relay response did not contain runtime observations')
-    return {'observedAtMs': status.snapshot.observed_at_ms,
-            'metrics': {metric.name.value: {'value': metric.value, **({} if metric.limit is None else {'limit': metric.limit})}
-                        for metric in status.snapshot.metrics}}
+    observation = {'observedAtMs': status.snapshot.observed_at_ms,
+                   'metrics': {metric.name.value: {'value': metric.value, **({} if metric.limit is None else {'limit': metric.limit})}
+                               for metric in status.snapshot.metrics}}
+    if status.snapshot.disk is not None:
+        observation['disk'] = status.snapshot.disk
+    return observation
 
 
 def validate_runtime_projection(value, *, now_ms):
-    if (not isinstance(value, dict) or set(value) != {'observedAtMs', 'metrics'}
+    required = {'observedAtMs', 'metrics'}
+    if (not isinstance(value, dict) or not required <= value.keys() <= required | {'disk'}
             or not _bounded_integer(value['observedAtMs'], minimum=1)
             or not 0 <= now_ms - value['observedAtMs'] < 5000 or not _decode_metrics(value['metrics'])):
         raise ValueError('Relay runtime observation is unavailable or stale')
+    if 'disk' in value and _validate_disk(value['disk'], value['observedAtMs'])['expiresAtMs'] <= now_ms:
+        return {key: value[key] for key in required}
     return value

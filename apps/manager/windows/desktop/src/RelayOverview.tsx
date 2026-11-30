@@ -14,7 +14,12 @@ const capacityReference = [
   {label: 'relayPresetRetention', values: [14, 30, 30]},
 ];
 type MetricName = keyof typeof metricLabels;
-type RuntimeObservation = {observedAtMs: number; metrics: Partial<Record<MetricName, {value: number; limit?: number}>>};
+type DiskObservation = {observedAtMs: number; expiresAtMs: number; freeBytes: number; minimum: number; recovery: number};
+type RuntimeObservation = {
+  observedAtMs: number;
+  metrics: Partial<Record<MetricName, {value: number; limit?: number}>>;
+  disk?: DiskObservation;
+};
 const runtimeObservationLifetimeMs = 5000;
 type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
@@ -45,6 +50,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const [attemptedAt, setAttemptedAt] = useState<Date | null>(null);
   const [request, setRequest] = useState<'idle' | 'reading' | 'ready' | 'failed'>('idle');
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [diskExpiresAt, setDiskExpiresAt] = useState<number | null>(null);
   const requestId = useRef(0);
 
   async function refresh() {
@@ -86,6 +92,21 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
     const timeout = window.setTimeout(() => setExpiresAt(null), expiry - now);
     return () => window.clearTimeout(timeout);
   }, [observation]);
+  const offeredDisk = observation?.disk;
+  const disk = offeredDisk && observation && [offeredDisk.observedAtMs, offeredDisk.expiresAtMs, offeredDisk.freeBytes,
+    offeredDisk.minimum, offeredDisk.recovery].every(Number.isSafeInteger) && offeredDisk.observedAtMs > 0 &&
+    offeredDisk.observedAtMs <= observation.observedAtMs && offeredDisk.freeBytes >= 0 && offeredDisk.minimum > 0 &&
+    offeredDisk.recovery > offeredDisk.minimum && offeredDisk.expiresAtMs > offeredDisk.observedAtMs &&
+    offeredDisk.expiresAtMs - offeredDisk.observedAtMs <= 90_000 ? offeredDisk : undefined;
+  useEffect(() => {
+    setDiskExpiresAt(null);
+    if (!disk) return;
+    const remaining = disk.expiresAtMs - Date.now();
+    if (remaining <= 0) return;
+    setDiskExpiresAt(disk.expiresAtMs);
+    const timeout = window.setTimeout(() => setDiskExpiresAt(null), remaining);
+    return () => window.clearTimeout(timeout);
+  }, [disk]);
   const metrics = observation && expiresAt === observation.observedAtMs + runtimeObservationLifetimeMs && Date.now() < expiresAt ?
     (Object.keys(metricLabels) as MetricName[]).map(name => {
       const metric = observation.metrics?.[name];
@@ -93,6 +114,8 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           (metric.limit !== undefined && (!Number.isSafeInteger(metric.limit) || metric.limit < 0))) return null;
       return {name, value: metric.value, limit: metric.limit};
     }).filter(metric => metric !== null) : [];
+  const currentDisk = disk && metrics.length && diskExpiresAt === disk.expiresAtMs && Date.now() < disk.expiresAtMs
+    ? disk : undefined;
   const hostStatus = request === 'idle' ? 'relayWaiting' : request === 'reading' ? 'relayReading' :
     record ? hostStatusKeys[record.hostState] : 'relayRecordUnavailable';
   const current = record?.recovery.available ? record.recovery.current : null;
@@ -123,6 +146,20 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
                 </dd>
               </Fragment>;
             })}
+            {currentDisk && <>
+              <dt>{t('relayDiskObservedAt')}</dt>
+              <dd><time dateTime={new Date(currentDisk.observedAtMs).toISOString()}>
+                {new Intl.DateTimeFormat(language, {timeStyle: 'medium'}).format(currentDisk.observedAtMs)}
+              </time></dd>
+              <dt>{t('relayDiskFree')}</dt>
+              <dd>{currentDisk.freeBytes}
+                {currentDisk.freeBytes <= currentDisk.minimum && <span className="relay-capacity-warning" data-capacity-state="disk-low">
+                  {t('relayDiskLow')}
+                </span>}
+              </dd>
+              <dt>{t('relayDiskMinimum')}</dt><dd>{currentDisk.minimum}</dd>
+              <dt>{t('relayDiskRecovery')}</dt><dd>{currentDisk.recovery}</dd>
+            </>}
           </dl>
         </> : <p>{t('relayRuntimeCountersUnavailable')}</p>)}
         <details className="relay-capacity-reference">
@@ -143,7 +180,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
             </tbody>
           </table>
           {!metrics.some(metric => metric.name === 'connections') && <p>{t('relayConnectionsUnavailable')}</p>}
-          <p>{t('relayDiskUnavailable')}</p>
+          {!currentDisk && <p>{t('relayDiskUnavailable')}</p>}
         </details>
       </section>
       <section className="card" aria-labelledby="relay-host-heading">

@@ -37,9 +37,20 @@ func (policy relayPressurePolicy) valid() bool {
 
 type relayPressureState struct {
 	lastAllowed  atomic.Pointer[time.Time]
+	disk         atomic.Pointer[relayRuntimeDiskObservation]
 	lastObserved time.Time // accessed only by the sampler
 	lowSamples   int       // accessed only by the sampler
 	maxSampleAge time.Duration
+}
+
+func (state *relayPressureState) diskObservation(now time.Time) *relayRuntimeDiskObservation {
+	if state != nil {
+		sample := state.disk.Load()
+		if sample != nil && sample.ObservedAtMS <= now.UnixMilli() && now.UnixMilli() < sample.ExpiresAtMS {
+			return sample
+		}
+	}
+	return nil
 }
 
 func (state *relayPressureState) constrained(now time.Time) bool {
@@ -56,6 +67,15 @@ func (state *relayPressureState) observe(now time.Time, policy relayPressurePoli
 		state.lowSamples = 0
 	}
 	state.lastObserved = now
+	var disk *relayRuntimeDiskObservation
+	expires := now.Add(state.maxSampleAge).UnixMilli()
+	if err == nil && sample.cpuUsedPercent <= 100 && sample.memoryUsedPercent <= 100 &&
+		sample.diskFreeBytes <= relayHostSafeInteger && policy.diskLow < policy.diskHigh &&
+		policy.diskLow > 0 && policy.diskHigh <= relayHostSafeInteger && now.UnixMilli() > 0 && expires <= relayHostSafeInteger {
+		disk = &relayRuntimeDiskObservation{ObservedAtMS: now.UnixMilli(), ExpiresAtMS: expires,
+			FreeBytes: int64(sample.diskFreeBytes), Minimum: int64(policy.diskLow), Recovery: int64(policy.diskHigh)}
+	}
+	state.disk.Store(disk)
 	if err != nil || sample.cpuUsedPercent > 100 || sample.memoryUsedPercent > 100 ||
 		sample.cpuUsedPercent >= policy.cpuHigh || sample.memoryUsedPercent >= policy.memoryHigh ||
 		sample.diskFreeBytes <= policy.diskLow {

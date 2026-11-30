@@ -83,10 +83,14 @@ app.whenReady().then(async()=>{
    assert.deepEqual(await capacityWarnings(),[[t('relayMetricProfiles'),'at-limit',t('relayAtLimit')],
      [t('relayMetricExternalProfiles'),'over-limit',t('relayOverLimit')],
      [t('relayMetricConnections'),'over-limit',t('relayOverLimit')]],'exact measured capacity, including zero, is shown per metric');
-   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now()-4000,metrics:{profiles:{value:2},queueBytes:{value:65536,limit:65535},attachmentBytes:{value:12,limit:12}}}})`);
+   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now()-3000,metrics:{profiles:{value:2},queueBytes:{value:65536,limit:65535},attachmentBytes:{value:12,limit:12}},disk:{observedAtMs:Date.now()-3200,expiresAtMs:Date.now()+700,freeBytes:321,minimum:123,recovery:456}}})`);
    await click(t('refresh'));await until(relayText('relayMetricAttachmentBytes'),'new measured attachment capacity');
+   await until(relayText('relayDiskObservedAt'),'independently timed disk sample');
+   assert.ok(await run(relayText('relayDiskMinimum')));
+   assert.ok(await run(relayText('relayDiskRecovery')));
    assert.deepEqual(await capacityWarnings(),[[t('relayMetricQueueBytes'),'over-limit',t('relayOverLimit')],
      [t('relayMetricAttachmentBytes'),'at-limit',t('relayAtLimit')]],'unbounded profiles do not warn and attachment usage has a measured limit');
+   await until(`(${relayText('relayDiskUnavailable')}) && (${relayText('relayMetricAttachmentBytes')})`,'disk expires before the room sample');
    await until(relayText('relayRuntimeCountersUnavailable'),'old sample expires without a new read');
    assert.deepEqual(await capacityWarnings(),[],'stale data has no capacity warning');
    await run(`window.managerFixture.relay({...${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2,limit:1}}}})`);

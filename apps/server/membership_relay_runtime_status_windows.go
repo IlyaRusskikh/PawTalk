@@ -59,8 +59,10 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 	}
 	stop := context.AfterFunc(call, func() { _ = stream.SetDeadline(time.Now()) })
 	defer stop()
-	var challenge [33]byte
-	if n, err := stream.Read(challenge[:]); err != nil || n != 32 || [32]byte(challenge[:32]) == ([32]byte{}) || call.Err() != nil {
+	var challenge [34]byte
+	length, err := stream.Read(challenge[:])
+	disk, valid := relayRuntimeStatusOffer(challenge[:length])
+	if err != nil || !valid || call.Err() != nil {
 		return
 	}
 	var response []byte
@@ -69,13 +71,16 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 		if !transport.matchesPeer(pipe) || held.Err() != nil {
 			return errRelayHostObservationDenied
 		}
+		if !disk {
+			snapshot.Disk = nil
+		}
 		raw, err := json.Marshal(snapshot)
 		if err != nil {
 			return err
 		}
 		head := observation.head
 		gate := mailbox.gate
-		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, challenge[:32], raw)
+		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, challenge[:length], raw)
 		if err != nil {
 			return err
 		}

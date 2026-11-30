@@ -68,12 +68,20 @@ func serveRelayRuntimeStatusOffer(ctx context.Context, transport relayHostUnixTr
 	stop := context.AfterFunc(ctx, func() { _ = connection.SetDeadline(time.Now()) })
 	defer stop()
 	nonce, err := readRelayCheckpointFrame(connection, 32)
-	if err != nil || len(nonce) != 32 || [32]byte(nonce) == ([32]byte{}) {
+	if _, valid := relayRuntimeStatusOffer(nonce); err != nil || !valid {
 		return
 	}
-	// One challenge, followed by the writer's half-close.
+	// The legacy worker consumes a single unexpected trailing byte before
+	// closing. A newer Manager can therefore offer the extension with that
+	// byte and still detect a clean legacy refusal.
 	var trailing [1]byte
-	if _, err := connection.Read(trailing[:]); err != io.EOF {
+	n, err := connection.Read(trailing[:])
+	disk := n == 1 && trailing[0] == relayRuntimeStatusDiskOffer
+	if disk {
+		nonce = append([]byte{relayRuntimeStatusDiskOffer}, nonce...)
+		n, err = connection.Read(trailing[:])
+	}
+	if n != 0 || err != io.EOF {
 		return
 	}
 	if current, valid := inspectRelayComposeCheckpointOffer(transport.path); !valid || current != offer {
@@ -84,6 +92,9 @@ func serveRelayRuntimeStatusOffer(ctx context.Context, transport relayHostUnixTr
 	err = collectRelayRuntimeStatus(sample, mailbox, broker, func(held context.Context, observation verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
 		if current, valid := inspectRelayComposeCheckpointOffer(transport.path); !valid || current != offer || held.Err() != nil {
 			return errRelayHostObservationDenied
+		}
+		if !disk {
+			snapshot.Disk = nil
 		}
 		raw, err := json.Marshal(snapshot)
 		if err != nil {

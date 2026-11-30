@@ -231,6 +231,10 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 		}
 		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 		policy, exchangeDevices = enhancedManagedRelayExchangePolicy(t, policy, scope)
+		policy.resourcePressure = &relayPressurePolicy{
+			cpuHigh: 100, cpuLow: 99, memoryHigh: 100, memoryLow: 99,
+			diskLow: 64 << 20, diskHigh: 128 << 20, interval: time.Second,
+		}
 		brokerLimit = 64 << 10
 	} else {
 		policy.broker = broker
@@ -283,6 +287,13 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 	}()
 	mailbox := waitManagedRelayExchangeMailbox(t, ctx, ready)
 	if embedded {
+		deadline := time.Now().Add(8 * time.Second)
+		for mailbox.gate.resourcePressure.constrained(time.Now()) {
+			if time.Now().After(deadline) {
+				t.Fatal("fixture host pressure did not establish a fresh resource observation")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		verifyManagedStandaloneRelayExchange(t, ctx, listener.Addr().String(), certificate, mailbox, exchangeDevices)
 		broker, ok := mailbox.broker.(*embeddedRelayBroker)
 		if !ok {

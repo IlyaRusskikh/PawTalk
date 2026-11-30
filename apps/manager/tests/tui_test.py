@@ -295,6 +295,10 @@ raise SystemExit(fullscreen_tui('en',execute))
                                 data.update(supervisorState='active',startAllowed=host == 'checkpoint',mailboxReadiness='unverified')
                             if observed is not None:
                                 data['runtimeObservation'] = {'observedAtMs': observed, 'metrics': values}
+                                data['runtimeObservation']['disk'] = {
+                                    'observedAtMs': now - 5100, 'expiresAtMs': now if observed == now else now + 50,
+                                    'freeBytes': 0, 'minimum': 128, 'recovery': 256,
+                                }
                             return 0,json.dumps(data)
                         if command == ('status',):
                             return 0,'{"installed":false}'
@@ -316,9 +320,12 @@ raise SystemExit(fullscreen_tui('en',execute))
                     self.assertIn(f'{metric("externalProfiles")} 1 / 0 · {over_limit}',rendered[0])
                     self.assertIn(f'{metric("queueBytes")} 64 / 63 · {over_limit}',rendered[0])
                     self.assertIn(f'{metric("connections")} 9 / 8 · {over_limit}',rendered[0])
+                    self.assertTrue(any(cli.text('tui_relay_disk_low', lang) in line and '128' in line and '256' in line
+                                        for line in rendered[0]))
                     self.assertIn(f'{metric("attachmentBytes")} 12',rendered[0])
                     self.assertIn(f'{metric("grantRecords")} 4',rendered[0])
                     self.assertIn(f'{metric("attachmentBytes")} 12 / 12 · {at_limit}',rendered[1])
+                    self.assertFalse(any(cli.text('tui_relay_disk_low', lang) in line for line in rendered[1]))
                     for status in rendered[2:]:
                         self.assertNotIn(at_limit,'\n'.join(status))
                         self.assertNotIn(over_limit,'\n'.join(status))

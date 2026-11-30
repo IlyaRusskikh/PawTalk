@@ -96,17 +96,28 @@ def _observe_current_runtime(listener_factory, process, binding, secret, read_he
     requested_at = time.time_ns() // 1_000_000
     process.require_live()
     head = read_head(deadline)
-    nonce = secrets.token_bytes(32)
-    with listener_factory() as listener, accept_relay_checkpoint_peer(listener, process, deadline) as channel:
-        _send_frame(channel, nonce, deadline)
-        channel.shutdown(socket.SHUT_WR)
-        frame = _read_frame(channel, _MAX_RUNTIME_STATUS, deadline)
-        channel.settimeout(_remaining_relay_host_window(deadline, 'runtime status'))
-        if channel.recv(1) or len(frame) <= 32:
-            raise ValueError('Invalid Relay runtime status reply')
+    for extension in (b'\x02', b''):
+        nonce = secrets.token_bytes(32)
+        with listener_factory() as listener, accept_relay_checkpoint_peer(listener, process, deadline) as channel:
+            _send_frame(channel, nonce, deadline)
+            if extension:
+                # V1 consumes exactly one unexpected byte before closing.
+                channel.sendall(extension)
+            channel.shutdown(socket.SHUT_WR)
+            if extension:
+                # The older peer closes without writing a response to an
+                # unsupported offer. A partial response is never retried.
+                channel.settimeout(_remaining_relay_host_window(deadline, 'runtime status'))
+                if channel.recv(1, socket.MSG_PEEK) == b'':
+                    continue
+            frame = _read_frame(channel, _MAX_RUNTIME_STATUS, deadline)
+            channel.settimeout(_remaining_relay_host_window(deadline, 'runtime status'))
+            if channel.recv(1) or len(frame) <= 32:
+                raise ValueError('Invalid Relay runtime status reply')
+        break
     mac, raw = frame[:32], frame[32:]
     scope = _relay_host_binding_scope(binding, 'runtime status')
-    fields = (*scope, str(head['revision']), head['operation'], head['digest'], nonce.hex(), hashlib.sha256(raw).hexdigest())
+    fields = (*scope, str(head['revision']), head['operation'], head['digest'], (extension + nonce).hex(), hashlib.sha256(raw).hexdigest())
     expected = _relay_host_mac(secret, 'pawtalk-relay-runtime-status-reply-v1', fields)
     if not hmac.compare_digest(mac.hex(), expected):
         raise ValueError('Relay runtime status did not authenticate this request')

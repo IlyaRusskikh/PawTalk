@@ -143,7 +143,7 @@ MESSAGES = {
  'tui_relay_metric_profiles':('допущенные профили','admitted profiles'),
  'tui_relay_metric_externalProfiles':('внешние профили','external profiles'),
  'tui_relay_metric_grantRecords':('записи допусков','grant records'),
- 'tui_relay_metric_connections':('подключения','connections'),
+ 'tui_relay_metric_connections':('действующие сеансы','authorized sessions'),
  'tui_relay_metric_queueBytes':('байты в брокере','broker bytes'),
  'tui_relay_metric_attachmentBytes':('байты резервов вложений','reserved attachment bytes'),
  'tui_relay_capacity_reference':('Ресурсы и пресеты','Resources and presets'),
@@ -154,8 +154,11 @@ MESSAGES = {
  'tui_relay_capacity_extended':('Расширенный','Extended'),
  'tui_relay_capacity_values':('Профили {profiles} · подключения {connections} · вложения {attachments} ГБ\nОчередь {queue} МБ · срок хранения {ttl} дн.',
                                'Profiles {profiles} · connections {connections} · attachments {attachments} GB\nQueue {queue} MB · retention {ttl} days'),
- 'tui_relay_connections_unavailable':('Текущее число подключений недоступно.','Current connection count is unavailable.'),
+ 'tui_relay_connections_unavailable':('Текущее число сеансов Relay недоступно.','Current Relay session count is unavailable.'),
  'tui_relay_disk_unavailable':('Свободное место на диске и его порог недоступны.','Free disk space and its threshold are unavailable.'),
+ 'tui_relay_disk_free':('Диск на {time}: {free} байт · порог {minimum} · восстановление {recovery}',
+                       'Disk at {time}: {free} bytes free · threshold {minimum} · recovery {recovery}'),
+ 'tui_relay_disk_low':('Мало свободного места','Low free disk space'),
  'tui_relay_guide':('Что делать','What to do'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
  'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
@@ -764,6 +767,12 @@ def _tui_relay_metrics(observation, lang):
                 warning = text('tui_relay_over_limit' if value > limit else 'tui_relay_at_limit', lang)
                 label += f' · {warning}'
         values.append(label)
+    if (disk := observation.get('disk')) is not None and time.time_ns() // 1_000_000 < disk['expiresAtMs']:
+        sampled_at = time.strftime('%H:%M:%S UTC', time.gmtime(disk['observedAtMs'] // 1000))
+        label = text('tui_relay_disk_free', lang).format(time=sampled_at, free=disk['freeBytes'], minimum=disk['minimum'], recovery=disk['recovery'])
+        if disk['freeBytes'] <= disk['minimum']:
+            label += ' · ' + text('tui_relay_disk_low', lang)
+        values.append(label)
     return (text('tui_relay_metrics', lang).format(time=observed_at), *values)
 
 
@@ -782,10 +791,13 @@ def _tui_relay_capacity_reference(observation, lang):
         detail = text('tui_relay_capacity_values', lang).format(
             profiles=profiles, connections=connections, attachments=attachments, queue=queue, ttl=ttl)
         details.append(f"{text('tui_relay_capacity_' + name, lang)}\n{detail}")
-    unknown = [text('tui_relay_disk_unavailable', lang)]
+    disk = observation.get('disk') if observation is not None else None
+    unknown = [] if disk is not None and time.time_ns() // 1_000_000 < disk['expiresAtMs'] else [text('tui_relay_disk_unavailable', lang)]
     if observation is None or 'connections' not in observation['metrics']:
         unknown.insert(0, text('tui_relay_connections_unavailable', lang))
-    return '\n\n'.join((*details, '\n'.join(unknown)))
+    if unknown:
+        details.append('\n'.join(unknown))
+    return '\n\n'.join(details)
 
 
 def tui_relay_supervisor_actions(snapshot):

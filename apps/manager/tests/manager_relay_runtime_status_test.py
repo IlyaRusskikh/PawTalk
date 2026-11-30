@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import socket
 import sys
 import tempfile
@@ -29,9 +30,11 @@ class RelayRuntimeStatusTests(unittest.TestCase):
         self.secret = b'a' * 32
         self.cancel = threading.Event()
 
-    def run_observation(self, *, changed_scope=False, changed_head=False, wrong_peer=False, stale=False, responder=True):
-        endpoint = str(Path(tempfile.mkdtemp(dir=self.tmp.name)) / 'status.sock')
-        started = threading.Event()
+    def run_observation(self, *, changed_scope=False, changed_head=False, wrong_peer=False, stale=False,
+                        responder=True, legacy=False, partial=False, stale_disk=False, invalid_disk=False):
+        directory = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        listening = Queue()
+        self.offers = []
         head_reads = 0
 
         def exact_head(_):
@@ -42,34 +45,46 @@ class RelayRuntimeStatusTests(unittest.TestCase):
         @contextmanager
         def listen():
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                endpoint = str(directory / f'status-{len(self.offers)}.sock')
                 listener.bind(endpoint)
                 listener.listen(1)
                 listener.setblocking(False)
-                started.set()
+                listening.put(endpoint)
                 yield listener
 
         def reply():
-            if not started.wait(1):
-                return
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-                try:
-                    peer.connect(endpoint)
-                    deadline = time.monotonic() + 1
-                    nonce = _read_frame(peer, 32, deadline)
-                    now = time.time_ns() // 1_000_000
-                    raw = json.dumps({
-                        'version': 1, 'serverId': '7' * 32, 'observedAtMs': now - (6000 if stale else 0),
-                        'desiredMode': 'running', 'appliedMode': None, 'health': 'unknown', 'pressure': 'unknown',
-                        'metrics': {'profiles': {'value': 2}},
-                    }).encode()
-                    scope = dict(self.binding, runtimeId='8' * 32) if changed_scope else self.binding
-                    fields = (*scope.values(), str(self.head['revision']), self.head['operation'], self.head['digest'],
-                              nonce.hex(), hashlib.sha256(raw).hexdigest())
-                    mac = _relay_host_mac(self.secret, 'pawtalk-relay-runtime-status-reply-v1', fields)
-                    _send_frame(peer, bytes.fromhex(mac) + raw, deadline)
-                except (OSError, ValueError):
-                    if not wrong_peer:
-                        raise
+            for attempt in range(2 if legacy else 1):
+                endpoint = listening.get(timeout=1)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                    try:
+                        peer.connect(endpoint)
+                        deadline = time.monotonic() + 1
+                        nonce = _read_frame(peer, 32, deadline)
+                        marker = peer.recv(1)
+                        self.offers.append(marker)
+                        if legacy and attempt == 0:
+                            continue
+                        if partial:
+                            peer.sendall(b'\x00')
+                            return
+                        now = time.time_ns() // 1_000_000 - (6000 if stale else 0)
+                        document = {
+                            'version': 1, 'serverId': '7' * 32, 'observedAtMs': now,
+                            'desiredMode': 'running', 'appliedMode': None, 'health': 'unknown', 'pressure': 'unknown',
+                            'metrics': {'profiles': {'value': 2}, 'connections': {'value': 1, 'limit': 3}},
+                        }
+                        if marker:
+                            document['disk'] = {'observedAtMs': now - 20, 'expiresAtMs': now if stale_disk else now + 2500,
+                                                'freeBytes': False if invalid_disk else 0, 'minimum': 20, 'recovery': 40}
+                        raw = json.dumps(document).encode()
+                        scope = dict(self.binding, runtimeId='8' * 32) if changed_scope else self.binding
+                        fields = (*scope.values(), str(self.head['revision']), self.head['operation'], self.head['digest'],
+                                  (marker + nonce).hex(), hashlib.sha256(raw).hexdigest())
+                        mac = _relay_host_mac(self.secret, 'pawtalk-relay-runtime-status-reply-v1', fields)
+                        _send_frame(peer, bytes.fromhex(mac) + raw, deadline)
+                    except (OSError, ValueError):
+                        if not wrong_peer:
+                            raise
 
         with ExitStack() as cleanup:
             fd = os.pidfd_open(os.getpid())
@@ -85,12 +100,28 @@ class RelayRuntimeStatusTests(unittest.TestCase):
 
     def test_private_status_round_trip_projects_only_observed_aggregates(self):
         status = self.run_observation()
-        self.assertEqual(set(status), {'observedAtMs', 'metrics'})
-        self.assertEqual(status['metrics'], {'profiles': {'value': 2}})
+        self.assertEqual(set(status), {'observedAtMs', 'metrics', 'disk'})
+        self.assertEqual(status['metrics'], {'profiles': {'value': 2}, 'connections': {'value': 1, 'limit': 3}})
+        self.assertEqual({key: status['disk'][key] for key in ('freeBytes', 'minimum', 'recovery')},
+                         {'freeBytes': 0, 'minimum': 20, 'recovery': 40})
+
+    def test_only_clean_pre_response_close_falls_back_to_legacy(self):
+        self.assertNotIn('disk', self.run_observation(legacy=True))
+        self.assertEqual(self.offers, [b'\x02', b''])
+        with self.assertRaises(ValueError):
+            self.run_observation(partial=True)
+        self.assertEqual(self.offers, [b'\x02'])
+
+    def test_disk_timestamp_is_independent_and_invalid_disk_is_denied(self):
+        self.assertNotIn('disk', self.run_observation(stale_disk=True))
+        with self.assertRaises(ValueError):
+            self.run_observation(invalid_disk=True)
+        self.assertEqual(self.offers, [b'\x02'])
 
     def test_wrong_runtime_proof(self):
         with self.assertRaisesRegex(ValueError, 'authenticate this request'):
             self.run_observation(changed_scope=True)
+        self.assertEqual(self.offers, [b'\x02'])
 
     def test_authority_changes_before_reply(self):
         with self.assertRaisesRegex(ValueError, 'authority changed'):
