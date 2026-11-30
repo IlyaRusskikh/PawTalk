@@ -62,7 +62,7 @@ async function readBootstrap(tx, key) {
     if (!Buffer.isBuffer(data) || !data.length || data.length > maxRowBytes) throw invalid();
     const row = JSON.parse(data.toString('utf8'));
     if (!exact(row, ['version', 'forward', 'reverse', 'peerSignalKey', 'initiator', 'expiresAtMs', 'permissionExpiresAtMs',
-      'attemptId', 'first', 'reply', 'ready']) ||
+      'attemptId', 'first', 'reply', 'ready', ...(Object.hasOwn(row ?? {}, 'inboundAcked') ? ['inboundAcked'] : [])]) ||
         row.version !== 1 || !isId(row.forward) || !isId(row.reverse) || row.forward === row.reverse ||
         !isId(row.peerSignalKey) || typeof row.initiator !== 'boolean' || !positive(row.expiresAtMs) ||
         !positive(row.permissionExpiresAtMs) || row.expiresAtMs > row.permissionExpiresAtMs || typeof row.ready !== 'boolean') throw invalid();
@@ -72,6 +72,7 @@ async function readBootstrap(tx, key) {
         (row.reply !== null && row.first === null) || row.ready !== (row.initiator ? row.reply !== null : row.reply?.accepted === true)) {
       throw invalid();
     }
+    if (row.inboundAcked !== undefined && (row.inboundAcked !== true || !(row.initiator ? row.reply : row.first))) throw invalid();
     return row;
   } finally {
     if (Buffer.isBuffer(data)) data.fill(0);
@@ -151,7 +152,7 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
     return now;
   }
 
-  async function writer(capability, expiry, signal, work, { checkOther = false, retireUnsent = false } = {}) {
+  async function writer(capability, expiry, signal, work, { checkOther = false, retireUnsent = false, readRenewed = false } = {}) {
     const primary = capability === forward ? a : b;
     const other = capability === forward ? b : a;
     // Both capabilities share local grant and roster locks. Validate each
@@ -163,6 +164,9 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
       const row = await readBootstrap(tx, key);
       if (row && (row.forward !== f || row.reverse !== r || row.initiator !== initiator || row.peerSignalKey !== peerSignalKey ||
           row.permissionExpiresAtMs !== maximumExpiry)) {
+        if (readRenewed && row.ready && row.initiator === initiator && row.peerSignalKey === peerSignalKey) {
+          return work(tx, row, true);
+        }
         // A replaced claim can only belong to a never-encrypted attempt: no
         // first packet exists and the earlier paired permission has expired.
         if (retireUnsent && row.initiator && !row.first && !row.ready && row.peerSignalKey === peerSignalKey &&
@@ -341,8 +345,13 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
       }
       const accepted = await transfer(inbound, transport, 'acknowledge', { ...reference, digest: marker.digest },
         expiresAtMs, signal, row => observed(row)?.digest === marker.digest);
-      return accepted?.status === 'acknowledged' ?
-        { status: before ? 'duplicate' : initiator ? 'confirmed' : 'confirmation-staged' } : retry;
+      if (accepted?.status !== 'acknowledged') return retry;
+      await writer(inbound, expiresAtMs, signal, async (tx, row) => {
+        if (observed(row)?.digest !== marker.digest) throw new Retired();
+        if (!row.inboundAcked) await writeBootstrap(tx, key, { ...row, inboundAcked: true });
+        return true;
+      });
+      return { status: before ? 'duplicate' : initiator ? 'confirmed' : 'confirmation-staged' };
     } catch (error) {
       return error instanceof Retired ? unavailable : retry;
     }
@@ -358,7 +367,33 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
       return error instanceof Retired ? unavailable : retry;
     }
   }
-  return Object.freeze({ stage, sendPending, receive, status });
+
+  // Only the trusted worker sees a durable packet reference. Once a received
+  // packet is authenticated, retries need no pending-list discovery or ratchet.
+  async function plan({ signal } = {}) {
+    try {
+      return await writer(outbound, maximumExpiry, signal, (_tx, row, renewed) => {
+        if (renewed) return Object.freeze({ status: 'ready' });
+        const now = current(maximumExpiry, signal);
+        const expired = row && row.expiresAtMs <= now;
+        const received = initiator ? row?.reply : row?.first;
+        const sent = initiator ? row?.first : row?.reply;
+        return Object.freeze({
+          status: row?.ready ? 'ready' : expired ? 'expired' : row ? 'pending' : 'none',
+          ...(row && { expiresAtMs: row.expiresAtMs }),
+          stage: !expired && initiator && !sent,
+          send: !expired && !!sent && !sent.accepted && !row.ready,
+          publish: !expired && !initiator && !received,
+          discover: !expired && !received && (!initiator || !!sent),
+          reference: !expired && received && !row.inboundAcked ?
+            referenceOf(inbound.context, received.envelopeId, row.expiresAtMs) : null,
+        });
+      }, { checkOther: true, readRenewed: true });
+    } catch (error) {
+      return error instanceof Retired ? unavailable : retry;
+    }
+  }
+  return Object.freeze({ stage, sendPending, receive, status, plan });
 }
 
 module.exports = { createDMOwnDeviceBootstrap, permitsEstablishedOwnDeviceSync };

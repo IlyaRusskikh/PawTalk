@@ -12,6 +12,7 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { createDMOwnDeviceBootstrap } = require('../electron/dm-own-device-bootstrap.cjs');
+const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/friends-native-own-device-bootstrap.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
@@ -201,6 +202,7 @@ async function httpsMailbox(input, context, connect) {
 }
 
 async function establish({ api, writer, replica, clock, exchangePreKey, bootstrap }) {
+  if (bootstrap) return bootstrap();
   const local = await replica.storage.transaction(tx => readFriendsSignalIdentity(api, tx, replica.local));
   assert.ok(local?.privateKey);
   const oneTime = api.PrivateKey.generate();
@@ -223,7 +225,6 @@ async function establish({ api, writer, replica, clock, exchangePreKey, bootstra
     signedPreKeySignature: enc(signedSignature), ecPreKeyId: 21, ecPreKeyPublic: enc(ecPublic.serialize()),
     pqPreKeyId: 23, pqPreKeyPublic: enc(pqPublic.serialize()), pqPreKeySignature: enc(pqSignature),
   };
-  if (bootstrap) return bootstrap(publication);
   const bundle = exchangePreKey ? await exchangePreKey(publication)
     : api.PreKeyBundle.new(local.registrationId, 1, 21, ecPublic, 22, signedPublic, signedSignature, identity, 23, pqPublic, pqSignature);
   const bind = (party, peer) => createDMSignalBinding({ api, local: party.local,
@@ -342,7 +343,6 @@ async function exercise() {
       routeRevision: input?.routeRevision ?? 11, expiresAtMs: input?.expiresAtMs ?? clock() + 60_000 };
     const signal = new AbortController().signal;
     let active = true;
-    let reverseLive = true;
     const reverseContext = input?.reverseRouteRevision === undefined ? null : { ...context,
       senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,
       routeRevision: input.reverseRouteRevision, expiresAtMs: input.reverseExpiresAtMs };
@@ -376,7 +376,7 @@ async function exercise() {
               identity: { get: () => profile }, devices: party.devices, rosters: party.rosters, storage, api,
               admissions: new FriendsRelayAdmissions({ storage, profileId: profile.profileId, clock }),
               profileId: profile.profileId, deviceId, role,
-              requireCurrent: () => active && (selected !== reverseContext || reverseLive) && party.storage === storage,
+              requireCurrent: () => active && party.storage === storage,
               senderDeviceId: selected.senderDeviceId, recipientDeviceId: selected.recipientDeviceId,
               route: selected.route, openTLS: openControlTLS, clock,
             });
@@ -432,9 +432,8 @@ async function exercise() {
       assert.equal(retry.expiresAtMs, first.expiresAtMs);
       return first.bundle;
     } : undefined;
-    const bootstrap = reverseContext ? async publication => {
+    const bootstrap = reverseContext ? async () => {
       const mainReverse = resolver(writer, mainDevice, replica, reverseContext);
-      const replicaReverse = resolver(replica, ownDevice, writer, reverseContext);
       function controlledAuthority(party, selected, peerSignalProof, time = clock) {
         return createFriendsOwnDeviceSyncAuthority({ api, clock: time, rosters: party.rosters, devices: party.devices,
           identity: { get: () => profile }, readPermission: () => ({ context: selected, peerSignalProof,
@@ -474,75 +473,92 @@ async function exercise() {
       assert.notEqual(attempts[0], attempts[1]);
       assert.equal(attempts[1], attempts[2], 'retry reuses only the current reserved claim');
       console.log('PASS expired never-encrypted bootstrap can be replaced only after its paired permission expires');
-      const responseMailbox = await httpsMailbox(input, reverseContext, async (role, openTLS) => {
-        const authority = role === 'sender' ? replicaReverse : mainReverse;
-        const devices = role === 'sender' ? replica.devices : writer.devices;
-        return openOwnDeviceRelayMailbox({ capability: await acquire(authority, role), devices, openTLS, signal });
-      });
+      let selected = false;
+      let heldSelection = false;
+      let workerOpens = 0;
+      const createWorker = (party, selectedPeer = party === writer ? ownDevice.deviceId : mainDevice.deviceId) => {
+        const store = party.storage;
+        const requireCurrent = () => active && selected && store === party.storage;
+        return createNativeFriendsOwnDeviceBootstrapWorker({ api, identity: { get: () => profile }, devices: party.devices,
+          rosters: party.rosters, storage: store, clock, signal, packetTTL: 15_000, preKeyTTL: 30_000,
+          selection: { profileId: profile.profileId, deviceId: party.local.deviceId, route: context.route,
+            peerDeviceId: selectedPeer, requireCurrent,
+            withCurrent: work => requireCurrent() && heldSelection ? work() : null },
+          openTLS: (...args) => { workerOpens++; return rawControlTLS(...args); } });
+      };
+      assert.equal(await createWorker(writer), null, 'no current selection means no permission lookups or prekey work');
+      assert.equal(workerOpens, 0);
+      selected = true;
+      const staleSelection = await createWorker(writer);
+      try {
+        assert.deepEqual(await staleSelection.poll(), { status: 'unavailable' });
+        assert.equal(workerOpens, 0, 'a retired protected selection must be checked before dialing');
+      } finally {
+        await staleSelection.close();
+      }
+      heldSelection = true;
+      const unknownPeer = await createWorker(writer, stranger.deviceId);
+      try {
+        assert.deepEqual(await unknownPeer.poll(), { status: 'awaiting-permission' });
+        assert.equal(workerOpens, 0, 'an unconfirmed sibling cannot use the selected route');
+      } finally {
+        await unknownPeer.close();
+      }
+      let initiator;
+      let responder;
+      let responseViewer;
       try {
         const expiresAtMs = clock() + 15_000;
-        const create = async source => {
-          const party = source ? writer : replica;
-          return createDMOwnDeviceBootstrap({ api, storage: party.storage, clock,
-            forward: await acquire(source ? mainAuthority : replicaAuthority, source ? 'sender' : 'recipient'),
-            reverse: await acquire(source ? mainReverse : replicaReverse, source ? 'recipient' : 'sender') });
-        };
-        let initiator = await create(true);
-        let responder = await create(false);
         const opposite = await acquire(mainReverse, 'recipient');
         const original = await acquire(mainAuthority, 'sender');
         assert.throws(() => createDMOwnDeviceBootstrap({ api, storage: writer.storage, clock, forward: opposite, reverse: original }),
           /Invalid protected own-device Signal bootstrap/);
-        const forwardSender = await transport('sender');
-        const forwardRecipient = await transport('recipient');
-        assert.equal(forwardSender.supportsPreKey, true);
-        await forwardRecipient.publishSignalPreKey(signFriendsSignalPreKeyProof({
-          devicePrivateKey: ownDevice.privateKey, relayId: context.route.relayId, generationId: context.route.generationId,
-          profileId: context.profileId, deviceId: ownDevice.deviceId, rosterHead: context.rosterHead,
-          expiresAtMs: Math.min(context.expiresAtMs, clock() + 30_000), classification: 'ordinary', ...publication,
-        }), { signal, withSend: start => start() });
-        assert.deepEqual(await initiator.stage({ transport: forwardSender, expiresAtMs, signal }), { status: 'staged' });
+        initiator = await createWorker(writer);
+        responder = await createWorker(replica);
+        assert.deepEqual(await responder.poll(), { status: 'establishing' }); // Native prekey is allocated, signed and published.
+        assert.deepEqual(await initiator.poll(), { status: 'establishing' }); // First submit succeeds but its reply is lost.
         const preConfirmation = createDMOwnDeviceSync({ api, storage: writer.storage, clock,
           capability: await acquire(mainAuthority, 'sender') });
         assert.deepEqual(await preConfirmation.stageNickname({ operationId: randomBytes(16).toString('hex'),
           expectedRevision: 0, nickname: 'must not leave before Signal confirmation', expiresAtMs }), { status: 'unavailable' });
-        reverseLive = false;
-        assert.deepEqual(await initiator.sendPending({ transport: forwardSender, signal }), { status: 'unavailable' });
-        assert.equal(mailbox.submits.length, 0);
-        reverseLive = true;
-        assert.deepEqual(await initiator.sendPending({ transport: forwardSender, signal }), { status: 'retry' });
         const initial = await mailbox.reference();
+        const observe = { signal, withSend: start => start() };
+        const before = await (await transport('recipient')).fetch(initial, observe);
+        assert.equal(before.ciphertext[0], api.CiphertextMessageType.PreKey);
+        await initiator.close();
         await writer.storage.close();
         writer.storage = writer.open('open');
-        initiator = await create(true);
-        assert.deepEqual(await initiator.stage({ transport: await transport('sender'), expiresAtMs, signal }), { status: 'already-staged' });
-        assert.deepEqual(await initiator.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted' });
-        assert.equal(mailbox.submits[0][0], api.CiphertextMessageType.PreKey);
-        assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
-        assert.deepEqual(await responder.receive({ reference: initial, transport: await transport('recipient'), signal }), { status: 'retry' });
+        initiator = await createWorker(writer);
+        assert.deepEqual(await initiator.poll(), { status: 'establishing' });
+        assert.deepEqual(await mailbox.reference(), initial);
+        const retried = await (await transport('recipient')).fetch(initial, observe);
+        assert.deepEqual(retried.ciphertext, before.ciphertext);
+        assert.deepEqual(await responder.poll(), { status: 'establishing' }); // Durable first + reply, forward ACK answer lost.
+        assert.deepEqual(await (await transport('recipient')).pending(), { items: [], nextCursor: null });
+        await responder.close();
         await replica.storage.close();
         replica.storage = replica.open('open');
-        responder = await create(false);
-        assert.deepEqual(await responder.receive({ reference: initial, transport: await transport('recipient'), signal }), { status: 'duplicate' });
-        assert.deepEqual(mailbox.counts(), [1, 1]);
+        responder = await createWorker(replica);
         const preConfirmationRecipient = createDMOwnDeviceSync({ api, storage: replica.storage, clock,
           capability: await acquire(replicaAuthority, 'recipient') });
         assert.deepEqual(await preConfirmationRecipient.readNickname(), { status: 'unavailable' });
-        assert.deepEqual(await responder.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
-        assert.deepEqual(await initiator.status({ signal }), { status: 'pending', expiresAtMs });
-        assert.deepEqual(await responder.sendPending({ transport: await responseMailbox.transport('sender'), signal }),
-          { status: 'relay-accepted' });
-        const response = await responseMailbox.reference();
-        assert.equal(responseMailbox.submits[0][0], api.CiphertextMessageType.Whisper);
-        assert.deepEqual(await initiator.receive({ reference: initial, transport: await responseMailbox.transport('recipient'), signal }),
-          { status: 'unavailable' });
-        assert.deepEqual(await initiator.receive({ reference: response, transport: await responseMailbox.transport('recipient'), signal }),
-          { status: 'confirmed' });
-        assert.deepEqual(await initiator.receive({ reference: response, transport: await responseMailbox.transport('recipient'), signal }),
-          { status: 'duplicate' });
-        assert.deepEqual(responseMailbox.counts(), [1, 1]);
-        assert.deepEqual(await initiator.status({ signal }), { status: 'ready', expiresAtMs });
-        assert.deepEqual(await responder.status({ signal }), { status: 'ready', expiresAtMs });
+        assert.deepEqual(await responder.poll(), { status: 'ready' }); // Exact stored first ACK and reverse outbox resume.
+        responseViewer = await openOwnDeviceRelayMailbox({ capability: await acquire(mainReverse, 'recipient'),
+          devices: writer.devices, openTLS: rawControlTLS, signal });
+        const responses = await responseViewer.pending();
+        assert.equal(responses.items.length, 1);
+        assert.equal((await responseViewer.fetch(responses.items[0], observe)).ciphertext[0], api.CiphertextMessageType.Whisper);
+        assert.deepEqual(await initiator.poll(), { status: 'ready' });
+        assert.deepEqual(await responseViewer.pending(), { items: [], nextCursor: null });
+        assert.deepEqual(initiator.status(), { status: 'ready' });
+        assert.deepEqual(responder.status(), { status: 'ready' });
+        const stable = workerOpens;
+        assert.deepEqual(await initiator.poll(), { status: 'ready' });
+        assert.deepEqual(await responder.poll(), { status: 'ready' });
+        assert.equal(workerOpens, stable, 'a completed pair does not churn role sessions');
+        selected = false;
+        assert.deepEqual(await initiator.poll(), { status: 'unavailable' });
+        assert.equal(workerOpens, stable, 'a revoked selection performs no further handoff');
         const renewedContext = { ...context, route: { ...context.route, tlsFingerprint: id() },
           routeRevision: context.routeRevision + 1, expiresAtMs: Math.min(context.expiresAtMs, clock() + 30_000) };
         async function renewedProgress(peerSignalProof) {
@@ -561,9 +577,10 @@ async function exercise() {
           devicePrivateKey: ownDevice.privateKey });
         assert.deepEqual(await renewedProgress(changedSignalProof), { status: 'unavailable' });
         mailbox.resetAndLoseNextAnswers();
-        console.log(`PASS real pinned HTTPS Signal PreKey and reverse Whisper bootstrap with lost replies and reopened encrypted stores (${openedPermissions} permission and ${openedMailboxes} mailbox opens)`);
+        console.log(`PASS native worker provisioned prekey, retried exact PreKey, and settled authenticated reverse Whisper after both stores reopened (${workerOpens} worker TLS opens)`);
       } finally {
-        responseMailbox.close();
+        responseViewer?.close();
+        await Promise.all([initiator?.close(), responder?.close()]);
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });

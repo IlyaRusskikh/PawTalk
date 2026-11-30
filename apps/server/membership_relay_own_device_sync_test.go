@@ -380,7 +380,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	// The combined scenario retains earlier connection grants while testing both directions and storage reopens.
-	fixture := newOwnDeviceRelayTestFixture(t, ctx, 40)
+	fixture := newOwnDeviceRelayTestFixture(t, ctx, 48)
 	fixture.base.gate.runtime.ownDeviceSync = true
 	permission := fixture.permission
 	reverse := permission
