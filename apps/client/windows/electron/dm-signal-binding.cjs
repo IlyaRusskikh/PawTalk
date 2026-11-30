@@ -382,6 +382,9 @@ function createDMSignalBinding({ api, local, peer }) {
     }
 
     return Object.freeze({
+      async hasCurrentSession() {
+        return (await sessions.getSession(remoteAddress))?.hasCurrentState() === true;
+      },
       async prepareSession(bundle) {
         if (!(bundle instanceof api.PreKeyBundle) || bundle.deviceId() !== nativeDevice || !bundle.identityKey().equals(remoteKey) ||
           bundle.preKeyId() === null || bundle.preKeyPublic() === null || !bundle.kyberPreKeyPublic()) {
@@ -397,7 +400,13 @@ function createDMSignalBinding({ api, local, peer }) {
         }
         return wire;
       },
-      decryptMessage: (address, wire) => decrypt(address, wire, false),
+      async decryptMessage(address, wire, { requireFreshSession = false } = {}) {
+        if (requireFreshSession && (wire?.[0] !== api.CiphertextMessageType.PreKey ||
+            (await sessions.getSession(remoteAddress))?.hasCurrentState())) {
+          throw new DMSignalPacketRejected('Own-device bootstrap requires a fresh Signal session');
+        }
+        return decrypt(address, wire, false);
+      },
       encryptReceipt: (address, plaintext) => encrypt(address, plaintext, false),
       decryptReceipt: (address, wire) => decrypt(address, wire, true),
     });

@@ -35,11 +35,11 @@ type ownDeviceRelayTestFixture struct {
 	peerProfile                        string
 }
 
-func newOwnDeviceRelayTestFixture(t *testing.T, ctx context.Context) ownDeviceRelayTestFixture {
+func newOwnDeviceRelayTestFixture(t *testing.T, ctx context.Context, maxSessions int) ownDeviceRelayTestFixture {
 	t.Helper()
 	fixture := newRelayRosterTestFixture(t)
 	fixture.now = time.Now().UTC().Truncate(time.Millisecond)
-	fixture.limits.MaxActive = 20
+	fixture.limits.MaxActive = maxSessions
 	fixture.limits.ChallengeTTL = 10 * time.Second
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 32}
 	host := directConsentHostFixture{confirmed: testRelayAuthorityGenesis(t, fixture, authority)}
@@ -146,7 +146,7 @@ func newOwnDeviceRelayTestFixture(t *testing.T, ctx context.Context) ownDeviceRe
 func TestRelayOwnDeviceSyncDefaultOff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	fixture := newOwnDeviceRelayTestFixture(t, ctx)
+	fixture := newOwnDeviceRelayTestFixture(t, ctx, 20)
 	permission := fixture.permission
 	peer := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(fixture.mailbox, 8))(ctx)
 	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
@@ -158,7 +158,7 @@ func TestRelayOwnDeviceSyncDefaultOff(t *testing.T) {
 func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	fixture := newOwnDeviceRelayTestFixture(t, ctx)
+	fixture := newOwnDeviceRelayTestFixture(t, ctx, 20)
 	permission, gate := fixture.permission, fixture.base.gate
 	gate.runtime.ownDeviceSync = true
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
@@ -379,8 +379,18 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
-	fixture := newOwnDeviceRelayTestFixture(t, ctx)
+	// The combined scenario retains earlier connection grants while testing both directions and storage reopens.
+	fixture := newOwnDeviceRelayTestFixture(t, ctx, 40)
 	fixture.base.gate.runtime.ownDeviceSync = true
+	permission := fixture.permission
+	reverse := permission
+	reverse.SenderDevice, reverse.RecipientDevice = permission.RecipientDevice, permission.SenderDevice
+	reverse.ExpiresMS = fixture.base.now.Add(90 * time.Second).UnixMilli()
+	if _, err := fixture.base.gate.change(ctx, strings.Repeat("f", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return storeRelayOwnDevicePermission(ctx, tx, fixture.base.scope, fixture.base.now, 0, reverse)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
 	var submitLost, ackLost atomic.Bool
@@ -404,13 +414,13 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	permission := fixture.permission
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	input, err := json.Marshal(map[string]any{
 		"dialOrigin": server.URL, "origin": "https://relay.pawtalk.net", "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"relayId": fixture.base.scope.RelayID, "generationId": fixture.base.scope.GenerationID,
 		"tlsFingerprint": hex.EncodeToString(fingerprint[:]), "profileId": permission.ProfileID, "rosterHead": permission.RosterHead,
 		"routeRevision": permission.Revision, "expiresAtMs": permission.ExpiresMS, "roster": fixture.proof,
+		"reverseRouteRevision": reverse.Revision, "reverseExpiresAtMs": reverse.ExpiresMS,
 		"grantId": permission.GrantID, "ownDevicePreKey": true,
 		"writerSeed": hex.EncodeToString(fixture.writer.Seed()), "replicaSeed": hex.EncodeToString(fixture.replica.Seed()),
 	})

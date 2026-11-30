@@ -6,6 +6,7 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
+const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
 const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
   require('./friends-history-attachment-transfer.cjs');
 
@@ -184,8 +185,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   function writer(source, deadline, work) {
-    return authority.withCurrent(() => source.transaction(tx => {
+    return authority.withCurrent(() => source.transaction(async tx => {
       current(deadline);
+      if (!await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey)) throw new ScopeLost();
       return work(tx);
     }, () => current(deadline)));
   }

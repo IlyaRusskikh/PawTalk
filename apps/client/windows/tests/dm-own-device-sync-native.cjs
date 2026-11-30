@@ -11,6 +11,7 @@ const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../..
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
+const { createDMOwnDeviceBootstrap } = require('../electron/dm-own-device-bootstrap.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
@@ -38,6 +39,8 @@ app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-background-networking');
 const id = () => randomBytes(32).toString('hex');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+let openedPermissions = 0;
+let openedMailboxes = 0;
 const signFrame = (key, bytes) => sign(null, bytes, key).toString('base64url');
 const address = (sender, recipient) => ({ senderProfileId: sender.profileId, senderDeviceId: sender.deviceId,
   recipientProfileId: recipient.profileId, recipientDeviceId: recipient.deviceId, envelopeId: id() });
@@ -114,6 +117,8 @@ async function httpsMailbox(input, context, connect) {
   const submits = [];
   const settled = new Set();
   let reads = 0;
+  let loseSubmit = false;
+  let loseAck = false;
   const openTLS = fixtureTLS({ origin: input.dialOrigin, certPem: input.certPem }, context.route.origin,
     context.route.tlsFingerprint, { pinOnly: true });
 
@@ -121,7 +126,14 @@ async function httpsMailbox(input, context, connect) {
     const current = sessions.get(role);
     if (current?.requireCurrent()) return current;
     current?.close();
-    const next = await connect(role, openTLS);
+    openedMailboxes++;
+    let next;
+    try {
+      next = await connect(role, openTLS);
+    } catch (error) {
+      throw new Error(`Fixture ${role} mailbox handshake failed after ${openedPermissions} permission and ${openedMailboxes} mailbox opens`,
+        { cause: error });
+    }
     sessions.set(role, next);
     return next;
   }
@@ -132,13 +144,22 @@ async function httpsMailbox(input, context, connect) {
     const scoped = await session(role);
     if (role === 'sender') return Object.freeze({ ...scoped, async submit(packet, guard) {
       submits.push(Buffer.from(packet.ciphertext));
-      return scoped.submit(packet, guard);
+      const result = await scoped.submit(packet, guard);
+      if (loseSubmit) {
+        loseSubmit = false;
+        throw new Error('test lost committed submit response');
+      }
+      return result;
     } });
     return Object.freeze({ ...scoped, async fetch(reference, guard) {
       reads++;
       return scoped.fetch(reference, guard);
     }, async acknowledge(reference, guard) {
       const result = await scoped.acknowledge(reference, guard);
+      if (loseAck) {
+        loseAck = false;
+        throw new Error('test lost committed ACK response');
+      }
       settled.add(reference.address.envelopeId);
       return result;
     } });
@@ -158,6 +179,13 @@ async function httpsMailbox(input, context, connect) {
     await assert.rejects(sender.submit({ ...invalid, address: { ...invalid.address, recipientDeviceId: id() } },
       { withSend() { assert.fail('an unselected sibling must never reach the wire handoff'); } }), { code: 'DM_RELAY_MAILBOX_INVALID' });
     return { forSender, forRecipient, transport, submits, counts: () => [reads, settled.size], acceptAck() {},
+      resetAndLoseNextAnswers() {
+        submits.length = 0;
+        settled.clear();
+        reads = 0;
+        loseSubmit = true;
+        loseAck = true;
+      },
       async reference() {
         const { items, nextCursor } = await (await session('recipient')).pending();
         assert.equal(items.length, 1);
@@ -172,7 +200,7 @@ async function httpsMailbox(input, context, connect) {
   }
 }
 
-async function establish({ api, writer, replica, clock, exchangePreKey }) {
+async function establish({ api, writer, replica, clock, exchangePreKey, bootstrap }) {
   const local = await replica.storage.transaction(tx => readFriendsSignalIdentity(api, tx, replica.local));
   assert.ok(local?.privateKey);
   const oneTime = api.PrivateKey.generate();
@@ -190,11 +218,14 @@ async function establish({ api, writer, replica, clock, exchangePreKey }) {
     kyber: api.KyberPreKeyRecord.new(23, clock(), pq, pqSignature),
   }));
   const enc = value => Buffer.from(value).toString('base64url');
-  const bundle = exchangePreKey ? await exchangePreKey({ registrationId: local.registrationId,
+  const publication = { registrationId: local.registrationId,
     signalPublicKey: enc(identity.serialize()), signedPreKeyId: 22, signedPreKeyPublic: enc(signedPublic.serialize()),
     signedPreKeySignature: enc(signedSignature), ecPreKeyId: 21, ecPreKeyPublic: enc(ecPublic.serialize()),
     pqPreKeyId: 23, pqPreKeyPublic: enc(pqPublic.serialize()), pqPreKeySignature: enc(pqSignature),
-  }) : api.PreKeyBundle.new(local.registrationId, 1, 21, ecPublic, 22, signedPublic, signedSignature, identity, 23, pqPublic, pqSignature);
+  };
+  if (bootstrap) return bootstrap(publication);
+  const bundle = exchangePreKey ? await exchangePreKey(publication)
+    : api.PreKeyBundle.new(local.registrationId, 1, 21, ecPublic, 22, signedPublic, signedSignature, identity, 23, pqPublic, pqSignature);
   const bind = (party, peer) => createDMSignalBinding({ api, local: party.local,
     peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(peer.proof.signalPublicKey, 'base64url')) } });
   const forward = address(writer.local, replica.local);
@@ -210,6 +241,8 @@ async function establish({ api, writer, replica, clock, exchangePreKey }) {
   assert.deepEqual(await replica.storage.transaction(tx => inbound(tx).decryptMessage(forward, first)), initial);
   const reply = await replica.storage.transaction(tx => inbound(tx).encryptMessage(reverse, initial, { requireWhisper: true }));
   assert.deepEqual(await writer.storage.transaction(tx => outbound(tx).decryptMessage(reverse, reply)), initial);
+  await assert.rejects(replica.storage.transaction(tx => inbound(tx).decryptMessage(forward, first, { requireFreshSession: true })),
+    /requires a fresh Signal session/);
 }
 
 function localMailbox(context) {
@@ -309,9 +342,16 @@ async function exercise() {
       routeRevision: input?.routeRevision ?? 11, expiresAtMs: input?.expiresAtMs ?? clock() + 60_000 };
     const signal = new AbortController().signal;
     let active = true;
-    const openControlTLS = input && fixtureTLS({ origin: input.dialOrigin, certPem: input.certPem }, context.route.origin,
+    let reverseLive = true;
+    const reverseContext = input?.reverseRouteRevision === undefined ? null : { ...context,
+      senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,
+      routeRevision: input.reverseRouteRevision, expiresAtMs: input.reverseExpiresAtMs };
+    const rawControlTLS = input && fixtureTLS({ origin: input.dialOrigin, certPem: input.certPem }, context.route.origin,
       context.route.tlsFingerprint, { pinOnly: true });
-    const permissionReaders = new WeakMap();
+    const openControlTLS = rawControlTLS && ((...args) => {
+      openedPermissions++;
+      return rawControlTLS(...args);
+    });
     if (input) {
       for (const party of parties) {
         const admissions = new FriendsRelayAdmissions({ storage: party.storage, profileId: profile.profileId, clock });
@@ -323,20 +363,22 @@ async function exercise() {
         assert.equal(saved.status, 'saved');
       }
     }
-    function resolver(party, device, peer) {
+    function resolver(party, device, peer, selected = context) {
+      const permissionReaders = new WeakMap();
       const readPermission = input && device.deviceId === party.local.deviceId
         ? claim => {
           const { deviceId, role } = claim;
-          if (role !== (party === writer ? 'sender' : 'recipient')) return null;
+          if (role !== (deviceId === selected.senderDeviceId ? 'sender' : 'recipient')) return null;
           const storage = party.storage;
           let reader = permissionReaders.get(storage);
           if (!reader) {
             reader = createAdmittedOwnDeviceSyncPermissionReader({
               identity: { get: () => profile }, devices: party.devices, rosters: party.rosters, storage, api,
               admissions: new FriendsRelayAdmissions({ storage, profileId: profile.profileId, clock }),
-              profileId: profile.profileId, deviceId, role, requireCurrent: () => active && party.storage === storage,
-              senderDeviceId: context.senderDeviceId, recipientDeviceId: context.recipientDeviceId,
-              route: context.route, openTLS: openControlTLS, clock,
+              profileId: profile.profileId, deviceId, role,
+              requireCurrent: () => active && (selected !== reverseContext || reverseLive) && party.storage === storage,
+              senderDeviceId: selected.senderDeviceId, recipientDeviceId: selected.recipientDeviceId,
+              route: selected.route, openTLS: openControlTLS, clock,
             });
             permissionReaders.set(storage, reader);
           }
@@ -390,7 +432,141 @@ async function exercise() {
       assert.equal(retry.expiresAtMs, first.expiresAtMs);
       return first.bundle;
     } : undefined;
-    await establish({ api, writer, replica, clock, exchangePreKey });
+    const bootstrap = reverseContext ? async publication => {
+      const mainReverse = resolver(writer, mainDevice, replica, reverseContext);
+      const replicaReverse = resolver(replica, ownDevice, writer, reverseContext);
+      function controlledAuthority(party, selected, peerSignalProof, time = clock) {
+        return createFriendsOwnDeviceSyncAuthority({ api, clock: time, rosters: party.rosters, devices: party.devices,
+          identity: { get: () => profile }, readPermission: () => ({ context: selected, peerSignalProof,
+            requireCurrent: () => active, withCurrent: work => active ? work() : null }) });
+      }
+      const parked = await initializeParty({ name: 'unconsumed-bootstrap', native, api, device: mainDevice, profile, proof, clock });
+      parties.push(parked);
+      let controlledNow = clock();
+      const time = () => controlledNow;
+      const originalDeadline = controlledNow + 500;
+      const attempts = [];
+      async function plan(revision, expiry) {
+        const selected = { ...context, routeRevision: revision, expiresAtMs: expiry };
+        const response = { ...reverseContext, routeRevision: revision, expiresAtMs: expiry };
+        const authority = controlledAuthority(parked, selected, replica.proof, time);
+        const forward = await acquire(authority, 'sender');
+        const reverse = await acquire(controlledAuthority(parked, response, replica.proof, time), 'recipient');
+        const engine = createDMOwnDeviceBootstrap({ api, clock: time, storage: parked.storage, forward, reverse });
+        const transport = { context: selected, deviceId: mainDevice.deviceId, role: 'sender', requireCurrent: () => active,
+          async claimSignalPreKey(attemptId, { withSend }) {
+            await withSend(() => attempts.push(attemptId));
+            return null;
+          } };
+        return (expiresAtMs) => engine.stage({ transport, expiresAtMs, signal });
+      }
+      const originalPlan = await plan(41, originalDeadline);
+      const replacementPlan = await plan(42, originalDeadline + 500);
+      assert.deepEqual(await originalPlan(controlledNow + 100), { status: 'retry' });
+      controlledNow += 200;
+      assert.deepEqual(await replacementPlan(originalDeadline + 300), { status: 'unavailable' });
+      assert.equal(attempts.length, 1, 'a new scope cannot re-claim during the earlier paired permission');
+      controlledNow = originalDeadline;
+      assert.deepEqual(await originalPlan(originalDeadline - 400), { status: 'unavailable' });
+      assert.deepEqual(await replacementPlan(originalDeadline + 300), { status: 'retry' });
+      assert.deepEqual(await replacementPlan(originalDeadline + 300), { status: 'retry' });
+      assert.equal(attempts.length, 3);
+      assert.notEqual(attempts[0], attempts[1]);
+      assert.equal(attempts[1], attempts[2], 'retry reuses only the current reserved claim');
+      console.log('PASS expired never-encrypted bootstrap can be replaced only after its paired permission expires');
+      const responseMailbox = await httpsMailbox(input, reverseContext, async (role, openTLS) => {
+        const authority = role === 'sender' ? replicaReverse : mainReverse;
+        const devices = role === 'sender' ? replica.devices : writer.devices;
+        return openOwnDeviceRelayMailbox({ capability: await acquire(authority, role), devices, openTLS, signal });
+      });
+      try {
+        const expiresAtMs = clock() + 15_000;
+        const create = async source => {
+          const party = source ? writer : replica;
+          return createDMOwnDeviceBootstrap({ api, storage: party.storage, clock,
+            forward: await acquire(source ? mainAuthority : replicaAuthority, source ? 'sender' : 'recipient'),
+            reverse: await acquire(source ? mainReverse : replicaReverse, source ? 'recipient' : 'sender') });
+        };
+        let initiator = await create(true);
+        let responder = await create(false);
+        const opposite = await acquire(mainReverse, 'recipient');
+        const original = await acquire(mainAuthority, 'sender');
+        assert.throws(() => createDMOwnDeviceBootstrap({ api, storage: writer.storage, clock, forward: opposite, reverse: original }),
+          /Invalid protected own-device Signal bootstrap/);
+        const forwardSender = await transport('sender');
+        const forwardRecipient = await transport('recipient');
+        assert.equal(forwardSender.supportsPreKey, true);
+        await forwardRecipient.publishSignalPreKey(signFriendsSignalPreKeyProof({
+          devicePrivateKey: ownDevice.privateKey, relayId: context.route.relayId, generationId: context.route.generationId,
+          profileId: context.profileId, deviceId: ownDevice.deviceId, rosterHead: context.rosterHead,
+          expiresAtMs: Math.min(context.expiresAtMs, clock() + 30_000), classification: 'ordinary', ...publication,
+        }), { signal, withSend: start => start() });
+        assert.deepEqual(await initiator.stage({ transport: forwardSender, expiresAtMs, signal }), { status: 'staged' });
+        const preConfirmation = createDMOwnDeviceSync({ api, storage: writer.storage, clock,
+          capability: await acquire(mainAuthority, 'sender') });
+        assert.deepEqual(await preConfirmation.stageNickname({ operationId: randomBytes(16).toString('hex'),
+          expectedRevision: 0, nickname: 'must not leave before Signal confirmation', expiresAtMs }), { status: 'unavailable' });
+        reverseLive = false;
+        assert.deepEqual(await initiator.sendPending({ transport: forwardSender, signal }), { status: 'unavailable' });
+        assert.equal(mailbox.submits.length, 0);
+        reverseLive = true;
+        assert.deepEqual(await initiator.sendPending({ transport: forwardSender, signal }), { status: 'retry' });
+        const initial = await mailbox.reference();
+        await writer.storage.close();
+        writer.storage = writer.open('open');
+        initiator = await create(true);
+        assert.deepEqual(await initiator.stage({ transport: await transport('sender'), expiresAtMs, signal }), { status: 'already-staged' });
+        assert.deepEqual(await initiator.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted' });
+        assert.equal(mailbox.submits[0][0], api.CiphertextMessageType.PreKey);
+        assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
+        assert.deepEqual(await responder.receive({ reference: initial, transport: await transport('recipient'), signal }), { status: 'retry' });
+        await replica.storage.close();
+        replica.storage = replica.open('open');
+        responder = await create(false);
+        assert.deepEqual(await responder.receive({ reference: initial, transport: await transport('recipient'), signal }), { status: 'duplicate' });
+        assert.deepEqual(mailbox.counts(), [1, 1]);
+        const preConfirmationRecipient = createDMOwnDeviceSync({ api, storage: replica.storage, clock,
+          capability: await acquire(replicaAuthority, 'recipient') });
+        assert.deepEqual(await preConfirmationRecipient.readNickname(), { status: 'unavailable' });
+        assert.deepEqual(await responder.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
+        assert.deepEqual(await initiator.status({ signal }), { status: 'pending', expiresAtMs });
+        assert.deepEqual(await responder.sendPending({ transport: await responseMailbox.transport('sender'), signal }),
+          { status: 'relay-accepted' });
+        const response = await responseMailbox.reference();
+        assert.equal(responseMailbox.submits[0][0], api.CiphertextMessageType.Whisper);
+        assert.deepEqual(await initiator.receive({ reference: initial, transport: await responseMailbox.transport('recipient'), signal }),
+          { status: 'unavailable' });
+        assert.deepEqual(await initiator.receive({ reference: response, transport: await responseMailbox.transport('recipient'), signal }),
+          { status: 'confirmed' });
+        assert.deepEqual(await initiator.receive({ reference: response, transport: await responseMailbox.transport('recipient'), signal }),
+          { status: 'duplicate' });
+        assert.deepEqual(responseMailbox.counts(), [1, 1]);
+        assert.deepEqual(await initiator.status({ signal }), { status: 'ready', expiresAtMs });
+        assert.deepEqual(await responder.status({ signal }), { status: 'ready', expiresAtMs });
+        const renewedContext = { ...context, route: { ...context.route, tlsFingerprint: id() },
+          routeRevision: context.routeRevision + 1, expiresAtMs: Math.min(context.expiresAtMs, clock() + 30_000) };
+        async function renewedProgress(peerSignalProof) {
+          // Use the real protected native roster, credential and Signal
+          // records with a separately controlled fresh admission snapshot.
+          const renewed = controlledAuthority(writer, renewedContext, peerSignalProof);
+          const capability = await acquire(renewed, 'sender');
+          assert.ok(capability, 'the independent renewed permission remains valid before the local Signal pin check');
+          const history = { peerId: id(), transferId: randomBytes(16).toString('hex'), requireCurrent: () => active };
+          return createDMOwnDeviceSync({ api, clock, storage: writer.storage, capability, history }).readHistoryProgress();
+        }
+        assert.deepEqual(await renewedProgress(replica.proof),
+          { status: 'progress', stagedThrough: 0, relayAcceptedThrough: 0 });
+        const changedSignalProof = signFriendsSignalIdentityProof({ ...replica.local, rosterHead: context.rosterHead,
+          signalPublicKey: Buffer.from(api.PrivateKey.generate().getPublicKey().serialize()).toString('base64url'),
+          devicePrivateKey: ownDevice.privateKey });
+        assert.deepEqual(await renewedProgress(changedSignalProof), { status: 'unavailable' });
+        mailbox.resetAndLoseNextAnswers();
+        console.log(`PASS real pinned HTTPS Signal PreKey and reverse Whisper bootstrap with lost replies and reopened encrypted stores (${openedPermissions} permission and ${openedMailboxes} mailbox opens)`);
+      } finally {
+        responseMailbox.close();
+      }
+    } : undefined;
+    await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
     assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage,
       capability: { context, role: 'sender', deviceId: mainDevice.deviceId } }), /Invalid protected own-device sync record/);
     const sync = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
@@ -400,10 +576,11 @@ async function exercise() {
     const publication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Paw fixture profile',
       expiresAtMs: clock() + (input ? 15_000 : 30_000) };
     assert.deepEqual(await sender.stageNickname(publication), { status: 'staged', revision: 1 });
-    assert.deepEqual(await sender.sendPending({ transport: mailbox.forRecipient, signal }), { status: 'unavailable' });
-    assert.deepEqual(await sender.sendPending({ transport: { ...mailbox.forSender, context: { ...context, routeRevision: context.routeRevision + 1 } }, signal }),
+    assert.deepEqual(await sender.sendPending({ transport: await transport('recipient'), signal }), { status: 'unavailable' });
+    const currentSender = await transport('sender');
+    assert.deepEqual(await sender.sendPending({ transport: { ...currentSender, context: { ...context, routeRevision: context.routeRevision + 1 } }, signal }),
       { status: 'unavailable' });
-    assert.deepEqual(await sender.sendPending({ transport: mailbox.forSender, signal }), { status: 'retry' });
+    assert.deepEqual(await sender.sendPending({ transport: await transport('sender'), signal }), { status: 'retry' });
     assert.equal(mailbox.submits.length, 1);
     await writer.storage.close();
     writer.storage = writer.open('open');
@@ -414,7 +591,7 @@ async function exercise() {
     assert.equal(mailbox.submits.length, 2);
     assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
     const reference = await mailbox.reference();
-    assert.deepEqual(await receiver.receive({ reference, transport: mailbox.forRecipient, signal }), { status: 'retry' });
+    assert.deepEqual(await receiver.receive({ reference, transport: await transport('recipient'), signal }), { status: 'retry' });
     const expected = { status: 'ready', revision: 1, nickname: publication.nickname };
     assert.deepEqual(await receiver.readNickname(), expected);
     assert.deepEqual(mailbox.counts(), [1, 0]);
@@ -697,6 +874,7 @@ async function exercise() {
     assert.equal(await acquire(mainAuthority, 'sender'), null);
     console.log('PASS exact same-profile own device nickname sync with native Signal, separate SQLCipher stores and a disposable scoped ' +
       (input ? 'pinned Go HTTPS Relay mailbox' : 'local mailbox'));
+    if (reverseContext) console.log(`PASS joined HTTPS fixture completed with ${openedPermissions} permission and ${openedMailboxes} mailbox opens`);
   } finally {
     mailbox?.close?.();
     for (const party of parties) {
