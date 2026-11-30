@@ -150,6 +150,13 @@ func exchangeWindowsRelayJobSnapshot(ctx context.Context, transport *windowsRela
 }
 
 func windowsRelayPipeClientIs(pipe windows.Handle, expected *windows.SID) bool {
+	return windowsRelayPipeTokenAllowed(pipe, func(token windows.Token) bool {
+		user, err := token.GetTokenUser()
+		return err == nil && user.User.Sid.Equals(expected)
+	})
+}
+
+func windowsRelayPipeTokenAllowed(pipe windows.Handle, authorize func(windows.Token) bool) bool {
 	result := make(chan bool, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -168,8 +175,7 @@ func windowsRelayPipeClientIs(pipe windows.Handle, expected *windows.SID) bool {
 		thread, err := windows.GetCurrentThread()
 		allowed := false
 		if err == nil && windows.OpenThreadToken(thread, windows.TOKEN_QUERY, true, &token) == nil {
-			user, err := token.GetTokenUser()
-			allowed = err == nil && user.User.Sid.Equals(expected)
+			allowed = authorize(token)
 			token.Close()
 		}
 		if err := windows.RevertToSelf(); err != nil {

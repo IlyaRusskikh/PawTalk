@@ -20,7 +20,7 @@ var errWindowsRelayRecoverySelection = errors.New("Windows Relay recovery select
 
 // Internal host operation. Only LocalSystem can read the enrolled fence and
 // keep it across the stopped service check, detached proof and pointer commit.
-func selectWindowsRelayRecoveredCommunity(root, operation string) error {
+func selectWindowsRelayRecoveredCommunity(ctx context.Context, root, operation string) error {
 	root, local := windowsRelayLocalLaunchPath(root)
 	if !local || !windowsRelayLaunchHex(operation, 32) || !windowsRelayExistingParkRoot(root) {
 		return errWindowsRelayRecoverySelection
@@ -29,7 +29,7 @@ func selectWindowsRelayRecoveredCommunity(root, operation string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 310*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 310*time.Second)
 	defer cancel()
 	return withStoppedWindowsRelayRecovery(ctx, root, system, func(fence windows.Handle) error {
 		request, err := newWindowsRelayInstalledPlanRequest(root)

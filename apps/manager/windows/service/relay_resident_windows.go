@@ -98,9 +98,10 @@ func (owner *windowsRelayResidentOwner) beginShutdown() *windowsRelayManagedLaun
 }
 
 type windowsRelayResident struct {
-	owner  *windowsRelayResidentOwner
-	cancel context.CancelFunc
-	done   chan struct{}
+	owner        *windowsRelayResidentOwner
+	cancel       context.CancelFunc
+	done         chan struct{}
+	recoveryDone chan struct{}
 }
 
 func openWindowsRelayResident(ctx context.Context, root string) *windowsRelayResident {
@@ -113,6 +114,7 @@ func openWindowsRelayResident(ctx context.Context, root string) *windowsRelayRes
 	resident := &windowsRelayResident{
 		owner: &windowsRelayResidentOwner{root: root, life: ctx}, cancel: cancel,
 	}
+	resident.recoveryDone = resident.owner.openRecoveryPipe(ctx, system)
 	pipe, err := createWindowsRelayResidentPipe(windowsRelayResidentName(root), system)
 	if err != nil {
 		// The pipe is optional for ordinary Community maintenance.
@@ -139,6 +141,9 @@ func (resident *windowsRelayResident) close() {
 	if resident.done != nil {
 		<-resident.done
 	}
+	if resident.recoveryDone != nil {
+		<-resident.recoveryDone
+	}
 }
 
 func windowsRelayResidentName(root string) string {
@@ -163,6 +168,14 @@ func createWindowsRelayResidentPipe(name string, system *windows.SID) (windows.H
 }
 
 func (owner *windowsRelayResidentOwner) serve(ctx context.Context, transport *windowsRelayHostPipe, system *windows.SID) {
+	serveWindowsRelayLocalPipe(ctx, transport, func() {
+		call, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
+		defer cancel()
+		owner.exchange(call, transport, system)
+	})
+}
+
+func serveWindowsRelayLocalPipe(ctx context.Context, transport *windowsRelayHostPipe, exchange func()) {
 	for ctx.Err() == nil {
 		_, err := transport.overlapped(ctx, func(io *windows.Overlapped, _ *uint32) error {
 			err := windows.ConnectNamedPipe(transport.pipe, io)
@@ -175,9 +188,7 @@ func (owner *windowsRelayResidentOwner) serve(ctx context.Context, transport *wi
 			return
 		}
 		if err == nil {
-			call, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
-			owner.exchange(call, transport, system)
-			cancel()
+			exchange()
 		}
 		if err := windows.DisconnectNamedPipe(transport.pipe); err != nil && !errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
 			return
