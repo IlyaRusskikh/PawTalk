@@ -1,6 +1,8 @@
 """Private Manager framing and authentication tests with an in-memory channel."""
 
 from contextlib import contextmanager
+from dataclasses import replace
+from io import BytesIO
 import hashlib
 import hmac
 import json
@@ -27,8 +29,9 @@ from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
-    _with_current_relay_checkpoint_archive, export_relay_process_checkpoint, export_relay_process_recovery_pair,
-    verify_relay_checkpoint_archive,
+    _verify_room_archive_members, _with_current_relay_checkpoint_archive,
+    export_relay_process_checkpoint, export_relay_process_recovery_pair,
+    verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
@@ -36,7 +39,7 @@ from pawtalk_manager.relay_checkpoint_wire import (
     relay_process_checkpoint_capture, with_relay_process_checkpoint,
 )
 from pawtalk_manager.relay_final_checkpoint import (
-    _RelayFinalCheckpointPublisher, _STATE_FILE, _checkpoint_transaction, _read_record,
+    _RelayFinalCheckpointPublisher, _STATE_FILE, _checkpoint_transaction, _read_record, _write_record,
 )
 from pawtalk_manager.runtime import RelayRuntimeProcess
 
@@ -464,7 +467,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             else:
                 options.pop('retire_writer')
                 with patch.object(self.scope.manager.runtime, 'export_retired_relay_volume', side_effect=pair_room):
-                    path = export_relay_process_recovery_pair(self.scope.manager, listener, process, room_byte_limit=1024, **options)
+                    path = export_relay_process_recovery_pair(self.scope.manager, listener, process, room_byte_limit=64*1024, **options)
             self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
             self.assertEqual(child.stdout.read(), b'R')
             self.assertEqual([stopped for stopped, _ in states], [False, True])
@@ -477,7 +480,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
 
         def export(installed, stream, *, process, deadline, byte_limit):
             self.assertEqual(installed['project'], self.scope.binding['project'])
-            self.assertEqual(byte_limit, 1024)
+            self.assertEqual(byte_limit, 64*1024)
             with self.assertRaisesRegex(ValueError, 'process exited'):
                 process.require_live()
             self.assertLess(time.monotonic(), deadline)
@@ -490,6 +493,81 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         archive = path.parent.parent / ('relay-checkpoint-' + record['checkpointOperation'] + '.tar')
         self.assertEqual(record['relaySHA256'], hashlib.sha256(archive.read_bytes()).hexdigest())
         self.assertEqual(record['checkpointRevision'], 2)
+
+    def room_tar(self, *, unsafe=False, conflicts=()):
+        bytes_out = BytesIO()
+        with tarfile.open(fileobj=bytes_out, mode='w') as archive:
+            root = tarfile.TarInfo('./')
+            root.type = tarfile.DIRTYPE
+            archive.addfile(root)
+            for name in ('./state.json', './membership-v2.sqlite'):
+                content = ('fixture bytes for ' + name).encode()
+                item = tarfile.TarInfo(name)
+                item.size = len(content)
+                archive.addfile(item, BytesIO(content))
+            if unsafe:
+                archive.addfile(tarfile.TarInfo('./../outside'))
+            for conflict in conflicts:
+                archive.addfile(tarfile.TarInfo(conflict))
+        return bytes_out.getvalue()
+
+    def verify_pair(self, operation, **overrides):
+        options = dict(deadline=time.monotonic()+5, attachment_limit=2, byte_limit=2**24, room_byte_limit=64*1024)
+        options.update(overrides)
+        return verify_relay_process_recovery_pair(self.scope.manager, operation, **options)
+
+    def test_pair_reader_holds_verified_bytes_across_source_changes(self):
+        room = self.room_tar()
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(room))
+        receipt = json.loads(path.read_bytes())
+        operation = receipt['checkpointOperation']
+        source = path.with_name('room.tar')
+        with self.verify_pair(operation) as (relay, room_stream):
+            self.assertEqual(relay.archive_sha256, receipt['relaySHA256'])
+            source.write_bytes(b'changed after verification')
+            self.assertEqual(room_stream.read(), room)
+            self.assertFalse(room_stream.writable())
+        with self.assertRaisesRegex(ValueError, 'archive size changed'), self.verify_pair(operation):
+            self.fail('Changed room archive passed verification')
+
+    def test_pair_reader_rejects_tampered_hashes_and_unretired_revision(self):
+        room = self.room_tar()
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(room))
+        receipt = json.loads(path.read_bytes())
+        operation = receipt['checkpointOperation']
+        source = path.with_name('room.tar')
+        source.write_bytes(b'x' + room[1:])
+        with self.assertRaisesRegex(ValueError, 'archive digest changed'), self.verify_pair(operation):
+            self.fail('Same-size substituted room archive passed verification')
+        source.write_bytes(room)
+        expected = path.read_bytes()
+        path.write_bytes(json.dumps({**receipt, 'relaySHA256': 'a' * 64}, separators=(',', ':'), sort_keys=True).encode())
+        with self.assertRaisesRegex(ValueError, 'does not match its recovery pair'), self.verify_pair(operation):
+            self.fail('A different Relay hash passed verification')
+        path.write_bytes(expected)
+        with self.assertRaisesRegex(ValueError, 'Invalid Relay recovery pair manifest'), self.verify_pair(operation, room_byte_limit=len(room)-1):
+            self.fail('An oversized room archive passed verification')
+        with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
+            record = _read_record(database)
+            self.assertEqual(record.phase, 'retired')
+            _write_record(database, record, replace(record, revision=record.revision + 1, phase='writable'))
+        with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), self.verify_pair(operation):
+            self.fail('A retired archive remained eligible after invalidation')
+
+    def test_pair_reader_rejects_unconfined_room_members_with_a_matching_digest(self):
+        room = self.room_tar(unsafe=True)
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(room))
+        operation = json.loads(path.read_bytes())['checkpointOperation']
+        with self.assertRaisesRegex(ValueError, 'Unsafe paired Community archive member'), self.verify_pair(operation):
+            self.fail('An unsafe Room tar passed structural verification')
+
+    def test_room_inventory_rejects_conflicting_ancestors_and_nonzero_footer(self):
+        for entries in (('./leaf', './leaf/child'), ('./leaf/child', './leaf')):
+            with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, 'Conflicting paired Community archive paths'):
+                _verify_room_archive_members(BytesIO(self.room_tar(conflicts=entries)), time.monotonic()+5)
+        for extra in (b'\0' * 511, b'!' + b'\0' * 511):
+            with self.subTest(extra=extra[:1]), self.assertRaisesRegex(ValueError, 'Invalid paired Community archive footer'):
+                _verify_room_archive_members(BytesIO(self.room_tar()+extra), time.monotonic()+5)
 
     def test_failed_room_pair_preserves_only_the_relay_archive(self):
         def export(_installed, stream, **_options):

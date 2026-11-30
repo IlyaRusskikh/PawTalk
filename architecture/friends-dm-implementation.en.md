@@ -450,6 +450,8 @@ Manager must send the terminal signal before the authenticated pause expires. It
 
 The private paired export verifies the exact retired Relay revision against Host Anchor and snapshots the stopped Community volume through a read-only mount on the local Docker daemon. Manager checks the exact stopped owner and checks for active volume users before and after export. It enforces a room byte limit while streaming and publishes a manifest after syncing the archive. The manifest binds its size and digest to the Relay archive digest and retired revision. A failed Community export leaves the Relay archive available without a completed pair. The Relay SQLite copy precedes the stopped Community export. Restore must verify both archives and reconcile their state. The installed command and import contract remain pending.
 
+The paired reader looks up a locally published manifest by operation ID. It verifies both archive hashes and the exact retired revision, checks the Community archive inventory and footer, and exposes a read-only stream backed by a private copy of the verified Community bytes. It holds the checkpoint and Host Anchor locks during use. The inventory check uses the Python tar reader. The extraction path still needs its own archive format validation, in addition to SQLite reconciliation and Relay activation checks.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

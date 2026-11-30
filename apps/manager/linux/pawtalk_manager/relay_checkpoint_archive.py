@@ -30,6 +30,8 @@ from .release import loads
 
 _ARCHIVE_FORMAT = 'pawtalk-relay-recovery-evidence-v2'
 _METADATA_LIMIT = _STATE_LIMIT + 128
+_PAIR_FORMAT = 'pawtalk-relay-room-recovery-pair-v1'
+_PAIR_LIMIT = 1024
 
 
 class RelayCheckpointExportResumeUnknown(RuntimeError):
@@ -123,6 +125,10 @@ def _archive_metadata(checkpoint):
 
 def _archive_component_name(path):
     return '/'.join(('data', *path[1:]))
+
+
+def _encode_recovery_pair(receipt):
+    return json.dumps(receipt, separators=(',', ':'), sort_keys=True).encode('ascii')
 
 
 def _valid_archive_limits(attachment_limit, byte_limit):
@@ -306,12 +312,12 @@ def _export_retired_relay_room_pair(controller, archive, process, *, deadline, a
                 while remaining:
                     remaining -= len(digest.read(min(64 * 1024, remaining)))
                 os.fsync(room.fileno())
-            receipt = {'format': 'pawtalk-relay-room-recovery-pair-v1', 'roomSHA256': digest.digest.hexdigest(),
+            receipt = {'format': _PAIR_FORMAT, 'roomSHA256': digest.digest.hexdigest(),
                        'relaySHA256': verified.archive_sha256, 'roomBytes': size,
                        'checkpointRevision': verified.checkpoint.revision + 1,
                        'checkpointOperation': verified.checkpoint.request.operation_id}
             with os.fdopen(os.open('.pair.json', flags, 0o600, dir_fd=pair), 'wb') as stream:
-                stream.write(json.dumps(receipt, separators=(',', ':'), sort_keys=True).encode('ascii'))
+                stream.write(_encode_recovery_pair(receipt))
                 stream.flush()
                 os.fsync(stream.fileno())
             _remaining_relay_host_window(deadline, 'retired Relay room export')
@@ -504,3 +510,121 @@ def _with_current_relay_checkpoint_archive(controller, path, *, deadline, attach
             _check_host_checkpoint_scope_locked(controller, archive.checkpoint.request)
             _remaining_relay_host_window(deadline, 'checkpoint restore')
             yield archive
+
+
+def _read_recovery_pair(stream, operation_id, room_byte_limit):
+    raw = stream.read(_PAIR_LIMIT + 1)
+    if len(raw) > _PAIR_LIMIT:
+        raise ValueError('Oversized Relay recovery pair manifest')
+    receipt = loads(raw.decode('ascii'))
+    if (type(receipt) is not dict or receipt.keys() != {'format', 'roomSHA256', 'relaySHA256', 'roomBytes',
+                                                       'checkpointRevision', 'checkpointOperation'}
+            or receipt['format'] != _PAIR_FORMAT or receipt['checkpointOperation'] != operation_id
+            or not _hex(receipt['roomSHA256'], 64) or not _hex(receipt['relaySHA256'], 64)
+            or not _relay_observation_integer(receipt['checkpointRevision'])
+            or not _relay_observation_integer(receipt['roomBytes']) or receipt['roomBytes'] > room_byte_limit
+            or raw != _encode_recovery_pair(receipt)):
+        raise ValueError('Invalid Relay recovery pair manifest')
+    return receipt
+
+
+def _verify_room_archive_members(stream, deadline):
+    """Check the exporter inventory without granting downstream extraction."""
+    stream.seek(0)
+    members = set()
+    files = set()
+    parents = set()
+    required = {'state.json', 'membership-v2.sqlite'}
+    end = 0
+    with tarfile.open(fileobj=stream, mode='r:') as archive:
+        for member in archive:
+            _remaining_relay_host_window(deadline, 'Community archive verification')
+            name = member.name.removeprefix('./')
+            if name == '.' and member.isdir():
+                name = ''  # The exporter includes the root directory.
+            parts = name.split('/')
+            if ((name and any(part in ('', '.', '..') for part in parts)) or not (member.isfile() or member.isdir())
+                    or member.issparse() or name in members or (not name and not member.isdir())
+                    or member.size < 0 or (member.isdir() and member.size != 0)):
+                raise ValueError('Unsafe paired Community archive member')
+            members.add(name)
+            for index in range(1, len(parts)):
+                parent = '/'.join(parts[:index])
+                if parent in files:
+                    raise ValueError('Conflicting paired Community archive paths')
+                parents.add(parent)
+            if member.isfile():
+                if name in parents:
+                    raise ValueError('Conflicting paired Community archive paths')
+                files.add(name)
+                required.discard(name)
+            end = member.offset_data + (member.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE * tarfile.BLOCKSIZE
+    if required:
+        raise ValueError('Paired Community archive lacks room identity or membership data')
+    stream.seek(end)
+    footer = 0
+    while True:
+        _remaining_relay_host_window(deadline, 'Community archive verification')
+        block = stream.read(64 * 1024)
+        if not block:
+            break
+        if block != bytes(len(block)):
+            raise ValueError('Invalid paired Community archive footer')
+        footer += len(block)
+    if footer < 2 * tarfile.BLOCKSIZE or footer % tarfile.BLOCKSIZE:
+        raise ValueError('Invalid paired Community archive footer')
+
+
+@contextmanager
+def verify_relay_process_recovery_pair(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit):
+    """Read a locally published pair from pinned bytes under the current Host Anchor.
+
+    Call without Manager locks held. The room stream is read-only and is valid
+    only inside this scope. SQLite reconciliation and restore admission are separate.
+    """
+    if sys.platform != 'linux' or os.geteuid() != 0:
+        raise PermissionError('Relay recovery pair verification requires Linux host Manager')
+    controller.relay_recovery._require_admin()
+    if (not _hex(operation_id, 32) or not _valid_archive_deadline(deadline)
+            or not _valid_archive_limits(attachment_limit, byte_limit) or not _relay_observation_integer(room_byte_limit)):
+        raise ValueError('Invalid Relay recovery pair limits or operation')
+    _remaining_relay_host_window(deadline, 'recovery pair verification')
+    with ExitStack() as resources:
+        manager = os.open(controller.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, manager)
+        current = os.fstat(manager)
+        if (current.st_uid, current.st_gid) != (0, 0) or current.st_mode & 0o022:
+            raise ValueError('Unqualified Relay checkpoint Manager directory')
+        mount = _mount_identity(manager)
+        exports = _open_directory('relay-exports', manager, 0, mount)
+        resources.callback(os.close, exports)
+        pair = _open_directory('relay-room-' + operation_id, exports, 0, mount)
+        resources.callback(os.close, pair)
+        with _open_retained_file(pair, 'pair.json', mount) as stream:
+            receipt = _read_recovery_pair(stream, operation_id, room_byte_limit)
+        staged = resources.enter_context(tempfile.TemporaryFile(dir=f'/proc/self/fd/{manager}'))
+        with _open_retained_file(pair, 'room.tar', mount) as room:
+            original = os.fstat(room.fileno())
+            if original.st_size != receipt['roomBytes']:
+                raise ValueError('Paired Community archive size changed')
+            reader = _ArchiveReader(room, deadline)
+            while reader.position < original.st_size:
+                chunk = reader.read(min(64 * 1024, original.st_size - reader.position))
+                if staged.write(chunk) != len(chunk):
+                    raise OSError('Incomplete private Community archive stage')
+            observed = os.fstat(room.fileno())
+            if ((original.st_size, original.st_mtime_ns, original.st_ctime_ns) !=
+                    (observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns)
+                    or reader.digest.hexdigest() != receipt['roomSHA256']):
+                raise ValueError('Paired Community archive digest changed')
+        staged.flush()
+        _verify_room_archive_members(staged, deadline)
+        archive = f'/proc/self/fd/{exports}/relay-checkpoint-{operation_id}.tar'
+        with _with_current_relay_checkpoint_archive(controller, archive, deadline=deadline,
+                                                    attachment_limit=attachment_limit, byte_limit=byte_limit,
+                                                    require_retired=True) as relay:
+            if (relay.checkpoint.request.operation_id != operation_id or relay.archive_sha256 != receipt['relaySHA256']
+                    or relay.checkpoint.revision + 1 != receipt['checkpointRevision']):
+                raise ValueError('Relay archive does not match its recovery pair')
+            with open(f'/proc/self/fd/{staged.fileno()}', 'rb') as room:
+                yield relay, room
