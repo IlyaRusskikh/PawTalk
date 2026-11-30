@@ -21,11 +21,11 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager_relay_checkpoint_receiver_test as fixture
 from pawtalk_manager import controller, release
-from pawtalk_manager.config import save
+from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
     relay_compose_checkpoint_listener,
-    relay_process_checkpoint_capture,
+    relay_process_checkpoint_capture, with_relay_process_checkpoint,
 )
 from pawtalk_manager.relay_final_checkpoint import (
     _RelayFinalCheckpointPublisher, _STATE_FILE, _checkpoint_transaction, _read_record,
@@ -213,11 +213,12 @@ def frame(*fields):
 def mac(kind, *fields):
     return hmac.new(secret, frame('pawtalk-relay-checkpoint-wire-' + kind + '-v1', *fields), hashlib.sha256).digest()
 
-address, raw_receipt, key = sys.argv[1:]
+address, raw_receipt, key, mode = sys.argv[1:]
 secret, receipt = bytes.fromhex(key), raw_receipt.encode('ascii')
 binding = json.loads(raw_receipt)['Binding']
 nonce = 'e' * 64
-challenge = {'nonce': nonce, 'mac': mac('challenge', binding['project'], binding['relayId'], binding['generation'],
+purpose = 'retained-challenge' if mode.startswith('retained') else 'challenge'
+challenge = {'nonce': nonce, 'mac': mac(purpose, binding['project'], binding['relayId'], binding['generation'],
                                       binding['runtimeId'], json.loads(raw_receipt)['StateBinding'], nonce).hex()}
 with socket.socket(socket.AF_UNIX) as peer:
     peer.connect(address)
@@ -230,6 +231,24 @@ with socket.socket(socket.AF_UNIX) as peer:
         sys.stdout.buffer.write(b'R')
         sys.stdout.buffer.flush()
         peer.sendall(struct.pack('>I', len(reply)) + reply)
+        if mode == 'retained-eof':
+            sys.stdin.buffer.read(1)
+            peer.shutdown(socket.SHUT_WR)
+            sys.stdout.buffer.write(b'E')
+            sys.stdout.buffer.flush()
+        if mode == 'retained':
+            header = request.read(4)
+            if not header:
+                sys.stdout.buffer.write(b'E')
+                sys.stdout.buffer.flush()
+                sys.exit(0)
+            release = json.loads(request.read(struct.unpack('>I', header)[0]))
+            fields = (nonce, incoming['mac'], reply[:32].hex(), str(release['revision']))
+            assert release['revision'] == 2 and release['mac'] == mac('release', *fields).hex()
+            ack = json.dumps({'revision': 2, 'mac': mac('released', *fields).hex()}, separators=(',', ':')).encode('ascii')
+            peer.sendall(struct.pack('>I', len(ack)) + ack)
+            sys.stdout.buffer.write(b'A')
+            sys.stdout.buffer.flush()
         sys.stdin.buffer.read(1)
 '''
 
@@ -248,7 +267,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         self.retained = []
 
     @contextmanager
-    def peer(self):
+    def peer(self, mode='staged'):
         with TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as listener:
             address = str(Path(root) / 'capture.sock')
             os.chown(root, 0, 65532)
@@ -259,7 +278,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             listener.listen()
             listener.setblocking(False)
             child = subprocess.Popen([sys.executable, '-c', _CAPTURE_PEER, address, self.raw.decode('ascii'),
-                                      self.scope.secret.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      self.scope.secret.hex(), mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      user=65532, group=65532, extra_groups=())
             try:
                 process = RelayRuntimeProcess(child.pid)
@@ -320,6 +339,73 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'held request'):
                     capture.require_current(self.request)
             self.assertEqual(self.scope.opened, [])
+
+    def retained_scope(self, listener, process, deadline):
+        expected = self.request.wire()
+        return with_relay_process_checkpoint(
+            self.scope.manager, listener, process, binding=expected['Binding'], head=expected['Head'],
+            state_binding=expected['StateBinding'], secret=self.scope.secret, attachment_limit=2,
+            total_limit=2**24, broker_limit=1024, deadline=deadline,
+            require_paused=lambda request: self.assertEqual(request.wire(), expected),
+            open_component=self.scope.open_component, require_durable_components=lambda *_: None)
+
+    def test_retained_process_scope_publishes_and_acknowledges_resume_on_same_socket(self):
+        with self.peer('retained') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.request.wire()['OperationID']):
+            deadline = time.monotonic()+4
+            with self.retained_scope(listener, process, deadline) as (checkpoint, require_current):
+                require_current()
+                self.assertEqual(checkpoint.phase, 'final')
+                self.assertEqual(child.stdout.read(1), b'R')
+                # The authority responder uses this lock independently while
+                # the original checkpoint stream is held open.
+                with lock(self.scope.manager.relay_recovery.lock_file, timeout=.1):
+                    require_current()
+            self.assertEqual(child.stdout.read(1), b'A')
+            with self.assertRaisesRegex(ValueError, 'held request'):
+                require_current()
+            with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'writable')
+
+    def test_retained_process_scope_closes_without_release_if_consumer_fails(self):
+        with self.peer('retained') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.request.wire()['OperationID']):
+            deadline = time.monotonic()+4
+            with self.assertRaisesRegex(ValueError, 'failed artifact consumer'):
+                with self.retained_scope(listener, process, deadline) as (_checkpoint, require_current):
+                    require_current()
+                    raise ValueError('failed artifact consumer')
+            self.assertEqual(child.stdout.read(2), b'RE')
+            with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'final')
+
+    def test_retained_process_exit_after_publication_blocks_resume(self):
+        with self.peer('retained') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.request.wire()['OperationID']):
+            deadline = time.monotonic()+4
+            with self.assertRaisesRegex(ValueError, 'Server process exited'):
+                with self.retained_scope(listener, process, deadline) as (checkpoint, _require_current):
+                    self.assertEqual(checkpoint.phase, 'final')
+                    child.terminate()
+                    child.wait(timeout=2)
+            with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'final')
+
+    def test_retained_stream_eof_blocks_resume_while_process_is_alive(self):
+        with self.peer('retained-eof') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.request.wire()['OperationID']):
+            deadline = time.monotonic()+4
+            with self.assertRaisesRegex(ValueError, 'checkpoint channel closed'):
+                with self.retained_scope(listener, process, deadline) as (_checkpoint, require_current):
+                    require_current()
+                    self.assertEqual(child.stdout.read(1), b'R')
+                    child.stdin.write(b'C')
+                    child.stdin.flush()
+                    self.assertEqual(child.stdout.read(1), b'E')
+                    process.require_live()
+                    require_current()
+            with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'final')
 
 
 def interop(address, raw_expected, root, *, retained=False):

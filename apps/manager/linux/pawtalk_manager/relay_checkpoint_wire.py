@@ -105,7 +105,8 @@ def accept_relay_checkpoint_peer(listener, process, deadline):
 
 @contextmanager
 def relay_process_checkpoint_capture(listener, process, request, *, secret, max_attachments, max_broker_bytes,
-                                     deadline, require_paused, open_component, require_durable_components):
+                                     deadline, require_paused, open_component, require_durable_components,
+                                     _retained=None):
     """Bind one publisher capture to its already-held supervisor pause and pidfd.
 
     The supervisor continues to own the process reference, pause, listener,
@@ -116,7 +117,7 @@ def relay_process_checkpoint_capture(listener, process, request, *, secret, max_
         raise ValueError('Invalid Relay process checkpoint capture scope')
     _require_relay_host_secret(secret, 'checkpoint capture scope')
     capture = _RelayProcessCheckpointCapture(listener, process, request, secret, max_attachments, max_broker_bytes,
-                                            deadline, require_paused, open_component, require_durable_components)
+                                            deadline, require_paused, open_component, require_durable_components, _retained)
     try:
         capture.require_current(request)
         yield capture
@@ -124,9 +125,53 @@ def relay_process_checkpoint_capture(listener, process, request, *, secret, max_
         capture._active = False
 
 
+@contextmanager
+def with_relay_process_checkpoint(controller, listener, process, *, binding, head, state_binding, secret,
+                                  attachment_limit, total_limit, broker_limit, deadline, require_paused,
+                                  open_component, require_durable_components):
+    """Publish, use and release one exact checkpoint on a pinned Linux stream.
+
+    The caller supplies its already-held pause and keeps the host authority
+    responder available independently. Normal scope exit requests resumption.
+    An exceptional exit closes the stream while the writer is still paused.
+    """
+    from .relay_final_checkpoint import _RelayFinalCheckpointPublisher
+
+    with ExitStack() as resources:
+        capture = None
+
+        class Supervisor:
+            @contextmanager
+            def hold_capture(self, request, capture_deadline):
+                nonlocal capture
+                if capture is not None:
+                    raise ValueError('Relay checkpoint capture already selected')
+                capture = resources.enter_context(relay_process_checkpoint_capture(
+                    listener, process, request, secret=secret, max_attachments=attachment_limit,
+                    max_broker_bytes=broker_limit, deadline=capture_deadline, require_paused=require_paused,
+                    open_component=open_component, require_durable_components=require_durable_components,
+                    _retained=(controller, resources)))
+                yield capture
+
+            @contextmanager
+            def hold_resume(self, request, resume_deadline):
+                if capture is None:
+                    raise ValueError('No retained Relay checkpoint capture')
+                capture.select_resume(request, resume_deadline)
+                yield capture
+
+        publisher = _RelayFinalCheckpointPublisher(controller, Supervisor())
+        record = publisher.publish(binding=binding, head=head, state_binding=state_binding,
+                                   attachment_limit=attachment_limit, total_limit=total_limit, broker_limit=broker_limit,
+                                   deadline=deadline)
+        yield record, lambda: capture.require_current(record.request)
+        publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
+                         deadline=deadline)
+
+
 class _RelayProcessCheckpointCapture:
     def __init__(self, listener, process, request, secret, max_attachments, max_broker_bytes, deadline,
-                 require_paused, open_component, require_durable_components):
+                 require_paused, open_component, require_durable_components, retained):
         self._listener = listener
         self._process = process
         self._process_fd = process.fileno()
@@ -139,25 +184,43 @@ class _RelayProcessCheckpointCapture:
         self._require_paused = require_paused
         self._open = open_component
         self._require_durable = require_durable_components
+        self._retained = retained
+        self._retained_receipt = None
+        self._retained_channel = None
+        self._resume_request = None
         self._active = True
         self._started = False
         self._received = False
 
     def require_current(self, request):
-        if not self._active or request is not self._request:
+        if not self._active or request is None or (request is not self._request and request is not self._resume_request):
             raise ValueError('Relay checkpoint capture does not match the held request')
         # A failed check retires this capture even if a subsequent callback
         # would succeed. The holder keeps the same pidfd open throughout.
         self._active = False
         self._require_process()
-        _check_owner(lambda: self._require_paused(request), self._deadline)
+        deadline = self._deadline
+        if self._retained_channel is not None:
+            deadline = min(deadline, self._retained_receipt._deadline)
+            self._require_waiting_channel()
+        _check_owner(lambda: self._require_paused(self._request), deadline)
         self._require_process()
+        if self._retained_channel is not None:
+            self._require_waiting_channel()
         self._active = True
 
     def _require_process(self):
         if self._process.fileno() != self._process_fd or self._process.peer != self._peer:
             raise ValueError('Relay checkpoint process reference changed')
         self._process.require_live()
+
+    def _require_waiting_channel(self):
+        # A paused Server sends no frames before release. Readability here is
+        # EOF or unsolicited data, either of which invalidates this capture.
+        watcher = select.poll()
+        watcher.register(self._retained_channel.fileno(), select.POLLIN)
+        if watcher.poll(0):
+            raise ValueError('Retained Relay checkpoint channel closed or sent unexpected data')
 
     def produce_checkpoint(self, request, deadline):
         if self._started:
@@ -170,15 +233,48 @@ class _RelayProcessCheckpointCapture:
         _check_owner(require, deadline)
         self._started = True
         try:
-            with accept_relay_checkpoint_peer(self._listener, self._process, deadline) as channel:
-                receipt = capture_relay_checkpoint_receipt(
-                    channel, request.wire(), secret=self.secret, max_attachments=self._max_attachments,
-                    max_broker_bytes=self._max_broker_bytes, deadline=deadline, require_paused=require)
+            options = dict(secret=self.secret, max_attachments=self._max_attachments,
+                           max_broker_bytes=self._max_broker_bytes, deadline=deadline, require_paused=require)
+            channel_scope = accept_relay_checkpoint_peer(self._listener, self._process, deadline)
+            if self._retained is None:
+                with channel_scope as channel:
+                    receipt = capture_relay_checkpoint_receipt(channel, request.wire(), **options)
+            else:
+                controller, resources = self._retained
+                channel = resources.enter_context(channel_scope)
+                self._retained_receipt = capture_retained_relay_checkpoint_receipt(
+                    channel, request.wire(), controller=controller, **options)
+                self._retained_channel = channel
+                self.require_current(request)
+                receipt = self._retained_receipt.receipt
         except (OSError, ValueError):
             self._active = False
             raise
         self._received = True
         return receipt
+
+    def bind_final_checkpoint(self, request, record, deadline):
+        if self._retained is not None:
+            if self._retained_receipt is None:
+                raise ValueError('No retained Relay checkpoint receipt')
+            self.require_current(request)
+            self._retained_receipt.bind_final_checkpoint(request, record, deadline)
+
+    def select_resume(self, request, deadline):
+        if self._retained_receipt is None or self._resume_request is not None or request != self._request:
+            raise ValueError('Relay checkpoint resume does not match its capture')
+        _check_owner(lambda: self.require_current(self._request), deadline)
+        self._resume_request = request
+
+    def resume_writes(self, request, deadline):
+        if self._resume_request is None or request is not self._resume_request:
+            raise ValueError('Relay checkpoint release is outside its resume scope')
+        self.require_current(request)
+        try:
+            self._retained_receipt.resume_writes(request, deadline)
+        finally:
+            self._active = False
+        self._require_process()
 
     def open_component(self, path, deadline):
         if not self._received:
