@@ -25,10 +25,10 @@ requirement	dag_area	status	verification_reference	revision
 В24	A4, A5	partial	E-69, E-302	467778fd
 В25	A4, A5	partial	E-69	-
 В26	A1, A4	partial	E-71, E-74	-
-В27	A4	partial	E-407	-
-В28	A4	open	-	-
+В27	A4	partial	E-407, E-489	-
+В28	A4	partial	E-489	-
 В29	A4	partial	E-407	-
-В30	A4	partial	E-407	-
+В30	A4	partial	E-407, E-489	-
 В31	A4, A6	partial	E-195, E-431	466b713
 В32	A4, A6	implemented-local	E-431	-
 В33	A4, A6	implemented-local	E-182	881ff9a
@@ -63,7 +63,7 @@ requirement	dag_area	status	verification_reference	revision
 В62	A1, A5	partial	E-35, E-43	-
 В63	A1, A5	implemented-local	E-417	-
 В64	A0, A1, A5	partial	E-417, E-424, E-425	-
-В65	A1, A5	partial	E-415, E-426, E-434, E-438	50d167ac
+В65	A1, A5	partial	E-415, E-426, E-434, E-438, E-489	50d167ac
 В66	A1, A5	partial	E-426, E-429	-
 В67	A1, A5	partial	E-417, E-420	-
 В68	A1, A5	partial	E-416, E-417, E-419, E-420, E-423, E-427, E-433	-
@@ -126,14 +126,14 @@ requirement	dag_area	status	verification_reference	revision
 В125	A3, A7	partial	E-28, E-38, E-46, E-447	b408989
 В126	A3	partial	E-482	c5baafc
 В127	A3	partial	E-482	c5baafc
-В128	A6	open	-	-
+В128	A6	partial	E-491	1438c15e
 В129	A4, A6	partial	E-440, E-484, E-486	31a82a3, 099713c, aae00544
 В130	A3, A4	partial	E-25, E-27, E-33, E-484, E-486	099713c, aae00544
 В131	A2, A7	partial	E-22, E-23, E-31, E-32, E-42	-
 В132	A2, A7	partial	E-404, E-405, E-406, E-435, E-439, E-444, E-449, E-455, E-462, E-465, E-468, E-476	91087f80, 8f74b1c6, cf00fbe, 857a07a, 11e48b5, a09a63d, aab081a4, 9dd84a4c, d01f8de
-В133	A2, A7	partial	E-453, E-456	93decee, 706675e
+В133	A2, A7	partial	E-453, E-456, E-490	93decee, 706675e, 6e92d960
 В134	A7	open	-	-
-В135	A7	partial	E-435, E-439, E-447, E-448, E-481, E-487	91087f80, 8f74b1c6, b408989, c7152fe, e79ec6b, f5b2883c
+В135	A7	partial	E-435, E-439, E-447, E-448, E-481, E-487, E-490	91087f80, 8f74b1c6, b408989, c7152fe, e79ec6b, f5b2883c, 6e92d960
 В136	A3, A8	partial	E-28, E-38, E-46	-
 В137	A0, A8	partial	E-07, E-08, E-18, E-20, E-44	-
 В138	A0, A8	partial	E-07, E-08, E-18, E-20, E-44	-
