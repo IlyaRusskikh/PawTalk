@@ -27,10 +27,11 @@ function readPinnedPeer(api, pin) {
   }
 }
 
-function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock = Date.now }) {
+function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, withRecipients, interactive, clock = Date.now }) {
   const { ttl, pageLimit, limits, supportsPeer } = interactive ?? {};
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
-      typeof acquireRoute !== 'function' || typeof supportsPeer !== 'function' || typeof clock !== 'function' || !positive(ttl) ||
+      typeof acquireRoute !== 'function' || (withRecipients !== undefined && typeof withRecipients !== 'function') ||
+      typeof supportsPeer !== 'function' || typeof clock !== 'function' || !positive(ttl) ||
       !positive(pageLimit) || !positive(limits?.maxPendingEnvelopes) || pageLimit > limits.maxPendingEnvelopes) {
     throw new TypeError('Trusted Friends interactive outbox configuration is required');
   }
@@ -83,12 +84,13 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, inte
     }
   }
 
-  function outbox(storage, profileId, deviceId, requireCurrent, route) {
+  function outbox(storage, profileId, deviceId, requireCurrent, scopeFor) {
     return createDMInteractiveOutbox({ storage, profileId, deviceId, limits, now: clock, requireCurrent,
       resolveObject: () => null,
       authorizePeer({ address }) {
-        if (!route?.current()) return null;
-        const { originAuthorization, recipientAuthorization, permission } = route.scope;
+        const scope = scopeFor?.(address);
+        if (!scope) return null;
+        const { originAuthorization, recipientAuthorization, permission } = scope;
         if (address.senderProfileId !== profileId || address.senderDeviceId !== deviceId ||
             address.recipientProfileId !== permission.peerProfileId || address.recipientDeviceId !== permission.peerDeviceId) return null;
         return { originAuthorization, recipientAuthorization, allowDefinitionV2: true };
@@ -96,9 +98,58 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, inte
     });
   }
 
-  async function resolveActionTargets({ profileId, peerId, pairRevision, signal, requireCurrent }) {
+  function withTargetSet({ storage, profileId, peerId, pairRevision, friendSinceMs, signal, requireCurrent }, work) {
+    return withRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision, friendSinceMs, signal, requireCurrent },
+      async recipients => {
+        const { localDeviceId, rosterHead, route, targets, verifyTargets } = recipients;
+        if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(targets) || !targets.length ||
+            targets.length > 10 || typeof verifyTargets !== 'function') return null;
+        const selectedRoute = Object.freeze(Object.fromEntries(routeFields.map(field => [field, route?.[field]])));
+        const authorized = new Map();
+        for (const target of targets) {
+          if (!positive(target.expiresAtMs) || authorized.has(target.peerDeviceId)) return null;
+          const scope = nativeInteractiveScope({ context: { localProfileId: profileId, localDeviceId, peerProfileId: peerId,
+            peerDeviceId: target.peerDeviceId, route: selectedRoute }, routeBinding: target.routeBinding }, true);
+          const publicKey = readPinnedPeer(api, target.pin);
+          if (!scope || !publicKey) return null;
+          authorized.set(target.peerDeviceId, { scope, publicKey, target });
+        }
+        const targetDeviceIds = Object.freeze([...authorized.keys()].sort());
+        const nowMs = clock();
+        if (!positive(nowMs) || !positive(nowMs + ttl)) return null;
+        const deadline = Math.min(...targets.map(target => target.expiresAtMs));
+        let observed = nowMs;
+        const current = () => {
+          const at = clock();
+          if (!positive(at) || at < observed || at >= deadline || signal.aborted ||
+              requireCurrent() !== true || recipients.requireCurrent() !== true) return false;
+          observed = at;
+          return [...authorized.values()].every(({ scope }) => supportsPeer(scope.permission) === true);
+        };
+        if (!current()) return null;
+        const binding = JSON.stringify([localDeviceId, rosterHead, selectedRoute, targetDeviceIds.map(id => {
+          const { scope, target } = authorized.get(id);
+          return [id, target.pin, scope.permission.consentDigest, target.routeBinding.sendRevision, target.routeBinding.receiveRevision];
+        })]);
+        return work({ localDeviceId, targetDeviceIds, binding, deadline, expiresAtMs: Math.min(deadline, nowMs + ttl),
+          current, verifyTargets, authorized });
+      });
+  }
+
+  async function resolveActionTargets({ profileId, peerId, pairRevision, friendSinceMs, storage, signal, requireCurrent }) {
     if (![profileId, peerId].every(isId) || profileId === peerId || !positive(pairRevision) || !signal ||
         typeof requireCurrent !== 'function') return null;
+    if (withRecipients) {
+      if (!positive(friendSinceMs) || typeof storage?.transaction !== 'function') return null;
+      return withTargetSet({ storage, profileId, peerId, pairRevision, friendSinceMs, signal, requireCurrent }, set =>
+        storage.transaction(async tx => {
+          if (!set.current() || !await set.verifyTargets(tx) || !set.current()) return null;
+          const { targetDeviceIds, expiresAtMs } = set;
+          preflights.set(targetDeviceIds, { localProfileId: profileId, localDeviceId: set.localDeviceId, peerProfileId: peerId,
+            pairRevision, friendSinceMs, binding: set.binding, expiresAtMs, requireCurrent, signal, storage });
+          return Object.freeze({ targetDeviceIds, expiresAtMs });
+        }));
+    }
     const route = await acquire({ profileId, peerId, pairRevision, signal, requireCurrent, localOnly: true });
     if (!route) return null;
     try {
@@ -122,6 +173,37 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, inte
     const live = () => !signal.aborted && requireCurrent() === true;
     const discovery = outbox(storage, profileId, deviceId, live);
 
+    async function authorTargetSet(method, input, target) {
+      const { peerId, expectedPairRevision, expiresAtMs } = input;
+      return await withTargetSet({ storage, profileId, peerId, pairRevision: expectedPairRevision, friendSinceMs: target.friendSinceMs,
+        signal, requireCurrent: () => live() && input.requireCurrent() }, async set => {
+        if (set.binding !== target.binding || set.localDeviceId !== deviceId || expiresAtMs > set.deadline ||
+            !set.current() || clock() >= expiresAtMs) return unavailable;
+        const local = { profileId, deviceId };
+        const delivery = storage.delivery(tx => {
+          let registration;
+          return { async encryptMessage(address, plaintext, options) {
+            const peer = set.authorized.get(address.recipientDeviceId);
+            if (!peer || address.senderProfileId !== profileId || address.senderDeviceId !== deviceId ||
+                address.recipientProfileId !== peerId || !set.current()) throw new InteractiveAuthorityLost();
+            registration ??= readDMLocalSignalRegistration(tx, local);
+            const bind = createDMSignalBinding({ api, local: { ...local, registrationId: await registration },
+              peer: { profileId: peerId, deviceId: address.recipientDeviceId, publicKey: peer.publicKey } });
+            return bind(tx).encryptMessage(address, plaintext, options);
+          } };
+        });
+        const guarded = { transaction: (work, beforeCommit) => delivery.transaction(async tx => {
+          if (!set.current() || !await set.verifyTargets(tx) || !set.current()) throw new InteractiveAuthorityLost();
+          return work(tx);
+        }, () => {
+          if (!set.current()) throw new InteractiveAuthorityLost();
+          beforeCommit?.();
+        }) };
+        return outbox(guarded, profileId, deviceId, set.current, address =>
+          set.current() ? set.authorized.get(address.recipientDeviceId)?.scope : null)[method](input);
+      }) ?? unavailable;
+    }
+
     async function author(method, input) {
       const target = preflights.get(input?.targetDeviceIds);
       if (!target) return unavailable;
@@ -132,6 +214,15 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, inte
           profileId !== target.localProfileId || deviceId !== target.localDeviceId ||
           peerId !== target.peerProfileId || expectedPairRevision !== target.pairRevision) return unavailable;
 
+      if (withRecipients) {
+        if (target.storage !== storage) return unavailable;
+        try {
+          return await authorTargetSet(method, input, target);
+        } catch (error) {
+          if (error instanceof InteractiveAuthorityLost) return unavailable;
+          throw error;
+        }
+      }
       const route = await acquire({ profileId, deviceId, peerId, peerDeviceId: target.peerDeviceId,
         pairRevision: expectedPairRevision, route: target.selectedRoute, storage, signal,
         requireCurrent: () => live() && input.requireCurrent(), localOnly: true });
@@ -153,7 +244,7 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, inte
             if (!route.current()) throw new InteractiveAuthorityLost();
             beforeCommit?.();
           }) };
-          return outbox(guarded, profileId, deviceId, route.current, route)[method](input);
+          return outbox(guarded, profileId, deviceId, route.current, () => route.current() ? route.scope : null)[method](input);
         }) ?? unavailable;
       } catch (error) {
         if (error instanceof InteractiveAuthorityLost) return unavailable;
@@ -178,7 +269,7 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, inte
     if (!route) return null;
     let transferred = false;
     try {
-      const prepared = outbox(storage, profileId, deviceId, route.current, route);
+      const prepared = outbox(storage, profileId, deviceId, route.current, () => route.current() ? route.scope : null);
       const { relayId, generationId } = route.scope.permission.route;
       transferred = true;
       return Object.freeze({ address, mailbox: route.mailbox, relayId, generationId, routeRevision: route.scope.routeRevision,

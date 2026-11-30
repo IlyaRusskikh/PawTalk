@@ -146,7 +146,8 @@ async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSince
   return { digest: consent.digest, binding, context, ...active };
 }
 
-async function runNativeTextFanout({ api, fixture, sender, recipients, route: inputRoute, signal, openTLS, openNativeHistory, clock }) {
+async function runNativeTextFanout({ api, fixture, sender, recipients, route: inputRoute, signal, openTLS, openNativeHistory, clock,
+  interactiveLimits }) {
   const [route] = readPrivateContactCardRoutes([inputRoute]);
   const parties = [sender, ...recipients];
   const names = ['sender', 'recipient', 'sibling'];
@@ -154,6 +155,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   const proofByParty = new Map();
   const setupMailboxes = [];
   const runtimes = new Map();
+  const interactiveAddresses = new Map();
+  let allowSiblingInteractive = false;
   let senderClockOffset = 0;
   function readOutgoing(address) { return sender.storage.transaction(tx => tx.getOutgoing(address)); }
   async function readReceived(party, address) {
@@ -166,17 +169,32 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const operationClock = party === sender ? () => clock() + senderClockOffset : clock;
     const consent = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
       now: clock, openTLS, trackRevocations: true });
+    const interactive = fixture.fanoutInteractive ? { ttl: 30_000, pageLimit: 8, limits: interactiveLimits,
+      supportsPeer(permission) {
+        if (party === sender && permission.peerDeviceId === recipients[1].local.deviceId && !allowSiblingInteractive) return false;
+        return snapshots.get(party).some(({ digest, context }) => digest === permission.consentDigest &&
+          context.localProfileId === permission.localProfileId && context.localDeviceId === permission.localDeviceId &&
+          context.peerProfileId === permission.peerProfileId && context.peerDeviceId === permission.peerDeviceId &&
+          context.route.relayId === permission.route.relayId && context.route.generationId === permission.route.generationId);
+      } } : undefined;
     const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
       requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true,
       enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true,
-      enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock });
+      enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock, interactive });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
         consent, clock, openTLS }) } : direct;
     for (const snapshot of snapshots.get(party)) {
       await messaging.acceptedConsent.onActiveSnapshot({ snapshot, storage: party.storage, leaseSignal: foreground, requireCurrent });
     }
-    const history = openNativeHistory(party, messaging);
+    const nativeOutbox = messaging.interactiveOutbox;
+    const history = openNativeHistory(party, nativeOutbox && party === sender ? {
+      ...messaging, interactiveOutbox: { ...nativeOutbox, async resolveRoute(address, ...options) {
+        const selected = await nativeOutbox.resolveRoute(address, ...options);
+        if (selected) interactiveAddresses.set(address.envelopeId, address);
+        return selected;
+      } },
+    } : messaging);
     runtimes.set(party, { lease, history });
     const peer = party === sender ? recipients[0] : sender;
     assert.equal((await history.getRelationship({ peerId: peer.local.profileId })).relationship, 'friends');
@@ -188,6 +206,85 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     if (!runtime) return;
     runtimes.delete(party);
     try { await runtime.history.close(); } finally { runtime.lease.abort(); }
+  }
+
+  async function runInteractiveFanout() {
+    const title = 'One poll on both Friends devices';
+    const to = { peerId: recipients[0].local.profileId };
+    const from = { peerId: sender.local.profileId };
+    const senderHistory = await startHistory(sender);
+    const recipientHistories = await Promise.all(recipients.map(recipient => startHistory(recipient)));
+    async function waitFor(read, description, timeoutMs = 9_000) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const result = await read();
+        if (result) return result;
+        if (Date.now() >= deadline) assert.fail(typeof description === 'function' ? await description() : description);
+        await delay(50, undefined, { signal });
+      }
+    }
+    const requireComposer = () => waitFor(async () => {
+      const page = await senderHistory.conversation(to);
+      return page.canCreateInteractive && page;
+    }, 'the native interactive composer should be available');
+    const sendPoll = page => senderHistory.createInteractiveMessage({ ...to, token: page.deliveryToken,
+      operationId: '3'.repeat(32), creation: { kind: 'poll', title, options: ['Saturday', 'Sunday'], showInterim: true } });
+    assert.deepEqual(await sendPoll(await requireComposer()), { status: 'unavailable' });
+    assert.deepEqual((await senderHistory.conversation(to)).items, []);
+    assert.equal(interactiveAddresses.size, 0, 'a capability denial for one device cannot deliver a partial event');
+    allowSiblingInteractive = true;
+    const created = await sendPoll(await requireComposer());
+    assert.deepEqual(created, { status: 'queued' });
+    const findPoll = (page, status) => page.items?.find(row => row.text === title && row.interactive?.status === status);
+    const received = await Promise.all(recipientHistories.map(history => waitFor(async () =>
+      findPoll(await history.conversation(from), 'open'), 'each device should see the open poll')));
+    assert.deepEqual(received.map(row => row.interactive.options.map(option => option.label)),
+      [['Saturday', 'Sunday'], ['Saturday', 'Sunday']]);
+    async function settled(expected, previous = new Set()) {
+      const pendingAddresses = () => [...interactiveAddresses.values()].filter(address => !previous.has(address.envelopeId));
+      return waitFor(async () => {
+        const addresses = pendingAddresses();
+        if (addresses.length < expected) return undefined;
+        assert.equal(addresses.length, expected);
+        const packets = await Promise.all(addresses.map(readOutgoing));
+        if (!packets.every(packet => packet?.receiptDigest)) return undefined;
+        assert.deepEqual(addresses.map(address => address.recipientDeviceId).sort(),
+          recipients.map(recipient => recipient.local.deviceId).sort());
+        return addresses.map((address, index) => ({ recipientDeviceId: address.recipientDeviceId,
+          envelopeId: address.envelopeId, ciphertextDigest: digest(packets[index].ciphertext), receiptDigest: packets[index].receiptDigest }));
+      }, async () => {
+        const addresses = pendingAddresses();
+        const packets = await Promise.all(addresses.map(async address => ({
+          settled: Boolean((await readOutgoing(address))?.receiptDigest),
+          received: Boolean(await readReceived(recipients.find(recipient => recipient.local.deviceId === address.recipientDeviceId), address)),
+        })));
+        return 'expected two independent interactive receipts: ' + JSON.stringify({ previous: previous.size, packets });
+      }, 15_000);
+    }
+    const rootReceipts = await settled(2);
+    const page = await senderHistory.conversation(to);
+    const authored = findPoll(page, 'open');
+    assert.ok(authored?.interactive.canClose);
+    assert.deepEqual(received.map(row => row.messageId), [authored.messageId, authored.messageId]);
+    assert.deepEqual(await senderHistory.actOnInteractiveMessage({ ...to, direction: 'outgoing', token: page.deliveryToken,
+      messageId: authored.messageId, action: { kind: 'close' } }), { status: 'queued' });
+    const closeReceipts = await settled(2, new Set(rootReceipts.map(receipt => receipt.envelopeId)));
+    await Promise.all(parties.map(stopHistory));
+    for (const party of parties) party.storage = party.open('open');
+    for (const [index, recipient] of recipients.entries()) {
+      const history = await startHistory(recipient);
+      const reopened = await history.conversation(from);
+      const closed = findPoll(reopened, 'closed');
+      assert.equal(closed?.messageId, received[index].messageId);
+      assert.equal(reopened.items.filter(row => row.text === title).length, 1);
+    }
+    for (const receipt of [...rootReceipts, ...closeReceipts]) {
+      const address = interactiveAddresses.get(receipt.envelopeId);
+      const outgoing = await readOutgoing(address);
+      assert.equal(outgoing.receiptDigest, receipt.receiptDigest);
+      assert.equal(digest(outgoing.ciphertext), receipt.ciphertextDigest);
+    }
+    return { fanoutMessageId: authored.messageId, fanoutInteractiveReceipts: [rootReceipts, closeReceipts] };
   }
 
   async function collectSiblingConsent(sibling) {
@@ -442,6 +539,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
         mailbox: setupMailboxes[index + 1], consent: authorization, friendSinceMs, route, clock, signal }));
     }
     for (const mailbox of setupMailboxes.splice(0)) mailbox.close();
+
+    if (fixture.fanoutInteractive) return await runInteractiveFanout();
 
     let history = await startHistory(sender);
     const peerId = recipients[0].local.profileId;

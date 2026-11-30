@@ -263,7 +263,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       if (input.acceptRoster && !input.acceptRoster(roster)) return null;
       const candidates = matchingTextEntries(roster, input.profileId, input.peerId);
       if (!candidates.length || candidates.length !== roster.deviceIds.length) {
-        if (roster.deviceIds.length > 1) {
+        if (roster.deviceIds.length > 1 && input.reconcileMissing !== false) {
           // A strict send can discover missing exact device consent. Record
           // only the pending work, with no encryption or delivery handoff.
           try {
@@ -486,7 +486,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
 
   const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });
   const interactiveOutbox = interactive === undefined ? null
-    : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock });
+    : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock,
+      ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
+        ? withTextRecipients({ ...input, reconcileMissing: false }, work) : null }) });
   return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),

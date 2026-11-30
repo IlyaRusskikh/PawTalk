@@ -693,7 +693,7 @@ async function exercise(fixture, api, native) {
       assert.equal(sibling.local.profileId, recipient.local.profileId);
       assert.notEqual(sibling.local.deviceId, recipient.local.deviceId);
       return await runNativeTextFanout({ api, fixture, sender, recipients: [recipient, sibling], route, signal,
-        openTLS, openNativeHistory, clock });
+        openTLS, openNativeHistory, clock, interactiveLimits });
     }
     const createReceiver = ordinaryPreKeys => createNativeFriendsFirstContactReceiver({
       identity: recipient.identity, devices: recipient.devices, rosters: recipient.rosters,

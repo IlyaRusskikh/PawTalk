@@ -650,6 +650,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const { pageLimit } = provider;
         const outbox = await provider.openOutbox({ storage, profileId, deviceId, requireCurrent: mayProceed, signal });
         await requireIdentity();
+        lifecycle.storage = storage;
         lifecycle.worker = createRelayInteractiveOutboxWorker({ ...workerOptions, outbox, pageLimit });
         lifecycle.outbox = outbox;
       } else lifecycle.worker = createRelayOutboxWorker(workerOptions);
@@ -1052,7 +1053,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const method = create ? 'stageCreate' : 'stageAction';
       if (typeof lifecycle.outbox?.[method] !== 'function') return { status: 'unavailable' };
       const { profileId } = lease;
-      const target = await provider.resolveActionTargets({ profileId, peerId, pairRevision: slot.pairRevision, signal, requireCurrent });
+      const target = await provider.resolveActionTargets({ profileId, peerId, pairRevision: slot.pairRevision,
+        friendSinceMs: slot.friendSinceMs, storage: lifecycle.storage, signal, requireCurrent });
       if (!requireCurrent()) return { status: 'locked' };
       if (!target) return { status: 'unavailable' };
       const result = await lifecycle.outbox[method]({ peerId, ...mutation, expectedPairRevision: slot.pairRevision,

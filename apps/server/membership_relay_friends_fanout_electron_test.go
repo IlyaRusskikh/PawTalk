@@ -28,6 +28,10 @@ func TestRelayFriendsFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
+}
+
 func TestRelayFriendsFanoutCollectorElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-collect")
 }
@@ -105,7 +109,7 @@ func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDi
 
 func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron string, fixture *relaySessionTestFixture,
 	mailbox relayDeviceMailbox, broker relaySignalQualificationBroker, sender, recipient relayFanoutRoster, sibling ed25519.PrivateKey,
-	collectSibling, recoverReceipt bool,
+	collectSibling, recoverReceipt, interactive bool,
 ) {
 	t.Helper()
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
@@ -175,6 +179,7 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	input := map[string]any{
 		"historyFanout": true, "fanoutCollectSibling": collectSibling, "origin": server.URL, "fanoutConsents": consents,
 		"fanoutRecoverReceipt": recoverReceipt,
+		"fanoutInteractive":    interactive,
 		"certPem":              string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"sender":               senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
 		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": peerAuthority,
@@ -189,6 +194,10 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	}
 	var result relayFanoutNativeResult
 	runRelayFanoutElectron(t, ctx, electron, input, &result)
+	if interactive {
+		verifyRelayInteractiveFanout(t, ctx, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
+		return
+	}
 	var bootstrapDigest string
 	if collectSibling {
 		bootstrapDigest = verifyRelayFanoutCollectedConsent(t, ctx, fixture, siblingDevice.Device, observed, consents[0].Digest)
@@ -248,8 +257,9 @@ type relayFanoutNativeReceipt struct {
 }
 
 type relayFanoutNativeResult struct {
-	MessageID string                     `json:"fanoutMessageId"`
-	Receipts  []relayFanoutNativeReceipt `json:"fanoutReceipts"`
+	MessageID           string                       `json:"fanoutMessageId"`
+	Receipts            []relayFanoutNativeReceipt   `json:"fanoutReceipts"`
+	InteractiveReceipts [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
 }
 
 func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, input map[string]any, result *relayFanoutNativeResult) {
@@ -273,8 +283,58 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	if err != nil {
 		t.Fatalf("native Relay fanout failed: %v\n%s", err, diagnostics.String())
 	}
-	if err := json.Unmarshal(output, result); err != nil || !validHexID(result.MessageID, 64) || len(result.Receipts) != 2 {
-		t.Fatal("native Relay fanout did not report one logical message and two addressed receipts")
+	if err := json.Unmarshal(output, result); err != nil || !validHexID(result.MessageID, 64) {
+		t.Fatal("native Relay fanout did not report one logical message")
+	}
+}
+
+func verifyRelayInteractiveFanout(t *testing.T, ctx context.Context, sender, recipient, sibling relayDirectRoutePairDevice,
+	observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
+) {
+	t.Helper()
+	if len(result.Receipts) != 0 || len(result.InteractiveReceipts) != 2 {
+		t.Fatal("expected separate receipt pairs for poll creation and close")
+	}
+	packets, err := broker.verifiedPackets(ctx)
+	if err != nil || len(packets) != 8 {
+		t.Fatalf("expected eight authenticated interactive packets, got %d: %v", len(packets), err)
+	}
+	digests := make(map[string]bool, len(packets))
+	for _, digest := range packets {
+		digests[digest] = true
+	}
+	expected := make(map[relayNativeHistoryPacket]bool, len(packets))
+	envelopes := make(map[string]bool, 4)
+	for _, event := range result.InteractiveReceipts {
+		if len(event) != 2 {
+			t.Fatal("interactive event did not reach both target devices")
+		}
+		seen := make(map[string]bool, 2)
+		for _, receipt := range event {
+			device := receipt.RecipientDeviceID
+			if (device != recipient.DeviceID && device != sibling.DeviceID) || seen[device] ||
+				!validHexID(receipt.EnvelopeID, 64) || receipt.EnvelopeID == result.MessageID || envelopes[receipt.EnvelopeID] ||
+				receipt.CiphertextDigest == receipt.ReceiptDigest || !digests[receipt.CiphertextDigest] || !digests[receipt.ReceiptDigest] {
+				t.Fatal("interactive event reported a foreign, repeated or uncommitted device receipt")
+			}
+			seen[device] = true
+			envelopes[receipt.EnvelopeID] = true
+			delete(digests, receipt.CiphertextDigest)
+			delete(digests, receipt.ReceiptDigest)
+			expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
+			expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
+		}
+	}
+	observed.mu.Lock()
+	defer observed.mu.Unlock()
+	for _, packet := range observed.historyPackets {
+		if !expected[packet] {
+			t.Fatal("interactive fanout altered a packet or used a foreign route")
+		}
+		delete(expected, packet)
+	}
+	if len(expected) != 0 {
+		t.Fatal("an interactive device receipt was absent from authenticated Relay traffic")
 	}
 }
 
@@ -291,6 +351,9 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 	generation, bootstrapDigest, recoveredReceiptDigest string, observed *relayFirstContactLostReply, broker relaySignalQualificationBroker, result relayFanoutNativeResult,
 ) {
 	t.Helper()
+	if len(result.Receipts) != 2 || len(result.InteractiveReceipts) != 0 {
+		t.Fatal("native Relay fanout did not report two addressed text receipts")
+	}
 	observed.mu.Lock()
 	history := append([]relayNativeHistoryPacket(nil), observed.historyPackets...)
 	observed.mu.Unlock()
