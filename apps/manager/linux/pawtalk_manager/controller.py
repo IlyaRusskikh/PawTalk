@@ -1568,6 +1568,8 @@ class Controller:
             from .relay_room_selection import recover_relay_room_selection
             recover_relay_room_selection(self)
             return True
+        if entry.get('kind') == 'windows-relay-room-selection':
+            raise RuntimeError('Resume Windows Relay room selection through the stopped-service recovery owner')
         if entry['phase'] == 'migration-prepared':
             raise RuntimeError('Protected migration is prepared. Use pawtalkctl migration status, activate or rollback')
         if entry['phase'] == 'migration-activating':

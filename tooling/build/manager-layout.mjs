@@ -17,7 +17,7 @@ export const managerSourceFiles = {
 const windowsRelayModules = [
   'relay_host_worker', 'relay_checkpoint', 'relay_checkpoint_archive', 'relay_checkpoint_storage',
   'relay_checkpoint_wire', 'relay_final_checkpoint',
-  'windows_relay_archive_handles', 'windows_relay_recovery',
+  'relay_room_selection', 'windows_relay_archive_handles', 'windows_relay_recovery',
 ];
 const windowsBootstrapFiles = {
   ...managerSourceFiles,

@@ -1,5 +1,6 @@
 """Exercise the stopped archive handoff through the native NTFS importer."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import io
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import manager_windows_relay_candidate_test as volume_fixture
 from pawtalk_manager import controller as host_manager, release, windows_relay_archive_handles, windows_relay_recovery
-from pawtalk_manager.config import save
+from pawtalk_manager.config import save, write_config
 from pawtalk_manager.relay_checkpoint import RelayCheckpointComponent
 from pawtalk_manager.relay_checkpoint_archive import _archive_component_name, _archive_entry, _archive_metadata, _encode_recovery_pair
 from pawtalk_manager.relay_final_checkpoint import (
@@ -125,3 +126,75 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
             self.prepare()
         self.assertEqual(self.candidate_record.read_bytes(), reserved)
         self.assert_selection_unchanged()
+
+    def select(self, verify):
+        @contextmanager
+        def stopped():
+            self.assertFalse(self.stopped)
+            self.stopped = True
+            try:
+                yield
+            finally:
+                self.stopped = False
+
+        return windows_relay_recovery.select_windows_relay_recovery_community(
+            self.manager, self.operation, stopped_window=stopped, verify_candidate=verify, **self.options)
+
+    def initialize_selection(self):
+        self.stopped = False
+        self.runtime_path = self.control / 'runtime.json'
+        self.manager.etc.mkdir(parents=True, exist_ok=True)
+        write_config(self.manager.etc / 'config.env', {'PAWTALK_PUBLIC_IP': '127.0.0.1'})
+        save(self.runtime_path, {'state': self.state, 'config': self.manager.config()})
+        self.files.original_selection = self.runtime_path.read_bytes()
+        self.enterContext(patch.object(self.files.runtime, 'relay_launch_files'))
+        return self.prepare()
+
+    def test_selection_requires_verifier_and_exact_runtime(self):
+        self.initialize_selection()
+
+        def reject(*_args):
+            self.assertTrue(self.stopped)
+            raise ValueError('Native detached verification failed')
+
+        with self.assertRaisesRegex(ValueError, 'Native detached verification failed'):
+            self.select(reject)
+        self.assert_selection_unchanged()
+        save(self.runtime_path, {'state': {**self.state, 'volume': 'foreign'}, 'config': self.manager.config()})
+        self.files.original_selection = self.runtime_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'runtime does not match'):
+            self.select(lambda *_args: self.fail('must reject before using verifier'))
+        self.assert_selection_unchanged()
+
+    def test_selection_rechecks_evidence_after_interruption_and_matches_installed_runtime(self):
+        receipt = self.initialize_selection()
+        verified = []
+
+        def accept(relay, selected, token, _deadline):
+            self.assertTrue(self.stopped)
+            self.assertEqual(relay.checkpoint.request.operation_id, self.operation)
+            self.assertEqual((selected['volume'], token), (receipt['volume'], receipt['restoreOperation']))
+            verified.append(token)
+
+        def interrupt(path, value):
+            save(path, value)
+            if path == self.runtime_path:
+                raise OSError('fixture interrupted')
+
+        with (patch.object(windows_relay_recovery, 'save', side_effect=interrupt),
+              self.assertRaisesRegex(OSError, 'fixture interrupted')):
+            self.select(accept)
+        self.assertEqual(self.manager.state_file.read_bytes(), self.original)
+        self.assertTrue(release.read_relay_recovery_floor(self.control)['authority']['quarantined'])
+        self.assertTrue(self.manager.journal.exists())
+        with self.assertRaisesRegex(RuntimeError, 'stopped-service recovery owner'):
+            self.manager.recover()
+        self.assertEqual(self.select(accept), receipt)
+        self.assertFalse(self.manager.journal.exists())
+        selected = self.manager.state()
+        self.assertEqual(selected['relayRoomRestoreOperation'], receipt['restoreOperation'])
+        self.assertEqual(json.loads(self.runtime_path.read_text())['state'], selected)
+        self.assertEqual(self.select(accept), receipt)
+        self.assertEqual(verified, [receipt['restoreOperation']] * 3)
+        self.assertEqual((self.files.current / 'state.json').read_bytes(), b'current room data')
+        self.files.host.assert_not_called()
