@@ -22,6 +22,7 @@ import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
+import { applyTheme, defaultTheme } from '/src/theme.ts';
 import '/src/home.css';
 import '/src/style.css';
 import '/src/interface.css';
@@ -2062,23 +2063,23 @@ async function run() {
   await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Принято узлом'),
     'An open status dialog did not update from the Relay confirmation');
   (await request(deliveryReads, 1, [peerId, deliveryToken, [oldPendingId]])).resolve({
-    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'expired' }],
+    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'delivery-uncertain' }],
   });
-  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Срок отправки истёк'),
-    'The open delivery dialog did not mark the original attempt expired');
-  (await request(deliveryReads, 2, [peerId, deliveryToken, [oldPendingId]])).resolve({
-    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'expired' }],
-  });
-  await delay(90);
-  check(deliveryReads.length === 3, 'Expired text kept polling without activity');
-  for (const listener of directoryListeners) listener();
+  const laterPoll = await request(deliveryReads, 2, [peerId, deliveryToken, [oldPendingId]]);
+  check(statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Принято узлом'),
+    'An uncertain update discarded the known Relay acceptance');
+  laterPoll.resolve({ status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'relay-accepted' }] });
   (await request(deliveryReads, 3, [peerId, deliveryToken, [oldPendingId]])).resolve({
     status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'read' }],
   });
   await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Получена квитанция прочтения.'),
-    'An authenticated read receipt did not supersede an expired attempt and show the Read stage');
+    'An authenticated read receipt did not supersede Relay acceptance and show the Read stage');
   check(statusDialog().textContent.includes('Доставлено') && !statusDialog().querySelector('.is-future'),
     'Read receipt did not preserve the delivered stage');
+  applyTheme(defaultTheme);
+  await until(() => pendingButton.dataset.deliveryStatus === 'read' &&
+    getComputedStyle(pendingButton.querySelector('svg')).color !== getComputedStyle(deliveredButton.querySelector('svg')).color,
+    'Only the authenticated read indicator uses the read color');
   statusDialog().querySelector('button[aria-label="Закрыть"]').click();
   await until(() => !statusDialog() && document.activeElement === pendingButton,
     'Live status changes replaced the button or lost focus');

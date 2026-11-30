@@ -161,6 +161,8 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   const interactiveAddresses = new Map();
   let allowSiblingInteractive = false;
   let senderClockOffset = 0;
+  let holdSenderRoute = false;
+  let qualifyTextRetry = false;
   function readOutgoing(address) { return sender.storage.transaction(tx => tx.getOutgoing(address)); }
   async function readReceived(party, address) {
     return party.storage.transaction(tx => tx.getIncoming(address));
@@ -180,14 +182,16 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
           context.peerProfileId === permission.peerProfileId && context.peerDeviceId === permission.peerDeviceId &&
           context.route.relayId === permission.route.relayId && context.route.generationId === permission.route.generationId);
       } } : undefined;
-    const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, textTTL: 45_000,
+    const direct = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent,
+      textTTL: party === sender && qualifyTextRetry ? 7_000 : 45_000,
       requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true,
       enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true,
       enableReadReceipts: fixture.fanoutReadReceipts === true && party !== recipients[1],
       enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock, interactive });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
-        consent, clock, openTLS }) } : direct;
+        consent, clock, openTLS }) } : party === sender ? { ...direct, outbox: { ...direct.outbox,
+      resolveRoute: (...args) => holdSenderRoute ? null : direct.outbox.resolveRoute(...args) } } : direct;
     for (const snapshot of snapshots.get(party)) {
       await messaging.acceptedConsent.onActiveSnapshot({ snapshot, storage: party.storage, leaseSignal: foreground, requireCurrent });
     }
@@ -441,7 +445,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     }
   }
 
-  async function waitForReceipt(party, address, history, advancePastExpiry) {
+  async function waitForReceipt(party, address, history, advancePastExpiry, expected = [[messageId, text]]) {
     const deadline = Date.now() + 18_000;
     let saved;
     let outgoing;
@@ -464,7 +468,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     assert.equal(saved.receipt[0], api.CiphertextMessageType.Whisper);
     const page = await history.conversation({ peerId: sender.local.profileId });
     assert.equal(page.status, 'ready');
-    assert.deepEqual(page.items.map(item => [item.messageId, item.text]), [[messageId, text]]);
+    assert.deepEqual(page.items.map(item => [item.messageId, item.text]).sort(), [...expected].sort());
     return outgoing;
   }
 
@@ -827,6 +831,58 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       return { recipientDeviceId: address.recipientDeviceId, envelopeId: address.envelopeId,
         ciphertextDigest: received.digest, receiptDigest: persisted.receiptDigest };
     }));
+    if (process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' && !fixture.fanoutCollectSibling && !fixture.fanoutReadReceipts) {
+      qualifyTextRetry = true;
+      holdSenderRoute = true;
+      history = await startHistory(sender);
+      const before = await history.conversation({ peerId });
+      const retryText = 'Protected history retains expired text after reopening';
+      const queued = await history.sendConversation({ peerId, token: before.sendToken, text: retryText });
+      assert.equal(queued.status, 'queued');
+      const list = async () => (await listStagedOutgoingDMText({ storage: sender.storage,
+        senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId, nowMs: clock() + senderClockOffset,
+      })).items.filter(item => item.messageId === queued.messageId);
+      const original = await list();
+      assert.equal(original.length, 2);
+      assert.deepEqual(await Promise.all(original.map(({ address }) => readReceived(recipients.find(party =>
+        party.local.deviceId === address.recipientDeviceId), address))), [null, null]);
+      const originalPackets = await Promise.all(original.map(({ address }) => readOutgoing(address)));
+      await stopHistory(sender);
+      sender.storage = sender.open('open');
+      await delay(Math.max(0, Math.max(...original.map(item => item.expiresAtMs)) + 1 - clock()), undefined, { signal });
+      qualifyTextRetry = false;
+      history = await startHistory(sender);
+      const expired = await history.conversation({ peerId });
+      assert.equal(expired.items.find(row => row.messageId === messageId).deliveryStatus, 'device-delivered');
+      const retryCandidate = expired.items.find(row => row.messageId === queued.messageId);
+      assert.equal(retryCandidate.text, retryText);
+      assert.equal(retryCandidate.deliveryStatus, 'expired');
+      assert.equal(retryCandidate.canRetryText, true);
+      assert.deepEqual(await list(), [], 'expiry alone does not stage a new packet');
+      const request = { peerId, token: expired.deliveryToken, messageId: queued.messageId };
+      assert.equal((await history.retryText({ ...request, messageId }, requireCurrent)).status, 'unavailable');
+      assert.equal((await history.retryText(request, () => false)).status, 'locked');
+      assert.equal((await history.retryText(request, requireCurrent)).status, 'queued');
+      assert.equal((await history.retryText(request, requireCurrent)).status, 'unavailable');
+      const fresh = await list();
+      assert.equal(fresh.length, 2);
+      assert.ok(fresh.every(({ address }) => original.every(item => item.address.envelopeId !== address.envelopeId)));
+      assert.deepEqual(await Promise.all(original.map(({ address }) => readOutgoing(address))), originalPackets);
+      holdSenderRoute = false;
+      await history.resumeOutbox();
+      const retryReceipts = await Promise.all(recipients.map(async recipient => {
+        const receiver = await startHistory(recipient);
+        const copy = fresh.find(item => item.address.recipientDeviceId === recipient.local.deviceId);
+        const delivered = await waitForReceipt(recipient, copy.address, receiver, undefined, [[messageId, text], [queued.messageId, retryText]]);
+        const page = await receiver.conversation({ peerId: sender.local.profileId });
+        assert.equal(page.items.filter(item => item.messageId === queued.messageId && item.text === retryText).length, 1);
+        return { recipientDeviceId: recipient.local.deviceId, envelopeId: copy.address.envelopeId,
+          ciphertextDigest: digest(delivered.ciphertext), receiptDigest: delivered.receiptDigest };
+      }));
+      const after = await history.conversation({ peerId });
+      assert.equal(after.items.filter(row => row.messageId === queued.messageId && row.deliveryStatus === 'device-delivered').length, 1);
+      return { fanoutMessageId: messageId, fanoutReceipts: transfers, textRetryReceipts: retryReceipts };
+    }
     return { fanoutMessageId: messageId, fanoutReceipts: transfers, ...(fanoutReadReceipt && { fanoutReadReceipt }) };
   } finally {
     for (const mailbox of setupMailboxes) mailbox.close();

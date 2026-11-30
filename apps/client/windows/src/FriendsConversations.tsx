@@ -53,6 +53,9 @@ export type FriendsHistoryAccess = {
   downloadAttachment?: NonNullable<Window['desktop']>['requestFriendsAttachmentDownload'];
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   retryAttachment?: NonNullable<Window['desktop']>['retryFriendsAttachment'];
+  retryText?: (input: { peerId: string; messageId: string; token: string }) => Promise<{
+    status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
+  }>;
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -174,9 +177,9 @@ function isConfirmedDelivery(status?: DeliveryStatus): status is 'read' | 'devic
   return status === 'device-delivered' || status === 'read';
 }
 
-function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus): DeliveryStatus | undefined {
+function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus, preserveRelay = false): DeliveryStatus | undefined {
   if (previous === 'read' || next === 'read') return 'read';
-  return isConfirmedDelivery(previous) ? previous : next ?? previous;
+  return isConfirmedDelivery(previous) || (preserveRelay && previous === 'relay-accepted') ? previous : next ?? previous;
 }
 
 function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage, { status: 'ready' }>,
@@ -218,7 +221,8 @@ type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElem
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
-  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
+  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText,
+  setBookmark, listBookmarks,
   notifications, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -246,6 +250,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null);
   const [showThumbnails, setShowThumbnails] = useState(() => showSessionThumbnails);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
+  const [textRetryFailure, setTextRetryFailure] = useState<{ token: string; messageId: string }>();
   const [interactiveFeedback, setInteractiveFeedback] = useState<{ token: string; key: string; status: 'pending' | 'failed' }>();
   const [interactiveEditor, setInteractiveEditor] = useState<{ token: string; kind: FriendsInteractiveCreation['kind'] }>();
   const interactivePending = useRef<string | undefined>(undefined);
@@ -387,7 +392,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
   const expiredDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' && !item.attachment &&
-        item.deliveryStatus === 'expired').map(item => item.messageId).join(',') : '';
+        (item.deliveryStatus === 'expired' || item.deliveryStatus === 'delivery-uncertain')).map(item => item.messageId).join(',') : '';
   const clearMixed = !!view && view.kind !== 'list' && view.outgoingHistory === true;
   const clearHistoryLabel = view?.kind === 'conversation' && !clearMixed && view.items.some(item => item.direction === 'outgoing')
     ? 'Очистить входящие сообщения' : 'Очистить историю';
@@ -616,18 +621,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             if (!recovering) next = (next + count) % ids.length;
             const requested = new Set(batch);
             const statuses = new Map(reply.items.filter(item => requested.has(item.messageId))
-              .map(item => [item.messageId, item.deliveryStatus]));
+              .map(item => [item.messageId, item]));
             setView(previous => {
               if (!active || !foreground() || previous?.kind !== 'conversation' ||
                   previous.peerId !== deliveryPeer || previous.deliveryToken !== deliveryToken) return previous;
               let changed = false;
               const items = previous.items.map(item => {
-                const status = statuses.get(item.messageId);
-                if (item.direction !== 'outgoing' || !status || (recovering && !isConfirmedDelivery(status))) return item;
-                const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, status);
-                if (item.deliveryStatus === deliveryStatus) return item;
+                const fact = statuses.get(item.messageId);
+                if (item.direction !== 'outgoing' || !fact || (recovering && !isConfirmedDelivery(fact.deliveryStatus) &&
+                    fact.deliveryStatus !== 'relay-accepted')) return item;
+                const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, fact.deliveryStatus, !item.attachment);
+                if (!deliveryStatus) return item;
+                const canRetryText = deliveryStatus === 'expired' ? fact.canRetryText : undefined;
+                if (item.deliveryStatus === deliveryStatus && item.canRetryText === canRetryText) return item;
                 changed = true;
-                return { ...item, deliveryStatus };
+                return { ...item, deliveryStatus, canRetryText };
               });
               return changed ? { ...previous, items } : previous;
             });
@@ -787,8 +795,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             const items = changedItems.size ? previous.items.map(item => {
               const changed = changedItems.get(historyKey(item));
               if (!changed) return item;
-              const delivery = item.direction === 'outgoing' && changed.direction === 'outgoing'
-                ? { deliveryStatus: mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus) } : {};
+              const status = item.direction === 'outgoing' && changed.direction === 'outgoing'
+                ? mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus, !item.attachment) : undefined;
+              const delivery = status && changed.direction === 'outgoing'
+                ? { deliveryStatus: status, canRetryText: status === 'expired' ? changed.canRetryText : undefined } : {};
               if (item.attachment && changed.attachment) return {
                 ...item, ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
                 attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
@@ -807,8 +817,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               ? [[historyKey(item), item.deliveryStatus] as const] : []));
             const reconciled = [...additions].map(([key, item]) => {
               const status = confirmed.get(key);
-              return item.direction === 'outgoing' && status
-                ? { ...item, deliveryStatus: mergeConfirmedDelivery(status, item.deliveryStatus) } : item;
+              if (item.direction !== 'outgoing' || !status) return item;
+              const deliveryStatus = mergeConfirmedDelivery(status, item.deliveryStatus) ?? status;
+              return { ...item, deliveryStatus, canRetryText: undefined };
             });
             return { ...previous, updateCursor: reply.updateCursor, awaitingTimeline: ahead, ...readProgress,
               items: [...remaining.filter(item => aheadKeys.has(historyKey(item))), ...reconciled,
@@ -1409,6 +1420,41 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       if (status === 'queued' && document.activeElement === trigger) restoreRetryFocus.current = { peerId, rowId, trigger };
       setAttachmentRetryFeedback({ peerId, messageId, status });
     });
+  }
+
+  async function retryCurrentText(messageId: string, rowId: string, trigger: HTMLButtonElement) {
+    if (!retryText || !open || view?.kind !== 'conversation' || view.status !== 'ready' || !view.deliveryToken ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
+    if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'expired' || item.canRetryText !== true) return;
+    const { peerId, deliveryToken: token } = view;
+    const epoch = request.current;
+    const inScope = () => epoch === request.current && !document.hidden && document.hasFocus();
+    writeInFlight.current = true;
+    setWritingConversation(true);
+    setTextRetryFailure(undefined);
+    try {
+      const { status } = await retryText({ peerId, messageId, token });
+      if (!inScope() || status === 'locked') return;
+      if (status !== 'queued') {
+        setTextRetryFailure({ token, messageId });
+        return;
+      }
+      if (document.activeElement === trigger) restoreRetryFocus.current = { peerId, rowId, trigger };
+      setView(previous => {
+        if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.deliveryToken !== token) return previous;
+        const items = previous.items.map(row => row.direction === 'outgoing' && row.messageId === messageId && row.deliveryStatus === 'expired'
+          ? { ...row, deliveryStatus: 'queued' as const, canRetryText: undefined } : row);
+        return { ...previous, items };
+      });
+    } catch {
+      if (inScope()) setTextRetryFailure({ token, messageId });
+    } finally {
+      if (epoch === request.current) {
+        writeInFlight.current = false;
+        setWritingConversation(false);
+      }
+    }
   }
 
   function sendMessage(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult> {
@@ -2022,6 +2068,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                       onClick={event => retryCurrentAttachment(item.messageId, rowId, event.currentTarget)}>
                       {t('Повторить отправку')}
                     </Button>}
+                  {!item.attachment && item.deliveryStatus === 'expired' && item.canRetryText &&
+                    view.status === 'ready' && view.deliveryToken && retryText && open && <Button type="button"
+                      aria-disabled={writingConversation || searching || undefined}
+                      onClick={event => void retryCurrentText(item.messageId, rowId, event.currentTarget)}>
+                      {t('Повторить отправку')}
+                    </Button>}
                   {canRemoveMessage(view, item) && <button type="button"
                     className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
                     aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
@@ -2034,6 +2086,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   attachmentRetryFeedback.messageId === item.messageId && (attachmentRetryFeedback.status === 'queued'
                     ? <p role="status">{t('Файл добавлен в очередь.')}</p>
                     : <p role="alert" className="text-error">{t('Не удалось повторить отправку файла.')}</p>)}
+                {view.kind === 'conversation' && textRetryFailure?.token === view.deliveryToken &&
+                  textRetryFailure?.messageId === item.messageId && <p role="alert" className="text-error">
+                    {t('Не удалось повторить отправку сообщения.')}
+                  </p>}
               </li>;
               const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={key} id={rowId} {...contextHandlers} dir="auto">

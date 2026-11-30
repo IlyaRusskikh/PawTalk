@@ -85,10 +85,13 @@ type FriendsOutgoingMessage = {
   sequence: null;
   direction: 'outgoing';
   sentAtMs: number;
-  deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired';
+  deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired' | 'delivery-uncertain';
+  canRetryText?: true;
   replyTo?: FriendsReplyPreview;
 } & FriendsHistoryContent;
-type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus'> & { deliveryStatus?: never };
+type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'canRetryText'> & {
+  deliveryStatus?: never; canRetryText?: never;
+};
 type FriendsHistoryPage = {
   status: 'ready';
   items: (({ messageId: string; sequence: number | null; bookmarked?: true; direction?: never;
@@ -201,7 +204,7 @@ type FriendsConversationUpdatesResult = {
   readToken?: string;
   unreadFrom?: number;
 } | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage, 'messageId' | 'deliveryStatus'>[] }
+type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage, 'messageId' | 'deliveryStatus' | 'canRetryText'>[] }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -307,6 +310,9 @@ interface Window {
     readFriendsRelayDiagnostics?(peerId: string, token: string): Promise<FriendsRelayDiagnosticsResult>;
     readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
+    retryFriendsText?(input: { peerId: string; messageId: string; token: string }): Promise<{
+      status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
+    }>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;

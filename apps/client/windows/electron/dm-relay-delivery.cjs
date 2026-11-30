@@ -5,7 +5,7 @@ const { readAuthenticatedDirectMailboxRoute, requireDirectMailbox } = require('.
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
 const { createDMReadReceiptReceiver } = require('./dm-read-receipt.cjs');
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
-const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { outgoingAcceptanceKey, markTextDispatch } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
 const { createDMFileRecoveryReceiver } = require('./dm-file-recovery-control.cjs');
 const { persistReceivedFriendsFile } = require('./friends-received-file-store.cjs');
@@ -45,16 +45,25 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     if (liveTime() >= prepared.expiresAtMs) return { status: 'unavailable' };
     if (prepared.receiptDigest !== null) return { status: 'delivered' };
     const ciphertext = Buffer.from(prepared.ciphertext);
+    function checkExact(current) {
+      if (!current || current.expiresAtMs !== prepared.expiresAtMs ||
+          !current.ciphertext.equals(ciphertext) || liveTime() >= current.expiresAtMs) return false;
+      if (current.receiptDigest !== null) throw new OutgoingAlreadyDelivered();
+      return true;
+    }
     const sequence = await mailbox.submit({
       recipientId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
       envelopeId: target.envelopeId, expiresAtMs: prepared.expiresAtMs, ciphertext,
       ...(routeRevision !== undefined && { routeRevision }),
     }, { signal, async withSend(start) {
+      // The write must commit before any bytes can leave the process. A lost
+      // reply after this point must never look like a locally expired draft.
+      const recorded = await withCurrent(() => storage.transaction(async tx => {
+        return checkExact(await readPrepared(tx)) && await markTextDispatch(tx, target);
+      }));
+      if (recorded !== true) throw new OutgoingAuthorityLost();
       const handedOff = await withCurrent(() => storage.transaction(async tx => {
-        const current = await readPrepared(tx);
-        if (!current || current.expiresAtMs !== prepared.expiresAtMs ||
-            !current.ciphertext.equals(ciphertext) || liveTime() >= current.expiresAtMs) return false;
-        if (current.receiptDigest !== null) throw new OutgoingAlreadyDelivered();
+        if (!checkExact(await readPrepared(tx))) return false;
         start();
         return true;
       }));

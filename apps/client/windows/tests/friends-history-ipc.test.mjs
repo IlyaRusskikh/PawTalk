@@ -235,7 +235,7 @@ function fixture(read = async () => page, mayReply = () => true,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
+    initializeChannel, 'friends-conversation-retry-text', alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
     alternateSendTargetChannel, alternateSendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
     relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
     queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);

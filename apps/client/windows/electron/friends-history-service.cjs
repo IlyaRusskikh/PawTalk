@@ -458,14 +458,17 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
         ...(reply.attachment === true && { attachment: true }) };
     }
     if (outgoingMode && item.direction === 'outgoing') {
-      const { sentAtMs, deliveryStatus } = item;
+      const { sentAtMs, deliveryStatus, canRetryText } = item;
       const imported = item.historyImported === true;
       if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
           (imported ? deliveryStatus !== undefined : outgoingMode === 'delivery' &&
-            !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(deliveryStatus))) {
+            !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(deliveryStatus)) ||
+          (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported))) {
         throw new Error('Invalid outgoing Friends history item');
       }
-      return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && !imported && { deliveryStatus }) };
+      return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && !imported && {
+        deliveryStatus, ...(canRetryText && { canRetryText }),
+      }) };
     }
     if (bookmarked) projection.bookmarked = true;
     if (includeReceivedAt && receivedAtMs !== undefined) {
@@ -530,7 +533,7 @@ function projectDirectoryPreview(item) {
   const atMs = item.direction === 'outgoing' ? item.sentAtMs : item.receivedAtMs;
   const preview = { text, ...(validReceivedAt(atMs) && { atMs }) };
   if (item.direction === 'outgoing' && item.historyImported !== true) {
-    if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(item.deliveryStatus)) {
+    if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus)) {
       throw new Error('Invalid outgoing Friends directory preview');
     }
     preview.deliveryStatus = item.deliveryStatus;
@@ -1345,6 +1348,33 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function retryAttachment(input, confirmDocument) {
     return runAttachmentAction(readAttachmentSelection(input, ['messageId', 'token']), confirmDocument,
       attachmentQueueEnabled(), queueOutgoingAttachment);
+  }
+
+  async function retryText(input, confirmDocument) {
+    const request = readAttachmentSelection(input, ['messageId', 'token']);
+    if (!request) return { status: 'invalid-request' };
+    const scope = deliverySlot;
+    const stage = messaging?.retryExpiredText;
+    if (!scope || scope.peerId !== request.peerId || scope.token !== request.token ||
+        typeof confirmDocument !== 'function' || typeof stage !== 'function') return { status: 'unavailable' };
+    const epoch = revision;
+    const currentScope = () => allowed(epoch) && deliverySlot === scope && validAttachmentDocument(confirmDocument);
+    if (!currentScope()) return { status: 'locked' };
+    try {
+      const lease = await acquireAttachmentStore(epoch, scope.profileId);
+      return await runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
+        const currentText = () => profileId === scope.profileId && requireCurrent() && currentScope();
+        if (!currentText()) return { status: 'locked' };
+        const result = await stage({ store, profileId, peerId: scope.peerId, expectedPairRevision: scope.pairRevision,
+          friendSinceMs: scope.friendSinceMs, messageId: request.messageId, signal, requireCurrent: currentText });
+        if (!currentText()) return { status: 'locked' };
+        if (result?.status !== 'staged') return { status: 'unavailable' };
+        lease.outbox?.worker?.wake();
+        return { status: 'queued' };
+      }, true);
+    } catch (error) {
+      return { status: !currentScope() || error instanceof RequestActionRevoked ? 'locked' : 'unavailable' };
+    }
   }
 
   async function queueOutgoingAttachment(selection, documentIsCurrent) {
@@ -2322,10 +2352,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch)) return { status: 'locked' };
         const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs });
         if (item === null) continue;
-        if (item?.messageId !== messageId || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(item.deliveryStatus)) {
+        if (item?.messageId !== messageId || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus) ||
+            (item.canRetryText !== undefined && (item.canRetryText !== true || item.deliveryStatus !== 'expired'))) {
           throw new Error('Invalid outgoing Friends delivery status');
         }
-        items.push({ messageId, deliveryStatus: item.deliveryStatus });
+        items.push({ messageId, deliveryStatus: item.deliveryStatus, ...(item.canRetryText && { canRetryText: true }) });
       }
       return allowed(epoch) ? { status: 'ready', items } : { status: 'locked' };
     });
@@ -3485,6 +3516,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     previewAttachment,
     queueAttachment,
     retryAttachment,
+    retryText,
     resumeOutbox,
     withRelaySelectionAccess,
     inspectSignalSetup,
@@ -3559,6 +3591,16 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return result;
     });
   }
+  ipcMain.handle('friends-conversation-retry-text', async (event, ...args) => {
+    authorized(event);
+    if (args.length !== 1) return { status: 'invalid-request' };
+    if (!captureAttachmentDocument) return { status: 'unavailable' };
+    let document;
+    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+    const result = await history.retryText(args[0], document);
+    authorized(event);
+    return document() ? result : { status: 'locked' };
+  });
   for (const [channel, method, sendsText] of [
     ['friends-alternate-devices', 'listAlternateDevices'],
     ['friends-alternate-request', 'requestAlternateDevice'],

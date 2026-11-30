@@ -5,6 +5,9 @@ const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 
 const textVersion = 1;
 const attachmentVersion = 2;
+const retryTextVersion = 3;
+const dispatchNamespace = 'dm-text-dispatch';
+const retryOriginNamespace = 'dm-text-retry-origin';
 const maxTextBytes = 64 * 1024;
 const maxTransfers = 10;
 const maxFileTransfers = 255;
@@ -28,14 +31,14 @@ function markKey(address) {
 
 function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, includeText = true) {
   if (!Buffer.isBuffer(record) || record.length > maxRecordBytes || record.length < headerBytes ||
-      (record[0] !== textVersion && record[0] !== attachmentVersion)) {
+      ![textVersion, attachmentVersion, retryTextVersion].includes(record[0])) {
     throw invalidHistory();
   }
   const count = record[1];
   const sentAtMs = Number(record.readBigUInt64BE(2));
   const bodyOffset = headerBytes + count * transferBytes;
   const isAttachment = record[0] === attachmentVersion;
-  if ((!count && !isAttachment) || count > (isAttachment ? maxFileTransfers : maxTransfers) ||
+  if ((!count && record[0] === textVersion) || count > (record[0] === textVersion ? maxTransfers : maxFileTransfers) ||
       !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
   const transfers = [];
   let previous = '';
@@ -59,7 +62,8 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
     if (!body.equals(attachmentBody(attachment))) throw invalidHistory();
     return includeText ? { sentAtMs, text: attachment.name, attachment, transfers } : { sentAtMs, transfers, isAttachment: true };
   }
-  if (!includeText) return { sentAtMs, transfers };
+  const retryHistory = record[0] === retryTextVersion ? { retryHistory: true } : {};
+  if (!includeText) return { sentAtMs, transfers, ...retryHistory };
   let text;
   try {
     text = JSON.parse(body.toString('utf8'));
@@ -67,7 +71,7 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
     throw invalidHistory();
   }
   if (typeof text !== 'string' || !text || !body.equals(Buffer.from(JSON.stringify(text)))) throw invalidHistory();
-  return { sentAtMs, text, transfers };
+  return { sentAtMs, text, transfers, ...retryHistory };
 }
 
 function withTransfer(previous, address, expiresAtMs, retryFloor) {
@@ -111,8 +115,59 @@ function addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresA
     throw invalidHistory();
   }
   if (current && (current.attachment || current.text !== text)) throw invalidHistory();
-  const transfers = withTransfer(current?.transfers ?? [], address, expiresAtMs);
-  return transfers && writeRecord(textVersion, current?.sentAtMs ?? sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
+  const transfers = withTransfer(current?.transfers ?? [], address, expiresAtMs, current?.retryHistory ? sentAtMs : undefined);
+  return transfers && writeRecord(current?.retryHistory ? retryTextVersion : textVersion,
+    current?.sentAtMs ?? sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
+}
+
+function createRetryTextHistoryRecord({ text, sentAtMs, transfers = [] }) {
+  if (typeof text !== 'string' || !text || !validTime(sentAtMs) || transfers.length > maxFileTransfers) throw invalidHistory();
+  return writeRecord(retryTextVersion, sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
+}
+
+async function readTextDispatch(tx, address) {
+  const value = await tx.getState(dispatchNamespace, markKey(address));
+  if (value === null) return 'unknown';
+  if (!Buffer.isBuffer(value) || value.length !== 1 || value[0] > 2) throw invalidHistory();
+  return ['prepared', 'attempted', 'retired'][value[0]];
+}
+
+function recordTextPrepared(tx, address) {
+  return tx.insertState(dispatchNamespace, markKey(address), Buffer.of(0));
+}
+
+async function markTextDispatch(tx, address) {
+  const status = await readTextDispatch(tx, address);
+  if (status === 'prepared') await tx.putState(dispatchNamespace, markKey(address), Buffer.of(1));
+  return status !== 'retired';
+}
+
+function retireTextDispatch(tx, address) {
+  return tx.putState(dispatchNamespace, markKey(address), Buffer.of(2));
+}
+
+function textRetryOriginKey({ profileId, peerId, messageId }) {
+  return [profileId, peerId, messageId].join('.');
+}
+
+function retryOrigin({ localDeviceId, friendSinceMs }) {
+  if (typeof localDeviceId !== 'string' || !/^[a-f0-9]{64}$/.test(localDeviceId) || !validTime(friendSinceMs)) throw invalidHistory();
+  const record = Buffer.alloc(40);
+  record.write(localDeviceId, 0, 32, 'hex');
+  record.writeBigUInt64BE(BigInt(friendSinceMs), 32);
+  return record;
+}
+
+async function retainTextRetryOrigin(tx, scope) {
+  const key = textRetryOriginKey(scope);
+  const expected = retryOrigin(scope);
+  const prior = await tx.getState(retryOriginNamespace, key);
+  if (prior === null) await tx.insertState(retryOriginNamespace, key, expected);
+  else if (!prior.equals(expected)) throw invalidHistory();
+}
+
+async function matchesTextRetryOrigin(tx, scope) {
+  return (await tx.getState(retryOriginNamespace, textRetryOriginKey(scope)))?.equals(retryOrigin(scope)) === true;
 }
 
 function attachmentBody(metadata) {
@@ -151,5 +206,8 @@ function projectOutgoingDelivery(transfers, nowMs) {
 
 module.exports = { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey: markKey,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity,
-  outgoingHistoryBody, projectOutgoingDelivery,
+  outgoingHistoryBody, projectOutgoingDelivery, createRetryTextHistoryRecord,
+  readTextDispatch, recordTextPrepared, markTextDispatch, retireTextDispatch,
+  retainTextRetryOrigin, matchesTextRetryOrigin, textRetryOriginKey, retryOriginNamespace,
+  outgoingTextHistoryHasRetryCapacity: transfers => transfers.length <= maxFileTransfers - maxTransfers,
   maxOutgoingHistoryRecordBytes: maxRecordBytes };

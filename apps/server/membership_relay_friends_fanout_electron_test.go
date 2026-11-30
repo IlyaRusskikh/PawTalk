@@ -28,6 +28,11 @@ func TestRelayFriendsFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsTextExpiryRetryElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_TEXT_RETRY", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
+}
+
 func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
 }
@@ -326,6 +331,7 @@ type relayFanoutNativeResult struct {
 	Receipts            []relayFanoutNativeReceipt   `json:"fanoutReceipts"`
 	InteractiveReceipts [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
 	ReadReceipt         *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
+	TextRetryReceipts   []relayFanoutNativeReceipt   `json:"textRetryReceipts"`
 }
 
 type relayFanoutReadReceipt struct {
@@ -356,6 +362,9 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	}
 	if err := json.Unmarshal(output, result); err != nil || !validHexID(result.MessageID, 64) {
 		t.Fatal("native Relay fanout did not report one logical message")
+	}
+	if os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" && len(result.TextRetryReceipts) != 2 {
+		t.Fatal("native Relay fanout did not complete the expired text retry")
 	}
 }
 
@@ -491,6 +500,7 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 	if result.ReadReceipt != nil {
 		expectedPackets++
 	}
+	expectedPackets += 2 * len(result.TextRetryReceipts)
 	if err != nil || len(packets) != expectedPackets {
 		t.Fatalf("expected %d ciphertexts, got %d, %v", expectedPackets, len(packets), err)
 	}
@@ -532,6 +542,27 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 				t.Fatal("read control was not tied to the original exact addressed text copy")
 			}
 			expected[relayNativeHistoryPacket{control.EnvelopeID, sender.ProfileID, sender.DeviceID, control.Digest, 1}] = true
+		}
+	}
+	if len(result.TextRetryReceipts) != 0 {
+		if len(result.TextRetryReceipts) != 2 {
+			t.Fatal("expired text retry did not return two addressed receipts")
+		}
+		clear(seen)
+		for _, receipt := range result.TextRetryReceipts {
+			device := receipt.RecipientDeviceID
+			if (device != recipient.DeviceID && device != sibling.DeviceID) || seen[device] ||
+				!validHexID(receipt.EnvelopeID, 64) || receipt.EnvelopeID == result.MessageID ||
+				receipt.EnvelopeID == result.Receipts[0].EnvelopeID || receipt.EnvelopeID == result.Receipts[1].EnvelopeID ||
+				!brokerDigests[receipt.CiphertextDigest] || !brokerDigests[receipt.ReceiptDigest] {
+				t.Fatal("expired text retry returned a foreign, repeated or uncommitted packet")
+			}
+			seen[device] = true
+			expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
+			expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
+		}
+		if result.TextRetryReceipts[0].EnvelopeID == result.TextRetryReceipts[1].EnvelopeID {
+			t.Fatal("expired text retry reused a physical envelope across devices")
 		}
 	}
 	if len(expected) != expectedPackets || len(brokerDigests) != expectedPackets || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {

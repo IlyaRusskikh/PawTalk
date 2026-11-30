@@ -100,7 +100,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyFiles || historyInteractive || historyFanout || embeddedLive {
 		timeout = 55 * time.Second
 	}
-	if historyProfile != "" {
+	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" {
 		timeout = 100 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)

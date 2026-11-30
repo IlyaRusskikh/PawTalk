@@ -29,6 +29,48 @@ const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
 const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
 
+test('loss of a submit response or historical evidence cannot authorize text retry after reopening', async t => {
+  const f = await fixture(t, { history: true });
+  const scope = { ...historyScope, messageId, localDeviceId: address.senderDeviceId, friendSinceMs: 1, nowMs: expiresAtMs };
+  await f.stage();
+  await f.raw.transaction(tx => historyCodec.retainTextRetryOrigin(tx, scope));
+  const status = store => store.transaction(tx => tx.readOutgoingHistoryDelivery(scope));
+  assert.deepEqual(await status(f.raw), { messageId, deliveryStatus: 'expired', canRetryText: true });
+  await f.raw.transaction(tx => tx.removeState('dm-text-dispatch', outgoingAcceptanceKey(address)));
+  assert.deepEqual(await status(f.raw), { messageId, deliveryStatus: 'delivery-uncertain' });
+  assert.equal(await f.raw.transaction(tx => tx.prepareExpiredOutgoingTextRetry(scope)), null);
+  await f.raw.transaction(tx => historyCodec.recordTextPrepared(tx, address));
+  await f.raw.transaction(tx => historyCodec.markTextDispatch(tx, address));
+  const reopened = await f.reopen();
+  assert.deepEqual(await status(reopened), { messageId, deliveryStatus: 'delivery-uncertain' });
+  assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry(scope)), null);
+  await reopened.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address), Buffer.of(1)));
+  assert.deepEqual(await status(reopened), { messageId, deliveryStatus: 'relay-accepted' });
+  await reopened.transaction(tx => tx.markDelivered(address, id('5')));
+  assert.deepEqual(await status(reopened), { messageId, deliveryStatus: 'device-delivered' });
+  assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry(scope)), null);
+});
+
+test('retained unstaged text appears locally without claiming a previously committed packet', async t => {
+  const f = await fixture(t, { history: true });
+  const scope = { ...historyScope, messageId, text: f.options.text, sentAtMs: now, nowMs: expiresAtMs,
+    localDeviceId: address.senderDeviceId, friendSinceMs: 1 };
+  await f.raw.transaction(async tx => {
+    await tx.saveExpiredOutgoingText(scope);
+    await historyCodec.retainTextRetryOrigin(tx, scope);
+  });
+  const reopened = await f.reopen();
+  const digest = createHash('sha256').update(JSON.stringify(scope.text)).digest();
+  assert.equal(await reopened.transaction(tx => tx.hasCommittedOutgoingIntent({ ...historyScope, messageId, textDigest: digest })), false);
+  assert.equal(await reopened.transaction(tx => tx.hasRetiredUnstagedText(scope)), true);
+  assert.deepEqual(await reopened.transaction(tx => tx.readOutgoingHistoryDelivery(scope)), {
+    messageId, deliveryStatus: 'expired', canRetryText: true,
+  });
+  assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry({ ...scope, friendSinceMs: 2 })), null);
+  assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry(scope)), scope.text);
+  assert.deepEqual(await reopened.transaction(tx => tx.getOutgoing(address)), null);
+});
+
 test('expired first Signal packet stays unknown across reopen and clock rollback until its exact receipt', async t => {
   const fixtureState = await fixture(t);
   const digest = id('8');
