@@ -23,6 +23,7 @@ const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs
 const { createFriendsOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
 const { newSharedPinChange } = require('../electron/dm-shared-pin.cjs');
 const { readSharedPinWinner, settleSharedPin, stageOwnSharedPin } = require('../electron/dm-shared-pin-state.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/friends-native-own-device-permission.cjs');
@@ -451,6 +452,7 @@ async function exercise() {
       assert.equal(retry.expiresAtMs, first.expiresAtMs);
       return first.bundle;
     } : undefined;
+    let openEstablishedPinWorker;
     const bootstrap = reverseContext ? async () => {
       const mainReverse = resolver(writer, mainDevice, replica, reverseContext);
       function controlledAuthority(party, selected, peerSignalProof, time = clock) {
@@ -498,13 +500,13 @@ async function exercise() {
       const peerFor = party => party === writer ? ownDevice.deviceId : mainDevice.deviceId;
       const scopeFor = party => ({ storage: party.storage, profileId: profile.profileId, localDeviceId: party.local.deviceId,
         signal, requireCurrent: () => active });
-      const createWorker = async (party, selectedPeer = peerFor(party)) => {
+      const createWorker = async (party, selectedPeer = peerFor(party), sharedPinPolicy) => {
         const store = party.storage;
         const scope = scopeFor(party);
         const choice = await readOwnDeviceRelayChoice(scope, peerFor(party));
         const requireCurrent = () => active && selected && store === party.storage;
         return createNativeFriendsOwnDeviceBootstrapWorker({ api, identity: { get: () => profile }, devices: party.devices,
-          rosters: party.rosters, storage: store, clock, signal, packetTTL: 15_000, preKeyTTL: 30_000,
+          rosters: party.rosters, storage: store, clock, signal, packetTTL: 15_000, preKeyTTL: 30_000, sharedPinPolicy,
           selection: { profileId: profile.profileId, deviceId: party.local.deviceId, route: choice.route,
             peerDeviceId: selectedPeer, requireCurrent,
             withCurrent: work => requireCurrent() && heldSelection ?
@@ -664,6 +666,10 @@ async function exercise() {
           devicePrivateKey: ownDevice.privateKey });
         assert.deepEqual(await renewedProgress(changedSignalProof), { status: 'unavailable' });
         mailbox.resetAndLoseNextAnswers();
+        openEstablishedPinWorker = (party, policy) => {
+          selected = true;
+          return createWorker(party, peerFor(party), policy);
+        };
         console.log(`PASS protected Relay selection through native preload, then native worker PreKey/Whisper restart and Main supervisor ready resume (${workerOpens} worker TLS opens)`);
       } finally {
         responseViewer?.close();
@@ -721,16 +727,21 @@ async function exercise() {
       const peer = identity();
       const peerId = friendsProfileIdForRoot(peer.deviceKey);
       const { profileId } = profile;
-      const friendSinceMs = clock() - 3;
-      const room = party => ({ profileId, peerId, deviceId: party.local.deviceId, friendSinceMs });
+      const observedAt = clock();
+      const room = party => ({ profileId, peerId, deviceId: party.local.deviceId, friendSinceMs: observedAt - (party === writer ? 7 : 5) });
       const reference = { authorProfileId: peerId, messageId: id() };
       const referenceEvent = newSharedPinChange({ ...reference, actorProfileId: peerId, actorDeviceId: peer.deviceId, pinned: true }, [profileId, peerId]);
-      const episodeId = id();
+      const acceptedRequest = { requestId: id(), requestDigest: id(), senderProfileId: peerId, recipientProfileId: profileId,
+        issuedAtMs: observedAt - 9, expiresAtMs: observedAt + 50000, status: 'accepted' };
+      let episodeId;
       for (const party of [writer, replica]) {
+        const { friendSinceMs } = room(party);
         const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
-          revision: 1, changedAtMs: friendSinceMs, friendSinceMs, requests: [{ requestId: id(), requestDigest: id(),
-            senderProfileId: peerId, recipientProfileId: profileId, issuedAtMs: friendSinceMs - 1,
-            expiresAtMs: clock() + 50000, status: 'accepted' }] };
+          revision: 1, changedAtMs: friendSinceMs, friendSinceMs, requests: [acceptedRequest] };
+        const derived = acceptedFriendsEpisode(pair, profileId, peerId);
+        assert.match(derived, /^[a-f0-9]{64}$/);
+        episodeId ??= derived;
+        assert.equal(derived, episodeId, 'distinct local acceptance times must identify the same signed friendship episode');
         const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: profileId });
         assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot: peer.deviceKey, peerTrust: 'tofu', pair }), true);
         await party.storage.transaction(async tx => {
@@ -746,51 +757,70 @@ async function exercise() {
       const winner = party => party.storage.transaction(tx => readSharedPinWinner(tx, room(party), reference));
       assert.equal((await winner(replica)).pinned, true);
       const limit = { allowSender: true, allowRecipient: true };
+      function pinScope(party, role, confirmedEpisode = episodeId, pairRevision = 1) {
+        return { peerId, friendSinceMs: room(party).friendSinceMs, pairRevision, eventId: change.eventId, ...reference, episodeId: confirmedEpisode,
+          requireCurrent: scope => active && scope.peerId === peerId && scope.eventId === change.eventId &&
+            scope.episodeId === confirmedEpisode && scope.context.senderDeviceId === writer.local.deviceId &&
+            scope.context.recipientDeviceId === replica.local.deviceId && scope.role === role &&
+            (role === 'sender' ? limit.allowSender : limit.allowRecipient) };
+      }
       async function openPin(party, authority, role, confirmedEpisode = episodeId, pairRevision = 1) {
         assert.equal(typeof party.storage.delivery, 'function', 'protected database reopen did not expose native delivery');
         const capability = await acquire(authority, role);
         assert.ok(capability, `protected ${role} permission unavailable after ${openedPermissions} permissions and ${openedMailboxes} mailbox opens`);
         return createDMOwnDeviceSync({ api, storage: party.storage, capability, clock,
-          sharedPin: { peerId, friendSinceMs, pairRevision, eventId: change.eventId, ...reference, episodeId: confirmedEpisode,
-            requireCurrent: scope => active && scope.peerId === peerId && scope.eventId === change.eventId &&
-              scope.episodeId === confirmedEpisode && scope.context.senderDeviceId === writer.local.deviceId &&
-              scope.context.recipientDeviceId === replica.local.deviceId && scope.role === role &&
-              (role === 'sender' ? limit.allowSender : limit.allowRecipient) } });
+          sharedPin: pinScope(party, role, confirmedEpisode, pairRevision) });
       }
-      let pinWriter = await openPin(writer, mainAuthority, 'sender');
-      let pinReader = await openPin(replica, replicaAuthority, 'recipient');
+      async function applyFromReadyWorker(party, role, approval) {
+        const reports = [];
+        const worker = await openEstablishedPinWorker(party, {
+          readApproved({ context: actual, role: requested }) {
+            if (role !== requested || actual.senderDeviceId !== context.senderDeviceId || actual.recipientDeviceId !== context.recipientDeviceId) return null;
+            return approval;
+          },
+          onResult(value) { reports.push(value.result); },
+        });
+        assert.ok(worker, 'the fixture explicitly reselected the protected own-device route');
+        try { assert.deepEqual(await worker.poll(), { status: 'ready' }); }
+        finally { await worker.close(); }
+        assert.ok(reports.length <= 1);
+        return reports[0];
+      }
+      const pinWriter = await openPin(writer, mainAuthority, 'sender');
       const request = { operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 15000 };
       assert.deepEqual(await pinWriter.stageSharedPin(request), { status: 'staged', revision: 1 });
       await writer.storage.close();
       writer.storage = writer.open('open');
-      pinWriter = await openPin(writer, mainAuthority, 'sender');
-      assert.deepEqual(await pinWriter.stageSharedPin(request), { status: 'already-staged', revision: 1 });
       limit.allowSender = false;
-      assert.deepEqual(await pinWriter.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
+      const senderApproval = { ...request, scope: pinScope(writer, 'sender') };
+      assert.equal(await applyFromReadyWorker(writer, 'sender', senderApproval), undefined);
       limit.allowSender = true;
-      let submittedPin;
-      const selectedSender = await transport('sender');
-      const measure = { ...selectedSender, async submit(packet, guard) {
-        submittedPin = packet.address.envelopeId;
-        return selectedSender.submit(packet, guard);
-      } };
-      assert.deepEqual(await pinWriter.sendPending({ transport: measure, signal }), { status: 'relay-accepted', revision: 1 });
-      assert.match(submittedPin, /^[a-f0-9]{64}$/);
-      const pinReference = await mailbox.reference(submittedPin);
+      const submission = await applyFromReadyWorker(writer, 'sender', senderApproval);
+      assert.equal(submission?.status, 'relay-accepted');
+      const pinReference = await mailbox.reference(submission.reference.address.envelopeId);
+      assert.deepEqual(pinReference, submission.reference);
       const badPair = await openPin(replica, replicaAuthority, 'recipient', episodeId, 2);
       assert.deepEqual(await badPair.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
       const badEpisode = await openPin(replica, replicaAuthority, 'recipient', id());
-      assert.deepEqual(await badEpisode.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'retry' });
+      assert.deepEqual(await badEpisode.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
       assert.equal((await winner(replica)).pinned, true);
       limit.allowRecipient = false;
-      assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
+      const recipientApproval = { envelopeId: pinReference.address.envelopeId, expiresAtMs: pinReference.expiresAtMs, scope: pinScope(replica, 'recipient') };
+      assert.equal(await applyFromReadyWorker(replica, 'recipient', recipientApproval), undefined);
       limit.allowRecipient = true;
-      assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'applied', acknowledged: true });
+      assert.deepEqual(await applyFromReadyWorker(replica, 'recipient', recipientApproval), { status: 'applied', acknowledged: true });
       await replica.storage.close();
       replica.storage = replica.open('open');
-      pinReader = await openPin(replica, replicaAuthority, 'recipient');
+      const pinReader = await openPin(replica, replicaAuthority, 'recipient');
       assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'duplicate', acknowledged: true });
       assert.deepEqual(await winner(replica), change);
+      const replicaPairs = new FriendsPairStore({ storage: replica.storage, localProfileId: profileId });
+      const prior = await replicaPairs.readPair(profileId, peerId);
+      const closedAt = clock();
+      assert.equal(await replicaPairs.compareAndSetPair(profileId, peerId, prior, { ...prior, pair: { ...prior.pair,
+        blocked: true, friendSinceMs: null, closedThroughMs: closedAt, changedAtMs: closedAt, revision: 2,
+        requests: [{ ...acceptedRequest, status: 'closed' }] } }), true);
+      assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
       console.log('PASS authorized own-device shared unpin arrived over HTTPS and survived recipient and sender SQLCipher reopen');
       return;
     }

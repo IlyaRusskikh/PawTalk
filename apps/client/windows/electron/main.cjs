@@ -881,6 +881,7 @@ module.exports = Object.freeze({
     const nativeSignal = firstContactRequests?.nativeSignal;
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
     const ownDeviceSync = nativeSignal?.ownDeviceSync;
+    const ownSharedPins = ownDeviceSync?.sharedPins;
     const directTextTTL = nativeSignal?.directTextTTL;
     const requireCompleteTextRoster = nativeSignal?.requireCompleteTextRoster;
     const attachments = nativeSignal?.attachments;
@@ -896,6 +897,10 @@ module.exports = Object.freeze({
     if (sharedPins !== undefined && (directTextTTL === undefined || requireCompleteTextRoster !== true || inbox !== undefined ||
         typeof sharedPins?.supportsPeer !== 'function')) {
       throw new Error('Development Friends shared pin transport cannot be configured');
+    }
+    if (ownSharedPins !== undefined && (!sharedPins || typeof ownSharedPins?.readApproved !== 'function' ||
+        (ownSharedPins.onResult !== undefined && typeof ownSharedPins.onResult !== 'function'))) {
+      throw new Error('Development Friends own-device shared pin operation cannot be configured');
     }
     if (interactive !== undefined) {
       const { ttl, pageLimit, limits, supportsPeer } = interactive ?? {};
@@ -1011,7 +1016,9 @@ module.exports = Object.freeze({
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
-          ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL }) }) }
+          ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL,
+            ...(ownSharedPins && { sharedPins: Object.freeze({ readApproved: ownSharedPins.readApproved.bind(ownSharedPins),
+              onResult: ownSharedPins.onResult?.bind(ownSharedPins) }) }) }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),
             openReceiver: openFirstContactReceiver?.bind(firstContactRequests) }) }) }),
       ...(inbox && { inbox: Object.freeze({ getDeviceId: inbox.getDeviceId.bind(inbox),

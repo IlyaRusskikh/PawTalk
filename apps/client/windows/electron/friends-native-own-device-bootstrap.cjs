@@ -4,6 +4,7 @@ const { randomInt } = require('node:crypto');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { createDMOwnDeviceBootstrap } = require('./dm-own-device-bootstrap.cjs');
+const { runApprovedOwnSharedPin } = require('./friends-own-shared-pin-provider.cjs');
 const { openOwnDeviceRelayMailbox } = require('./dm-own-device-relay-mailbox.cjs');
 const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('./friends-native-own-device-permission.cjs');
@@ -24,7 +25,7 @@ const deadlineAfter = (now, span) => now + Math.min(span, Number.MAX_SAFE_INTEGE
 // Main supplies the current independently selected route and both confirmed
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
-  selection, packetTTL, preKeyTTL, signal: lifetime, clock = Date.now, openTLS } = {}) {
+  selection, packetTTL, preKeyTTL, sharedPinPolicy, signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent } = selection ?? {};
   const route = readPrivateContactCardRoutes([selection?.route])?.[0];
   if (!route || ![profileId, deviceId, peerDeviceId, route.generationId].every(isId) || deviceId === peerDeviceId ||
@@ -103,6 +104,31 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
     }
   }
 
+  async function finishReady(session) {
+    try {
+      if (sharedPinPolicy && typeof sharedPinPolicy.readApproved === 'function') {
+        for (const capability of [session.forward, session.reverse]) {
+          if (!live() || session !== active) break;
+          try {
+            const result = await runApprovedOwnSharedPin({ api, storage, capability, signal, clock,
+              readApproved: sharedPinPolicy.readApproved, async openTransport() {
+                if (!live() || session !== active) return null;
+                const field = capability.role === 'sender' ? 'outbound' : 'inbound';
+                if (session[field]?.requireCurrent()) return session[field];
+                session[field]?.close();
+                session[field] = await openOwnDeviceRelayMailbox({ capability, devices, openTLS, signal, clock });
+                return live() && session === active ? session[field] : null;
+              } });
+            if (live() && session === active && result.status !== 'unavailable') {
+              await sharedPinPolicy.onResult?.({ context: capability.context, role: capability.role, result });
+            }
+          } catch { /* An optional scoped application operation cannot restart own-device setup. */ }
+        }
+      }
+      return ready;
+    } finally { closeChannels(session); }
+  }
+
   async function publish({ forward, inbound }) {
     const { rosterHead, expiresAtMs } = forward.context;
     const authority = readOwnDeviceSyncAuthority(forward);
@@ -153,8 +179,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       const { engine, forward } = session;
       let plan = await engine.plan({ signal });
       if (plan.status === 'ready' && !plan.reference) {
-        closeChannels(session);
-        return ready;
+        return await finishReady(session);
       }
       if (plan.status === 'expired') {
         closeChannels(session);
@@ -195,8 +220,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       const observed = await engine.plan({ signal });
       if (!live()) return unavailable;
       if (observed.status === 'ready' && !observed.reference) {
-        closeChannels(session);
-        return ready;
+        return await finishReady(session);
       }
       return observed.status === 'expired' || observed.status === 'unavailable' ? unavailable : establishing;
     } catch {

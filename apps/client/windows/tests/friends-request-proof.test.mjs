@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import verifier from '../electron/friends-request-proof.cjs';
 import service from '../electron/friends-proof-service.cjs';
+import episode from '../electron/friends-accepted-episode.cjs';
 import contactCards from '../electron/friends-contact-card.cjs';
 import contactExchange from '../electron/friends-contact-exchange.cjs';
 import { signatureFrame } from '../../../../shared/framing.mjs';
@@ -97,6 +98,56 @@ test('the signed digest distinguishes distinct authenticated contents reusing an
   assert.equal(replay.request.requestDigest, a.request.requestDigest);
   assert.equal(a.request.requestId, b.request.requestId);
   assert.notEqual(a.request.requestDigest, b.request.requestDigest);
+});
+
+test('one signed bilateral acceptance identifies the same current friendship across local revisions and clocks', async () => {
+  const { sender, recipient, input } = fixture();
+  const { request } = await verifyPrivateFriendRequest(input);
+  const acceptedAt = request.issuedAtMs + 10;
+  const signedResolution = verifier.preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: recipient.id,
+    actorRoot: recipient.root, issuedAtMs: acceptedAt });
+  const verified = await verifyPrivateFriendResolution({ request, pinnedActorRoot: recipient.root,
+    proof: { ...signedResolution.proof, signature: sign(null, signedResolution.frame, recipient.privateKey).toString('base64url') },
+    nowMs: acceptedAt + 1 });
+  assert.equal(verified.status, 'verified');
+  function apply(localProfileId, peerProfileId, previous, event, nowMs) {
+    return applyFriendshipEvent({ localProfileId, peerProfileId, previous, event, nowMs, policy: 'codes-only', maximumRequests: 8 });
+  }
+  function accepted(local, peer, offset) {
+    const pending = apply(local, peer, null, { kind: 'request', actorProfileId: sender.id, request, proofKind: 'targeted-friend-code' }, acceptedAt - 1);
+    assert.equal(pending.decision, 'pending');
+    const durable = apply(local, peer, pending.nextState, verified.event, acceptedAt + offset);
+    assert.equal(durable.decision, 'friends');
+    return durable.nextState;
+  }
+  const onSender = accepted(sender.id, recipient.id, 13);
+  const onRecipient = accepted(recipient.id, sender.id, 2);
+  const expected = episode.acceptedFriendsEpisode(onSender, sender.id, recipient.id);
+  assert.match(expected, /^[a-f0-9]{64}$/);
+  assert.equal(episode.acceptedFriendsEpisode(onRecipient, recipient.id, sender.id), expected);
+  assert.equal(episode.acceptedFriendsEpisode({ ...onRecipient, revision: 9 }, recipient.id, sender.id), expected);
+  const closed = apply(sender.id, recipient.id, onSender,
+    { kind: 'remove', actorProfileId: sender.id, expectedRevision: onSender.revision }, acceptedAt + 14);
+  assert.equal(closed.decision, 'removed');
+  assert.equal(episode.acceptedFriendsEpisode(closed.nextState, sender.id, recipient.id), null);
+  const replacement = { ...onSender, requests: [{ ...onSender.requests[0], requestDigest: 'f'.repeat(64) }] };
+  assert.notEqual(episode.acceptedFriendsEpisode(replacement, sender.id, recipient.id), expected);
+});
+
+test('crossed requests identify the same episode only when the exact accepted set is present', () => {
+  const { sender, recipient, input } = fixture();
+  const { issuedAtMs, expiresAtMs } = input.proof;
+  const first = { requestId: '4'.repeat(64), requestDigest: '5'.repeat(64), senderProfileId: sender.id,
+    recipientProfileId: recipient.id, issuedAtMs, expiresAtMs, status: 'accepted' };
+  const second = { ...first, requestId: '6'.repeat(64), requestDigest: '7'.repeat(64), senderProfileId: recipient.id,
+    recipientProfileId: sender.id };
+  const pair = { localProfileId: sender.id, peerProfileId: recipient.id, blocked: false, revision: 2, closedThroughMs: 0,
+    changedAtMs: issuedAtMs + 2, friendSinceMs: issuedAtMs + 1, requests: [first, second] };
+  const bilateral = episode.acceptedFriendsEpisode(pair, sender.id, recipient.id);
+  assert.match(bilateral, /^[a-f0-9]{64}$/);
+  assert.equal(episode.acceptedFriendsEpisode({ ...pair, requests: [second, first] }, sender.id, recipient.id), bilateral);
+  assert.notEqual(episode.acceptedFriendsEpisode({ ...pair, requests: [first] }, sender.id, recipient.id), bilateral);
+  assert.equal(episode.acceptedFriendsEpisode({ ...pair, requests: [first, { ...second, status: 'pending' }] }, sender.id, recipient.id), null);
 });
 
 test('the verifier binds the derived sender and exact recipient to trusted context and pin', async () => {

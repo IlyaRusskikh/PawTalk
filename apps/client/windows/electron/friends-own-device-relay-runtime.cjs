@@ -98,6 +98,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         clock() < candidate.admission.expiresAtMs;
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
         packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal,
+        ...(policy.sharedPins && { sharedPinPolicy: policy.sharedPins }),
         selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route, requireCurrent: current,
           withCurrent: work => retainOwnDeviceRelayChoice({ ...scope, requireCurrent: current }, peerDeviceId, choice, async () => {
             const checked = await withOwnDeviceRelayRoster({ scope: { ...scope, requireCurrent: current }, rosters,

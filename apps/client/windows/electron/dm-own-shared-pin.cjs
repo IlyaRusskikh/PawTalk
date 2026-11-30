@@ -1,6 +1,7 @@
 'use strict';
 
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { createSharedPinChange, readSharedPinReference } = require('./dm-shared-pin.cjs');
 const { applyOwnDeviceSharedPin, readSharedPinChange } = require('./dm-shared-pin-state.cjs');
 
@@ -27,6 +28,7 @@ function createOwnSharedPinTransfer({ storage, context, role, deviceId, options:
     if (!current()) return false;
     const pair = (await pairs.readPairFromTransaction(tx, profileId, peerId))?.pair;
     return !!pair && !pair.blocked && pair.changedAtMs <= nowMs && pair.friendSinceMs === friendSinceMs && pair.revision === pairRevision && current() &&
+      acceptedFriendsEpisode(pair, profileId, peerId) === episodeId &&
       await tx.readSharedPinTextReference?.({ ...room, ...reference }) === 'ready';
   }
 

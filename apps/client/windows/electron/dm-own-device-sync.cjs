@@ -552,7 +552,23 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     }
   }
 
-  if (pin) return Object.freeze({ stageSharedPin, sendPending, receive });
+  async function checkSharedPin() {
+    try { return await writer(storage, context.expiresAtMs, () => true) === true; }
+    catch (error) { if (error instanceof ScopeLost) return false; throw error; }
+  }
+
+  async function readSharedPinSubmission(operationId) {
+    if (role !== 'sender' || !isOperation(operationId)) return unavailable;
+    try {
+      return await writer(storage, context.expiresAtMs, async tx => {
+        const row = await readState(tx, outbox, key, readSent);
+        if (!row || row.binding !== binding || row.operationId !== operationId || row.expiresAtMs <= current()) return unavailable;
+        return { status: row.accepted ? 'relay-accepted' : 'queued', reference: referenceFor(row) };
+      }) ?? unavailable;
+    } catch (error) { if (error instanceof ScopeLost) return unavailable; throw error; }
+  }
+
+  if (pin) return Object.freeze({ stageSharedPin, sendPending, receive, checkSharedPin, readSharedPinSubmission });
   return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
     sendPending, receive, readHistoryProgress })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });
