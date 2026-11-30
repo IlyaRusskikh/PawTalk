@@ -31,7 +31,7 @@ from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
     _verify_room_archive_members, _with_current_relay_checkpoint_archive,
     export_relay_process_checkpoint, export_relay_process_recovery_pair,
-    verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
+    stage_relay_recovery_room, verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
@@ -568,6 +568,48 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         for extra in (b'\0' * 511, b'!' + b'\0' * 511):
             with self.subTest(extra=extra[:1]), self.assertRaisesRegex(ValueError, 'Invalid paired Community archive footer'):
                 _verify_room_archive_members(BytesIO(self.room_tar()+extra), time.monotonic()+5)
+
+    def test_verified_pair_stages_normalized_community_in_an_unselected_volume(self):
+        original = BytesIO()
+        long_name = 'room/' + ('a' * 150)
+        payloads = {'state.json': b'{}', 'membership-v2.sqlite': b'fixture SQLite', long_name: b'long path'}
+        with tarfile.open(fileobj=original, mode='w', format=tarfile.PAX_FORMAT) as source:
+            for name, data in payloads.items():
+                entry = tarfile.TarInfo('./' + name)
+                entry.mode = 0o4755
+                entry.size = len(data)
+                entry.uid = 1234
+                entry.pax_headers['comment'] = 'not part of restored data'
+                source.addfile(entry, BytesIO(data))
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(original.getvalue()))
+        operation = json.loads(path.read_bytes())['checkpointOperation']
+        manager = self.scope.manager
+        state = manager.state_file.read_bytes()
+        deadline = time.monotonic()+5
+
+        def import_backup(candidate, stream, *, restore_operation, deadline):
+            self.assertEqual(candidate['project'], self.scope.binding['project'])
+            self.assertRegex(candidate['volume'], self.scope.binding['project'] + r'-restore-[a-f0-9]{12}$')
+            self.assertRegex(restore_operation, r'^[a-f0-9]{64}$')
+            self.assertLess(time.monotonic(), deadline)
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'), lock(manager.relay_recovery.lock_file):
+                self.fail('Candidate extraction did not hold the Manager operation lock')
+            with tarfile.open(fileobj=stream, mode='r:') as archive:
+                self.assertEqual(archive.getnames(), list(payloads))
+                for item in archive.getmembers():
+                    self.assertEqual((item.uid, item.mode, item.pax_headers), (0, 0o755, {}))
+                    with archive.extractfile(item) as content:
+                        self.assertEqual(content.read(), payloads[item.name])
+
+        with (patch.object(manager.runtime, 'import_backup', side_effect=import_backup) as imported,
+              patch.object(manager.runtime, 'start') as start):
+            volume, token = stage_relay_recovery_room(manager, operation, deadline=deadline,
+                                                     attachment_limit=2, byte_limit=2**24, room_byte_limit=64*1024)
+            self.assertEqual((volume, token), (imported.call_args.args[0]['volume'], imported.call_args.kwargs['restore_operation']))
+            imported.assert_called_once()
+            start.assert_not_called()
+        self.assertEqual(manager.state_file.read_bytes(), state)
+        self.assertFalse(manager.relay_restore_receipt.exists())
 
     def test_failed_room_pair_preserves_only_the_relay_archive(self):
         def export(_installed, stream, **_options):

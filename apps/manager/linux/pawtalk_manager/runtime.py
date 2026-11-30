@@ -67,6 +67,13 @@ def _docker_run(*args, **options):
     return run(_docker_args(*args), **options)
 
 
+def _restore_timeout(deadline, maximum):
+    remaining = maximum if deadline is None else min(maximum, deadline - time.monotonic())
+    if remaining <= 0:
+        raise ValueError('Community candidate import deadline expired')
+    return remaining
+
+
 def _write_bounded_volume_export(command, stream, *, deadline, byte_limit):
     with subprocess.Popen(command, env=_docker_cli_env(), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
@@ -560,14 +567,14 @@ class Runtime:
         return image, floor['authority']
 
     @contextmanager
-    def relay_reset_daemon(self):
+    def relay_reset_daemon(self, *, deadline=None):
         """Keep every operation in a Relay reset on the verified local Docker daemon."""
         if _RELAY_DOCKER_SCOPE.get():
             yield
             return
         try:
             endpoint = run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'],
-                           env=_docker_cli_env(), timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
+                           env=_docker_cli_env(), timeout=_restore_timeout(deadline, _RELAY_RESET_DOCKER_TIMEOUT)).decode('ascii').strip()
         except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
             raise ValueError('Unable to verify the local Docker daemon for Relay') from None
         if endpoint not in (_RELAY_LOCAL_HOST, 'unix:///run/docker.sock'):
@@ -702,7 +709,7 @@ class Runtime:
         if restore_operation is None:
             self.check_volume(state, deadline=deadline)
         else:
-            self.verify_restored_volume(state, restore_operation)
+            self.verify_restored_volume(state, restore_operation, deadline=deadline)
         # A fresh import must have no other container configured to use it,
         # including a stopped container that could later be restarted.
         scope = ['--all'] if require_detached else []
@@ -918,12 +925,14 @@ class Runtime:
             finally:
                 process.close()
 
-    def create_volume(self,state, *, restore_operation=None):
+    def create_volume(self,state, *, restore_operation=None, deadline=None):
         self.names(state)
         if restore_operation is not None and (not _RELAY_DOCKER_SCOPE.get() or not _relay_reset_hex(restore_operation)):
             raise ValueError('Invalid local Docker restore operation')
         # Never adopt an existing arbitrary volume, even if it has a similar name.
         options = {'env': _docker_cli_env()} if _RELAY_DOCKER_SCOPE.get() else {}
+        if deadline is not None:
+            options['timeout'] = _restore_timeout(deadline, _RELAY_RESET_DOCKER_TIMEOUT)
         existing = subprocess.run(_docker_args('volume', 'inspect', state['volume']), capture_output=True, **options)
         if existing.returncode == 0:
             if restore_operation is not None:
@@ -933,23 +942,23 @@ class Runtime:
                 raise ValueError('Refusing to adopt an unowned Docker volume')
         else:
             # Inspect failure can mean unavailable Docker, not just an absent volume.
-            _docker_run('info', '--format', '{{.OSType}}')
+            _docker_run('info', '--format', '{{.OSType}}', timeout=_restore_timeout(deadline, 180))
             labels = {'io.pawtalk.project': state['project']}
             if restore_operation is not None:
                 # Docker volume create can reuse a name which appeared after inspect.
                 labels[_RELAY_RESTORE_CREATION_LABEL] = restore_operation
             flags = [part for key, value in labels.items() for part in ('--label', key+'='+value)]
-            _docker_run('volume', 'create', *flags, state['volume'])
+            _docker_run('volume', 'create', *flags, state['volume'], timeout=_restore_timeout(deadline, 180))
             if restore_operation is not None:
-                self.verify_restored_volume(state, restore_operation)
+                self.verify_restored_volume(state, restore_operation, deadline=deadline)
 
-    def verify_restored_volume(self, state, restore_operation):
+    def verify_restored_volume(self, state, restore_operation, *, deadline=None):
         """Require the exact managed volume created for the host-issued restore."""
         self.names(state)
         if not _relay_reset_hex(restore_operation):
             raise ValueError('Invalid local Docker restore operation')
-        with self.relay_reset_daemon():
-            raw = _docker_run('volume', 'inspect', state['volume'])
+        with self.relay_reset_daemon(deadline=deadline):
+            raw = _docker_run('volume', 'inspect', state['volume'], timeout=_restore_timeout(deadline, 180))
             infos = json.loads(raw, object_pairs_hook=_unique_relay_reset_object)
             if type(infos) is not list or len(infos) != 1 or type(infos[0]) is not dict:
                 raise ValueError('Restore Docker volume creation could not be verified')
@@ -1158,17 +1167,17 @@ class Runtime:
             _write_bounded_volume_export(command, stream, deadline=deadline, byte_limit=byte_limit)
             require_offline()
 
-    def import_backup(self,state,source, *, restore_operation=None):
+    def import_backup(self,state,source, *, restore_operation=None, deadline=None):
         scoped = _RELAY_DOCKER_SCOPE.get()
         if restore_operation is not None:
             if not _relay_reset_hex(restore_operation):
                 raise ValueError('Invalid local Docker restore operation')
             self.pinned_image(state)
             if not scoped:
-                with self.relay_reset_daemon():
-                    return self.import_backup(state, source, restore_operation=restore_operation)
-            self.create_volume(state, restore_operation=restore_operation)
-            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True)
+                with self.relay_reset_daemon(deadline=deadline):
+                    return self.import_backup(state, source, restore_operation=restore_operation, deadline=deadline)
+            self.create_volume(state, restore_operation=restore_operation, deadline=deadline)
+            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True, deadline=deadline)
         elif scoped:
             raise ValueError('Local Docker restore requires the host-issued operation')
         else:
@@ -1179,11 +1188,34 @@ class Runtime:
         archive = open(source, 'rb') if isinstance(source, (str, bytes, os.PathLike)) else nullcontext(source)
         with archive as stream:
             pull = ['--pull=never'] if scoped else []
-            args = _docker_args('run', '--rm', '-i', *pull, '--network', 'none', '--read-only', '--user', '65532:65532', '--cap-drop', 'ALL',
-                                '--security-opt', 'no-new-privileges:true', '--mount', 'type=volume,source='+state['volume']+',target=/data',
-                                '--entrypoint', 'tar', state['image'], '-C', '/data', '--no-same-owner', '-xf', '-')
-            p = subprocess.run(args, stdin=stream, capture_output=True, timeout=600, **options)
-            if p.returncode:
-                raise RuntimeError('Restore extraction failed; original room data retained')
+            spec = ['-i', *pull, '--network', 'none', '--read-only', '--user', '65532:65532', '--cap-drop', 'ALL',
+                    '--security-opt', 'no-new-privileges:true', '--mount', 'type=volume,source='+state['volume']+',target=/data',
+                    '--entrypoint', 'tar', state['image'], '-C', '/data', '--no-same-owner', '-xf', '-']
+            if scoped and deadline is not None:
+                self._extract_relay_candidate(state, spec, stream, restore_operation, deadline)
+            else:
+                p = subprocess.run(_docker_args('run', '--rm', *spec), stdin=stream, capture_output=True,
+                                   timeout=_restore_timeout(deadline, 600), **options)
+                if p.returncode:
+                    raise RuntimeError('Restore extraction failed; original room data retained')
         if scoped:
-            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True)
+            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True, deadline=deadline)
+
+    def _extract_relay_candidate(self, state, spec, stream, restore_operation, deadline):
+        """Track one Docker importer by its returned container ID through extraction."""
+        name = state['project'] + '-restore-import-' + restore_operation[:16]
+        label = _RELAY_RESTORE_CREATION_LABEL + '=' + restore_operation
+        identity = _docker_run('create', '--name', name, '--label', label, *spec,
+                               timeout=_restore_timeout(deadline, _RELAY_RESET_DOCKER_TIMEOUT)).decode('ascii').strip()
+        if not _relay_reset_hex(identity):
+            raise ValueError('Invalid Community candidate importer identity')
+        complete = False
+        try:
+            _docker_run('start', '--attach', '--interactive', identity, stdin=stream,
+                        timeout=_restore_timeout(deadline, 600))
+            complete = True
+        finally:
+            # Docker CLI cancellation alone does not stop the daemon-side writer.
+            # Reserve a short independent cleanup interval for this exact ID.
+            flags = [] if complete else ['--force']
+            _docker_run('rm', *flags, identity, timeout=5)

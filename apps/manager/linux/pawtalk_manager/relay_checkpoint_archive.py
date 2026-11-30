@@ -528,8 +528,8 @@ def _read_recovery_pair(stream, operation_id, room_byte_limit):
     return receipt
 
 
-def _verify_room_archive_members(stream, deadline):
-    """Check the exporter inventory without granting downstream extraction."""
+def _verify_room_archive_members(stream, deadline, *, output=None):
+    """Check the inventory and optionally copy regular entries to a new archive."""
     stream.seek(0)
     members = set()
     files = set()
@@ -545,7 +545,7 @@ def _verify_room_archive_members(stream, deadline):
             parts = name.split('/')
             if ((name and any(part in ('', '.', '..') for part in parts)) or not (member.isfile() or member.isdir())
                     or member.issparse() or name in members or (not name and not member.isdir())
-                    or member.size < 0 or (member.isdir() and member.size != 0)):
+                    or '\0' in name or member.size < 0 or (member.isdir() and member.size != 0)):
                 raise ValueError('Unsafe paired Community archive member')
             members.add(name)
             for index in range(1, len(parts)):
@@ -558,6 +558,18 @@ def _verify_room_archive_members(stream, deadline):
                     raise ValueError('Conflicting paired Community archive paths')
                 files.add(name)
                 required.discard(name)
+            if output is not None and name:
+                # Only the normalized path, type, file data and ordinary mode
+                # reach the extractor. Drop all upstream archive metadata.
+                entry = tarfile.TarInfo(name)
+                entry.type = tarfile.DIRTYPE if member.isdir() else tarfile.REGTYPE
+                entry.mode = member.mode & 0o777
+                entry.size = member.size
+                if member.isfile():
+                    with archive.extractfile(member) as content:
+                        output.addfile(entry, content)
+                else:
+                    output.addfile(entry)
             end = member.offset_data + (member.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE * tarfile.BLOCKSIZE
     if required:
         raise ValueError('Paired Community archive lacks room identity or membership data')
@@ -628,3 +640,43 @@ def verify_relay_process_recovery_pair(controller, operation_id, *, deadline, at
                 raise ValueError('Relay archive does not match its recovery pair')
             with open(f'/proc/self/fd/{staged.fileno()}', 'rb') as room:
                 yield relay, room
+
+
+class _BoundedRoomArchiveOutput:
+    def __init__(self, stream, limit, deadline):
+        self.stream = stream
+        self.remaining = limit
+        self.deadline = deadline
+
+    def write(self, data):
+        _remaining_relay_host_window(self.deadline, 'Community recovery archive preparation')
+        if len(data) > self.remaining:
+            raise ValueError('Normalized Community archive exceeds its byte limit')
+        if self.stream.write(data) != len(data):
+            raise OSError('Incomplete normalized Community archive write')
+        self.remaining -= len(data)
+
+
+def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit):
+    """Extract only normalized Community data into an unselected restore volume.
+
+    Hold the existing pair/Host locks through extraction. No broker snapshot,
+    installed configuration or active recovery receipt is applied here.
+    """
+    with verify_relay_process_recovery_pair(controller, operation_id, deadline=deadline, attachment_limit=attachment_limit,
+                                           byte_limit=byte_limit, room_byte_limit=room_byte_limit) as (_, room):
+        with tempfile.TemporaryFile(dir=controller.directory) as normalized:
+            # A USTAR prefix may expand to a GNU long-name record. Account for
+            # that expansion and the final block of archive padding.
+            limit = 3 * os.fstat(room.fileno()).st_size + tarfile.RECORDSIZE
+            output = _BoundedRoomArchiveOutput(normalized, limit, deadline)
+            with tarfile.open(fileobj=output, mode='w|', format=tarfile.GNU_FORMAT, copybufsize=64 * 1024) as archive:
+                _verify_room_archive_members(room, deadline, output=archive)
+            normalized.seek(0)
+            state = controller.state()
+            volume = state['project'] + '-restore-' + secrets.token_hex(6)
+            restore_operation = secrets.token_hex(32)
+            candidate = {**state, 'volume': volume}
+            _remaining_relay_host_window(deadline, 'Community candidate import')
+            controller.runtime.import_backup(candidate, normalized, restore_operation=restore_operation, deadline=deadline)
+            return volume, restore_operation

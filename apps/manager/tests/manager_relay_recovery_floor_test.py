@@ -903,6 +903,31 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
                 self.assertEqual(scans, [expected] * (2 if extracted else 1))
                 self.assertFalse(archive.closed)
 
+    def test_bounded_restore_targets_and_removes_its_exact_importer_after_timeout(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        token, identity = '8' * 64, '9' * 64
+        spec = ['-i', '--network', 'none', self.state['image']]
+        stream = BytesIO(b'normalized archive')
+        lost = subprocess.TimeoutExpired('fixture Docker attach', 0.1)
+        for failure in (None, lost):
+            effects = [LOCAL_CONTEXT, identity.encode(), b'' if failure is None else failure, b'']
+            with (self.subTest(failure=failure), patch.object(runtime, 'run', side_effect=effects) as docker,
+                  compose.relay_reset_daemon()):
+                deadline = time.monotonic()+2
+                if failure is None:
+                    compose._extract_relay_candidate(self.state, spec, stream, token, deadline)
+                else:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        compose._extract_relay_candidate(self.state, spec, stream, token, deadline)
+                _, create, attach, remove = docker.call_args_list
+                self.assertIn('io.pawtalk.restore-creation='+token, create.args[0])
+                self.assertEqual(attach.args[0], [*LOCAL_DOCKER, 'start', '--attach', '--interactive', identity])
+                self.assertIs(attach.kwargs['stdin'], stream)
+                self.assertGreater(attach.kwargs['timeout'], 0)
+                self.assertLessEqual(attach.kwargs['timeout'], 2)
+                flags = [] if failure is None else ['--force']
+                self.assertEqual(remove.args[0], [*LOCAL_DOCKER, 'rm', *flags, identity])
+
     def test_stock_import_still_accepts_existing_owned_volume_without_restore_token(self):
         compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
         owned = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
