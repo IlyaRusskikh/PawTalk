@@ -40,7 +40,7 @@ class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange,
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
   const entries = new Map();
@@ -658,6 +658,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
+      ...(textMutations && { textMutations }),
       ...(typeof attachments?.supportsRecoveryPeer === 'function' && { supportsFileRecovery: attachments.supportsRecoveryPeer }),
       ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
       ...(alternateDevices && { withAlternateSendTarget: alternateDevices.withSendTarget }),
@@ -667,7 +668,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     ...(profileOutbox && { profileExchange: Object.freeze({ ...profileOutbox, read: readPeerProfile }) }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
-      attachments: files?.incoming, interactive, profileExchange }) });
+      attachments: files?.incoming, interactive, profileExchange, textMutations }) });
 }
 
 module.exports = { createNativeFriendsDirectMessaging };

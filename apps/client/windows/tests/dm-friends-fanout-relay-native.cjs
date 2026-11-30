@@ -9,6 +9,8 @@ const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs')
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
 const { writeNotificationPreferences } = require('../electron/friends-notification-preferences.cjs');
+const { readDMTextMutationReceipt } = require('../electron/dm-text-mutation-receive.cjs');
+const { outgoingAcceptanceKey } = require('../electron/dm-outgoing-history.cjs');
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
@@ -161,6 +163,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   const runtimes = new Map();
   const interactiveAddresses = new Map();
   const qualifyNotifications = process.env.PAWTALK_QUALIFY_FRIENDS_TOAST === '1';
+  const qualifyTextMutation = process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1';
   const notificationOffers = [];
   let allowSiblingInteractive = false;
   let senderClockOffset = 0;
@@ -190,7 +193,13 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       requireCompleteTextRoster: true, enablePendingText: party === sender && fixture.fanoutCollectSibling === true,
       enableSiblingBootstrap: party === sender && fixture.fanoutCollectSibling === true,
       enableReadReceipts: fixture.fanoutReadReceipts === true && party !== recipients[1],
-      enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock, interactive });
+      enableSiblingReceiptRecovery: fixture.fanoutRecoverReceipt === true, clock: operationClock, interactive,
+      ...(qualifyTextMutation && { textMutations: { supportsPeer: permission => {
+        return permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
+          snapshots.get(party).some(({ context, digest }) => digest === permission.consentDigest &&
+            context.peerProfileId === permission.peerProfileId && context.peerDeviceId === permission.peerDeviceId);
+      } } }),
+    });
     const messaging = receiveSibling ? { ...direct, openSiblingConsentReceiver: () =>
       createFriendsSiblingConsentReceiver({ api, identity: party.identity, devices: party.devices, rosters: party.rosters,
         consent, clock, openTLS }) } : party === sender ? { ...direct, outbox: { ...direct.outbox,
@@ -839,6 +848,73 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       const secondPage = await secondHistory.conversation({ peerId: sender.local.profileId });
       assert.deepEqual(await secondHistory.markConversationRead(secondPage.readToken), { status: 'marked' });
       assert.equal(await sender.storage.transaction(tx => readDMReadReceiptEvidenceFromTransaction(tx, addresses[1])), null);
+    }
+    if (qualifyTextMutation) {
+      const peerHistory = [await startHistory(first), secondHistory];
+      const ownerPage = await history.conversation({ peerId });
+      assert.equal(ownerPage.canMutateText, true);
+      assert.equal(ownerPage.items[0].canMutateText, true);
+      const nonAuthor = await peerHistory[0].conversation({ peerId: sender.local.profileId });
+      assert.equal((await peerHistory[0].mutateText({ peerId: sender.local.profileId, token: nonAuthor.deliveryToken,
+        messageId, action: 'delete' }, requireCurrent)).status, 'unavailable');
+
+      const request = { peerId, token: ownerPage.deliveryToken, messageId };
+      const allReceipts = [];
+      async function queuedAddresses() {
+        const { profileId: senderProfileId, deviceId: senderDeviceId } = sender.local;
+        const raw = await sender.storage.transaction(tx => tx.getState('dm-outgoing-text-queue', `${senderProfileId}.${senderDeviceId}`));
+        assert.ok(raw && raw[0] === 1 && (raw.length - 1) % 96 === 0);
+        const addresses = [];
+        for (let offset = 1; offset < raw.length; offset += 96) addresses.push({ senderProfileId, senderDeviceId,
+          recipientProfileId: raw.toString('hex', offset, offset + 32), recipientDeviceId: raw.toString('hex', offset + 32, offset + 64),
+          envelopeId: raw.toString('hex', offset + 64, offset + 96) });
+        return addresses;
+      }
+      for (const change of [{ action: 'edit', text: 'Edited once on both recipient devices' }, { action: 'delete' }]) {
+        const headBefore = await sender.storage.transaction(tx => tx.readConversationTextMutationHead({ profileId: sender.local.profileId, peerId }));
+        const known = new Set((await queuedAddresses()).map(address => address.envelopeId));
+        assert.equal((await history.mutateText({ ...request, ...change }, () => false)).status, 'locked');
+        assert.equal((await history.mutateText({ ...request, ...change }, requireCurrent)).status, 'queued');
+        const mutationAddresses = (await queuedAddresses()).filter(address => !known.has(address.envelopeId));
+        assert.equal(mutationAddresses.length, 2);
+        const receipts = await Promise.all(recipients.map(async (recipient, index) => {
+          const mutationAddress = mutationAddresses.find(address => address.recipientDeviceId === recipient.local.deviceId);
+          assert.ok(mutationAddress);
+          const deadline = Date.now() + 14_000;
+          for (;;) {
+            const packet = await readOutgoing(mutationAddress);
+            const saved = await recipient.storage.transaction(tx => readDMTextMutationReceipt(tx, mutationAddress));
+            if (saved && packet.receiptDigest) {
+              assert.equal(saved.toString('hex', 0, 32), digest(packet.ciphertext));
+              assert.equal(digest(saved.subarray(64)), packet.receiptDigest);
+              const receivedPage = await peerHistory[index].conversation({ peerId: sender.local.profileId });
+              assert.equal(receivedPage.status, 'ready');
+              if (change.action === 'edit') {
+                assert.equal(receivedPage.items[0].text, change.text);
+                assert.equal(receivedPage.items[0].edited, true);
+              } else assert.deepEqual(receivedPage.items, []);
+              return { recipientDeviceId: recipient.local.deviceId, envelopeId: mutationAddress.envelopeId,
+                ciphertextDigest: digest(packet.ciphertext), receiptDigest: packet.receiptDigest };
+            }
+            if (Date.now() >= deadline) {
+              const accepted = await sender.storage.transaction(tx => tx.getState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(mutationAddress)));
+              assert.fail('The authenticated text mutation receipt did not settle (' + change.action + ' copy ' + index +
+                ', Relay accepted=' + Boolean(accepted) + ', incoming committed=' + Boolean(saved) + ')');
+            }
+            await delay(45, undefined, { signal });
+          }
+        }));
+        const output = await sender.storage.transaction(tx => tx.readConversationTextMutationUpdates({ profileId: sender.local.profileId,
+          peerId, after: headBefore, nowMs: clock() }));
+        if (change.action === 'edit') assert.equal(output.items[0].text, change.text);
+        else assert.deepEqual(output.removed, [{ messageId, direction: 'outgoing' }]);
+        allReceipts.push(receipts);
+      }
+      const fanoutReceipts = [firstDelivered, secondDelivered].map((saved, index) => ({
+        recipientDeviceId: addresses[index].recipientDeviceId, envelopeId: addresses[index].envelopeId,
+        ciphertextDigest: digest(saved.ciphertext), receiptDigest: saved.receiptDigest,
+      }));
+      return { fanoutMessageId: messageId, fanoutReceipts, textMutationReceipts: allReceipts };
     }
     await Promise.all([stopHistory(sender), stopHistory(second), first.storage.close()]);
     for (const party of parties) party.storage = party.open('open');

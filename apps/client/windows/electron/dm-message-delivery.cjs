@@ -53,7 +53,7 @@ async function saveDMText(tx, target, plaintext, digestOfMessage, readReceiptCon
   const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
   const firstIndexedText = await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt),
     ...(readReceiptContext && { readReceiptContext }) });
-  return { receipt, ...(firstIndexedText === true && { newTextMessageId: message.messageId }) };
+  return { receipt, messageId: message.messageId, ...(firstIndexedText === true && { newTextMessageId: message.messageId }) };
 }
 
 async function saveDMReceipt(tx, target, plaintext, receiptDigest, pending) {
@@ -208,6 +208,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
+  textMutation,
   reportNewText = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -225,6 +226,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     let recoveryRecord;
     let readReceiptRecord;
     let profileRecord;
+    let textMutationRecord;
     try {
       file = await tx.getIncomingFile?.(target) ?? null;
       interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
@@ -233,8 +235,16 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       recoveryRecord = await require('./dm-file-recovery-control.cjs').readDMFileRecoveryRecord(tx, target);
       readReceiptRecord = await require('./dm-read-receipt.cjs').readDMReadReceiptRecord(tx, target);
       profileRecord = await require('./dm-profile-receive.cjs').readDMProfileEnvelopeRecord(tx, target);
-      if (requireExistingAttachment && (file === null || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord)) {
+      textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
+      if (requireExistingAttachment && (file === null || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord)) {
         throw new Error('No matching incoming DM file reservation');
+      }
+      if (textMutationRecord !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            !textMutation?.isEstablishedPacket(packet)) throw new Error('Conflicting or unavailable incoming DM text mutation');
+        const result = await textMutation.receiver.retry(tx, textMutationRecord, packetDigest);
+        requireCurrent();
+        return result;
       }
       if (profileRecord !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord ||
@@ -274,6 +284,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       recoveryRecord?.fill(0);
       readReceiptRecord?.fill(0);
       profileRecord?.fill(0);
+      textMutationRecord?.fill(0);
     }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
@@ -292,9 +303,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       checkBytes(plaintext, maxPlaintextBytes);
       const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
       if (kind === 'text' && pending === null) {
-        const { receipt, newTextMessageId } = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext);
+        const { receipt, messageId, newTextMessageId } = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext);
+        const applied = textMutation ? await textMutation.receiver.applyAfterOriginal(tx, target, messageId, packetDigest) : {};
         requireCurrent();
-        return { kind, duplicate: false, receipt, ...(reportNewText && newTextMessageId && { newTextMessageId }) };
+        return { kind, duplicate: false, receipt, ...(applied.historyChanged && { historyChanged: true }),
+          ...(reportNewText && newTextMessageId && !applied.suppressNotification && { newTextMessageId }) };
       }
       if (kind === 'saved' && pending) {
         await saveDMReceipt(tx, original, plaintext, packetDigest, pending);
@@ -322,6 +335,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-profile' && pending === null && profile?.isEstablishedPacket(packet)) {
         const result = await profile.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-text-mutation' && pending === null && textMutation?.isEstablishedPacket(packet)) {
+        const result = await textMutation.receiver.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

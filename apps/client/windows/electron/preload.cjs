@@ -101,6 +101,7 @@ contextBridge.exposeInMainWorld('desktop', {
   readFriendsDeliveryStatuses: (peerId, token, messageIds) =>
     ipcRenderer.invoke('friends-conversation-delivery-status', { peerId, token, messageIds }),
   retryFriendsText: input => ipcRenderer.invoke('friends-conversation-retry-text', input),
+  mutateFriendsText: input => ipcRenderer.invoke('friends-conversation-mutate-text', input),
   listFriendsConversations: (cursor = null) => ipcRenderer.invoke('friends-conversations-list', { cursor }),
   listFriendsContacts: (cursor = null, hiddenOnly, query) => ipcRenderer.invoke('friends-contacts-list',
     { cursor, ...(hiddenOnly === undefined ? {} : { hiddenOnly }), ...(query === undefined ? {} : { query }) }),

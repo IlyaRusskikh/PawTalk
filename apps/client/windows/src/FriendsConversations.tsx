@@ -56,6 +56,7 @@ export type FriendsHistoryAccess = {
   retryText?: (input: { peerId: string; messageId: string; token: string }) => Promise<{
     status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
   }>;
+  mutateText?: NonNullable<Window['desktop']>['mutateFriendsText'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -81,6 +82,7 @@ type HistoryView = Page & {
   canReply?: true;
   canInteract?: true;
   canCreateInteractive?: true;
+  canMutateText?: true;
   profileExchange?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
@@ -196,6 +198,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
     canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
     canCreateInteractive: firstPage ? confirmed?.canCreateInteractive : previous.canCreateInteractive,
+    canMutateText: firstPage ? confirmed?.canMutateText : previous.canMutateText,
     profileExchange: firstPage ? confirmed?.profileExchange : previous.profileExchange,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
@@ -221,7 +224,7 @@ type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElem
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
-  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText,
+  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText, mutateText,
   setBookmark, listBookmarks,
   notifications, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
@@ -243,6 +246,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
   const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
   const [removal, setRemoval] = useState<Removal | null>(null);
+  const [textMutation, setTextMutation] = useState<{ token: string; messageId: string; action: 'edit' | 'delete'; text: string; failed?: true }>();
+  const textMutationAnchor = useRef<HTMLElement | null>(null);
   const [immediateRemovalError, setImmediateRemovalError] = useState(false);
   const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
   const [messageMenu, setMessageMenu] = useState<MessageMenu | null>(null);
@@ -439,6 +444,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setPreferenceError(null);
       setSearchDialog(null);
       setRemoval(null);
+      setTextMutation(undefined);
+      textMutationAnchor.current = null;
       setImmediateRemovalError(false);
       setReplyDraft(null);
       setMessageMenu(null);
@@ -489,6 +496,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
               sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, attachmentToken: page.attachmentToken,
               canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
+              canMutateText: page.canMutateText,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -685,6 +693,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setPreferenceError(null);
     setSearchDialog(null);
     setRemoval(null);
+    setTextMutation(undefined);
+    textMutationAnchor.current = null;
     setImmediateRemovalError(false);
     setReplyDraft(null);
     setMessageMenu(null);
@@ -783,7 +793,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           for (const messageId of attachmentBatch) checked.add(messageId);
           wanted ||= attachments.length > attachmentBatch.length;
           wanted ||= reply.hasMore && reply.updateCursor !== cursor;
-          const updatedItems = new Map(reply.items.map(item => [historyKey(item), item]));
+          const removed = new Set(reply.removedTextMessages?.map(historyKey));
+          const updatedItems = new Map(reply.items.filter(item => !removed.has(historyKey(item))).map(item => [historyKey(item), item]));
           const changedItems = new Map(reply.changedItems?.map(item => [historyKey(item), item]));
           const container = updatedItems.size ? archive.current?.closest<HTMLElement>('.friends-workspace, .home-screen') : null;
           if (container && container.scrollHeight - container.clientHeight - container.scrollTop <= nearLatestPixels) {
@@ -794,9 +805,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 request.current !== epoch || liveEpoch.current !== scopeEpoch) return previous;
             const readProgress = { unreadFrom: reply.unreadFrom ?? previous.unreadFrom,
               readToken: reply.readToken ?? previous.readToken, liveReadToken: reply.readToken ?? previous.liveReadToken };
-            const items = changedItems.size ? previous.items.map(item => {
+            const items = changedItems.size || removed.size ? previous.items.filter(item => !removed.has(historyKey(item))).map(item => {
               const changed = changedItems.get(historyKey(item));
-              if (!changed) return item;
+              const reference = item.replyTo;
+              const quoted = reference && changedItems.get(historyKey(reference));
+              const replyTo = reference && removed.has(historyKey(reference))
+                ? { messageId: reference.messageId, direction: reference.direction, status: 'unavailable' as const }
+                : reference?.status === 'available' && quoted?.edited && !quoted.attachment
+                  ? { ...reference, preview: Array.from(quoted.text.slice(0, 480)).slice(0, 240).join('') } : reference;
+              if (!changed) return replyTo !== reference ? { ...item, replyTo } : item;
               const status = item.direction === 'outgoing' && changed.direction === 'outgoing'
                 ? mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus, !item.attachment) : undefined;
               const delivery = status && changed.direction === 'outgoing'
@@ -806,7 +823,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
                 attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable,
               };
-              return { ...item, ...delivery, interactive: changed.interactive };
+              return { ...item, ...delivery, replyTo, interactive: changed.interactive,
+                ...(changed.edited && { text: changed.text, edited: changed.edited }) };
             }) : previous.items;
             if (updatedItems.size === 0) return { ...previous, items, updateCursor: reply.updateCursor, ...readProgress };
             const optimistic = new Set(previous.awaitingTimeline);
@@ -905,6 +923,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setCopyError(false);
     if (next.kind !== 'conversation' || next.cursor === null) {
       setReplyDraft(null);
+      setTextMutation(undefined);
+      textMutationAnchor.current = null;
       clearAttachmentPreview();
     }
     setView({ ...next, status: 'loading' });
@@ -1433,6 +1453,55 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
+  function requestTextMutation(messageId: string, action: 'edit' | 'delete', anchor: HTMLElement) {
+    if (!mutateText || view?.kind !== 'conversation' || view.status !== 'ready' || !view.canMutateText || !view.deliveryToken ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
+    if (item?.direction !== 'outgoing' || !item.canMutateText || item.attachment || item.interactive) return;
+    textMutationAnchor.current = anchor;
+    setTextMutation({ token: view.deliveryToken, messageId, text: item.text, action });
+  }
+
+  function closeTextMutation() {
+    setTextMutation(undefined);
+    const anchor = textMutationAnchor.current;
+    textMutationAnchor.current = null;
+    if (document.hasFocus()) (anchor?.isConnected ? anchor : heading.current)?.focus();
+  }
+
+  async function commitTextMutation() {
+    if (!textMutation || !mutateText || view?.kind !== 'conversation' || view.deliveryToken !== textMutation.token ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const change = textMutation;
+    const epoch = request.current;
+    const input = { peerId: view.peerId, token: change.token, messageId: change.messageId };
+    writeInFlight.current = true;
+    setWritingConversation(true);
+    const current = () => epoch === request.current && !document.hidden && document.hasFocus();
+    try {
+      const { status } = await mutateText(change.action === 'edit' ? { ...input, action: 'edit', text: change.text }
+        : { ...input, action: 'delete' });
+      if (!current()) return;
+      if (status === 'locked') {
+        setTextMutation(undefined);
+        textMutationAnchor.current = null;
+        return;
+      }
+      if (status !== 'queued') {
+        setTextMutation(previous => previous === change ? { ...change, failed: true } : previous);
+        return;
+      }
+      closeTextMutation();
+    } catch {
+      if (current()) setTextMutation(previous => previous === change ? { ...change, failed: true } : previous);
+    } finally {
+      if (epoch === request.current) {
+        writeInFlight.current = false;
+        setWritingConversation(false);
+      }
+    }
+  }
+
   async function retryCurrentText(messageId: string, rowId: string, trigger: HTMLButtonElement) {
     if (!retryText || !open || view?.kind !== 'conversation' || view.status !== 'ready' || !view.deliveryToken ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -1832,6 +1901,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       action: () => afterMenuClose(() => selectReply(target)) });
     if (copyText && menuItem.text) messageActions.push({ icon: 'copy', label: t('Скопировать текст'),
       action: () => void copyMessageText(menuItem.text, messageMenu.epoch) });
+    if (mutateText && view.kind === 'conversation' && view.canMutateText && menuItem.direction === 'outgoing' &&
+        menuItem.canMutateText && !menuItem.attachment && !menuItem.interactive) {
+      messageActions.push({ icon: 'edit', label: t('Редактировать сообщение'), disabled: busy,
+        action: () => afterMenuClose(() => requestTextMutation(menuItem.messageId, 'edit', messageMenu.anchor)) });
+      messageActions.push({ icon: 'trash', label: t('Удалить у всех'), disabled: busy, danger: true,
+        action: () => afterMenuClose(() => requestTextMutation(menuItem.messageId, 'delete', messageMenu.anchor)) });
+    }
     if (canRemoveMessage(view, menuItem)) {
       const { text, messageId, direction } = menuItem;
       const remove = (skipConfirmation: boolean) => afterMenuClose(() => {
@@ -2063,7 +2139,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {view.kind === 'conversation' && interactiveFeedback?.token === view.deliveryToken && interactiveFeedback?.key === key &&
                   interactiveFeedback.status === 'failed' && <p className="text-error" role="alert">{t('Не удалось обновить карточку.')}</p>}
               </> :
-                <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/></div>;
+                <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/>
+                  {item.edited && <small>{t('Изменено')}</small>}</div>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {quote}
@@ -2241,6 +2318,25 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       {messageMenu && messageActions.length > 0 && <ContextMenu x={messageMenu.x} y={messageMenu.y}
         anchor={messageMenu.anchor} items={messageActions}
         onClose={() => setMessageMenu(null)}/>}
+      {textMutation && view?.kind === 'conversation' && view.deliveryToken === textMutation.token &&
+        <Modal title={t(textMutation.action === 'edit' ? 'Редактировать сообщение' : 'Удалить у всех')}
+          onClose={() => { if (!writingConversation) closeTextMutation(); }}
+          error={textMutation.failed ? t('Не удалось отправить изменение сообщения.') : undefined}>
+          <form onSubmit={event => { event.preventDefault(); void commitTextMutation(); }}>
+            {textMutation.action === 'edit' ? <label>{t('Текст сообщения')}
+              <textarea autoFocus value={textMutation.text} maxLength={4096} rows={4} disabled={writingConversation}
+                onChange={event => setTextMutation({ ...textMutation, text: event.target.value, failed: undefined })}/>
+            </label> : <p>{t('Paw отправит удаление участнику диалога. Ранее сделанные копии могут остаться.')}</p>}
+            <div className="modal-actions">
+              <Button type="button" disabled={writingConversation} onClick={closeTextMutation}>{t('Отмена')}</Button>
+              <Button type="submit" variant={textMutation.action === 'delete' ? 'danger' : 'primary'}
+                disabled={writingConversation || (textMutation.action === 'edit' && (!textMutation.text.trim() ||
+                  new TextEncoder().encode(textMutation.text).length > 4096))}>
+                {t(textMutation.action === 'delete' ? 'Удалить у всех' : 'Сохранить')}
+              </Button>
+            </div>
+          </form>
+        </Modal>}
       {removal && <Modal title={t(removal.target ? 'Удалить сообщение' : clearHistoryLabel)}
         className={removal.target ? 'friends-message-removal' : 'friends-history-clearing'}
         onClose={() => { if (!writingConversation) closeRemoval(); }}

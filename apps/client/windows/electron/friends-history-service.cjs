@@ -27,6 +27,7 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
+const { readTextChange } = require('./dm-text-mutation.cjs');
 const { readFriendsReadReceiptPreference, resolveFriendsReadReceiptPreference, writeFriendsReadReceiptPreference } =
   require('./friends-read-receipt-preferences.cjs');
 const { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt } =
@@ -418,6 +419,7 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
       throw new Error('Invalid Friends history item');
     }
     const projection = { messageId, text, sequence };
+    if (item.edited === true) projection.edited = true;
     if (item.attachment !== undefined) {
       projection.attachment = projectHistoryAttachment(item.attachment);
       if (projection.text !== projection.attachment.name) throw new Error('Invalid Friends attachment text');
@@ -467,7 +469,7 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
         throw new Error('Invalid outgoing Friends history item');
       }
       return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && !imported && {
-        deliveryStatus, ...(canRetryText && { canRetryText }),
+        deliveryStatus, ...(canRetryText && { canRetryText }), ...(item.canMutateText === true && !item.attachment && { canMutateText: true }),
       }) };
     }
     if (bookmarked) projection.bookmarked = true;
@@ -800,7 +802,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         onTextCommitted(kind, notification) {
           const readReceipt = kind === 'friends-read-receipt';
           if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
-          if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored') &&
+          if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored' ||
+              kind === 'friends-text-mutation') &&
               mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onTimelineChanged();
           }).catch(() => {});
@@ -929,6 +932,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             ...(attachment && { attachment }),
             ...(interactive && { interactive }),
             ...(profile && { profile }),
+            ...(peer.textMutation && { textMutation: peer.textMutation }),
             ...(fileRecovery && { fileRecovery }),
             withCurrent: work => withPeer(() => lookup.transaction(async () => {
               await checkPeer();
@@ -1357,11 +1361,29 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       attachmentQueueEnabled(), queueOutgoingAttachment);
   }
 
-  async function retryText(input, confirmDocument) {
+  function retryText(input, confirmDocument) {
     const request = readAttachmentSelection(input, ['messageId', 'token']);
+    return changeOutgoingText(request, confirmDocument, messaging?.retryExpiredText);
+  }
+
+  function mutateText(input, confirmDocument) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { status: 'invalid-request' };
+    const fields = ['peerId', 'messageId', 'token', 'action'];
+    if (input.action === 'edit') fields.push('text');
+    if (Reflect.ownKeys(input).length !== fields.length || !fields.every(field => Object.hasOwn(input, field))) {
+      return { status: 'invalid-request' };
+    }
+    const selection = readAttachmentSelection({ peerId: input.peerId, messageId: input.messageId, token: input.token }, ['messageId', 'token']);
+    if (!selection) return { status: 'invalid-request' };
+    let change;
+    try { change = readTextChange({ action: input.action, text: input.text, revision: 1 }); }
+    catch { return { status: 'invalid-request' }; }
+    return changeOutgoingText({ ...selection, action: change.action, text: change.text }, confirmDocument, messaging?.stageTextMutation);
+  }
+
+  async function changeOutgoingText(request, confirmDocument, stage) {
     if (!request) return { status: 'invalid-request' };
     const scope = deliverySlot;
-    const stage = messaging?.retryExpiredText;
     if (!scope || scope.peerId !== request.peerId || scope.token !== request.token ||
         typeof confirmDocument !== 'function' || typeof stage !== 'function') return { status: 'unavailable' };
     const epoch = revision;
@@ -1373,10 +1395,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const currentText = () => profileId === scope.profileId && requireCurrent() && currentScope();
         if (!currentText()) return { status: 'locked' };
         const result = await stage({ store, profileId, peerId: scope.peerId, expectedPairRevision: scope.pairRevision,
-          friendSinceMs: scope.friendSinceMs, messageId: request.messageId, signal, requireCurrent: currentText });
+          friendSinceMs: scope.friendSinceMs, messageId: request.messageId,
+          ...(request.action && { action: request.action, text: request.text }), signal, requireCurrent: currentText });
         if (!currentText()) return { status: 'locked' };
         if (result?.status !== 'staged') return { status: 'unavailable' };
         lease.outbox?.worker?.wake();
+        if (request.action && onTimelineChanged) void Promise.resolve().then(() => {
+          if (currentText()) return onTimelineChanged();
+        }).catch(() => {});
         return { status: 'queued' };
       }, true);
     } catch (error) {
@@ -2376,13 +2402,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return token;
   }
 
-  function updateCursorFor(scope, after, inboxThrough, interactiveAfter, receiptAfter) {
+  function updateCursorFor(scope, after, inboxThrough, interactiveAfter, receiptAfter, mutationAfter) {
     for (const [cursor, position] of scope.cursors) {
       if (position.after === after && position.inboxThrough === inboxThrough && position.interactiveAfter === interactiveAfter &&
-          position.receiptAfter === receiptAfter) return cursor;
+          position.receiptAfter === receiptAfter && position.mutationAfter === mutationAfter) return cursor;
     }
     const cursor = randomBytes(16).toString('hex');
-    scope.cursors.set(cursor, { after, inboxThrough, interactiveAfter, receiptAfter });
+    scope.cursors.set(cursor, { after, inboxThrough, interactiveAfter, receiptAfter, mutationAfter });
     if (scope.cursors.size > maxUpdateCursors) scope.cursors.delete(scope.cursors.keys().next().value);
     return cursor;
   }
@@ -2416,6 +2442,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       let interactiveHasMore = false;
       let receiptAfter = position.receiptAfter;
       let receiptHasMore = false;
+      let mutationAfter = position.mutationAfter;
+      let mutationHasMore = false;
+      let removedTextMessages;
       let changedItems;
       if (interactiveAfter !== undefined) {
         const changes = await tx.readConversationInteractiveUpdates({
@@ -2442,6 +2471,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         receiptAfter = changes.through;
         receiptHasMore = changes.hasMore;
       }
+      if (mutationAfter !== undefined) {
+        const changes = await tx.readConversationTextMutationUpdates({ profileId, peerId, after: mutationAfter, limit: pageSize, nowMs: now() });
+        if (!Number.isSafeInteger(changes?.through) || changes.through < mutationAfter ||
+            typeof changes.hasMore !== 'boolean' || (changes.hasMore && changes.through === mutationAfter) ||
+            !Array.isArray(changes.removed)) throw new Error('Invalid Friends text mutation history revision');
+        const changed = projectPage({ items: changes.items, nextCursor: null }, false, 'delivery');
+        changedItems = [...(changedItems ?? []), ...changed.payload.items];
+        removedTextMessages = changes.removed;
+        mutationAfter = changes.through;
+        mutationHasMore = changes.hasMore;
+      }
       if (request.attachmentMessageIds && typeof tx.readIncomingFileDownloadHistoryItem === 'function') {
         const attachmentUpdates = [];
         const nowMs = now();
@@ -2467,8 +2507,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
       const result = { status: 'ready', items: payload.items,
-        updateCursor: updateCursorFor(scope, delta.through, inboxThrough, interactiveAfter, receiptAfter),
-        hasMore: delta.hasMore || interactiveHasMore || receiptHasMore,
+        updateCursor: updateCursorFor(scope, delta.through, inboxThrough, interactiveAfter, receiptAfter, mutationAfter),
+        hasMore: delta.hasMore || interactiveHasMore || receiptHasMore || mutationHasMore,
+        ...(removedTextMessages?.length > 0 && { removedTextMessages }),
         ...(changedItems?.length > 0 && { changedItems }) };
       if (firstUnread !== null && firstUnread <= inboxThrough && inboxThrough > scope.initialInboxHead) {
         result.unreadFrom = firstUnread;
@@ -2640,6 +2681,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             const receiptHead = await tx.readConversationReadReceiptHead({ profileId, peerId });
             if (!Number.isSafeInteger(receiptHead) || receiptHead < 0) throw new Error('Invalid Friends read receipt history head');
             updateHead = { ...updateHead, receiptHead };
+          }
+          if (typeof tx.readConversationTextMutationHead === 'function' && typeof tx.readConversationTextMutationUpdates === 'function') {
+            const mutationHead = await tx.readConversationTextMutationHead({ profileId, peerId });
+            if (!Number.isSafeInteger(mutationHead) || mutationHead < 0) throw new Error('Invalid Friends text mutation history head');
+            updateHead = { ...updateHead, mutationHead };
           }
         }
       }
@@ -3077,6 +3123,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           deliverySlot = { token: deliveryToken, profileId, peerId: payload.peerId,
             friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
           payload.deliveryToken = deliveryToken;
+          if (typeof messaging?.stageTextMutation === 'function') payload.canMutateText = true;
           if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
             const outbox = current.interactiveOutbox?.outbox;
             if (typeof outbox?.stageAction === 'function') payload.canInteract = true;
@@ -3088,7 +3135,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             deliverySlot.initialCovered = projection.unread === null || projection.markThrough !== null;
             deliverySlot.cursors = new Map();
             payload.updateCursor = updateCursorFor(deliverySlot, head, inboxHead,
-              projection.updateHead.interactiveHead, projection.updateHead.receiptHead);
+              projection.updateHead.interactiveHead, projection.updateHead.receiptHead, projection.updateHead.mutationHead);
           }
         }
       }
@@ -3556,6 +3603,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     queueAttachment,
     retryAttachment,
     retryText,
+    mutateText,
     resumeOutbox,
     withRelaySelectionAccess,
     inspectSignalSetup,
@@ -3637,6 +3685,16 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     let document;
     try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
     const result = await history.retryText(args[0], document);
+    authorized(event);
+    return document() ? result : { status: 'locked' };
+  });
+  ipcMain.handle('friends-conversation-mutate-text', async (event, ...args) => {
+    authorized(event);
+    if (args.length !== 1) return { status: 'invalid-request' };
+    if (!captureAttachmentDocument) return { status: 'unavailable' };
+    let document;
+    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+    const result = await history.mutateText(args[0], document);
     authorized(event);
     return document() ? result : { status: 'locked' };
   });

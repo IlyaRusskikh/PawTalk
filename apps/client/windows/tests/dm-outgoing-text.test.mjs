@@ -10,6 +10,8 @@ import dmDelivery from '../electron/dm-message-delivery.cjs';
 import historyCodec from '../electron/dm-outgoing-history.cjs';
 import siblingState from '../electron/friends-sibling-bootstrap-state.cjs';
 import siblingAddress from '../electron/friends-sibling-bootstrap-id.cjs';
+import mutations from '../electron/dm-text-mutation.cjs';
+import mutationReceivers from '../electron/dm-text-mutation-receive.cjs';
 
 const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText } = outgoing;
 const { DMTransactionalState } = storage;
@@ -28,6 +30,109 @@ const now = 100;
 const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
 const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
+
+test('authenticated edit before the original materializes once, and terminal deletion survives late edits and replay', async t => {
+  const f = await fixture(t, { history: true });
+  const original = incoming(id('6'));
+  const originalPacket = Buffer.of(21);
+  const originalCiphertextDigest = createHash('sha256').update(originalPacket).digest('hex');
+  const binding = { originAuthorization: id('a'), recipientAuthorization: id('b') };
+  const root = { originalEnvelopeId: original.envelopeId, originalCiphertextDigest, messageId, expiresAtMs };
+  let wire;
+  let decrypts = 0;
+  const receive = (addr, packet, plaintext, authorize = () => true) => {
+    wire = plaintext;
+    const storage = f.raw.delivery(() => ({
+      async decryptMessage() { decrypts++; return Buffer.from(wire); },
+      encryptReceipt() { return Buffer.of(2, 1); },
+    }));
+    return acceptDiscoveredDMEnvelope({ storage, address: addr, ciphertext: packet, reportNewText: true,
+      textMutation: { isEstablishedPacket: () => true, receiver: mutationReceivers.createDMTextMutationReceiver({
+        binding, expiresAtMs, requireCurrent: () => true, authorize, clock: () => now,
+      }) } });
+  };
+  const edit = incoming(id('7'));
+  const editPacket = Buffer.of(22);
+  const before = mutations.encodeDMTextMutation(edit, { ...root, action: 'edit', revision: 2, text: 'Updated' }, binding);
+  assert.equal((await receive(edit, editPacket, before)).historyChanged, false);
+  assert.equal((await receive(edit, editPacket, before)).duplicate, true);
+  assert.equal(decrypts, 1);
+  const rewrapped = incoming(id('1'));
+  await assert.rejects(receive(rewrapped, Buffer.of(20), mutations.encodeDMTextMutation(rewrapped,
+    { ...root, action: 'edit', revision: 2, text: 'Updated' }, binding)), /mutation state/i);
+  assert.deepEqual((await f.raw.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now })))?.items ?? [], []);
+  const arrived = await receive(original, originalPacket, encodeDMText(original, messageId, 'Original'));
+  assert.equal(arrived.historyChanged, true);
+  assert.equal(arrived.newTextMessageId, messageId);
+  let changes = await f.raw.transaction(tx => tx.readConversationTextMutationUpdates({ ...historyScope, nowMs: now, after: 0 }));
+  assert.equal(changes.items[0].text, 'Updated');
+  assert.equal(changes.items[0].edited, true);
+  const wrongAuthor = { ...incoming(id('8')), senderDeviceId: id('4') };
+  const old = incoming(id('9'));
+  const olderBody = mutations.encodeDMTextMutation(old, { ...root, action: 'edit', revision: 1, text: 'Older' }, binding);
+  assert.equal((await receive(old, Buffer.of(23), olderBody)).historyChanged, false);
+  await assert.rejects(receive(old, Buffer.of(24), olderBody), /mismatch|invalid/i);
+  const otherOriginal = { ...original, senderDeviceId: wrongAuthor.senderDeviceId };
+  await receive(otherOriginal, originalPacket, encodeDMText(otherOriginal, messageId, 'Original'));
+  await assert.rejects(receive(wrongAuthor, Buffer.of(25),
+    mutations.encodeDMTextMutation(wrongAuthor, { ...root, action: 'delete', revision: 3 }, binding)), /unverified.*author/i);
+  const remove = incoming(id('2'));
+  const deletion = mutations.encodeDMTextMutation(remove, { ...root, action: 'delete', revision: 3 }, binding);
+  await assert.rejects(receive(remove, Buffer.of(26), deletion, () => false), /invalid/i);
+  assert.equal((await receive(remove, Buffer.of(26), deletion)).historyChanged, true);
+  const late = incoming(id('3'));
+  assert.equal((await receive(late, Buffer.of(27), mutations.encodeDMTextMutation(late,
+    { ...root, action: 'edit', revision: 4, text: 'Cannot return' }, binding))).historyChanged, false);
+  const originalAgain = incoming(id('4'));
+  await receive(originalAgain, Buffer.of(28), encodeDMText(originalAgain, messageId, 'Original'));
+  const reopened = await f.reopen();
+  changes = await reopened.transaction(tx => tx.readConversationTextMutationUpdates({ ...historyScope, nowMs: now, after: 1 }));
+  assert.deepEqual(changes.removed, [{ direction: 'incoming', messageId }]);
+  assert.deepEqual(changes.items, []);
+  assert.deepEqual((await reopened.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now }))).items, []);
+  const secondId = id('d');
+  const secondOriginal = incoming(id('a'));
+  const secondPacket = Buffer.of(33);
+  const earlyDelete = incoming(id('b'));
+  const restartedReceiver = restarted => restarted.delivery(() => ({
+    decryptMessage: async () => Buffer.from(wire), encryptReceipt: async () => Buffer.of(2, 1),
+  }));
+  const afterReopen = (target, ciphertext, plaintext) => {
+    wire = plaintext;
+    return acceptDiscoveredDMEnvelope({ storage: restartedReceiver(reopened), address: target, ciphertext, reportNewText: true,
+      textMutation: { isEstablishedPacket: () => true, receiver: mutationReceivers.createDMTextMutationReceiver({
+        binding, expiresAtMs, requireCurrent: () => true, authorize: () => true, clock: () => now,
+      }) } });
+  };
+  assert.equal((await afterReopen(earlyDelete, Buffer.of(34), mutations.encodeDMTextMutation(earlyDelete, {
+    ...root, messageId: secondId, originalEnvelopeId: secondOriginal.envelopeId,
+    originalCiphertextDigest: createHash('sha256').update(secondPacket).digest('hex'), action: 'delete', revision: 1,
+  }, binding))).historyChanged, false);
+  const hiddenOriginal = await afterReopen(secondOriginal, secondPacket, encodeDMText(secondOriginal, secondId, 'Deleted before arrival'));
+  assert.equal(hiddenOriginal.historyChanged, true);
+  assert.equal(hiddenOriginal.newTextMessageId, undefined);
+  assert.deepEqual((await reopened.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now }))).items, []);
+});
+
+test('one authorized author cannot occupy the pending text mutation budget of other contacts', async t => {
+  const f = await fixture(t, { history: true });
+  const binding = { originAuthorization: id('a'), recipientAuthorization: id('b') };
+  const receiver = mutationReceivers.createDMTextMutationReceiver({
+    binding, expiresAtMs, requireCurrent: () => true, authorize: () => true, clock: () => now,
+  });
+  const insert = (index, actor = address.recipientProfileId) => {
+    const rootId = index.toString(16).padStart(64, '0');
+    const envelope = (index + 200).toString(16).padStart(64, '0');
+    const packet = { ...incoming(envelope), senderProfileId: actor };
+    const mutation = { originalEnvelopeId: rootId, originalCiphertextDigest: id('9'), messageId: rootId, expiresAtMs,
+      action: 'edit', revision: 1, text: 'Pending edit' };
+    return f.raw.delivery(() => ({ encryptReceipt: async () => Buffer.of(2, 1) })).transaction(tx =>
+      receiver.stage(tx, packet, mutations.encodeDMTextMutation(packet, mutation, binding), id('5')));
+  };
+  for (let index = 1; index <= 6; index++) assert.equal((await insert(index)).historyChanged, false);
+  await assert.rejects(() => insert(7), /mutation state/i);
+  assert.equal((await insert(7, id('1'))).historyChanged, false);
+});
 
 test('a first durable logical text alone can notify, and receipt replay or committed read cannot qualify', async t => {
   const f = await fixture(t, { history: true });

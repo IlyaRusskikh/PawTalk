@@ -73,6 +73,7 @@ type FriendsAttachmentDownloadResult = { status: 'queued' | 'expired' | 'none' |
   { status: 'recovering'; expiresAtMs: number };
 type FriendsHistoryContent = {
   text: string;
+  edited?: true;
   attachment?: FriendsAttachment;
   attachmentDownload?: 'remote' | 'queued' | 'expired' | 'recovering';
   attachmentExpiresAtMs?: number;
@@ -87,10 +88,11 @@ type FriendsOutgoingMessage = {
   sentAtMs: number;
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired' | 'delivery-uncertain';
   canRetryText?: true;
+  canMutateText?: true;
   replyTo?: FriendsReplyPreview;
 } & FriendsHistoryContent;
-type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'canRetryText'> & {
-  deliveryStatus?: never; canRetryText?: never;
+type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'canRetryText' | 'canMutateText'> & {
+  deliveryStatus?: never; canRetryText?: never; canMutateText?: never;
 };
 type FriendsHistoryPage = {
   status: 'ready';
@@ -156,6 +158,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   canReply?: true;
   canInteract?: true;
   canCreateInteractive?: true;
+  canMutateText?: true;
   profileExchange?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -199,6 +202,7 @@ type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
   changedItems?: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
+  removedTextMessages?: { direction: 'incoming' | 'outgoing'; messageId: string }[];
   updateCursor: string;
   hasMore: boolean;
   readToken?: string;
@@ -311,6 +315,10 @@ interface Window {
     readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
     retryFriendsText?(input: { peerId: string; messageId: string; token: string }): Promise<{
+      status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
+    }>;
+    mutateFriendsText?(input: { peerId: string; messageId: string; token: string } &
+      ({ action: 'edit'; text: string } | { action: 'delete' })): Promise<{
       status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
     }>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;

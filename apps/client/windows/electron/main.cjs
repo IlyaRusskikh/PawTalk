@@ -142,6 +142,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeSignal = firstContact?.nativeSignal;
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativeInteractive = nativeSignal?.interactive;
+  const textMutations = nativeSignal?.textMutations;
   const profileExchange = nativeSignal?.profileExchange;
   const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
@@ -155,6 +156,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     enableReadReceipts: true,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory, deferOriginals: true } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
+    ...(textMutations && { textMutations }),
     ...(profileExchange && { profileExchange }),
   });
   const openAlternateConsentReceiver = () =>
@@ -881,8 +883,13 @@ module.exports = Object.freeze({
     const requireCompleteTextRoster = nativeSignal?.requireCompleteTextRoster;
     const attachments = nativeSignal?.attachments;
     const interactive = nativeSignal?.interactive;
+    const textMutations = nativeSignal?.textMutations;
     const profileExchange = nativeSignal?.profileExchange;
     let nativeInteractive;
+    if (textMutations !== undefined && (requireCompleteTextRoster !== true || inbox !== undefined ||
+        typeof textMutations?.supportsPeer !== 'function')) {
+      throw new Error('Development Friends text mutation transport cannot be configured');
+    }
     if (interactive !== undefined) {
       const { ttl, pageLimit, limits, supportsPeer } = interactive ?? {};
       const { maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, maxPendingEnvelopes, journal } = limits ?? {};
@@ -990,6 +997,7 @@ module.exports = Object.freeze({
           verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           interactive: nativeInteractive,
+          textMutations: textMutations && Object.freeze({ supportsPeer: textMutations.supportsPeer.bind(textMutations) }),
           profileExchange: nativeProfileExchange,
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,

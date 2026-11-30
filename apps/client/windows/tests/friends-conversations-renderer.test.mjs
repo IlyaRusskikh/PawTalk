@@ -4488,8 +4488,73 @@ async function runNotificationTargetNavigation() {
   }
 }
 
+async function runAuthenticatedTextMutationActions() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const opens = [], mutations = [];
+  const clearCallbacks = new Set();
+  const token = '9'.repeat(32);
+  const messageId = '8'.repeat(64);
+  const target = { peerId, messageId };
+  const callbacks = {
+    list: () => { throw new Error('Text mutation unexpectedly reopened the list'); },
+    read: () => { throw new Error('Text mutation unexpectedly opened local-only history'); },
+    open: (...args) => deferred(opens, args),
+    mutateText: (...args) => deferred(mutations, args),
+    removeMessage: () => { throw new Error('Remote deletion used local history removal'); },
+    onClear(callback) { clearCallbacks.add(callback); return () => clearCallbacks.delete(callback); },
+  };
+  const access = getFriendsProfileAccess();
+  function render(notificationTarget) {
+    renderer.render(createElement(FriendsProfile, { ...access, history: callbacks, page: 'friends',
+      notificationTarget, onNotificationHandled() {}, onCreated() {} }));
+  }
+  const menuItem = text => [...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === text);
+  const dialog = label => host.querySelector('dialog[open][aria-label="' + label + '"]');
+  function rowMenu() {
+    const row = host.querySelector('.friends-outgoing-message');
+    row.dispatchEvent(new MouseEvent('contextmenu', { clientX:20, clientY:20, bubbles:true, cancelable:true }));
+  }
+  try {
+    render(target);
+    const opening = await request(opens, 0, [peerId, null]);
+    render(undefined);
+    opening.resolve({ status:'ready', peerId, deliveryToken:token, canMutateText:true, nextCursor:null, outgoingHistory:true,
+      items:[{ messageId, direction:'outgoing', sequence:null, text:'Original text', canMutateText:true,
+        sentAtMs:1000, deliveryStatus:'device-delivered' }] });
+    await until(() => host.querySelector('.friends-outgoing-message'), 'Original text missing for author edit');
+    rowMenu();
+    const edit = await until(() => menuItem('Редактировать сообщение'), 'Author edit not exposed');
+    check(menuItem('Удалить у всех') && menuItem('Удалить сообщение'), 'Remote and local removal were conflated');
+    edit.click();
+    const editDialog = await until(() => dialog('Редактировать сообщение'), 'Author confirmation did not open');
+    const textarea = editDialog.querySelector('textarea');
+    check(textarea.value === 'Original text', 'Author editor used stale or unbound text');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Updated text');
+    textarea.dispatchEvent(new Event('input', { bubbles:true }));
+    editDialog.querySelector('button[type=submit]').click();
+    (await request(mutations, 0, [{ peerId, token, messageId, action:'edit', text:'Updated text' }])).resolve({ status:'unavailable' });
+    await until(() => editDialog.textContent.includes('Не удалось отправить изменение сообщения.'), 'Refused change was shown as successful');
+    [...editDialog.querySelectorAll('button')].find(button => button.textContent.trim() === 'Отмена').click();
+    await until(() => !dialog('Редактировать сообщение'), 'Editor could not be dismissed');
+    rowMenu();
+    (await until(() => menuItem('Удалить у всех'), 'Author delete not exposed')).click();
+    const deletion = await until(() => dialog('Удалить у всех'), 'Author deletion confirmation did not open');
+    deletion.querySelector('button[type=submit]').click();
+    const pending = await request(mutations, 1, [{ peerId, token, messageId, action:'delete' }]);
+    for (const clear of clearCallbacks) clear();
+    pending.resolve({ status:'queued' });
+    await delay(65);
+    check(!dialog('Удалить у всех') && !host.textContent.includes('Original text'), 'Locked conversation retained a pending deletion');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

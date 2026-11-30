@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
 const { createDMReadReceiptReceiver } = require('./dm-read-receipt.cjs');
+const { createDMTextMutationReceiver } = require('./dm-text-mutation-receive.cjs');
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
 const { outgoingAcceptanceKey, markTextDispatch } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
@@ -328,9 +329,16 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         isEstablishedPacket: packet => peer.isEstablishedPacket(packet) === true,
         receiver: createDMReadReceiptReceiver({ requireCurrent() { verifyPacket(); return true; } }),
       } : undefined;
+      const textMutation = !exact && peer.textMutation && {
+        isEstablishedPacket: peer.isEstablishedPacket,
+        receiver: createDMTextMutationReceiver({ ...peer.textMutation, expiresAtMs: reference.expiresAtMs, requireCurrent() {
+          verifyPacket();
+          return true;
+        } }),
+      };
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        signal, requireCurrent: verifyPacket, reportNewText: true,
+        textMutation, signal, requireCurrent: verifyPacket, reportNewText: true,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });
@@ -341,6 +349,12 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         if (!result.duplicate) onTextCommitted?.(undefined, result.newTextMessageId && peer.notificationPair ? {
           peerId: target.senderProfileId, messageId: result.newTextMessageId, ...peer.notificationPair,
         } : undefined);
+        if (result.historyChanged === true) onTextCommitted?.('friends-text-mutation');
+        const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
+        await publish(target, result.receipt);
+      }
+      if (result.kind === 'friends-text-mutation') {
+        if (result.historyChanged === true) onTextCommitted?.(result.kind);
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
         await publish(target, result.receipt);
       }

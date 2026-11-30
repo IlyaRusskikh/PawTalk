@@ -125,6 +125,12 @@ function createRetryTextHistoryRecord({ text, sentAtMs, transfers = [] }) {
   return writeRecord(retryTextVersion, sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
 }
 
+function rewriteOutgoingTextHistory(current, text) {
+  if (!current || current.attachment || typeof text !== 'string' || !text) throw invalidHistory();
+  return writeRecord(current.retryHistory ? retryTextVersion : textVersion,
+    current.sentAtMs, current.transfers, Buffer.from(JSON.stringify(text)));
+}
+
 async function readTextDispatch(tx, address) {
   const value = await tx.getState(dispatchNamespace, markKey(address));
   if (value === null) return 'unknown';
@@ -206,7 +212,7 @@ function projectOutgoingDelivery(transfers, nowMs) {
 
 module.exports = { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey: markKey,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity,
-  outgoingHistoryBody, projectOutgoingDelivery, createRetryTextHistoryRecord,
+  outgoingHistoryBody, projectOutgoingDelivery, createRetryTextHistoryRecord, rewriteOutgoingTextHistory,
   readTextDispatch, recordTextPrepared, markTextDispatch, retireTextDispatch,
   retainTextRetryOrigin, matchesTextRetryOrigin, textRetryOriginKey, retryOriginNamespace,
   outgoingTextHistoryHasRetryCapacity: transfers => transfers.length <= maxFileTransfers - maxTransfers,

@@ -5,10 +5,11 @@ const { createHash } = require('node:crypto');
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity, outgoingHistoryBody,
-  createRetryTextHistoryRecord, readTextDispatch, retireTextDispatch, matchesTextRetryOrigin,
+  createRetryTextHistoryRecord, rewriteOutgoingTextHistory, readTextDispatch, retireTextDispatch, matchesTextRetryOrigin,
   textRetryOriginKey, retryOriginNamespace, outgoingTextHistoryHasRetryCapacity,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { readTextChange, readTextMutation, maxTextMutationRevision } = require('./dm-text-mutation.cjs');
 const { readDMReadReceiptEvidenceFromTransaction } = require('./dm-read-receipt.cjs');
 const { readFriendsReadReceiptAuthorization } = require('./friends-read-receipt-preferences.cjs');
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
@@ -238,6 +239,8 @@ function openTransaction(connection, profileId) {
       interactiveChanges: 'interactive-history-change.' + pair + '.',
       readReceiptRevision: 'read-receipt-history-revision.' + pair,
       readReceiptChanges: 'read-receipt-history-change.' + pair + '.',
+      textMutationRevision: 'text-mutation-history-revision.' + pair,
+      textMutationChanges: 'text-mutation-history-change.' + pair + '.',
       imported: 'imported-history.' + pair + '.', importedDeleted: 'imported-history-deleted.' + pair + '.',
       importedPeer: 'imported-history-peer.' + owner + '.' + peerId, peerId,
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
@@ -246,6 +249,42 @@ function openTransaction(connection, profileId) {
   function interactiveHistoryKey(owner, peerId, direction, messageId) {
     if (direction !== 'incoming' && direction !== 'outgoing') throw new Error('Invalid interactive DM history direction');
     return stateKey(interactiveHistoryNamespace, [identifier(owner), identifier(peerId), direction, identifier(messageId)].join('.'));
+  }
+
+  function textMutationKey(owner, peerId, direction, messageId) {
+    return stateKey('dm-text-mutation-history', [identifier(owner), identifier(peerId), direction, identifier(messageId)].join('.'));
+  }
+
+  function incomingTextAuthorKey(owner, peerId, messageId) {
+    return stateKey('dm-incoming-text-author', [identifier(owner), identifier(peerId), identifier(messageId)].join('.'));
+  }
+
+  function outgoingTextMutationOrigin(owner, peerId, messageId) {
+    return stateKey('dm-text-mutation-origin', [identifier(owner), identifier(peerId), identifier(messageId)].join('.'));
+  }
+
+  async function readTextMutationFact(key) {
+    const record = await read(key, 98, 98);
+    if (record === null) return null;
+    if (record[0] > 1 || record[1] < 1 || record[1] > maxTextMutationRevision) throw new Error('Invalid DM text mutation history');
+    return { deleted: record[0] === 1, revision: record[1], authorDeviceId: record.toString('hex', 2, 34),
+      originalDigest: record.subarray(34, 66), fingerprint: record.subarray(66) };
+  }
+
+  async function recordTextMutation(timeline, key, previous, authorDeviceId, originalDigest, change, messageId, direction) {
+    const fingerprint = contentDigest(Buffer.from(JSON.stringify(change)));
+    if (previous?.authorDeviceId !== undefined && previous.authorDeviceId !== authorDeviceId) throw new Error('Conflicting DM text author');
+    if (previous?.revision === change.revision) {
+      if (!previous.fingerprint.equals(fingerprint)) throw new Error('Conflicting authenticated DM text revision');
+      return false;
+    }
+    if (previous?.deleted || (previous && change.action !== 'delete' && change.revision < previous.revision)) return false;
+    const record = Buffer.concat([Buffer.of(change.action === 'delete' ? 1 : 0, change.revision),
+      Buffer.from(authorDeviceId, 'hex'), previous?.originalDigest ?? originalDigest, fingerprint]);
+    await connection.put(key, record, previous === null);
+    await appendTimelineChange(timeline, timeline.textMutationRevision, timeline.textMutationChanges,
+      Buffer.concat([Buffer.of(direction === 'outgoing' ? 1 : 0), Buffer.from(messageId, 'hex')]));
+    return true;
   }
 
   async function hasInteractiveHistory(key) {
@@ -593,6 +632,7 @@ function openTransaction(connection, profileId) {
       const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
       if (content === null) throw new Error('Missing incoming DM timeline reference');
       const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...historyBody(content), sequence });
+      if (await readTextMutationFact(textMutationKey(owner, peerId, 'incoming', messageId))) item.edited = true;
       if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
       if (!localOnly) await projectIncomingFileDownload(timeline.incoming, item, nowMs, downloadPair);
       items.push(await projectReply(timeline, owner, peerId, item));
@@ -762,6 +802,9 @@ function openTransaction(connection, profileId) {
     const outgoing = readOutgoingHistoryRecord(record, owner, peerId, includeText);
     const textItem = { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
       ...(outgoing.attachment && { attachment: outgoing.attachment }) };
+    if (!outgoing.attachment && !outgoing.isAttachment && await readTextMutationFact(textMutationKey(owner, peerId, 'outgoing', messageId))) {
+      textItem.edited = true;
+    }
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
     const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
     const legacyInteractive = !file && await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId));
@@ -771,6 +814,10 @@ function openTransaction(connection, profileId) {
     const canRetryText = safeTextExpiry && nowMs >= outgoing.sentAtMs && outgoingTextHistoryHasRetryCapacity(outgoing.transfers) &&
       await read(stateKey(retryOriginNamespace, textRetryOriginKey({ profileId: owner, peerId, messageId })), 40, 40) !== null;
     const facts = { messageId, deliveryStatus, ...(canRetryText && { canRetryText: true }) };
+    if (includeText && !file && !legacyInteractive && outgoing.transfers.length &&
+        (await read(outgoingTextMutationOrigin(owner, peerId, messageId), 1, 1))?.equals(bookmarkMarker)) {
+      textItem.canMutateText = true;
+    }
     return includeText ? projectReply(timeline, owner, peerId, { ...textItem, ...facts }) : facts;
   }
 
@@ -1500,17 +1547,62 @@ function openTransaction(connection, profileId) {
         }
         const existing = await read(logical, maxTextBytes);
         const deleted = await read(history.deleted + messageId, 32, 32);
+        const owner = address.recipientProfileId;
+        const peerId = address.senderProfileId;
+        const changed = await readTextMutationFact(textMutationKey(owner, peerId, 'incoming', messageId));
         await retainReplyReference(address, messageId, reply, existing !== null || deleted !== null);
         if (deleted !== null) {
-          if (existing !== null || !deleted.equals(contentDigest(content))) throw new Error('Conflicting DM logical message');
+          if (existing !== null || !(changed?.originalDigest ?? deleted).equals(contentDigest(content))) {
+            throw new Error('Conflicting DM logical message');
+          }
         } else if (existing !== null) {
-          if (!existing.equals(content)) throw new Error('Conflicting DM logical message');
+          if (changed ? !changed.originalDigest.equals(contentDigest(content)) : !existing.equals(content)) {
+            throw new Error('Conflicting DM logical message');
+          }
         } else {
+          if (changed !== null) throw new Error('Orphaned DM text mutation');
           await insertIncomingBody(address, messageId, content);
+          if (hasInboxHistory) await connection.put(incomingTextAuthorKey(owner, peerId, messageId),
+            Buffer.from(identifier(address.senderDeviceId), 'hex'), true);
         }
         await connection.put(key, record, true);
         if (trackReadReceipt && deleted === null) await rememberIncomingTextCopy(history, address, messageId, digest, readReceiptContext);
         return hasInboxHistory && existing === null && deleted === null;
+      });
+    },
+    applyIncomingTextMutation(address, input) {
+      const target = copyDMAddress(address);
+      const { messageId, originalEnvelopeId, originalCiphertextDigest, ...mutation } = readTextMutation(input);
+      const change = readTextChange(mutation);
+      const { recipientProfileId: owner, senderProfileId: peerId, senderDeviceId: authorDeviceId } = target;
+      const timeline = timelineKeys(owner, peerId);
+      const originalKey = 'in.' + addressKey({ ...target, envelopeId: originalEnvelopeId });
+      const bodyKey = timeline.incoming.legacy + messageId;
+      return run(async () => {
+        const physical = await read(originalKey, 64 + maxEnvelopeBytes, 65);
+        if (physical === null) return { status: 'missing' };
+        if (physical.toString('hex', 0, 64) !== messageId + originalCiphertextDigest ||
+            (await read(incomingTextAuthorKey(owner, peerId, messageId), 32, 32))?.toString('hex') !== authorDeviceId) {
+          throw new Error('Unverified Friends text mutation author');
+        }
+        const body = await read(bodyKey, maxTextBytes);
+        if (body === null) {
+          if (await read(timeline.incoming.deleted + messageId, 32, 32) !== null) return { status: 'unchanged' };
+          throw new Error('Missing original Friends text');
+        }
+        if (historyBody(body).attachment || await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'incoming', messageId))) {
+          throw new Error('DM text mutation requires regular text');
+        }
+        const key = textMutationKey(owner, peerId, 'incoming', messageId);
+        const previous = await readTextMutationFact(key);
+        if (!await recordTextMutation(timeline, key, previous, authorDeviceId, contentDigest(body), change, messageId, 'incoming')) {
+          return { status: 'unchanged' };
+        }
+        if (change.action === 'edit') await connection.put(bodyKey, Buffer.from(JSON.stringify(change.text)), false);
+        else if ((await removeHistoryBody(timeline.incoming, messageId, body)).indexed) {
+          await connection.put(timeline.incoming.indexedDeletion, Buffer.of(1), false);
+        }
+        return { status: 'changed' };
       });
     },
     hasUnreadIncomingText({ profileId: owner, peerId, messageId }) {
@@ -1742,6 +1834,46 @@ function openTransaction(connection, profileId) {
       const timeline = timelineKeys(owner, peerId);
       return run(() => readSequence(timeline.interactiveRevision));
     },
+    readConversationTextMutationHead({ profileId: owner, peerId }) {
+      const timeline = timelineKeys(owner, peerId);
+      return run(() => readSequence(timeline.textMutationRevision));
+    },
+    readConversationTextMutationUpdates({ profileId: owner, peerId, after, limit = 25, nowMs }) {
+      if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
+          !validHistoryTime(nowMs)) throw new Error('Invalid DM text mutation history cursor');
+      const timeline = timelineKeys(owner, peerId);
+      return run(async () => {
+        const head = await readSequence(timeline.textMutationRevision);
+        if (after > head) throw new Error('Invalid DM text mutation history revision');
+        const through = after + Math.min(limit, head - after);
+        const seen = new Set();
+        const items = [];
+        const removed = [];
+        for (let revision = through; revision > after; revision--) {
+          const record = await read(timeline.textMutationChanges + sequenceSuffix(revision), 33, 33);
+          if (!record || record[0] > 1) throw new Error('Invalid DM text mutation change');
+          const identity = record.toString('hex');
+          if (seen.has(identity)) continue;
+          seen.add(identity);
+          const direction = record[0] ? 'outgoing' : 'incoming';
+          const messageId = record.toString('hex', 1);
+          if (direction === 'outgoing') {
+            const item = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs);
+            if (item) items.push(item);
+            else removed.push({ direction, messageId });
+          } else {
+            const content = await read(timeline.incoming.legacy + messageId, maxTextBytes);
+            if (content === null) removed.push({ direction, messageId });
+            else {
+              const sequence = await readSequence(timeline.incoming.order + messageId);
+              const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...historyBody(content), sequence, edited: true });
+              items.push(await projectReply(timeline, owner, peerId, item));
+            }
+          }
+        }
+        return { items, removed, through, hasMore: through < head };
+      });
+    },
     hasConversationInteractiveHistory({ profileId: owner, peerId, messageId, direction }) {
       timelineKeys(owner, peerId);
       const marker = interactiveHistoryKey(owner, peerId, direction, messageId);
@@ -1883,7 +2015,8 @@ function openTransaction(connection, profileId) {
           throw new Error('Conflicting committed DM intent');
         }
         const outgoing = raw === null ? null : readOutgoingHistoryRecord(raw, owner, peerId);
-        const savedText = deleted ?? contentDigest(outgoingHistoryBody(outgoing));
+        const changed = await readTextMutationFact(textMutationKey(owner, peerId, 'outgoing', messageId));
+        const savedText = changed?.originalDigest ?? deleted ?? contentDigest(outgoingHistoryBody(outgoing));
         if (!savedText.equals(expectedText)) throw new Error('Conflicting committed DM intent');
         return outgoing === null || outgoing.transfers.length !== 0 || !outgoing.retryHistory;
       });
@@ -1898,6 +2031,70 @@ function openTransaction(connection, profileId) {
     },
     saveOutgoingHistory(address, input) {
       return saveOutgoingTextHistory(address, input, false);
+    },
+    allowOutgoingTextMutationOrigin({ profileId: owner, peerId, messageId }) {
+      timelineKeys(owner, peerId);
+      const key = outgoingTextMutationOrigin(owner, peerId, messageId);
+      return run(() => connection.put(key, Buffer.from(bookmarkMarker), true));
+    },
+    prepareOutgoingTextMutation(scope) {
+      const { profileId: owner, peerId, messageId, localDeviceId, peerDeviceIds, nowMs } = scope;
+      const timeline = timelineKeys(owner, peerId);
+      const bodyKey = timeline.outgoing + identifier(messageId);
+      if (!validHistoryTime(nowMs) || !Array.isArray(peerDeviceIds) || !peerDeviceIds.length || peerDeviceIds.length > 10 ||
+          new Set(peerDeviceIds.map(identifier)).size !== peerDeviceIds.length) throw new Error('Invalid DM text mutation audience');
+      return run(async () => {
+        const state = { getState: (namespace, key) => read(stateKey(namespace, key), maxStateBytes) };
+        if (!await matchesTextRetryOrigin(state, scope) ||
+            !(await read(outgoingTextMutationOrigin(owner, peerId, messageId), 1, 1))?.equals(bookmarkMarker)) return null;
+        const raw = await read(bodyKey, maxOutgoingHistoryRecordBytes);
+        if (raw === null || await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) return null;
+        const original = readOutgoingHistoryRecord(raw, owner, peerId);
+        const mutation = await readTextMutationFact(textMutationKey(owner, peerId, 'outgoing', messageId));
+        const revision = (mutation?.revision ?? 0) + 1;
+        if (original.attachment || original.sentAtMs > nowMs || mutation?.deleted || revision > maxTextMutationRevision) return null;
+        const copies = [];
+        for (const peerDeviceId of peerDeviceIds) {
+          const candidates = original.transfers.filter(({ address }) => address.senderDeviceId === localDeviceId &&
+            address.recipientDeviceId === peerDeviceId).sort((left, right) => right.expiresAtMs - left.expiresAtMs);
+          let selected;
+          for (const { address, expiresAtMs } of candidates) {
+            const key = addressKey(address);
+            const delivered = await read('delivered.' + key, 32, 32) !== null;
+            if (!delivered && (expiresAtMs <= nowMs || await readTextDispatch(state, address) === 'retired')) continue;
+            const ciphertext = await read('out.' + key, maxEnvelopeBytes);
+            if (!ciphertext) throw new Error('Missing original DM ciphertext');
+            const copy = { peerDeviceId, originalEnvelopeId: address.envelopeId,
+              originalCiphertextDigest: contentDigest(ciphertext).toString('hex') };
+            if (delivered) { selected = copy; break; }
+            selected ??= copy;
+          }
+          if (!selected) return null;
+          copies.push(selected);
+        }
+        return { revision, copies };
+      });
+    },
+    applyOutgoingTextMutation({ profileId: owner, peerId, messageId, localDeviceId, ...input }) {
+      const timeline = timelineKeys(owner, peerId);
+      const bodyKey = timeline.outgoing + identifier(messageId);
+      const change = readTextChange(input);
+      identifier(localDeviceId);
+      return run(async () => {
+        const raw = await read(bodyKey, maxOutgoingHistoryRecordBytes);
+        if (raw === null) return false;
+        const original = readOutgoingHistoryRecord(raw, owner, peerId);
+        if (original.attachment || !original.transfers.length) return false;
+        const key = textMutationKey(owner, peerId, 'outgoing', messageId);
+        const previous = await readTextMutationFact(key);
+        if (change.revision !== (previous?.revision ?? 0) + 1 ||
+            !await recordTextMutation(timeline, key, previous, localDeviceId, contentDigest(outgoingHistoryBody(original)), change, messageId, 'outgoing')) {
+          return false;
+        }
+        if (change.action === 'edit') await connection.put(bodyKey, rewriteOutgoingTextHistory(original, change.text), false);
+        else await removeOutgoingHistoryBody(timeline, owner, peerId, messageId);
+        return true;
+      });
     },
     saveExpiredOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
       const timeline = timelineKeys(owner, peerId);
@@ -1934,7 +2131,8 @@ function openTransaction(connection, profileId) {
           putState: (namespace, key, value) => connection.put(stateKey(namespace, key), value, false),
         };
         if (!await matchesTextRetryOrigin(state, scope) || await read(replyKey({ senderProfileId: owner,
-          recipientProfileId: peerId }, messageId), 33, 33) !== null) return null;
+          recipientProfileId: peerId }, messageId), 33, 33) !== null ||
+          await readTextMutationFact(textMutationKey(owner, peerId, 'outgoing', messageId)) !== null) return null;
         const raw = await read(key, maxOutgoingHistoryRecordBytes);
         if (raw === null) return null;
         const outgoing = readOutgoingHistoryRecord(raw, owner, peerId);
@@ -2103,6 +2301,7 @@ function openTransaction(connection, profileId) {
             const content = await read(logicalMessageKey(scope, messageId), maxTextBytes);
             if (content === null) throw new Error('Invalid DM history reference');
             const item = { messageId, ...historyBody(content), sequence };
+            if (await readTextMutationFact(textMutationKey(owner, peerId, 'incoming', messageId))) item.edited = true;
             if (includeReceivedAt) await readHistoryReceivedAt(history, messageId, item);
             await projectIncomingFileDownload(history, item, nowMs, downloadPair);
             items.push(await projectReply(null, owner, peerId, await projectBookmark(history, messageId, item)));

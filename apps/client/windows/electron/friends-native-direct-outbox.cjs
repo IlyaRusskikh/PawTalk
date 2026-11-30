@@ -3,8 +3,11 @@
 const { createHash, randomBytes } = require('node:crypto');
 
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
-const { readStagedOutgoingDMTextFromTransaction, stageOutgoingDMText, stageOutgoingDMFileRecovery } = require('./dm-outgoing-text.cjs');
+const { readStagedOutgoingDMTextFromTransaction, stageOutgoingDMText, stageOutgoingDMFileRecovery,
+  stageOutgoingDMTextMutation } = require('./dm-outgoing-text.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { readTextChange } = require('./dm-text-mutation.cjs');
+const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { retainTextRetryOrigin } = require('./dm-outgoing-history.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction,
@@ -49,38 +52,41 @@ function bindingKey(address) {
   return [address.senderProfileId, address.recipientProfileId, address.envelopeId].join('.');
 }
 
-function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sendRevision, receiveRevision }, fileRecovery = false) {
+function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sendRevision, receiveRevision }, type = 1) {
   const bytes = Buffer.alloc(113);
-  bytes[0] = fileRecovery ? 2 : 1;
+  bytes[0] = type;
   bytes.write(senderDeviceId + recipientDeviceId + digest, 1, 96, 'hex');
   bytes.writeBigUInt64BE(BigInt(sendRevision), 97);
   bytes.writeBigUInt64BE(BigInt(receiveRevision), 105);
   return bytes;
 }
 
-async function stageBoundPacket(tx, { address, routeBinding, recovery, ...input }) {
+async function stageBoundPacket(tx, { address, routeBinding, recovery, mutation, binding, ...input }) {
   const key = bindingKey(address);
-  const expected = encodeRouteBinding(address, routeBinding, recovery !== undefined);
+  const expected = encodeRouteBinding(address, routeBinding, mutation ? 3 : recovery ? 2 : 1);
   const previous = await tx.getState(bindingNamespace, key);
   const packet = await tx.getOutgoing(address);
   if ((previous !== null || packet) && (!Buffer.isBuffer(previous) || !previous.equals(expected) || !packet)) {
     throw new DirectOutboxAuthorityLost();
   }
   const storage = { transaction: work => work(tx) };
-  const result = recovery === undefined ? await stageOutgoingDMText({ ...input, address, storage })
-    : await stageOutgoingDMFileRecovery({ ...input, address, storage, recovery });
+  const result = mutation ? await stageOutgoingDMTextMutation({ ...input, address, storage, mutation, binding })
+    : recovery ? await stageOutgoingDMFileRecovery({ ...input, address, storage, recovery })
+      : await stageOutgoingDMText({ ...input, address, storage });
   if (result.status === 'unavailable') throw new DirectOutboxAuthorityLost();
   if (result.status === 'staged' && previous === null) await tx.insertState(bindingNamespace, key, expected);
   return result;
 }
 
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL, supportsFileRecovery,
+  textMutations,
   requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
       typeof requireCompleteTextRoster !== 'boolean' || (supportsFileRecovery !== undefined && typeof supportsFileRecovery !== 'function') ||
       (withAlternateSendTarget !== undefined && typeof withAlternateSendTarget !== 'function') ||
       (withTextRecipients !== undefined && typeof withTextRecipients !== 'function') ||
+      (textMutations !== undefined && (typeof textMutations?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
         typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
       ((requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
@@ -132,11 +138,11 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, onAlternateAnchor,
-    addressed = false, retryExpired = false }, scope) {
-    const { localDeviceId, rosterHead, requireCurrent, verifyTargets } = scope;
+    mutation, addressed = false, retryExpired = false }, scope) {
+    const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
-        scope.targets.length > maxRecipientDevices || typeof requireCurrent !== 'function' ||
-        typeof verifyTargets !== 'function' || !requireCurrent()) return unavailable;
+        scope.targets.length > maxRecipientDevices || typeof rosterCurrent !== 'function' ||
+        typeof verifyTargets !== 'function' || !rosterCurrent()) return unavailable;
 
     const local = { profileId, deviceId: localDeviceId };
     const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest }) => ({
@@ -158,12 +164,19 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     const packets = targets.map(target => {
       // The logical message ID remains unchanged inside each authenticated
       // packet. The relay and receipt address identifies an individual copy.
-      const envelopeId = retryExpired ? randomBytes(32).toString('hex') : targets.length === 1 ? messageId : createHash('sha256')
+      const envelopeId = retryExpired || mutation ? randomBytes(32).toString('hex') : targets.length === 1 ? messageId : createHash('sha256')
         .update('pawtalk-friends-text-recipient-v1\0')
         .update(profileId + localDeviceId + peerId + target.peerDeviceId + messageId, 'hex').digest('hex');
-      return { ...target, address: { senderProfileId: profileId, senderDeviceId: localDeviceId,
+      const mutationScope = textMutations && nativeInteractiveScope({ routeBinding: target.routeBinding, context: {
+        localProfileId: profileId, localDeviceId, peerProfileId: peerId, peerDeviceId: target.peerDeviceId, route: scope.route,
+      } }, true);
+      return { ...target, mutationScope, address: { senderProfileId: profileId, senderDeviceId: localDeviceId,
         recipientProfileId: peerId, recipientDeviceId: target.peerDeviceId, envelopeId } };
     });
+    const peersSupportMutation = () => textMutations && packets.every(packet =>
+      packet.mutationScope && textMutations.supportsPeer(packet.mutationScope.permission) === true);
+    const requireCurrent = () => rosterCurrent() && (!mutation || peersSupportMutation());
+    if (!requireCurrent()) return unavailable;
     const delivery = store.delivery(tx => {
       let registration;
       const byDevice = new Map(packets.map(packet => [packet.peerDeviceId, packet]));
@@ -198,6 +211,25 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     return delivery.transaction(async tx => {
       if (!await verifyTargets(tx) || !requireCurrent()) throw new DirectOutboxAuthorityLost();
       const now = readClock();
+      if (mutation) {
+        const origin = { profileId, peerId, messageId, localDeviceId, friendSinceMs };
+        const selected = await tx.prepareOutgoingTextMutation?.({ ...origin, nowMs: now,
+          peerDeviceIds: packets.map(packet => packet.peerDeviceId) });
+        if (!selected) return unavailable;
+        const expiresAtMs = Math.min(now + textTTL, ...packets.map(packet => packet.expiresAtMs));
+        const change = readTextChange({ ...mutation, revision: selected.revision });
+        if (!isTime(expiresAtMs) || expiresAtMs <= now) throw new DirectOutboxAuthorityLost();
+        commitBefore = expiresAtMs;
+        for (const { address, routeBinding, mutationScope } of packets) {
+          const copy = selected.copies.find(item => item.peerDeviceId === address.recipientDeviceId);
+          if (!copy) throw new DirectOutboxAuthorityLost();
+          const staged = await stageBoundPacket(tx, { address, routeBinding, binding: mutationScope,
+            mutation: { ...change, ...copy, messageId, expiresAtMs }, requireCurrent, now: readClock });
+          if (staged.status !== 'staged') throw new DirectOutboxAuthorityLost();
+        }
+        if (!await tx.applyOutgoingTextMutation({ ...origin, ...change })) throw new DirectOutboxAuthorityLost();
+        return { status: 'staged' };
+      }
       if (pending && now < pending.createdAtMs) throw new DirectOutboxAuthorityLost();
       if (!retryExpired && await tx.hasRetiredUnstagedText?.({ profileId, peerId, messageId })) throw new DirectOutboxAuthorityLost();
       if (addressed && (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }))
@@ -266,6 +298,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       }
       if (!addressed && !retryExpired && expectedStatus === 'staged' && tx.prepareExpiredOutgoingTextRetry) {
         await retainTextRetryOrigin(tx, origin);
+        if (peersSupportMutation()) await tx.allowOutgoingTextMutationOrigin(origin);
       }
       if (!retryExpired && savedSet === null) {
         const record = Buffer.alloc(40);
@@ -382,6 +415,21 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         retryExpired: true }, scope)) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost) return unavailable;
+      throw error;
+    }
+  }
+
+  async function stageTextMutation({ store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, action, text,
+    signal, requireCurrent }) {
+    if (!textMutations || ![profileId, peerId, messageId].every(isId) || profileId === peerId ||
+        !isTime(expectedPairRevision) || !isTime(friendSinceMs) || !signal || typeof requireCurrent !== 'function' ||
+        typeof store?.delivery !== 'function' || typeof store?.transaction !== 'function') return unavailable;
+    try {
+      const mutation = readTextChange({ action, text, revision: 1 });
+      return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
+        reconcileMissing: false }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs, mutation }, scope)) ?? unavailable;
+    } catch (error) {
+      if (error instanceof DirectOutboxAuthorityLost || error?.code === 'DM_TEXT_MUTATION_INVALID') return unavailable;
       throw error;
     }
   }
@@ -553,19 +601,23 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       if (!route) return null;
       const { mailbox, requireCurrent: current, withCurrent, release } = route;
       const expected = encodeRouteBinding(address, route.routeBinding);
-      const expectedRecovery = encodeRouteBinding(address, route.routeBinding, true);
+      const expectedRecovery = encodeRouteBinding(address, route.routeBinding, 2);
+      const expectedMutation = encodeRouteBinding(address, route.routeBinding, 3);
+      const scope = textMutations && nativeInteractiveScope(route, true);
       const key = bindingKey(address);
       return Object.freeze({ mailbox, requireCurrent: current, withCurrent, release, routeRevision: route.routeBinding.sendRevision,
         async checkRouteBinding(tx) {
           const marker = await tx.getState(bindingNamespace, key);
           return Buffer.isBuffer(marker) && current() &&
-            (marker.equals(expected) || (marker.equals(expectedRecovery) && recoverySupported(route)));
+            (marker.equals(expected) || (marker.equals(expectedRecovery) && recoverySupported(route)) ||
+              (Boolean(scope) && marker.equals(expectedMutation) && textMutations.supportsPeer(scope.permission) === true));
         },
       });
     },
   });
   return Object.freeze({ stage, outbox, ...(withAlternateSendTarget && { stageAlternate }),
     ...(requireCompleteTextRoster && withTextRecipients && { retryExpiredText }),
+    ...(textMutations && { stageTextMutation }),
     ...(supportsFileRecovery && { stageFileRecovery }), ...(withPendingTextRoster && { processPendingText }) });
 }
 

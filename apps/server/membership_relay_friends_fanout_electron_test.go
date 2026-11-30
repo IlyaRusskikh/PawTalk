@@ -38,6 +38,11 @@ func TestRelayFriendsNotificationPolicyElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsTextMutationElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_TEXT_MUTATION", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
+}
+
 func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
 }
@@ -337,6 +342,7 @@ type relayFanoutNativeResult struct {
 	InteractiveReceipts         [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
 	ReadReceipt                 *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
 	TextRetryReceipts           []relayFanoutNativeReceipt   `json:"textRetryReceipts"`
+	TextMutationReceipts        [][]relayFanoutNativeReceipt `json:"textMutationReceipts"`
 	NotificationPolicyQualified bool                         `json:"notificationPolicyQualified"`
 }
 
@@ -374,6 +380,9 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	}
 	if os.Getenv("PAWTALK_QUALIFY_FRIENDS_TOAST") == "1" && !result.NotificationPolicyQualified {
 		t.Fatal("native Relay fanout did not qualify protected notification policy")
+	}
+	if os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" && len(result.TextMutationReceipts) != 2 {
+		t.Fatal("native Relay fanout did not qualify edit and deletion")
 	}
 }
 
@@ -509,7 +518,13 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 	if result.ReadReceipt != nil {
 		expectedPackets++
 	}
-	expectedPackets += 2 * len(result.TextRetryReceipts)
+	additionalAttempts := result.TextMutationReceipts
+	if len(result.TextRetryReceipts) != 0 {
+		additionalAttempts = append(additionalAttempts, result.TextRetryReceipts)
+	}
+	for _, receipts := range additionalAttempts {
+		expectedPackets += 2 * len(receipts)
+	}
 	if err != nil || len(packets) != expectedPackets {
 		t.Fatalf("expected %d ciphertexts, got %d, %v", expectedPackets, len(packets), err)
 	}
@@ -553,25 +568,24 @@ func verifyRelayFanoutNativeResult(t *testing.T, ctx context.Context, sender, re
 			expected[relayNativeHistoryPacket{control.EnvelopeID, sender.ProfileID, sender.DeviceID, control.Digest, 1}] = true
 		}
 	}
-	if len(result.TextRetryReceipts) != 0 {
-		if len(result.TextRetryReceipts) != 2 {
-			t.Fatal("expired text retry did not return two addressed receipts")
+	seenEnvelopes := map[string]bool{result.Receipts[0].EnvelopeID: true, result.Receipts[1].EnvelopeID: true}
+	for _, receipts := range additionalAttempts {
+		if len(receipts) != 2 {
+			t.Fatal("an additional text attempt did not return two addressed receipts")
 		}
 		clear(seen)
-		for _, receipt := range result.TextRetryReceipts {
+		for _, receipt := range receipts {
 			device := receipt.RecipientDeviceID
 			if (device != recipient.DeviceID && device != sibling.DeviceID) || seen[device] ||
 				!validHexID(receipt.EnvelopeID, 64) || receipt.EnvelopeID == result.MessageID ||
-				receipt.EnvelopeID == result.Receipts[0].EnvelopeID || receipt.EnvelopeID == result.Receipts[1].EnvelopeID ||
+				seenEnvelopes[receipt.EnvelopeID] ||
 				!brokerDigests[receipt.CiphertextDigest] || !brokerDigests[receipt.ReceiptDigest] {
-				t.Fatal("expired text retry returned a foreign, repeated or uncommitted packet")
+				t.Fatal("an additional text attempt returned a foreign, repeated or uncommitted packet")
 			}
 			seen[device] = true
+			seenEnvelopes[receipt.EnvelopeID] = true
 			expected[relayNativeHistoryPacket{receipt.EnvelopeID, recipient.ProfileID, device, receipt.CiphertextDigest, 1}] = true
 			expected[relayNativeHistoryPacket{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}] = true
-		}
-		if result.TextRetryReceipts[0].EnvelopeID == result.TextRetryReceipts[1].EnvelopeID {
-			t.Fatal("expired text retry reused a physical envelope across devices")
 		}
 	}
 	if len(expected) != expectedPackets || len(brokerDigests) != expectedPackets || result.Receipts[0].EnvelopeID == result.Receipts[1].EnvelopeID {
