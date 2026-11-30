@@ -136,8 +136,10 @@ MESSAGES = {
  'tui_relay_guide_windows':('В этом терминале доступны запись хоста и журнал восстановления. Проверьте локальные сведения или передайте код диагностики оператору.',
                           'This terminal can read the host record and recovery history. Check the local evidence or share the diagnostic code with the operator.'),
  'tui_relay_live':('Режим, приём и доставка Relay не подтверждены.','Relay mode, intake and delivery are unconfirmed.'),
- 'tui_relay_metrics':('Счётчики Relay на {time} · {values}','Relay counters at {time} · {values}'),
+ 'tui_relay_metrics':('Счётчики Relay на {time}','Relay counters at {time}'),
  'tui_relay_metrics_unavailable':('Текущие счётчики Relay недоступны','Current Relay counters are unavailable'),
+ 'tui_relay_at_limit':('Достигнут лимит','At limit'),
+ 'tui_relay_over_limit':('Превышен лимит','Over limit'),
  'tui_relay_metric_profiles':('допущенные профили','admitted profiles'),
  'tui_relay_metric_externalProfiles':('внешние профили','external profiles'),
  'tui_relay_metric_grantRecords':('записи допусков','grant records'),
@@ -744,11 +746,15 @@ def _tui_relay_metrics(observation, lang):
     observed_at = time.strftime('%H:%M:%S UTC', time.gmtime(observation['observedAtMs'] // 1000))
     values = []
     for name, metric in observation['metrics'].items():
-        value = str(metric['value'])
-        if metric.get('limit') is not None:
-            value += ' / ' + str(metric['limit'])
-        values.append(text('tui_relay_metric_' + name, lang) + ' ' + value)
-    return text('tui_relay_metrics', lang).format(time=observed_at, values=', '.join(values))
+        value, limit = metric['value'], metric.get('limit')
+        label = f"{text('tui_relay_metric_' + name, lang)} {value}"
+        if limit is not None:
+            label += f' / {limit}'
+            if name in ('profiles', 'externalProfiles', 'queueBytes', 'attachmentBytes') and value >= limit:
+                warning = text('tui_relay_over_limit' if value > limit else 'tui_relay_at_limit', lang)
+                label += f' · {warning}'
+        values.append(label)
+    return (text('tui_relay_metrics', lang).format(time=observed_at), *values)
 
 
 def tui_relay_supervisor_actions(snapshot):
@@ -889,7 +895,7 @@ def tui_relay_overview(execute, ui):
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
         details = (community, host, supervisor, live)
         if observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000:
-            details += (_tui_relay_metrics(observation, lang),)
+            details += _tui_relay_metrics(observation, lang)
         elif state == 'checkpoint' and (WINDOWS or service == 'active'):
             details += (text('tui_relay_metrics_unavailable', lang),)
         choice = ui.choose(text('tui_relay',lang),items,status=details,selected=selected)

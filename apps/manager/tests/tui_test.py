@@ -74,8 +74,11 @@ class TerminalMenuTests(unittest.TestCase):
 
         script = '''
 import json
+import time
 from pawtalk_manager.cli import fullscreen_tui
+relay_reads = 0
 def execute(*command):
+    global relay_reads
     if command == ('settings',):
         return 0, '{"values":{"PAWTALK_PUBLIC_IP":"203.0.113.10","PAWTALK_PORT":"18443"}}'
     if command == ('backup','list','--json'):
@@ -89,7 +92,15 @@ def execute(*command):
             'lastConfirmed':{'id':bytes(range(64,96)).hex(),'generation':bytes(range(96,128)).hex(),
                              'recordedAtMs':1700000000000}})
     if command == ('relay-authority','status'):
+        relay_reads += 1
+        if relay_reads == 1:
+            return 0, json.dumps({'hostState':'checkpoint','supervisorState':'active','startAllowed':True,
+                'mailboxReadiness':'unverified','runtimeObservation':{'observedAtMs':time.time_ns()//1000000,
+                    'metrics':{'profiles':{'value':2,'limit':2},'externalProfiles':{'value':1,'limit':0},
+                        'queueBytes':{'value':60,'limit':64},'attachmentBytes':{'value':0,'limit':128}}}})
         return 0, '{"hostState":"quarantined","supervisorState":"active","startAllowed":false,"mailboxReadiness":"unverified"}'
+    if command == ('relay-authority','archive-status'):
+        return 0, '{"captureRuntime":null,"retryOperation":null}'
     return 0, {'status':'{"installed":false}', 'doctor':'KEYBOARD_ACTION_RESULT',
                'logs':'MOUSE_ACTION_RESULT', 'tui-relay-overview':'{"hostState":"quarantined"}'}[command[0]]
 raise SystemExit(fullscreen_tui('en',execute))
@@ -154,9 +165,14 @@ raise SystemExit(fullscreen_tui('en',execute))
             os.write(master,b'\x1bOA'*3+b'\r')
             relay = wait_for(b'What to do')
             self.assertIn(b'Community: Server is not installed.',relay)
-            self.assertIn(b'Host record: Quarantine is in effect',relay)
             self.assertIn(b'Host service: active',relay)
             self.assertIn(b'Relay mode, intake and delivery are unconfirmed.',relay)
+            self.assertIn(b'admitted profiles 2 / 2',relay)
+            self.assertIn(b'external profiles 1 / 0',relay)
+            self.assertIn(b'At limit',relay)
+            self.assertIn(b'Over limit',relay)
+            os.write(master,b'\r')
+            wait_for(b'Quarantine is in effect')
             os.write(master,b'\x1bOB\r')
             wait_for(b'Technical diagnostics')
             os.write(master,b'\r')
@@ -249,6 +265,57 @@ raise SystemExit(fullscreen_tui('en',execute))
                              (0,'{"hostState":[]}'), (0,'{"hostState":"checkpoint","mode":"running"}')):
             with self.subTest(code=code,output=output):
                 self.assertEqual(cli.tui_relay_host_state(lambda *_: (code,output)),'unavailable')
+
+    def test_relay_capacity_warnings_require_fresh_measured_limits(self):
+        now = 1796000000000
+        for windows in (False, True):
+            for lang in ('ru', 'en'):
+                with self.subTest(windows=windows,lang=lang):
+                    metrics = {'profiles': {'value': 2, 'limit': 2}, 'externalProfiles': {'value': 1, 'limit': 0},
+                               'queueBytes': {'value': 64, 'limit': 63}, 'attachmentBytes': {'value': 12},
+                               'grantRecords': {'value': 4}}
+                    states = iter((('checkpoint', now-4999, metrics),
+                                   ('checkpoint', now, {**metrics, 'attachmentBytes': {'value': 12, 'limit': 12}}),
+                                   ('checkpoint', now-5000, metrics),
+                                   ('quarantined', now, metrics),
+                                   ('checkpoint', None, {})))
+                    rendered = []
+
+                    def execute(*command):
+                        if command in (('tui-relay-overview',),('relay-authority','status')):
+                            host, observed, values = next(states)
+                            data = {'hostState': host}
+                            if not windows:
+                                data.update(supervisorState='active',startAllowed=host == 'checkpoint',mailboxReadiness='unverified')
+                            if observed is not None:
+                                data['runtimeObservation'] = {'observedAtMs': observed, 'metrics': values}
+                            return 0,json.dumps(data)
+                        if command == ('status',):
+                            return 0,'{"installed":false}'
+                        return 1,''
+
+                    def choose(_heading,_items,*,status,selected):
+                        rendered.append(status)
+                        return 0 if len(rendered) < 5 else None
+
+                    ui = SimpleNamespace(lang=lang,choose=choose)
+                    with patch.object(cli,'WINDOWS',windows), patch.object(cli.sys,'platform','win32' if windows else 'linux'), \
+                         patch.object(cli.time,'time_ns',return_value=now*1000000):
+                        cli.tui_relay_overview(execute,ui)
+                    at_limit, over_limit = (cli.text('tui_relay_'+state,lang) for state in ('at_limit','over_limit'))
+                    def metric(name):
+                        return cli.text('tui_relay_metric_'+name,lang)
+
+                    self.assertIn(f'{metric("profiles")} 2 / 2 · {at_limit}',rendered[0])
+                    self.assertIn(f'{metric("externalProfiles")} 1 / 0 · {over_limit}',rendered[0])
+                    self.assertIn(f'{metric("queueBytes")} 64 / 63 · {over_limit}',rendered[0])
+                    self.assertIn(f'{metric("attachmentBytes")} 12',rendered[0])
+                    self.assertIn(f'{metric("grantRecords")} 4',rendered[0])
+                    self.assertIn(f'{metric("attachmentBytes")} 12 / 12 · {at_limit}',rendered[1])
+                    for status in rendered[2:]:
+                        self.assertNotIn(at_limit,'\n'.join(status))
+                        self.assertNotIn(over_limit,'\n'.join(status))
+                        self.assertIn(cli.text('tui_relay_live',lang),status)
 
     def test_windows_tui_reads_relay_and_recovery_without_service_control(self):
         output = io.StringIO()

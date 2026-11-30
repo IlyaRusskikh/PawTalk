@@ -10,5 +10,7 @@
 .relay-facts dt{color:var(--muted)}
 .relay-facts dd{margin:0;overflow-wrap:anywhere}
 .relay-facts code{font-size:12px}
+.relay-capacity-warning{display:inline-block;margin-inline-start:8px;color:#e5ca86;font-weight:600}
+.relay-capacity-warning[data-capacity-state="over-limit"]{color:#f3b9c8}
 
 .setup-sources{display:flex;flex-direction:column;gap:16px;margin:24px 0}.setup-sources>label{display:flex;flex-direction:row;align-items:center;gap:10px;cursor:pointer}.setup-sources input{width:16px;height:16px;flex:none}.setup-package{display:flex;flex-direction:column;gap:16px}.setup-package code{overflow-wrap:anywhere;font-size:12px}.first-setup .form-fields{display:flex;flex-direction:column;gap:20px}

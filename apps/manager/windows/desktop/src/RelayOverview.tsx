@@ -104,9 +104,18 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <dl className="relay-facts">
             <dt>{t('relayObservedAt')}</dt>
             <dd><time dateTime={new Date(observation.observedAtMs).toISOString()}>{new Intl.DateTimeFormat(language, {timeStyle: 'medium'}).format(observation.observedAtMs)}</time></dd>
-            {metrics.map(({name, value, limit}) => <Fragment key={name}>
-              <dt>{t(metricLabels[name])}</dt><dd>{value}{limit !== undefined && ` / ${limit}`}</dd>
-            </Fragment>)}
+            {metrics.map(({name, value, limit}) => {
+              const capacity = name !== 'grantRecords' && limit !== undefined && value >= limit
+                ? (value > limit ? 'over-limit' : 'at-limit') : null;
+              return <Fragment key={name}>
+                <dt>{t(metricLabels[name])}</dt>
+                <dd>{value}{limit !== undefined && ` / ${limit}`}
+                  {capacity && <span className="relay-capacity-warning" data-capacity-state={capacity}>
+                    {t(capacity === 'over-limit' ? 'relayOverLimit' : 'relayAtLimit')}
+                  </span>}
+                </dd>
+              </Fragment>;
+            })}
           </dl>
         </> : <p>{t('relayRuntimeCountersUnavailable')}</p>)}
       </section>

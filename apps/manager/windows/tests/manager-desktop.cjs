@@ -35,6 +35,8 @@ app.whenReady().then(async()=>{
    const geometry=await run(`(()=>{const group=document.querySelector('.form-fields');const fields=Array.from(group.children);return {gap:fields[1].getBoundingClientRect().top-fields[0].getBoundingClientRect().bottom,inside:fields[1].closest('.form-fields')===group};})()`);
    assert.ok(geometry.inside&&Math.abs(geometry.gap-20)<1,'network inputs share the 20px field container');
    const relayText=key=>`document.querySelector('.relay-overview')?.textContent.includes(${JSON.stringify(t(key))})`;
+   const capacityWarnings=()=>run(`Array.from(document.querySelectorAll('.relay-capacity-warning'),el=>
+     [el.closest('dd').previousElementSibling.textContent,el.dataset.capacityState,el.textContent.trim()])`);
    const currentId='a'.repeat(64),historicId='b'.repeat(64);
    const current={id:currentId,generation:'c'.repeat(64)};
    const lastConfirmed={id:historicId,generation:'d'.repeat(64),recordedAtMs:1794448800000};
@@ -58,16 +60,25 @@ app.whenReady().then(async()=>{
    await run(`window.managerFixture.relay(${JSON.stringify({hostState:'checkpoint',recovery:{available:true,current,lastConfirmed:{...current,recordedAtMs:lastConfirmed.recordedAtMs}}})})`);
    await click(t('refresh'));await until(relayText('relayCurrentOutcomeRecorded'),'outcome matches the exact current operation');
    assert.ok(await run(relayText('relayRuntimeCountersUnavailable')),'an older Server leaves counters unavailable');
-   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now()-4000,metrics:{profiles:{value:2},queueBytes:{value:83,limit:65536}}}})`);
+   assert.deepEqual(await capacityWarnings(),[],'an older Server has no measured capacity warning');
+   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2,limit:2},externalProfiles:{value:1,limit:0},queueBytes:{value:83,limit:65536}}}})`);
    await click(t('refresh'));await until(relayText('relayObservedAt'),'live aggregate timestamp');
    assert.ok(await run(relayText('relayMetricProfiles')));
    assert.ok(await run(relayText('relayMetricQueueBytes')));
    assert.equal(await run(relayText('relayMetricAttachmentBytes')),false,'an unmeasured counter is omitted');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'sample does not imply delivery readiness');
+   assert.deepEqual(await capacityWarnings(),[[t('relayMetricProfiles'),'at-limit',t('relayAtLimit')],
+     [t('relayMetricExternalProfiles'),'over-limit',t('relayOverLimit')]],'exact measured capacity, including zero, is shown per metric');
+   await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},runtimeObservation:{observedAtMs:Date.now()-4000,metrics:{profiles:{value:2},queueBytes:{value:65536,limit:65535},attachmentBytes:{value:12,limit:12}}}})`);
+   await click(t('refresh'));await until(relayText('relayMetricAttachmentBytes'),'new measured attachment capacity');
+   assert.deepEqual(await capacityWarnings(),[[t('relayMetricQueueBytes'),'over-limit',t('relayOverLimit')],
+     [t('relayMetricAttachmentBytes'),'at-limit',t('relayAtLimit')]],'unbounded profiles do not warn and attachment usage has a measured limit');
    await until(relayText('relayRuntimeCountersUnavailable'),'old sample expires without a new read');
-   await run(`window.managerFixture.relay({...${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2}}}})`);
+   assert.deepEqual(await capacityWarnings(),[],'stale data has no capacity warning');
+   await run(`window.managerFixture.relay({...${JSON.stringify({hostState:'quarantined',recovery:{available:true,current,lastConfirmed}})},runtimeObservation:{observedAtMs:Date.now(),metrics:{profiles:{value:2,limit:1}}}})`);
    await click(t('refresh'));await until(relayText('relayCurrentOutcomeUnconfirmed'),'historical outcome retained separately');
    assert.equal(await run(relayText('relayObservedAt')),false,'quarantine omits even a fresh sample');
+   assert.deepEqual(await capacityWarnings(),[],'quarantine omits even a fresh warning');
    await run('window.managerFixture.failNext("disconnected")');await click(t('refresh'));
    await until(relayText('relayRecordUnavailable'),'Relay transport failure');
    assert.ok(await run(relayText('relayStaleRecord')),'transport failure retains historical outcome');
@@ -80,7 +91,7 @@ app.whenReady().then(async()=>{
    await click(t('refresh'));await until(relayText('relayCheckpointRecorded'),'successful host refresh');
    assert.ok(await run(relayText('relayNoHistory')),'verified empty history replaces stale evidence');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'checkpoint does not prove delivery');
-   assert.deepEqual(await run(`window.managerFixture.calls().slice(${beforeRelay})`),Array.from({length:7},()=>({action:'relay-overview',payload:{}})),'Relay overview only reads its own payload-free endpoint');
+   assert.deepEqual(await run(`window.managerFixture.calls().slice(${beforeRelay})`),Array.from({length:8},()=>({action:'relay-overview',payload:{}})),'Relay overview only reads its own payload-free endpoint');
    await click(t('relayOpenDiagnostics'));await until(`document.querySelector('h1').textContent===${JSON.stringify(t('diagnostics'))}`,'open diagnostics from Relay');
    await click(t('network'));assert.equal(await run(`document.querySelector('input[type=number]').value`),'18445','Relay refresh preserves unsaved settings');
    await setInput('input[type=number]','18443');
