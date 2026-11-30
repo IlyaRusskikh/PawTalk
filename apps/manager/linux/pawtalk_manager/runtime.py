@@ -289,15 +289,16 @@ class RelayRuntimeProcess:
         if poller.poll(0):
             raise ValueError('Relay Server process exited')
 
-    def stop_checkpoint_writer(self, deadline):
+    def stop_checkpoint_writer(self, deadline, *, signal_deadline, require_paused):
         """Stop and observe the exact pinned Server without resolving a PID again."""
         verify = self._checkpoint_stop_verifier
         if verify is None:
             raise ValueError('Relay Server launch is not qualified for terminal checkpoint')
         descriptor = self.fileno()
-        verify(stopped=False, deadline=deadline)
+        verify(stopped=False, deadline=signal_deadline)
+        require_paused()
         self.require_live()
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= signal_deadline:
             raise ValueError('Relay Server stop deadline expired')
         try:
             signal.pidfd_send_signal(descriptor, signal.SIGTERM)

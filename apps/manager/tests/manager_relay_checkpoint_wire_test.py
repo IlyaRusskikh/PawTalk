@@ -434,26 +434,37 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         expected = self.request.wire()
         with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained') as (listener, process, child), patch(
                 'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID']):
-            deadline = time.monotonic()+5
+            deadline = time.monotonic()+15
+            states = []
+
+            def require_paused(request):
+                self.assertEqual(request.wire(), expected)
+                if fail_stop and states:
+                    raise ValueError('fixture pause lost during Docker preflight')
+
+            def verify(*, stopped, deadline):
+                self.assertLess(time.monotonic(), deadline)
+                states.append((stopped, deadline))
+
+            process._checkpoint_stop_verifier = verify
             options = dict(binding=expected['Binding'], head=expected['Head'], state_binding=expected['StateBinding'],
                            secret=self.scope.secret, attachment_limit=2, byte_limit=2**24, broker_limit=1024,
                            deadline=deadline, staging_fd=staging_fd, retire_writer=True,
-                           require_paused=lambda request: self.assertEqual(request.wire(), expected))
+                           require_paused=require_paused)
             if fail_stop:
-                with (patch.object(process, 'stop_checkpoint_writer', side_effect=OSError('fixture failed to stop writer')),
+                with (patch.object(signal, 'pidfd_send_signal') as send_signal,
                       self.assertRaises(RelayCheckpointExportRetirementUnknown) as raised):
                     export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
+                send_signal.assert_not_called()
+                self.assertIn('pause lost during Docker preflight', str(raised.exception.__cause__))
                 self.assertEqual(child.stdout.read(2), b'RE')  # Closed channel, never an authenticated release.
                 return raised.exception.archive_path, deadline
-            states = []
-            def verify(*, stopped, deadline):
-                self.assertLess(time.monotonic(), deadline)
-                states.append(stopped)
-            process._checkpoint_stop_verifier = verify
             path = export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
             self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
             self.assertEqual(child.stdout.read(), b'R')
-            self.assertEqual(states, [False, True])
+            self.assertEqual([stopped for stopped, _ in states], [False, True])
+            self.assertLess(states[0][1], deadline)
+            self.assertEqual(states[1][1], deadline)
             return path, deadline
 
     def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
@@ -509,7 +520,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 self.assertEqual(_read_record(database).phase, 'final')
 
 
-def interop(address, raw_expected, root, *, retained=False):
+def interop(address, raw_expected, root, *, retained=False, terminal_pid=None):
     """Run the private publisher against the Go test's isolated staged server."""
     expected = json.loads(raw_expected)
     binding, head = expected['Binding'], expected['Head']
@@ -609,7 +620,17 @@ def interop(address, raw_expected, root, *, retained=False):
             with _checkpoint_transaction(manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
                 if record.phase != 'final' or record != _read_record(database):
                     raise ValueError('interop did not persist the exact final checkpoint')
-            if retained:
+            if terminal_pid is not None:
+                descriptor = os.pidfd_open(terminal_pid)
+                try:
+                    if select.select([channel], [], [], 0)[0]:
+                        raise ValueError('terminal interop stream ended before the signal')
+                    signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                finally:
+                    os.close(descriptor)
+                if channel.recv(1) != b'':
+                    raise ValueError('terminal interop unexpectedly released the writer')
+            elif retained:
                 publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
                                  deadline=time.monotonic()+5)
             sys.stdout.buffer.write(supervisor.receipt)
@@ -618,5 +639,7 @@ def interop(address, raw_expected, root, *, retained=False):
 if __name__ == '__main__':
     if len(sys.argv) == 5 and sys.argv[1] in ('--interop', '--interop-retained'):
         interop(*sys.argv[2:], retained=sys.argv[1] == '--interop-retained')
+    elif len(sys.argv) == 6 and sys.argv[1] == '--interop-terminal':
+        interop(*sys.argv[2:5], retained=True, terminal_pid=int(sys.argv[5]))
     else:
         unittest.main()

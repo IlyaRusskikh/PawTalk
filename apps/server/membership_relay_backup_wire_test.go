@@ -15,6 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -204,19 +206,41 @@ func TestRelayCheckpointWireRejectsOversizedFrameAndLostOuterPause(t *testing.T)
 }
 
 func TestRelayCheckpointWireManagerPythonInterop(t *testing.T) {
-	testRelayCheckpointWireManagerPythonInterop(t, false, false)
+	testRelayCheckpointWireManagerPythonInterop(t, false, false, false)
 }
 
 func TestRelayCheckpointWireManagerPythonRetainedInterop(t *testing.T) {
-	testRelayCheckpointWireManagerPythonInterop(t, true, true)
+	testRelayCheckpointWireManagerPythonInterop(t, true, true, false)
 }
 
 func TestRelayCheckpointWireManagerPythonRejectsMixedModes(t *testing.T) {
-	t.Run("legacy Server", func(t *testing.T) { testRelayCheckpointWireManagerPythonInterop(t, false, true) })
-	t.Run("legacy Manager", func(t *testing.T) { testRelayCheckpointWireManagerPythonInterop(t, true, false) })
+	t.Run("legacy Server", func(t *testing.T) { testRelayCheckpointWireManagerPythonInterop(t, false, true, false) })
+	t.Run("legacy Manager", func(t *testing.T) { testRelayCheckpointWireManagerPythonInterop(t, true, false, false) })
 }
 
-func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, managerRetained bool) {
+func TestRelayCheckpointWireManagerPythonTerminalInterop(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Getenv("PAWTALK_CHECKPOINT_TEST_PYTHON") == "" {
+		t.Skip("Linux pidfd and Python 3.13 are required")
+	}
+	const childFlag = "PAWTALK_CHECKPOINT_TERMINAL_CHILD"
+	if os.Getenv(childFlag) == "1" {
+		testRelayCheckpointWireManagerPythonInterop(t, true, true, true)
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, executable, "-test.run=^TestRelayCheckpointWireManagerPythonTerminalInterop$", "-test.v")
+	child.Env = append(os.Environ(), childFlag+"=1", "PAWTALK_MANAGED_STDIN=false")
+	if output, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("terminal checkpoint subprocess: %v\n%s", err, output)
+	}
+}
+
+func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, managerRetained, terminal bool) {
 	t.Helper()
 	python := os.Getenv("PAWTALK_CHECKPOINT_TEST_PYTHON")
 	if python == "" {
@@ -246,6 +270,12 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
+	wireCtx := ctx
+	if terminal {
+		shutdown, stop := standaloneShutdownContext()
+		defer stop()
+		wireCtx = shutdown
+	}
 	address := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
 	listener, err := net.ListenTCP("tcp4", address)
 	if err != nil {
@@ -270,7 +300,12 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 	if retained {
 		mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
 	}
-	command := exec.CommandContext(ctx, python, managerTest, mode, listener.Addr().String(), string(body), staging.Name())
+	args := []string{managerTest, mode, listener.Addr().String(), string(body), staging.Name()}
+	if terminal {
+		args[1] = "--interop-terminal"
+		args = append(args, strconv.Itoa(os.Getpid()))
+	}
+	command := exec.CommandContext(ctx, python, args...)
 	var output, diagnostic bytes.Buffer
 	command.Stdout, command.Stderr = &output, &diagnostic
 	if err := command.Start(); err != nil {
@@ -286,9 +321,20 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 		stateBinding: expected.StateBinding, maxBrokerBytes: 1024, maxAttachments: 2, requirePaused: func(relayHostBinding) error { return nil },
 		retainUntilRelease: retained,
 	}
-	err = serveRelayCheckpointCapture(ctx, connection, mailbox, staging, policy)
+	err = serveRelayCheckpointCapture(wireCtx, connection, mailbox, staging, policy)
+	shutdownErr := wireCtx.Err()
 	_ = connection.Close()
 	waitErr := command.Wait()
+	if terminal {
+		if waitErr != nil || err == nil || shutdownErr != context.Canceled || !fixture.gate.runtime.closed ||
+			len(broker.trace) == 0 || broker.trace[len(broker.trace)-1] != "retire" {
+			t.Fatalf("terminal exchange did not retire the writer: Server %v, Manager %v, broker %v, %s", err, waitErr, broker.trace, diagnostic.String())
+		}
+		if _, err := staging.Stat("checkpoint-" + expected.OperationID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("terminal exchange left its disposable Server stage: %v", err)
+		}
+		return
+	}
 	if retained != managerRetained {
 		if err == nil || waitErr == nil || !strings.Contains(diagnostic.String(), "checkpoint wire challenge") || len(broker.trace) != 0 {
 			t.Fatalf("mismatched mode did not stop before capture: Server %v, Manager %v, %s", err, waitErr, diagnostic.String())

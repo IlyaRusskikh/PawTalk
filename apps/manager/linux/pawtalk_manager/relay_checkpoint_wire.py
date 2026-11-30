@@ -310,7 +310,12 @@ class _RelayProcessCheckpointCapture:
             raise ValueError('Relay checkpoint retirement is outside its capture scope')
         self.require_current(request)
         try:
-            self._process.stop_checkpoint_writer(min(deadline, self._deadline, self._retained_receipt._deadline))
+            # Signaling must begin while the authenticated pause is current.
+            # With no release frame possible, use the operator's remaining
+            # deadline to observe graceful exit and verify Docker state.
+            signal_deadline = min(deadline, self._deadline, self._retained_receipt._deadline)
+            self._process.stop_checkpoint_writer(deadline, signal_deadline=signal_deadline,
+                                                 require_paused=lambda: self.require_current(request))
             self._retired = True
         finally:
             self._active = False

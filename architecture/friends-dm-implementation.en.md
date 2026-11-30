@@ -446,6 +446,8 @@ The private terminal export keeps the authenticated checkpoint channel fenced, s
 
 For a host-issued Community restore on a Relay installation, Manager verifies the new volume's restore token and checks named-volume attachments, including stopped containers, before extraction and again before selecting the volume. The checks run on the local daemon while Manager holds the operation lock. A busy, replaced or unverifiable volume aborts restore before selection. This covers the fresh destination under Manager control. The original Relay and broker require separate retirement evidence.
 
+Manager must send the terminal signal before the authenticated pause expires. It then uses the remaining operation deadline to observe graceful exit and verify Docker state. A Go/Python integration fixture confirms that SIGTERM cancels the Go checkpoint exchange with the final record already saved in Manager. The Go writer and test broker retire without a release acknowledgement. The installed shutdown sequence and production broker need separate verification.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
