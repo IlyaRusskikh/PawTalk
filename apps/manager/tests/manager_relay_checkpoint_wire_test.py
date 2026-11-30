@@ -12,6 +12,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -23,6 +24,7 @@ import manager_relay_checkpoint_receiver_test as fixture
 from manager_relay_checkpoint_storage_test import stage_checkpoint
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
+from pawtalk_manager.relay_checkpoint_archive import RelayCheckpointExportResumeUnknown, export_relay_process_checkpoint
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
     relay_compose_checkpoint_listener,
@@ -237,7 +239,7 @@ with socket.socket(socket.AF_UNIX) as peer:
             peer.shutdown(socket.SHUT_WR)
             sys.stdout.buffer.write(b'E')
             sys.stdout.buffer.flush()
-        if mode == 'retained':
+        if mode in ('retained', 'retained-no-ack'):
             header = request.read(4)
             if not header:
                 sys.stdout.buffer.write(b'E')
@@ -246,8 +248,11 @@ with socket.socket(socket.AF_UNIX) as peer:
             release = json.loads(request.read(struct.unpack('>I', header)[0]))
             fields = (nonce, incoming['mac'], reply[:32].hex(), str(release['revision']))
             assert release['revision'] == 2 and release['mac'] == mac('release', *fields).hex()
-            ack = json.dumps({'revision': 2, 'mac': mac('released', *fields).hex()}, separators=(',', ':')).encode('ascii')
-            peer.sendall(struct.pack('>I', len(ack)) + ack)
+            if mode == 'retained':
+                ack = json.dumps({'revision': 2, 'mac': mac('released', *fields).hex()}, separators=(',', ':')).encode('ascii')
+                peer.sendall(struct.pack('>I', len(ack)) + ack)
+            else:
+                peer.shutdown(socket.SHUT_WR)
             sys.stdout.buffer.write(b'A')
             sys.stdout.buffer.flush()
         sys.stdin.buffer.read(1)
@@ -382,6 +387,39 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             self.assertEqual(child.stdout.read(2), b'RE')
             with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
                 self.assertEqual(_read_record(database).phase, 'final')
+
+    def test_pinned_process_exports_verified_archive_before_confirmed_resume(self):
+        expected = self.request.wire()
+        with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID']):
+            deadline = time.monotonic()+4
+            path = export_relay_process_checkpoint(
+                self.scope.manager, listener, process, binding=expected['Binding'], head=expected['Head'],
+                state_binding=expected['StateBinding'], secret=self.scope.secret, attachment_limit=2,
+                byte_limit=2**24, broker_limit=1024, deadline=deadline, staging_fd=staging_fd,
+                require_paused=lambda request: self.assertEqual(request.wire(), expected))
+            self.assertEqual(child.stdout.read(2), b'RA')
+            with tarfile.open(path) as archive:
+                self.assertEqual(archive.extractfile('data/broker.snapshot').read(), self.scope.files[self.scope.broker])
+            with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'writable')
+
+    def test_pinned_process_reports_archive_path_if_resume_ack_is_lost(self):
+        expected = self.request.wire()
+        with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained-no-ack') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID']):
+            deadline = time.monotonic()+4
+            with self.assertRaises(RelayCheckpointExportResumeUnknown) as fault:
+                export_relay_process_checkpoint(
+                    self.scope.manager, listener, process, binding=expected['Binding'], head=expected['Head'],
+                    state_binding=expected['StateBinding'], secret=self.scope.secret, attachment_limit=2,
+                    byte_limit=2**24, broker_limit=1024, deadline=deadline, staging_fd=staging_fd,
+                    require_paused=lambda request: self.assertEqual(request.wire(), expected))
+            self.assertEqual(child.stdout.read(2), b'RA')
+            with tarfile.open(fault.exception.archive_path) as archive:
+                self.assertEqual(archive.extractfile('data/broker.snapshot').read(), self.scope.files[self.scope.broker])
+            with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+                self.assertEqual(_read_record(database).phase, 'writable')
 
     def test_retained_process_exit_after_publication_blocks_resume(self):
         with self.peer('retained') as (listener, process, child), patch(
