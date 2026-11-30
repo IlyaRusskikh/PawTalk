@@ -711,6 +711,8 @@ func main() {
 		err = startWindowsRelayRecoveredCommunity(args[1])
 	} else if len(args) == 3 && args[0] == "select-recovered-community" {
 		err = selectWindowsRelayRecoveredCommunity(context.Background(), args[1], args[2])
+	} else if len(args) == 3 && args[0] == "publish-retired-relay-room" {
+		err = publishWindowsRetiredRelayRoom(context.Background(), args[1], args[2])
 	} else if len(args) == 4 && args[0] == "recover-relay-room" && args[3] == "--yes" {
 		err = requestWindowsRelayRecovery(args[1], args[2])
 		if err == nil {

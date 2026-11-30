@@ -76,6 +76,10 @@ def _manifest_limit(attachment_limit):
     return 4096 + 256 * attachment_limit
 
 
+def _relay_archive_size_limit(attachment_limit, byte_limit):
+    return byte_limit + _METADATA_LIMIT + _manifest_limit(attachment_limit) + (attachment_limit + 4) * 1024 + 2 * tarfile.RECORDSIZE
+
+
 def _read_manifest(source, mount, checkpoint, attachment_limit, byte_limit):
     limit = _manifest_limit(attachment_limit)
     with _open_retained_file(source, 'manifest.json', mount) as stream:
@@ -452,8 +456,8 @@ def _parse_relay_checkpoint_archive_stream(stream, staged, *, deadline, attachme
     _remaining_relay_host_window(deadline, 'archive verification')
     fd = stream.fileno()
     original = os.fstat(fd)
-    overhead = _METADATA_LIMIT + _manifest_limit(attachment_limit) + (attachment_limit + 4) * 1024 + 2 * tarfile.RECORDSIZE
-    if (not stat.S_ISREG(original.st_mode) or original.st_nlink != 1 or not 0 < original.st_size <= byte_limit + overhead
+    if (not stat.S_ISREG(original.st_mode) or original.st_nlink != 1
+            or not 0 < original.st_size <= _relay_archive_size_limit(attachment_limit, byte_limit)
             or getattr(original, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or stream.tell() != 0):
         raise ValueError('Unqualified or oversized Relay checkpoint archive')
     destination = os.fstat(staged.fileno())

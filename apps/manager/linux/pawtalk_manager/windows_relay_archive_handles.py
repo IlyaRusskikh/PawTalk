@@ -50,7 +50,7 @@ def _kernel():
     return api
 
 
-def _protected_manager_acl(api, handle):
+def _protected_manager_acl(api, handle, *, data_owner=False):
     from ctypes import POINTER, Structure, WinDLL, addressof, byref, cast, sizeof
     from ctypes import wintypes as w
 
@@ -89,8 +89,8 @@ def _protected_manager_acl(api, handle):
                 or acl_size.ace_count != 3):
             return False
         full = (0x1F01FF, 0x10000000)  # FILE_ALL_ACCESS or GENERIC_ALL
-        read_execute = (0x1200A9, 0xA0000000)
-        expected = {system: full, administrators: full, local_service: read_execute}
+        local_access = (0x1301BF,) if data_owner else (0x1200A9, 0xA0000000)
+        expected = {system: full, administrators: full, local_service: local_access}
         for index in range(acl_size.ace_count):
             pointer = w.LPVOID()
             if not advapi.GetAce(dacl, index, byref(pointer)) or not pointer:
@@ -108,7 +108,7 @@ def _protected_manager_acl(api, handle):
             api.LocalFree(descriptor)
 
 
-def _open_pinned(api, path, *, directory, require_acl):
+def _open_pinned(api, path, *, directory, require_acl, data_owner=False):
     from ctypes import WinError, create_unicode_buffer, get_last_error
     from ctypes import wintypes as w
     from .native import _windows_file_information
@@ -131,7 +131,8 @@ def _open_pinned(api, path, *, directory, require_acl):
                 or not (info.indexHigh or info.indexLow) or (not directory and info.links != 1)
                 or not 0 < length < len(reached) or ntpath.normcase(reached.value) != ntpath.normcase(extended)
                 or not api.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, filesystem, len(filesystem))
-                or filesystem.value != 'NTFS' or (require_acl and not _protected_manager_acl(api, handle))):
+                or filesystem.value != 'NTFS' or (require_acl and not _protected_manager_acl(api, handle))
+                or (data_owner and not _protected_manager_acl(api, handle, data_owner=True))):
             raise ValueError('Unqualified Windows Relay evidence path')
         return handle
     except BaseException:
@@ -144,8 +145,6 @@ def open_windows_relay_evidence(control, relative_parts):
     """Keep the exact protected NTFS file and all of its ancestors pinned."""
     if sys.platform != 'win32':
         raise PermissionError('Windows Relay evidence requires Windows')
-    import msvcrt
-
     control, path = _evidence_path(control, relative_parts)
     api = _kernel()
     if api.GetDriveTypeW(control.anchor) != 3:  # DRIVE_FIXED
@@ -155,16 +154,24 @@ def open_windows_relay_evidence(control, relative_parts):
             protected = directory == control or control in directory.parents
             handle = _open_pinned(api, directory, directory=True, require_acl=protected)
             directories.callback(api.CloseHandle, handle)
-        handle = _open_pinned(api, path, directory=False, require_acl=True)
-        try:
-            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-        except BaseException:
-            api.CloseHandle(handle)
-            raise
-        try:
-            stream = os.fdopen(descriptor, 'rb')
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with stream:
+        with _read_windows_pinned_file(api, path, require_acl=True) as stream:
             yield stream
+
+
+@contextmanager
+def _read_windows_pinned_file(api, path, *, require_acl, data_owner=False):
+    import msvcrt
+
+    handle = _open_pinned(api, path, directory=False, require_acl=require_acl, data_owner=data_owner)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        api.CloseHandle(handle)
+        raise
+    try:
+        stream = os.fdopen(descriptor, 'rb')
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        yield stream

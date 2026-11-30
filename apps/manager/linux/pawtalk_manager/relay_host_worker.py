@@ -27,6 +27,7 @@ _PLAN_SCHEMA = 'pawtalk-windows-relay-plan-v1'
 _PLAN_LIMIT = 4096
 _CALL_LIMIT_MS = 5000
 _WORKER_FRAME_LIMIT = _RELAY_HOST_SOCKET_LIMIT + 8
+_WINDOWS_RECOVERY_LIMITS = dict(attachment_limit=4096, byte_limit=64 * 1024**3, room_byte_limit=64 * 1024**3)
 
 
 def _read_frame(stream):
@@ -183,7 +184,8 @@ def _inspect_plan(incoming, outgoing):
 def main(args):
     inspect_plan = args == ['--inspect-plan']
     select_room = len(args) == 4 and args[0] == '--select-recovered-room'
-    if sys.platform != 'win32' or (not inspect_plan and not select_room and len(args) != 3):
+    publish_room = len(args) == 4 and args[0] == '--publish-retired-room'
+    if sys.platform != 'win32' or (not inspect_plan and not select_room and not publish_room and len(args) != 3):
         return 1
     try:
         kernel = _windows_kernel()
@@ -194,6 +196,10 @@ def main(args):
             return 0
         if select_room:
             _select_recovered_room(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
+            return 0
+        if publish_room:
+            _publish_retired_room(*args[1:])
+            sys.stdout.buffer.write(b'pawtalk-windows-recovery-pair-v1\n')
             return 0
         root = Path(args[0])
         if not root.is_absolute():
@@ -216,6 +222,19 @@ def _qualify_windows_relay_files(controller, state):
     keys = _read_relay_record(controller.etc/'trust.json', 64 * 1024, 'installed Windows release trust')
     verify_snapshot({'state': state}, keys)
     return controller.runtime.relay_launch_files(state)
+
+
+def _publish_retired_room(root_arg, operation, fence):
+    from pawtalk_manager.native import _inherited_recovery_fence
+    from pawtalk_manager.windows_relay_pair_export import publish_windows_relay_recovery_pair
+
+    root = Path(root_arg)
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError('Invalid Windows Relay installation root')
+    controller = Controller(root)
+    publish_windows_relay_recovery_pair(controller, operation,
+        stopped_window=lambda: _inherited_recovery_fence(controller.directory, fence),
+        deadline=time.monotonic() + 300, **_WINDOWS_RECOVERY_LIMITS)
 
 
 def _select_recovered_room(root_arg, operation, fence, incoming, outgoing):
@@ -279,7 +298,7 @@ def _select_recovered_room(root_arg, operation, fence, incoming, outgoing):
             if created:
                 stage.unlink()
 
-    limits = dict(deadline=time.monotonic() + 300, attachment_limit=4096, byte_limit=64 * 1024**3, room_byte_limit=64 * 1024**3)
+    limits = dict(deadline=time.monotonic() + 300, **_WINDOWS_RECOVERY_LIMITS)
     with _inherited_recovery_fence(controller.directory, fence):
         candidate = _read_relay_record(_candidate_path(controller, operation), 4096, 'Windows Relay candidate record')
         if candidate is None or candidate.get('phase') == 'importing':

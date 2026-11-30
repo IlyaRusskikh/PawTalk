@@ -21,6 +21,31 @@ var errWindowsRelayRecoverySelection = errors.New("Windows Relay recovery select
 // Internal host operation. Only LocalSystem can read the enrolled fence and
 // keep it across the stopped service check, detached proof and pointer commit.
 func selectWindowsRelayRecoveredCommunity(ctx context.Context, root, operation string) error {
+	return withWindowsRelayRecoveryWorker(ctx, root, operation, "--select-recovered-room", func(ctx context.Context, root string, command *exec.Cmd) error {
+		request, err := newWindowsRelayInstalledPlanRequest(root)
+		if err != nil {
+			return err
+		}
+		return exchangeWindowsRelayRecoverySelection(command, request, func(offer windowsRelaySelectionOffer, manifest []byte) error {
+			return verifyWindowsRelaySelectionOffer(ctx, request, offer, manifest)
+		})
+	})
+}
+
+func publishWindowsRetiredRelayRoom(ctx context.Context, root, operation string) error {
+	return withWindowsRelayRecoveryWorker(ctx, root, operation, "--publish-retired-room", func(_ context.Context, _ string, command *exec.Cmd) error {
+		var output windowsRelayPlanOutput
+		command.Stdout = &output
+		command.WaitDelay = time.Second
+		if err := command.Run(); err != nil || output.data.String() != "pawtalk-windows-recovery-pair-v1\n" {
+			return errors.Join(errWindowsRelayRecoverySelection, err)
+		}
+		return nil
+	})
+}
+
+func withWindowsRelayRecoveryWorker(ctx context.Context, root, operation, action string,
+	run func(context.Context, string, *exec.Cmd) error) error {
 	root, local := windowsRelayLocalLaunchPath(root)
 	if !local || !windowsRelayLaunchHex(operation, 32) || !windowsRelayExistingParkRoot(root) {
 		return errWindowsRelayRecoverySelection
@@ -32,22 +57,16 @@ func selectWindowsRelayRecoveredCommunity(ctx context.Context, root, operation s
 	ctx, cancel := context.WithTimeout(ctx, 310*time.Second)
 	defer cancel()
 	return withStoppedWindowsRelayRecovery(ctx, root, system, func(fence windows.Handle) error {
-		request, err := newWindowsRelayInstalledPlanRequest(root)
-		if err != nil {
-			return err
-		}
 		return withShippedWindowsRelayWorker(base(), func(script string, env []string) error {
 			inherited, err := duplicateWindowsRelayRecoveryFence(fence)
 			if err != nil {
 				return err
 			}
 			defer windows.CloseHandle(inherited)
-			command := python(ctx, script, "--select-recovered-room", root, operation, strconv.FormatUint(uint64(inherited), 10))
+			command := python(ctx, script, action, root, operation, strconv.FormatUint(uint64(inherited), 10))
 			command.Dir, command.Env = base(), env
 			command.SysProcAttr.AdditionalInheritedHandles = []syscall.Handle{syscall.Handle(inherited)}
-			return exchangeWindowsRelayRecoverySelection(command, request, func(offer windowsRelaySelectionOffer, manifest []byte) error {
-				return verifyWindowsRelaySelectionOffer(ctx, request, offer, manifest)
-			})
+			return run(ctx, root, command)
 		})
 	})
 }

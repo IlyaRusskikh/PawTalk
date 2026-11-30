@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import sys
 import tarfile
 import time
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import manager_windows_relay_candidate_test as volume_fixture
 from pawtalk_manager import controller as host_manager, release, relay_host_worker, windows_relay_archive_handles, windows_relay_recovery
+from pawtalk_manager import windows_relay_pair_export
 from pawtalk_manager.config import save, write_config
 from pawtalk_manager.relay_checkpoint import RelayCheckpointComponent
 from pawtalk_manager.relay_checkpoint_archive import _archive_component_name, _archive_entry, _archive_metadata, _encode_recovery_pair
@@ -59,6 +61,7 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
         payload = {(name, 'broker.snapshot'): b'disposable ciphertext', (name, self.operation, 'membership.sqlite'): b'archive snapshot'}
         components = [RelayCheckpointComponent(path, len(data), hashlib.sha256(data).hexdigest()) for path, data in payload.items()]
         manifest = _manifest_bytes(components)
+        self.retained = {**payload, (name, 'manifest.json'): manifest}
         final = _CheckpointRecord(1, 'final', request, '0' * 64, hashlib.sha256(manifest).hexdigest())
         self.relay_tar = exports / ('relay-checkpoint-' + self.operation + '.tar')
         with tarfile.open(self.relay_tar, 'w', format=tarfile.USTAR_FORMAT) as archive:
@@ -81,6 +84,68 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
 
     def prepare(self):
         return windows_relay_recovery.import_windows_relay_recovery_candidate(self.manager, self.operation, **self.options)
+
+    def initialize_export(self):
+        self.manifest.unlink()
+        self.room_tar.unlink()
+        self.pair.rmdir()
+        for components, content in self.retained.items():
+            path = self.control.joinpath('relay-checkpoints', *components)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        self.payload = self.files.current / ('relay-payload-' + self.scope[1] + '-' + self.scope[2])
+        self.payload.mkdir()
+        self.files.current.with_suffix('.owner').write_bytes(self.state['project'].encode('ascii'))
+        (self.files.current/'membership-v2.sqlite').write_bytes(b'community database')
+        self.enterContext(patch.object(windows_relay_pair_export, 'secure'))
+
+    def publish_pair(self):
+        from _winapi import CreateFile
+        fence_path = self.control / 'relay-windows-launch.lock'
+        fence_path.touch(exist_ok=True)
+        fence = CreateFile(str(fence_path), 0x80000000, 0, 0, 3, 0, 0)
+        os.set_handle_inheritable(fence, True)
+        with patch.object(relay_host_worker, 'Controller', return_value=self.manager):
+            relay_host_worker._publish_retired_room(str(self.files.root), self.operation, str(fence))
+
+    def test_stopped_worker_publishes_after_relay_archive_only_and_imports_exact_pair(self):
+        self.initialize_export()
+        relay = self.relay_tar.read_bytes()
+        attachment = Path('\\\\?\\' + str(self.payload / ('f' * 64)))
+        attachment.write_bytes(b'encrypted attachment fixture')
+        self.publish_pair()
+        self.assertEqual(self.relay_tar.read_bytes(), relay)
+        pair = self.manifest.read_bytes(), self.room_tar.read_bytes()
+        self.publish_pair()
+        self.assertEqual((self.manifest.read_bytes(), self.room_tar.read_bytes()), pair)
+        receipt = self.prepare()
+        candidate = self.files.runtime.data({**self.state, 'volume': receipt['volume']})
+        self.assertEqual((Path('\\\\?\\' + str(candidate))/self.payload.name/attachment.name).read_bytes(), attachment.read_bytes())
+        self.assertEqual((candidate/'membership-v2.sqlite').read_bytes(), b'community database')
+        self.assert_selection_unchanged()
+
+    def test_publisher_rejects_room_hardlinks_and_keeps_previous_relay_archive(self):
+        self.initialize_export()
+        relay = self.relay_tar.read_bytes()
+        os.link(self.files.current/'state.json', self.files.current/'hardlink.json')
+        with self.assertRaisesRegex(ValueError, 'Unqualified Windows Relay evidence path'):
+            self.publish_pair()
+        self.assertFalse(self.pair.exists())
+        self.assertEqual(self.relay_tar.read_bytes(), relay)
+        self.assert_selection_unchanged()
+
+    def test_publisher_rejects_changed_orphan_and_unresolved_sqlite_journal(self):
+        self.initialize_export()
+        journal = self.files.current/'membership-v2.sqlite-wal'
+        journal.touch()
+        with self.assertRaisesRegex(ValueError, 'unresolved journal'):
+            self.publish_pair()
+        journal.unlink()
+        self.relay_tar.write_bytes(b'foreign checkpoint')
+        with self.assertRaisesRegex(ValueError, 'different checkpoint bytes'):
+            self.publish_pair()
+        self.assertFalse(self.pair.exists())
+        self.assertEqual(self.relay_tar.read_bytes(), b'foreign checkpoint')
 
     def assert_selection_unchanged(self):
         self.assertEqual(self.manager.state_file.read_bytes(), self.original)
