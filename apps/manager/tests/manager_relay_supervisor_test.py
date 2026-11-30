@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -88,6 +89,16 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         self.controller.serve_relay_authority.assert_not_called()
         atomic.assert_not_called()
         run.assert_not_called()
+
+    def test_archive_status_handles_unreadable_checkpoint_database(self):
+        stack, _, _ = self.host_operations()
+        output = io.StringIO()
+        with (stack, redirect_stdout(output), patch.object(cli, '_registered_relay_unit'),
+              patch.object(cli, '_relay_supervisor_state', return_value='inactive'),
+              patch('pawtalk_manager.relay_checkpoint_archive.observe_retired_relay_room',
+                    side_effect=sqlite3.DatabaseError('unreadable checkpoint'))):
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('archive-status')), 0)
+        self.assertEqual(json.loads(output.getvalue()), {'captureRuntime': None, 'retryOperation': None})
 
     def test_room_candidate_uses_local_host_and_never_starts_a_service(self):
         operation = 'a' * 32

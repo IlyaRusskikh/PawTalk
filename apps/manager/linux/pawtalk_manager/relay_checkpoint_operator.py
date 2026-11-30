@@ -20,6 +20,7 @@ from .relay_checkpoint_archive import (
 
 _SOCKET = 'checkpoint-operator.sock'
 _REQUEST = b'pawtalk-terminal-checkpoint-v1'
+_STATUS = b'pawtalk-terminal-checkpoint-status-v1'
 _MAX_RESPONSE = 256
 _ARCHIVE_LIMIT = 64 * 1024**3
 _TIMEOUT = 300
@@ -42,8 +43,8 @@ def _private_runtime(root):
         os.close(descriptor)
 
 
-def request_relay_checkpoint(runtime_root, supervisor_pid):
-    """Request a stop once, only from the registered systemd process."""
+@contextmanager
+def _operator_channel(runtime_root, supervisor_pid):
     with (_private_runtime(runtime_root) as (_, path),
           socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel):
         channel.settimeout(5)
@@ -53,20 +54,43 @@ def request_relay_checkpoint(runtime_root, supervisor_pid):
             raise ValueError('Relay checkpoint endpoint unavailable. Check any previous archive outcome before restarting.') from None
         if _peer(channel) != (supervisor_pid, 0, 0):
             raise ValueError('Relay operator endpoint does not belong to the registered supervisor')
-        channel.sendall(_REQUEST)
+        yield channel
+
+
+def _checkpoint_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) is not None and value != '0' * 32
+
+
+def observe_relay_checkpoint_operator(runtime_root, supervisor_pid):
+    """Read the exact current operator run without starting a capture."""
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.settimeout(1)
+        channel.sendall(_STATUS)
+        reply = channel.recv(33).decode('ascii')
+    if not _checkpoint_id(reply):
+        raise ValueError('Relay checkpoint operator did not confirm its runtime')
+    return reply
+
+
+def request_relay_checkpoint(runtime_root, supervisor_pid, *, expected_runtime=None):
+    """Request a stop once, only from the registered systemd process."""
+    if expected_runtime is not None and not _checkpoint_id(expected_runtime):
+        raise ValueError('Invalid Relay checkpoint runtime')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        request = _REQUEST if expected_runtime is None else _REQUEST + b':' + expected_runtime.encode('ascii')
+        channel.sendall(request)
         channel.settimeout(_TIMEOUT + 5)
         data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
     if not data or flags & socket.MSG_TRUNC:
         raise ValueError('Relay checkpoint outcome was not confirmed')
     response = json.loads(data)
     status = response.get('status') if isinstance(response, dict) else None
-    if status in ('not-ready', 'unconfirmed') and set(response) == {'status'}:
+    if status in ('not-ready', 'unconfirmed', 'runtime-changed') and set(response) == {'status'}:
         return response
     operation = response.get('checkpointOperation') if status is not None else None
     if (status not in ('published', 'retired', 'retirement-unconfirmed')
             or set(response) != {'status', 'checkpointOperation'}
-            or not isinstance(operation, str) or not re.fullmatch(r'[a-f0-9]{32}', operation)
-            or operation == '0' * 32):
+            or not _checkpoint_id(operation)):
         raise ValueError('Invalid Relay checkpoint outcome')
     return response
 
@@ -130,6 +154,7 @@ class RelayCheckpointOperator:
                     raise ValueError('Invalid previous Relay operator socket')
                 os.unlink(_SOCKET, dir_fd=descriptor)
             listener.bind(path)
+            current = binding['runtimeId'].encode('ascii')
             try:
                 os.chmod(_SOCKET, 0o600, dir_fd=descriptor)
                 listener.listen(1)
@@ -144,9 +169,22 @@ class RelayCheckpointOperator:
                         channel.settimeout(1)
                         try:
                             _, uid, gid = _peer(channel)
-                            if (uid, gid) != (0, 0) or channel.recv(len(_REQUEST) + 1) != _REQUEST:
+                            if (uid, gid) != (0, 0):
                                 continue
-                        except OSError:
+                            request = channel.recv(len(_REQUEST) + 34)
+                            if request == _STATUS:
+                                if not cancellation.is_set():
+                                    process.require_live()
+                                    channel.sendall(current)
+                                continue
+                            if request != _REQUEST:
+                                action, _, runtime_id = request.partition(b':')
+                                if action != _REQUEST or not _checkpoint_id(runtime_id.decode('ascii')):
+                                    continue
+                                if runtime_id != current:
+                                    channel.sendall(b'{"status":"runtime-changed"}')
+                                    continue
+                        except (OSError, ValueError):
                             continue
                         if cancellation.is_set():
                             return

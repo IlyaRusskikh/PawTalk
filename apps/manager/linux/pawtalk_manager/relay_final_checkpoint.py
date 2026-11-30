@@ -139,10 +139,20 @@ def _manifest_digest(files):
     return hashlib.sha256(_manifest_bytes(files)).hexdigest()
 
 
-def _read_durable_checkpoint_record(controller, deadline):
+def _read_durable_checkpoint_record(controller, deadline, *, read_only=False):
     """Reopen committed state without accepting a writer's in-memory result."""
     controller.relay_recovery._require_admin()
-    with _checkpoint_transaction(controller.directory / _STATE_FILE, deadline) as (database, _):
+    path = controller.directory / _STATE_FILE
+    if read_only:
+        if (_file_info(path) is None
+                or any(_file_info(path.with_name(path.name + suffix)) is not None
+                       for suffix in ('-journal', '-wal', '-shm'))):
+            raise ValueError('Relay checkpoint state needs verification or recovery')
+        timeout = _remaining_relay_host_window(deadline, 'checkpoint')
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout)) as database:
+            database.execute('PRAGMA trusted_schema=OFF')
+            return _read_record(database)
+    with _checkpoint_transaction(path, deadline) as (database, _):
         return _read_record(database)
 
 

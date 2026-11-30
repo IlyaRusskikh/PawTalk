@@ -307,8 +307,7 @@ def _retired_writer_scope(retired, volume):
             'checkpointRecordSHA256': hashlib.sha256(retired.encode().encode('utf-8')).hexdigest(), 'volume': volume}
 
 
-def _retired_relay_writer(verified, installed, exports, mount):
-    retired = replace(verified.checkpoint, phase='retired', revision=verified.checkpoint.revision + 1)
+def _retired_relay_writer(retired, installed, exports, mount):
     record = _retired_writer_scope(retired, installed['volume'])
     with _open_retained_file(exports, _RETIRED_WRITER_FILE, mount) as source:
         raw = source.read(_PAIR_LIMIT + 1)
@@ -325,6 +324,32 @@ def _retired_relay_writer(verified, installed, exports, mount):
         raise ValueError('No exact stopped Relay writer witness for this archive')
     epoch = witness['containerId'], witness['writerPid'], witness['startedAt']
     return RetiredRelayWriter(epoch, installed['volume'])
+
+
+def observe_retired_relay_room(controller, deadline):
+    """Return an exact operation eligible to try publication without reading its archives."""
+    controller.relay_recovery._require_admin()
+    with (lock(controller.directory / 'relay-supervisor.lock', timeout=0),
+          lock(controller.directory / _LOCK_FILE, timeout=0),
+          lock(controller.relay_recovery.lock_file, timeout=0), ExitStack() as resources):
+        retired = _read_durable_checkpoint_record(controller, deadline, read_only=True)
+        if retired.phase != 'retired':
+            return None
+        _check_host_checkpoint_scope_locked(controller, retired.request)
+        installed = controller.state()
+        manager = os.open(controller.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, manager)
+        info = os.fstat(manager)
+        if (info.st_uid, info.st_gid) != (0, 0) or info.st_mode & 0o022:
+            raise ValueError('Unqualified Relay checkpoint Manager directory')
+        mount = _mount_identity(manager)
+        exports = _open_directory('relay-exports', manager, 0, mount)
+        resources.callback(os.close, exports)
+        operation = retired.request.operation_id
+        with _open_retained_file(exports, 'relay-checkpoint-' + operation + '.tar', mount):
+            writer = _retired_relay_writer(retired, installed, exports, mount)
+            writer.require_stopped_checkpoint_writer(installed['volume'], deadline)
+        return operation
 
 
 def _remove_pending_relay_room(exports, pending, mount):
@@ -356,7 +381,8 @@ def _export_retired_relay_room_pair(controller, archive, process, *, deadline, a
         exports = _open_directory('relay-exports', manager, 0, mount)
         resources.callback(os.close, exports)
         if process is None:
-            process = _retired_relay_writer(verified, installed, exports, mount)
+            retired = replace(verified.checkpoint, phase='retired', revision=verified.checkpoint.revision + 1)
+            process = _retired_relay_writer(retired, installed, exports, mount)
         leaf = 'relay-room-' + verified.checkpoint.request.operation_id
         try:
             os.stat(leaf, dir_fd=exports, follow_symlinks=False)
@@ -433,7 +459,8 @@ def publish_retired_relay_room(controller, operation_id, *, deadline, attachment
                 mount = _mount_identity(manager)
                 directory = _open_directory('relay-exports', manager, 0, mount)
                 resources.callback(os.close, directory)
-                writer = _retired_relay_writer(verified, installed, directory, mount)
+                retired = replace(verified.checkpoint, phase='retired', revision=verified.checkpoint.revision + 1)
+                writer = _retired_relay_writer(retired, installed, directory, mount)
                 writer.require_stopped_checkpoint_writer(installed['volume'], deadline)
                 pair = _open_directory(leaf.name, directory, 0, mount)
                 resources.callback(os.close, pair)

@@ -294,6 +294,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                 def execute(*command):
                     if command == ('relay-authority','status'):
                         return 0,json.dumps(next(snapshots))
+                    if command == ('relay-authority','archive-status'):
+                        return 0,'{"captureRuntime":null,"retryOperation":null}'
                     self.assertEqual(command,('status',))
                     return 0,'{"installed":false}'
 
@@ -326,6 +328,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                         return 0,json.dumps(next(snapshots))
                     if command == ('relay-authority','register'):
                         return 0,''
+                    if command == ('relay-authority','archive-status'):
+                        return 0,'{"captureRuntime":null,"retryOperation":null}'
                     self.assertEqual(command,('status',))
                     return 0,'{"installed":false}'
 
@@ -337,7 +341,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                      contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(cli.tui(lang,execute),0)
 
-                self.assertEqual([c for c in commands if c not in (('status',),('relay-authority','status'))],
+                self.assertEqual([c for c in commands if c not in (('status',),('relay-authority','status'),
+                                                                   ('relay-authority','archive-status'))],
                                  [('relay-authority','register')])
                 screen = output.getvalue()
                 for key in ('tui_relay_register_confirm','tui_relay_action_changed','tui_relay_registration_finished',
@@ -359,6 +364,64 @@ raise SystemExit(fullscreen_tui('en',execute))
                     return 0,'{"hostState":"checkpoint"}'
 
                 self.assertNotIn('register',cli.tui_relay_supervisor_actions(cli.tui_relay_supervisor_snapshot(execute)))
+
+    def test_relay_archive_menu_confirms_and_rechecks_exact_runtime_or_operation(self):
+        initial = 'a' * 32
+        for lang in ('ru', 'en'):
+            for service, action, flag, field in (
+                ('active', 'checkpoint-room', '--runtime-id', 'captureRuntime'),
+                ('inactive', 'publish-room-checkpoint', '--checkpoint', 'retryOperation'),
+            ):
+                for confirm, latest, run_expected in (
+                    (False, initial, False), (True, 'b' * 32, False), (True, initial, True),
+                ):
+                    with (self.subTest(lang=lang, service=service, confirm=confirm, latest=latest),
+                          patch.object(cli.sys,'platform','linux'), patch.object(cli,'WINDOWS',False)):
+                        values = iter((initial, latest, latest))
+                        chosen = []
+                        mutations = []
+                        displayed = []
+                        status = dict(hostState='checkpoint', supervisorState=service, startAllowed=True,
+                                      registerAllowed=False, mailboxReadiness='unverified')
+
+                        def execute(*command):
+                            if command == ('relay-authority','status'):
+                                return 0,json.dumps(status)
+                            if command == ('relay-authority','archive-status'):
+                                snapshot = {'captureRuntime': None, 'retryOperation': None}
+                                snapshot[field] = next(values)
+                                return 0,json.dumps(snapshot)
+                            self.assertEqual(command,('status',))
+                            return 0,'{"installed":false}'
+
+                        def choose(_heading, items, **_options):
+                            if chosen:
+                                return None
+                            selected = items.index(cli.text('tui_relay_'+action,lang))
+                            chosen.append(selected)
+                            return selected
+
+                        def approve(_label, message):
+                            expected = cli.text('tui_relay_'+action+'_confirm',lang)
+                            self.assertEqual(message, expected.format(operation=initial))
+                            return confirm
+
+                        ui = SimpleNamespace(lang=lang, choose=choose, approve=approve,
+                                             show=lambda _label, message: displayed.append(message),
+                                             run=lambda _label, command: mutations.append(command))
+                        cli.tui_relay_overview(execute, ui)
+                        expected = [('relay-authority',action,flag,initial,'--yes')] if run_expected else []
+                        self.assertEqual(mutations, expected)
+                        self.assertEqual(displayed, [cli.text('tui_relay_action_changed',lang)] if confirm and not run_expected else [])
+
+    def test_relay_archive_result_keeps_operation_and_never_echoes_host_errors(self):
+        command = ('relay-authority','checkpoint-room','--runtime-id','a'*32,'--yes')
+        operation = 'b' * 32
+        for outcome, code in (('published',0), ('retired',1), ('retirement-unconfirmed',1)):
+            result = json.dumps({'status':outcome,'checkpointOperation':operation})
+            self.assertIn(operation, cli.tui_result('en',code,result,command))
+        self.assertEqual(cli.tui_result('en',1,'internal host detail',command),
+                         cli.text('tui_relay_archive_unconfirmed','en'))
 
     def test_relay_reset_progress_matches_current_and_historical_result_in_both_languages(self):
         current = {'id':'a'*64,'generation':'b'*64}

@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -75,6 +76,22 @@ MESSAGES = {
  'tui_relay_start':('Запустить службу Relay','Start Relay service'),
  'tui_relay_stop':('Остановить службу Relay','Stop Relay service'),
  'tui_relay_restart':('Перезапустить службу Relay','Restart Relay service'),
+ 'tui_relay_checkpoint-room':('Остановить Server и создать архив','Stop Server and create recovery archive'),
+ 'tui_relay_publish-room-checkpoint':('Проверить или завершить публикацию архива','Verify or finish archive publication'),
+ 'tui_relay_checkpoint-room_confirm':('Manager остановит Community и Relay и создаст парный архив. Звонки прервутся. Продолжить?',
+                                      'Manager will stop Community and Relay and create a paired archive. Calls will be interrupted. Continue?'),
+ 'tui_relay_publish-room-checkpoint_confirm':('Manager проверит остановленный Server и архив операции {operation}. Продолжить?',
+                                             'Manager will verify the stopped Server and the archive for operation {operation}. Continue?'),
+ 'tui_relay_archive_published':('Парный архив опубликован. ID контрольной точки: {operation}',
+                                'Recovery pair published. Checkpoint ID: {operation}'),
+ 'tui_relay_archive_retired':('Server остановлен. Публикацию можно завершить по ID контрольной точки: {operation}',
+                              'Server stopped. Publication can be finished with checkpoint ID: {operation}'),
+ 'tui_relay_archive_retirement-unconfirmed':('Остановка Server не подтверждена. Проверьте его состояние и контрольную точку {operation} перед перезапуском.',
+                                             'Server retirement is unconfirmed. Check its state and checkpoint {operation} before restarting.'),
+ 'tui_relay_archive_not-ready':('Manager не начал захват. Обновите состояние Relay и повторите попытку.',
+                                'Manager did not start capture. Refresh the Relay status and try again.'),
+ 'tui_relay_archive_unconfirmed':('Результат операции не подтверждён. Проверьте состояние Server и архива перед перезапуском.',
+                                  'The operation outcome is unconfirmed. Check Server and archive status before restarting.'),
  'tui_relay_register_confirm':('Manager зарегистрирует локальную службу Relay. Запуск выполняется отдельным действием.',
                                'Manager will register the local Relay service. Starting it is a separate action.'),
  'tui_relay_start_confirm':('Manager перезапустит Server для подключения Relay. Текущие звонки могут прерваться.',
@@ -384,6 +401,22 @@ def tui_result(lang,code,output,command=()):
         return text('tui_available',lang).format(version=checked['version']) if checked['available'] else text('tui_current',lang)
     if not code and command == ('relay-authority','register'):
         return text('tui_relay_registration_finished',lang)
+    if command[:2] in (('relay-authority','checkpoint-room'), ('relay-authority','publish-room-checkpoint')):
+        try:
+            result = json.loads(output)
+            if isinstance(result, dict):
+                outcome, operation = result.get('status'), result.get('checkpointOperation')
+                if (isinstance(operation, str) and re.fullmatch(r'[a-f0-9]{32}', operation)
+                        and ((not code and outcome == 'published') or
+                             (code and outcome in ('retired', 'retirement-unconfirmed')))):
+                    return text(f'tui_relay_archive_{outcome}',lang).format(operation=operation)
+                if code and outcome == 'runtime-changed':
+                    return text('tui_relay_action_changed',lang)
+                if code and outcome == 'not-ready':
+                    return text('tui_relay_archive_not-ready',lang)
+        except (ValueError, RecursionError):
+            pass
+        return text('tui_relay_archive_unconfirmed',lang)
     if not code and command and command[0] == 'relay-authority':
         return text('tui_relay_control_finished',lang)
     return terminal_output(output) or text('error' if code else 'tui_empty',lang)
@@ -648,6 +681,27 @@ def tui_relay_supervisor_actions(snapshot):
     return ()
 
 
+def tui_relay_archive_actions(execute, snapshot):
+    from .relay_checkpoint_operator import _checkpoint_id
+
+    state, service, _, _ = snapshot
+    if state != 'checkpoint' or service not in ('active', 'inactive', 'failed'):
+        return {}
+    code, output = execute('relay-authority', 'archive-status')
+    if not code:
+        try:
+            result = json.loads(output)
+            if isinstance(result, dict) and result.keys() == {'captureRuntime', 'retryOperation'}:
+                runtime, operation = result['captureRuntime'], result['retryOperation']
+                if service == 'active' and operation is None and _checkpoint_id(runtime):
+                    return {'checkpoint-room': ('--runtime-id', runtime, '--yes')}
+                if service in ('inactive', 'failed') and runtime is None and _checkpoint_id(operation):
+                    return {'publish-room-checkpoint': ('--checkpoint', operation, '--yes')}
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
 def tui_relay_reset_progress(lang,execute):
     code, output = execute('tui-relay-reset-progress')
     live = text('tui_relay_live',lang)
@@ -711,11 +765,13 @@ def tui_relay_overview(execute, ui):
             supervisor = text('tui_relay_supervisor',lang).format(status=text(f'tui_relay_service_{status_key}',lang))
             community = text('tui_relay_community',lang).format(status=tui_status(lang,execute))
             actions = tui_relay_supervisor_actions(snapshot)
+            archive_actions = tui_relay_archive_actions(execute,snapshot)
         items = [text('tui_refresh',lang), guide_label]
         if WINDOWS or service != 'unsupported':
             items.append(progress)
         base_items = len(items)
-        items.extend(text(f'tui_relay_{action}',lang) for action in actions)
+        available = (*actions, *archive_actions)
+        items.extend(text(f'tui_relay_{action}',lang) for action in available)
         choice = ui.choose(text('tui_relay',lang),items,status=(community,host,supervisor,live),selected=selected)
         if choice is None:
             return
@@ -737,12 +793,21 @@ def tui_relay_overview(execute, ui):
         elif choice < base_items:
             ui.show(progress,tui_relay_reset_progress(lang,execute))
         else:
-            action = actions[choice-base_items]
+            action = available[choice-base_items]
             label = items[choice]
-            message = f'tui_relay_{action}_confirm' if action in ('register','stop') else 'tui_relay_start_confirm'
-            if ui.approve(label,text(message,lang)):
-                if action in tui_relay_supervisor_actions(tui_relay_supervisor_snapshot(execute)):
-                    ui.run(label,('relay-authority',action))
+            message = f'tui_relay_{action}_confirm' if action in ('register','stop',*archive_actions) else 'tui_relay_start_confirm'
+            arguments = archive_actions.get(action, ())
+            prompt = text(message,lang)
+            if action == 'publish-room-checkpoint':
+                prompt = prompt.format(operation=arguments[1])
+            if ui.approve(label,prompt):
+                current = tui_relay_supervisor_snapshot(execute)
+                if action in archive_actions:
+                    allowed = tui_relay_archive_actions(execute,current).get(action) == arguments
+                else:
+                    allowed = action in tui_relay_supervisor_actions(current)
+                if allowed:
+                    ui.run(label,('relay-authority',action,*arguments))
                 else:
                     ui.show(label,text('tui_relay_action_changed',lang))
                 selected = 0
@@ -1313,11 +1378,26 @@ def relay_authority_command(controller, args):
         print(json.dumps({'status': 'published', 'checkpointOperation': args.checkpoint}))
         return 0
     _registered_relay_unit(controller)
+    if args.action == 'archive-status':
+        from .relay_checkpoint_archive import observe_retired_relay_room
+        from .relay_checkpoint_operator import observe_relay_checkpoint_operator
+        capture_runtime = retry_operation = None
+        supervisor = _relay_supervisor_state()
+        try:
+            if supervisor == 'active' and read_relay_overview(controller.directory)['hostState'] == 'checkpoint':
+                capture_runtime = observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid())
+            elif supervisor in ('inactive', 'failed'):
+                retry_operation = observe_retired_relay_room(controller, time.monotonic() + 2)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+            pass
+        print(json.dumps({'captureRuntime': capture_runtime, 'retryOperation': retry_operation}))
+        return 0
     if args.action == 'checkpoint-room':
         from .relay_checkpoint_operator import request_relay_checkpoint
         if not args.yes or _relay_supervisor_state() != 'active':
             raise ValueError('Relay checkpoint requires confirmation and an active supervisor')
-        result = request_relay_checkpoint(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid())
+        expected = {} if args.runtime_id is None else {'expected_runtime': args.runtime_id}
+        result = request_relay_checkpoint(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid(), **expected)
         print(json.dumps(result))
         return 0 if result['status'] == 'published' else 1
     if args.action == 'stop':
@@ -1406,6 +1486,8 @@ def arguments(argv):
     relay_reset.add_argument('--yes', action='store_true', required=True)
     checkpoint = relay_action.add_parser('checkpoint-room', help='Stop the current Server and publish a paired recovery archive')
     checkpoint.add_argument('--yes', action='store_true', required=True, help='confirm stopping Community and Relay')
+    checkpoint.add_argument('--runtime-id', help='require this exact observed supervisor runtime')
+    relay_action.add_parser('archive-status', help='Read current checkpoint and recovery publication options')
     publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')
     publish_checkpoint.add_argument('--checkpoint', required=True)
     publish_checkpoint.add_argument('--yes', action='store_true', required=True)

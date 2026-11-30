@@ -31,7 +31,7 @@ from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
     _verify_room_archive_members, _with_current_relay_checkpoint_archive,
     export_relay_process_checkpoint, export_relay_process_recovery_pair,
-    prepare_relay_recovery_room, publish_retired_relay_room, stage_relay_recovery_room,
+    observe_retired_relay_room, prepare_relay_recovery_room, publish_retired_relay_room, stage_relay_recovery_room,
     verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
@@ -640,6 +640,16 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, 'epoch changed')):
                 publish_retired_relay_room(manager, operation, **options)
             self.assertFalse(pair.exists())
+            with patch.object(runtime, '_verify_terminal_relay_epoch') as preflight:
+                self.assertEqual(observe_retired_relay_room(manager, options['deadline']), operation)
+                preflight.assert_called_once()
+                self.assertEqual(exporter.call_count, 1)
+            journal = manager.directory / 'relay-final-checkpoint.sqlite-journal'
+            journal.write_bytes(b'pending checkpoint recovery')
+            with self.assertRaisesRegex(ValueError, 'verification or recovery'):
+                observe_retired_relay_room(manager, options['deadline'])
+            self.assertEqual(journal.read_bytes(), b'pending checkpoint recovery')
+            journal.unlink()
             with patch.object(runtime, '_verify_terminal_relay_epoch') as verifier:
                 fsync = os.fsync
                 def lose_publication_confirmation(fd):
