@@ -423,6 +423,69 @@ raise SystemExit(fullscreen_tui('en',execute))
         self.assertEqual(cli.tui_result('en',1,'internal host detail',command),
                          cli.text('tui_relay_archive_unconfirmed','en'))
 
+    def test_terminal_community_recovery_confirms_same_prepared_candidate(self):
+        operation = 'a' * 32
+        receipt = 'b' * 64
+        status = dict(hostState='checkpoint', supervisorState='inactive', startAllowed=True,
+                      registerAllowed=False, mailboxReadiness='unverified')
+        for lang in ('ru', 'en'):
+            for phase, action, flags in (
+                ('unprepared', 'prepare-room-candidate', ()),
+                ('importing', 'prepare-room-candidate', ()),
+                ('prepared', 'verify-room-candidate', ('--verify-only',)),
+                ('prepared', 'select-room-candidate', ('--select-community','--yes','--candidate-receipt',receipt)),
+            ):
+                for decision in ('cancel','approve','changed'):
+                    with (self.subTest(lang=lang, action=action, decision=decision, phase=phase),
+                          patch.object(cli,'WINDOWS',False), patch.object(cli.sys,'platform','linux')):
+                        picked = []
+                        archives = []
+                        shown = []
+                        ran = []
+
+                        def execute(*command):
+                            if command == ('relay-authority','status'):
+                                return 0,json.dumps(status)
+                            if command == ('relay-authority','archive-status'):
+                                archives.append(command)
+                                changed = decision == 'changed' and len(archives) > 1
+                                current = {'phase':phase,'receipt':None if phase == 'unprepared' else receipt}
+                                if changed and action == 'select-room-candidate':
+                                    current['receipt'] = 'c' * 64
+                                return 0,json.dumps(dict(captureRuntime=None, retryOperation='d' * 32 if changed and
+                                                         action != 'select-room-candidate' else operation, candidate=current))
+                            self.assertEqual(command,('status',))
+                            return 0,'{"installed":false}'
+
+                        def choose(_title, items, **_options):
+                            if picked:
+                                return None
+                            picked.append(True)
+                            return items.index(cli.text('tui_relay_'+action,lang))
+
+                        def approve(_label, prompt):
+                            self.assertEqual(prompt, cli.text('tui_relay_'+action+'_confirm',lang).format(operation=operation))
+                            return decision != 'cancel'
+
+                        ui = SimpleNamespace(lang=lang, choose=choose, approve=approve,
+                                             show=lambda _label, message: shown.append(message),
+                                             run=lambda _label, command: ran.append(command))
+                        cli.tui_relay_overview(execute, ui)
+                        expected = [('relay-authority','room-candidate','--checkpoint',operation,*flags)] if decision == 'approve' else []
+                        self.assertEqual(ran, expected)
+                        self.assertEqual(shown, [cli.text('tui_relay_action_changed',lang)] if decision == 'changed' else [])
+
+    def test_candidate_result_uses_the_requested_operation_and_action(self):
+        operation = 'a' * 32
+        for flags, status, label in (((), 'prepared', 'prepared'), (('--verify-only',), 'prepared', 'verified'),
+                                     (('--select-community','--yes'), 'selected', 'selected')):
+            command = ('relay-authority','room-candidate','--checkpoint',operation,*flags)
+            result = {'status':status,'checkpointOperation':operation,'selected':status == 'selected'}
+            self.assertEqual(cli.tui_result('en',0,json.dumps(result),command),
+                             cli.text('tui_relay_candidate_'+label,'en').format(operation=operation))
+            result['checkpointOperation'] = 'b' * 32
+            self.assertEqual(cli.tui_result('en',0,json.dumps(result),command), cli.text('tui_relay_candidate_unconfirmed','en'))
+
     def test_relay_reset_progress_matches_current_and_historical_result_in_both_languages(self):
         current = {'id':'a'*64,'generation':'b'*64}
         snapshot = {'available':True,'current':current,'lastConfirmed':{**current,'recordedAtMs':1700000000000}}

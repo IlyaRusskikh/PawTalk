@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import BinaryIO, ContextManager, Mapping
 
 from .config import lock, save
-from .controller import _relay_observation_integer, _remaining_relay_host_window
+from .controller import _MAX_SAFE_INTEGER, _relay_observation_integer, _remaining_relay_host_window
 from .relay_checkpoint import (
     RelayCheckpointComponent, _check_host, _check_host_checkpoint_scope_locked, _check_host_locked, _check_owner, _hex,
 )
@@ -327,14 +327,14 @@ def _retired_relay_writer(retired, installed, exports, mount):
 
 
 def observe_retired_relay_room(controller, deadline):
-    """Return an exact operation eligible to try publication without reading its archives."""
+    """Read the current stopped operation and bounded candidate metadata."""
     controller.relay_recovery._require_admin()
     with (lock(controller.directory / 'relay-supervisor.lock', timeout=0),
           lock(controller.directory / _LOCK_FILE, timeout=0),
           lock(controller.relay_recovery.lock_file, timeout=0), ExitStack() as resources):
         retired = _read_durable_checkpoint_record(controller, deadline, read_only=True)
         if retired.phase != 'retired':
-            return None
+            return None, None
         _check_host_checkpoint_scope_locked(controller, retired.request)
         installed = controller.state()
         manager = os.open(controller.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -349,7 +349,35 @@ def observe_retired_relay_room(controller, deadline):
         with _open_retained_file(exports, 'relay-checkpoint-' + operation + '.tar', mount):
             writer = _retired_relay_writer(retired, installed, exports, mount)
             writer.require_stopped_checkpoint_writer(installed['volume'], deadline)
-        return operation
+        try:
+            candidate = _observe_room_candidate(controller, retired, installed, exports, mount)
+        except (OSError, ValueError, RecursionError):
+            candidate = None
+        return operation, candidate
+
+
+def _observe_room_candidate(controller, retired, installed, exports, mount):
+    operation = retired.request.operation_id
+    try:
+        pair = _open_directory('relay-room-' + operation, exports, 0, mount)
+    except FileNotFoundError:
+        return None
+    with ExitStack() as resources:
+        resources.callback(os.close, pair)
+        with _open_retained_file(pair, 'pair.json', mount) as stream:
+            publication = _read_recovery_pair(stream, operation, _MAX_SAFE_INTEGER)
+        with _open_retained_file(pair, 'room.tar', mount) as room:
+            if (os.fstat(room.fileno()).st_size != publication['roomBytes']
+                    or publication['checkpointRevision'] != retired.revision):
+                raise ValueError('Published Relay room metadata changed')
+    candidate = _read_room_candidate(controller)
+    if candidate is None or candidate['checkpointOperation'] != operation:
+        return {'phase': 'unprepared', 'receipt': None}
+    scope = {'checkpointRevision': retired.revision, 'installedSHA256': retired.request.state_binding,
+             'project': installed['project'], 'image': installed['image'], 'sourceVolume': installed['volume'],
+             'roomSHA256': publication['roomSHA256'], 'relaySHA256': publication['relaySHA256']}
+    _candidate_state(installed, scope, candidate)
+    return {'phase': candidate['phase'], 'receipt': room_candidate_fingerprint(candidate)}
 
 
 def _remove_pending_relay_room(exports, pending, mount):
@@ -879,6 +907,10 @@ def _read_room_candidate(controller):
             or not all(isinstance(receipt[name], str) for name in ('project', 'image', 'sourceVolume', 'volume'))):
         raise ValueError('Invalid Relay room candidate record')
     return receipt
+
+
+def room_candidate_fingerprint(receipt):
+    return hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def _verify_room_candidate_membership(controller, relay, candidate, restore_operation, deadline):

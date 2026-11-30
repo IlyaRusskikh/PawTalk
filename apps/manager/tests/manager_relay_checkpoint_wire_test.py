@@ -31,7 +31,7 @@ from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
     _verify_room_archive_members, _with_current_relay_checkpoint_archive,
     export_relay_process_checkpoint, export_relay_process_recovery_pair,
-    observe_retired_relay_room, prepare_relay_recovery_room, publish_retired_relay_room, stage_relay_recovery_room,
+    observe_retired_relay_room, prepare_relay_recovery_room, publish_retired_relay_room, room_candidate_fingerprint, stage_relay_recovery_room,
     verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
@@ -641,7 +641,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 publish_retired_relay_room(manager, operation, **options)
             self.assertFalse(pair.exists())
             with patch.object(runtime, '_verify_terminal_relay_epoch') as preflight:
-                self.assertEqual(observe_retired_relay_room(manager, options['deadline']), operation)
+                self.assertEqual(observe_retired_relay_room(manager, options['deadline']), (operation, None))
                 preflight.assert_called_once()
                 self.assertEqual(exporter.call_count, 1)
             journal = manager.directory / 'relay-final-checkpoint.sqlite-journal'
@@ -828,7 +828,10 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         state = manager.state_file.read_bytes()
 
         with (patch.object(manager.runtime, 'import_backup') as imported,
-              patch.object(manager.runtime, 'verify_recovered_relay_membership') as verify):
+              patch.object(manager.runtime, 'verify_recovered_relay_membership') as verify,
+              patch.object(runtime, '_verify_terminal_relay_epoch')):
+            self.assertEqual(observe_retired_relay_room(manager, options['deadline']),
+                             (operation, {'phase': 'unprepared', 'receipt': None}))
             with self.assertRaisesRegex(ValueError, 'No prepared room candidate'):
                 prepare_relay_recovery_room(manager, operation, **options, verify_only=True)
             imported.assert_not_called()
@@ -837,6 +840,8 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 prepare_relay_recovery_room(manager, operation, **options)
             attempt = json.loads(candidate_file.read_bytes())
             self.assertEqual(attempt['phase'], 'importing')
+            self.assertEqual(observe_retired_relay_room(manager, options['deadline']),
+                             (operation, {'phase': 'importing', 'receipt': room_candidate_fingerprint(attempt)}))
             with self.assertRaisesRegex(ValueError, 'No prepared room candidate'):
                 prepare_relay_recovery_room(manager, operation, **options, verify_only=True)
             imported.side_effect = ValueError('Restore requires a fresh Docker volume')
@@ -848,6 +853,8 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             verify.side_effect = None
             expected = prepare_relay_recovery_room(manager, operation, **options)
             self.assertEqual(expected, {**attempt, 'phase': 'prepared'})
+            self.assertEqual(observe_retired_relay_room(manager, options['deadline']),
+                             (operation, {'phase': 'prepared', 'receipt': room_candidate_fingerprint(expected)}))
             self.assertEqual(imported.call_count, 2)
             self.assertEqual(candidate_file.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(candidate_file.read_bytes()), expected)
@@ -898,6 +905,12 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
               patch.object(manager, 'config', return_value={})):
             candidate = prepare_relay_recovery_room(manager, operation, **options)
             selected = {**previous, 'volume': candidate['volume'], 'relayRoomRestoreOperation': candidate['restoreOperation']}
+            fingerprint = room_candidate_fingerprint(candidate)
+            with self.assertRaisesRegex(ValueError, 'confirmed Community candidate changed'):
+                manager.select_relay_recovery_community(operation, expected_candidate='f' * 64, **options)
+            retired.assert_not_called()
+            self.assertEqual(manager.state(), previous)
+            self.assertFalse(manager.journal.exists())
             retired.side_effect = ValueError('source is running')
             with self.assertRaisesRegex(ValueError, 'source is running'):
                 manager.select_relay_recovery_community(operation, **options)
@@ -907,7 +920,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
 
             with patch('pawtalk_manager.relay_room_selection.save', side_effect=fail_after_pointer):
                 with self.assertRaisesRegex(OSError, 'fixture crash after selecting volume'):
-                    manager.select_relay_recovery_community(operation, **options)
+                    manager.select_relay_recovery_community(operation, expected_candidate=fingerprint, **options)
             self.assertEqual(manager.state(), selected)
             self.assertTrue(manager.journal.exists())
             floor = release.read_relay_recovery_floor(manager.directory)
@@ -927,7 +940,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             restore = manager._relay_restore_for_reset(selected, authority['relayId'], authority['generation'], None)
             self.assertEqual(restore['restoreOperation'], candidate['restoreOperation'])
             self.assertEqual(restore['archiveSha256'], candidate['roomSHA256'])
-            self.assertEqual(manager.select_relay_recovery_community(operation, **options), candidate)
+            self.assertEqual(manager.select_relay_recovery_community(operation, expected_candidate=fingerprint, **options), candidate)
             self.assertEqual(retired.call_count, 3)
             self.assertGreaterEqual(verify.call_count, 3)
             token.assert_called_once_with(selected, candidate['restoreOperation'], deadline=options['deadline'])

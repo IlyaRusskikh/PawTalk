@@ -100,6 +100,18 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('archive-status')), 0)
         self.assertEqual(json.loads(output.getvalue()), {'captureRuntime': None, 'retryOperation': None})
 
+    def test_archive_status_surfaces_existing_candidate_metadata(self):
+        stack, _, _ = self.host_operations()
+        operation = 'b' * 32
+        candidate = {'phase': 'prepared', 'receipt': 'f' * 64}
+        output = io.StringIO()
+        with (stack, redirect_stdout(output), patch.object(cli, '_registered_relay_unit'),
+              patch.object(cli, '_relay_supervisor_state', return_value='inactive'),
+              patch('pawtalk_manager.relay_checkpoint_archive.observe_retired_relay_room',
+                    return_value=(operation, candidate))):
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('archive-status')), 0)
+        self.assertEqual(json.loads(output.getvalue()), {'captureRuntime': None, 'retryOperation': operation, 'candidate': candidate})
+
     def test_room_candidate_uses_local_host_and_never_starts_a_service(self):
         operation = 'a' * 32
         volume = 'pawtalk-012345abcdef-restore-012345abcdef'
@@ -153,7 +165,9 @@ class RelaySupervisorCommandTests(unittest.TestCase):
     def test_room_candidate_selection_requires_explicit_confirmation_and_excludes_verify(self):
         operation = 'a' * 32
         self.controller.select_relay_recovery_community = Mock()
-        for flags in (('--select-community',), ('--yes',), ('--select-community', '--verify-only', '--yes')):
+        for flags in (('--select-community',), ('--yes',), ('--select-community', '--verify-only', '--yes'),
+                      ('--verify-only', '--candidate-receipt', 'f' * 64),
+                      ('--select-community', '--yes', '--candidate-receipt', 'invalid')):
             with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.arguments('room-candidate', '--checkpoint', operation, *flags)
 

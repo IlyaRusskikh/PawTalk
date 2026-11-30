@@ -11,7 +11,7 @@ from .controller import _relay_authority_head, _relay_authority_quarantined, _re
 from .relay_checkpoint import _hex
 from .relay_checkpoint_archive import (
     _candidate_receipt_scope, _candidate_state, _read_room_candidate, _verify_room_candidate_membership,
-    verify_relay_process_recovery_pair,
+    room_candidate_fingerprint, verify_relay_process_recovery_pair,
 )
 from .release import _read_relay_file, _read_relay_record, loads, read_relay_recovery_floor
 
@@ -31,10 +31,16 @@ def _selection_leases(controller):
         yield
 
 
-def _prepared_candidate(controller, relay, previous, deadline, *, expected=None):
+def _require_candidate_fingerprint(receipt, expected):
+    if expected is not None and room_candidate_fingerprint(receipt) != expected:
+        raise ValueError('The confirmed Community candidate changed')
+
+
+def _prepared_candidate(controller, relay, previous, deadline, *, expected=None, expected_candidate=None):
     receipt = _read_room_candidate(controller)
     if receipt is None or receipt['phase'] != 'prepared' or (expected is not None and receipt != expected):
         raise ValueError('Select an exact prepared Relay room candidate')
+    _require_candidate_fingerprint(receipt, expected_candidate)
     controller.runtime.names(previous)
     selected = _candidate_state(previous, _candidate_receipt_scope(relay, previous), receipt)
     _verify_room_candidate_membership(controller, relay, selected, receipt['restoreOperation'], deadline)
@@ -109,7 +115,7 @@ def _resume_selection(controller, entry, deadline):
     return receipt
 
 
-def _already_selected(controller, operation, deadline):
+def _already_selected(controller, operation, deadline, expected_candidate):
     receipt = _read_room_candidate(controller)
     current = controller.state()
     if (receipt is None or receipt['phase'] != 'prepared' or receipt['checkpointOperation'] != operation
@@ -121,31 +127,34 @@ def _already_selected(controller, operation, deadline):
     authority = floor['authority']
     restore = controller._relay_restore_for_reset(current, authority.get('relayId'), authority.get('generation'), None)
     if restore and restore['archiveSha256'] == receipt['roomSHA256'] and restore['restoreOperation'] == receipt['restoreOperation']:
+        _require_candidate_fingerprint(receipt, expected_candidate)
         controller.runtime.verify_restored_volume(current, receipt['restoreOperation'], deadline=deadline)
         return receipt
     return None
 
 
-def select_relay_recovery_community(controller, operation, *, deadline, **limits):
+def select_relay_recovery_community(controller, operation, *, deadline, expected_candidate=None, **limits):
     if sys.platform != 'linux':
         raise PermissionError('Relay room selection requires a local Linux Manager')
     controller.relay_recovery._require_admin()
-    if not _hex(operation, 32) or limits.keys() != set(_LIMIT_KEYS):
+    if (not _hex(operation, 32) or limits.keys() != set(_LIMIT_KEYS)
+            or expected_candidate is not None and not _hex(expected_candidate, 64)):
         raise ValueError('Invalid Relay room selection arguments')
     with lock(controller.relay_recovery.lock_file, timeout=0), _selection_leases(controller):
         entry = _selection_journal(controller)
         if entry is not None:
             if entry['candidate']['checkpointOperation'] != operation:
                 raise ValueError('Complete the pending Relay room selection first')
+            _require_candidate_fingerprint(entry['candidate'], expected_candidate)
             return _resume_selection(controller, entry, deadline)
         _remaining_relay_host_window(deadline, 'Community selection')
-        completed = _already_selected(controller, operation, deadline)
+        completed = _already_selected(controller, operation, deadline, expected_candidate)
         if completed is not None:
             return completed
         with verify_relay_process_recovery_pair(controller, operation, deadline=deadline,
                                                _operation_locked=True, **limits) as (relay, _):
             previous = controller.state()
-            receipt, selected = _prepared_candidate(controller, relay, previous, deadline)
+            receipt, selected = _prepared_candidate(controller, relay, previous, deadline, expected_candidate=expected_candidate)
             controller.runtime.require_retired_room_for_selection(previous, controller.config(), deadline=deadline)
             _remaining_relay_host_window(deadline, 'Community selection preparation')
             save(controller.journal, {'schema': 1, 'kind': _KIND, 'phase': 'prepared', 'previous': previous,

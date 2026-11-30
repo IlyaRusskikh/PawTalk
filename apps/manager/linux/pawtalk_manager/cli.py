@@ -78,10 +78,27 @@ MESSAGES = {
  'tui_relay_restart':('Перезапустить службу Relay','Restart Relay service'),
  'tui_relay_checkpoint-room':('Остановить Server и создать архив','Stop Server and create recovery archive'),
  'tui_relay_publish-room-checkpoint':('Проверить или завершить публикацию архива','Verify or finish archive publication'),
+ 'tui_relay_prepare-room-candidate':('Подготовить отдельную копию Community','Prepare a separate Community copy'),
+ 'tui_relay_verify-room-candidate':('Перепроверить подготовленную копию Community','Recheck the prepared Community copy'),
+ 'tui_relay_select-room-candidate':('Выбрать подготовленную копию Community','Select the prepared Community copy'),
  'tui_relay_checkpoint-room_confirm':('Manager остановит Community и Relay и создаст парный архив. Звонки прервутся. Продолжить?',
                                       'Manager will stop Community and Relay and create a paired archive. Calls will be interrupted. Continue?'),
  'tui_relay_publish-room-checkpoint_confirm':('Manager проверит остановленный Server и архив операции {operation}. Продолжить?',
                                              'Manager will verify the stopped Server and the archive for operation {operation}. Continue?'),
+ 'tui_relay_prepare-room-candidate_confirm':('Manager подготовит отдельную копию Community из архива {operation}. Выбор тома останется прежним. Продолжить?',
+                                             'Manager will prepare a separate Community copy from archive {operation}. The selected volume stays in place. Continue?'),
+ 'tui_relay_verify-room-candidate_confirm':('Manager сверит подготовленную копию Community с архивом {operation}. Продолжить?',
+                                            'Manager will check the prepared Community copy against archive {operation}. Continue?'),
+ 'tui_relay_select-room-candidate_confirm':('Manager заменит выбранный том Community копией из архива {operation}. Исходный том сохранится, Server останется остановленным, Relay перейдёт в карантин. Продолжить?',
+                                            'Manager will select the Community copy from archive {operation}. The original volume is kept, Server stays stopped, and Relay is quarantined. Continue?'),
+ 'tui_relay_candidate_prepared':('Отдельная копия Community подготовлена. ID контрольной точки: {operation}',
+                                 'Separate Community copy prepared. Checkpoint ID: {operation}'),
+ 'tui_relay_candidate_verified':('Подготовленная копия Community прошла повторную проверку. ID контрольной точки: {operation}',
+                                 'Prepared Community copy rechecked. Checkpoint ID: {operation}'),
+ 'tui_relay_candidate_selected':('Копия Community выбрана. Relay в карантине. ID контрольной точки: {operation}',
+                                 'Community copy selected. Relay is quarantined. Checkpoint ID: {operation}'),
+ 'tui_relay_candidate_unconfirmed':('Действие с копией Community не подтверждено. Обновите состояние перед повтором.',
+                                    'The Community copy operation is unconfirmed. Refresh its status before retrying.'),
  'tui_relay_archive_published':('Парный архив опубликован. ID контрольной точки: {operation}',
                                 'Recovery pair published. Checkpoint ID: {operation}'),
  'tui_relay_archive_retired':('Server остановлен. Публикацию можно завершить по ID контрольной точки: {operation}',
@@ -401,6 +418,17 @@ def tui_result(lang,code,output,command=()):
         return text('tui_available',lang).format(version=checked['version']) if checked['available'] else text('tui_current',lang)
     if not code and command == ('relay-authority','register'):
         return text('tui_relay_registration_finished',lang)
+    if command[:3] == ('relay-authority','room-candidate','--checkpoint') and len(command) > 3:
+        action = 'selected' if '--select-community' in command else 'prepared'
+        try:
+            result = json.loads(output)
+            if (not code and isinstance(result, dict) and result.get('status') == action
+                    and result.get('checkpointOperation') == command[3] and result.get('selected') is (action == 'selected')):
+                label = 'verified' if '--verify-only' in command else action
+                return text(f'tui_relay_candidate_{label}',lang).format(operation=command[3])
+        except (ValueError, RecursionError):
+            pass
+        return text('tui_relay_candidate_unconfirmed',lang)
     if command[:2] in (('relay-authority','checkpoint-room'), ('relay-authority','publish-room-checkpoint')):
         try:
             result = json.loads(output)
@@ -691,12 +719,24 @@ def tui_relay_archive_actions(execute, snapshot):
     if not code:
         try:
             result = json.loads(output)
-            if isinstance(result, dict) and result.keys() == {'captureRuntime', 'retryOperation'}:
+            required = {'captureRuntime', 'retryOperation'}
+            if isinstance(result, dict) and required <= result.keys() <= required | {'candidate'}:
                 runtime, operation = result['captureRuntime'], result['retryOperation']
                 if service == 'active' and operation is None and _checkpoint_id(runtime):
                     return {'checkpoint-room': ('--runtime-id', runtime, '--yes')}
                 if service in ('inactive', 'failed') and runtime is None and _checkpoint_id(operation):
-                    return {'publish-room-checkpoint': ('--checkpoint', operation, '--yes')}
+                    args = ('--checkpoint', operation)
+                    actions = {'publish-room-checkpoint': (*args, '--yes')}
+                    candidate = result.get('candidate')
+                    if isinstance(candidate, dict) and candidate.keys() == {'phase', 'receipt'}:
+                        phase, receipt = candidate['phase'], candidate['receipt']
+                        valid_receipt = isinstance(receipt, str) and re.fullmatch(r'[a-f0-9]{64}', receipt)
+                        if (phase == 'unprepared' and receipt is None) or (phase == 'importing' and valid_receipt):
+                            actions['prepare-room-candidate'] = args
+                        elif phase == 'prepared' and valid_receipt:
+                            actions['verify-room-candidate'] = (*args, '--verify-only')
+                            actions['select-room-candidate'] = (*args, '--select-community', '--yes', '--candidate-receipt', receipt)
+                    return actions
         except (ValueError, RecursionError):
             pass
     return {}
@@ -798,7 +838,8 @@ def tui_relay_overview(execute, ui):
             message = f'tui_relay_{action}_confirm' if action in ('register','stop',*archive_actions) else 'tui_relay_start_confirm'
             arguments = archive_actions.get(action, ())
             prompt = text(message,lang)
-            if action == 'publish-room-checkpoint':
+            candidate_action = action.endswith('-room-candidate')
+            if candidate_action or action == 'publish-room-checkpoint':
                 prompt = prompt.format(operation=arguments[1])
             if ui.approve(label,prompt):
                 current = tui_relay_supervisor_snapshot(execute)
@@ -807,7 +848,8 @@ def tui_relay_overview(execute, ui):
                 else:
                     allowed = action in tui_relay_supervisor_actions(current)
                 if allowed:
-                    ui.run(label,('relay-authority',action,*arguments))
+                    command = 'room-candidate' if candidate_action else action
+                    ui.run(label,('relay-authority',command,*arguments))
                 else:
                     ui.show(label,text('tui_relay_action_changed',lang))
                 selected = 0
@@ -1344,8 +1386,13 @@ def relay_authority_command(controller, args):
             raise ValueError('Invalid Relay room candidate timeout')
         if args.yes != args.select_community:
             raise ValueError('Community volume selection requires both --select-community and --yes')
+        if args.candidate_receipt is not None and (not args.select_community
+                or not re.fullmatch(r'[a-f0-9]{64}', args.candidate_receipt)):
+            raise ValueError('Candidate receipt requires confirmed Community volume selection')
         options = dict(deadline=time.monotonic() + args.timeout_seconds, attachment_limit=args.attachment_limit,
                        byte_limit=args.relay_byte_limit, room_byte_limit=args.room_byte_limit)
+        if args.candidate_receipt is not None:
+            options['expected_candidate'] = args.candidate_receipt
         receipt = (controller.select_relay_recovery_community(args.checkpoint, **options) if args.select_community
                    else prepare_relay_recovery_room(controller, args.checkpoint, **options, verify_only=args.verify_only))
         print(json.dumps({'status': 'selected' if args.select_community else 'prepared',
@@ -1381,16 +1428,19 @@ def relay_authority_command(controller, args):
     if args.action == 'archive-status':
         from .relay_checkpoint_archive import observe_retired_relay_room
         from .relay_checkpoint_operator import observe_relay_checkpoint_operator
-        capture_runtime = retry_operation = None
+        capture_runtime = retry_operation = candidate = None
         supervisor = _relay_supervisor_state()
         try:
             if supervisor == 'active' and read_relay_overview(controller.directory)['hostState'] == 'checkpoint':
                 capture_runtime = observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid())
             elif supervisor in ('inactive', 'failed'):
-                retry_operation = observe_retired_relay_room(controller, time.monotonic() + 2)
+                retry_operation, candidate = observe_retired_relay_room(controller, time.monotonic() + 2)
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
             pass
-        print(json.dumps({'captureRuntime': capture_runtime, 'retryOperation': retry_operation}))
+        result = {'captureRuntime': capture_runtime, 'retryOperation': retry_operation}
+        if candidate is not None:
+            result['candidate'] = candidate
+        print(json.dumps(result))
         return 0
     if args.action == 'checkpoint-room':
         from .relay_checkpoint_operator import request_relay_checkpoint
@@ -1497,6 +1547,7 @@ def arguments(argv):
     candidate_action.add_argument('--verify-only', action='store_true')
     candidate_action.add_argument('--select-community', action='store_true')
     room_candidate.add_argument('--yes', action='store_true')
+    room_candidate.add_argument('--candidate-receipt', help='select only the exact confirmed candidate receipt')
     room_candidate.add_argument('--timeout-seconds', type=int, default=300)
     room_candidate.add_argument('--attachment-limit', type=int, default=4096)
     room_candidate.add_argument('--relay-byte-limit', type=int, default=64 * 1024**3)
@@ -1509,6 +1560,9 @@ def arguments(argv):
     args = p.parse_args(argv)
     if args.command == 'relay-authority' and args.action == 'room-candidate' and args.yes != args.select_community:
         p.error('Community volume selection requires both --select-community and --yes')
+    if (args.command == 'relay-authority' and args.action == 'room-candidate' and args.candidate_receipt is not None
+            and (not args.select_community or not re.fullmatch(r'[a-f0-9]{64}', args.candidate_receipt))):
+        p.error('Candidate receipt requires confirmed Community volume selection')
     if not args.command and not args.self_test:
         p.error('Choose a command')
     return args
