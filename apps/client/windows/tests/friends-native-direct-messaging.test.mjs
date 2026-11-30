@@ -5,8 +5,9 @@ import revocations from '../electron/friends-consent-revocations.cjs';
 import refreshWorker from '../electron/friends-consent-refresh-worker.cjs';
 
 const { createNativeFriendsDirectMessaging } = messaging;
-const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, retireFriendsDirectRouteFromTransaction,
-  trackFriendsConsentFromTransaction } = revocations;
+const { acceptedConsentBinding, listFriendsConsentRevocations, maxFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
+  queueFriendsConsentRevocationsFromTransaction, retireFriendsDirectRouteFromTransaction,
+  settleFriendsConsentRevocationFromTransaction, trackFriendsConsentFromTransaction } = revocations;
 const id = digit => digit.repeat(64);
 
 test('a dedicated inbox mailbox closes without lookup handoff if the saved offer was retired', async t => {
@@ -77,13 +78,10 @@ test('all admitted inbox Relays enter the same worker queue and retired routes a
   const localProfileId = id('a');
   const localDeviceId = id('b');
   const routeId = number => number.toString(16).padStart(64, '0');
-  const controllers = [];
   const received = [];
   const subscriber = new AbortController();
-  t.after(() => {
-    subscriber.abort();
-    controllers.forEach(controller => controller.abort());
-  });
+  const lease = new AbortController();
+  t.after(() => { subscriber.abort(); lease.abort(); });
   const direct = createNativeFriendsDirectMessaging({
     api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } }, devices: { get() {} },
     consent: { authorize() { assert.fail('Scheduling a route must not open it'); } }, textTTL: 1000,
@@ -92,9 +90,15 @@ test('all admitted inbox Relays enter the same worker queue and retired routes a
   direct.inbox.subscribeRoutes({ profileId: localProfileId, deviceId: localDeviceId,
     signal: subscriber.signal, replaceRoutes(routes) { received.push(routes); } });
   const active = { observedAtMs: 10_000, expiresAtMs: 22_000, sendRevision: 1, receiveRevision: 2 };
-  for (let index = 1; index <= 18; index++) {
-    const lease = new AbortController();
-    controllers.push(lease);
+  const records = new Map();
+  const storage = { transaction: work => work({ readInboxActivityHead() {},
+    getState(namespace, key) {
+      const data = records.get(namespace + '.' + key);
+      return data ? Buffer.from(data) : null;
+    },
+    putState(namespace, key, data) { records.set(namespace + '.' + key, Buffer.from(data)); },
+  }) };
+  async function addRoute(index) {
     const digest = routeId(index + 300);
     const route = { relayId: routeId(index), generationId: id('7'), origin: `https://relay-${index}.pawtalk.net`, tlsFingerprint: id('8') };
     const job = { peerProfileId: routeId(index + 100), localDeviceId, peerDeviceId: routeId(index + 200),
@@ -102,30 +106,34 @@ test('all admitted inbox Relays enter the same worker queue and retired routes a
       pairRevision: 1, friendSinceMs: 8000, expiresAtMs: 20_000, direction: 'outgoing', route, selectionRevision: 1 };
     const context = { localProfileId, ...job };
     const binding = acceptedConsentBinding(localProfileId, job);
-    const records = new Map();
-    const storage = { transaction: work => work({ readInboxActivityHead() {},
-      getState(namespace, key) {
-        const data = records.get(namespace + '.' + key);
-        return data ? Buffer.from(data) : null;
-      },
-      putState(namespace, key, data) { records.set(namespace + '.' + key, Buffer.from(data)); },
-    }) };
-    await storage.transaction(tx => trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest, routeExpiresAtMs: 22_000,
+    assert.equal(await storage.transaction(tx => trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest, routeExpiresAtMs: 22_000,
       nowMs: 10_000, direct: { context, binding, pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32)]).toString('base64url'),
-        authority: { grantId: 'test-grant', grantRevision: 1, localRosterHead: id('1'), peerRosterHead: id('9') } } }));
+        authority: { grantId: 'test-grant', grantRevision: 1, localRosterHead: id('1'), peerRosterHead: id('9') } } })), true);
     assert.equal(await storage.transaction(tx => noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding, ...active })), true);
     assert.equal(await direct.acceptedConsent.onActiveSnapshot({ snapshot: { status: 'active-snapshot', digest, binding, context, ...active },
       storage, leaseSignal: lease.signal, requireCurrent: () => !lease.signal.aborted }), true);
   }
+  for (let index = 1; index <= maxFriendsDirectRoutes; index++) await addRoute(index);
   const first = received.at(-1);
-  assert.equal(new Set(first.map(route => route.relayId)).size, 18);
-  controllers[0].abort();
+  assert.equal(new Set(first.map(route => route.relayId)).size, maxFriendsDirectRoutes);
+  await storage.transaction(tx => queueFriendsConsentRevocationsFromTransaction(tx, {
+    localProfileId, peerProfileId: routeId(101), nowMs: 10_000,
+  }));
+  const [revoked] = await listFriendsConsentRevocations({ storage, localProfileId, nowMs: 10_000 });
+  assert.equal(await storage.transaction(tx => settleFriendsConsentRevocationFromTransaction(tx, {
+    localProfileId, digest: revoked.digest, requestId: revoked.requestId, nowMs: 10_000,
+  })), true);
+  await addRoute(maxFriendsDirectRoutes + 1);
   const next = received.at(-1);
-  assert.equal(next.length, 17);
-  assert.ok(next.every(route => route.relayId !== routeId(1) && route.open === first.find(candidate => candidate.id === route.id)?.open));
+  assert.equal(next.length, maxFriendsDirectRoutes);
+  assert.ok(next.every(route => route.relayId !== routeId(1)));
+  assert.ok(next.some(route => route.relayId === routeId(maxFriendsDirectRoutes + 1)));
+  assert.ok(next.every(route => route.relayId === routeId(maxFriendsDirectRoutes + 1) ||
+    route.open === first.find(candidate => candidate.id === route.id)?.open));
+  assert.ok(received.slice(1).every(routes => routes.length > 0));
   subscriber.abort();
   const total = received.length;
-  controllers[1].abort();
+  lease.abort();
   assert.equal(received.length, total);
 });
 

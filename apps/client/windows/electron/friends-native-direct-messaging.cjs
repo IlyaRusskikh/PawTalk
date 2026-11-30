@@ -340,12 +340,29 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return state;
   }
 
+  async function readDirectRouteSnapshot({ storage, profileId, leaseSignal, requireCurrent }) {
+    // Keep entries installed while this read was in flight. They came from a
+    // separate authorized read that may have seen a later durable revision.
+    const previous = [...entries].filter(([, entry]) => entry.storage === storage && entry.leaseSignal === leaseSignal &&
+      entry.snapshot.context.localProfileId === profileId);
+    const records = await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() });
+    if (leaseSignal.aborted || requireCurrent() !== true) return [];
+    const active = new Set(records.filter(record => record.active).map(record => record.digest));
+    let retired = false;
+    for (const [key, entry] of previous) {
+      if (entries.get(key) !== entry || active.has(entry.record.digest)) continue;
+      forget(key, entry);
+      retired = true;
+    }
+    if (retired) for (const subscriber of subscribers) refresh(subscriber);
+    return records;
+  }
+
   async function onActiveSnapshot({ snapshot, storage, leaseSignal, requireCurrent }) {
     if (!snapshot?.digest || !leaseSignal || leaseSignal.aborted || !requireCurrent()) return;
     const { localProfileId } = snapshot.context;
-    const record = await storage.transaction(tx => readFriendsDirectRouteFromTransaction(tx, {
-      localProfileId, digest: snapshot.digest, nowMs: clock(),
-    }));
+    const records = await readDirectRouteSnapshot({ storage, profileId: localProfileId, leaseSignal, requireCurrent });
+    const record = records.find(candidate => candidate.digest === snapshot.digest);
     if (record?.direct.binding !== snapshot.binding) return;
     const previous = entries.get(entryKey(record.direct.context))?.snapshot;
     const installed = install(record, { storage, leaseSignal, requireCurrent });
@@ -535,7 +552,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
     const state = recoveryState(leaseSignal);
     const refresh = await refreshSamePairs({ storage, profileId, leaseSignal, signal, requireCurrent }, state, live);
-    const records = await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() });
+    const records = await readDirectRouteSnapshot({ storage, profileId, leaseSignal, requireCurrent: live });
     for (const record of records) install(record, { storage, leaseSignal, requireCurrent });
     const remaining = records.filter(record => !state.verified.has(record.digest));
     const after = remaining.findIndex(record => record.digest === state.after);
