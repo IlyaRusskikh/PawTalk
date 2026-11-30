@@ -30,10 +30,16 @@ const (
 	relayRequestReceive
 	relayDirectSend
 	relayDirectReceive
+	relayOwnDeviceSend
+	relayOwnDeviceReceive
 )
 
 func (scope relayRequestScope) valid() bool {
-	return scope != 0 && scope&^(relayRequestSubmit|relayRequestReceive|relayDirectSend|relayDirectReceive) == 0
+	return scope.ownDevice() || scope != 0 && scope&^(relayRequestSubmit|relayRequestReceive|relayDirectSend|relayDirectReceive) == 0
+}
+
+func (scope relayRequestScope) ownDevice() bool {
+	return scope == relayOwnDeviceSend || scope == relayOwnDeviceReceive
 }
 
 type relaySessionClaim struct {
@@ -133,6 +139,7 @@ type relaySessionRuntime struct {
 	limits             relaySessionLimits
 	clock              func() time.Time
 	authorize          authorizeRelaySession
+	ownDeviceSync      bool // qualified owner sets before serving; disabled by default
 	closed             bool
 	lastMS             int64
 	pending            map[string]relaySessionChallenge
@@ -206,7 +213,7 @@ func (runtime *relaySessionRuntime) stopFenced() {
 }
 
 func (runtime *relaySessionRuntime) begin(claim relaySessionClaim, binding [32]byte) (relaySessionChallenge, error) {
-	if !claim.valid() || binding == [32]byte{} {
+	if !claim.valid() || binding == [32]byte{} || (claim.Scopes.ownDevice() && !runtime.ownDeviceSync) {
 		return relaySessionChallenge{}, errRelaySessionDenied
 	}
 	nonce, err := randomHex(32)
@@ -238,7 +245,14 @@ func (runtime *relaySessionRuntime) begin(claim relaySessionClaim, binding [32]b
 
 func (runtime *relaySessionRuntime) checkAuthority(ctx context.Context, tx membershipIdentityQuery, claim relaySessionClaim,
 	scope relayRequestScope, now time.Time) (relaySessionAuthority, error) {
-	authority, err := runtime.authorize(ctx, tx, runtime.scope, claim, scope, now)
+	authorize := runtime.authorize
+	if claim.Scopes.ownDevice() {
+		if !runtime.ownDeviceSync || scope != claim.Scopes {
+			return relaySessionAuthority{}, errRelaySessionDenied
+		}
+		authorize = authorizeRelayOwnDeviceSession
+	}
+	authority, err := authorize(ctx, tx, runtime.scope, claim, scope, now)
 	if err != nil {
 		return relaySessionAuthority{}, err
 	}

@@ -2,7 +2,7 @@
 
 const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto');
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
-const { signRelayDeviceChallenge, signRelayRosterPublication } = require('./dm-relay-session.cjs');
+const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
@@ -89,14 +89,22 @@ class FriendsDeviceIdentity {
     });
   }
 
-  async signRelayChallenge({ socket, expected, challenge, maxChallengeMs, maxClockSkewMs, clock, withCurrent }) {
+  async signRelayChallenge(input) {
+    return this.#signRelayChallenge(input, signRelayDeviceChallenge);
+  }
+
+  async signRelayOwnDeviceChallenge(input) {
+    return this.#signRelayChallenge(input, signRelayOwnDeviceChallenge);
+  }
+
+  async #signRelayChallenge({ socket, expected, challenge, maxChallengeMs, maxClockSkewMs, clock, withCurrent }, signChallenge) {
     // Snapshot the caller's authorization and received wire facts across the
     // protected storage read. The transcript signer checks both snapshots.
     const selected = { ...expected };
     const received = { ...challenge };
     return this.#use(selected.profileId, (_slot, key) => {
       if (key === null) throw failure('FRIENDS_DEVICE_REQUIRED', 'Friends device key is missing');
-      const signCurrent = () => signRelayDeviceChallenge({
+      const signCurrent = () => signChallenge({
         socket, expected: selected, challenge: received, deviceKey: key, maxChallengeMs, maxClockSkewMs, clock,
       });
       return withCurrent ? withCurrent(signCurrent) : signCurrent();

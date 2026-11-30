@@ -15,6 +15,7 @@ import (
 const (
 	relayDeviceMailboxRouteTable    = "relay_device_mailbox_route_revision"
 	relayDirectRoutePermissionTable = "relay_direct_route_permissions"
+	relayOwnDevicePermissionTable   = "relay_own_device_permissions"
 	relaySignalIdentityTable        = "relay_signal_identities"
 	relayDeviceMailboxTable         = "relay_device_mailbox"
 	relayDeviceMailboxAckTable      = "relay_device_mailbox_ack"
@@ -34,6 +35,7 @@ var relayOptionalMailboxTables = []string{
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
+	relayOwnDevicePermissionTable,
 	relaySignalIdentityTable,
 	relaypolicy.ReadReceiptCapabilityTable,
 	relayRosterHistoryTable,
@@ -61,6 +63,7 @@ var relayResetTables = []string{
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
+	relayOwnDevicePermissionTable,
 	relaySignalIdentityTable,
 	relaypolicy.ReadReceiptCapabilityTable,
 	relayRosterHistoryTable,
@@ -100,6 +103,7 @@ var relayScopedResetTables = []string{
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
+	relayOwnDevicePermissionTable,
 	relaySignalIdentityTable,
 	relaypolicy.ReadReceiptCapabilityTable,
 	relayRosterHistoryTable,

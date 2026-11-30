@@ -16,6 +16,19 @@ type DeviceInboxCandidate struct {
 // allows even a fully filtered page to advance without reading broker payloads.
 func DeviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	profileID, deviceID, grantID string, after DeviceEnvelopeKey) ([]DeviceInboxCandidate, error) {
+	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, "", after)
+}
+
+func OwnDeviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	profileID, deviceID, grantID, senderDevice string, after DeviceEnvelopeKey) ([]DeviceInboxCandidate, error) {
+	if !validGrantID(senderDevice) || senderDevice == deviceID {
+		return nil, ErrDeviceEnvelopeUnavailable
+	}
+	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, senderDevice, after)
+}
+
+func deviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	profileID, deviceID, grantID, senderDevice string, after DeviceEnvelopeKey) ([]DeviceInboxCandidate, error) {
 	if tx == nil || !scope.valid() || !validGrantID(profileID) || !validGrantID(deviceID) || !validGrantID(grantID) {
 		return nil, ErrDeviceEnvelopeUnavailable
 	}
@@ -29,9 +42,12 @@ func DeviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		 WHERE m.relay_id = ? AND m.generation_id = ? AND m.recipient_id = ? AND m.recipient_device_id = ?
 		   AND m.recipient_grant_id = ?
+		   AND ((? = '' AND substr(m.envelope_id,1,4) <> 'own-')
+		     OR (? <> '' AND m.sender_id = m.recipient_id AND m.sender_device_id = ? AND substr(m.envelope_id,1,4) = 'own-'))
 		   AND (m.sender_id, m.sender_device_id, m.envelope_id) > (?, ?, ?)
 		 ORDER BY m.sender_id, m.sender_device_id, m.envelope_id
 		 LIMIT ?`, scope.RelayID, scope.GenerationID, profileID, deviceID, grantID,
+		senderDevice, senderDevice, senderDevice,
 		after.SenderID, after.SenderDeviceID, after.EnvelopeID, DeviceInboxPageLimit)
 	if err != nil {
 		return nil, err

@@ -127,6 +127,20 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 	if err != nil {
 		return "", err
 	}
+	ownPresent, err := relayStrictRouteTablePresent(ctx, tx, relayOwnDevicePermissionTable)
+	if err != nil {
+		return "", err
+	}
+	if ownPresent {
+		projection := relayAuthorityRows{"own-device-permissions", `
+			SELECT json_array(profile_id,sender_device_id,recipient_device_id,
+				roster_head,grant_id,revision,expires_at_ms,revoked)
+			FROM main.relay_own_device_permissions WHERE relay_id=? AND generation_id=?
+			ORDER BY profile_id,sender_device_id,recipient_device_id`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	if present {
 		projection := relayAuthorityRows{"direct-route-consent", `
 			SELECT json_array(first_profile,first_device,second_profile,second_device,

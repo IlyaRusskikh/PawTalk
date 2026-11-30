@@ -23,7 +23,7 @@ func VerifyDeviceMailboxBrokerCheckpoint(ctx context.Context, tx *sql.Tx, scope 
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT s.sender_id, s.sender_device_id, s.envelope_id, s.charged_bytes,
-		       m.ciphertext_bytes, m.ciphertext_digest, m.expires_at_ms, m.broker_sequence,
+		       m.ciphertext_bytes, m.ciphertext_digest, m.expires_at_ms, m.broker_sequence, m.recipient_id, m.recipient_device_id,
 		       a.envelope_id IS NOT NULL, r.envelope_id IS NOT NULL
 		  FROM main.relay_device_mailbox_broker_slots AS s
 		  LEFT JOIN main.relay_device_mailbox AS m USING (relay_id,generation_id,sender_id,sender_device_id,envelope_id)
@@ -39,18 +39,20 @@ func VerifyDeviceMailboxBrokerCheckpoint(ctx context.Context, tx *sql.Tx, scope 
 		var key DeviceEnvelopeKey
 		var charged int64
 		var size, expires, sequence sql.NullInt64
+		var recipient, recipientDevice sql.NullString
 		var digest []byte
 		var acknowledged, released bool
 		if err := rows.Scan(&key.SenderID, &key.SenderDeviceID, &key.EnvelopeID, &charged,
-			&size, &digest, &expires, &sequence, &acknowledged, &released); err != nil {
+			&size, &digest, &expires, &sequence, &recipient, &recipientDevice, &acknowledged, &released); err != nil {
 			return 0, err
 		}
-		if !validGrantID(key.SenderID) || !validGrantID(key.SenderDeviceID) || !validGrantID(key.EnvelopeID) ||
+		if !validGrantID(key.SenderID) || !validGrantID(key.SenderDeviceID) || !validDeviceEnvelopeStorageID(key.EnvelopeID) ||
 			(acknowledged && (!sequence.Valid || sequence.Int64 <= 0)) || (released && !acknowledged) {
 			return 0, ErrDeviceMailboxJournal
 		}
 		if size.Valid && (size.Int64 <= 0 || size.Int64 > maxPayload ||
-			!expires.Valid || expires.Int64 <= 0 || len(digest) != sha256.Size) {
+			!expires.Valid || expires.Int64 <= 0 || len(digest) != sha256.Size ||
+			!(DeviceEnvelopeAddress{DeviceEnvelopeKey: key, RecipientID: recipient.String, RecipientDeviceID: recipientDevice.String}).valid()) {
 			return 0, ErrDeviceMailboxJournal
 		}
 		record, terminal, err := lookup(ctx, deviceEnvelopeBrokerKey(scope, key))

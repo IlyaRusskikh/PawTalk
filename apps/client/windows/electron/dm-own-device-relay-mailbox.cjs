@@ -1,0 +1,182 @@
+'use strict';
+
+const https = require('node:https');
+const { openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
+const { relayMailboxWire } = require('./dm-relay-mailbox.cjs');
+const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
+
+const { MailboxAgent, mailboxTarget, openPinnedMailboxSocket, guardedSend, readMailboxResponse,
+  challengeFrom, credentialFrom, sequenceFrom, pendingFrom, envelopeFrom, acknowledgementFrom, mailboxError,
+  isShape, hex, timestamp, maxControlBytes, maxPendingPageBytes, requestTimeoutMs } = relayMailboxWire;
+const endpoint = '/api/dm/v1/mailbox';
+const addressFields = ['senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId', 'envelopeId'];
+const packetFields = ['address', 'expiresAtMs', 'routeRevision'];
+const maxPacketBytes = 2048;
+
+async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAutomaticRelayTLS, signal, clock = Date.now }) {
+  const authority = readOwnDeviceSyncAuthority(capability);
+  if (!authority || typeof devices?.signRelayOwnDeviceChallenge !== 'function' || typeof openTLS !== 'function' ||
+      typeof clock !== 'function' || !(signal instanceof AbortSignal) || !authority.current()) throw mailboxError('DENIED');
+  const { context, role, deviceId } = capability;
+  const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs, route } = context;
+  const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
+  const scopes = role === 'sender' ? 16 : 32;
+  const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
+  const target = mailboxTarget(origin, selected);
+  const socket = await openPinnedMailboxSocket(origin, target, selected, signal, openTLS);
+  const agent = new MailboxAgent(socket);
+  const url = new URL(endpoint, target);
+  const lifetime = new AbortController();
+  let credential;
+  let busy = false;
+
+  const requireCurrent = () => !signal.aborted && !lifetime.signal.aborted && !socket.destroyed && authority.current();
+
+  function requireLive(operationSignal) {
+    if (!requireCurrent() || operationSignal?.aborted || !socket.writable) throw mailboxError('CLOSED');
+  }
+
+  function close() {
+    if (lifetime.signal.aborted) return;
+    lifetime.abort();
+    credential = undefined;
+    signal.removeEventListener('abort', close);
+    agent.destroy();
+    socket.destroy();
+  }
+
+  signal.addEventListener('abort', close, { once: true });
+  socket.on('error', close);
+  socket.once('end', close);
+  socket.once('close', close);
+
+  async function exchange(payload, limit, operationSignal) {
+    requireLive(operationSignal);
+    const body = Buffer.from(JSON.stringify(payload));
+    if (body.length > maxControlBytes) throw mailboxError('INVALID');
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
+    if (credential) headers.Authorization = 'Bearer ' + credential;
+    const signals = [lifetime.signal, AbortSignal.timeout(requestTimeoutMs)];
+    if (operationSignal) signals.push(operationSignal);
+    return new Promise((resolve, reject) => {
+      const request = https.request(url, {
+        method: 'POST', agent, headers, maxHeaderSize: 8192, signal: AbortSignal.any(signals),
+      }, response => {
+        if (payload.op === 'finish' && response.statusCode === 200) {
+          const capability = response.headersDistinct['pawtalk-own-device-sync'];
+          if (capability?.length !== 1 || capability[0] !== '1') {
+            reject(mailboxError('DENIED'));
+            return;
+          }
+        }
+        readMailboxResponse(response, socket, limit, resolve, reject);
+      });
+      request.once('socket', actual => {
+        if (actual !== socket) request.destroy(mailboxError('CLOSED'));
+      });
+      request.once('upgrade', (_response, upgraded) => {
+        upgraded.destroy();
+        reject(mailboxError('PROTOCOL'));
+      });
+      request.once('error', error => reject(mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED')));
+      request.end(body);
+    });
+  }
+
+  async function run(payload, parse, withSend, operationSignal, limit = maxControlBytes) {
+    if (typeof withSend !== 'function' || (operationSignal !== undefined && !(operationSignal instanceof AbortSignal))) {
+      throw mailboxError('INVALID');
+    }
+    if (busy) throw mailboxError('BUSY');
+    busy = true;
+    try {
+      const reply = await guardedSend(() => exchange(payload, limit, operationSignal), undefined, withSend,
+        () => requireLive(operationSignal));
+      const result = await authority.withCurrent(() => {
+        requireLive(operationSignal);
+        return { value: parse(reply) };
+      });
+      if (!result) throw mailboxError('DENIED');
+      return result.value;
+    } catch (error) {
+      if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' || error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') close();
+      throw error;
+    } finally {
+      busy = false;
+    }
+  }
+
+  const handshakeSend = start => authority.withCurrent(start);
+  try {
+    const challenge = await run({ op: 'begin', profileId, deviceId, rosterHead, scopes },
+      reply => challengeFrom(reply, selected), handshakeSend);
+    const proof = await devices.signRelayOwnDeviceChallenge({ socket, expected: selected, challenge, clock });
+    if (!isShape(proof, ['nonce', 'signature']) || proof.nonce !== challenge.nonce ||
+        typeof proof.signature !== 'string' || proof.signature.length !== 86 ||
+        Buffer.from(proof.signature, 'base64url').toString('base64url') !== proof.signature) throw mailboxError('PROTOCOL');
+    credential = await run({ op: 'finish', nonce: proof.nonce, signature: proof.signature }, credentialFrom, handshakeSend);
+  } catch (error) {
+    close();
+    throw error;
+  }
+
+  function exactPacket(input, field) {
+    const packet = input?.address;
+    const keys = field ? [...packetFields, field] : packetFields;
+    if (!isShape(input, keys) || Reflect.ownKeys(input).length !== keys.length ||
+        !isShape(packet, addressFields) || Reflect.ownKeys(packet).length !== addressFields.length ||
+        packet.senderProfileId !== profileId || packet.recipientProfileId !== profileId || packet.senderDeviceId !== senderDeviceId ||
+        packet.recipientDeviceId !== recipientDeviceId || !hex(packet.envelopeId) || input.routeRevision !== routeRevision ||
+        !timestamp(input.expiresAtMs) || input.expiresAtMs > expiresAtMs) throw mailboxError('INVALID');
+    return packet.envelopeId;
+  }
+
+  if (role === 'sender') return Object.freeze({ role, deviceId, context, requireCurrent, close,
+    async submit(input, { signal, withSend } = {}) {
+      const envelopeId = exactPacket(input, 'ciphertext');
+      if (!Buffer.isBuffer(input.ciphertext) || !input.ciphertext.length || input.ciphertext.length > maxPacketBytes) throw mailboxError('INVALID');
+      return run({ op: 'submitOwnDeviceSync', recipientId: profileId, recipientDeviceId, envelopeId, expiresAtMs: input.expiresAtMs,
+        ciphertext: input.ciphertext.toString('base64'), routeRevision }, reply => {
+        sequenceFrom(reply);
+        return { status: 'accepted' };
+      }, withSend, signal);
+    },
+  });
+
+  return Object.freeze({ role, deviceId, context, requireCurrent, close,
+    async pending(cursor = null, { signal } = {}) {
+      if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
+      return run({ op: 'pendingOwnDeviceSync', senderDeviceId, routeRevision, cursor }, reply => {
+        const page = pendingFrom(reply, cursor);
+        const items = page.items.map(row => {
+          if (row.senderId !== profileId || row.senderDeviceId !== senderDeviceId || row.expiresAtMs > expiresAtMs) {
+            throw mailboxError('PROTOCOL');
+          }
+          return Object.freeze({ address: Object.freeze({ senderProfileId: profileId, senderDeviceId,
+            recipientProfileId: profileId, recipientDeviceId, envelopeId: row.envelopeId }),
+          expiresAtMs: row.expiresAtMs, routeRevision });
+        });
+        return Object.freeze({ items: Object.freeze(items), nextCursor: page.nextCursor });
+      }, handshakeSend, signal, maxPendingPageBytes);
+    },
+    async fetch(input, { signal, withSend } = {}) {
+      const envelopeId = exactPacket(input);
+      return run({ op: 'fetchOwnDeviceSync', senderId: profileId, senderDeviceId, envelopeId, routeRevision }, reply => {
+        const packet = envelopeFrom(reply);
+        if (packet.ciphertext.length > maxPacketBytes || packet.expiresAtMs !== input.expiresAtMs) throw mailboxError('PROTOCOL');
+        return packet;
+      }, withSend, signal);
+    },
+    async acknowledge(input, { signal, withSend } = {}) {
+      const envelopeId = exactPacket(input, 'digest');
+      if (!hex(input.digest)) throw mailboxError('INVALID');
+      return run({ op: 'acknowledgeOwnDeviceSync', senderId: profileId, senderDeviceId, envelopeId, routeRevision, digest: input.digest },
+        reply => {
+          acknowledgementFrom(reply);
+          return { status: 'acknowledged' };
+        }, withSend, signal);
+    },
+  });
+}
+
+module.exports = { openOwnDeviceRelayMailbox };

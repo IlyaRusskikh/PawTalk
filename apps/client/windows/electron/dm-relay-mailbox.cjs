@@ -1474,5 +1474,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   return mailbox;
 }
 
+// Shared pinned HTTP primitives for the separate own-device protocol lane.
+const relayMailboxWire = Object.freeze({ MailboxAgent, mailboxTarget, openPinnedMailboxSocket, guardedSend, readMailboxResponse,
+  challengeFrom, credentialFrom, sequenceFrom, pendingFrom, envelopeFrom, acknowledgementFrom, mailboxError,
+  isShape, hex, timestamp, maxControlBytes, maxPendingPageBytes, requestTimeoutMs });
+
 module.exports = { openRelayMailbox, publishRelayRoster, requireDirectMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute,
-  readAuthenticatedFriendResolutionRoute };
+  readAuthenticatedFriendResolutionRoute, relayMailboxWire };

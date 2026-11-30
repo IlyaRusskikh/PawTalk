@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -27,9 +29,22 @@ type DeviceEnvelopeAddress struct {
 	RecipientDeviceID string
 }
 
+const OwnDeviceEnvelopePrefix = "own-"
+
+func validDeviceEnvelopeStorageID(value string) bool {
+	wire, own := strings.CutPrefix(value, OwnDeviceEnvelopePrefix)
+	if !own {
+		return validGrantID(value)
+	}
+	decoded, err := hex.DecodeString(wire)
+	return len(decoded) == sha256.Size && err == nil && hex.EncodeToString(decoded) == wire
+}
+
 func (address DeviceEnvelopeAddress) valid() bool {
-	return validGrantID(address.SenderID) && validGrantID(address.SenderDeviceID) && validGrantID(address.EnvelopeID) &&
-		validGrantID(address.RecipientID) && validGrantID(address.RecipientDeviceID)
+	return validGrantID(address.SenderID) && validGrantID(address.SenderDeviceID) && validDeviceEnvelopeStorageID(address.EnvelopeID) &&
+		validGrantID(address.RecipientID) && validGrantID(address.RecipientDeviceID) &&
+		(!strings.HasPrefix(address.EnvelopeID, OwnDeviceEnvelopePrefix) ||
+			address.SenderID == address.RecipientID && address.SenderDeviceID != address.RecipientDeviceID)
 }
 
 type DeviceEnvelope struct {

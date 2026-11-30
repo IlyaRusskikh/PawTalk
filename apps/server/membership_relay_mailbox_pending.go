@@ -19,8 +19,10 @@ const (
 )
 
 type relayInboxCursorScope struct {
-	binding    [32]byte
-	credential [32]byte
+	binding       [32]byte
+	credential    [32]byte
+	senderDevice  string
+	routeRevision int64
 }
 
 type relayInboxCursor[K comparable] struct {
@@ -110,19 +112,43 @@ func (mailbox relayDeviceMailbox) discover(ctx context.Context, binding [32]byte
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectReceive)
+		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, mailbox.receiveScope())
 		if err != nil {
 			return err
 		}
 		deadline = time.UnixMilli(session.ExpiresMS)
-		candidates, err := relaypolicy.DeviceInboxCandidates(ctx, tx, gate.authority.scope,
-			session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, after)
+		var candidates []relaypolicy.DeviceInboxCandidate
+		if mailbox.ownDeviceRevision != 0 {
+			address := relaypolicy.DeviceEnvelopeAddress{
+				DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: session.Claim.ProfileID,
+					SenderDeviceID: mailbox.ownDeviceSender},
+				RecipientID: session.Claim.ProfileID, RecipientDeviceID: session.Claim.DeviceID,
+			}
+			route, routeErr := mailbox.ownDeviceRoute(ctx, tx, gate.authority.scope, address, gate.clock())
+			if routeErr != nil || route.RecipientGrantID != session.GrantID {
+				return errRelayDirectRouteDenied
+			}
+			deadline = earlierRelayDeadline(deadline, route.ExpiresAt)
+			candidates, err = relaypolicy.OwnDeviceInboxCandidates(ctx, tx, gate.authority.scope,
+				session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, mailbox.ownDeviceSender, after)
+		} else {
+			candidates, err = relaypolicy.DeviceInboxCandidates(ctx, tx, gate.authority.scope,
+				session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, after)
+		}
 		if err != nil {
 			return err
 		}
 		for _, candidate := range candidates {
 			key := candidate.DeviceEnvelopeKey
-			if !validHexID(key.SenderID, 64) || !validHexID(key.SenderDeviceID, 64) || !validHexID(key.EnvelopeID, 64) {
+			wireID := key.EnvelopeID
+			if mailbox.ownDeviceRevision != 0 {
+				var own bool
+				wireID, own = ownDeviceWireEnvelopeID(wireID)
+				if !own {
+					return relaypolicy.ErrDeviceMailboxJournal
+				}
+			}
+			if !validHexID(key.SenderID, 64) || !validHexID(key.SenderDeviceID, 64) || !validHexID(wireID, 64) {
 				return relaypolicy.ErrDeviceMailboxJournal
 			}
 			if !candidate.Pending {
@@ -138,7 +164,7 @@ func (mailbox relayDeviceMailbox) discover(ctx context.Context, binding [32]byte
 			expires := earlierRelayDeadline(record.ExpiresAt, window)
 			if record.Sequence != 0 && expires.After(gate.clock()) {
 				deadline = earlierRelayDeadline(deadline, expires)
-				items = append(items, relayPendingEnvelope{key.SenderID, key.SenderDeviceID, key.EnvelopeID, record.ExpiresAt.UnixMilli()})
+				items = append(items, relayPendingEnvelope{key.SenderID, key.SenderDeviceID, wireID, record.ExpiresAt.UnixMilli()})
 			}
 		}
 		if len(candidates) == relaypolicy.DeviceInboxPageLimit {

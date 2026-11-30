@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -32,16 +33,18 @@ type relayDeviceBroker interface {
 }
 
 type relayDeviceMailbox struct {
-	gate            *relayAuthorityGate
-	broker          relayDeviceBroker
-	limits          relaypolicy.FriendRequestQueueLimits
-	maxTTL          time.Duration // trusted operator policy
-	authorize       authorizeRelayDirectRoute
-	friendRequests  *relayFriendRequestPolicy
-	signalPreKeys   *relaySignalPreKeyPolicy
-	attachments     *relayAttachmentMailbox
-	directConsent   *relayDirectConsentHTTPPolicy
-	rosterPublisher *relayRosterPublisher
+	gate              *relayAuthorityGate
+	broker            relayDeviceBroker
+	limits            relaypolicy.FriendRequestQueueLimits
+	maxTTL            time.Duration // trusted operator policy
+	authorize         authorizeRelayDirectRoute
+	friendRequests    *relayFriendRequestPolicy
+	signalPreKeys     *relaySignalPreKeyPolicy
+	attachments       *relayAttachmentMailbox
+	directConsent     *relayDirectConsentHTTPPolicy
+	rosterPublisher   *relayRosterPublisher
+	ownDeviceRevision int64  // set only on the per-operation own-device mailbox view
+	ownDeviceSender   string // exact sender for own-device receive/discovery
 }
 
 type relayDeviceSubmission struct {
@@ -85,6 +88,17 @@ func directRouteRosterDeadline(ctx context.Context, tx membershipIdentityQuery, 
 func (mailbox relayDeviceMailbox) checkRoute(ctx context.Context, tx *sql.Tx, address relaypolicy.DeviceEnvelopeAddress,
 	now time.Time) (relayDirectRouteWindow, error) {
 	scope := mailbox.gate.authority.scope
+	if mailbox.ownDeviceRevision != 0 {
+		if _, own := ownDeviceWireEnvelopeID(address.EnvelopeID); !own || address.SenderID != address.RecipientID ||
+			address.SenderDeviceID == address.RecipientDeviceID ||
+			(mailbox.ownDeviceSender != "" && mailbox.ownDeviceSender != address.SenderDeviceID) {
+			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+		}
+		return mailbox.ownDeviceRoute(ctx, tx, scope, address, now)
+	}
+	if strings.HasPrefix(address.EnvelopeID, relayOwnDeviceEnvelopePrefix) {
+		return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+	}
 	rosterExpiry, err := directRouteRosterDeadline(ctx, tx, scope, address, now)
 	if err != nil {
 		return relayDirectRouteWindow{}, err
@@ -127,7 +141,7 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectSend)
+		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, mailbox.sendScope())
 		if err != nil {
 			return err
 		}
@@ -144,7 +158,8 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if err != nil {
 			return err
 		}
-		if session.GrantID != route.SenderGrantID || (input.RouteRevision != 0 && route.Revision != input.RouteRevision) {
+		if session.GrantID != route.SenderGrantID || (input.RouteRevision != 0 && route.Revision != input.RouteRevision) ||
+			(mailbox.ownDeviceRevision != 0 && input.ExpiresAt.After(route.ExpiresAt)) {
 			return errRelayDirectRouteDenied
 		}
 		envelope = relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: address,
@@ -266,7 +281,7 @@ func ensureRelayDeviceMailbox(ctx context.Context, tx *sql.Tx) error {
 func (mailbox relayDeviceMailbox) checkReceive(ctx context.Context, tx *sql.Tx, binding [32]byte, credential string,
 	key relaypolicy.DeviceEnvelopeKey) (relaypolicy.DeviceMailboxRecord, time.Time, int64, error) {
 	gate := mailbox.gate
-	session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectReceive)
+	session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, mailbox.receiveScope())
 	if err != nil {
 		return relaypolicy.DeviceMailboxRecord{}, time.Time{}, 0, err
 	}

@@ -22,13 +22,13 @@ function denied() {
 // Only trusted main-process code may supply expected. It selects the pinned
 // relay generation, its local Friends device, its verified roster head and
 // the operations it intends to perform on this connection.
-function signRelayDeviceChallenge({
+function signDeviceChallenge({
   socket, expected, challenge, deviceKey, clock = Date.now,
   maxChallengeMs = 10_000, maxClockSkewMs = 5_000,
-}) {
+}, scopeAllowed) {
   if (!expected || !challenge || !claimFields.every(field =>
     hexId(expected[field]) && challenge[field] === expected[field]) ||
-    !Number.isInteger(expected.scopes) || expected.scopes < 1 || expected.scopes > maxKnownScope ||
+    !scopeAllowed(expected.scopes) ||
     challenge.scopes !== expected.scopes || !hexId(challenge.runtimeId, 32) || !hexId(challenge.nonce)) {
     throw denied();
   }
@@ -66,6 +66,14 @@ function signRelayDeviceChallenge({
   }
 }
 
+function signRelayDeviceChallenge(input) {
+  return signDeviceChallenge(input, scope => Number.isInteger(scope) && scope >= 1 && scope <= maxKnownScope);
+}
+
+function signRelayOwnDeviceChallenge(input) {
+  return signDeviceChallenge(input, scope => scope === 16 || scope === 32);
+}
+
 function validRelayPublicationGrant(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[^A-Za-z0-9_-]/.test(value);
 }
@@ -87,4 +95,4 @@ function signRelayRosterPublication({ socket, relayId, generationId, fingerprint
   }
 }
 
-module.exports = { signRelayDeviceChallenge, signRelayRosterPublication, validRelayPublicationGrant };
+module.exports = { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication, validRelayPublicationGrant };

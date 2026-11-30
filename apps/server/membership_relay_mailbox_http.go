@@ -24,12 +24,13 @@ const (
 )
 
 type relayMailboxHTTPHandler struct {
-	mailbox       relayDeviceMailbox
-	enrollment    *relayEnrollmentHTTPPolicy
-	slots         chan struct{}
-	transferSlots chan struct{}
-	inboxCursors  relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
-	friendCursors relayInboxCursors[relaypolicy.FriendRequestInboxKey]
+	mailbox          relayDeviceMailbox
+	enrollment       *relayEnrollmentHTTPPolicy
+	slots            chan struct{}
+	transferSlots    chan struct{}
+	inboxCursors     relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	ownDeviceCursors relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	friendCursors    relayInboxCursors[relaypolicy.FriendRequestInboxKey]
 }
 
 // The caller must register this only for a qualified, supervised Relay. Slots
@@ -146,6 +147,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"grantId", "roster", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "submitOwnDeviceSync":
+		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "routeRevision"}
 	case "submitWithAttachments":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
 	case "reserveAttachment", "reserveAttachmentV2":
@@ -182,6 +185,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "friendCode", "requestId", "knownRevision", "knownHead", "recipientDeviceId"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
+	case "pendingOwnDeviceSync":
+		expected = []string{"senderDeviceId", "routeRevision"}
+		if seen["cursor"] {
+			expected = append(expected, "cursor")
+		}
 	case "claimPreKey":
 		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode"}
 	case "claimConsentPreKey":
@@ -203,8 +211,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"rosterHead", "signalPublicKey", "signature"}
 	case "fetch", "getIdentity":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
+	case "fetchOwnDeviceSync":
+		expected = []string{"senderId", "senderDeviceId", "envelopeId", "routeRevision"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
+	case "acknowledgeOwnDeviceSync":
+		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest", "routeRevision"}
 	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "getConsentSignalIdentity":
 		expected = []string{"digest"}
 	case "getReadReceiptCapability":
@@ -363,6 +375,10 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			return err
 		}
 		written = true
+		if _, own := value.(relayOwnDeviceCredentialReply); own {
+			w.Header().Set("PawTalk-Own-Device-Sync", "1")
+			return writeRelayMailboxHTTP(w, http.StatusOK, value)
+		}
 		if request.op == "finish" && handler.mailbox.friendRequests != nil && handler.mailbox.signalPreKeys != nil {
 			w.Header().Set("PawTalk-Friend-Roster-Chain", "1")
 		}
@@ -488,7 +504,11 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		if err != nil {
 			return err
 		}
-		if err := reply(map[string]string{"credential": credential}); err != nil {
+		var response any = map[string]string{"credential": credential}
+		if mailbox.gate.runtime.ownDeviceCredential(credential, binding) {
+			response = relayOwnDeviceCredentialReply{Credential: credential}
+		}
+		if err := reply(response); err != nil {
 			mailbox.gate.runtime.discardCredential(credential)
 			return err
 		}
@@ -497,6 +517,10 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	credential, err := relayMailboxBearer(authorization)
 	if err != nil {
 		return err
+	}
+	switch request.op {
+	case "submitOwnDeviceSync", "pendingOwnDeviceSync", "fetchOwnDeviceSync", "acknowledgeOwnDeviceSync":
+		return handler.handleOwnDeviceSyncHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "confirmDirectConsent" || request.op == "invalidateDirectConsent" {
 		return mailbox.handleDirectConsentHTTP(ctx, request, binding, credential, reply)
