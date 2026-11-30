@@ -216,6 +216,10 @@ if __name__ == '__main__':
         raise SystemExit(project_runtime_status_fixture(*sys.argv[2:]))
     if sys.argv[1] == 'operations-projection-fixture':
         raise SystemExit(project_operations_fixture(*sys.argv[2:]))
+    if sys.argv[1] == 'operations-inherited-fixture':
+        checkpoint_fixture_setup()
+        relay_host_worker._record_inherited_windows_operations(relay_host_worker._windows_kernel(), *sys.argv[2:])
+        raise SystemExit(0)
     if sys.argv[1] == 'reset-proposal-fixture':
         checkpoint_fixture_setup()
         try:

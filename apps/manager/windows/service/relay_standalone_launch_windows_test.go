@@ -383,13 +383,19 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 			}
 			return strings.TrimSpace(string(output))
 		}
-		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, runtimeBrokerLimit, projectObservation, func(ctx context.Context, operation string) error {
-			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
-			if output, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("publish, verify and import captured room pair: %w\n%s", err, output)
-			}
-			return nil
-		})
+		persistOperations := func(ctx context.Context, attestation []byte) error {
+			return runWindowsRelayOperationsWorker(ctx, attestation, func(parent, input string) *exec.Cmd {
+				return exec.CommandContext(ctx, python, "-B", "-I", fixture, "operations-inherited-fixture", root, parent, input, executable())
+			})
+		}
+		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, runtimeBrokerLimit, projectObservation, persistOperations,
+			func(ctx context.Context, operation string) error {
+				cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					return fmt.Errorf("publish, verify and import captured room pair: %w\n%s", err, output)
+				}
+				return nil
+			})
 		return
 	}
 	const mailbox = "/api/dm/v1/mailbox"
@@ -514,6 +520,7 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 
 func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user string, launch *windowsRelayManagedLaunch,
 	child *windowsRelaySuspendedChild, runtimeBrokerLimit int64, projectObservation func(string, string) string,
+	persistOperations func(context.Context, []byte) error,
 	publish func(context.Context, string) error) {
 	t.Helper()
 	sid, err := windows.StringToSid(user)
@@ -634,10 +641,10 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	operationsUnsupported := runtimeBrokerLimit == 0 || os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1"
 	var retainedOperations string
 	if operationsQualified {
-		result, err := call(windowsRelayObserveOperations, "")
-		verifyWindowsRelayOperationsFixture(t, result, err, runtimeBrokerLimit)
-		retainedOperations = projectObservation("operations-projection-fixture", result)
-		t.Log("Manager persisted and exported the exact operations counts after duplicate observation")
+		attestation := captureTimedWindowsRelayOperationsFixture(t, ctx, &owner, persistOperations)
+		verifyWindowsRelayOperationsFixture(t, attestation, nil, runtimeBrokerLimit)
+		retainedOperations = projectObservation("operations-projection-fixture", attestation)
+		t.Log("background Manager persisted exact operations counts through its inherited worker; a duplicate observation did not accumulate counts")
 	} else if operationsUnsupported {
 		if observed, err := call(windowsRelayObserveOperations, ""); observed != "" || err == nil {
 			t.Fatal("an unsupported writer supplied an operations observation")
@@ -687,6 +694,37 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 			t.Fatalf("publish retired checkpoint: %q, %v", retry, err)
 		}
 	}
+}
+
+func captureTimedWindowsRelayOperationsFixture(t *testing.T, ctx context.Context, owner *windowsRelayResidentOwner,
+	persist func(context.Context, []byte) error) string {
+	t.Helper()
+	scope, cancel := context.WithTimeout(ctx, 5*time.Second)
+	done := make(chan struct{})
+	type collected struct {
+		sample string
+		err    error
+	}
+	result := make(chan collected, 1)
+	go func() {
+		defer close(done)
+		owner.collectOperations(scope, 50*time.Millisecond, func(ctx context.Context, sample []byte) error {
+			err := persist(ctx, sample)
+			result <- collected{string(sample), err}
+			return err
+		})
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case got := <-result:
+		if got.err != nil {
+			t.Fatalf("timed Manager collection could not persist: %v", got.err)
+		}
+		return got.sample
+	case <-scope.Done():
+		t.Fatalf("timed Manager collection did not observe the managed Relay: %v", scope.Err())
+	}
+	return ""
 }
 
 func verifyWindowsRelayOperationsFixture(t *testing.T, attestation string, err error, runtimeBrokerLimit int64) {

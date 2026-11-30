@@ -1,4 +1,5 @@
 import hashlib
+from contextlib import ExitStack
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 from pawtalk_manager import cli, release
 from pawtalk_manager.config import lock
 from pawtalk_manager.controller import read_relay_overview, read_windows_relay_overview
+from pawtalk_manager.relay_operations import read_relay_operations
 
 
 class RelayOverviewTest(unittest.TestCase):
@@ -187,6 +189,48 @@ class RelayOverviewTest(unittest.TestCase):
             self.assertEqual(after['hostState'], 'quarantined')
             self.assertNotIn('runtimeObservation', after)
             self.assertEqual(read_windows_relay_overview(self.directory, deferred), after)
+
+    def test_windows_operations_skips_busy_locks_and_rechecks_head_at_commit(self):
+        checksum = 'b' * 64
+        self.write('installed.json', self.installed | {'windows': {'sha256': checksum}})
+        self.floor()
+        observed = time.time_ns() // 1_000_000
+        sample = {'version': 1, 'observedAtMs': observed, 'coverageStartedAtMs': observed,
+                  'earlierWindowsUnavailable': False,
+                  'windows': [{'startMs': observed - observed % 60_000, 'partial': True, 'counts': {'started': 1}}],
+                  'metrics': {}}
+        signed = {'binding': {'project': self.project, 'relayId': self.authority['relayId'],
+                              'generation': self.authority['generation'], 'runtimeId': 'a' * 32},
+                  'stateBinding': hashlib.sha256((self.directory / 'installed.json').read_bytes()).hexdigest(),
+                  'head': self.head, 'sample': sample}
+
+        with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {checksum: 2}):
+            for name in ('operation.lock', 'relay-operations.lock'):
+                with self.subTest(lock=name), ExitStack() as stack:
+                    def busy():
+                        stack.enter_context(lock(self.directory / name, timeout=0))
+                        return signed
+                    result = read_windows_relay_overview(self.directory, busy, operations=True)
+                    self.assertNotIn('operationsCollected', result)
+
+            def changed():
+                self.floor(committed=self.successor)
+                return signed
+
+            self.assertNotIn('operationsCollected', read_windows_relay_overview(self.directory, changed, operations=True))
+            self.assertEqual(read_relay_operations(self.directory, now_ms=observed), [])
+            self.floor()
+
+            def require_commit_locks():
+                for name in ('operation.lock', 'relay-operations.lock'):
+                    with self.assertRaises(ValueError), lock(self.directory / name, timeout=0):
+                        self.fail('Commit did not hold the required lock')
+
+            with patch('pawtalk_manager.controller.time.time_ns', return_value=observed * 1_000_000):
+                result = read_windows_relay_overview(self.directory, lambda: signed, operations=True,
+                                                     require_live=require_commit_locks)
+            self.assertTrue(result['operationsCollected'])
+            self.assertEqual(read_relay_operations(self.directory, now_ms=observed)[0]['counts'], {'started': 1})
 
     def test_windows_current_reset_requires_exact_authority(self):
         checksum = 'b' * 64

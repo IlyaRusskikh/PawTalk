@@ -98,10 +98,11 @@ func (owner *windowsRelayResidentOwner) beginShutdown() *windowsRelayManagedLaun
 }
 
 type windowsRelayResident struct {
-	owner        *windowsRelayResidentOwner
-	cancel       context.CancelFunc
-	done         chan struct{}
-	recoveryDone chan struct{}
+	owner          *windowsRelayResidentOwner
+	cancel         context.CancelFunc
+	done           chan struct{}
+	recoveryDone   chan struct{}
+	operationsDone chan struct{}
 }
 
 func openWindowsRelayResident(ctx context.Context, root string) *windowsRelayResident {
@@ -113,8 +114,15 @@ func openWindowsRelayResident(ctx context.Context, root string) *windowsRelayRes
 	ctx, cancel := context.WithCancel(ctx)
 	resident := &windowsRelayResident{
 		owner: &windowsRelayResidentOwner{root: root, life: ctx}, cancel: cancel,
+		operationsDone: make(chan struct{}),
 	}
 	resident.recoveryDone = resident.owner.openRecoveryPipe(ctx, system)
+	go func() {
+		defer close(resident.operationsDone)
+		resident.owner.collectOperations(ctx, windowsRelayOperationsInterval, func(ctx context.Context, sample []byte) error {
+			return persistWindowsRelayOperations(ctx, resident.owner.root, sample)
+		})
+	}()
 	pipe, err := createWindowsRelayResidentPipe(windowsRelayResidentName(root), system)
 	if err != nil {
 		// The pipe is optional for ordinary Community maintenance.
@@ -143,6 +151,9 @@ func (resident *windowsRelayResident) close() {
 	}
 	if resident.recoveryDone != nil {
 		<-resident.recoveryDone
+	}
+	if resident.operationsDone != nil {
+		<-resident.operationsDone
 	}
 }
 

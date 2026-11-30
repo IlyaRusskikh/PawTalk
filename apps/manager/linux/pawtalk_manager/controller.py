@@ -450,7 +450,7 @@ def read_relay_overview(directory):
     return {'hostState': state}
 
 
-def read_windows_relay_overview(directory, observe=None, *, operations=False):
+def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None):
     """Project the Windows host evidence and reset journal under the same lock."""
     def read(directory):
         state, authority = _read_relay_overview_locked(directory, windows=True)
@@ -481,29 +481,36 @@ def read_windows_relay_overview(directory, observe=None, *, operations=False):
     if before is None:
         return view
     reply = observe()
-    view, after = _read_relay_view(directory, read, not_installed, unavailable)
-    if reply is None or before != after:
+
+    def apply(directory):
+        view, after = read(directory)
+        if reply is None or before != after:
+            return view
+        fields = {'binding', 'stateBinding', 'head', 'sample'}
+        try:
+            if not isinstance(reply, dict) or set(reply) != fields:
+                return view
+            scope = _relay_host_binding_scope(reply['binding'], 'runtime status')
+            project, relay_id, generation, _ = scope
+            if (project, relay_id, generation, _relay_authority_head(reply['head']), reply['stateBinding']) != (
+                    after['project'], after['relayId'], after['generation'], after['head'], after['stateBinding']):
+                return view
+            raw = json.dumps(reply['sample'], separators=(',', ':')).encode()
+            if operations:
+                from .relay_operations import record_relay_operations
+                record_relay_operations(directory, scope, raw, now_ms=time.time_ns() // 1_000_000,
+                                        lock_timeout=0, require_live=require_live)
+                return {**view, 'operationsCollected': True}
+            from .relay_status import decode_verified_runtime_projection, validate_runtime_projection
+            projection = decode_verified_runtime_projection(raw)
+            view['runtimeObservation'] = validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
+        except (ImportError, OSError, ValueError, RecursionError):
+            pass
         return view
-    fields = {'binding', 'stateBinding', 'head', 'sample'}
-    try:
-        if not isinstance(reply, dict) or set(reply) != fields:
-            return view
-        scope = _relay_host_binding_scope(reply['binding'], 'runtime status')
-        project, relay_id, generation, _ = scope
-        if (project, relay_id, generation, _relay_authority_head(reply['head']), reply['stateBinding']) != (
-                after['project'], after['relayId'], after['generation'], after['head'], after['stateBinding']):
-            return view
-        raw = json.dumps(reply['sample'], separators=(',', ':')).encode()
-        if operations:
-            from .relay_operations import record_relay_operations
-            record_relay_operations(directory, scope, raw, now_ms=time.time_ns() // 1_000_000)
-            return {**view, 'operationsCollected': True}
-        from .relay_status import decode_verified_runtime_projection, validate_runtime_projection
-        projection = decode_verified_runtime_projection(raw)
-        view['runtimeObservation'] = validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
-    except (ImportError, OSError, ValueError, RecursionError):
-        pass
-    return view
+
+    # Never wait for Server with operation.lock held. Keep the final scope
+    # comparison and journal commit under the same lock.
+    return _read_relay_view(directory, apply, not_installed[0], unavailable[0])
 
 
 def read_relay_reset_progress(directory):

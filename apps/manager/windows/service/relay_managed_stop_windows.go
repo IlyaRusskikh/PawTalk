@@ -24,6 +24,7 @@ var (
 )
 
 type windowsRelayManagedLaunch struct {
+	life     context.Context
 	cancel   context.CancelCauseFunc
 	done     chan struct{}
 	err      error
@@ -84,7 +85,7 @@ func (launch *windowsRelayManagedLaunch) captureAndStop(ctx context.Context) (st
 
 func superviseWindowsRelayManagedLaunch(ctx context.Context, run func(context.Context) error) *windowsRelayManagedLaunch {
 	ctx, cancel := context.WithCancelCause(ctx)
-	launch := &windowsRelayManagedLaunch{cancel: cancel, done: make(chan struct{})}
+	launch := &windowsRelayManagedLaunch{life: ctx, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(launch.done)
 		defer cancel(nil)

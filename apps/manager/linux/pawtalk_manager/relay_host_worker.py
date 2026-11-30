@@ -18,7 +18,7 @@ if not __package__:
 from pawtalk_manager.config import lock, remove, save
 from pawtalk_manager.controller import (
     Controller, RelayResetProposalChanged, _RELAY_HOST_SOCKET_LIMIT, _relay_authority_head, _relay_host_binding_scope,
-    _relay_observation_matches, _relay_reset_head, _remaining_relay_host_window, record_relay_reset_result,
+    _relay_observation_matches, _relay_reset_head, _remaining_relay_host_window, read_windows_relay_overview, record_relay_reset_result,
     _require_relay_host_secret, _reject_relay_socket_json_constant, _unique_relay_socket_json_object,
 )
 from pawtalk_manager.platforms import secure
@@ -105,12 +105,12 @@ def _process_liveness(kernel, manager, server):
     return require_live
 
 
-def _reset_supervisor_liveness(kernel, handle_arg, expected_image):
+def _inherited_supervisor_liveness(kernel, handle_arg, expected_image):
     if not isinstance(handle_arg, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', handle_arg):
-        raise ValueError('Invalid inherited Windows reset supervisor handle')
+        raise ValueError('Invalid inherited Windows Relay supervisor handle')
     handle = int(handle_arg)
     if handle > sys.maxsize or not isinstance(expected_image, str) or not Path(expected_image).is_absolute():
-        raise ValueError('Invalid Windows reset supervisor')
+        raise ValueError('Invalid Windows Relay supervisor')
     kernel.GetHandleInformation.argtypes = (wintypes.HANDLE, wintypes.LPDWORD)
     kernel.GetHandleInformation.restype = wintypes.BOOL
     kernel.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, wintypes.LPDWORD)
@@ -123,11 +123,11 @@ def _reset_supervisor_liveness(kernel, handle_arg, expected_image):
             or not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length))
             or os.path.normcase(image.value) != os.path.normcase(expected_image)
             or not kernel.SetHandleInformation(handle, 1, 0)):
-        raise ValueError('Unexpected Windows reset supervisor process')
+        raise ValueError('Unexpected Windows Relay supervisor process')
 
     def require_live():
         if kernel.WaitForSingleObject(handle, 0) != 258:  # WAIT_TIMEOUT
-            raise ValueError('Windows reset supervisor has exited')
+            raise ValueError('Windows Relay supervisor has exited')
 
     require_live()
     return require_live
@@ -354,6 +354,33 @@ def _drive_reset_worker(root_arg, fence, incoming, outgoing, require_supervisor)
         write({'operation': 'completed'})
 
 
+def _record_windows_operations(root_arg, incoming, require_live):
+    root = Path(root_arg)
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError('Invalid Windows Relay installation root')
+    raw = incoming.read(_PLAN_LIMIT + 1)
+    if not raw or len(raw) > _PLAN_LIMIT:
+        raise ValueError('Invalid Windows Relay operations envelope length')
+    attestation = loads(raw.decode('utf-8'))
+    require_live()
+    overview = read_windows_relay_overview(Controller(root).directory, lambda: attestation,
+                                           operations=True, require_live=require_live)
+    if overview.get('operationsCollected') is not True:
+        raise ValueError('Unverified Windows Relay operations observation')
+
+
+def _record_inherited_windows_operations(kernel, root, supervisor, source, expected_image):
+    import msvcrt
+    require_live = _inherited_supervisor_liveness(kernel, supervisor, expected_image)
+    if not re.fullmatch(r'[1-9][0-9]{0,19}', source):
+        raise ValueError('Invalid inherited Windows Relay operations pipe')
+    handle = int(source)
+    if handle > sys.maxsize or not kernel.SetHandleInformation(handle, 1, 0):
+        raise ValueError('Invalid inherited Windows Relay operations pipe')
+    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), 'rb') as stream:
+        _record_windows_operations(root, stream, require_live)
+
+
 def main(args):
     inspect_plan = args == ['--inspect-plan']
     inspect_reset = len(args) == 3 and args[0] == '--inspect-reset-plan'
@@ -361,7 +388,9 @@ def main(args):
     select_room = len(args) == 4 and args[0] == '--select-recovered-room'
     publish_room = len(args) == 4 and args[0] == '--publish-retired-room'
     capture_room = len(args) == 5 and args[0] == '--capture-retire-room'
-    if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or drive_reset or select_room or publish_room or capture_room) and len(args) != 3):
+    record_operations = len(args) == 4 and args[0] == '--record-operations'
+    if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or drive_reset or select_room or publish_room or capture_room
+                                       or record_operations) and len(args) != 3):
         return 1
     try:
         kernel = _windows_kernel()
@@ -375,7 +404,7 @@ def main(args):
             return 0
         if drive_reset:
             root, fence, supervisor = args[1:]
-            live = _reset_supervisor_liveness(kernel, supervisor, os.environ.get('PAWTALK_MANAGER_HOST'))
+            live = _inherited_supervisor_liveness(kernel, supervisor, os.environ.get('PAWTALK_MANAGER_HOST'))
             _drive_reset_worker(root, fence, sys.stdin.buffer, sys.stdout.buffer, live)
             return 0
         if select_room:
@@ -387,6 +416,9 @@ def main(args):
             return 0
         if capture_room:
             _capture_retired_room(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
+            return 0
+        if record_operations:
+            _record_inherited_windows_operations(kernel, *args[1:], os.environ.get('PAWTALK_MANAGER_HOST'))
             return 0
         root = Path(args[0])
         if not root.is_absolute():

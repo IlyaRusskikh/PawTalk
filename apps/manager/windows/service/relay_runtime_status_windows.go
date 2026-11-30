@@ -32,16 +32,28 @@ type windowsRelayRuntimeStatusRequest struct {
 }
 
 func (launch *windowsRelayManagedLaunch) observeRuntime(ctx context.Context, observation windowsRelayObservation) []byte {
+	return launch.readRuntimeObservation(ctx, observation, true)
+}
+
+func (launch *windowsRelayManagedLaunch) readRuntimeObservation(ctx context.Context, observation windowsRelayObservation, wait bool) []byte {
 	if launch.status == nil || ctx.Err() != nil {
 		return nil
 	}
 	request := windowsRelayRuntimeStatusRequest{ctx: ctx, observation: observation, reply: make(chan []byte, 1)}
-	select {
-	case launch.status <- request:
-	case <-launch.done:
-		return nil
-	case <-ctx.Done():
-		return nil
+	if wait {
+		select {
+		case launch.status <- request:
+		case <-launch.done:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
+	} else {
+		select {
+		case launch.status <- request:
+		default:
+			return nil
+		}
 	}
 	select {
 	case result := <-request.reply:

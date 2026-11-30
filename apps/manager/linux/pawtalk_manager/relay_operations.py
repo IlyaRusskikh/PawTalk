@@ -82,13 +82,13 @@ def _save(path, rows):
     atomic(path, data)
 
 
-def record_relay_operations(directory, binding, raw, *, now_ms):
+def record_relay_operations(directory, binding, raw, *, now_ms, lock_timeout=1, require_live=None):
     """Record an already authenticated reply under its exact private runtime binding."""
     sample = decode_relay_operations(raw, now_ms=now_ms)
     # Only the pseudonymous local key for deduplication remains on disk.
     scope = hashlib.sha256('\0'.join(binding).encode('ascii')).hexdigest()
     path = Path(directory) / 'relay-operations.json'
-    with lock(path.with_suffix('.lock'), timeout=1):
+    with lock(path.with_suffix('.lock'), timeout=lock_timeout):
         old = _read(path)
         if old and old[-1]['startMs'] > _minute(now_ms):
             raise ValueError('Relay operations clock moved backwards')
@@ -108,6 +108,8 @@ def record_relay_operations(directory, binding, raw, *, now_ms):
             records[key] = {**window, 'scopeTag': scope, 'gapBefore': gap}
             previous = start if previous is None else max(start, previous)
         rows = [records[key] for key in sorted(records)[-_MAX_WINDOWS:]]
+        if require_live is not None:
+            require_live()
         if rows != old:
             _save(path, rows)
 
