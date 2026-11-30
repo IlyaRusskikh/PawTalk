@@ -39,6 +39,21 @@ type relayAttachmentHTTPTestPeer struct {
 	canResume  bool
 }
 
+type relayUploadBackpressureObserver struct {
+	http.ResponseWriter
+	slots chan struct{}
+	used  *atomic.Int32
+}
+
+func (w relayUploadBackpressureObserver) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w relayUploadBackpressureObserver) WriteHeader(status int) {
+	if status == http.StatusServiceUnavailable {
+		w.used.Store(int32(len(w.slots)))
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func (peer *relayAttachmentHTTPTestPeer) request(t *testing.T, ctx context.Context, method, contentType string,
 	objectID string, body []byte) *http.Response {
 	t.Helper()
@@ -449,7 +464,14 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	}
 	mailbox.attachments = attachments
 	enabledHandler := newRelayMailboxHTTPHandler(mailbox, 4).(*relayMailboxHTTPHandler)
-	enabled := startRelayAttachmentHTTPTestServer(t, enabledHandler)
+	var sharedSlotsOnUploadRejection atomic.Int32
+	sharedSlotsOnUploadRejection.Store(-1)
+	enabled := startRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut || r.Method == http.MethodPatch {
+			w = relayUploadBackpressureObserver{ResponseWriter: w, slots: enabledHandler.slots, used: &sharedSlotsOnUploadRejection}
+		}
+		enabledHandler.ServeHTTP(w, r)
+	}))
 	dialSender := func() *relayAttachmentHTTPTestPeer {
 		peer := enabled(ctx)
 		signInRelayAttachmentHTTPTestPeer(t, ctx, peer, fixture, permission.SenderID, permission.SenderDeviceID,
@@ -620,6 +642,20 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	}
 	readRelayAttachmentHTTPTestResponse(t, overflowReceiver.post(t, ctx, fetch), http.StatusServiceUnavailable, nil)
 	fixture.gate.runtime.discardCredential(overflowReceiver.credential)
+	for _, method := range []string{http.MethodPut, http.MethodPatch} {
+		overflowSender := dialSender()
+		var offset *int64
+		if method == http.MethodPatch {
+			offset = new(int64(0))
+		}
+		sharedSlotsOnUploadRejection.Store(-1)
+		response := overflowSender.requestWithOffset(t, ctx, method, "application/octet-stream", reservation.ObjectID, offset, ciphertext[:1])
+		readRelayAttachmentHTTPTestResponse(t, response, http.StatusServiceUnavailable, nil)
+		if used := sharedSlotsOnUploadRejection.Load(); used != 0 {
+			t.Fatalf("%s bulk rejection used %d shared request slots, want zero", method, used)
+		}
+		fixture.gate.runtime.discardCredential(overflowSender.credential)
+	}
 	expectReference(receiver)
 	var queuedReply relayMailboxCiphertextReply
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
@@ -663,10 +699,18 @@ func TestRelayAttachmentHTTPAuthenticatedTransfer(t *testing.T) {
 	}
 
 	packetDigest := sha256.Sum256(packet)
+	for range cap(enabledHandler.transferSlots) {
+		enabledHandler.transferSlots <- struct{}{}
+		enabledHandler.slots <- struct{}{}
+	}
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
 		"op": "acknowledge", "senderId": permission.SenderID, "senderDeviceId": permission.SenderDeviceID,
 		"envelopeId": envelopeID, "digest": hex.EncodeToString(packetDigest[:]),
 	}), http.StatusOK, nil)
+	for range cap(enabledHandler.transferSlots) {
+		<-enabledHandler.slots
+		<-enabledHandler.transferSlots
+	}
 	var sweep relaypolicy.DeviceMailboxCleanupSweep
 	if count, err := mailbox.reconcile(ctx, &sweep, 4); count != 1 || err != nil {
 		t.Fatalf("mailbox could not release the acknowledged broker packet: count %d, %v", count, err)

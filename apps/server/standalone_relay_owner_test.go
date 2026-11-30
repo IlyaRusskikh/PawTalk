@@ -359,7 +359,14 @@ func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 	stop()
 	binding.RuntimeID = strings.Repeat("4", 32)
 	qualified := siblingPolicy(relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 5 * time.Second})
+	capacity := relaypolicy.Capacity{TotalProfiles: 1, ReservedMembers: 1}
+	qualified.enrollment = &relayEnrollmentHTTPPolicy{intentTTL: time.Second, grantTTL: time.Minute,
+		maxPending: 2, maxPerSession: 1, admission: testRelayAdmissionPolicy(capacity)}
 	reopened, stopReopened := start(qualified)
+	if configured := reopened.mailbox.admissionCapacity; configured == nil || *configured != capacity ||
+		reopened.enrollment == nil || reopened.enrollment == qualified.enrollment || reopened.enrollment.admission.Capacity != capacity {
+		t.Fatal("runtime status did not receive the exact snapshotted admission policy")
+	}
 	peer := open(reopened, first, firstKeys.device, "1", "1")
 	var response relayDirectConsentIssueReply
 	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{

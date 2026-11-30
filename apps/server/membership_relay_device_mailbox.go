@@ -36,7 +36,8 @@ type relayDeviceMailbox struct {
 	gate              *relayAuthorityGate
 	broker            relayDeviceBroker
 	limits            relaypolicy.FriendRequestQueueLimits
-	maxTTL            time.Duration // trusted operator policy
+	admissionCapacity *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
+	maxTTL            time.Duration         // trusted operator policy
 	authorize         authorizeRelayDirectRoute
 	friendRequests    *relayFriendRequestPolicy
 	signalPreKeys     *relaySignalPreKeyPolicy

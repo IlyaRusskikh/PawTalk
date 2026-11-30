@@ -66,8 +66,14 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 		if err != nil {
 			return err
 		}
-		snapshot.Metrics["profiles"] = relayRuntimeMetric{Value: int64(occupancy.ActiveProfiles)}
-		snapshot.Metrics["externalProfiles"] = relayRuntimeMetric{Value: int64(occupancy.ExternalProfiles)}
+		profiles := relayRuntimeMetric{Value: int64(occupancy.ActiveProfiles)}
+		externalProfiles := relayRuntimeMetric{Value: int64(occupancy.ExternalProfiles)}
+		if capacity := mailbox.admissionCapacity; capacity != nil {
+			profiles.Limit = new(int64(capacity.TotalProfiles))
+			externalProfiles.Limit = new(int64(capacity.TotalProfiles - capacity.ReservedMembers))
+		}
+		snapshot.Metrics["profiles"] = profiles
+		snapshot.Metrics["externalProfiles"] = externalProfiles
 		var grants int64
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_admission_grants`).Scan(&grants); err != nil {
 			return err

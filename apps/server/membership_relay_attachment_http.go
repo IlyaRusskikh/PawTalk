@@ -211,6 +211,14 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 		deny(http.StatusForbidden, "denied")
 		return
 	}
+	// This transfer is identifiable from the request headers. Check the bulk
+	// budget first so rejecting it cannot consume a slot reserved for short work.
+	release, available := handler.acquireAttachmentTransfer()
+	if !available {
+		deny(http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	defer release()
 	select {
 	case handler.slots <- struct{}{}:
 		defer func() { <-handler.slots }()
@@ -225,12 +233,6 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 		deny(http.StatusForbidden, "denied")
 		return
 	}
-	release, available := handler.acquireAttachmentTransfer()
-	if !available {
-		deny(http.StatusServiceUnavailable, "unavailable")
-		return
-	}
-	defer release()
 	body := &io.LimitedReader{R: r.Body, N: r.ContentLength}
 	read := func(transfer context.Context, consume func(io.Reader) error) error {
 		return readRelayAttachmentBody(transfer, controller, body, consume)

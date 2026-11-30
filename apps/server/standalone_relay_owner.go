@@ -151,8 +151,12 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if policy.rosterPublication != nil && !policy.rosterPublication.valid(relayStartupMaxAuthorityRows) {
 		return nil, nil, errRelayHostObservationDenied
 	}
-	if policy.enrollment != nil && !policy.enrollment.valid(relayStartupMaxAuthorityRows) {
-		return nil, nil, errRelayHostObservationDenied
+	if policy.enrollment != nil {
+		enrollment := *policy.enrollment
+		if !enrollment.valid(relayStartupMaxAuthorityRows) {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.enrollment = &enrollment
 	}
 	consent, err := policy.consentMailboxPolicy()
 	if err != nil {
@@ -189,6 +193,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys, directConsent: consent,
+	}
+	if policy.enrollment != nil {
+		mailbox.admissionCapacity = &policy.enrollment.admission.Capacity
 	}
 	if consent != nil && consent.sibling != nil &&
 		(!mailbox.siblingConsentHTTPEnabled() || !mailbox.consentSignalIdentityHTTPEnabled() ||
@@ -248,10 +255,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	stopRuntimeStatus := startStandaloneRelayRuntimeStatus(ctx, mailbox, policy.checkpoint)
 	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
-	if policy.enrollment != nil {
-		enrollment := *policy.enrollment
-		handler.enrollment = &enrollment
-	}
+	handler.enrollment = policy.enrollment
 	ready = true
 	return handler, func() {
 		stopRuntimeStatus()
