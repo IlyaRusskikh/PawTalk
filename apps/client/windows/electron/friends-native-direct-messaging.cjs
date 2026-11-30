@@ -563,7 +563,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock,
       ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
         ? withTextRecipients({ ...input, reconcileMissing: false }, work) : null }) });
-  const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({ consent, clock }) : null;
+  const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({ api, consent, clock }) : null;
   return Object.freeze({ ...(alternateDevices && { alternateDevices }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),

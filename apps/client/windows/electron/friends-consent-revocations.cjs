@@ -238,6 +238,16 @@ async function readFriendsConsentRevocationFromTransaction(tx, { localProfileId,
   return entry?.pending && entry.routeExpiresAtMs > nowMs ? pendingItem(entry) : null;
 }
 
+// A worker recovering a dispatched confirmation may only use the existing
+// tracked offer. A settled revocation must not become a fresh registration.
+async function readFriendsTrackedConsentFromTransaction(tx, { localProfileId, digest, nowMs }) {
+  checkScope(localProfileId, nowMs);
+  if (!isId(digest)) throw new TypeError('Invalid Friends tracked consent digest');
+  const entry = (await readEntries(tx, localProfileId)).find(item => item.digest === digest);
+  return entry && entry.routeExpiresAtMs > nowMs && !entry.pending && !entry.retired && !entry.superseded && !entry.refreshOf
+    ? Object.freeze({ ...pendingItem(entry), offerRequestId: entry.offerRequestId }) : null;
+}
+
 // Only the caller that received a matching authenticated ACK may settle it.
 async function settleFriendsConsentRevocationFromTransaction(tx, { localProfileId, digest, requestId, nowMs }) {
   checkScope(localProfileId, nowMs);
@@ -459,7 +469,7 @@ async function retireFriendsDirectRouteFromTransaction(tx, { localProfileId, dig
 }
 
 module.exports = { acceptedConsentBinding, siblingConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
-  listFriendsConsentRevocations, readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction,
+  listFriendsConsentRevocations, readFriendsConsentRevocationFromTransaction, readFriendsTrackedConsentFromTransaction, settleFriendsConsentRevocationFromTransaction,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes, listFriendsDirectRoutesFromTransaction,
   retireFriendsDirectRouteFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction,
   readFriendsConsentRefreshAnchorFromTransaction, readFriendsConsentRefreshProposalFromTransaction,

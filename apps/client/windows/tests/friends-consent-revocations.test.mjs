@@ -13,7 +13,7 @@ import friendsPairs from '../electron/friends-pair-store.cjs';
 import friendsRoot from '../electron/friends-root-public.cjs';
 
 const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
-  readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
+  readFriendsConsentRevocationFromTransaction, readFriendsTrackedConsentFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
   siblingConsentBinding,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
   retireFriendsDirectRouteFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction,
@@ -245,7 +245,12 @@ test('revocation retains several exact live offers from older jobs and durably s
   recent.job.route = { ...route, generationId: id(8) };
   const other = offer(22);
   other.job.peerProfileId = id(9);
+  const readTracked = (digest, at = nowMs) => storage.transaction(tx =>
+    readFriendsTrackedConsentFromTransaction(tx, { localProfileId, digest, nowMs: at }));
+  assert.equal(await readTracked(old.digest), null);
   assert.equal(await track(storage, old), true);
+  assert.equal((await readTracked(old.digest)).offerRequestId, old.job.requestId);
+  assert.equal(await readTracked(old.digest, old.routeExpiresAtMs), null);
   assert.equal(await track(storage, old), true);
   assert.equal(await track(storage, { ...old, routeExpiresAtMs: old.routeExpiresAtMs + 1 }), false);
   assert.equal(await track(storage, { ...old, job: { ...old.job, requestId: id(10) } }), false);
@@ -255,6 +260,7 @@ test('revocation retains several exact live offers from older jobs and durably s
   assert.equal(await read(storage, { digest: old.digest }), null);
   assert.equal(await queue(storage), 2);
   assert.equal(await queue(storage), 0);
+  assert.equal(await readTracked(old.digest), null);
   assert.equal(await track(storage, old), false, 'a pending revocation cannot become a new confirmation');
 
   const [first, second] = await list(storage);
@@ -267,6 +273,7 @@ test('revocation retains several exact live offers from older jobs and durably s
   assert.equal(await settle(storage, { digest: first.digest, requestId: second.requestId }), false);
   assert.equal(await settle(storage, { digest: first.digest, requestId: first.requestId }), true);
   assert.equal(await settle(storage, { digest: first.digest, requestId: first.requestId }), false);
+  assert.equal(await readTracked(first.digest), null);
 
   await storage.close();
   storage = openSQLite(path);

@@ -51,7 +51,8 @@ func (mailbox relayDeviceMailbox) siblingConsentHTTP(ctx context.Context, contro
 
 	var result any
 	var deadline, checkedAt time.Time
-	if request.op == "listSiblingConsentRequests" || request.op == "listAlternateConsentRequests" {
+	lookup := request.op == "lookupAlternateConsentRequest"
+	if lookup || request.op == "listSiblingConsentRequests" || request.op == "listAlternateConsentRequests" {
 		err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 			if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 				return err
@@ -61,10 +62,16 @@ func (mailbox relayDeviceMailbox) siblingConsentHTTP(ctx context.Context, contro
 				return err
 			}
 			checkedAt = gate.clock()
-			items, expires, err := mailbox.listSiblingInvitations(ctx, tx, checkedAt, actor, request.op == "listAlternateConsentRequests")
-			result = struct {
-				Items []relaySiblingInvitation `json:"items"`
-			}{items}
+			var expires time.Time
+			if lookup {
+				result, expires, err = mailbox.lookupAlternateConsentRequest(ctx, tx, checkedAt, actor, request)
+			} else {
+				var items []relaySiblingInvitation
+				items, expires, err = mailbox.listSiblingInvitations(ctx, tx, checkedAt, actor, request.op == "listAlternateConsentRequests")
+				result = struct {
+					Items []relaySiblingInvitation `json:"items"`
+				}{items}
+			}
 			deadline = time.UnixMilli(sessionEnds)
 			if !expires.IsZero() {
 				deadline = earlierRelayDeadline(deadline, expires)

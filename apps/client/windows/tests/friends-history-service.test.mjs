@@ -4260,3 +4260,48 @@ test('alternate invitation acceptance stays in the selected friend and document,
   assert.equal(list.mock.callCount(), 2);
   assert.equal(accept.mock.callCount(), 1);
 });
+
+test('alternate confirmation worker advances both durable roles and drains on lock', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  await setup.setFriend(friend, 40);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const events = [];
+  t.after(() => release.resolve());
+  const timeline = t.mock.fn();
+  setup.store.close = async () => { events.push('store closed'); };
+  const service = setup.start({
+    openAlternateConsentWorker: () => ({
+      async advance(scope) {
+        assert.equal(scope.peerId, friend.id);
+        assert.equal(scope.requireCurrent(), true);
+        events.push('recipient checked');
+        throw new Error('temporary recipient route failure');
+      },
+      invalidate() { events.push('recipient closed'); },
+    }),
+    alternateDevices: {
+      async advance(scope) {
+        assert.equal(scope.peerId, friend.id);
+        assert.equal(scope.requireCurrent(), true);
+        assert.notEqual(scope.storage, setup.store);
+        events.push('initiator checked');
+        entered.resolve(scope);
+        await release.promise;
+        assert.equal(scope.requireCurrent(), false);
+        return { committed: 1 };
+      },
+    },
+  }, undefined, timeline);
+  await service.resumeOutbox();
+  const scope = await entered.promise;
+  setup.setForeground(false);
+  const closed = service.invalidate();
+  assert.equal(scope.signal.aborted, true);
+  assert.deepEqual(events, ['recipient checked', 'initiator checked', 'recipient closed']);
+  release.resolve();
+  await closed;
+  assert.deepEqual(events, ['recipient checked', 'initiator checked', 'recipient closed', 'store closed']);
+  assert.equal(timeline.mock.callCount(), 0);
+});

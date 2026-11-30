@@ -141,6 +141,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory, deferOriginals: true } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
   });
+  const openAlternateConsentReceiver = () =>
+    createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent });
   const protectedMessaging = nativeSignal ? {
     ...direct,
     ...messaging,
@@ -148,8 +150,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(nativeSignal.requireCompleteTextRoster && {
       openSiblingConsentReceiver: () =>
         createFriendsSiblingConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent }),
-      openAlternateConsentReceiver: () =>
-        createFriendsAlternateConsentReceiver({ identity, devices: relayDevice, rosters: rosterReader, consent }),
+      openAlternateConsentReceiver,
+      openAlternateConsentWorker: openAlternateConsentReceiver,
     }),
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {

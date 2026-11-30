@@ -625,6 +625,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsentRefreshCompletion = false;
   let supportsSiblingConsent = false;
   let supportsAlternateConsent = false;
+  let supportsAlternateConsentLookup = false;
   let supportsAlternateConsentRoster = false;
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
@@ -687,6 +688,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
             const alternateConsent = response.headersDistinct['pawtalk-alternate-consent'];
             supportsAlternateConsent = supportsSiblingConsent && alternateConsent?.length === 1 && alternateConsent[0] === '1';
+            const alternateLookup = response.headersDistinct['pawtalk-alternate-consent-lookup'];
+            supportsAlternateConsentLookup = supportsAlternateConsent && alternateLookup?.length === 1 && alternateLookup[0] === '1';
             const alternateRoster = response.headersDistinct['pawtalk-alternate-consent-roster'];
             supportsAlternateConsentRoster = supportsAlternateConsent && alternateRoster?.length === 1 && alternateRoster[0] === '1';
             const consentIdentity = response.headersDistinct['pawtalk-consent-signal-identity'];
@@ -985,6 +988,17 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return Object.freeze({ state, ...offer });
   }
 
+  function alternateRequestControl(op, input, guard) {
+    if (!isShape(input, ['anchorDigest', 'attemptId', 'siblingDeviceId']) ||
+        ![input.anchorDigest, input.attemptId, input.siblingDeviceId].every(value => hex(value))) throw mailboxError('INVALID');
+    const { anchorDigest, attemptId, siblingDeviceId } = input;
+    return siblingConsentControl(op, { anchorDigest, attemptId, siblingDeviceId }, guard, reply => {
+      const offer = alternateOfferFrom(reply, siblingDeviceId);
+      if (offer.digest === anchorDigest) throw mailboxError('PROTOCOL');
+      return offer;
+    });
+  }
+
   function siblingInboxFrom(reply) {
     if (!isShape(reply, ['items']) || !Array.isArray(reply.items) || reply.items.length > maxPendingPageItems) throw mailboxError('PROTOCOL');
     const seen = new Set();
@@ -1012,6 +1026,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsentRefreshCompletion() { return supportsDirectConsentRefreshCompletion; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsAlternateConsent() { return supportsAlternateConsent; },
+    get supportsAlternateConsentLookup() { return supportsAlternateConsentLookup; },
     get supportsAlternateConsentRoster() { return supportsAlternateConsentRoster; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
@@ -1263,14 +1278,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async requestAlternateConsent(input, guard) {
       if (!supportsAlternateConsent) throw mailboxError('DENIED');
-      if (!isShape(input, ['anchorDigest', 'attemptId', 'siblingDeviceId']) ||
-          ![input.anchorDigest, input.attemptId, input.siblingDeviceId].every(value => hex(value))) throw mailboxError('INVALID');
-      const { anchorDigest, attemptId, siblingDeviceId } = input;
-      return siblingConsentControl('requestAlternateConsent', { anchorDigest, attemptId, siblingDeviceId }, guard, reply => {
-        const offer = alternateOfferFrom(reply, siblingDeviceId);
-        if (offer.digest === anchorDigest) throw mailboxError('PROTOCOL');
-        return offer;
-      });
+      return alternateRequestControl('requestAlternateConsent', input, guard);
+    },
+    async lookupAlternateConsentRequest(input, guard) {
+      if (!supportsAlternateConsentLookup) throw mailboxError('DENIED');
+      return alternateRequestControl('lookupAlternateConsentRequest', input, guard);
     },
     async listAlternateConsentRequests(guard) {
       if (!supportsAlternateConsent) throw mailboxError('DENIED');

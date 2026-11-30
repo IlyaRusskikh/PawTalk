@@ -1694,6 +1694,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
     }
 
+    startAlternateConsentWorker(lease, epoch);
+
     const actions = messaging?.requestActions;
     if (typeof actions?.listIncomingResolutions !== 'function' || typeof actions.receiveResolution !== 'function') return;
     startRequestReceiver(lease, epoch, 'requestResponseReceiver', scope => {
@@ -1719,6 +1721,46 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             }
           }
           return { committed, more: cursor !== null };
+        },
+      };
+    });
+  }
+
+  function alternateConsentWorkerEnabled() {
+    return typeof messaging?.alternateDevices?.advance === 'function' || typeof messaging?.openAlternateConsentWorker === 'function';
+  }
+
+  function startAlternateConsentWorker(lease, epoch) {
+    if (!alternateConsentWorkerEnabled()) return;
+    startRequestReceiver(lease, epoch, 'alternateConsentWorker', ({ store, profileId, signal, requireCurrent }) => {
+      const receiver = messaging.openAlternateConsentWorker?.();
+      const advances = [receiver?.advance, messaging.alternateDevices?.advance].filter(advance => typeof advance === 'function');
+      let cursor = '';
+      return {
+        close: () => receiver?.invalidate(),
+        async poll() {
+          if (!advances.length) return { committed: 0 };
+          const peers = await store.transaction(tx => tx.listFriendsPairPeers(profileId, cursor, 5));
+          const page = peers.slice(0, 4);
+          cursor = peers.length > 4 ? page.at(-1) : '';
+          let committed = 0;
+          for (const peerId of page) {
+            const scope = { storage: store, profileId, peerId, signal, requireCurrent };
+            for (const advance of advances) {
+              if (!requireCurrent()) break;
+              try {
+                const result = await advance(scope);
+                if (requireCurrent() && Number.isSafeInteger(result?.committed) && result.committed > 0) committed += result.committed;
+              } catch {
+                // Continue checking other authorized attempts if a Relay is unavailable.
+              }
+            }
+          }
+          if (committed && requireCurrent()) {
+            lease.acceptedConsent?.wake();
+            lease.pendingTextReceiver?.wake();
+          }
+          return { committed, more: cursor !== '' };
         },
       };
     });
@@ -2545,6 +2587,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current.firstContactOutbox?.wake();
         current.firstContactReceiver?.wake();
         current.requestResponseReceiver?.wake();
+        current.alternateConsentWorker?.wake();
         current.acceptedConsent?.wake();
         current.consentRevocations?.wake();
         return { status: 'ready' };
@@ -2818,7 +2861,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!messaging?.outbox && !messaging?.requestActions && !messaging?.inbox &&
         typeof firstContact?.openWorker !== 'function' && typeof firstContact?.openReceiver !== 'function' &&
         !attachmentWorkerEnabled() && !interactiveOutboxProvider() &&
-        !acceptedConsentProvider() && (!current || !mediaCleanupEnabled(current))) return;
+        !acceptedConsentProvider() && !alternateConsentWorkerEnabled() && (!current || !mediaCleanupEnabled(current))) return;
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');
@@ -2854,7 +2897,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (selected) {
           const sent = await provider.request(input, selected);
           if (!input.requireCurrent()) return { status: 'locked' };
-          if (sent) alternateDeviceTokens.delete(request.token);
+          if (sent) {
+            alternateDeviceTokens.delete(request.token);
+            lease.alternateConsentWorker?.wake();
+          }
           return { status: sent ? 'requested' : 'unavailable' };
         }
         const result = await provider.list(input);
@@ -2899,6 +2945,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (!input.requireCurrent()) return { status: 'locked' };
           if (result?.status !== 'ready') return { status: 'unavailable' };
           state.tokens.delete(request.token);
+          lease.alternateConsentWorker?.wake();
           return { status: 'accepted' };
         }
         const result = await state.receiver.list(input);

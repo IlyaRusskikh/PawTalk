@@ -97,6 +97,45 @@ func (mailbox relayDeviceMailbox) storeAlternateConsentOffer(ctx context.Context
 	return relayDirectConsentOffer{Key: key, Terms: terms, Digest: digest}, nil
 }
 
+// A foreground lookup only observes the invitation that was explicitly issued.
+func (mailbox relayDeviceMailbox) lookupAlternateConsentRequest(ctx context.Context, tx *sql.Tx, now time.Time,
+	retained relayDirectRoutePairParticipant, request relayMailboxHTTPRequest,
+) (relaySiblingCollectionReply, time.Time, error) {
+	denied := relaySiblingCollectionReply{}
+	scope := mailbox.gate.authority.scope
+	row, err := loadRelaySiblingCollection(ctx, tx, scope, request.attemptID)
+	if err != nil || !row.Alternate || row.AnchorDigest != request.anchorDigest || row.Retained != retained ||
+		row.Sibling.DeviceID != request.siblingDeviceID || row.ExpiresAtMS <= now.UnixMilli() {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	opposite, anchorExpires, err := mailbox.verifyAlternateConsentAnchor(ctx, tx, now, row.AnchorDigest, retained, row.Sibling.DeviceID)
+	if err != nil || opposite.Device.ProfileID != row.Sibling.ProfileID || opposite.RosterHead != row.SiblingRoster {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	rowEnds := earlierRelayDeadline(anchorExpires, time.UnixMilli(row.ExpiresAtMS))
+	if row.OfferDigest == "" {
+		if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
+			return denied, time.Time{}, err
+		}
+		return relaySiblingCollectionReply{State: "pending", ExpiresAtMS: rowEnds.UnixMilli()}, rowEnds, nil
+	}
+
+	offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, row.OfferDigest)
+	if err != nil || offer.Terms.challengeExpires <= now.UnixMilli() {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	sealed, err := loadAlternateConsentCollectionForOffer(ctx, tx, scope, offer)
+	if err != nil || sealed != row {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	expires, err := mailbox.reusableConsentOffer(ctx, tx, now, retained, offer)
+	if err != nil || expires.IsZero() {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	expires = earlierRelayDeadline(expires, time.UnixMilli(offer.Terms.challengeExpires))
+	return consentCollectionOfferReply(offer, retained, true), earlierRelayDeadline(rowEnds, expires), nil
+}
+
 func loadAlternateConsentCollectionForOffer(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
 	offer relayDirectConsentOffer,
 ) (relaySiblingCollection, error) {

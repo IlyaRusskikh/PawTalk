@@ -18,7 +18,7 @@ import (
 )
 
 func TestRelayAlternateConsentSignedTLS(t *testing.T) {
-	for _, scenario := range []string{"offline", "signed-removal", "revoke-between-halves", "expired-one-half"} {
+	for _, scenario := range []string{"offline", "signed-removal", "revoke-between-halves", "expired-one-half", "expired-pending"} {
 		t.Run(scenario, func(t *testing.T) { exerciseRelayAlternateConsentTLS(t, scenario) })
 	}
 }
@@ -36,6 +36,19 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		retained, original = original, retained
 	}
 	target := relayDirectRoutePairDevice{ProfileID: original.Device.ProfileID, DeviceID: fixture.sibling}
+	if scenario == "signed-removal" {
+		authorize := publisher.gate.runtime.authorize
+		publisher.gate.runtime.authorize = func(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+			claim relaySessionClaim, required relayRequestScope, now time.Time,
+		) (relaySessionAuthority, error) {
+			if claim.ProfileID == target.ProfileID && claim.DeviceID == target.DeviceID {
+				result, err := authorize(ctx, tx, scope, claim, required&^relayRequestReceive, now)
+				result.Allowed |= required & relayRequestReceive
+				return result, err
+			}
+			return authorize(ctx, tx, scope, claim, required, now)
+		}
+	}
 	broker := &relaySignalElectronTestBroker{slots: make(map[string]*relayFriendRequestTestBroker)}
 	mailbox := relayDeviceMailbox{gate: publisher.gate, broker: broker,
 		authorize: authorizeConsentManagedRelayDirectRoute(publisher.limits.policy), maxTTL: time.Minute,
@@ -52,10 +65,17 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		t.Helper()
 		peer := dial(ctx)
 		base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
-		headers := signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, device.ProfileID, device.DeviceID, relayDirectConsentSessionScopes,
+		scopes := relayDirectConsentSessionScopes
+		if scenario == "signed-removal" && device == target {
+			scopes |= relayRequestReceive
+		}
+		headers := signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, device.ProfileID, device.DeviceID, scopes,
 			directConsentTestDeviceKey(t, device.DeviceID), "")
 		if got := headers.Get("PawTalk-Alternate-Consent"); got != capability {
 			t.Fatalf("alternate consent capability = %q, want %q", got, capability)
+		}
+		if got := headers.Get("PawTalk-Alternate-Consent-Lookup"); got != capability {
+			t.Fatalf("alternate lookup capability = %q, want %q", got, capability)
 		}
 		if got := headers.Get("PawTalk-Alternate-Consent-Roster"); got != capability {
 			t.Fatalf("alternate roster capability = %q, want %q", got, capability)
@@ -136,6 +156,8 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		return map[string]any{"op": "requestAlternateConsent", "anchorDigest": offer.Digest, "attemptId": attempt, "siblingDeviceId": deviceID}
 	}
 	request := requestFor(target.DeviceID)
+	lookup := requestFor(target.DeviceID)
+	lookup["op"] = "lookupAlternateConsentRequest"
 	send(originalPeer, request, http.StatusForbidden, nil)
 	send(sender, requestFor(original.Device.DeviceID), http.StatusForbidden, nil)
 	send(sender, requestFor(retained.Device.DeviceID), http.StatusForbidden, nil)
@@ -174,6 +196,7 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 	disabled := open(withoutAlternate, retained.Device, "")
 	send(disabled, request, http.StatusForbidden, nil)
 	send(disabled, discover, http.StatusForbidden, nil)
+	send(disabled, lookup, http.StatusForbidden, nil)
 	publisher.gate.runtime.discardCredential(disabled.credential)
 	targetPeer := open(dial, target, "1")
 	send(targetPeer, discover, http.StatusForbidden, nil)
@@ -217,10 +240,62 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 	if len(roster.Chain) != 0 || beforeDiscovery() != before {
 		t.Fatal("exact-current discovery included history or changed protected relay authority")
 	}
+	send(sender, lookup, http.StatusForbidden, nil)
+	if beforeDiscovery() != before {
+		t.Fatal("absent lookup created or cleaned up a collection")
+	}
 	var pending relaySiblingCollectionReply
 	send(sender, request, http.StatusOK, &pending)
 	if pending.State != "pending" || pending.ExpiresAtMS <= fixture.now.UnixMilli() || pending.relayDirectConsentIssueReply != nil {
 		t.Fatalf("alternate invitation did not start inert: %+v", pending)
+	}
+	collection := func() relaySiblingCollection {
+		t.Helper()
+		var row relaySiblingCollection
+		if err := publisher.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			row, err = loadRelaySiblingCollection(ctx, tx, fixture.scope, attempt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	lookupHead, lookupRow := beforeDiscovery(), collection()
+	var currentPending relaySiblingCollectionReply
+	send(sender, lookup, http.StatusOK, &currentPending)
+	if currentPending != pending {
+		t.Fatalf("lookup changed pending invitation: %+v / %+v", pending, currentPending)
+	}
+	send(targetPeer, lookup, http.StatusForbidden, nil)
+	for _, field := range []string{"anchorDigest", "attemptId", "siblingDeviceId"} {
+		bad := requestFor(target.DeviceID)
+		bad["op"] = lookup["op"]
+		bad[field] = strings.Repeat("f", 64)
+		send(sender, bad, http.StatusForbidden, nil)
+	}
+	malformed := requestFor(target.DeviceID)
+	malformed["op"], malformed["replaceDigest"] = lookup["op"], strings.Repeat("f", 64)
+	malformedPeer := open(dial, retained.Device, "1")
+	send(malformedPeer, malformed, http.StatusForbidden, nil)
+	publisher.gate.runtime.discardCredential(malformedPeer.credential)
+	if beforeDiscovery() != lookupHead || collection() != lookupRow {
+		t.Fatal("lookup mutated the pending collection or Host authority")
+	}
+	if scenario == "expired-pending" {
+		fence := fixture.store.relayEffectFence()
+		fence.Lock()
+		fixture.now = time.UnixMilli(pending.ExpiresAtMS)
+		fence.Unlock()
+		send(sender, lookup, http.StatusForbidden, nil)
+		if beforeDiscovery() != lookupHead || collection() != lookupRow {
+			t.Fatal("expired lookup renewed or deleted the pending ticket")
+		}
+		send(sender, request, http.StatusOK, &currentPending)
+		if currentPending.State != "pending" || collection().Ticket == lookupRow.Ticket {
+			t.Fatal("explicit request did not replace an expired pending ticket")
+		}
+		return
 	}
 	list := func(peer *relayAttachmentHTTPTestPeer, op string, size int) []relaySiblingInvitation {
 		t.Helper()
@@ -253,7 +328,14 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		t.Helper()
 		var left, right alternateReply
 		send(targetPeer, acceptance, http.StatusOK, &right)
-		send(sender, request, http.StatusOK, &left)
+		head, row := beforeDiscovery(), collection()
+		send(sender, lookup, http.StatusOK, &left)
+		var explicit alternateReply
+		send(sender, request, http.StatusOK, &explicit)
+		if left != explicit || beforeDiscovery() != head || collection() != row {
+			t.Fatal("ready lookup differed from explicit retrieval or mutated authority")
+		}
+		send(targetPeer, lookup, http.StatusForbidden, nil)
 		if left.State != "ready" || right.State != "ready" || left.Digest != right.Digest || !validHexID(left.Digest, 64) ||
 			left.Digest == offer.Digest || left.PeerProfileID != target.ProfileID || left.PeerDeviceID != target.DeviceID ||
 			right.PeerProfileID != retained.Device.ProfileID || right.PeerDeviceID != retained.Device.DeviceID ||
@@ -303,6 +385,11 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		send(targetPeer, confirmAlternate, http.StatusForbidden, nil)
 		send(sender, request, http.StatusForbidden, nil)
 		send(sender, discover, http.StatusForbidden, nil)
+		head, row := beforeDiscovery(), collection()
+		send(sender, lookup, http.StatusForbidden, nil)
+		if beforeDiscovery() != head || collection() != row {
+			t.Fatal("revoked lookup mutated authority")
+		}
 		routeStatus(left.Digest, sender, false)
 		send(sender, packet, http.StatusForbidden, nil)
 		return
@@ -316,6 +403,11 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		fixture.now = time.UnixMilli(left.ChallengeExpiresAtMS)
 		fence.Unlock()
 		send(targetPeer, confirmAlternate, http.StatusForbidden, nil)
+		head, row := beforeDiscovery(), collection()
+		send(sender, lookup, http.StatusForbidden, nil)
+		if beforeDiscovery() != head || collection() != row {
+			t.Fatal("expired lookup mutated the ready collection or cleared an accepted half")
+		}
 		var replacement relaySiblingCollectionReply
 		send(sender, request, http.StatusOK, &replacement)
 		if replacement.State != "pending" || replacement.relayDirectConsentIssueReply != nil ||
@@ -354,6 +446,24 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 	send(sender, map[string]any{"op": "getRefreshedConsentReceipt", "digest": left.Digest, "anchorDigest": offer.Digest},
 		http.StatusForbidden, nil)
 	send(sender, map[string]any{"op": "claimConsentPreKey", "digest": left.Digest, "attemptId": oldAttempt}, http.StatusForbidden, nil)
+	if scenario == "signed-removal" {
+		proof := publishTestSignedConsentPreKey(t, ctx, fixture, targetPeer, target, targetHead)
+		claim := map[string]any{"op": "claimConsentPreKey", "digest": left.Digest, "attemptId": strings.Repeat("a", 64)}
+		send(targetPeer, claim, http.StatusForbidden, nil)
+		head := beforeDiscovery()
+		var claimed struct{ Proof *relaySignalPreKeyProof }
+		send(sender, claim, http.StatusOK, &claimed)
+		committed := beforeDiscovery()
+		if claimed.Proof == nil || *claimed.Proof != proof || committed == head {
+			t.Fatal("the new device did not supply its own freshly allocated ordinary prekeys")
+		}
+		var retry struct{ Proof *relaySignalPreKeyProof }
+		send(sender, claim, http.StatusOK, &retry)
+		if retry.Proof == nil || *retry.Proof != proof || beforeDiscovery() != committed {
+			t.Fatal("exact retry did not return the same prekey proof without advancing authority")
+		}
+		send(sender, map[string]any{"op": "claimConsentPreKey", "digest": left.Digest, "attemptId": oldAttempt}, http.StatusForbidden, nil)
+	}
 
 	if err := publisher.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		allocated, err := relaypolicy.HasConsentSignalPreKeyAllocation(ctx, tx, fixture.scope, oldClaim)

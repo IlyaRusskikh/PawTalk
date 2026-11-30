@@ -38,30 +38,7 @@ func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture 
 		t.Fatal("empty pool allocated a claim or returned a fallback")
 	}
 
-	key := directConsentTestDeviceKey(t, siblingDevice.DeviceID)
-	ec := b64.EncodeToString(append([]byte{5}, bytes.Repeat([]byte{7}, 32)...))
-	pq := b64.EncodeToString(append([]byte{8}, bytes.Repeat([]byte{7}, 1568)...))
-	identityFrame, err := signatureFrame(relaySignalIdentityDomain, "1", siblingDevice.ProfileID, siblingDevice.DeviceID, rosterHead, ec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	send(sibling, map[string]any{"op": "publishIdentity", "rosterHead": rosterHead,
-		"signalPublicKey": ec, "signature": b64.EncodeToString(ed25519.Sign(key, identityFrame))}, http.StatusOK, nil)
-	signalSignature := b64.EncodeToString(bytes.Repeat([]byte{7}, 64))
-	proof := relaySignalPreKeyProof{
-		Version: 1, RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
-		ProfileID: siblingDevice.ProfileID, DeviceID: siblingDevice.DeviceID, RosterHead: rosterHead,
-		ExpiresAtMS: fixture.now.Add(5 * time.Second).UnixMilli(), RegistrationID: 7, SignalPublicKey: ec,
-		SignedPreKeyID: 7, SignedPreKeyPublic: ec, SignedPreKeySignature: signalSignature,
-		ECPreKeyID: 7, ECPreKeyPublic: ec, PQPreKeyID: 17, PQPreKeyPublic: pq, PQPreKeySignature: signalSignature,
-		Classification: "ordinary",
-	}
-	frame, err := relaySignalPreKeyFrame(proof)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof.Signature = b64.EncodeToString(ed25519.Sign(key, frame))
-	send(sibling, map[string]any{"op": "publishPreKey", "proof": proof}, http.StatusOK, nil)
+	proof := publishTestSignedConsentPreKey(t, ctx, fixture, sibling, siblingDevice, rosterHead)
 	before = host.transitions
 	send(retained, claim, http.StatusOK, &response)
 	if response.Proof == nil || *response.Proof != proof || host.transitions != before+2 {
@@ -125,4 +102,35 @@ func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture 
 	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM main.relay_consent_signal_prekey_claims").Scan(&claims); err != nil || claims != 1 {
 		t.Fatalf("revocation resurrected or discarded spent ordinary allocation: count=%d, %v", claims, err)
 	}
+}
+
+func publishTestSignedConsentPreKey(t *testing.T, ctx context.Context, fixture *relayDirectRouteTestFixture,
+	sibling *relayAttachmentHTTPTestPeer, siblingDevice relayDirectRoutePairDevice, rosterHead string,
+) relaySignalPreKeyProof {
+	t.Helper()
+	key := directConsentTestDeviceKey(t, siblingDevice.DeviceID)
+	ec := b64.EncodeToString(append([]byte{5}, bytes.Repeat([]byte{7}, 32)...))
+	pq := b64.EncodeToString(append([]byte{8}, bytes.Repeat([]byte{7}, 1568)...))
+	identityFrame, err := signatureFrame(relaySignalIdentityDomain, "1", siblingDevice.ProfileID, siblingDevice.DeviceID, rosterHead, ec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readRelayAttachmentHTTPTestResponse(t, sibling.post(t, ctx, map[string]any{"op": "publishIdentity", "rosterHead": rosterHead,
+		"signalPublicKey": ec, "signature": b64.EncodeToString(ed25519.Sign(key, identityFrame))}), http.StatusOK, nil)
+	signalSignature := b64.EncodeToString(bytes.Repeat([]byte{7}, 64))
+	proof := relaySignalPreKeyProof{
+		Version: 1, RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
+		ProfileID: siblingDevice.ProfileID, DeviceID: siblingDevice.DeviceID, RosterHead: rosterHead,
+		ExpiresAtMS: fixture.now.Add(5 * time.Second).UnixMilli(), RegistrationID: 7, SignalPublicKey: ec,
+		SignedPreKeyID: 7, SignedPreKeyPublic: ec, SignedPreKeySignature: signalSignature,
+		ECPreKeyID: 7, ECPreKeyPublic: ec, PQPreKeyID: 17, PQPreKeyPublic: pq, PQPreKeySignature: signalSignature,
+		Classification: "ordinary",
+	}
+	frame, err := relaySignalPreKeyFrame(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Signature = b64.EncodeToString(ed25519.Sign(key, frame))
+	readRelayAttachmentHTTPTestResponse(t, sibling.post(t, ctx, map[string]any{"op": "publishPreKey", "proof": proof}), http.StatusOK, nil)
+	return proof
 }

@@ -232,9 +232,9 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     const peerDevice = Object.freeze({ peerProfileId, deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey,
       rosterHead: peerRoster.rosterHead, expiresAtMs: peerRoster.expiresAtMs });
     const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent, ...(!alternate && { peerDevice }),
-      ...(previousAuthority && { async verifyPair(tx) {
+      async verifyPair(tx) {
         return pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId));
-      } }),
+      },
       ...(alternate && { alternateDeviceIds: Object.freeze(proofs[1].record.devices
         .map(device => device.deviceId).filter(deviceId => deviceId !== peerDeviceId)) }),
       ...(discover && { rosterDiscovery: Object.freeze({

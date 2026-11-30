@@ -1,14 +1,22 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
-const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentRefreshAnchorFromTransaction } =
+const { isDeepStrictEqual } = require('node:util');
+const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentRefreshAnchorFromTransaction,
+  noteFriendsDirectRouteFromTransaction, readFriendsTrackedConsentFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } =
   require('./friends-consent-revocations.cjs');
+const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
+const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 
 const namespace = 'friends-alt-device-requests';
+const maximumRetiredOffers = 16;
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const isTime = value => Number.isSafeInteger(value) && value > 0;
+const noProgress = Object.freeze({ committed: 0 });
 class AlternateAuthorityLost extends Error {}
 
-function createFriendsAlternateDeviceRequests({ consent, clock = Date.now }) {
+function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now }) {
   const bindContext = record => ({ ...record.direct.context, expiresAtMs: record.routeExpiresAtMs });
 
   async function verifyAnchor(tx, record) {
@@ -66,11 +74,15 @@ function createFriendsAlternateDeviceRequests({ consent, clock = Date.now }) {
     const raw = await tx.getState(namespace, key);
     if (raw !== null) {
       try {
-        if (!Buffer.isBuffer(raw) || raw.length > 1024) throw new AlternateAuthorityLost();
+        if (!Buffer.isBuffer(raw) || raw.length > 4096) throw new AlternateAuthorityLost();
         const item = JSON.parse(raw.toString('utf8'));
-        if (!isDigest(item?.attemptId) || !Number.isSafeInteger(item.expiresAtMs)) throw new AlternateAuthorityLost();
+        if (!isDigest(item?.attemptId) || !isTime(item.expiresAtMs) || ![item.anchorDigest, item.targetDeviceId, item.binding,
+          item.localRosterHead, item.peerRosterHead].every(isDigest)) throw new AlternateAuthorityLost();
+        if (item.retiredOfferDigests !== undefined && (!Array.isArray(item.retiredOfferDigests) ||
+            item.retiredOfferDigests.length > maximumRetiredOffers || !item.retiredOfferDigests.every(isDigest) ||
+            item.retiredOfferDigests.includes(item.offer?.digest))) throw new AlternateAuthorityLost();
         if (item.expiresAtMs > nowMs) {
-          if (Object.entries(scope).some(([field, value]) => item[field] !== value)) throw new AlternateAuthorityLost();
+          if (scope && Object.entries(scope).some(([field, value]) => item[field] !== value)) throw new AlternateAuthorityLost();
           return item;
         }
       } finally {
@@ -85,9 +97,77 @@ function createFriendsAlternateDeviceRequests({ consent, clock = Date.now }) {
     if (saved) return saved;
     const attemptId = randomBytes(32).toString('hex');
     const attempt = { ...scope, attemptId, expiresAtMs: selected.expiresAtMs };
+    await writeAttempt(tx, key, attempt);
+    return attempt;
+  }
+
+  async function writeAttempt(tx, key, attempt) {
     const body = Buffer.from(JSON.stringify(attempt));
     try { await tx.putState(namespace, key, body); } finally { body.fill(0); }
-    return attempt;
+  }
+
+  function readReady(reply, attempt, peerId, nowMs, allowExpiredChallenge = false) {
+    if (reply.state !== 'ready' || !isDigest(reply.digest) || reply.digest === attempt.anchorDigest ||
+        attempt.retiredOfferDigests?.includes(reply.digest) ||
+        reply.peerProfileId !== peerId || reply.peerDeviceId !== attempt.targetDeviceId ||
+        !isTime(reply.routeExpiresAtMs) || !isTime(reply.challengeExpiresAtMs) ||
+        reply.routeExpiresAtMs > attempt.expiresAtMs || reply.challengeExpiresAtMs >= reply.routeExpiresAtMs ||
+        nowMs >= reply.routeExpiresAtMs || (!allowExpiredChallenge && nowMs >= reply.challengeExpiresAtMs) ||
+        reply.localRosterHead !== attempt.localRosterHead ||
+        reply.peerRosterHead !== attempt.peerRosterHead) return null;
+    const { digest, routeExpiresAtMs, challengeExpiresAtMs, localRosterHead, peerRosterHead } = reply;
+    return { digest, routeExpiresAtMs, challengeExpiresAtMs, localRosterHead, peerRosterHead };
+  }
+
+  async function saveReady(tx, key, record, saved, reply, peerId, nowMs) {
+    const ready = readReady(reply, saved, peerId, nowMs);
+    if (!ready) return null;
+    const context = { ...record.direct.context, kind: 'sibling', requestId: saved.attemptId,
+      peerDeviceId: saved.targetDeviceId, expiresAtMs: ready.routeExpiresAtMs };
+    // Ordinary first-contact request evidence does not belong to the new pair.
+    for (const key of ['requestDigest', 'acceptanceDigest', 'returnBinding', 'direction']) delete context[key];
+    const offer = { ...ready, context };
+    if (saved.offer) return isDeepStrictEqual(saved.offer, offer) ? saved : null;
+    const updated = { ...saved, offer };
+    await writeAttempt(tx, key, updated);
+    return updated;
+  }
+
+  async function requireTracked(tx, attempt, nowMs) {
+    const { digest, context, routeExpiresAtMs } = attempt.offer;
+    const tracked = await readFriendsTrackedConsentFromTransaction(tx, { localProfileId: context.localProfileId, digest, nowMs });
+    if (tracked?.localDeviceId !== context.localDeviceId || tracked.peerProfileId !== context.peerProfileId ||
+        tracked.peerDeviceId !== attempt.targetDeviceId || tracked.offerRequestId !== attempt.attemptId ||
+        tracked.routeExpiresAtMs !== routeExpiresAtMs || !isDeepStrictEqual(tracked.route, context.route)) throw new AlternateAuthorityLost();
+  }
+
+  async function lookupExpiredDispatch({ storage, signal, requireCurrent }, key, attempt, expectedAuthority) {
+    if (typeof consent.authorize !== 'function') return null;
+    const { context, digest, routeExpiresAtMs } = attempt.offer;
+    const current = () => !signal.aborted && requireCurrent() && clock() < routeExpiresAtMs;
+    const binding = siblingConsentBinding(context, 'initiator');
+    const target = await consent.authorize({ context, binding, storage, signal, requireCurrent: current, expectedAuthority });
+    if (!target?.mailbox?.supportsAlternateConsent || target.binding !== binding ||
+        !isDeepStrictEqual(target.authority, expectedAuthority) || typeof target.mailbox.lookupDirectConsent !== 'function') return null;
+    const checked = () => current() && target.requireCurrent();
+    const verify = work => target.withCurrent(() => storage.transaction(async tx => {
+      const nowMs = clock();
+      if (!checked() || !await target.verifyPair(tx) ||
+          !isDeepStrictEqual(await readAttempt(tx, key, null, nowMs), attempt)) throw new AlternateAuthorityLost();
+      await requireTracked(tx, attempt, nowMs);
+      if (!checked()) throw new AlternateAuthorityLost();
+      return work();
+    }, () => { if (!checked()) throw new AlternateAuthorityLost(); }));
+    let status;
+    try {
+      status = await target.mailbox.lookupDirectConsent({ digest }, { signal, withSend: start => verify(() => { start(); }) });
+    } catch (error) {
+      // A lost renewal response can leave only the new invitation at the Relay.
+      // A denial still requires positive renewal evidence from the explicit request.
+      if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
+      return await verify(() => false);
+    }
+    return await verify(() => typeof status?.active === 'boolean' ? status.active : null);
   }
 
   async function request(input, selected) {
@@ -108,22 +188,197 @@ function createFriendsAlternateDeviceRequests({ consent, clock = Date.now }) {
       binding: record.direct.binding };
     const attempt = await withWriter(scoped, record, authority, tx => rememberAttempt(tx, key, scope, selected, clock()));
     if (!attempt || !current()) return false;
+    if (attempt.promoted) return true;
+    const renewing = attempt.offer && clock() >= attempt.offer.challengeExpiresAtMs;
+    if (renewing && attempt.dispatchedAtMs && clock() < attempt.offer.routeExpiresAtMs) {
+      const active = await lookupExpiredDispatch(scoped, key, attempt, authority.authority);
+      if (active !== false) return active === true;
+    }
+    if (renewing && attempt.retiredOfferDigests?.length === maximumRetiredOffers) return false;
     const reply = await authority.mailbox.requestAlternateConsent({
       anchorDigest: selected.anchorDigest, attemptId: attempt.attemptId, siblingDeviceId: selected.deviceId,
     }, { signal, withSend: start => withWriter(scoped, record, authority, async tx => {
       const saved = await readAttempt(tx, key, scope, clock());
-      if (saved?.attemptId !== attempt.attemptId || saved.expiresAtMs !== attempt.expiresAtMs || !current() || !authority.requireCurrent()) {
+      if (!isDeepStrictEqual(saved, attempt) || !current() || !authority.requireCurrent()) {
         throw new AlternateAuthorityLost();
       }
       start();
     }) });
-    return current() && authority.requireCurrent() && (reply.state === 'pending' || (reply.state === 'ready' &&
-      reply.peerProfileId === peerId && reply.peerDeviceId === selected.deviceId && reply.routeExpiresAtMs <= selected.expiresAtMs &&
-      reply.routeExpiresAtMs <= attempt.expiresAtMs && clock() < reply.challengeExpiresAtMs &&
-      reply.localRosterHead === selected.authority.localRosterHead && reply.peerRosterHead === selected.authority.peerRosterHead));
+    if (!current() || !authority.requireCurrent()) return false;
+    if (reply.routeExpiresAtMs > selected.expiresAtMs) return false;
+    return await withWriter(scoped, record, authority, async tx => {
+      const nowMs = clock();
+      const saved = await readAttempt(tx, key, scope, nowMs);
+      if (!isDeepStrictEqual(saved, attempt)) return false;
+      if (!saved.offer) return reply.state === 'pending' || Boolean(await saveReady(tx, key, record, saved, reply, peerId, nowMs));
+      if (reply.state === 'ready' && reply.digest === saved.offer.digest) {
+        const { context, ...terms } = saved.offer;
+        return isDeepStrictEqual(readReady(reply, saved, peerId, nowMs, true), terms);
+      }
+      if (!renewing) return false;
+      const { offer, dispatchedAtMs, ...retained } = saved;
+      const renewed = { ...retained, retiredOfferDigests: [...(saved.retiredOfferDigests ?? []), offer.digest] };
+      if (reply.state === 'pending') {
+        if (!isTime(reply.expiresAtMs) || reply.expiresAtMs <= nowMs) return false;
+        await writeAttempt(tx, key, renewed);
+        return true;
+      }
+      return Boolean(await saveReady(tx, key, record, renewed, reply, peerId, nowMs));
+    }) === true;
   }
 
-  return Object.freeze({ list, request });
+  async function advance(input) {
+    const { storage, profileId, peerId, signal, requireCurrent } = input;
+    if (!api || typeof consent.authorize !== 'function' || ![profileId, peerId].every(isDigest) || profileId === peerId ||
+        !signal || typeof requireCurrent !== 'function') return noProgress;
+    const key = profileId + '.' + peerId;
+    const live = () => !signal.aborted && requireCurrent() === true;
+    let lastTime = 0;
+    function now() {
+      const at = clock();
+      if (!isTime(at) || at < lastTime || !live()) throw new AlternateAuthorityLost();
+      lastTime = at;
+      return at;
+    }
+
+    try {
+      let attempt = await storage.transaction(tx => readAttempt(tx, key, null, now()));
+      if (!attempt || attempt.promoted) return noProgress;
+      const { attemptId, anchorDigest, targetDeviceId } = attempt;
+      const { grantId, grantRevision, localRosterHead, peerRosterHead } = attempt;
+      const expectedAuthority = { grantId, grantRevision, localRosterHead, peerRosterHead };
+      const expectedScope = { ...expectedAuthority, anchorDigest, targetDeviceId, binding: attempt.binding };
+      const common = { ...input, requireCurrent: () => now() < attempt.expiresAtMs };
+      const loadAnchor = async tx => {
+        const record = await readFriendsConsentRefreshAnchorFromTransaction(tx, { localProfileId: profileId, digest: anchorDigest, nowMs: now() });
+        return record?.peerProfileId === peerId && record.direct.binding === attempt.binding && record.peerDeviceId !== targetDeviceId &&
+          record.direct.authority.grantId === grantId && record.direct.authority.grantRevision === grantRevision ? record : null;
+      };
+      async function exactAttempt(tx) {
+        const saved = await readAttempt(tx, key, expectedScope, now());
+        if (!isDeepStrictEqual(saved, attempt)) throw new AlternateAuthorityLost();
+        return saved;
+      }
+
+      if (!attempt.offer) {
+        const record = await storage.transaction(loadAnchor);
+        const authority = record && await authorize(common, record);
+        if (!authority?.mailbox?.supportsAlternateConsentLookup || !authority.alternateDeviceIds?.includes(targetDeviceId) ||
+            !isDeepStrictEqual(authority.authority, expectedAuthority)) return noProgress;
+        const reply = await authority.mailbox.lookupAlternateConsentRequest({ anchorDigest, attemptId, siblingDeviceId: targetDeviceId },
+          { signal, withSend: start => withWriter(common, record, authority, async tx => { await exactAttempt(tx); start(); }) });
+        if (reply.state !== 'ready' || !common.requireCurrent()) return noProgress;
+        attempt = await withWriter(common, record, authority, async tx =>
+          saveReady(tx, key, record, await exactAttempt(tx), reply, peerId, now()));
+        if (!attempt) return noProgress;
+      }
+
+      const { digest, routeExpiresAtMs, challengeExpiresAtMs, context } = attempt.offer;
+      if (!isDigest(digest) || digest === anchorDigest || !isTime(routeExpiresAtMs) || !isTime(challengeExpiresAtMs) ||
+          routeExpiresAtMs > attempt.expiresAtMs || challengeExpiresAtMs >= routeExpiresAtMs ||
+          (attempt.dispatchedAtMs !== undefined && (!isTime(attempt.dispatchedAtMs) ||
+            attempt.dispatchedAtMs >= challengeExpiresAtMs || attempt.dispatchedAtMs > now())) ||
+          context?.kind !== 'sibling' || context.localProfileId !== profileId || context.peerProfileId !== peerId ||
+          context.peerDeviceId !== targetDeviceId || context.requestId !== attemptId || context.expiresAtMs !== routeExpiresAtMs ||
+          attempt.offer.localRosterHead !== localRosterHead || attempt.offer.peerRosterHead !== peerRosterHead) return noProgress;
+      const binding = siblingConsentBinding(context, 'initiator');
+      let deadline = routeExpiresAtMs;
+      const current = () => now() < deadline;
+      const target = await consent.authorize({ context, binding, storage, signal, requireCurrent: current, expectedAuthority });
+      const { mailbox, peerDevice } = target ?? {};
+      if (!mailbox?.supportsAlternateConsent || !mailbox.supportsConsentPreKey || target.binding !== binding ||
+          !isDeepStrictEqual(target.authority, expectedAuthority) || peerDevice?.peerProfileId !== peerId ||
+          peerDevice.deviceId !== targetDeviceId || peerDevice.rosterHead !== peerRosterHead) return noProgress;
+
+      function withTarget(work) {
+        const checked = () => current() && target.requireCurrent();
+        return target.withCurrent(() => storage.transaction(async tx => {
+          if (!checked() || !await target.verifyPair(tx)) throw new AlternateAuthorityLost();
+          const saved = await exactAttempt(tx);
+          return work(tx, saved);
+        }, () => { if (!checked()) throw new AlternateAuthorityLost(); }));
+      }
+      const checkTracked = tx => requireTracked(tx, attempt, now());
+      async function requireOrigin(tx) {
+        const origin = await loadAnchor(tx);
+        if (!origin || origin.localDeviceId !== context.localDeviceId || origin.routeExpiresAtMs < routeExpiresAtMs ||
+            origin.direct.context.friendSinceMs !== context.friendSinceMs || origin.direct.context.pairRevision !== context.pairRevision ||
+            origin.direct.context.selectionRevision !== context.selectionRevision || !isDeepStrictEqual(origin.route, context.route)) {
+          throw new AlternateAuthorityLost();
+        }
+      }
+      function guard(check = checkTracked) {
+        return { signal, async withSend(start) {
+          const sent = await withTarget(async tx => {
+            await check(tx);
+            if (!current() || !target.requireCurrent()) return false;
+            start();
+            return true;
+          });
+          if (sent !== true) throw new AlternateAuthorityLost();
+        } };
+      }
+      const lookup = () => mailbox.lookupDirectConsent({ digest }, guard());
+      let status = attempt.dispatchedAtMs ? await lookup() : null;
+      if (!status?.active) {
+        if (now() >= challengeExpiresAtMs) return noProgress;
+        if (!attempt.dispatchedAtMs) {
+          const staged = await withTarget(async (tx, saved) => {
+            await requireOrigin(tx);
+            const dispatchedAtMs = now();
+            if (dispatchedAtMs >= challengeExpiresAtMs || !await trackFriendsConsentFromTransaction(tx, {
+              localProfileId: profileId, job: context, digest, routeExpiresAtMs, nowMs: dispatchedAtMs,
+            })) throw new AlternateAuthorityLost();
+            const dispatch = { ...saved, dispatchedAtMs };
+            await writeAttempt(tx, key, dispatch);
+            return dispatch;
+          });
+          if (!staged) return noProgress;
+          attempt = staged;
+        }
+        const confirmation = await mailbox.confirmAlternateConsent({ digest }, guard(async tx => {
+          await checkTracked(tx);
+          await requireOrigin(tx);
+          if (now() >= challengeExpiresAtMs) throw new AlternateAuthorityLost();
+        }));
+        if (!confirmation.committed || !current()) return noProgress;
+        status = await lookup();
+      }
+      if (!status.active || status.sendRevision !== 1 || status.receiveRevision !== 1 ||
+          !isTime(status.expiresAtMs) || status.expiresAtMs > routeExpiresAtMs) return noProgress;
+      deadline = status.expiresAtMs;
+      if (!current()) return noProgress;
+      const exactPeer = { peerProfileId: peerId, peerDeviceId: targetDeviceId, peerRosterHead };
+      const identityProof = await mailbox.fetchConsentSignalIdentity({ digest, ...exactPeer }, guard());
+      const identity = verifyFriendsSignalIdentityProof({ api, proof: identityProof, device: peerDevice, peerProfileId: peerId, nowMs: now() });
+      if (!identity || !current()) return noProgress;
+      const preKeyProof = await mailbox.claimConsentSignalPreKey({ digest, attemptId, ...exactPeer }, guard());
+      const verified = createFriendsSignalPreKeyBundle({ api, route: context.route, device: peerDevice, identityProof, preKeyProof, nowMs: now() });
+      if (!verified) return noProgress;
+      deadline = Math.min(deadline, verified.expiresAtMs, target.expiresAtMs);
+      return await withTarget(async (tx, saved) => {
+        await checkTracked(tx);
+        const observedAtMs = now();
+        if (!current()) throw new AlternateAuthorityLost();
+        const pin = Buffer.from(verified.publicKey.serialize()).toString('base64url');
+        if (!await trackFriendsConsentFromTransaction(tx, { localProfileId: profileId, job: context, digest, routeExpiresAtMs,
+          nowMs: observedAtMs, direct: { context, binding, pin, authority: expectedAuthority, bootstrapRole: 'initiator' } }) ||
+            !await saveSiblingBootstrap(tx, profileId, { digest, expiresAtMs: deadline, identityProof, preKeyProof, peerDevice }) ||
+            !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest, binding, sendRevision: status.sendRevision,
+              receiveRevision: status.receiveRevision, expiresAtMs: status.expiresAtMs, observedAtMs })) throw new AlternateAuthorityLost();
+        await writeAttempt(tx, key, { ...saved, promoted: true });
+        return { committed: 1 };
+      }) ?? noProgress;
+    } catch (error) {
+      if (!live() || error instanceof AlternateAuthorityLost ||
+          ['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY', 'DM_RELAY_MAILBOX_DENIED', 'DM_RELAY_MAILBOX_PROTOCOL'].includes(error?.code)) {
+        return noProgress;
+      }
+      throw error;
+    }
+  }
+
+  return Object.freeze({ list, request, advance });
 }
 
 module.exports = { createFriendsAlternateDeviceRequests };

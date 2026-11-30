@@ -231,7 +231,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"anchorDigest", "attemptId", "siblingDeviceId", "replaceDigest"}
-	case "requestAlternateConsent":
+	case "requestAlternateConsent", "lookupAlternateConsentRequest":
 		if nullTargetField || !validHexID(request.anchorDigest, 64) || !validHexID(request.attemptID, 64) ||
 			!validHexID(request.siblingDeviceID, 64) {
 			return request, errRelaySessionDenied
@@ -383,6 +383,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Sibling-Consent", "1")
 			w.Header().Set("PawTalk-Alternate-Consent", "1")
+			w.Header().Set("PawTalk-Alternate-Consent-Lookup", "1")
 			w.Header().Set("PawTalk-Alternate-Consent-Roster", "1")
 		}
 		if request.op == "finish" && handler.attachmentHTTPReady() {
@@ -520,7 +521,7 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	case "confirmAlternateConsent":
 		return mailbox.confirmAlternateConsentHTTP(ctx, request, binding, credential, reply)
 	case "requestSiblingConsent", "listSiblingConsentRequests", "acceptSiblingConsent",
-		"requestAlternateConsent", "listAlternateConsentRequests", "acceptAlternateConsent":
+		"requestAlternateConsent", "listAlternateConsentRequests", "acceptAlternateConsent", "lookupAlternateConsentRequest":
 		return mailbox.siblingConsentHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "reserveAttachment" || request.op == "reserveAttachmentV2" {
