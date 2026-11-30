@@ -29,6 +29,9 @@ func (mailbox *relayAttachmentMailbox) uploadChunk(ctx context.Context, binding 
 			length > state.record.Request.CiphertextBytes-state.offset {
 			return relaypolicy.ErrAttachmentConflict
 		}
+		if mailbox.gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		transfer, cancel := context.WithTimeout(ctx, state.deadline.Sub(mailbox.gate.clock()))
 		defer cancel()
 		if err := read(transfer, func(ciphertext io.Reader) error {
@@ -76,6 +79,9 @@ func (mailbox *relayAttachmentMailbox) finishUpload(ctx context.Context, binding
 		}
 		if state.offset != state.record.Request.CiphertextBytes {
 			return relaypolicy.ErrAttachmentConflict
+		}
+		if mailbox.gate.pausedIngress != nil {
+			return errRelayIngressPaused
 		}
 		transfer, cancel := context.WithTimeout(ctx, state.deadline.Sub(mailbox.gate.clock()))
 		defer cancel()

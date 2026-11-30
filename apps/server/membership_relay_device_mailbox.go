@@ -177,6 +177,11 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if !fresh && (err != nil || !prior.Valid || prior.Int64 != route.Revision) {
 			return errRelayDirectRouteDenied
 		}
+		if gate.pausedIngress != nil {
+			if err := mailbox.checkPausedIngress(ctx, tx, now, envelope, route.ExpiresAt, input.AttachmentIDs); err != nil {
+				return err
+			}
+		}
 		record, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope)
 		if err != nil {
 			return err

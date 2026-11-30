@@ -461,6 +461,12 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if err == nil {
 			return
 		}
+		if errors.Is(err, errRelayIngressPaused) && !written && ctx.Err() == nil {
+			if err := writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"}); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
 	}
 	if written || ctx.Err() != nil {
 		// An incomplete success frame may already contain protected data.

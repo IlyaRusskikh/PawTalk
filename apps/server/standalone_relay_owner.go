@@ -29,6 +29,7 @@ type standaloneRelayPolicy struct {
 	rosterPublication   *relayRosterPublicationPolicy
 	ownRosterRead       bool
 	enrollment          *relayEnrollmentHTTPPolicy
+	pausedIngress       *relayIngressPausePolicy
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -133,6 +134,13 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
 		return nil, nil, errRelayHostObservationDenied
 	}
+	if policy.pausedIngress != nil {
+		pause := *policy.pausedIngress
+		if pause.maxResponseBytes <= 0 || pause.maxResponseBytes > min(policy.queue.MaxEnvelopeBytes, relayMailboxCiphertextLimit) {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.pausedIngress = &pause
+	}
 	if policy.embeddedBroker {
 		if policy.broker != nil || policy.openEmbeddedPayload == nil || policy.queue.DeviceBrokerBudget == nil ||
 			(policy.checkpoint != nil && policy.attachments == nil) ||
@@ -188,7 +196,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}()
 	gate := &relayAuthorityGate{
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
-		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition,
+		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition, pausedIngress: policy.pausedIngress,
 	}
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,

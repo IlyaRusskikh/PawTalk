@@ -52,6 +52,10 @@ func collectRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, 
 	now := gate.clock()
 	snapshot := relayRuntimeStatus{Version: 1, ObservedAtMS: now.UnixMilli(), DesiredMode: "running",
 		Health: "unknown", Pressure: "unknown", Metrics: make(map[string]relayRuntimeMetric)}
+	if gate.pausedIngress != nil {
+		snapshot.DesiredMode = "paused-ingress"
+		snapshot.AppliedMode = new(snapshot.DesiredMode)
+	}
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err

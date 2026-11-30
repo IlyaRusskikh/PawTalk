@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -253,6 +254,10 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 	if err != nil {
 		if ctx.Err() != nil {
 			panic(http.ErrAbortHandler)
+		}
+		if errors.Is(err, errRelayIngressPaused) {
+			deny(http.StatusServiceUnavailable, "unavailable")
+			return
 		}
 		deny(http.StatusForbidden, "denied")
 		return

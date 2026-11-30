@@ -126,6 +126,9 @@ func (mailbox *relayAttachmentMailbox) reserve(ctx context.Context, binding [32]
 		if input.RouteRevision != 0 && input.RouteRevision != route.Revision {
 			return errRelayDirectRouteDenied
 		}
+		if mailbox.gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		record, err = relaypolicy.ReserveAttachment(ctx, tx, mailbox.gate.authority.scope, now, mailbox.limits, candidate,
 			relaypolicy.AttachmentRequest{RequestID: input.RequestID, Address: address,
 				SenderGrantID: route.SenderGrantID, RecipientGrantID: route.RecipientGrantID, RouteRevision: route.Revision,
@@ -185,6 +188,9 @@ func (mailbox *relayAttachmentMailbox) publishUpload(ctx context.Context, bindin
 		if current.record != expected.record || current.offset != expected.offset {
 			return relaypolicy.ErrAttachmentConflict
 		}
+		if mailbox.gate.pausedIngress != nil {
+			return errRelayIngressPaused
+		}
 		published, err = relaypolicy.PublishAttachment(ctx, tx, mailbox.gate.clock(), current.record)
 		return err
 	})
@@ -216,6 +222,9 @@ func (mailbox *relayAttachmentMailbox) upload(ctx context.Context, binding [32]b
 		}
 		if state.record.State == relaypolicy.AttachmentReserved && state.offset != 0 {
 			return relaypolicy.ErrAttachmentConflict
+		}
+		if mailbox.gate.pausedIngress != nil {
+			return errRelayIngressPaused
 		}
 		transfer, cancel := context.WithTimeout(ctx, state.deadline.Sub(mailbox.gate.clock()))
 		defer cancel()
