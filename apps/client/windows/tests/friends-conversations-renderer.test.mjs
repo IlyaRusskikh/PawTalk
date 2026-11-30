@@ -784,6 +784,15 @@ async function run() {
   await click('Сбросить поиск');
   (await request(contacts, directoryQuery + 2, [null])).resolve(favoritePage([rankedPeer, target]));
   await until(() => button(originalAlias) && contactField.value === '', 'Clearing search did not restore the full list');
+  setContactQuery.call(contactField, 'Ranked');
+  contactField.dispatchEvent(new Event('input', { bubbles:true }));
+  directorySearch.requestSubmit();
+  (await request(contacts, directoryQuery + 3, [null, undefined, 'Ranked'])).resolve({ status:'locked' });
+  await until(() => !profile().querySelector('.friends-directory-search'), 'Locked result exposed protected query');
+  await click('Обновить список');
+  (await request(contacts, directoryQuery + 4, [null])).resolve(favoritePage([rankedPeer, target]));
+  await until(() => button(originalAlias) && profile().querySelector('.friends-directory-search input')?.value === '',
+    'Reopening the protected list reused a query from before lock');
   await openFavoriteConversation(false);
   await click(addFavorite);
   (await request(favorites, 0, [peerId, true])).resolve({ status:'unavailable' });

@@ -71,6 +71,10 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       if (generation.current !== current || !foreground() || refreshQueued.current && !refreshBlocked.current) return;
       if (result.status !== 'ready') {
         const status = result.status === 'locked' || result.status === 'storage-uninitialized' ? result.status : 'unavailable';
+        if (status === 'locked' || status === 'storage-uninitialized') {
+          activeSearch.current = '';
+          setSearchText('');
+        }
         setView({ status });
         return;
       }
