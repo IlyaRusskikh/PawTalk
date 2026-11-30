@@ -3,6 +3,7 @@ const { signatureFrame } = require('../../../../shared/membership.cjs');
 const relayOperatorView = 1;
 const relayOperatorUsersView = 2;
 const relayOperatorUsersManage = 4;
+const relayOperatorAuditView = 32;
 const relayOperatorMaxScopes = 63;
 const relayOperatorIntentMs = 45_000;
 
@@ -113,5 +114,48 @@ function prepareRelayOperatorAction(access, review, operationId) {
   }
 }
 
-module.exports = { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorIntentMs, hasScope,
-  sameHead, sameRelayOperator, validCursor, validHead, readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction };
+const modes = ['running', 'paused-ingress', 'stopped', 'disabled'];
+const metricNames = ['profiles', 'externalProfiles', 'grantRecords', 'connections', 'queueBytes', 'attachmentBytes'];
+const countNames = ['started', 'maintenanceFailure', 'authorityUncertain', 'quotaDenied', 'authDenied', 'authRateDenied',
+  'requestRateDenied', 'busy', 'grantIssued', 'grantRevoked', 'ingressConstrained', 'ingressRecovered'];
+const boundedNumber = value => Number.isSafeInteger(value) && value >= 0;
+const timestamp = value => time(value) && value <= 8_640_000_000_000_000;
+const object = value => value && typeof value === 'object' && !Array.isArray(value);
+const minute = value => value - value % 60_000;
+
+function readRelayOperatorHealth(value, serverId) {
+  if (!exact(value, ['head', 'health', 'diskPressure', 'brokerObservation']) || !validHead(value.head) ||
+      !['unknown', 'normal', 'low'].includes(value.diskPressure) || !['unknown', 'observed', 'failed'].includes(value.brokerObservation)) return null;
+  const { health, diskPressure, brokerObservation } = value;
+  if (!exact(health, ['version', 'serverId', 'observedAtMs', 'desiredMode', 'appliedMode', 'health', 'pressure', 'metrics']) ||
+      health.version !== 1 || health.serverId !== serverId || !timestamp(health.observedAtMs) || !modes.includes(health.desiredMode) ||
+      (health.appliedMode !== null && !modes.includes(health.appliedMode)) || !['unknown', 'healthy', 'degraded', 'quarantined'].includes(health.health) ||
+      !['unknown', 'normal', 'constrained', 'over-limit'].includes(health.pressure) || !object(health.metrics)) return null;
+  const metrics = Object.entries(health.metrics);
+  if (!metrics.every(([name, metric]) => metricNames.includes(name) && boundedNumber(metric?.value) &&
+      (exact(metric, ['value']) || exact(metric, ['value', 'limit']) && boundedNumber(metric.limit))) ||
+      (brokerObservation === 'observed') !== Object.hasOwn(health.metrics, 'queueBytes') ||
+      (health.pressure === 'over-limit') !== metrics.some(([, metric]) => metric.limit !== undefined && metric.value > metric.limit)) return null;
+  return { head: value.head, observation: { observedAtMs: health.observedAtMs, desiredMode: health.desiredMode, appliedMode: health.appliedMode,
+    health: health.health, pressure: health.pressure, metrics: health.metrics, diskPressure, brokerObservation } };
+}
+
+function readRelayOperatorAudit(value) {
+  if (!exact(value, ['head', 'version', 'observedAtMs', 'coverageStartedAtMs', 'earlierWindowsUnavailable', 'windows']) ||
+      !validHead(value.head) || value.version !== 1 || !timestamp(value.observedAtMs) || !timestamp(value.coverageStartedAtMs) ||
+      value.coverageStartedAtMs > value.observedAtMs || typeof value.earlierWindowsUnavailable !== 'boolean' ||
+      !Array.isArray(value.windows) || value.windows.length < 1 || value.windows.length > 2) return null;
+  const newest = minute(value.observedAtMs);
+  const oldest = newest - (value.windows.length - 1) * 60_000;
+  if (oldest < minute(value.coverageStartedAtMs) || value.earlierWindowsUnavailable !== (oldest > minute(value.coverageStartedAtMs))) return null;
+  if (!value.windows.every((window, index) => exact(window, ['startMs', 'partial', 'counts']) &&
+      window.startMs === oldest + index * 60_000 && typeof window.partial === 'boolean' &&
+      ((window.startMs !== newest && window.startMs >= value.coverageStartedAtMs) || window.partial) &&
+      object(window.counts) && Object.entries(window.counts).every(([name, count]) => countNames.includes(name) && time(count)))) return null;
+  const { observedAtMs, coverageStartedAtMs, earlierWindowsUnavailable, windows } = value;
+  return { head: value.head, observation: { observedAtMs, coverageStartedAtMs, earlierWindowsUnavailable, windows } };
+}
+
+module.exports = { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, relayOperatorIntentMs, hasScope,
+  sameHead, sameRelayOperator, validCursor, validHead, readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
+  readRelayOperatorHealth, readRelayOperatorAudit };

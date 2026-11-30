@@ -30,9 +30,11 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 		}
 	}
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	fixture.advance = 0
 	gate, runtime := fixture.gate, fixture.runtime
 	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
 	gate.operatorAccess = &admission
+	gate.operations = newRelayOperations(fixture.clock)
 	issuedAt := fixture.clock
 	grant := relaypolicy.GrantRequest{ID: "operator-fixture-grant", ProfileID: strings.Repeat("d", 64),
 		Source: relaypolicy.OperatorGrant, ExpiresAt: issuedAt.Add(time.Hour)}
@@ -43,7 +45,7 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mailbox := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate}, 2).(*relayMailboxHTTPHandler)
+	mailbox := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate, admissionCapacity: &admission.Capacity}, 2).(*relayMailboxHTTPHandler)
 	server, certificate := newRelayAttachmentHTTPTestServer(t, protectedStandaloneHTTPHandler(runtime, config{}, nil, mailbox))
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})
@@ -72,20 +74,30 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 		t.Log(strings.TrimSpace(string(result)))
 	}
 	invoke("denied")
-	if _, err := gate.change(ctx, strings.Repeat("3", 64), func(ctx context.Context, tx *sql.Tx) error {
-		if err := relaypolicy.EnsureRelayOperatorSchema(ctx, tx); err != nil {
+	assign := func(operation string, expected int64, scopes relaypolicy.RelayOperatorScopes) {
+		t.Helper()
+		if _, err := gate.change(ctx, strings.Repeat(operation, 64), func(ctx context.Context, tx *sql.Tx) error {
+			if err := relaypolicy.EnsureRelayOperatorSchema(ctx, tx); err != nil {
+				return err
+			}
+			binding, err := runtime.store.relayOperatorBinding(ctx, tx, fixture.scope, fixture.member.DeviceID)
+			if err != nil {
+				return err
+			}
+			_, _, err = relaypolicy.SetRelayOperatorScopes(ctx, tx, binding, expected, scopes)
 			return err
+		}); err != nil {
+			t.Fatal(err)
 		}
-		binding, err := runtime.store.relayOperatorBinding(ctx, tx, fixture.scope, fixture.member.DeviceID)
-		if err != nil {
-			return err
-		}
-		_, _, err = relaypolicy.SetRelayOperatorScopes(ctx, tx, binding, 0, relaypolicy.RelayOperatorView|
-			relaypolicy.RelayOperatorUsersView|relaypolicy.RelayOperatorUsersManage)
-		return err
-	}); err != nil {
-		t.Fatal(err)
 	}
+	assign("3", 0, relaypolicy.RelayOperatorView)
+	gate.resourcePressure = &relayPressureState{}
+	disk := relayRuntimeDiskObservation{ObservedAtMS: fixture.clock.UnixMilli(), ExpiresAtMS: fixture.clock.Add(10 * time.Second).UnixMilli(),
+		FreeBytes: 15, Minimum: 20, Recovery: 40}
+	gate.resourcePressure.disk.Store(&disk)
+	invoke("observe-view")
+	gate.resourcePressure = nil
+	assign("4", 1, relaypolicy.RelayOperatorView|relaypolicy.RelayOperatorUsersView|relaypolicy.RelayOperatorUsersManage)
 	before := fixture.transitions
 	invoke("manage")
 	if fixture.transitions != before+10 {
@@ -104,4 +116,9 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	if err := runtime.store.db.QueryRowContext(ctx, `SELECT revision,banned FROM relay_admission_profile_bans WHERE profile_id=?`, grant.ProfileID).Scan(&banRevision, &banned); err != nil || banRevision != 2 || banned {
 		t.Fatalf("expected successful ban and lift, revision %d banned %v err %v", banRevision, banned, err)
 	}
+	assign("5", 2, relaypolicy.RelayOperatorView|relaypolicy.RelayOperatorAuditView)
+	// Roll one virtual minute to expose both an actual populated window and
+	// the partial current window without sleeping or making fake event counts.
+	fixture.clock = fixture.clock.Truncate(time.Minute).Add(time.Minute)
+	invoke("observe-audit")
 }

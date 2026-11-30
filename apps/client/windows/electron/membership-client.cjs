@@ -10,9 +10,10 @@ const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.c
 const { fetchCheckedFriendsRelayEnrollment } = require('./friends-relay-enrollment-fetch.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
-const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, hasScope: hasRelayOperatorScope,
+const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, hasScope: hasRelayOperatorScope,
   sameHead: sameRelayHostHead, sameRelayOperator, validCursor: validRelayOperatorCursor, validHead: validRelayHostHead,
-  readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction } = require('./protected-relay-operator.cjs');
+  readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
+  readRelayOperatorHealth, readRelayOperatorAudit } = require('./protected-relay-operator.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
@@ -504,7 +505,8 @@ class MembershipClient {
       throw error;
     }
     if (path === '/api/v3/relay/operator/access') {
-      return { result, mutations: response.headers?.get?.('PawTalk-Relay-Operator-Actions') === 'issue,revoke,ban' };
+      return { result, mutations: response.headers?.get?.('PawTalk-Relay-Operator-Actions') === 'issue,revoke,ban',
+        observations: response.headers?.get?.('PawTalk-Relay-Operator-Observations') };
     }
     return result;
   }
@@ -2481,7 +2483,21 @@ class MembershipClient {
     }
     const access = readRelayOperatorAccess(result?.result, connection);
     if (!access) throw failure('INVALID_API_RESPONSE');
-    return { ...access, mutations: result.mutations };
+    return { ...access, mutations: result.mutations,
+      observations: ['health', 'audit', 'health,audit'].includes(result.observations) ? result.observations.split(',') : [] };
+  }
+
+  async readProtectedRelayObservation(connection, kind, requireCurrent) {
+    const audit = kind === 'audit';
+    if (!audit && kind !== 'health') throw failure('INVALID_INPUT');
+    const access = await this.readProtectedRelayOperator(connection, requireCurrent);
+    const scopes = relayOperatorView | (audit ? relayOperatorAuditView : 0);
+    if (!access || !access.observations.includes(kind) || !hasRelayOperatorScope(access, scopes)) throw failure('RELAY_OPERATOR_DENIED');
+    const result = await this.#relayOperatorRequest(connection, kind, undefined, requireCurrent);
+    const parsed = audit ? readRelayOperatorAudit(result) : readRelayOperatorHealth(result, access.serverId);
+    if (!parsed) throw failure('INVALID_API_RESPONSE');
+    if (!sameRelayHostHead(parsed.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    return parsed.observation;
   }
 
   async listProtectedRelayGrants(connection, access, cursor, requireCurrent) {

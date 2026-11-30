@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { t, useLanguage } from './i18n';
 import { membership } from './membership';
 import { Button } from './ui/Button';
+import { ProtectedRelayObservations } from './ProtectedRelayObservations';
 
-type RelayView = { canList: boolean };
+type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean };
 type Grant = { profileId: string; grantId: string; source: 1 | 2 | 3; issuedAtMs: number; expiresAtMs: number };
 type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canMutate?: boolean };
 type Mutation = 'expiry' | 'issue' | 'revoke' | 'ban' | 'lift';
@@ -36,7 +37,27 @@ export function useProtectedRelayAccess(serverId: string, enabled: boolean) {
   return enabled && result?.serverId === serverId ? result.view : undefined;
 }
 
+const sections = { grants: 'Допуски Relay', health: 'Состояние Relay', audit: 'Аудит Relay' };
+type RelaySection = keyof typeof sections;
+
 export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: string; access: RelayView }) {
+  const [selection, setSelection] = useState<RelaySection>();
+  const available: RelaySection[] = [];
+  if (access.canList) available.push('grants');
+  if (access.canViewHealth) available.push('health');
+  if (access.canViewAudit) available.push('audit');
+  if (!available.length) return <p>{t('У вас есть доступ к разделу Relay. Для просмотра списка допусков требуется отдельное разрешение.')}</p>;
+  const active = selection && available.includes(selection) ? selection : available[0];
+  return <div className="form-fields">
+    {available.length > 1 && <div className="modal-actions" role="group" aria-label={t('Разделы Relay')}>
+      {available.map(view => <Button key={view} aria-pressed={active === view} onClick={() => setSelection(view)}>{t(sections[view])}</Button>)}
+    </div>}
+    {active === 'grants' ? <RelayGrants serverId={serverId}/>
+      : <ProtectedRelayObservations key={active} serverId={serverId} kind={active}/>}
+  </div>;
+}
+
+function RelayGrants({ serverId }: { serverId: string }) {
   const language = useLanguage();
   const [page, setPage] = useState<GrantPage>();
   const [target, setTarget] = useState<Draft>();
@@ -54,7 +75,6 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     void membership('relay.operator.clear', { serverId, pageId }).catch(() => {});
   }, [serverId]);
   const load = useCallback(async (more: boolean) => {
-    if (!access.canList) return;
     const oldPage = pageRef.current;
     const request = ++generation.current;
     pageRef.current = undefined;
@@ -77,7 +97,7 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     } finally {
       if (generation.current === request) setBusy(false);
     }
-  }, [access.canList, clear, serverId]);
+  }, [clear, serverId]);
   useEffect(() => {
     void load(false);
     return () => {
@@ -192,7 +212,6 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     }
   }
 
-  if (!access.canList) return <p>{t('У вас есть доступ к разделу Relay. Для просмотра списка допусков требуется отдельное разрешение.')}</p>;
   return <div className="form-fields" aria-busy={busy}>
     <div className="modal-actions">
       <Button disabled={busy} onClick={() => { setStatus(''); void load(false); }}>{t('Обновить список')}</Button>

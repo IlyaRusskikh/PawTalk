@@ -1,5 +1,5 @@
 const { randomBytes } = require('node:crypto');
-const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorIntentMs,
+const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, relayOperatorIntentMs,
   hasScope, sameHead, sameRelayOperator } = require('./protected-relay-operator.cjs');
 
 const readScope = relayOperatorView | relayOperatorUsersView;
@@ -94,8 +94,12 @@ function createProtectedRelayOperatorActions({ client, getConnection, authorize,
     async 'relay.operator.access'(connection, input, current) {
       const access = await client.readProtectedRelayOperator(connection, current);
       if (!current()) fail('NOT_CONNECTED');
-      return access ? { canList: hasScope(access, readScope) } : null;
+      return access ? { canList: hasScope(access, readScope),
+        ...(access.observations.includes('health') && { canViewHealth: true }),
+        ...(hasScope(access, relayOperatorAuditView) && access.observations.includes('audit') && { canViewAudit: true }) } : null;
     },
+    'relay.operator.health': (connection, input, current) => client.readProtectedRelayObservation(connection, 'health', current),
+    'relay.operator.audit': (connection, input, current) => client.readProtectedRelayObservation(connection, 'audit', current),
     async 'relay.operator.list'(connection, input, current) {
       const previous = sessions.get(connection);
       const more = input.pageId !== undefined;

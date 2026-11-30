@@ -28,8 +28,31 @@ async function run() {
   if (data.mode === 'denied') {
     assert.equal(await call('access'), null);
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
+  } else if (data.mode === 'observe-view') {
+    assert.deepEqual(await call('access'), { canList: false, canViewHealth: true });
+    const health = await call('health');
+    assert.deepEqual(health.metrics.profiles, { value: 1, limit: 4 });
+    assert.deepEqual(health.metrics.externalProfiles, { value: 1, limit: 4 });
+    assert.equal(health.diskPressure, 'low');
+    assert.equal(health.brokerObservation, 'unknown');
+    assert.equal(health.metrics.queueBytes, undefined);
+    assert.equal(Object.hasOwn(health, 'disk'), false);
+    assert.equal(Object.hasOwn(health, 'head'), false);
+    await assert.rejects(call('audit'), { code: 'RELAY_OPERATOR_DENIED' });
+    await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
+  } else if (data.mode === 'observe-audit') {
+    assert.deepEqual(await call('access'), { canList: false, canViewHealth: true, canViewAudit: true });
+    const audit = await call('audit');
+    assert.equal(audit.windows.length, 2);
+    assert.equal(audit.windows[1].partial, true);
+    assert.equal(audit.windows[0].counts.grantIssued, 1);
+    assert.equal(audit.windows[0].counts.grantRevoked, 2);
+    assert.ok(audit.windows[0].startMs < audit.observedAtMs);
+    assert.ok(!JSON.stringify(audit).includes(data.profileId));
+    assert.ok(!JSON.stringify(audit).includes(data.grantId));
+    await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
   } else {
-    assert.deepEqual(await call('access'), { canList: true });
+    assert.deepEqual(await call('access'), { canList: true, canViewHealth: true });
     const page = await call('list');
     assert.equal(page.canEdit, true);
     assert.equal(page.entries.length, 1);

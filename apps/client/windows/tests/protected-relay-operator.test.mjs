@@ -38,7 +38,7 @@ async function fixture() {
       if (path === '/api/v3/session/open') return Response.json({ token, profileId: effectiveProfileId, deviceId: local.deviceId,
         sessionId: 'd'.repeat(32), expiresAt: now + 180_000 });
       assert.equal(options.headers.Authorization, 'Bearer ' + token);
-      assert.equal(options.method, path.endsWith('/access') ? 'GET' : 'POST');
+      assert.equal(options.method, /\/(access|health|audit)$/.test(path) ? 'GET' : 'POST');
       const body = options.body === undefined ? undefined : JSON.parse(options.body);
       const request = { path: path.replace('/api/v3/relay/operator', ''), body };
       if (body !== undefined) assert.equal(options.headers['Content-Type'], 'application/json');
@@ -230,4 +230,60 @@ test('expanded operator actions require a verified advertisement and preserve ex
   await assert.rejects(readOnly.call('previewAction', { pageId: readPage.pageId, kind: 'ban', profileId: target.profileId }),
     { code: 'RELAY_OPERATOR_DENIED' });
   assert.equal(requests.filter(({ path }) => path === '/profiles/ban').length, 2);
+});
+
+test('measured Relay health and audit require independent scope and never expose rejected or private observations', async () => {
+  const state = await fixture();
+  const { call, replaceVisit, requests, view } = state;
+  const start = now - now % 60_000;
+  const health = {
+    head, diskPressure: 'low', brokerObservation: 'failed', health: {
+      version: 1, serverId, observedAtMs: now, desiredMode: 'running', appliedMode: null, health: 'unknown', pressure: 'constrained',
+      metrics: { profiles: { value: 0, limit: 4 }, externalProfiles: { value: 2, limit: 2 } },
+    },
+  };
+  const audit = { head, version: 1, observedAtMs: now, coverageStartedAtMs: start - 180_000, earlierWindowsUnavailable: true,
+    windows: [{ startMs: start - 60_000, partial: false, counts: { grantIssued: 2 } }, { startMs: start, partial: true, counts: {} }] };
+  let advertisement = 'health,audit';
+  replaceVisit(({ path }) => {
+    if (path === '/access') return Response.json(view, { headers: { 'PawTalk-Relay-Operator-Observations': advertisement } });
+    if (path === '/health') return Response.json(health);
+    if (path === '/audit') return Response.json(audit);
+    assert.fail(`Unexpected operation ${path}`);
+  });
+  view.scopes = 1;
+  assert.deepEqual(await call('access'), { canList: false, canViewHealth: true });
+  await assert.rejects(call('audit'), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.ok(requests.every(({ path }) => path !== '/audit'));
+  const sample = await call('health');
+  assert.equal(sample.metrics.profiles.value, 0);
+  assert.equal(sample.metrics.queueBytes, undefined);
+  assert.equal(sample.brokerObservation, 'failed');
+  assert.equal(sample.diskPressure, 'low');
+  assert.equal(sample.appliedMode, null);
+  assert.ok(!Object.hasOwn(sample, 'head'));
+  health.health.disk = { freeBytes: 12345 };
+  await assert.rejects(call('health'), { code: 'INVALID_API_RESPONSE' });
+  delete health.health.disk;
+  health.brokerObservation = 'observed';
+  await assert.rejects(call('health'), { code: 'INVALID_API_RESPONSE' });
+  health.brokerObservation = 'failed';
+  view.scopes |= 32;
+  assert.deepEqual(await call('access'), { canList: false, canViewHealth: true, canViewAudit: true });
+  const output = await call('audit');
+  assert.deepEqual(output.windows, audit.windows);
+  assert.equal(output.earlierWindowsUnavailable, true);
+  audit.windows[1].partial = false;
+  await assert.rejects(call('audit'), { code: 'INVALID_API_RESPONSE' });
+  audit.windows[1].partial = true;
+  audit.windows[1].counts.userId = 12;
+  await assert.rejects(call('audit'), { code: 'INVALID_API_RESPONSE' });
+  delete audit.windows[1].counts.userId;
+  audit.head = { ...head, revision: 4 };
+  await assert.rejects(call('audit'), { code: 'RELAY_OPERATOR_HEAD_CHANGED' });
+  advertisement = 'audit';
+  assert.deepEqual(await call('access'), { canList: false, canViewAudit: true });
+  await assert.rejects(call('health'), { code: 'RELAY_OPERATOR_DENIED' });
+  advertisement = 'health,unknown';
+  assert.deepEqual(await call('access'), { canList: false });
 });

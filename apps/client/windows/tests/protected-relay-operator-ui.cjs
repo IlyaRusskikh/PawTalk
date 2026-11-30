@@ -41,7 +41,22 @@ app.whenReady().then(async () => {
       window.desktop.membership = async (action, input) => {
         if (!action.startsWith('relay.operator.')) return saved(action, input);
         window.relayCalls.push({ action, input });
-        if (action.endsWith('.access')) return { value: role === 'community' ? null : { canList: role !== 'view' } };
+        if (action.endsWith('.access')) return { value: role === 'community' ? null : {
+          canList: !['view', 'observe'].includes(role), ...(role === 'observe' && { canViewHealth: true, canViewAudit: true }),
+        } };
+        if (action.endsWith('.health')) {
+          const health = { observedAtMs: now, desiredMode: 'running', appliedMode: null, health: 'unknown', pressure: 'constrained',
+            diskPressure: 'low', brokerObservation: 'failed', metrics: { profiles: { value: 0, limit: 3 } } };
+          if (window.deferHealth) return new Promise(resolve => {
+            window.finishHealth = () => resolve({ value: { ...health, metrics: { profiles: { value: 999 } } } });
+          });
+          return { value: health };
+        }
+        if (action.endsWith('.audit')) {
+          const start = now - now % 60_000;
+          return { value: { observedAtMs: now, coverageStartedAtMs: start - 240_000, earlierWindowsUnavailable: true,
+            windows: [{ startMs: start - 60_000, partial: false, counts: { grantIssued: 2 } }, { startMs: start, partial: true, counts: {} }] } };
+        }
         if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), hasMore: !input.pageId, canEdit: role === 'manage' || role === 'mutate',
           ...(role === 'mutate' && { canReadProfileStatus: true, canMutate: true }), entries: [
           { profileId: profile, grantId: 'grant-1', source: 1, issuedAtMs: now, expiresAtMs: expiry },
@@ -164,6 +179,29 @@ app.whenReady().then(async () => {
       await act('ban', word('Заблокировать профиль в Relay', 'Ban profile from Relay'), word('Профиль заблокирован в Relay.', 'Profile is banned from Relay.'));
       await click(checkProfile);
       await act('lift', word('Снять блокировку профиля в Relay', 'Lift Relay profile ban'), word('Блокировка профиля в Relay снята.', 'Relay profile ban lifted.'));
+      await openFixture(language, 'observe');
+      await until(`!!${button('Relay', nav)}`, 'Observations available without any Community or grant-list rights');
+      await click('Relay', nav);
+      const healthTab = word('Состояние Relay', 'Relay health');
+      const auditTab = word('Аудит Relay', 'Relay audit');
+      const output = 'document.querySelector(' + JSON.stringify(content) + ').textContent';
+      const zero = word('0 из 3', '0 of 3');
+      await until(`${output}.includes(${JSON.stringify(zero)})`, 'Measured zero is displayed');
+      assert.equal(await run(`${output}.includes(${JSON.stringify(word('Размер очереди Relay, байт', 'Relay queue bytes'))})`), false);
+      assert.ok(await run(`${output}.includes(${JSON.stringify(word('Не удалось получить состояние брокера Relay', 'Could not read Relay broker status'))})`));
+      assert.ok(await run(`${output}.includes(${JSON.stringify(word('Мало места на диске Relay', 'Relay is low on disk space'))})`));
+      assert.equal(await run("window.relayCalls.some(call => call.action.endsWith('.audit') || call.action.endsWith('.list'))"), false);
+      await run('window.deferHealth = true');
+      await click(word('Обновить показания Relay', 'Refresh Relay observations'));
+      await until('typeof window.finishHealth === "function"', 'Refresh remains pending');
+      await click(auditTab);
+      await until(`${output}.includes(${JSON.stringify(word('Неполный интервал', 'Partial window'))})`, 'Aggregate audit is expandable independently');
+      assert.ok(await run(`${output}.includes(${JSON.stringify(word('Выданные допуски Relay', 'Relay grants issued'))})`));
+      assert.ok(await run(`${output}.includes(${JSON.stringify(word('Более ранние минутные интервалы недоступны.', 'Earlier minute windows are unavailable.'))})`));
+      await run('window.finishHealth(); window.deferHealth = false');
+      assert.equal(await run(`${output}.includes('999')`), false);
+      await click(healthTab);
+      await until(`${output}.includes(${JSON.stringify(zero)})`, 'Reopening Health issues a fresh observation');
       console.log(`PASS Relay operator settings (${language})`);
     }
   } finally { win.destroy(); }

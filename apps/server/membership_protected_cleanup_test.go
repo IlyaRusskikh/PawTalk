@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"pawtalk/server/internal/access"
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func TestProtectedBanCleanupKeepsBanAndRollsBackPartialDeletion(t *testing.T) {
@@ -101,6 +102,32 @@ func TestProtectedBanCleanupKeepsBanAndRollsBackPartialDeletion(t *testing.T) {
 		return raw
 	}
 	targetProfile := target.Access.EffectiveProfileID
+	friendsProfile := strings.Repeat("d", 64)
+	relayPolicy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 2, ReservedMembers: 1})
+	membershipGrant := relaypolicy.GrantRequest{ID: "community-basis", ProfileID: friendsProfile, Source: relaypolicy.MembershipGrant,
+		MembershipIncarnation: "protected-community-member", ExpiresAt: now.Add(time.Hour)}
+	independentGrant := relaypolicy.GrantRequest{ID: "independent-basis", ProfileID: friendsProfile, Source: relaypolicy.OperatorGrant,
+		ExpiresAt: membershipGrant.ExpiresAt}
+	seed, err := server.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Rollback()
+	if err := relaypolicy.EnsureSchema(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.EnsureProfileBanSchema(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.IssueCommunityGrant(ctx, seed, now, relayPolicy, 3, targetProfile, membershipGrant); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.IssueGrant(ctx, seed, now, relayPolicy, independentGrant); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	call(http.MethodGet, "/api/v3/history/live/"+hidden, moderatorToken, nil, http.StatusForbidden)
 	previewBody := call(http.MethodPost, "/api/v3/moderation/cleanup/preview", moderatorToken,
 		encode(map[string]string{"target": targetProfile, "action": "ban", "window": "all"}), http.StatusOK)
@@ -129,8 +156,17 @@ func TestProtectedBanCleanupKeepsBanAndRollsBackPartialDeletion(t *testing.T) {
 	call(http.MethodPost, "/api/v3/moderation/member/ban", moderatorToken,
 		encode(moderation(access.BanPolicyMember, "", expires)), http.StatusBadRequest)
 	call(http.MethodGet, "/api/v3/state", targetToken, nil, http.StatusOK)
+	if expiry, err := relaypolicy.ActiveGrantExpiry(ctx, server.db, now.UnixMilli(), friendsProfile, membershipGrant.ID); err != nil || expiry != membershipGrant.ExpiresAt.UnixMilli() {
+		t.Fatalf("rejected Community ban changed the membership Relay grant: %d, %v", expiry, err)
+	}
 	call(http.MethodPost, "/api/v3/moderation/member/ban", moderatorToken,
 		encode(moderation(access.BanPolicyMember, reason, expires)), http.StatusOK)
+	if expiry, err := relaypolicy.ActiveGrantExpiry(ctx, server.db, now.UnixMilli(), friendsProfile, membershipGrant.ID); err == nil || expiry != 0 {
+		t.Fatalf("Community ban left the membership Relay grant active: %d, %v", expiry, err)
+	}
+	if expiry, err := relaypolicy.ActiveGrantExpiry(ctx, server.db, now.UnixMilli(), friendsProfile, independentGrant.ID); err != nil || expiry != independentGrant.ExpiresAt.UnixMilli() {
+		t.Fatalf("Community ban changed the independent Relay grant: %d, %v", expiry, err)
+	}
 	challenge, err := runtime.issueSessionChallenge()
 	if err != nil {
 		t.Fatal(err)
