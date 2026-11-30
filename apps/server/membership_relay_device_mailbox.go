@@ -43,6 +43,7 @@ type relayDeviceMailbox struct {
 	attachments       *relayAttachmentMailbox
 	directConsent     *relayDirectConsentHTTPPolicy
 	rosterPublisher   *relayRosterPublisher
+	ownRosterRead     bool
 	ownDeviceRevision int64  // set only on the per-operation own-device mailbox view
 	ownDeviceSender   string // exact sender for own-device receive/discovery
 }

@@ -7,10 +7,11 @@ export type FriendsDeviceRosterAccess = {
   list(profileId: string): Promise<FriendsDeviceRosterResult>;
   revoke?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
   publish?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;
+  refreshRoster?(profileId: string): Promise<FriendsRosterRefreshResult>;
   onClear(callback: () => void): () => void;
 };
 
-export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear }: FriendsDeviceRosterAccess & { profileId: string }) {
+export function FriendsDeviceRoster({ profileId, list, revoke, publish, refreshRoster, onClear }: FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
   const [refresh, setRefresh] = useState(0);
@@ -18,6 +19,8 @@ export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear 
   const [notice, setNotice] = useState<'revoked' | 'unavailable'>();
   const [publishing, setPublishing] = useState(false);
   const [publication, setPublication] = useState<FriendsRosterPublicationResult>();
+  const [checking, setChecking] = useState(false);
+  const [checkResult, setCheckResult] = useState<FriendsRosterRefreshResult>();
   const session = useRef<object | null>(null);
   const revocation = useRef<object | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -83,11 +86,12 @@ export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear 
 
   async function revokeDevice(deviceId: string) {
     const scope = session.current;
-    if (!scope || publishing || revocation.current || !revoke || roster?.status !== 'ready' || !roster.canRevoke) return;
+    if (!scope || publishing || checking || revocation.current || !revoke || roster?.status !== 'ready' || !roster.canRevoke) return;
     revocation.current = scope;
     setPending(true);
     setNotice(undefined);
     setPublication(undefined);
+    setCheckResult(undefined);
     let reply: FriendsDeviceRevocationResult;
     try {
       reply = await revoke(profileId, deviceId, roster.rosterHead);
@@ -109,7 +113,7 @@ export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear 
 
   async function publishRoster() {
     const scope = session.current;
-    if (!scope || publishing || revocation.current || !publish || roster?.status !== 'ready' || !roster.canRevoke) return;
+    if (!scope || publishing || checking || revocation.current || !publish || roster?.status !== 'ready' || !roster.canRevoke) return;
     setPublishing(true);
     setPublication(undefined);
     try {
@@ -128,6 +132,32 @@ export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear 
     }
   }
 
+  async function checkRoster() {
+    const scope = session.current;
+    if (!scope || publishing || checking || revocation.current || !refreshRoster) return;
+    setChecking(true);
+    setCheckResult(undefined);
+    try {
+      const outcome = await refreshRoster(profileId);
+      if (session.current !== scope) return;
+      if (outcome.status === 'locked' || document.hidden || !document.hasFocus()) {
+        setRoster(undefined);
+        setOpen(false);
+        return;
+      }
+      setCheckResult(outcome);
+      if (outcome.status === 'updated') {
+        setRoster(undefined);
+        setPublication(undefined);
+        setRefresh(value => value + 1);
+      }
+    } catch {
+      if (session.current === scope) setCheckResult({ status: 'unavailable' });
+    } finally {
+      setChecking(false);
+    }
+  }
+
   function publicationMessage() {
     if (publishing) return t('Публикуем реестр устройств…');
     if (publication?.status === 'unavailable') return t('Не удалось опубликовать реестр устройств.');
@@ -143,6 +173,7 @@ export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear 
       setRoster(undefined);
       setNotice(undefined);
       setPublication(undefined);
+      setCheckResult(undefined);
       setOpen(true);
     }}>{t('Мои устройства Paw')}</Button>
     {open && <Modal title={t('Мои устройства Paw')} className="friends-device-roster" onClose={() => {
@@ -161,16 +192,22 @@ export function FriendsDeviceRoster({ profileId, list, revoke, publish, onClear 
             <strong>{t(current ? 'Это устройство' : 'Подтверждённое устройство')}</strong><br/>
             <code>{deviceId}</code>
             {revoke && roster.canRevoke && !current && <div>
-              <Button type="button" variant="quiet" disabled={publishing} aria-label={`${t('Отозвать устройство')} ${deviceId}`}
+              <Button type="button" variant="quiet" disabled={publishing || checking} aria-label={`${t('Отозвать устройство')} ${deviceId}`}
                 onClick={() => void revokeDevice(deviceId)}>{t('Отозвать устройство')}</Button>
             </div>}
           </li>)}
         </ul>
-        {publish && roster.canRevoke && <Button type="button" variant="quiet" disabled={publishing}
+        {publish && roster.canRevoke && <Button type="button" variant="quiet" disabled={publishing || checking}
           onClick={() => void publishRoster()}>{t('Обновить реестр на моих Relay')}</Button>}
         {(publishing || publication) && <p role="status">{publicationMessage()}</p>}
       </> : <p role="status">{t(roster?.status === 'roster-expired' ? 'Срок действия реестра устройств истёк.'
         : roster ? 'Реестр устройств Paw недоступен.' : 'Загружаем список устройств…')}</p>}
+      {!pending && refreshRoster && roster && <Button type="button" variant="quiet" disabled={checking || publishing}
+        onClick={() => void checkRoster()}>{t('Проверить реестр на моих Relay')}</Button>}
+      {(checking || checkResult) && <p role="status">{t(checking ? 'Проверяем реестр устройств…'
+        : checkResult?.status === 'updated' ? 'Получена более свежая подписанная ревизия.'
+        : checkResult?.status === 'unchanged' ? 'Relay подтвердил эту ревизию реестра.'
+        : 'Не удалось подтвердить реестр на доступных Relay.')}</p>}
     </Modal>}
   </>;
 }

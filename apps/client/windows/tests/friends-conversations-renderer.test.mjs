@@ -275,10 +275,11 @@ async function run() {
 
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
-  const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [];
+  const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
   window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
   window.desktop.publishFriendsOwnRoster = (...args) => deferred(ownDevicePublications, args);
+  window.desktop.refreshFriendsOwnRoster = (...args) => deferred(ownDeviceChecks, args);
   showPage('profile');
   await click('Мои устройства Paw');
   const rosterDialog = await until(() => document.querySelector('dialog.friends-device-roster'), 'Own-device list did not open');
@@ -316,11 +317,17 @@ async function run() {
     status:'checked', accepted:2, pending:1, quarantined:1,
   });
   await until(() => shown('Подтвердили реестр: 2. Ожидают обновления: 1. В карантине: 1.'), 'Publication was not reported by outcome');
+  await click('Проверить реестр на моих Relay');
+  (await request(ownDeviceChecks, 0, [profileId])).resolve({ status:'updated' });
+  (await request(ownDeviceReads, 4, [profileId])).resolve({ ...deviceRoster, rosterHead:'6'.repeat(64), canRevoke:false });
+  await until(() => shown('Получена более свежая подписанная ревизия.') && !button('Обновить реестр на моих Relay'),
+    'A retained device did not load the new writer roster');
   document.querySelector('dialog.friends-device-roster').dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !document.querySelector('dialog.friends-device-roster'), 'Roster did not close after revocation');
   delete window.desktop.listFriendsOwnDevices;
   delete window.desktop.revokeFriendsOwnDevice;
   delete window.desktop.publishFriendsOwnRoster;
+  delete window.desktop.refreshFriendsOwnRoster;
   const deviceLinks = [];
   window.desktop.linkFriendsDevice = (...args) => deferred(deviceLinks, args);
   showPage('profile');

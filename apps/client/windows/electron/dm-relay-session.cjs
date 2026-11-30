@@ -95,4 +95,27 @@ function signRelayRosterPublication({ socket, relayId, generationId, fingerprint
   }
 }
 
-module.exports = { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication, validRelayPublicationGrant };
+function signRelayOwnRosterRead({ socket, expected, deviceKey }) {
+  const { relayId, generationId, fingerprint, grantId, profileId, deviceId, knownRevision, knownHead } = expected;
+  if (![relayId, generationId, profileId, deviceId, knownHead].every(value => hexId(value)) ||
+      !validRelayPublicationGrant(grantId) || !Number.isSafeInteger(knownRevision) || knownRevision < 1 ||
+      !(socket instanceof TLSSocket) || socket.getProtocol() !== 'TLSv1.3' ||
+      !(deviceKey instanceof KeyObject) || deviceKey.type !== 'private' || deviceKey.asymmetricKeyType !== 'ed25519') {
+    throw denied();
+  }
+  assertRelayTLSPin(socket, fingerprint);
+  const publicBytes = Buffer.from(createPublicKey(deviceKey).export({ format: 'jwk' }).x, 'base64url');
+  if (createHash('sha256').update(publicBytes).digest('hex') !== deviceId) throw denied();
+  const binding = socket.exportKeyingMaterial(32, exporterLabel);
+  try {
+    if (binding.length !== 32 || !binding.some(byte => byte !== 0)) throw denied();
+    const frame = signatureFrame('pawtalk-relay-own-roster-read-v1', relayId, generationId, grantId, profileId,
+      deviceId, String(knownRevision), knownHead, binding.toString('hex'));
+    return sign(null, frame, deviceKey).toString('base64url');
+  } finally {
+    binding.fill(0);
+  }
+}
+
+module.exports = { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication,
+  signRelayOwnRosterRead, validRelayPublicationGrant };

@@ -3,7 +3,7 @@
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
 function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  identity, devices, rosters, confirmRevocation, publishRoster, clock = Date.now }) {
+  identity, devices, rosters, confirmRevocation, publishRoster, refreshRoster, clock = Date.now }) {
   ipcMain.handle('friends-device-roster-list', async (event, profileId, ...extra) => {
     authorized(event);
     if (extra.length !== 0 || !isId(profileId)) {
@@ -59,11 +59,10 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
       return { status: current() ? 'unavailable' : 'locked' };
     }
   });
-  let publishing = false;
-  let confirming = false;
+  let busy = false;
   if (typeof publishRoster === 'function') ipcMain.handle('friends-device-roster-publish', async (event, profileId, expectedRosterHead, ...extra) => {
     authorized(event);
-    if (extra.length || publishing || confirming || !isId(profileId) || !isId(expectedRosterHead)) return { status: 'unavailable' };
+    if (extra.length || busy || !isId(profileId) || !isId(expectedRosterHead)) return { status: 'unavailable' };
     let document;
     let foreground;
     try {
@@ -73,7 +72,7 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
     const requireCurrent = () => {
       try { document(); foreground(); return true; } catch { return false; }
     };
-    publishing = true;
+    busy = true;
     try {
       const root = await identity.get();
       const local = await devices.get(profileId);
@@ -99,13 +98,36 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
     } catch {
       authorized(event);
       return { status: requireCurrent() ? 'unavailable' : 'locked' };
-    } finally { publishing = false; }
+    } finally { busy = false; }
+  });
+  if (typeof refreshRoster === 'function') ipcMain.handle('friends-device-roster-refresh', async (event, profileId, ...extra) => {
+    authorized(event);
+    if (extra.length || busy || !isId(profileId)) return { status: 'unavailable' };
+    let document;
+    let foreground;
+    try {
+      document = captureDocument(event);
+      foreground = captureForeground();
+    } catch { return { status: 'locked' }; }
+    const requireCurrent = () => {
+      try { document(); foreground(); return true; } catch { return false; }
+    };
+    busy = true;
+    try {
+      const status = await refreshRoster({ profileId, requireCurrent });
+      authorized(event);
+      if (!requireCurrent()) return { status: 'locked' };
+      return { status: status === 'updated' || status === 'unchanged' ? status : 'unavailable' };
+    } catch {
+      authorized(event);
+      return { status: requireCurrent() ? 'unavailable' : 'locked' };
+    } finally { busy = false; }
   });
   if (typeof confirmRevocation !== 'function') return;
 
   ipcMain.handle('friends-device-roster-revoke', async (event, profileId, targetDeviceId, expectedRosterHead, ...extra) => {
     authorized(event);
-    if (extra.length || confirming || publishing || ![profileId, targetDeviceId, expectedRosterHead].every(isId)) return { status: 'unavailable' };
+    if (extra.length || busy || ![profileId, targetDeviceId, expectedRosterHead].every(isId)) return { status: 'unavailable' };
     let document;
     let foreground;
     try {
@@ -115,7 +137,7 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
     function requireCurrent() {
       try { document(); foreground(); return true; } catch { return false; }
     }
-    confirming = true;
+    busy = true;
     try {
       const root = await identity.get();
       const local = await devices.get(profileId);
@@ -147,7 +169,7 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
     } catch {
       authorized(event);
       return { status: requireCurrent() ? 'unavailable' : 'locked' };
-    } finally { confirming = false; }
+    } finally { busy = false; }
   });
 }
 

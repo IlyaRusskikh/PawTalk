@@ -24,6 +24,7 @@ const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { publishFriendsRosterToAdmittedRelays } = require('./friends-roster-dissemination.cjs');
+const { refreshCurrentFriendsOwnRoster } = require('./friends-native-own-roster-read.cjs');
 const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
@@ -300,6 +301,29 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, devices: relayDevice, rosters: rosterReader,
+    refreshRoster: request => withRelaySelection(async scope => {
+      const { profileId, localDeviceId, storage, signal } = scope;
+      const requireCurrent = () => request.requireCurrent() && scope.requireCurrent();
+      if (profileId !== request.profileId || !requireCurrent()) return null;
+      const admissions = new FriendsRelayAdmissions({ storage, profileId });
+      let status = null;
+      let cursor = null;
+      do {
+        const page = await admissions.listCurrentRoutes({ deviceId: localDeviceId, cursor, requireCurrent, signal });
+        if (!page) return null;
+        for (const route of page.routes) {
+          if (!requireCurrent()) return null;
+          const result = await refreshCurrentFriendsOwnRoster({ identity, devices: relayDevice, rosters: rosterReader,
+            admissions, profileId, localDeviceId, route, requireCurrent, signal });
+          if (result?.status === 'updated') status = 'updated';
+          else if (result?.status === 'unchanged' && !status) status = 'unchanged';
+        }
+        cursor = page.nextCursor;
+      } while (cursor !== null && requireCurrent());
+      if (!requireCurrent()) return null;
+      if (status === 'updated') publishFriendsActivity();
+      return status;
+    }),
     publishRoster: request => withRelaySelection(async scope => {
       const { profileId, localDeviceId, expectedRosterHead } = request;
       const requireCurrent = () => request.requireCurrent() && scope.requireCurrent();

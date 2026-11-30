@@ -62,7 +62,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, friendsIdentityRecovery, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, revokeFriendsOwnDevice,
-    publishFriendsOwnRoster, linkFriendsDevice,
+    publishFriendsOwnRoster, refreshFriendsOwnRoster, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
@@ -93,7 +93,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       deviceRoster: listFriendsOwnDevices && onFriendsHistoryCleared
-        ? { list: listFriendsOwnDevices, revoke: revokeFriendsOwnDevice, publish: publishFriendsOwnRoster,
+        ? { list: listFriendsOwnDevices, revoke: revokeFriendsOwnDevice, publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
           onClear: onFriendsHistoryCleared } : undefined,
       linkDevice: linkFriendsDevice,
       recovery: friendsIdentityRecovery,

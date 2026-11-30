@@ -153,6 +153,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			}
 			expected = append(expected, "ancestors")
 		}
+	case "getOwnRoster":
+		expected = []string{"profileId", "deviceId", "grantId", "knownRevision", "knownHead", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitOwnDeviceSync":
@@ -478,6 +480,12 @@ func relayMailboxBearer(authorization []string) (string, error) {
 func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, authorization []string, binding [32]byte, reply func(any) error) error {
 	mailbox := handler.mailbox
+	if request.op == "getOwnRoster" {
+		if len(authorization) != 0 {
+			return errRelayRosterDenied
+		}
+		return mailbox.readOwnRosterHTTP(ctx, controller, request, binding, reply)
+	}
 	if request.op == "publishRoster" {
 		if len(authorization) != 0 || mailbox.rosterPublisher == nil {
 			return errRelayRosterDenied

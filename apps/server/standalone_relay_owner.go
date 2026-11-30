@@ -27,6 +27,7 @@ type standaloneRelayPolicy struct {
 	checkpoint          *relayCheckpointWirePolicy
 	directConsent       *standaloneRelayDirectConsentPolicy
 	rosterPublication   *relayRosterPublicationPolicy
+	ownRosterRead       bool
 	enrollment          *relayEnrollmentHTTPPolicy
 }
 
@@ -211,6 +212,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if policy.rosterPublication != nil {
 		mailbox.rosterPublisher = &relayRosterPublisher{gate: gate, policy: *policy.rosterPublication}
 	}
+	mailbox.ownRosterRead = policy.ownRosterRead
 	var embeddedFiles relayAttachmentStore
 	if policy.embeddedBroker {
 		broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
