@@ -102,7 +102,7 @@ requirement	dag_area	status	verification_reference	revision
 В101	A6	partial	E-286, E-346	681c3da2
 В102	A6	partial	E-187, E-213, E-215	1922f14, 1c8c4bb
 В103	A6	partial	E-347, E-348	8c6ee387, 2740971b
-В104	A6	partial	E-192, E-470, E-475	a81b2b8, 1c97f29, a6db85f
+В104	A6	partial	E-192, E-470, E-475, E-477	a81b2b8, 1c97f29, a6db85f, b0cdfc7
 В105	A6	implemented-local	E-189	c05fe11
 В106	A6	partial	E-190, E-191, E-205	6f6f711
 В107	A6	partial	E-183, E-184, E-202, E-223, E-450	a48095a, fc56721
