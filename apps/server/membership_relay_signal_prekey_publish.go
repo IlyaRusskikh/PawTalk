@@ -18,6 +18,11 @@ type relaySignalPreKeyPolicy struct {
 
 func (mailbox relayDeviceMailbox) publishSignalPreKey(ctx context.Context, binding [32]byte, credential string,
 	proof relaySignalPreKeyProof, send func(context.Context) error) error {
+	return mailbox.publishSignalPreKeyForScope(ctx, binding, credential, relayRequestReceive, proof, send)
+}
+
+func (mailbox relayDeviceMailbox) publishSignalPreKeyForScope(ctx context.Context, binding [32]byte, credential string,
+	required relayRequestScope, proof relaySignalPreKeyProof, send func(context.Context) error) error {
 	policy := mailbox.signalPreKeys
 	if mailbox.gate == nil || binding == [32]byte{} || policy == nil || send == nil {
 		return errRelaySessionDenied
@@ -45,7 +50,7 @@ func (mailbox relayDeviceMailbox) publishSignalPreKey(ctx context.Context, bindi
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestReceive)
+		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, required)
 		if err != nil {
 			return err
 		}

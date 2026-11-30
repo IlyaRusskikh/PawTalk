@@ -21,6 +21,7 @@ const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/fri
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
+const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
 const { ensureFriendsSignalIdentity, readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 const { encodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
@@ -171,7 +172,7 @@ async function httpsMailbox(input, context, connect) {
   }
 }
 
-async function establish({ api, writer, replica, clock }) {
+async function establish({ api, writer, replica, clock, exchangePreKey }) {
   const local = await replica.storage.transaction(tx => readFriendsSignalIdentity(api, tx, replica.local));
   assert.ok(local?.privateKey);
   const oneTime = api.PrivateKey.generate();
@@ -181,13 +182,19 @@ async function establish({ api, writer, replica, clock }) {
   const pqPublic = pq.getPublicKey();
   const signedSignature = local.privateKey.sign(signedPublic.serialize());
   const pqSignature = local.privateKey.sign(pqPublic.serialize());
-  const bundle = api.PreKeyBundle.new(local.registrationId, 1, 21, oneTime.getPublicKey(), 22, signedPublic,
-    signedSignature, local.privateKey.getPublicKey(), 23, pqPublic, pqSignature);
+  const ecPublic = oneTime.getPublicKey();
+  const identity = local.privateKey.getPublicKey();
   await replica.storage.transaction(tx => provisionDMSignalPreKeys(tx, replica.local, {
     ec: api.PreKeyRecord.new(21, oneTime.getPublicKey(), oneTime),
     signed: api.SignedPreKeyRecord.new(22, clock(), signedPublic, signed, signedSignature),
     kyber: api.KyberPreKeyRecord.new(23, clock(), pq, pqSignature),
   }));
+  const enc = value => Buffer.from(value).toString('base64url');
+  const bundle = exchangePreKey ? await exchangePreKey({ registrationId: local.registrationId,
+    signalPublicKey: enc(identity.serialize()), signedPreKeyId: 22, signedPreKeyPublic: enc(signedPublic.serialize()),
+    signedPreKeySignature: enc(signedSignature), ecPreKeyId: 21, ecPreKeyPublic: enc(ecPublic.serialize()),
+    pqPreKeyId: 23, pqPreKeyPublic: enc(pqPublic.serialize()), pqPreKeySignature: enc(pqSignature),
+  }) : api.PreKeyBundle.new(local.registrationId, 1, 21, ecPublic, 22, signedPublic, signedSignature, identity, 23, pqPublic, pqSignature);
   const bind = (party, peer) => createDMSignalBinding({ api, local: party.local,
     peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(peer.proof.signalPublicKey, 'base64url')) } });
   const forward = address(writer.local, replica.local);
@@ -295,7 +302,6 @@ async function exercise() {
       assert.equal(profile.profileId, input.profileId);
       assert.equal(writer.rosterHead, input.rosterHead);
     }
-    await establish({ api, writer, replica, clock });
     const context = { profileId: profile.profileId, senderDeviceId: mainDevice.deviceId, recipientDeviceId: ownDevice.deviceId,
       rosterHead: writer.rosterHead,
       route: input ? { origin: input.origin, relayId: input.relayId, generationId: input.generationId, tlsFingerprint: input.tlsFingerprint }
@@ -356,18 +362,41 @@ async function exercise() {
       const ready = await acquire(mainAuthority, 'sender');
       assert.deepEqual(ready?.context, context, 'Relay permission lookup must match the independent operator-approved route');
     }
-    assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage,
-      capability: { context, role: 'sender', deviceId: mainDevice.deviceId } }), /Invalid protected own-device sync record/);
-    const sync = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
-      capability: await acquire(authority, role), clock });
-    let sender = await sync(writer, mainAuthority, 'sender');
-    let receiver = await sync(replica, replicaAuthority, 'recipient');
     mailbox = input ? await httpsMailbox(input, context, async (role, openTLS) => {
       const authority = role === 'sender' ? mainAuthority : replicaAuthority;
       const devices = role === 'sender' ? writer.devices : replica.devices;
       return openOwnDeviceRelayMailbox({ capability: await acquire(authority, role), devices, openTLS, signal });
     }) : localMailbox(context);
     const transport = role => mailbox.transport?.(role) ?? (role === 'sender' ? mailbox.forSender : mailbox.forRecipient);
+    const exchangePreKey = input?.ownDevicePreKey ? async publication => {
+      const sender = await transport('sender');
+      const recipient = await transport('recipient');
+      assert.equal(sender.supportsPreKey, true);
+      assert.equal(recipient.supportsPreKey, true);
+      assert.equal(sender.publishSignalPreKey, undefined);
+      assert.equal(recipient.claimSignalPreKey, undefined);
+      const guard = { signal, withSend: start => start() };
+      const attemptId = id();
+      assert.equal(await sender.claimSignalPreKey(attemptId, guard), null);
+      await recipient.publishSignalPreKey(signFriendsSignalPreKeyProof({
+        devicePrivateKey: ownDevice.privateKey, relayId: context.route.relayId, generationId: context.route.generationId,
+        profileId: context.profileId, deviceId: ownDevice.deviceId, rosterHead: context.rosterHead,
+        expiresAtMs: Math.min(context.expiresAtMs, clock() + 30_000), classification: 'ordinary', ...publication,
+      }), guard);
+      const first = await sender.claimSignalPreKey(attemptId, guard);
+      const retry = await sender.claimSignalPreKey(attemptId, guard);
+      assert.equal(first.bundle.preKeyId(), 21);
+      assert.deepEqual(retry.bundle.preKeyPublic().serialize(), first.bundle.preKeyPublic().serialize());
+      assert.equal(retry.expiresAtMs, first.expiresAtMs);
+      return first.bundle;
+    } : undefined;
+    await establish({ api, writer, replica, clock, exchangePreKey });
+    assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage,
+      capability: { context, role: 'sender', deviceId: mainDevice.deviceId } }), /Invalid protected own-device sync record/);
+    const sync = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
+      capability: await acquire(authority, role), clock });
+    let sender = await sync(writer, mainAuthority, 'sender');
+    let receiver = await sync(replica, replicaAuthority, 'recipient');
     const publication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Paw fixture profile',
       expiresAtMs: clock() + (input ? 15_000 : 30_000) };
     assert.deepEqual(await sender.stageNickname(publication), { status: 'staged', revision: 1 });

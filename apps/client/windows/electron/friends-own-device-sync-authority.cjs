@@ -3,6 +3,7 @@
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const authorities = new WeakMap();
@@ -72,6 +73,13 @@ function createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, 
 
     const capability = Object.freeze({ context, role, deviceId: local.deviceId });
     authorities.set(capability, Object.freeze({ peerDeviceId, publicKey: peer.publicKey, current,
+      verifyPreKey(proof) {
+        if (role !== 'sender' || !current()) return null;
+        const result = createFriendsSignalPreKeyBundle({ api, route: context.route,
+          device: { ...peerRosterDevice, peerProfileId: profileId }, identityProof: approval.peerSignalProof,
+          preKeyProof: proof, nowMs: observedAt });
+        return result?.publicKey.equals(peer.publicKey) && current() ? result : null;
+      },
       async withCurrent(work) {
         if (!current()) return null;
         const liveRoot = await identity.get();

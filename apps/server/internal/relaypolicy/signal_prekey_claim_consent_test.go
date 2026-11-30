@@ -71,13 +71,45 @@ func TestRelayConsentAndFriendSignalPreKeyClaimsShareOnlyOneOrdinaryPool(t *test
 			t.Fatalf("conflicting operation returned a claim: %+v, %v", result, err)
 		}
 	}
+	own := other
+	own.ConsentDigest, own.AttemptID = strings.Repeat("4", 64), strings.Repeat("5", 64)
+	own.RequesterID, own.RequesterGrantID, own.RequesterRosterHead = own.RecipientID, own.RecipientGrantID, own.RecipientRosterHead
+	takeOwn := func(at time.Time) (ClaimedSignalPreKey, error) {
+		var result ClaimedSignalPreKey
+		err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+			var err error
+			result, err = ClaimOwnDeviceSignalPreKey(t.Context(), tx, f.scope, at, own)
+			return err
+		})
+		return result, err
+	}
+	result, err = takeOwn(f.now)
+	empty(result, err)
+	fourth := third
+	fourth.ECPreKeyID, fourth.PQPreKeyID = 4, 4
+	fourth.ExpiresAtMS = f.now.Add(4 * time.Minute).UnixMilli()
+	fourth.Proof = `{"fixturePair":4}`
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		_, err := RecordSignalPreKey(t.Context(), tx, f.scope, f.now, fourth, 20, 4)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err = takeOwn(f.now)
+	if err != nil || !result.Inserted || result.Publication != fourth {
+		t.Fatalf("own-device claim reused a previously allocated ordinary pair: %+v, %v", result, err)
+	}
+	freshConsent := other
+	freshConsent.ConsentDigest, freshConsent.AttemptID = strings.Repeat("5", 64), strings.Repeat("6", 64)
+	result, err = take(f.now, freshConsent)
+	empty(result, err)
 	result, err = take(f.now.Add(time.Minute), input)
 	empty(result, err)
 }
 
 func TestRelayFriendPreKeyClaimReadsLegacyVolumeWithoutConsentClaims(t *testing.T) {
 	f := newSignalPreKeyClaimFixture(t)
-	if _, err := f.db.ExecContext(t.Context(), "DROP TABLE main.relay_consent_signal_prekey_claims"); err != nil {
+	if _, err := f.db.ExecContext(t.Context(), "DROP TABLE main.relay_consent_signal_prekey_claims; DROP TABLE main.relay_own_device_signal_prekey_claims"); err != nil {
 		t.Fatal(err)
 	}
 	pair := f.publish(t, f.claim.RecipientDeviceID, f.claim.RecipientRosterHead, 1, f.now.Add(time.Minute))

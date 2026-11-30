@@ -15,7 +15,7 @@ const (
 // A spent claim remains valid evidence of its original endpoints after the
 // allocated prekey publication expires. It never proves device delivery.
 func HasConsentSignalPreKeyAllocation(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, claim ConsentSignalPreKeyClaim) (bool, error) {
-	if tx == nil || !scope.valid() || !claim.valid() {
+	if tx == nil || !scope.valid() || !claim.valid(false) {
 		return false, ErrSignalPreKeyDenied
 	}
 	var found bool

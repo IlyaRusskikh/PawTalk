@@ -159,6 +159,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitOwnDeviceSync":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "routeRevision"}
+	case "claimOwnDeviceSyncPreKey":
+		expected = []string{"senderDeviceId", "recipientDeviceId", "routeRevision", "attemptId"}
+	case "publishOwnDeviceSyncPreKey":
+		expected = []string{"proof"}
 	case "lookupOwnDeviceSync":
 		expected = []string{"scopes", "senderDeviceId", "recipientDeviceId"}
 	case "publishOwnDeviceSyncIdentity":
@@ -391,6 +395,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		written = true
 		if _, own := value.(relayOwnDeviceCredentialReply); own {
 			w.Header().Set("PawTalk-Own-Device-Sync", "1")
+			if handler.mailbox.ownDeviceSyncPreKeyEnabled() {
+				w.Header().Set("PawTalk-Own-Device-PreKey", "1")
+			}
 			return writeRelayMailboxHTTP(w, http.StatusOK, value)
 		}
 		if request.op == "finish" && handler.mailbox.friendRequests != nil && handler.mailbox.signalPreKeys != nil {
@@ -546,6 +553,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return err
 	}
 	switch request.op {
+	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey":
+		return mailbox.handleOwnDeviceSyncPreKeyHTTP(ctx, controller, request, binding, credential, reply)
 	case "lookupOwnDeviceSync", "publishOwnDeviceSyncIdentity":
 		return mailbox.handleOwnDeviceSyncAuthorityHTTP(ctx, controller, request, binding, credential, reply)
 	case "submitOwnDeviceSync", "pendingOwnDeviceSync", "fetchOwnDeviceSync", "acknowledgeOwnDeviceSync":

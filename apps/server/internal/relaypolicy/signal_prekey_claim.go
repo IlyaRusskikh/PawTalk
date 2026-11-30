@@ -153,19 +153,21 @@ func checkSignalPreKeyClaimAttempt(ctx context.Context, tx *sql.Tx, scope Friend
 
 func selectUnclaimedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
 	row SignalPreKeyPublication, codeID string) (SignalPreKeyPublication, error) {
-	consent, err := consentSignalPreKeyClaimTablePresent(ctx, tx)
-	if err != nil {
-		return row, err
+	var scopedExclusions string
+	for _, table := range []string{ConsentSignalPreKeyClaimTable, OwnDeviceSignalPreKeyClaimTable} {
+		present, err := signalPreKeyClaimTablePresent(ctx, tx, table)
+		if err != nil {
+			return row, err
+		}
+		if present {
+			scopedExclusions += ` AND NOT EXISTS (
+				SELECT 1 FROM main.` + table + ` c
+				WHERE c.relay_id=p.relay_id AND c.generation_id=p.generation_id AND c.recipient_id=p.profile_id
+				  AND c.recipient_device_id=p.device_id AND c.ec_prekey_id=p.ec_prekey_id
+			)`
+		}
 	}
-	var consentExclusion string
-	if consent {
-		consentExclusion = ` AND NOT EXISTS (
-			SELECT 1 FROM main.relay_consent_signal_prekey_claims c
-			WHERE c.relay_id=p.relay_id AND c.generation_id=p.generation_id AND c.recipient_id=p.profile_id
-			  AND c.recipient_device_id=p.device_id AND c.ec_prekey_id=p.ec_prekey_id
-		)`
-	}
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT p.ec_prekey_id, p.pq_prekey_id, p.expires_at_ms, p.proof
 		FROM main.relay_signal_prekey_publications p
 		WHERE p.relay_id=? AND p.generation_id=? AND p.profile_id=? AND p.device_id=?
@@ -179,7 +181,7 @@ func selectUnclaimedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCo
 			SELECT 1 FROM main.relay_signal_prekey_claims c
 			WHERE c.relay_id=? AND c.generation_id=? AND c.code_id=?
 			LIMIT 1 OFFSET ?
-		  ))`+consentExclusion+`
+		  ))`+scopedExclusions+`
 		ORDER BY p.ec_prekey_id
 		LIMIT 1`,
 		scope.RelayID, scope.GenerationID, row.ProfileID, row.DeviceID, row.RosterHead,

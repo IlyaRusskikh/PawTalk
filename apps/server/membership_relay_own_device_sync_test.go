@@ -161,6 +161,7 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 	fixture := newOwnDeviceRelayTestFixture(t, ctx)
 	permission, gate := fixture.permission, fixture.base.gate
 	gate.runtime.ownDeviceSync = true
+	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
 	begin := func(peer *relayAttachmentHTTPTestPeer, device, head string, scopes relayRequestScope, profile string) {
 		t.Helper()
@@ -179,7 +180,7 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 		connection := dial(ctx)
 		headers := signInRelayAttachmentHTTPTestPeer(t, ctx, connection, fixture.base, profile,
 			publicKeyID(key.Public().(ed25519.PublicKey)), scope, key, "")
-		if headers.Get("PawTalk-Own-Device-Sync") != want {
+		if headers.Get("PawTalk-Own-Device-Sync") != want || headers.Get("PawTalk-Own-Device-PreKey") != want {
 			t.Fatal("incorrect own-device capability exposure")
 		}
 		return connection
@@ -233,6 +234,51 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 	readRelayAttachmentHTTPTestResponse(t, direct.post(t, ctx, fromWriter), http.StatusForbidden, nil)
 	other := publicKeyID(fixture.other.Public().(ed25519.PublicKey))
 	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, lookup(relayOwnDeviceSend, permission.SenderDevice, other)), http.StatusForbidden, nil)
+	claim := func(connection *relayAttachmentHTTPTestPeer, recipient, attempt string, revision int64, expected int) *relaySignalPreKeyProof {
+		t.Helper()
+		var result struct {
+			Proof *relaySignalPreKeyProof `json:"proof"`
+		}
+		readRelayAttachmentHTTPTestResponse(t, connection.post(t, ctx, map[string]any{
+			"op": "claimOwnDeviceSyncPreKey", "senderDeviceId": permission.SenderDevice, "recipientDeviceId": recipient,
+			"routeRevision": revision, "attemptId": attempt,
+		}), expected, &result)
+		return result.Proof
+	}
+	attempt := strings.Repeat("a", 64)
+	if claim(sender, permission.RecipientDevice, attempt, permission.Revision, http.StatusOK) != nil {
+		t.Fatal("empty ordinary pool must return no fallback")
+	}
+	signalSig := b64.EncodeToString(bytes.Repeat([]byte{7}, 64))
+	proof := relaySignalPreKeyProof{Version: 1, RelayID: fixture.base.scope.RelayID, GenerationID: fixture.base.scope.GenerationID,
+		ProfileID: permission.ProfileID, DeviceID: permission.RecipientDevice, RosterHead: permission.RosterHead,
+		ExpiresAtMS: fixture.base.now.Add(12 * time.Second).UnixMilli(), RegistrationID: 7, SignalPublicKey: replicaSignal,
+		SignedPreKeyID: 7, SignedPreKeyPublic: replicaSignal, SignedPreKeySignature: signalSig,
+		ECPreKeyID: 8, ECPreKeyPublic: replicaSignal, PQPreKeyID: 17,
+		PQPreKeyPublic: b64.EncodeToString(append([]byte{8}, bytes.Repeat([]byte{7}, 1568)...)), PQPreKeySignature: signalSig,
+		Classification: "ordinary",
+	}
+	frame, err := relaySignalPreKeyFrame(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Signature = b64.EncodeToString(ed25519.Sign(fixture.replica, frame))
+	publishPreKey := map[string]any{"op": "publishOwnDeviceSyncPreKey", "proof": proof}
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, publishPreKey), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, directReceiver.post(t, ctx, publishPreKey), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, publishPreKey), http.StatusOK, nil)
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, publishPreKey), http.StatusOK, nil)
+	claim(receiver, permission.RecipientDevice, attempt, permission.Revision, http.StatusForbidden)
+	claim(direct, permission.RecipientDevice, attempt, permission.Revision, http.StatusForbidden)
+	claim(sender, other, attempt, permission.Revision, http.StatusForbidden)
+	claim(sender, permission.RecipientDevice, attempt, permission.Revision+1, http.StatusForbidden)
+	for i := 0; i < 2; i++ {
+		result := claim(sender, permission.RecipientDevice, attempt, permission.Revision, http.StatusOK)
+		if result == nil || *result != proof {
+			t.Fatalf("claim %d did not return the exact published proof", i)
+		}
+	}
+	claim(sender, permission.RecipientDevice, strings.Repeat("e", 64), permission.Revision, http.StatusForbidden)
 	const body = "same-profile-only"
 	id := strings.Repeat("c", 64)
 	expires := fixture.base.now.Add(30 * time.Second).UnixMilli()
@@ -335,6 +381,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	defer cancel()
 	fixture := newOwnDeviceRelayTestFixture(t, ctx)
 	fixture.base.gate.runtime.ownDeviceSync = true
+	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
 	var submitLost, ackLost atomic.Bool
 	server, certificate := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -364,7 +411,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 		"relayId": fixture.base.scope.RelayID, "generationId": fixture.base.scope.GenerationID,
 		"tlsFingerprint": hex.EncodeToString(fingerprint[:]), "profileId": permission.ProfileID, "rosterHead": permission.RosterHead,
 		"routeRevision": permission.Revision, "expiresAtMs": permission.ExpiresMS, "roster": fixture.proof,
-		"grantId": permission.GrantID,
+		"grantId": permission.GrantID, "ownDevicePreKey": true,
 		"writerSeed": hex.EncodeToString(fixture.writer.Seed()), "replicaSeed": hex.EncodeToString(fixture.replica.Seed()),
 	})
 	if err != nil {

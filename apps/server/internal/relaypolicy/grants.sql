@@ -291,6 +291,25 @@ CREATE TABLE IF NOT EXISTS relay_consent_signal_prekey_claims (
         REFERENCES relay_signal_prekey_publications(relay_id, generation_id, profile_id, device_id, ec_prekey_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_own_device_signal_prekey_claims (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    consent_digest TEXT NOT NULL CHECK (length(consent_digest) = 64),
+    attempt_id TEXT NOT NULL CHECK (length(attempt_id) = 64),
+    requester_id TEXT NOT NULL CHECK (length(requester_id) = 64),
+    requester_device_id TEXT NOT NULL CHECK (length(requester_device_id) = 64),
+    requester_grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    requester_roster_head TEXT NOT NULL CHECK (length(requester_roster_head) = 64),
+    recipient_id TEXT NOT NULL CHECK (length(recipient_id) = 64 AND requester_id = recipient_id),
+    recipient_device_id TEXT NOT NULL CHECK (length(recipient_device_id) = 64 AND requester_device_id <> recipient_device_id),
+    ec_prekey_id INTEGER NOT NULL,
+    PRIMARY KEY (relay_id, generation_id, consent_digest),
+    UNIQUE (relay_id, generation_id, requester_id, requester_device_id, attempt_id),
+    UNIQUE (relay_id, generation_id, recipient_id, recipient_device_id, ec_prekey_id),
+    FOREIGN KEY (relay_id, generation_id, recipient_id, recipient_device_id, ec_prekey_id)
+        REFERENCES relay_signal_prekey_publications(relay_id, generation_id, profile_id, device_id, ec_prekey_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_consent_signal_receipts (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

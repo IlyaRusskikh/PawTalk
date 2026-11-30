@@ -4,6 +4,7 @@ const https = require('node:https');
 const { openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
 const { relayMailboxWire } = require('./dm-relay-mailbox.cjs');
 const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
+const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 
 const { MailboxAgent, mailboxTarget, openPinnedMailboxSocket, guardedSend, readMailboxResponse,
   challengeFrom, credentialFrom, sequenceFrom, pendingFrom, envelopeFrom, acknowledgementFrom, mailboxError,
@@ -23,6 +24,7 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
   const url = new URL(endpoint, target);
   const lifetime = new AbortController();
   let credential;
+  let supportsPreKey = false;
   let busy = false;
 
   const requireCurrent = () => !signal.aborted && !lifetime.signal.aborted && !socket.destroyed && authority.current();
@@ -63,6 +65,8 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
             reject(mailboxError('DENIED'));
             return;
           }
+          const preKey = response.headersDistinct['pawtalk-own-device-prekey'];
+          supportsPreKey = preKey?.length === 1 && preKey[0] === '1';
         }
         readMailboxResponse(response, socket, limit, resolve, reject);
       });
@@ -114,7 +118,7 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
     close();
     throw error;
   }
-  return { run, handshakeSend, requireCurrent, close };
+  return { run, handshakeSend, requireCurrent, supportsPreKey, close };
 }
 
 async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId,
@@ -152,7 +156,7 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
-  const { run, handshakeSend, requireCurrent, close } = await openOwnDeviceRelaySession({
+  const { run, handshakeSend, requireCurrent, supportsPreKey, close } = await openOwnDeviceRelaySession({
     selected, origin, authority, devices, openTLS, signal, clock,
   });
 
@@ -167,7 +171,18 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     return packet.envelopeId;
   }
 
-  if (role === 'sender') return Object.freeze({ role, deviceId, context, requireCurrent, close,
+  if (role === 'sender') return Object.freeze({ role, deviceId, context, requireCurrent, supportsPreKey, close,
+    async claimSignalPreKey(attemptId, { signal, withSend } = {}) {
+      if (!supportsPreKey) throw mailboxError('DENIED');
+      if (!hex(attemptId)) throw mailboxError('INVALID');
+      return run({ op: 'claimOwnDeviceSyncPreKey', senderDeviceId, recipientDeviceId, routeRevision, attemptId }, reply => {
+        if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+        if (reply.proof === null) return null;
+        const verified = authority.verifyPreKey(reply.proof);
+        if (!verified) throw mailboxError('PROTOCOL');
+        return Object.freeze({ ...verified, expiresAtMs: Math.min(expiresAtMs, verified.expiresAtMs) });
+      }, withSend, signal);
+    },
     async submit(input, { signal, withSend } = {}) {
       const envelopeId = exactPacket(input, 'ciphertext');
       if (!Buffer.isBuffer(input.ciphertext) || !input.ciphertext.length || input.ciphertext.length > maxPacketBytes) throw mailboxError('INVALID');
@@ -179,7 +194,15 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     },
   });
 
-  return Object.freeze({ role, deviceId, context, requireCurrent, close,
+  return Object.freeze({ role, deviceId, context, requireCurrent, supportsPreKey, close,
+    async publishSignalPreKey(proof, { signal, withSend } = {}) {
+      if (!supportsPreKey) throw mailboxError('DENIED');
+      const publication = parseFriendsSignalPreKeyProof(proof);
+      if (publication?.profileId !== profileId || publication.deviceId !== deviceId ||
+          publication.relayId !== relayId || publication.generationId !== generationId ||
+          publication.rosterHead !== rosterHead) throw mailboxError('INVALID');
+      await run({ op: 'publishOwnDeviceSyncPreKey', proof: publication }, acknowledgementFrom, withSend, signal);
+    },
     async pending(cursor = null, { signal } = {}) {
       if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
       return run({ op: 'pendingOwnDeviceSync', senderDeviceId, routeRevision, cursor }, reply => {
