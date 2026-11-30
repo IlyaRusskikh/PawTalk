@@ -25,6 +25,41 @@ func testRelayAuthorityDigest(t *testing.T, fixture *relaySessionTestFixture, au
 	return digest
 }
 
+func TestRelayOptionalAuthorityTablesRequireStrictMainTables(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := tx.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("DROP TABLE IF EXISTS main.relay_direct_route_permissions")
+	exec("CREATE TEMP TABLE relay_direct_route_permissions (id INTEGER)")
+	exec("CREATE TABLE unrelated_additive_table (id INTEGER)")
+	present, err := relayOptionalAuthorityTables(t.Context(), tx)
+	if err != nil || present[relayDirectRoutePermissionTable] {
+		t.Fatalf("look up absent main table: present = %v, err = %v", present, err)
+	}
+
+	exec("CREATE TABLE main.RELAY_DIRECT_ROUTE_PERMISSIONS (id INTEGER) STRICT")
+	present, err = relayOptionalAuthorityTables(t.Context(), tx)
+	if err != nil || !present[relayDirectRoutePermissionTable] {
+		t.Fatalf("look up strict main table: present = %v, err = %v", present, err)
+	}
+	exec("DROP TABLE main.relay_direct_route_permissions")
+	exec("CREATE TABLE main.relay_direct_route_permissions (id INTEGER)")
+	if _, err := relayOptionalAuthorityTables(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("look up non-strict main table: %v", err)
+	}
+	exec("DROP TABLE main.relay_direct_route_permissions")
+	exec("CREATE VIEW main.relay_direct_route_permissions AS SELECT 1")
+	if _, err := relayOptionalAuthorityTables(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("look up main view: %v", err)
+	}
+}
+
 func testInstallRelayAuthorityGenesis(t *testing.T, fixture *relaySessionTestFixture, authority relayAuthorityDatabase,
 	head relayHostAuthorityHead, wantErr error,
 ) {

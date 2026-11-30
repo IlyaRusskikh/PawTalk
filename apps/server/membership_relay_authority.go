@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strings"
 
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -47,6 +48,122 @@ var relayAuthorityProjection = []relayAuthorityRows{
 		FROM relay_friend_code_uses WHERE relay_id=? AND generation_id=? ORDER BY requester_id,request_id`, true},
 	{"device-rosters", `SELECT json_array(profile_id,proof,before_authority,quarantined)
 		FROM relay_session_rosters WHERE relay_id=? AND generation_id=? ORDER BY profile_id`, true},
+}
+
+// An empty additive ledger preserves the pre-feature digest. Keep these
+// projections in checkpoint order, including the retained revocations.
+var relayOptionalAuthorityProjection = []struct {
+	table string
+	rows  relayAuthorityRows
+}{
+	{relayDirectRoutePermissionTable, relayAuthorityRows{"direct-routes", `
+		SELECT json_array(sender_id,sender_device_id,recipient_id,recipient_device_id,
+			sender_grant_id,recipient_grant_id,revision,expires_at_ms,revoked)
+		FROM main.relay_direct_route_permissions WHERE relay_id=? AND generation_id=?
+		ORDER BY sender_id,sender_device_id,recipient_id,recipient_device_id`, true}},
+	{relayOwnDevicePermissionTable, relayAuthorityRows{"own-device-permissions", `
+		SELECT json_array(profile_id,sender_device_id,recipient_device_id,
+			roster_head,grant_id,revision,expires_at_ms,revoked)
+		FROM main.relay_own_device_permissions WHERE relay_id=? AND generation_id=?
+		ORDER BY profile_id,sender_device_id,recipient_device_id`, true}},
+	{relayDirectConsentTable, relayAuthorityRows{"direct-route-consent", `
+		SELECT json_array(first_profile,first_device,second_profile,second_device,
+			fence,terms_digest,challenge,challenge_expires_at_ms,confirmations,revocation_digest)
+		FROM main.relay_direct_route_consent WHERE relay_id=? AND generation_id=?
+		ORDER BY first_profile,first_device,second_profile,second_device`, true}},
+	{relaypolicy.SignalPreKeyPublicationTable, relayAuthorityRows{"ordinary-signal-prekeys", `
+		SELECT json_array(profile_id,device_id,roster_head,grant_id,ec_prekey_id,pq_prekey_id,expires_at_ms,proof)
+		FROM main.relay_signal_prekey_publications WHERE relay_id=? AND generation_id=?
+		ORDER BY profile_id,device_id,ec_prekey_id`, true}},
+	{relaypolicy.SignalPreKeyClaimTable, relayAuthorityRows{"claimed-signal-prekeys", `
+		SELECT json_array(code_id,requester_id,requester_device_id,requester_grant_id,request_id,
+			recipient_id,recipient_device_id,ec_prekey_id)
+		FROM main.relay_signal_prekey_claims WHERE relay_id=? AND generation_id=?
+		ORDER BY code_id,recipient_device_id`, true}},
+	{relaypolicy.ConsentSignalPreKeyClaimTable, relayAuthorityRows{"consent-claimed-signal-prekeys", `
+		SELECT json_array(consent_digest,attempt_id,requester_id,requester_device_id,requester_grant_id,
+			requester_roster_head,recipient_id,recipient_device_id,ec_prekey_id)
+		FROM main.relay_consent_signal_prekey_claims WHERE relay_id=? AND generation_id=?
+		ORDER BY consent_digest`, true}},
+	{relaypolicy.OwnDeviceSignalPreKeyClaimTable, relayAuthorityRows{"own-device-claimed-signal-prekeys", `
+		SELECT json_array(consent_digest,attempt_id,requester_id,requester_device_id,requester_grant_id,
+			requester_roster_head,recipient_id,recipient_device_id,ec_prekey_id)
+		FROM main.relay_own_device_signal_prekey_claims WHERE relay_id=? AND generation_id=?
+		ORDER BY consent_digest`, true}},
+	{relaypolicy.ConsentSignalReceiptTable, relayAuthorityRows{"consent-signal-receipts", `
+		SELECT json_array(consent_digest,expires_at_ms,hex(ciphertext))
+		FROM main.relay_consent_signal_receipts WHERE relay_id=? AND generation_id=?
+		ORDER BY consent_digest`, true}},
+	{relaypolicy.FriendRequestAddressTable, relayAuthorityRows{"addressed-friend-requests", `
+		SELECT json_array(requester_id,request_id,recipient_id,recipient_device_id,requester_device_id,
+			requester_grant_id,sender_signal_proof)
+		FROM main.relay_friend_request_addresses WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id`, true}},
+	{relaypolicy.FriendResolutionTable, relayAuthorityRows{"friend-resolutions", `
+		SELECT json_array(requester_id,request_id,ciphertext_bytes,hex(ciphertext_digest),expires_at_ms)
+		FROM main.relay_friend_resolutions WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id`, true}},
+	{relaypolicy.FriendRequestSenderRosterTable, relayAuthorityRows{"friend-request-sender-rosters", `
+		SELECT json_array(requester_id,request_id,sender_roster,verified_at_ms)
+		FROM main.relay_friend_request_sender_rosters WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id`, true}},
+	{relayRosterHistoryTable, relayAuthorityRows{"device-roster-history", `
+		SELECT json_array(profile_id,revision,proof)
+		FROM main.relay_session_roster_history WHERE relay_id=? AND generation_id=?
+		ORDER BY profile_id,revision`, true}},
+	{relayDirectConsentOfferTable, relayAuthorityRows{"direct-consent-offers", `
+		SELECT json_array(requester_id,request_id,terms_digest,
+			first_profile,first_device,first_grant,first_roster,second_profile,second_device,second_grant,second_roster,
+			first_revision,second_revision,expires_at_ms,policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
+		FROM main.relay_direct_consent_offers WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id`, true}},
+	{relayDirectConsentRefreshTable, relayAuthorityRows{"direct-consent-refreshes", `
+		SELECT json_array(anchor_digest,terms_digest,confirmations)
+		FROM main.relay_direct_consent_refreshes WHERE relay_id=? AND generation_id=?
+		ORDER BY anchor_digest`, true}},
+	{relayDirectConsentContactTable, relayAuthorityRows{"direct-consent-contact-fences", `
+		SELECT json_array(requester_id,request_id,first_profile,first_device,second_profile,second_device,fence)
+		FROM main.relay_direct_consent_contacts WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id`, true}},
+	{relaySiblingConsentCollectionTable, relayAuthorityRows{"sibling-consent-collections", `
+		SELECT json_array(attempt_id,target_profile,target_device,expires_at_ms,body)
+		FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?
+		ORDER BY attempt_id`, true}},
+	// Pin the durable budget so rollback cannot re-enable first provisioning.
+	{relayDeviceMailboxBudgetTable, relayAuthorityRows{"device-mailbox-broker-budget", `
+		SELECT json_array(stream_id,max_records,max_bytes,payload_overhead_bytes,marker_bytes)
+		FROM main.relay_device_mailbox_broker_budget WHERE relay_id=? AND generation_id=?`, true}},
+	{relaypolicy.FirstContactBrokerBudgetTable, relayAuthorityRows{"first-contact-broker-budget", `
+		SELECT json_array(max_envelope_bytes,max_reserved_bytes,max_reservations,max_retained_reservations,resolutions)
+		FROM main.relay_first_contact_broker_budget WHERE relay_id=? AND generation_id=?`, true}},
+}
+
+func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	args := make([]any, 0, len(relayOptionalAuthorityProjection))
+	for _, projection := range relayOptionalAuthorityProjection {
+		args = append(args, projection.table)
+	}
+	params := strings.Repeat("?,", len(args)-1) + "?"
+	rows, err := tx.QueryContext(ctx, `
+		SELECT lower(name), type, strict FROM pragma_table_list
+		WHERE schema='main' AND name COLLATE NOCASE IN (`+params+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	present := make(map[string]bool, len(args))
+	for rows.Next() {
+		var table, kind string
+		var strict bool
+		if err := rows.Scan(&table, &kind, &strict); err != nil {
+			return nil, err
+		}
+		if kind != "table" || !strict {
+			return nil, errRelayServerAuthorityMismatch
+		}
+		present[table] = true
+	}
+	return present, rows.Err()
 }
 
 func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx *sql.Tx) (string, error) {
@@ -107,254 +224,23 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
-	// An empty additive ledger preserves the exact pre-feature authority
-	// digest. Once used, its retained revisions (including revokes) are hashed.
-	present, err := relayStrictRouteTablePresent(ctx, tx, relayDirectRoutePermissionTable)
+	present, err := relayOptionalAuthorityTables(ctx, tx)
 	if err != nil {
 		return "", err
 	}
-	if present {
-		projection := relayAuthorityRows{"direct-routes", `
-			SELECT json_array(sender_id,sender_device_id,recipient_id,recipient_device_id,
-				sender_grant_id,recipient_grant_id,revision,expires_at_ms,revoked)
-			FROM main.relay_direct_route_permissions WHERE relay_id=? AND generation_id=?
-			ORDER BY sender_id,sender_device_id,recipient_id,recipient_device_id`, true}
-		if err := project(projection, true); err != nil {
+	for _, projection := range relayOptionalAuthorityProjection {
+		if !present[projection.table] {
+			continue
+		}
+		if err := project(projection.rows, true); err != nil {
 			return "", err
 		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentTable)
-	if err != nil {
-		return "", err
-	}
-	ownPresent, err := relayStrictRouteTablePresent(ctx, tx, relayOwnDevicePermissionTable)
-	if err != nil {
-		return "", err
-	}
-	if ownPresent {
-		projection := relayAuthorityRows{"own-device-permissions", `
-			SELECT json_array(profile_id,sender_device_id,recipient_device_id,
-				roster_head,grant_id,revision,expires_at_ms,revoked)
-			FROM main.relay_own_device_permissions WHERE relay_id=? AND generation_id=?
-			ORDER BY profile_id,sender_device_id,recipient_device_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	if present {
-		projection := relayAuthorityRows{"direct-route-consent", `
-			SELECT json_array(first_profile,first_device,second_profile,second_device,
-				fence,terms_digest,challenge,challenge_expires_at_ms,confirmations,revocation_digest)
-			FROM main.relay_direct_route_consent WHERE relay_id=? AND generation_id=?
-			ORDER BY first_profile,first_device,second_profile,second_device`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.SignalPreKeyPublicationTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"ordinary-signal-prekeys", `
-			SELECT json_array(profile_id,device_id,roster_head,grant_id,ec_prekey_id,pq_prekey_id,expires_at_ms,proof)
-			FROM main.relay_signal_prekey_publications WHERE relay_id=? AND generation_id=?
-			ORDER BY profile_id,device_id,ec_prekey_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.SignalPreKeyClaimTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"claimed-signal-prekeys", `
-			SELECT json_array(code_id,requester_id,requester_device_id,requester_grant_id,request_id,
-				recipient_id,recipient_device_id,ec_prekey_id)
-			FROM main.relay_signal_prekey_claims WHERE relay_id=? AND generation_id=?
-			ORDER BY code_id,recipient_device_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.ConsentSignalPreKeyClaimTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"consent-claimed-signal-prekeys", `
-			SELECT json_array(consent_digest,attempt_id,requester_id,requester_device_id,requester_grant_id,
-				requester_roster_head,recipient_id,recipient_device_id,ec_prekey_id)
-			FROM main.relay_consent_signal_prekey_claims WHERE relay_id=? AND generation_id=?
-			ORDER BY consent_digest`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.OwnDeviceSignalPreKeyClaimTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"own-device-claimed-signal-prekeys", `
-			SELECT json_array(consent_digest,attempt_id,requester_id,requester_device_id,requester_grant_id,
-				requester_roster_head,recipient_id,recipient_device_id,ec_prekey_id)
-			FROM main.relay_own_device_signal_prekey_claims WHERE relay_id=? AND generation_id=?
-			ORDER BY consent_digest`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.ConsentSignalReceiptTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"consent-signal-receipts", `
-			SELECT json_array(consent_digest,expires_at_ms,hex(ciphertext))
-			FROM main.relay_consent_signal_receipts WHERE relay_id=? AND generation_id=?
-			ORDER BY consent_digest`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendRequestAddressTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"addressed-friend-requests", `
-			SELECT json_array(requester_id,request_id,recipient_id,recipient_device_id,requester_device_id,
-				requester_grant_id,sender_signal_proof)
-			FROM main.relay_friend_request_addresses WHERE relay_id=? AND generation_id=?
-			ORDER BY requester_id,request_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendResolutionTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"friend-resolutions", `
-			SELECT json_array(requester_id,request_id,ciphertext_bytes,hex(ciphertext_digest),expires_at_ms)
-			FROM main.relay_friend_resolutions WHERE relay_id=? AND generation_id=?
-			ORDER BY requester_id,request_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendRequestSenderRosterTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"friend-request-sender-rosters", `
-			SELECT json_array(requester_id,request_id,sender_roster,verified_at_ms)
-			FROM main.relay_friend_request_sender_rosters WHERE relay_id=? AND generation_id=?
-			ORDER BY requester_id,request_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relayRosterHistoryTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"device-roster-history", `
-			SELECT json_array(profile_id,revision,proof)
-			FROM main.relay_session_roster_history WHERE relay_id=? AND generation_id=?
-			ORDER BY profile_id,revision`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentOfferTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"direct-consent-offers", `
-			SELECT json_array(requester_id,request_id,terms_digest,
-				first_profile,first_device,first_grant,first_roster,second_profile,second_device,second_grant,second_roster,
-				first_revision,second_revision,expires_at_ms,policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
-			FROM main.relay_direct_consent_offers WHERE relay_id=? AND generation_id=?
-			ORDER BY requester_id,request_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-		needed, err := countRelayConsentOfferHeadroom(ctx, tx, authority.scope)
-		if err != nil || needed > int64(remaining) {
-			return "", errors.Join(errRelayServerAuthorityMismatch, err)
-		}
-		remaining -= int(needed)
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentRefreshTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"direct-consent-refreshes", `
-			SELECT json_array(anchor_digest,terms_digest,confirmations)
-			FROM main.relay_direct_consent_refreshes WHERE relay_id=? AND generation_id=?
-			ORDER BY anchor_digest`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentContactTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"direct-consent-contact-fences", `
-			SELECT json_array(requester_id,request_id,first_profile,first_device,second_profile,second_device,fence)
-			FROM main.relay_direct_consent_contacts WHERE relay_id=? AND generation_id=?
-			ORDER BY requester_id,request_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaySiblingConsentCollectionTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"sibling-consent-collections", `
-			SELECT json_array(attempt_id,target_profile,target_device,expires_at_ms,body)
-			FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?
-			ORDER BY attempt_id`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	// The durable budget pin determines whether startup may create a stream.
-	// Anchor it so that rolling back SQLite cannot re-enable first provisioning.
-	present, err = relayStrictRouteTablePresent(ctx, tx, relayDeviceMailboxBudgetTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"device-mailbox-broker-budget", `
-			SELECT json_array(stream_id,max_records,max_bytes,payload_overhead_bytes,marker_bytes)
-			FROM main.relay_device_mailbox_broker_budget WHERE relay_id=? AND generation_id=?`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
-		}
-	}
-	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FirstContactBrokerBudgetTable)
-	if err != nil {
-		return "", err
-	}
-	if present {
-		projection := relayAuthorityRows{"first-contact-broker-budget", `
-			SELECT json_array(max_envelope_bytes,max_reserved_bytes,max_reservations,max_retained_reservations,resolutions)
-			FROM main.relay_first_contact_broker_budget WHERE relay_id=? AND generation_id=?`, true}
-		if err := project(projection, true); err != nil {
-			return "", err
+		if projection.table == relayDirectConsentOfferTable {
+			needed, err := countRelayConsentOfferHeadroom(ctx, tx, authority.scope)
+			if err != nil || needed > int64(remaining) {
+				return "", errors.Join(errRelayServerAuthorityMismatch, err)
+			}
+			remaining -= int(needed)
 		}
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
