@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import provider from '../electron/dm-storage-keys.cjs';
 
-const { DMStorageKeyProvider } = provider;
+const { DMStorageKeyProvider, reauthorizedDMStorageId } = provider;
 const profile = 'a'.repeat(64);
 const otherProfile = 'b'.repeat(64);
 const mark = Buffer.from('synthetic database');
@@ -49,6 +49,29 @@ async function fixture(t) {
 }
 
 const createMarker = async ({ databasePath }) => fs.writeFile(databasePath, mark, { flag: 'wx' });
+
+test('reauthorized storage uses a flat device-bound slot and leaves the prior database and key untouched', async t => {
+  const f = await fixture(t);
+  await f.provider.initialize(profile, createMarker);
+  const initialKey = await fs.readFile(f.keyPath);
+  const directoryId = reauthorizedDMStorageId(profile, otherProfile);
+  assert.match(directoryId, /^[a-f0-9]{64}$/);
+  assert.notEqual(directoryId, profile);
+  assert.notEqual(directoryId, reauthorizedDMStorageId(profile, 'c'.repeat(64)));
+  assert.throws(() => reauthorizedDMStorageId(profile, '../untrusted'));
+  const reauthorized = new DMStorageKeyProvider({ ...f, directoryId });
+  await assert.rejects(reauthorized.open(profile, noCallback), { code: 'DM_STORAGE_UNINITIALIZED' });
+  await reauthorized.initialize(profile, async input => {
+    assert.equal(input.databasePath, path.join(f.root, directoryId, 'messenger.db'));
+    await createMarker(input);
+  });
+  const reopened = new DMStorageKeyProvider({ ...f, directoryId });
+  await reopened.open(profile, async ({ databasePath }) => assert.equal(databasePath, path.join(f.root, directoryId, 'messenger.db')));
+  await assert.rejects(reopened.open(otherProfile, noCallback), { code: 'DM_STORAGE_RECOVERY_REQUIRED' });
+  assert.deepEqual(await fs.readFile(f.keyPath), initialKey);
+  assert.deepEqual(await fs.readFile(f.databasePath), mark);
+  assert.notDeepEqual(await fs.readFile(path.join(f.root, directoryId, 'storage.key')), initialKey);
+});
 
 test('initialization publishes a protected stable key and wipes each borrowed Buffer', async t => {
   const f = await fixture(t);

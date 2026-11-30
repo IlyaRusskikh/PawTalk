@@ -53,7 +53,7 @@ const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
-const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
+const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
@@ -128,7 +128,7 @@ function authorized(event) {
 function configureFriendsHistory(identity, documentUrl, messaging) {
   const messengerRoot = path.join(app.getPath('userData'), 'messenger');
   const keyProvider = new DMStorageKeyProvider({ root: messengerRoot, safeStorage });
-  const reauthorizedStorage = new Map();
+  const reauthorizedDirectories = new Map();
   const nativePath = app.isPackaged
     ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
     : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
@@ -140,7 +140,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativeInteractive = nativeSignal?.interactive;
   const profileExchange = nativeSignal?.profileExchange;
-  const attachmentDirectory = profileId => path.join(reauthorizedStorage.get(profileId) ?? messengerRoot, profileId, 'media');
+  const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
@@ -196,9 +196,11 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     const linkedDeviceId = await identity.readReauthorizedDevice(profileId);
     let selectedKeys = keyProvider;
     if (linkedDeviceId) {
-      const root = path.join(messengerRoot, 'reauthorized', linkedDeviceId);
-      reauthorizedStorage.set(profileId, root);
-      selectedKeys = new DMStorageKeyProvider({ root, safeStorage });
+      const directoryId = reauthorizedDMStorageId(profileId, linkedDeviceId);
+      reauthorizedDirectories.set(profileId, directoryId);
+      selectedKeys = new DMStorageKeyProvider({ root: messengerRoot, safeStorage, directoryId });
+    } else {
+      reauthorizedDirectories.delete(profileId);
     }
     return openDMTransactionalState({ keyProvider: selectedKeys, native: require(nativePath), profileId, initialize });
   };

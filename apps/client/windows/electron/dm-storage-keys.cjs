@@ -1,6 +1,6 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
@@ -9,6 +9,12 @@ const keyBytes = 32;
 const maxContainerSize = 4096;
 const databaseName = 'messenger.db';
 const databaseFiles = [databaseName, databaseName + '-wal', databaseName + '-shm', databaseName + '-journal'];
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
+
+function reauthorizedDMStorageId(profileId, deviceId) {
+  if (!isId(profileId) || !isId(deviceId)) throw new TypeError('Invalid reauthorized device storage identity');
+  return createHash('sha256').update('pawtalk-reauthorized-dm-storage-v1\0').update(profileId).update(deviceId).digest('hex');
+}
 
 function failure(code, message, cause) {
   return Object.assign(new Error(message, { cause }), { code });
@@ -97,11 +103,14 @@ async function publishContainer(file, bytes, expected) {
 class DMStorageKeyProvider {
   #root;
   #safeStorage;
+  #directoryId;
 
-  constructor({ root, safeStorage }) {
+  constructor({ root, safeStorage, directoryId = null }) {
     if (!path.isAbsolute(root)) throw new TypeError('Messenger storage root must be absolute');
+    if (directoryId !== null && !isId(directoryId)) throw new TypeError('Invalid messenger storage directory identity');
     this.#root = path.resolve(root);
     this.#safeStorage = safeStorage;
+    this.#directoryId = directoryId;
   }
 
   initialize(profileId, initializeDatabase) {
@@ -167,10 +176,10 @@ class DMStorageKeyProvider {
   }
 
   #run(profileId, operation) {
-    if (typeof profileId !== 'string' || profileId.length !== 64 || /[^0-9a-f]/.test(profileId)) {
+    if (!isId(profileId)) {
       throw new TypeError('Invalid Friends profile ID');
     }
-    const directory = path.join(this.#root, profileId);
+    const directory = path.join(this.#root, this.#directoryId ?? profileId);
     const scope = { directory, database: path.join(directory, databaseName), container: path.join(directory, 'storage.key') };
     const lock = process.platform === 'win32' ? directory.toLowerCase() : directory;
     const current = (pending.get(lock) ?? Promise.resolve()).catch(() => {}).then(() => operation(scope));
@@ -223,4 +232,4 @@ class DMStorageKeyProvider {
   }
 }
 
-module.exports = { DMStorageKeyProvider };
+module.exports = { DMStorageKeyProvider, reauthorizedDMStorageId };
