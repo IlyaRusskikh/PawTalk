@@ -275,14 +275,15 @@ async function run() {
 
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
-  const ownDeviceReads = [];
+  const ownDeviceReads = [], ownDeviceRevokes = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
+  window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
   showPage('profile');
   await click('Мои устройства Paw');
   const rosterDialog = await until(() => document.querySelector('dialog.friends-device-roster'), 'Own-device list did not open');
   const selfDevice = '1'.repeat(64);
   const linkedDevice = '2'.repeat(64);
-  const deviceRoster = { status:'ready', expiresAtMs: Date.now() + 30000,
+  const deviceRoster = { status:'ready', expiresAtMs: Date.now() + 30000, rosterHead:'4'.repeat(64), canRevoke:true,
     devices:[{ deviceId:selfDevice, current:true }, { deviceId:linkedDevice, current:false }] };
   (await request(ownDeviceReads, 0, [profileId])).resolve(deviceRoster);
   await until(() => rosterDialog.textContent.includes(linkedDevice), 'Checked linked device was missing');
@@ -295,7 +296,24 @@ async function run() {
   window.dispatchEvent(new Event('blur'));
   lateRoster.resolve(deviceRoster);
   await until(() => !document.querySelector('dialog.friends-device-roster') && !shown(linkedDevice), 'Privacy loss left the device roster visible');
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 2, [profileId])).resolve(deviceRoster);
+  const revokeButton = await until(() => button('Отозвать устройство'), 'Device revoke action did not appear');
+  check(revokeButton.getAttribute('aria-label').includes(linkedDevice), 'Revoke button could target this device');
+  revokeButton.click();
+  const revoking = await request(ownDeviceRevokes, 0, [profileId, linkedDevice, deviceRoster.rosterHead]);
+  for (const listener of listeners) listener();
+  await until(() => shown('Ожидаем подтверждения отзыва…'), 'Roster stayed visible during native revocation confirmation');
+  check(!shown(linkedDevice), 'Device ID remained visible during native confirmation');
+  revoking.resolve({ status:'revoked' });
+  (await request(ownDeviceReads, 3, [profileId])).resolve({ ...deviceRoster, rosterHead:'5'.repeat(64),
+    devices:[{ deviceId:selfDevice, current:true }] });
+  await until(() => shown('Устройство отозвано в локальном реестре Paw.') && !button('Отозвать устройство'),
+    'Verified roster was not refreshed after local revocation');
+  document.querySelector('dialog.friends-device-roster').dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !document.querySelector('dialog.friends-device-roster'), 'Roster did not close after revocation');
   delete window.desktop.listFriendsOwnDevices;
+  delete window.desktop.revokeFriendsOwnDevice;
   const deviceLinks = [];
   window.desktop.linkFriendsDevice = (...args) => deferred(deviceLinks, args);
   showPage('profile');

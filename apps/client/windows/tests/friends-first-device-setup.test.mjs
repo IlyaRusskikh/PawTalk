@@ -99,7 +99,9 @@ test('the protected roster view projects a signed current device and withholds k
   assert.deepEqual(await list('c'.repeat(64)), { status: 'unavailable' });
   assert.deepEqual(await list(profileId + '\n'), { status: 'unavailable' });
   const stable = [...f.records];
-  assert.deepEqual(await list(profileId), { status: 'ready', expiresAtMs: choice.expiresAtMs,
+  const view = await list(profileId);
+  assert.match(view.rosterHead, /^[a-f0-9]{64}$/);
+  assert.deepEqual(view, { status: 'ready', expiresAtMs: choice.expiresAtMs, rosterHead: view.rosterHead, canRevoke: false,
     devices: [{ deviceId: local.deviceId, current: true }] });
   revoke = true;
   assert.deepEqual(await list(profileId), { status: 'locked' });
@@ -107,6 +109,63 @@ test('the protected roster view projects a signed current device and withholds k
   f.expire();
   assert.deepEqual(await list(profileId), { status: 'roster-expired' });
   assert.deepEqual([...f.records], stable);
+});
+
+test('device roster IPC revokes only the exact current writer-approved device after native consent', async () => {
+  const writer = open();
+  const joining = open();
+  const { profileId } = await writer.identity.create();
+  const choice = await writer.preview(profileId);
+  assert.equal((await writer.apply(profileId, choice.token)).status, 'ready');
+  const requireCurrent = () => true;
+  const invitation = await writer.devices.issueDeviceLinkInvitation({ profileId, rosters: writer.rosters,
+    requireCurrent, clock: writer.now });
+  const remote = await joining.identity.prepareDeviceLink({ requireCurrent });
+  const answer = await joining.identity.signDeviceLinkResponse({ invite: invitation, requireCurrent, clock: joining.now });
+  const link = await writer.devices.confirmDeviceLink({ profileId, invitation, response: answer.response,
+    confirmedFingerprint: answer.pairingFingerprint, rosters: writer.rosters, requireCurrent, clock: writer.now });
+  assert.ok(link);
+  const event = {};
+  const handlers = new Map();
+  let document = 0;
+  let focus = 0;
+  let confirm = false;
+  let replace = false;
+  let prompts = 0;
+  function capture(value) {
+    const initial = value();
+    return () => assert.equal(value(), initial);
+  }
+  rosterIPC.registerFriendsDeviceRosterIPC({ ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
+    authorized: sender => assert.equal(sender, event), captureDocument: () => capture(() => document),
+    captureForeground: () => capture(() => focus), identity: writer.identity, devices: writer.devices,
+    rosters: writer.rosters, clock: writer.now, confirmRevocation(target) {
+      assert.deepEqual(target, { profileId, targetDeviceId: remote.deviceId });
+      prompts++;
+      focus++;
+      if (replace) document++;
+      return confirm;
+    },
+  });
+  const list = () => handlers.get('friends-device-roster-list')(event, profileId);
+  const revoke = (id, head) => handlers.get('friends-device-roster-revoke')(event, profileId, id, head);
+  const before = await list();
+  assert.equal(before.canRevoke, true);
+  assert.deepEqual(await revoke(remote.deviceId, '0'.repeat(64)), { status: 'unavailable' });
+  assert.deepEqual(await revoke(before.devices.find(device => device.current).deviceId, before.rosterHead), { status: 'unavailable' });
+  assert.equal(prompts, 0);
+  assert.deepEqual(await revoke(remote.deviceId, before.rosterHead), { status: 'cancelled' });
+  confirm = true;
+  replace = true;
+  assert.deepEqual(await revoke(remote.deviceId, before.rosterHead), { status: 'locked' });
+  assert.deepEqual(await list(), before);
+  replace = false;
+  assert.deepEqual(await revoke(remote.deviceId, before.rosterHead), { status: 'revoked' });
+  const after = await list();
+  assert.notEqual(after.rosterHead, before.rosterHead);
+  assert.deepEqual(after.devices, before.devices.filter(device => device.current));
+  assert.deepEqual(await revoke(remote.deviceId, before.rosterHead), { status: 'unavailable' });
+  assert.equal(prompts, 3);
 });
 
 test('first-device setup withholds writes on no policy, policy replacement, expiry, lock, abort or document change', async t => {

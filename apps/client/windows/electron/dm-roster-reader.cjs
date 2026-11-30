@@ -203,6 +203,21 @@ class DMRosterReader {
     });
   }
 
+  async readStoredPredecessor({ localProfileId, pinnedRoot, rosterHead, predecessorHead, nowMs }) {
+    if (!positiveTime(nowMs) || !isHex(rosterHead, 64) || !isHex(predecessorHead, 64)) return null;
+    return this.#checkpoints.useCurrentProof({ localProfileId, pinnedRoot }, (state, saved, history) => {
+      if (!state || state.quarantined || state.head.digest !== rosterHead) return null;
+      const current = verifiedV2Proof(pinnedRoot, saved);
+      const proof = snapshotV2Proof(pinnedRoot, history.at(-1));
+      const predecessor = verifiedV2Proof(pinnedRoot, proof);
+      if (!namesHead(current, state.head.revision, rosterHead) || current.expiresAtMs <= nowMs ||
+          current.checkpoint.predecessor !== predecessorHead ||
+          !namesHead(predecessor, current.checkpoint.revision - 1, predecessorHead) ||
+          verifyAuthority(predecessor, current)) return null;
+      return rosterPublicationWire(proof);
+    });
+  }
+
   async readRetainedDevice({ localProfileId, pinnedRoot, deviceId, previousHead, currentHead, nowMs }) {
     if (!isHex(localProfileId, 64) || !isKey(pinnedRoot) || !isHex(deviceId, 64) ||
         !isHex(previousHead, 64) || !isHex(currentHead, 64) || !positiveTime(nowMs)) return null;

@@ -18,7 +18,8 @@ const approved = () => true;
 
 function party() {
   const records = new Map([[community, 'protected Community fixture']]);
-  const credentials = {
+  let loseRosterWriteAcknowledgement = false;
+  const access = () => ({
     async load(slot, options) {
       assert.equal(options?.required, true);
       return records.get(slot) ?? null;
@@ -27,14 +28,19 @@ function party() {
       if (requireCurrent() !== true) throw new Error('protected scope closed');
       if (value === null) records.delete(slot);
       else records.set(slot, value);
+      if (loseRosterWriteAcknowledgement && slot.startsWith('pawtalk:friends:roster-checkpoint:v1:')) {
+        loseRosterWriteAcknowledgement = false;
+        throw new Error('protected roster write reply lost');
+      }
     },
-  };
+  });
   function reopen() {
+    const credentials = access();
     const identity = new FriendsIdentity(credentials);
     return { identity, devices: new FriendsDeviceIdentity({ credentials, friendsIdentity: identity }),
       rosters: new DMRosterReader(new DMRosterCheckpointStore(credentials)) };
   }
-  return { ...reopen(), reopen, records };
+  return { ...reopen(), reopen, records, loseNextRosterWriteAcknowledgement() { loseRosterWriteAcknowledgement = true; } };
 }
 
 async function founder() {
@@ -162,6 +168,99 @@ test('conflicting additions commit at most one exact successor and enforce the t
     assert.equal(result.proof.record.devices.length, count + 1);
   }
   assert.equal(await clipboardInvite(source), null);
+});
+
+async function linkParty(source) {
+  const target = party();
+  const invitation = await clipboardInvite(source);
+  assert.equal((await target.identity.prepareDeviceLink({ requireCurrent: approved })).status, 'ready');
+  const { response, pairingFingerprint: fingerprint } = await target.identity.signDeviceLinkResponse({
+    invite: invitation, requireCurrent: approved, clock: () => start,
+  });
+  const result = await confirm(source, invitation, response, fingerprint);
+  const adopted = await target.identity.adoptDeviceLink({ result, rosters: target.rosters,
+    confirmedFingerprint: fingerprint, requireCurrent: approved, clock: () => start });
+  assert.equal(adopted.status, 'linked');
+  return { ...target, bound: adopted, proof: result.proof };
+}
+
+test('confirmed revocation removes only the target and rejects the previously trusted roster proof', async () => {
+  const source = await founder();
+  const target = await linkParty(source);
+  const head = target.bound.rosterHead;
+  const targetDeviceId = target.bound.deviceId;
+  const selected = { profileId: source.root.profileId, targetDeviceId, expectedRosterHead: head };
+  const scope = { localProfileId: source.root.profileId, pinnedRoot: source.root.profileKey };
+  const validConfirmation = value => JSON.stringify(value) === JSON.stringify(selected);
+  const readTarget = proof => source.rosters.readCurrentDevice({ ...scope, proof, deviceId: targetDeviceId, nowMs: start });
+  assert.equal((await readTarget(target.proof)).deviceId, targetDeviceId);
+
+  const laterInvite = await clipboardInvite(source);
+  const laterResponse = independentResponse(laterInvite);
+  const laterPair = readFriendsDeviceLinkPair({ invite: laterInvite, response: laterResponse, nowMs: start });
+  const revoke = (deviceApi = source.devices, rosters = source.rosters, request = selected, requireCurrent = validConfirmation) =>
+    deviceApi.revokeRosterDevice({ ...request, rosters, requireCurrent, clock: () => start });
+  assert.equal(await revoke(target.devices, target.rosters, { ...selected, targetDeviceId: source.first.deviceId }, approved), null);
+  assert.equal(await revoke(source.devices, source.rosters, { ...selected, targetDeviceId: source.first.deviceId }, approved), null);
+  assert.equal(await revoke(source.devices, source.rosters, { ...selected, expectedRosterHead: source.first.rosterHead }, approved), null);
+  assert.equal(await revoke(source.devices, source.rosters, selected, () => false), null);
+  let currentConfirmation = true;
+  const blockedCommit = {
+    readStoredProof: source.rosters.readStoredProof.bind(source.rosters),
+    useCurrentDevice: source.rosters.useCurrentDevice.bind(source.rosters),
+    async observeChain(input) {
+      currentConfirmation = false;
+      return source.rosters.observeChain(input);
+    },
+  };
+  assert.equal(await revoke(source.devices, blockedCommit, selected,
+    value => currentConfirmation && validConfirmation(value)), null);
+  assert.equal((await source.rosters.readCheckpoint(scope)).head.digest, head);
+
+  const revoked = await revoke();
+  assert.match(revoked.rosterHead, /^[a-f0-9]{64}$/);
+  assert.notEqual(revoked.rosterHead, head);
+  const current = await source.rosters.readStoredProof({ ...scope, nowMs: start });
+  assert.equal(current.record.revision, 3);
+  assert.equal(current.record.predecessor, head);
+  assert.equal(current.record.expiresAtMs, target.proof.record.expiresAtMs);
+  assert.deepEqual(current.approval, target.proof.approval);
+  assert.deepEqual(current.record.devices, target.proof.record.devices.filter(device => device.deviceId !== targetDeviceId));
+  assert.equal(await readTarget(target.proof), null);
+  assert.equal(await readTarget(current), null);
+  assert.equal(await confirm(source, laterInvite, laterResponse, laterPair.pairingFingerprint), null);
+
+  const observed = await target.rosters.observeChain({ ...scope, proof: current, chain: [target.proof], nowMs: start });
+  assert.equal(observed.decision, 'accepted');
+  assert.equal(await target.rosters.readCurrentDevice({ ...scope, proof: current, deviceId: targetDeviceId, nowMs: start }), null);
+  assert.equal(await target.rosters.readCurrentDevice({ ...scope, proof: target.proof, deviceId: targetDeviceId, nowMs: start }), null);
+  const reopened = source.reopen();
+  assert.deepEqual(await revoke(reopened.devices, reopened.rosters), revoked);
+  assert.equal(source.records.get(community), 'protected Community fixture');
+});
+
+test('exclusive revocations race on one head and an interrupted protected write can replay only the exact removal', async () => {
+  const source = await founder();
+  const first = await linkParty(source);
+  const second = await linkParty(source);
+  const head = second.bound.rosterHead;
+  const scope = { localProfileId: source.root.profileId, pinnedRoot: source.root.profileKey };
+  const revoke = (targetDeviceId, party = source) => party.devices.revokeRosterDevice({ profileId: source.root.profileId,
+    expectedRosterHead: head, targetDeviceId, rosters: party.rosters, requireCurrent: approved, clock: () => start });
+  source.loseNextRosterWriteAcknowledgement();
+  const racing = await Promise.allSettled([revoke(first.bound.deviceId), revoke(second.bound.deviceId)]);
+  assert.equal(racing[0].status, 'rejected');
+  assert.match(racing[0].reason.message, /protected roster write reply lost/);
+  assert.deepEqual(racing[1], { status: 'fulfilled', value: null });
+
+  const reopened = source.reopen();
+  const latest = await reopened.rosters.readCheckpoint(scope);
+  assert.equal(latest.head.revision, 4);
+  assert.deepEqual(await revoke(first.bound.deviceId, reopened), { rosterHead: latest.head.digest });
+  assert.equal(await revoke(second.bound.deviceId, reopened), null);
+  const current = await reopened.rosters.readStoredProof({ ...scope, nowMs: start });
+  assert.equal(current.record.devices.some(device => device.deviceId === first.bound.deviceId), false);
+  assert.equal(current.record.devices.some(device => device.deviceId === second.bound.deviceId), true);
 });
 
 test('device linking IPC requires consent on the same document and publishes only the linked public profile', async () => {

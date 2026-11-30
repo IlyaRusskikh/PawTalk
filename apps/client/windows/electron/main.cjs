@@ -295,7 +295,16 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials });
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
-    captureForeground, identity, devices: relayDevice, rosters: rosterReader });
+    captureForeground, identity, devices: relayDevice, rosters: rosterReader,
+    async confirmRevocation({ targetDeviceId }) {
+      const action = t('Отозвать устройство Paw');
+      const result = await dialog.showMessageBox(win, { type: 'warning', title: action, message: action,
+        detail: [targetDeviceId, '', t('Другие устройства и Relay применят отзыв после получения обновлённого реестра.')].join('\n'),
+        buttons: [t('Отмена'), t('Отозвать устройство')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
   registerFriendsDeviceLinkIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, devices: relayDevice, rosters: rosterReader,
     async confirmPair({ role, profileId, fingerprint }) {

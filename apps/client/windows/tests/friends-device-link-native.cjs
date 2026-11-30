@@ -26,7 +26,7 @@ try {
     assert.deepEqual(fs.readdirSync(workspace), []);
     fs.writeFileSync(marker, owner, { flag: 'wx' });
   } else {
-    assert(['resume', 'reopen'].includes(phase));
+    assert(['resume', 'reopen', 'revoke', 'revoke-reopen'].includes(phase));
     assert.equal(fs.readFileSync(marker, 'utf8'), owner);
   }
   app.setPath('userData', path.join(workspace, 'electron'));
@@ -46,16 +46,20 @@ const clock = () => at;
 const requireCurrent = () => true;
 const readExpected = () => JSON.parse(fs.readFileSync(path.join(workspace, 'expected.json'), 'utf8'));
 
-function party(name, interrupt = false) {
+function party(name, { interrupt = false, loseRosterReply = false } = {}) {
   const disk = new CredentialStore(path.join(workspace, name), {
     isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
     encryptString: value => safeStorage.encryptStringAsync(value),
     decryptString: async value => (await safeStorage.decryptStringAsync(value)).result,
   });
-  const credentials = interrupt ? {
+  const credentials = interrupt || loseRosterReply ? {
     load: (...args) => disk.load(...args),
-    save(slot, value, options) {
-      if (slot !== rootSlot) return disk.save(slot, value, options);
+    async save(slot, value, options) {
+      if (loseRosterReply && slot.startsWith('pawtalk:friends:roster-checkpoint:v1:')) {
+        await disk.save(slot, value, options);
+        throw new Error('native protected roster write reply lost');
+      }
+      if (!interrupt || slot !== rootSlot) return disk.save(slot, value, options);
       let checks = 0;
       return disk.save(slot, value, { requireCurrent: () => ++checks < 3 && options.requireCurrent() });
     },
@@ -134,12 +138,46 @@ async function exerciseSignal(target, expected, deviceId) {
   assert.notEqual(fs.readFileSync(file).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
 }
 
+async function exerciseRevocation(source, target, expected) {
+  const { founder, chosen, result } = expected;
+  const { profileId, profileKey } = founder;
+  const { deviceId } = chosen;
+  const { expectedRosterHead } = readFriendsDeviceLinkResult({ result, nowMs: at });
+  const scope = { localProfileId: profileId, pinnedRoot: profileKey };
+  const request = { profileId, targetDeviceId: deviceId, expectedRosterHead, rosters: source.rosters, clock,
+    requireCurrent: selection => selection.profileId === profileId && selection.targetDeviceId === deviceId &&
+      selection.expectedRosterHead === expectedRosterHead };
+  const evidence = path.join(workspace, 'revoked.json');
+  if (phase === 'revoke') {
+    await assert.rejects(source.devices.revokeRosterDevice(request), /native protected roster write reply lost/);
+    const proof = await source.rosters.readStoredProof({ ...scope, nowMs: at });
+    const { head } = await source.rosters.readCheckpoint(scope);
+    assert.equal(proof.record.predecessor, expectedRosterHead);
+    assert.equal(proof.record.devices.some(device => device.deviceId === deviceId), false);
+    fs.writeFileSync(evidence, JSON.stringify({ proof, head: head.digest }), { flag: 'wx' });
+    return;
+  }
+  const { proof, head } = JSON.parse(fs.readFileSync(evidence, 'utf8'));
+  assert.deepEqual(await source.devices.revokeRosterDevice(request), { rosterHead: head });
+  assert.deepEqual(await source.rosters.readStoredProof({ ...scope, nowMs: at }), proof);
+  assert.notEqual(await target.rosters.readCurrentDevice({ ...scope, proof: result.proof, deviceId, nowMs: at }), null);
+  const observed = await target.rosters.observeChain({ ...scope, proof, chain: [result.proof], nowMs: at });
+  assert.equal(observed.decision, 'accepted');
+  assert.equal(observed.head.digest, head);
+  assert.equal(await target.rosters.readCurrentDevice({ ...scope, proof: result.proof, deviceId, nowMs: at }), null);
+  assert.equal(await target.rosters.readCurrentDevice({ ...scope, proof, deviceId, nowMs: at }), null);
+  await assert.rejects(exerciseSignal(target, expected, deviceId), { code: 'FRIENDS_DEVICE_ROSTER_REQUIRED' });
+  assert.deepEqual(await target.identity.get(), founder);
+  assert.equal(await target.disk.load(communitySlot), 'synthetic unchanged Community profile');
+}
+
 async function run() {
   assert.equal(await safeStorage.isAsyncEncryptionAvailable(), true);
-  const source = party('source');
-  const target = party('target', phase === 'interrupt');
+  const source = party('source', { loseRosterReply: phase === 'revoke' });
+  const target = party('target', { interrupt: phase === 'interrupt' });
   if (phase === 'interrupt') return interrupt(source, target);
   const expected = readExpected();
+  if (phase === 'revoke' || phase === 'revoke-reopen') return exerciseRevocation(source, target, expected);
   const { founder, chosen, result, confirmedFingerprint } = expected;
   const { profileId } = founder;
   const { deviceId, deviceKey } = chosen;

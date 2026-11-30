@@ -60,7 +60,7 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
-    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, linkFriendsDevice,
+    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, revokeFriendsOwnDevice, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
@@ -91,7 +91,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       deviceRoster: listFriendsOwnDevices && onFriendsHistoryCleared
-        ? { list: listFriendsOwnDevices, onClear: onFriendsHistoryCleared } : undefined,
+        ? { list: listFriendsOwnDevices, revoke: revokeFriendsOwnDevice, onClear: onFriendsHistoryCleared } : undefined,
       linkDevice: linkFriendsDevice,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,

@@ -21,8 +21,10 @@ type FriendsPeerProfileShareResult = { status: 'queued' | 'submitted' | 'locked'
 type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
 type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
-type FriendsDeviceRosterResult = { status: 'ready'; expiresAtMs: number; devices: Array<{ deviceId: string; current: boolean }> }
+type FriendsDeviceRosterResult = { status: 'ready'; expiresAtMs: number; rosterHead: string; canRevoke: boolean;
+  devices: Array<{ deviceId: string; current: boolean }> }
   | { status: 'roster-expired' | 'locked' | 'unavailable' };
+type FriendsDeviceRevocationResult = { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' };
 type FriendsDeviceLinkRequest = ['issue' | 'respond' | 'adopt', string] | ['approve', string, string, string] | ['cancel'];
 type FriendsDeviceLinkResult = { status: 'invitation' | 'approved'; code: string; expiresAtMs: number }
   | { status: 'response'; code: string; fingerprint: string; expiresAtMs: number }
@@ -228,6 +230,7 @@ interface Window {
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
+    revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     linkFriendsDevice?(...args: FriendsDeviceLinkRequest): Promise<FriendsDeviceLinkResult>;
     friendsFirstDeviceSetupApply?(token: string): Promise<FriendsFirstDeviceSetupResult>;
     copyFriendsContactCard?(profileId: string): Promise<void>;

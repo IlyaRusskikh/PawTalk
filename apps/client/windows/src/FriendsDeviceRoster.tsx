@@ -5,12 +5,18 @@ import { t, useLanguage } from './i18n';
 
 export type FriendsDeviceRosterAccess = {
   list(profileId: string): Promise<FriendsDeviceRosterResult>;
+  revoke?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
   onClear(callback: () => void): () => void;
 };
 
-export function FriendsDeviceRoster({ profileId, list, onClear }: FriendsDeviceRosterAccess & { profileId: string }) {
+export function FriendsDeviceRoster({ profileId, list, revoke, onClear }: FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
+  const [refresh, setRefresh] = useState(0);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<'revoked' | 'unavailable'>();
+  const session = useRef<object | null>(null);
+  const revocation = useRef<object | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const restoreFocus = useRef(false);
   const language = useLanguage();
@@ -24,12 +30,20 @@ export function FriendsDeviceRoster({ profileId, list, onClear }: FriendsDeviceR
 
   useLayoutEffect(() => {
     if (!open) return;
+    const scope = {};
+    session.current = scope;
     let active = true;
     let timer: number | undefined;
     function clear() {
       active = false;
+      session.current = null;
       setRoster(undefined);
       setOpen(false);
+    }
+    function foregroundLost() {
+      // The native confirmation blurs this window. Hide data while it is open,
+      // then require both a current IPC result and a focused renderer.
+      if (revocation.current !== scope) clear();
     }
     function visibilityChanged() {
       if (document.hidden) clear();
@@ -40,8 +54,8 @@ export function FriendsDeviceRoster({ profileId, list, onClear }: FriendsDeviceR
       if (remaining <= 0) setRoster({ status: 'roster-expired' });
       else timer = window.setTimeout(() => checkExpiry(expiresAtMs), Math.min(remaining, 86_400_000));
     }
-    const unsubscribe = onClear(clear);
-    window.addEventListener('blur', clear);
+    const unsubscribe = onClear(foregroundLost);
+    window.addEventListener('blur', foregroundLost);
     document.addEventListener('visibilitychange', visibilityChanged);
     void (async () => {
       try {
@@ -56,31 +70,65 @@ export function FriendsDeviceRoster({ profileId, list, onClear }: FriendsDeviceR
     })();
     return () => {
       active = false;
+      if (session.current === scope) session.current = null;
       window.clearTimeout(timer);
       unsubscribe();
-      window.removeEventListener('blur', clear);
+      window.removeEventListener('blur', foregroundLost);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [list, onClear, open, profileId]);
+  }, [list, onClear, open, profileId, refresh]);
+
+  async function revokeDevice(deviceId: string) {
+    const scope = session.current;
+    if (!scope || revocation.current || !revoke || roster?.status !== 'ready' || !roster.canRevoke) return;
+    revocation.current = scope;
+    setPending(true);
+    setNotice(undefined);
+    let reply: FriendsDeviceRevocationResult;
+    try {
+      reply = await revoke(profileId, deviceId, roster.rosterHead);
+    } catch {
+      reply = { status: 'unavailable' };
+    } finally {
+      revocation.current = null;
+      setPending(false);
+    }
+    if (session.current !== scope) return;
+    setRoster(undefined);
+    if (reply.status === 'locked' || document.hidden || !document.hasFocus()) {
+      setOpen(false);
+      return;
+    }
+    if (reply.status !== 'cancelled') setNotice(reply.status);
+    setRefresh(value => value + 1);
+  }
 
   return <>
     <Button type="button" aria-haspopup="dialog" onClick={event => {
       trigger.current = event.currentTarget;
       setRoster(undefined);
+      setNotice(undefined);
       setOpen(true);
     }}>{t('Мои устройства Paw')}</Button>
     {open && <Modal title={t('Мои устройства Paw')} className="friends-device-roster" onClose={() => {
       restoreFocus.current = true;
+      session.current = null;
       setRoster(undefined);
       setOpen(false);
     }}>
-      {roster?.status === 'ready' ? <>
+      {notice && <p role="status">{t(notice === 'revoked'
+        ? 'Устройство отозвано в локальном реестре Paw.' : 'Не удалось отозвать устройство.')}</p>}
+      {pending ? <p role="status">{t('Ожидаем подтверждения отзыва…')}</p> : roster?.status === 'ready' ? <>
         <p>{t('Реестр устройств действует до')} <time dateTime={new Date(roster.expiresAtMs).toISOString()}>
           {new Date(roster.expiresAtMs).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US')}</time></p>
         <ul className="form-fields">
           {roster.devices.map(({ deviceId, current }) => <li key={deviceId}>
             <strong>{t(current ? 'Это устройство' : 'Подтверждённое устройство')}</strong><br/>
             <code>{deviceId}</code>
+            {revoke && roster.canRevoke && !current && <div>
+              <Button type="button" variant="quiet" aria-label={`${t('Отозвать устройство')} ${deviceId}`}
+                onClick={() => void revokeDevice(deviceId)}>{t('Отозвать устройство')}</Button>
+            </div>}
           </li>)}
         </ul>
       </> : <p role="status">{t(roster?.status === 'roster-expired' ? 'Срок действия реестра устройств истёк.'

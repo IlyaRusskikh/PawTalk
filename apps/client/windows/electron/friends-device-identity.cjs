@@ -5,7 +5,7 @@ const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../..
 const { friendsDeviceLinkLifetimeMs, prepareFriendsDeviceLinkInvitation, readFriendsDeviceLinkPair,
   prepareFriendsDeviceLinkResult } = require('./friends-device-link-proof.cjs');
 const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication } = require('./dm-relay-session.cjs');
-const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
+const { readSignedRosterDevice, rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs } = require('./friends-read-receipt-capability.cjs');
@@ -57,6 +57,19 @@ function publicIdentity(profileId, key) {
   const deviceKey = createPublicKey(key).export({ format: 'jwk' }).x;
   const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
   return Object.freeze({ profileId, deviceId, deviceKey });
+}
+
+function signedRosterSuccessor({ proof, predecessor, devices, key }) {
+  const { root, approval } = proof;
+  const authority = createHash('sha256').update(friendsRosterWriterFrame(root, approval))
+    .update(Buffer.from(approval.signature, 'base64url')).digest('hex');
+  const record = { revision: proof.record.revision + 1, predecessor, expiresAtMs: proof.record.expiresAtMs, devices };
+  record.signature = sign(null, friendsRosterRecordFrame(root, authority, record), key).toString('base64url');
+  return { ...proof, record };
+}
+
+function withoutRosterDevice(proof, targetDeviceId) {
+  return proof.record.devices.filter(device => device.deviceId !== targetDeviceId);
 }
 
 // Main-process only. Share the protected CredentialStore instance and its
@@ -196,17 +209,10 @@ class FriendsDeviceIdentity {
         prepared = await rosters.useCurrentDevice({ ...scope, proof: pair.headProof, deviceId: device.deviceId,
           nowMs: clock() }, current => {
           if (!live() || current.rosterHead !== pair.writer.rosterHead || current.deviceKey !== device.deviceKey) return null;
-          const record = {
-            revision: pair.headProof.record.revision + 1, predecessor: pair.writer.rosterHead,
-            expiresAtMs: pair.headProof.record.expiresAtMs,
-            devices: [...pair.headProof.record.devices, { deviceId: pair.deviceId, deviceKey: pair.deviceKey }]
-              .sort((left, right) => left.deviceId < right.deviceId ? -1 : Number(left.deviceId !== right.deviceId)),
-          };
-          const approval = pair.headProof.approval;
-          const authority = createHash('sha256').update(friendsRosterWriterFrame(pair.profileKey, approval))
-            .update(Buffer.from(approval.signature, 'base64url')).digest('hex');
-          record.signature = sign(null, friendsRosterRecordFrame(pair.profileKey, authority, record), key).toString('base64url');
-          return prepareFriendsDeviceLinkResult({ pair, proof: { ...pair.headProof, record }, nowMs: clock() });
+          const devices = [...pair.headProof.record.devices, { deviceId: pair.deviceId, deviceKey: pair.deviceKey }]
+            .sort((left, right) => left.deviceId < right.deviceId ? -1 : Number(left.deviceId !== right.deviceId));
+          const proof = signedRosterSuccessor({ proof: pair.headProof, predecessor: pair.writer.rosterHead, devices, key });
+          return prepareFriendsDeviceLinkResult({ pair, proof, nowMs: clock() });
         });
         if (!prepared || !live()) return null;
         const saved = await rosters.observeChain({ ...scope, proof: prepared.result.proof, chain: [pair.headProof],
@@ -218,6 +224,65 @@ class FriendsDeviceIdentity {
         nowMs: clock() }, current => {
         if (!live() || current.rosterHead !== prepared.verified.rosterHead || current.deviceKey !== device.deviceKey) return null;
         return Object.freeze({ ...prepared.result, signature: sign(null, prepared.frame, key).toString('base64url') });
+      });
+    });
+  }
+
+  // The trusted confirmation binds the exact target and current head. The
+  // current writer stays present; changing its authority is a separate action.
+  async revokeRosterDevice({ profileId, targetDeviceId, expectedRosterHead, rosters, requireCurrent, clock = Date.now }) {
+    if (![profileId, targetDeviceId, expectedRosterHead].every(value =>
+      typeof value === 'string' && value.length === 64 && /^[a-f0-9]+$/.test(value)) ||
+      typeof requireCurrent !== 'function' || typeof clock !== 'function') return null;
+    const selection = Object.freeze({ profileId, targetDeviceId, expectedRosterHead });
+    const startedAt = clock();
+    if (!Number.isSafeInteger(startedAt) || startedAt <= 0) return null;
+    const live = (expiresAtMs = Infinity) => {
+      const now = clock();
+      return Number.isSafeInteger(now) && now >= startedAt && now < expiresAtMs && requireCurrent(selection) === true;
+    };
+    if (!live()) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || !live()) return null;
+      const device = publicIdentity(profileId, key);
+      if (device.deviceId === targetDeviceId) return null;
+      const root = await this.#friendsIdentity.get();
+      if (root?.profileId !== profileId) return null;
+      const scope = { localProfileId: profileId, pinnedRoot: root.profileKey };
+      const deviceScope = { ...scope, deviceId: device.deviceId };
+      const proof = rosterPublicationWire(await rosters.readStoredProof({ ...scope, nowMs: clock() }));
+      if (!proof || proof.approval.writerDevice !== device.deviceId || proof.approval.writerKey !== device.deviceKey ||
+          !live(proof.record.expiresAtMs)) return null;
+      const writer = readSignedRosterDevice({ ...deviceScope, proof, nowMs: clock() });
+      if (!writer || !live(writer.expiresAtMs)) return null;
+      let successor = proof;
+      let rosterHead = writer.rosterHead;
+      if (writer.rosterHead === expectedRosterHead) {
+        const devices = withoutRosterDevice(proof, targetDeviceId);
+        if (devices.length !== proof.record.devices.length - 1) return null;
+        successor = await rosters.useCurrentDevice({ ...deviceScope, proof, nowMs: clock() }, current => {
+          if (current.rosterHead !== expectedRosterHead || !live(current.expiresAtMs)) return null;
+          return rosterPublicationWire(signedRosterSuccessor({ proof, predecessor: expectedRosterHead, devices, key }));
+        });
+        if (!successor || !live(writer.expiresAtMs)) return null;
+        const saved = await rosters.observeChain({ ...scope, proof: successor, chain: [proof], nowMs: clock(),
+          withCommit: persist => live(writer.expiresAtMs) ? persist() : false });
+        if (saved.decision !== 'accepted') return null;
+        rosterHead = saved.head.digest;
+      } else {
+        // Recognize a lost acknowledgement only when the exact removal is
+        // still current and its authenticated preceding proof was retained.
+        const parent = await rosters.readStoredPredecessor({ ...scope, rosterHead: writer.rosterHead,
+          predecessorHead: expectedRosterHead, nowMs: clock() });
+        const devices = parent && withoutRosterDevice(parent, targetDeviceId);
+        if (!parent || devices.length !== parent.record.devices.length - 1 ||
+            JSON.stringify(parent.approval) !== JSON.stringify(proof.approval) ||
+            parent.record.expiresAtMs !== proof.record.expiresAtMs ||
+            JSON.stringify(devices) !== JSON.stringify(proof.record.devices)) return null;
+      }
+      return rosters.useCurrentDevice({ ...deviceScope, proof: successor, nowMs: clock() }, current => {
+        if (!live(current.expiresAtMs) || current.rosterHead !== rosterHead) return null;
+        return Object.freeze({ rosterHead });
       });
     });
   }
