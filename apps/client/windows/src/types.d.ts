@@ -3,6 +3,17 @@ interface UpdateState { status: 'idle' | 'checking' | 'check-failed' | 'availabl
 interface AudioContext { setSinkId(sinkId: string): Promise<void>; }
 interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?: 2 | 3; e2ee?: boolean; name?: string; port?: number; mapped?: boolean; internet?: boolean; localAddress?: string; invitations?: string[]; message?: string; }
 interface PublicFriendsIdentity { profileId: string; }
+interface FriendsLocalProfileDetails {
+  nickname: string;
+  avatar: string | null;
+  bio: string;
+  customStatus: string;
+  presence: 'available' | 'away' | 'dnd' | 'invisible';
+  shareLastActivity: boolean;
+  showSharedCommunity: boolean;
+}
+type FriendsProfileDetailsResult = { status: 'ready'; details: FriendsLocalProfileDetails }
+  | { status: 'locked' | 'invalid' | 'unavailable' };
 type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
 type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
@@ -185,6 +196,8 @@ interface Window {
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     copyFriendsProfileId?(profileId: string): Promise<void>;
+    getFriendsProfileDetails?(profileId: string): Promise<FriendsProfileDetailsResult>;
+    setFriendsProfileDetails?(profileId: string, details: FriendsLocalProfileDetails): Promise<FriendsProfileDetailsResult>;
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
     previewFriendsAttachment?(input: { peerId: string; messageId: string; direction?: 'outgoing'; thumbnail?: true }): Promise<FriendsAttachmentPreviewResult>;

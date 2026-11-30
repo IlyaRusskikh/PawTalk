@@ -5,6 +5,7 @@ import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstContactAccess, type FriendsOwnInvitationAccess, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
+import { FriendsProfileDetails, type FriendsProfileDetailsAccess } from './FriendsProfileDetails';
 import { FriendsRelayNodes } from './FriendsRelayNodes';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -21,6 +22,7 @@ function storageUnavailable(error: unknown) {
 
 type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
+  details?: FriendsProfileDetailsAccess;
   firstDevice?: {
     preview(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     apply(token: string): Promise<FriendsFirstDeviceSetupResult>;
@@ -53,6 +55,7 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
+    getFriendsProfileDetails, setFriendsProfileDetails,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
@@ -79,6 +82,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity,
+      details: getFriendsProfileDetails && setFriendsProfileDetails && onFriendsHistoryCleared
+        ? { get: getFriendsProfileDetails, set: setFriendsProfileDetails, onClear: onFriendsHistoryCleared } : undefined,
       firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
@@ -137,7 +142,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
+  probeRelayNode, details, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
@@ -371,6 +376,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
               setNotificationsOpen(false);
             }}/>}
         </>}
+        {details && <FriendsProfileDetails key={state.profileId} profileId={state.profileId} {...details}/>}
       </>}
     </div>
     {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&

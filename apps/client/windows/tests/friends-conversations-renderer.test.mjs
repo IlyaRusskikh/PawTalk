@@ -275,6 +275,74 @@ async function run() {
 
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
+  const detailReads = [], detailWrites = [];
+  const defaultDetails = { nickname:'', avatar:null, bio:'', customStatus:'', presence:'available',
+    shareLastActivity:true, showSharedCommunity:true };
+  window.desktop.getFriendsProfileDetails = (...args) => deferred(detailReads, args);
+  window.desktop.setFriendsProfileDetails = (...args) => deferred(detailWrites, args);
+  showPage('profile');
+  const firstDetails = await request(detailReads, 0, [profileId]);
+  for (const listener of listeners) listener();
+  firstDetails.resolve({ status:'ready', details:{ ...defaultDetails, nickname:'Late private nickname' } });
+  await click('Показать сведения Paw');
+  (await request(detailReads, 1, [profileId])).resolve({ status:'ready', details:defaultDetails });
+  const detailsPanel = () => profile()?.querySelector('.friends-profile-details');
+  const detailsForm = () => detailsPanel()?.querySelector('form');
+  const nicknameField = await until(() => detailsForm()?.querySelector('input[maxlength="64"]'), 'Profile editor did not load');
+  const bioField = detailsForm().querySelector('textarea');
+  const statusField = detailsForm().querySelector('input[maxlength="96"]');
+  const presenceField = detailsForm().querySelector('select');
+  const privacyFields = detailsForm().querySelectorAll('input[type=checkbox]');
+  check(!nicknameField.value && bioField.maxLength === 512 && !statusField.value && presenceField.value === 'available'
+    && [...privacyFields].every(element => element.checked), 'Profile did not show the legacy defaults and limits');
+  function enterDetails(element, value) {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
+    element.dispatchEvent(new Event(element.tagName === 'SELECT' ? 'change' : 'input', { bubbles:true }));
+  }
+  enterDetails(nicknameField, ' New Paw nickname ');
+  enterDetails(bioField, 'First line\\nSecond line');
+  enterDetails(statusField, 'Local status');
+  enterDetails(presenceField, 'invisible');
+  privacyFields[0].click();
+  await click('Сохранить сведения Paw');
+  const pendingDetails = await request(detailWrites, 0, [profileId, { ...defaultDetails,
+    nickname:' New Paw nickname ', bio:'First line\\nSecond line', customStatus:'Local status', presence:'invisible', shareLastActivity:false }]);
+  check(nicknameField.disabled && !button('Сохранить сведения Paw'), 'A second save was possible while the first was pending');
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !detailsForm(), 'Window blur left the profile draft mounted');
+  pendingDetails.resolve({ status:'ready', details: { ...defaultDetails, nickname:'Late save result' } });
+  await click('Показать сведения Paw');
+  (await request(detailReads, 2, [profileId])).resolve({ status:'ready', details:defaultDetails });
+  await until(() => detailsForm()?.querySelector('input[maxlength="64"]'), 'Profile failed to reload after clear');
+  check(!detailsForm().querySelector('input[maxlength="64"]').value && !shown('Сведения Paw сохранены.'), 'A late save restored profile data');
+
+  const sampleCanvas = document.createElement('canvas');
+  sampleCanvas.width = sampleCanvas.height = 32;
+  const sampleContext = sampleCanvas.getContext('2d');
+  sampleContext.fillStyle = '#648ac2';
+  sampleContext.fillRect(0, 0, 32, 32);
+  const avatarBlob = await new Promise(resolve => sampleCanvas.toBlob(resolve, 'image/png'));
+  const transfer = new DataTransfer();
+  transfer.items.add(new File([avatarBlob], 'synthetic-paw-avatar.png', { type:'image/png' }));
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !detailsForm(), 'A file picker blur retained a protected profile view');
+  const fileInput = detailsPanel().querySelector('input[type=file]');
+  fileInput.files = transfer.files;
+  fileInput.dispatchEvent(new Event('change', { bubbles:true }));
+  (await request(detailReads, 3, [profileId])).resolve({ status:'ready', details:defaultDetails });
+  const avatarDialog = await until(() => document.querySelector('dialog.avatar-editor'), 'Selected file did not open the protected crop editor');
+  const cropSave = await until(() => [...avatarDialog.querySelectorAll('button')].find(item =>
+    item.textContent === 'Сохранить' && !item.disabled), 'Avatar decode did not complete');
+  cropSave.click();
+  await until(() => detailsPanel().querySelector('.avatar img')?.src.startsWith('data:image/webp;base64,'), 'Edited avatar was not previewed locally');
+  const avatar = detailsPanel().querySelector('.avatar img').src;
+  await click('Сохранить сведения Paw');
+  (await request(detailWrites, 1, [profileId, { ...defaultDetails, avatar }])).resolve({ status:'ready', details:{ ...defaultDetails, avatar } });
+  await until(() => shown('Сведения Paw сохранены.'), 'Profile save did not confirm persisted avatar');
+  for (const listener of listeners) listener();
+  await until(() => !detailsForm() && !document.querySelector('dialog.avatar-editor'), 'Privacy clear retained the avatar preview or editor');
+  delete window.desktop.getFriendsProfileDetails;
+  delete window.desktop.setFriendsProfileDetails;
   showPage('friends');
   (await request(resumes, 1, [])).resolve({ ...history('f','Synthetic resumed private message', historyCursor), peerId });
   await until(() => shown('Synthetic resumed private message'), 'New Friends entry did not restore the latest conversation');

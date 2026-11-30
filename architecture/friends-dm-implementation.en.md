@@ -450,6 +450,8 @@ Delivery diagnostics in the Windows conversation show the selected Relay and sep
 
 Paw's Nodes page shows the saved Relay choices for confirmed contacts on the current device. The same page opens from Windows Settings under System, then General. It uses the existing signed card verification and exact choice confirmation. Closing the page restores the previous Settings focus and leaves the active conversation and its draft in place. Locking Windows closes the protected list and discards late results.
 
+The personal profile editor is available from Paw and from System → General in Client Settings. It stores the name, cropped avatar, biography, status text and privacy choices in a Windows-protected credential scoped to the current Friends identity. The existing Community profile has its own settings. Locking Windows or leaving the protected view clears the form and discards pending results. The editor currently keeps these details on this device. Sharing profile, presence and privacy choices with contacts requires the encrypted distribution path.
+
 Each saved choice can be checked manually from the Nodes page. The Client uses the current authorized route for that contact and reports availability and response time when the Relay responds. Results apply to the exact saved choice and are cleared on refresh or Windows lock. Opening the list does not start network checks.
 
 ### Private Relay checkpoint exchange

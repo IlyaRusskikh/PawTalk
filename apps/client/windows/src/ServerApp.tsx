@@ -189,6 +189,11 @@ export function ServerApp() {
   const [protectedModeration, setProtectedModeration] = useState<{serverId: string; profileId: string; name: string; action: 'kick' | 'ban'}>();
   const [roster, setRoster] = useState(() => localStorage.getItem('pawtalk.v2.roster') !== 'hidden'), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [modal, setModal] = useState<'server-actions'|'join'|'invite'|'protected-invites'|'protected-bans'|'protected-ownership'|'protected-profile-link'|'protected-linked-profiles'|'protected-scope-handover'|'device-bind-request'|'recovery-setup'|'recover-device'|'link'|'devices'|'bans'|'settings'|'create'|'host-share'|null>(onboarding?'settings':null), [address, setAddress] = useState(''), [linkText, setLinkText] = useState(''), [nickname, setNickname] = useState(() => localStorage.getItem('pawtalk.nickname') || t('Гость'));
+  useLayoutEffect(() => {
+    if (modal || selected || !friendsAvailable || friendsPage !== 'profile' || !focusFriendsHeading.current) return;
+    focusFriendsHeading.current = false;
+    friendsHeading.current?.focus();
+  }, [modal, selected, friendsAvailable, friendsPage]);
   const [recoveryServer, setRecoveryServer] = useState<ServerRecord>();
   const [ownershipServer, setOwnershipServer] = useState<ServerRecord & { profileId: string }>();
   const [bindingServer, setBindingServer] = useState<ServerRecord>();
@@ -1923,6 +1928,12 @@ export function ServerApp() {
     {error && <div className="member-error" role="alert"><span>{error}</span><button className="icon-button" aria-label={t('Закрыть')} onClick={() => setError('')}>×</button></div>}
     {menu && <ContextMenu {...menu} onClose={() => setMenu(undefined)}/>}
     {modal === 'settings' && <MemberSettings wizard={onboarding} settings={settings} setSettings={setSettings} state={onboarding?undefined:state}
+      onOpenFriendsProfile={!onboarding && friendsAvailable && friendsAccess?.details ? () => {
+        setModal(null);
+        focusFriendsHeading.current = true;
+        setSelected('');
+        setFriendsPage('profile');
+      } : undefined}
       relayNodes={!onboarding && friendsAvailable && friendsAccess?.relayNodes && friendsAccess.onPrivacyClear ? {
         list: friendsAccess.relayNodes, onClear: friendsAccess.onPrivacyClear,
         inspect: friendsAccess.inspectContactCard, choices: friendsAccess.relayChoices, probe: friendsAccess.probeRelayNode,

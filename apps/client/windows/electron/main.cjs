@@ -45,6 +45,7 @@ const { validateFriendsInteractiveJournalLimits } = require('./friends-interacti
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
+const { registerFriendsProfileDetailsIPC } = require('./friends-profile-details.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
@@ -285,6 +286,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const ownInviteCodes = messaging?.enableOwnInvites === true;
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
+  registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, identity, credentials });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   let relayPromptForeground;
   function captureCurrentDocument(event) {

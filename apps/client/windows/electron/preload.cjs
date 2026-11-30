@@ -12,6 +12,8 @@ function listen(channel, callback) {
 contextBridge.exposeInMainWorld('desktop', {
   membership: (action,input) => ipcRenderer.invoke('membership',action,input),
   getFriendsIdentity: () => ipcRenderer.invoke('friends-identity-get'),
+  getFriendsProfileDetails: profileId => ipcRenderer.invoke('friends-profile-details-get', profileId),
+  setFriendsProfileDetails: (profileId, details) => ipcRenderer.invoke('friends-profile-details-set', profileId, details),
   copyFriendsProfileId: profileId => ipcRenderer.invoke('friends-profile-id-copy', profileId),
   getFriendsRelationship: peerId => ipcRenderer.invoke('friends-relationship-get', { peerId }),
   changeFriendsRelationship: (peerId, action, token) => ipcRenderer.invoke('friends-relationship-change', { peerId, action, token }),
