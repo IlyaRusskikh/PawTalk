@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
+const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentReceiptOriginFromTransaction, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
   retireFriendsDirectRouteFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
@@ -14,6 +14,7 @@ const { createFriendsSiblingSignalClaim } = require('./friends-sibling-signal-cl
 const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 const { publishSavedSiblingReceipt } = require('./friends-sibling-receipt-publication.cjs');
 const { recoverSavedSiblingReceipt } = require('./friends-sibling-receipt-recovery.cjs');
+const { refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
 
 const maxInboxRoutes = 16;
 const tick = () => Math.floor(performance.now());
@@ -132,7 +133,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const current = () => live() && clock() < expiresAtMs && authority.requireCurrent() === true;
       transferred = true;
       return { context, mailbox: authority.mailbox, transferOptions: authority.transferOptions,
-        pin: record.direct.pin, bootstrapRole: record.direct.bootstrapRole, routeBinding, expiresAtMs, requireCurrent: current,
+        pin: record.direct.pin, bootstrapRole: record.refreshOf ? undefined : record.direct.bootstrapRole, routeBinding, expiresAtMs, requireCurrent: current,
         withCurrent: work => authority.withCurrent(async () => {
           if (!current()) return null;
           const stored = await storage.transaction(tx => readExact(tx, record));
@@ -282,7 +283,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       }
       const targets = Object.freeze(candidates.map(({ snapshot, record }) => Object.freeze({
         peerDeviceId: snapshot.context.peerDeviceId, pin: record.direct.pin,
-        ...(record.direct.bootstrapRole && { bootstrapRole: record.direct.bootstrapRole }),
+        ...(record.direct.bootstrapRole && !record.refreshOf && { bootstrapRole: record.direct.bootstrapRole }),
+        ...(record.refreshOf && record.direct.bootstrapRole === 'initiator' && { bootstrapOriginDigest: record.receiptOriginDigest }),
         routeBinding: Object.freeze({ digest: record.digest,
           sendRevision: snapshot.sendRevision, receiveRevision: snapshot.receiveRevision }),
         expiresAtMs: Math.min(snapshot.expiresAtMs, roster.expiresAtMs),
@@ -406,8 +408,43 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return retry && requireCurrent();
   }
 
+  async function refreshSamePairs(input, state, live) {
+    const { storage, profileId, leaseSignal, requireCurrent } = input;
+    const snapshots = [];
+    if (typeof consent.authorizeRefresh !== 'function' || !live()) return { snapshots, retry: false };
+    const anchors = await storage.transaction(tx => listFriendsConsentRefreshAnchorsFromTransaction(tx, {
+      localProfileId: profileId, nowMs: clock(),
+    }));
+    const revision = consent.refreshRevision?.(profileId);
+    if (state.refreshRevision !== revision || !state.refreshVisited) {
+      state.refreshRevision = revision;
+      state.refreshVisited = new Set();
+    }
+    const remaining = anchors.filter(record => !state.refreshVisited.has(record.digest));
+    let retry = remaining.length > 4;
+    for (const record of remaining.slice(0, 4)) {
+      if (!live()) break;
+      state.refreshVisited.add(record.digest);
+      try {
+        const result = await refreshFriendsConsent({ ...input, record, consent, clock, requireCurrent: live });
+        retry ||= result?.retry === true;
+        const snapshot = install(result?.record, { storage, leaseSignal, requireCurrent });
+        if (snapshot) {
+          state.verified.delete(record.digest);
+          state.verified.add(snapshot.digest);
+          snapshots.push(snapshot);
+        }
+      } catch {
+        if (live()) retry = true;
+      }
+    }
+    if (remaining.length <= 4) state.refreshVisited.clear();
+    return { snapshots, retry };
+  }
+
   async function refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent }, state, records) {
-    const active = records.filter(record => record.active && record.direct.bootstrapRole);
+    const active = records.filter(record => record.active && record.direct.bootstrapRole &&
+      (!record.refreshOf || record.direct.bootstrapRole === 'initiator'));
     const activeDigests = new Set(active.map(record => record.digest));
     for (const digest of state.receiptsSettled) {
       if (!activeDigests.has(digest)) state.receiptsSettled.delete(digest);
@@ -432,7 +469,12 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
           if (await publishSavedSiblingReceipt(input)) state.receiptsSettled.add(record.digest);
           else retry = true;
         } else {
-          const outcome = await recoverSavedSiblingReceipt({ ...input, api });
+          const originalRecord = record.refreshOf
+            ? await storage.transaction(tx => readFriendsConsentReceiptOriginFromTransaction(tx, {
+              localProfileId: record.localProfileId, digest: record.digest, nowMs: clock(),
+            })) : undefined;
+          if (record.refreshOf && !originalRecord) continue;
+          const outcome = await recoverSavedSiblingReceipt({ ...input, api, originalRecord });
           if (outcome === 'confirmed' || outcome === 'recovered') state.receiptsSettled.add(record.digest);
           else retry = true;
           if (outcome === 'recovered') recovered++;
@@ -447,12 +489,13 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   async function refreshActiveRoutes({ storage, profileId, leaseSignal, signal, requireCurrent }) {
     const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
     const state = recoveryState(leaseSignal);
+    const refresh = await refreshSamePairs({ storage, profileId, leaseSignal, signal, requireCurrent }, state, live);
     const records = await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() });
     for (const record of records) install(record, { storage, leaseSignal, requireCurrent });
     const remaining = records.filter(record => !state.verified.has(record.digest));
     const after = remaining.findIndex(record => record.digest === state.after);
     const ordered = after < 0 ? remaining : remaining.slice(after + 1).concat(remaining.slice(0, after + 1));
-    const activeSnapshots = [];
+    const activeSnapshots = refresh.snapshots;
     for (const record of ordered.slice(0, 4)) {
       if (!live()) break;
       state.after = record.digest;
@@ -478,12 +521,12 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         retrySibling = live();
       }
     }
-    const receiptRoutes = enableSiblingReceiptRecovery && live() && requestSiblingConsent
+    const receiptRoutes = enableSiblingReceiptRecovery && live() && (requestSiblingConsent || refresh.snapshots.length > 0)
       ? await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() }) : records;
     const receipts = enableSiblingReceiptRecovery && live()
       ? await refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent: live }, state, receiptRoutes) : null;
     return { activeSnapshots, ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
-      retry: retrySibling || receipts?.retry === true || remaining.some(record => !state.verified.has(record.digest)) };
+      retry: refresh.retry || retrySibling || receipts?.retry === true || remaining.some(record => !state.verified.has(record.digest)) };
   }
 
   const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });

@@ -136,8 +136,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof verifyTargets !== 'function' || !requireCurrent()) return unavailable;
 
     const local = { profileId, deviceId: localDeviceId };
-    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole }) => ({
-      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole,
+    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest }) => ({
+      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole, bootstrapOriginDigest,
     }));
     if (targets.some(({ peerDeviceId, publicKey, routeBinding, expiresAtMs }) =>
       !isId(peerDeviceId) || !publicKey || !routeBinding || !isTime(expiresAtMs)) ||
@@ -195,14 +195,15 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       const now = readClock();
       if (pending && now < pending.createdAtMs) throw new DirectOutboxAuthorityLost();
       for (const packet of packets) {
-        if (packet.bootstrapRole !== 'initiator' || !scope.route) continue;
-        const { digest } = packet.routeBinding;
+        if ((!packet.bootstrapOriginDigest && packet.bootstrapRole !== 'initiator') || !scope.route) continue;
+        const digest = packet.bootstrapOriginDigest ?? packet.routeBinding.digest;
         const progress = await readSiblingBootstrapProgress(tx, { profileId, deviceId: localDeviceId, peerProfileId: peerId,
           peerDeviceId: packet.peerDeviceId, digest, generationId: scope.route.generationId, nowMs: now });
-        if (progress === recoveryRequired.status) {
+        if (progress === recoveryRequired.status || (packet.bootstrapOriginDigest && progress !== 'confirmed')) {
           commitBefore = packet.expiresAtMs;
           return recoveryRequired;
         }
+        if (packet.bootstrapOriginDigest) continue;
         const bootstrap = await readSiblingBootstrap(tx, { api, profileId, digest, route: scope.route, peerProfileId: peerId,
           peerDeviceId: packet.peerDeviceId, peerRosterHead: rosterHead, pin: packet.pin, nowMs: now });
         if (!bootstrap || (!bootstrap.bundle && bootstrap.messageId !== messageId)) continue;
@@ -289,8 +290,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         for (const active of routes) {
           if (!active.active || active.direct.bootstrapRole !== 'initiator' || !matchesSiblingConsent(scope, active)) continue;
           const progress = await readSiblingBootstrapProgress(tx, { profileId, deviceId: roster.localDeviceId, peerProfileId: peerId,
-            peerDeviceId: active.peerDeviceId, digest: active.digest, generationId: roster.route.generationId, nowMs });
-          if (progress === recoveryRequired.status) return recoveryRequired;
+            peerDeviceId: active.peerDeviceId, digest: active.receiptOriginDigest ?? active.digest, generationId: roster.route.generationId, nowMs });
+          if (progress === recoveryRequired.status || (active.refreshOf && progress !== 'confirmed')) return recoveryRequired;
         }
         return enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs,
           intent: { ...pendingScope(roster, peerId), messageId, text, createdAtMs: nowMs, expiresAtMs: roster.expiresAtMs } });

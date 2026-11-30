@@ -16,7 +16,10 @@ const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTr
   readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
   siblingConsentBinding,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes,
-  retireFriendsDirectRouteFromTransaction } = revocations;
+  retireFriendsDirectRouteFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction,
+  readFriendsConsentRefreshAnchorFromTransaction, readFriendsConsentRefreshProposalFromTransaction,
+  stageFriendsConsentRefreshFromTransaction, activateFriendsConsentRefreshFromTransaction,
+  readFriendsConsentReceiptOriginFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
 const { readPendingSiblingConsentIntentsFromTransaction, reconcileSiblingConsentIntentsFromTransaction } = acceptedConsent;
 const { createFriendsSiblingConsentRequestWorker } = siblingRequests;
@@ -534,4 +537,121 @@ test('a sibling observation consumes its exact operation and preserves a newer s
   assert.ok((await storedOperations()).includes(pending.operationId));
   await observeAttempt(44, pending.operationId);
   assert.equal((await storedOperations()).includes(pending.operationId), false);
+});
+
+function refreshTerms(original, digest, overrides) {
+  return { localProfileId, anchorDigest: original.digest, digest,
+    authority: { ...original.direct.authority, peerRosterHead: id(71) },
+    challengeExpiresAtMs: nowMs + 20, routeExpiresAtMs: nowMs + 900, nowMs: nowMs + 3, ...overrides };
+}
+
+function refreshActivation(proposal, overrides) {
+  return { localProfileId, anchorDigest: proposal.anchorDigest, digest: proposal.digest, nowMs: nowMs + 30,
+    sendRevision: 12, receiveRevision: 14, expiresAtMs: proposal.routeExpiresAtMs, ...overrides };
+}
+
+test('refresh retains the exact retired anchor, activates atomically and preserves original receipt provenance', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-consent-refresh-'));
+  const path = join(directory, 'refresh.sqlite');
+  let storage = openSQLite(path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const original = directOffer(60);
+  const proposal = refreshTerms(original, id(61));
+  const activate = input => storage.transaction(tx => activateFriendsConsentRefreshFromTransaction(tx, input));
+  const stage = input => storage.transaction(tx => stageFriendsConsentRefreshFromTransaction(tx, input));
+  const anchors = now => storage.transaction(tx => listFriendsConsentRefreshAnchorsFromTransaction(tx, { localProfileId, nowMs: now }));
+  const anchor = (digest, now) => storage.transaction(tx =>
+    readFriendsConsentRefreshAnchorFromTransaction(tx, { localProfileId, digest, nowMs: now }));
+  const readProposal = ({ anchorDigest, digest }, now) => storage.transaction(tx =>
+    readFriendsConsentRefreshProposalFromTransaction(tx, { localProfileId, anchorDigest, digest, nowMs: now }));
+  const origin = (digest, now) => storage.transaction(tx =>
+    readFriendsConsentReceiptOriginFromTransaction(tx, { localProfileId, digest, nowMs: now }));
+
+  assert.equal(await track(storage, original), true);
+  assert.deepEqual(await anchors(nowMs + 3), []);
+  assert.equal(await stage(proposal), false, 'unconfirmed entries cannot authorize refresh');
+  assert.equal(await observe(storage, original, { expiresAtMs: nowMs + 100 }), true);
+  assert.equal(await retire(storage, original), true);
+  assert.equal(await directRoute(storage, original, nowMs + 3), null);
+  assert.deepEqual((await anchors(nowMs + 3)).map(entry => entry.digest), [original.digest]);
+  assert.equal(await stage({ ...proposal, authority: original.direct.authority }), false);
+  assert.equal(await stage({ ...proposal, authority: { ...proposal.authority, grantRevision: 7 } }), false);
+  assert.equal(await stage({ ...proposal, authority: { ...proposal.authority, grantId: 'different-grant' } }), false);
+  assert.equal(await stage({ ...proposal, routeExpiresAtMs: original.routeExpiresAtMs + 1 }), false);
+  assert.equal(await stage(proposal), true);
+  assert.equal(await stage(proposal), true);
+  assert.equal(await directRoute(storage, proposal, nowMs + 3), null);
+  assert.equal(await origin(proposal.digest, nowMs + 3), null);
+  assert.equal(await observe(storage, { ...proposal, direct: original.direct }, { observedAtMs: nowMs + 4 }), false);
+  assert.deepEqual((await anchors(nowMs + 3)).map(entry => entry.digest), [original.digest]);
+
+  await storage.close();
+  storage = openSQLite(path);
+  const staged = await readProposal(proposal, nowMs + 30);
+  assert.equal(staged.active, undefined);
+  assert.equal(staged.refreshOf, original.digest);
+  assert.equal(staged.receiptOriginDigest, original.digest);
+  assert.equal(staged.challengeExpiresAtMs, proposal.challengeExpiresAtMs);
+  assert.deepEqual(staged.direct, { ...original.direct, authority: proposal.authority });
+  const activation = refreshActivation(proposal);
+  assert.equal(await activate({ ...activation, receiveRevision: 15 }), false);
+  assert.equal(await activate({ ...activation, expiresAtMs: proposal.routeExpiresAtMs + 1 }), false);
+  await assert.rejects(storage.transaction(async tx => {
+    assert.equal(await activateFriendsConsentRefreshFromTransaction(tx, activation), true);
+    throw new Error('fixture activation rolled back');
+  }), /activation rolled back/);
+  assert.deepEqual(await readProposal(proposal, nowMs + 30), staged);
+  assert.equal((await anchor(original.digest, nowMs + 30)).digest, original.digest);
+
+  assert.equal(await activate(activation), true);
+  assert.equal(await activate(activation), true);
+  assert.equal(await anchor(original.digest, nowMs + 30), null);
+  assert.equal(await readProposal(proposal, nowMs + 30), null);
+  const [current] = await anchors(nowMs + 30);
+  assert.equal(current.digest, proposal.digest);
+  assert.deepEqual(await directRoute(storage, proposal, nowMs + 30), current);
+  const historical = await origin(proposal.digest, nowMs + 200);
+  assert.equal(historical.digest, original.digest);
+  assert.equal(historical.active.expiresAtMs, nowMs + 100, 'old observation and original lease are distinct');
+  assert.equal(historical.routeExpiresAtMs, original.routeExpiresAtMs);
+
+  const next = refreshTerms(current, id(62), { nowMs: nowMs + 40, challengeExpiresAtMs: nowMs + 100,
+    routeExpiresAtMs: nowMs + 700, authority: { ...current.direct.authority, localRosterHead: id(72) } });
+  assert.equal(await stage(next), true);
+  assert.equal(await activate(refreshActivation(next, { nowMs: nowMs + 50, sendRevision: 13, receiveRevision: 15 })), true);
+  const [latest] = await anchors(nowMs + 50);
+  assert.equal(latest.refreshOf, proposal.digest);
+  assert.equal(latest.receiptOriginDigest, original.digest);
+  assert.equal((await origin(next.digest, nowMs + 250)).digest, original.digest);
+  assert.equal(await origin(proposal.digest, nowMs + 250), null);
+  await list(storage, { nowMs: next.routeExpiresAtMs });
+  assert.deepEqual(await anchors(next.routeExpiresAtMs), [], 'pruning a successor cannot restore any superseded ancestor');
+});
+
+test('a rotated challenge leaves an expired proposal revocable and rejects its delayed activation', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const original = directOffer(64);
+  assert.equal(await track(storage, original), true);
+  assert.equal(await observe(storage, original), true);
+  const first = refreshTerms(original, id(65), { nowMs: nowMs + 40 });
+  const replacement = refreshTerms(original, id(66), { nowMs: nowMs + 40, challengeExpiresAtMs: nowMs + 80 });
+  const stage = input => storage.transaction(tx => stageFriendsConsentRefreshFromTransaction(tx, input));
+  const activate = input => storage.transaction(tx => activateFriendsConsentRefreshFromTransaction(tx, input));
+  const readProposal = ({ digest, anchorDigest }, now) => storage.transaction(tx =>
+    readFriendsConsentRefreshProposalFromTransaction(tx, { localProfileId, digest, anchorDigest, nowMs: now }));
+  assert.equal(await stage(first), true, 'a protected worker may recover an offer after its challenge expires');
+  assert.ok(await readProposal(first, nowMs + 40));
+  assert.equal(await stage({ ...replacement, nowMs: nowMs + 5 }), false);
+  assert.equal(await stage(replacement), true);
+  assert.equal(await stage(first), false);
+  assert.equal(await readProposal(first, nowMs + 40), null);
+  assert.ok(await readProposal(replacement, nowMs + 40));
+  assert.equal(await activate(refreshActivation(first, { nowMs: nowMs + 40 })), false);
+  assert.equal(await queue(storage, { nowMs: nowMs + 50 }), 3);
+  assert.equal(await readProposal(replacement, nowMs + 50), null);
+  assert.equal(await activate(refreshActivation(replacement, { nowMs: nowMs + 50 })), false);
+  const revocable = await list(storage, { nowMs: nowMs + 50 });
+  assert.deepEqual(revocable.map(entry => entry.digest), [original.digest, first.digest, replacement.digest]);
+  assert.ok(revocable.every(entry => !Object.hasOwn(entry, 'superseded') && !Object.hasOwn(entry, 'receiptOriginDigest')));
 });

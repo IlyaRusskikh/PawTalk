@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 import { friendsRosterWriterFrame, friendsRosterRecordFrame } from '../../../../shared/friends-device-roster.mjs';
+import { maximumRosterChainProofs } from '../../../../shared/dm-roster-checkpoint.mjs';
 
 const require = createRequire(import.meta.url);
 const { CredentialStore } = require('../electron/credentials.cjs');
@@ -128,7 +129,7 @@ test('records a real signed observation and reopens the exact proof without asse
   assert.equal(Object.isFrozen(reobservation.deviceIds), true);
 });
 
-test('retains only the current signed v2 proof across protected credential reopen and quarantine', async t => {
+test('returns the current signed v2 proof across protected credential reopen and rejects quarantine', async t => {
   const f = await fixture(t);
   const authority = authorizeV2(f.root, deviceEntry(f.first));
   const initial = rosterV2(f.root, f.first, authority);
@@ -145,6 +146,96 @@ test('retains only the current signed v2 proof across protected credential reope
   assert.deepEqual((await new DMRosterReader(f.makeStore()).readStoredProof(scope)).record, next.record);
   assert.equal((await reopened.observe({ ...scope, proof: fork, headProof: next })).decision, 'conflict');
   assert.equal(await new DMRosterReader(f.makeStore()).readStoredProof(scope), null);
+});
+
+test('proves the same device on a signed catch-up through writer transfer after protected store reopen', async t => {
+  const f = await fixture(t);
+  const original = deviceEntry(f.first);
+  const successor = deviceEntry(f.next);
+  const both = [original, successor].sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const authority = authorizeV2(f.root, original);
+  const initial = rosterV2(f.root, f.first, authority, null, [original], 150);
+  const second = rosterV2(f.root, f.first, authority, initial, both, 200);
+  const transferred = rosterV2(f.root, f.next, authorizeV2(f.root, successor, second), second, both);
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+  const writer = new DMRosterReader(f.makeSiblingStore());
+  assert.equal((await writer.observeChain({ ...f.scope, proof: transferred, chain: [initial, second], nowMs: 500 })).decision, 'accepted');
+
+  const reader = new DMRosterReader(f.makeStore());
+  const query = { ...f.scope, deviceId: original.deviceId,
+    previousHead: initial.digest, currentHead: transferred.digest, nowMs: 500 };
+  const expected = { ...original, rosterHead: transferred.digest, expiresAtMs: 1000, revision: 3 };
+  assert.deepEqual(await reader.readRetainedDevice(query), expected);
+  assert.deepEqual(await reader.readRetainedDevice({ ...query, previousHead: transferred.digest }), expected);
+  assert.equal(await reader.readRetainedDevice({ ...query, deviceId: successor.deviceId }), null);
+  assert.equal(await reader.readRetainedDevice({ ...query, currentHead: second.digest }), null);
+  assert.equal(await reader.readRetainedDevice({ ...query, previousHead: 'b'.repeat(64) }), null);
+  assert.equal(await reader.readRetainedDevice({ ...query, nowMs: expected.expiresAtMs }), null);
+  assert.equal(await reader.readRetainedDevice({ ...query, localProfileId: 'b'.repeat(64) }), null);
+  assert.equal(await reader.readRetainedDevice({ ...query, pinnedRoot: keys().publicKey }), null);
+});
+
+test('denies retention when the same key disappeared in an intervening roster or the history signature fails', async t => {
+  const f = await fixture(t);
+  const signer = deviceEntry(f.first);
+  const peer = deviceEntry(f.next);
+  const both = [signer, peer].sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const authority = authorizeV2(f.root, signer);
+  const initial = rosterV2(f.root, f.first, authority, null, both);
+  const removed = rosterV2(f.root, f.first, authority, initial, [signer]);
+  const readded = rosterV2(f.root, f.first, authority, removed, both);
+  assert.equal((await f.observe(initial)).decision, 'accepted');
+  assert.equal((await f.observe(removed, initial)).decision, 'accepted');
+  assert.equal((await f.observe(readded, removed)).decision, 'accepted');
+  const reader = new DMRosterReader(f.makeStore());
+  const query = { ...f.scope, deviceId: peer.deviceId,
+    previousHead: initial.digest, currentHead: readded.digest, nowMs: 100 };
+  assert.equal(await reader.readRetainedDevice(query), null);
+  assert.ok(await reader.readRetainedDevice({ ...query, previousHead: readded.digest }));
+
+  const tampered = new DMRosterReader({
+    useCurrentProof: (scope, action) => f.store.useCurrentProof(scope, (state, proof, history) => {
+      const changed = { ...history[1], record: { ...history[1].record, signature: Buffer.alloc(64).toString('base64url') } };
+      return action(state, proof, [history[0], changed]);
+    }),
+  });
+  assert.equal(await tampered.readRetainedDevice({ ...query, deviceId: signer.deviceId }), null);
+  assert.ok(await reader.readRetainedDevice({ ...query, deviceId: signer.deviceId }));
+  const fork = rosterV2(f.root, f.first, authority, removed, [signer]);
+  assert.equal((await f.observe(fork, readded)).decision, 'conflict');
+  assert.equal(await reader.readRetainedDevice({ ...query, previousHead: readded.digest }), null);
+});
+
+test('retention uses the signed predecessor stored before advance and keeps only the latest bounded history', async t => {
+  const f = await fixture(t);
+  const signer = deviceEntry(f.first);
+  const authority = authorizeV2(f.root, signer);
+  const signed = [rosterV2(f.root, f.first, authority)];
+  for (let index = 0; index <= maximumRosterChainProofs + 1; index++) {
+    signed.push(rosterV2(f.root, f.first, authority, signed.at(-1)));
+  }
+  const initial = signed[0];
+  const reader = new DMRosterReader(f.makeSiblingStore());
+  await f.store.observeVerified({ ...f.scope, checkpoint: {
+    root: f.scope.pinnedRoot, revision: 1, digest: initial.digest, predecessor: null,
+  } });
+  const terminal = signed[maximumRosterChainProofs];
+  const chain = signed.slice(0, maximumRosterChainProofs);
+  assert.equal((await reader.observeChain({ ...f.scope, proof: terminal, chain, nowMs: 100 })).decision, 'accepted');
+  const query = { ...f.scope, deviceId: signer.deviceId,
+    previousHead: initial.digest, currentHead: terminal.digest, nowMs: 100 };
+  assert.equal(await reader.readRetainedDevice(query), null);
+  assert.ok(await reader.readRetainedDevice({ ...query, previousHead: signed[1].digest }));
+  for (let index = maximumRosterChainProofs; index < signed.length - 1; index++) {
+    assert.equal((await f.observe(signed[index + 1], signed[index])).decision, 'accepted');
+  }
+  const reopened = new DMRosterReader(f.makeStore());
+  const latest = { ...query, currentHead: signed.at(-1).digest };
+  assert.equal(await reopened.readRetainedDevice({ ...latest, previousHead: signed[1].digest }), null);
+  assert.ok(await reopened.readRetainedDevice({ ...latest, previousHead: signed[2].digest }));
+  await f.makeStore().useCurrentProof(f.scope, (_state, _proof, history) => {
+    assert.equal(history.length, maximumRosterChainProofs);
+  });
 });
 
 test('rejects unsigned or tampered proofs and any wrong root without anchoring them', async t => {

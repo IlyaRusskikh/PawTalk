@@ -177,3 +177,119 @@ test('native target resolution retains exact sibling consent and rejects stale r
   lease.abort();
   assert.equal((await inspect()).status, 'unavailable');
 });
+
+test('native route refresh resumes a saved half after restart and installs only the positive successor', async t => {
+  const localProfileId = id('a');
+  const localDeviceId = id('b');
+  const peerProfileId = id('c');
+  const peerDeviceId = id('d');
+  const original = id('1');
+  const successor = id('f');
+  const now = 10_000;
+  const route = { relayId: id('6'), generationId: id('7'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('8') };
+  const job = { peerProfileId, localDeviceId, peerDeviceId, requestId: id('2'), requestDigest: id('3'),
+    acceptanceDigest: id('4'), returnBinding: id('5'), pairRevision: 1, friendSinceMs: 8_000, expiresAtMs: now - 1,
+    direction: 'outgoing', route, selectionRevision: 1 };
+  const binding = acceptedConsentBinding(localProfileId, job);
+  const oldAuthority = { grantId: 'test-grant', grantRevision: 1, localRosterHead: id('1'), peerRosterHead: id('9') };
+  const authority = { ...oldAuthority, peerRosterHead: id('0') };
+  const memory = new Map();
+  const storage = { transaction: async (work, beforeCommit) => {
+    const tx = {
+      readInboxActivityHead() {},
+      getState(namespace, key) { const data = memory.get(namespace + key); return data ? Buffer.from(data) : null; },
+      putState(namespace, key, data) { memory.set(namespace + key, Buffer.from(data)); },
+    };
+    const result = await work(tx);
+    await beforeCommit?.();
+    return result;
+  } };
+  await storage.transaction(async tx => {
+    assert.equal(await trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest: original,
+      routeExpiresAtMs: 20_000, nowMs: now - 2, direct: { context: { localProfileId, ...job }, binding,
+        authority: oldAuthority, pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32)]).toString('base64url') } }), true);
+    assert.equal(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: original, binding,
+      sendRevision: 1, receiveRevision: 2, expiresAtMs: 20_000, observedAtMs: now - 1 }), true);
+  });
+  for (const suffix of ['2', '3', '4', '5']) {
+    const other = { ...job, peerDeviceId: id(suffix), requestId: id(suffix) };
+    const otherBinding = acceptedConsentBinding(localProfileId, other);
+    const digest = id(suffix);
+    await storage.transaction(async tx => {
+      assert.equal(await trackFriendsConsentFromTransaction(tx, { localProfileId, job: other, digest,
+        routeExpiresAtMs: 20_000, nowMs: now - 2, direct: { context: { localProfileId, ...other }, binding: otherBinding,
+          authority: oldAuthority, pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32)]).toString('base64url') } }), true);
+      assert.equal(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding: otherBinding,
+        sendRevision: 1, receiveRevision: 2, expiresAtMs: 20_000, observedAtMs: now - 1 }), true);
+    });
+  }
+  let bilateral = false;
+  let friendship = false;
+  let refreshRevision = 0;
+  let confirms = 0;
+  let issues = 0;
+  const mailbox = {
+    supportsDirectConsentRefresh: true,
+    async issueDirectConsentRefresh(input, { withSend }) {
+      assert.deepEqual(input, { digest: original });
+      await withSend(() => { issues++; });
+      return { digest: successor, peerProfileId, peerDeviceId, challengeExpiresAtMs: 13_000, routeExpiresAtMs: 19_000 };
+    },
+    async confirmDirectConsentRefresh(input, { withSend }) {
+      assert.deepEqual(input, { digest: successor, anchorDigest: original });
+      await withSend(() => { confirms++; });
+      return { committed: false };
+    },
+    async lookupDirectConsent(input, { withSend }) {
+      assert.deepEqual(input, { digest: successor });
+      let handedOff = false;
+      await withSend(() => { handedOff = true; });
+      assert.equal(handedOff, true);
+      return bilateral ? { active: true, sendRevision: 2, receiveRevision: 3, expiresAtMs: 19_000 } : { active: false };
+    },
+  };
+  const consent = {
+    authorize: async () => null,
+    refreshRevision: () => refreshRevision,
+    async authorizeRefresh(input) {
+      if (input.context.peerDeviceId !== peerDeviceId) return null;
+      assert.deepEqual(input.previousAuthority, oldAuthority);
+      assert.equal(input.context.expiresAtMs, 20_000);
+      return { mailbox, authority, binding, requireCurrent: () => true, withCurrent: work => work(), verifyPair: () => friendship };
+    },
+  };
+  const open = () => createNativeFriendsDirectMessaging({
+    api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } },
+    devices: { get() {} }, consent, textTTL: 10_000, clock: () => now,
+  });
+  const lease = new AbortController();
+  const resumedLease = new AbortController();
+  t.after(() => { lease.abort(); resumedLease.abort(); });
+  const run = (client, signal) => client.acceptedConsent.refreshActiveRoutes({
+    storage, profileId: localProfileId, leaseSignal: signal, signal, requireCurrent: () => !signal.aborted,
+  });
+  const first = open();
+  assert.deepEqual((await run(first, lease.signal)).activeSnapshots, []);
+  assert.equal(issues, 0);
+  friendship = true;
+  refreshRevision++;
+  const half = await run(first, lease.signal);
+  assert.deepEqual(half.activeSnapshots, []);
+  assert.equal(half.retry, true);
+  assert.equal(issues, 1);
+  assert.equal(confirms, 1);
+  assert.equal(await storage.transaction(tx => revocations.readFriendsDirectRouteFromTransaction(tx, {
+    localProfileId, digest: successor, nowMs: now,
+  })), null);
+  lease.abort();
+
+  bilateral = true;
+  const resumed = await run(open(), resumedLease.signal);
+  assert.deepEqual(resumed.activeSnapshots.map(({ digest, sendRevision, receiveRevision }) =>
+    ({ digest, sendRevision, receiveRevision })), [{ digest: successor, sendRevision: 2, receiveRevision: 3 }]);
+  assert.equal(issues, 2);
+  assert.equal(confirms, 1);
+  assert.equal(await storage.transaction(tx => revocations.readFriendsDirectRouteFromTransaction(tx, {
+    localProfileId, digest: original, nowMs: now,
+  })), null);
+});

@@ -75,6 +75,39 @@ test('stores and reopens a head in the exact local profile and pinned root scope
   assert.equal((await reopened.load(otherLocal)).head.digest, 'other-local-profile');
 });
 
+test('wakes same-profile watchers after durable changes and isolates subscriber errors', async t => {
+  const f = await fixture(t);
+  const secondStore = new DMRosterCheckpointStore(f.credentials);
+  const ready = Promise.withResolvers();
+  const observed = [];
+  const stopFailures = f.store.subscribeChanges(scope.localProfileId, () => { throw Error('watcher failure'); });
+  const stop = secondStore.subscribeChanges(scope.localProfileId, async () => {
+    observed.push((await secondStore.load(scope)).head.digest);
+    ready.resolve();
+  });
+  let otherWakes = 0;
+  const stopOther = secondStore.subscribeChanges(otherLocal.localProfileId, () => { otherWakes++; });
+  t.after(() => { stop(); stopFailures(); stopOther(); });
+
+  f.encryptWith(async () => { throw Error('protected write failure'); });
+  await assert.rejects(observe(f.store, head(1, 'first')), /protected write failure/);
+  await new Promise(setImmediate);
+  assert.deepEqual(observed, []);
+  f.encryptWith(async () => {});
+  assert.equal((await secondStore.load(scope)).head.digest, 'first');
+  await ready.promise;
+  assert.deepEqual(observed, ['first']);
+  assert.equal(otherWakes, 0);
+
+  await observe(f.store, head(1, 'first'));
+  assert.equal((await observe(f.store, head(1, 'other-profile'), otherLocal)).decision, 'accepted');
+  stop();
+  await observe(f.store, head(2, 'second', 'first'));
+  await new Promise(setImmediate);
+  assert.deepEqual(observed, ['first']);
+  assert.equal(otherWakes, 1);
+});
+
 test('serializes compare and write and does not read ahead of a blocked save', async t => {
   const f = await fixture(t);
   const secondStore = new DMRosterCheckpointStore(f.credentials);

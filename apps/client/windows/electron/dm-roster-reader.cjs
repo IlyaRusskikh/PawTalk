@@ -203,6 +203,30 @@ class DMRosterReader {
     });
   }
 
+  async readRetainedDevice({ localProfileId, pinnedRoot, deviceId, previousHead, currentHead, nowMs }) {
+    if (!isHex(localProfileId, 64) || !isKey(pinnedRoot) || !isHex(deviceId, 64) ||
+        !isHex(previousHead, 64) || !isHex(currentHead, 64) || !positiveTime(nowMs)) return null;
+    return this.#checkpoints.useCurrentProof({ localProfileId, pinnedRoot }, (state, saved, history) => {
+      if (!state || state.quarantined || state.head.root !== pinnedRoot || state.head.digest !== currentHead) return null;
+      let next = verifiedV2Proof(pinnedRoot, saved);
+      if (!namesHead(next, state.head.revision, currentHead) || next.expiresAtMs <= nowMs) return null;
+      const device = next.deviceEntries.find(entry => entry.deviceId === deviceId);
+      if (!device) return null;
+      const result = Object.freeze({ ...device, rosterHead: currentHead, expiresAtMs: next.expiresAtMs,
+        revision: next.checkpoint.revision });
+      if (previousHead === currentHead) return result;
+      for (let index = history.length - 1; index >= 0; index--) {
+        const older = verifiedV2Proof(pinnedRoot, history[index]);
+        if (!namesHead(older, next.checkpoint.revision - 1, next.checkpoint.predecessor) ||
+            verifyAuthority(older, next) || !older.deviceEntries.some(entry =>
+              entry.deviceId === deviceId && entry.deviceKey === device.deviceKey)) return null;
+        if (older.checkpoint.digest === previousHead) return result;
+        next = older;
+      }
+      return null;
+    });
+  }
+
   async readCurrentDevice(input) {
     const lookup = this.#lookupDevice(input);
     if (!lookup) return null;
@@ -283,7 +307,8 @@ class DMRosterReader {
     }
     if (checkpoint.revision - head.revision !== chain.length) return { decision: 'missing-ancestry' };
 
-    const path = Array.from(chain, item => verifiedV2Proof(pinnedRoot, item));
+    const signedPath = Array.from(chain, item => snapshotV2Proof(pinnedRoot, item));
+    const path = signedPath.map(item => verifiedV2Proof(pinnedRoot, item));
     if (path.some(record => record === null)) return { decision: 'invalid-proof' };
     if (!namesHead(path[0], head.revision, head.digest)) return { decision: 'missing-authority-proof' };
     path.push(candidate);
@@ -305,6 +330,10 @@ class DMRosterReader {
     if (!conflict && candidate.expiresAtMs <= nowMs) return { decision: 'expired' };
     const result = await this.#checkpoints.observeVerifiedChain({
       ...scope, expectedPrevious: previous, checkpoints, verifiedProof,
+      // The first item proves the accepted floor. Its durable proof comes
+      // only from the checkpoint store. Retain the validated intervening
+      // items when every step was accepted.
+      verifiedIntermediates: conflict ? [] : signedPath.slice(1),
     });
     return observation(candidate, previous, result);
   }
