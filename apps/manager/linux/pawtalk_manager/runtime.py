@@ -4,6 +4,7 @@ import json
 import os
 import re
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -286,6 +287,25 @@ class RelayRuntimeProcess:
         poller.register(self.fileno(), select.POLLIN)
         if poller.poll(0):
             raise ValueError('Relay Server process exited')
+
+    def stop_checkpoint_writer(self, deadline):
+        """Stop and observe the exact pinned Server without resolving a PID again."""
+        descriptor = self.fileno()
+        if time.monotonic() >= deadline:
+            raise ValueError('Relay Server stop deadline expired')
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # The exact pidfd must still independently confirm exit.
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN)
+        while (remaining := deadline - time.monotonic()) > 0:
+            ready = dict(poller.poll(min(1000, max(1, int(remaining * 1000)))))
+            if ready.get(descriptor, 0) & select.POLLNVAL or self.fileno() != descriptor:
+                raise ValueError('Relay Server process reference changed during stop')
+            if ready.get(descriptor, 0) & select.POLLIN and time.monotonic() < deadline:
+                return
+        raise ValueError('Unable to confirm Relay Server stopped before deadline')
 
     def _bind_checkpoint_staging(self, descriptor, require_pinned):
         if self._checkpoint_staging is not None:

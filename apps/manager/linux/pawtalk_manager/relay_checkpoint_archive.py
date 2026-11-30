@@ -1,7 +1,7 @@
 """Export one verified Relay checkpoint from private Manager storage."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from io import BufferedReader, BytesIO, RawIOBase
 import json
@@ -37,6 +37,12 @@ class RelayCheckpointExportResumeUnknown(RuntimeError):
 
     def __init__(self, archive_path):
         super().__init__('Relay checkpoint archive saved with no confirmed write resumption')
+        self.archive_path = archive_path
+
+
+class RelayCheckpointExportRetirementUnknown(RuntimeError):
+    def __init__(self, archive_path):
+        super().__init__('Relay checkpoint archive saved with no confirmed writer retirement')
         self.archive_path = archive_path
 
 
@@ -230,19 +236,21 @@ def export_relay_checkpoint(controller, checkpoint, require_current, *, deadline
 
 def export_relay_process_checkpoint(controller, listener, process, *, binding, head, state_binding, secret,
                                     attachment_limit, byte_limit, broker_limit, deadline, require_paused,
-                                    staging_fd=None):
+                                    staging_fd=None, retire_writer=False):
     """Run the archive operation for an explicitly started checkpoint job."""
     archive = None
     try:
         with with_relay_process_checkpoint(
                 controller, listener, process, binding=binding, head=head, state_binding=state_binding, secret=secret,
                 attachment_limit=attachment_limit, total_limit=byte_limit, broker_limit=broker_limit,
-                deadline=deadline, require_paused=require_paused, staging_fd=staging_fd) as (checkpoint, require_current):
+                deadline=deadline, require_paused=require_paused, staging_fd=staging_fd,
+                retire_writer=retire_writer) as (checkpoint, require_current):
             archive = export_relay_checkpoint(controller, checkpoint, require_current, deadline=deadline,
                                               attachment_limit=attachment_limit, byte_limit=byte_limit)
     except Exception as error:
         if archive is not None:
-            raise RelayCheckpointExportResumeUnknown(archive) from error
+            failure = RelayCheckpointExportRetirementUnknown if retire_writer else RelayCheckpointExportResumeUnknown
+            raise failure(archive) from error
         raise
     return archive
 
@@ -395,7 +403,8 @@ def verify_relay_checkpoint_archive(controller, path, *, deadline, attachment_li
 
 
 @contextmanager
-def _with_current_relay_checkpoint_archive(controller, path, *, deadline, attachment_limit, byte_limit):
+def _with_current_relay_checkpoint_archive(controller, path, *, deadline, attachment_limit, byte_limit,
+                                          require_retired=False):
     """Hold a match to the local final record for private restore preparation.
 
     Call without either Manager lock held. Only use the staged streams within
@@ -408,7 +417,10 @@ def _with_current_relay_checkpoint_archive(controller, path, *, deadline, attach
                    timeout=_remaining_relay_host_window(deadline, 'checkpoint restore')),
               lock(controller.relay_recovery.lock_file,
                    timeout=_remaining_relay_host_window(deadline, 'checkpoint restore'))):
-            if _read_durable_checkpoint_record(controller, deadline) != archive.checkpoint:
+            expected = archive.checkpoint
+            if require_retired:
+                expected = replace(expected, phase='retired', revision=expected.revision + 1)
+            if _read_durable_checkpoint_record(controller, deadline) != expected:
                 raise ValueError('Relay archive does not match the exact durable final checkpoint')
             _check_host_checkpoint_scope_locked(controller, archive.checkpoint.request)
             _remaining_relay_host_window(deadline, 'checkpoint restore')

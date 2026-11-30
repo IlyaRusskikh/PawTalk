@@ -66,7 +66,7 @@ def relay_compose_checkpoint_listener(run_directory):
 
 
 @contextmanager
-def accept_relay_checkpoint_peer(listener, process, deadline):
+def accept_relay_checkpoint_peer(listener, process, deadline, *, retired=None):
     """Accept the existing Server; the caller also checks it during the pause."""
     if (sys.platform != 'linux' or listener.family != socket.AF_UNIX
             or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
@@ -98,7 +98,8 @@ def accept_relay_checkpoint_peer(listener, process, deadline):
             process.require_live()
             _remaining_relay_host_window(deadline, 'checkpoint peer')
             yield channel
-            process.require_live()
+            if retired is None or not retired():
+                process.require_live()
             _remaining_relay_host_window(deadline, 'checkpoint peer')
             return
 
@@ -128,11 +129,13 @@ def relay_process_checkpoint_capture(listener, process, request, *, secret, max_
 @contextmanager
 def with_relay_process_checkpoint(controller, listener, process, *, binding, head, state_binding, secret,
                                   attachment_limit, total_limit, broker_limit, deadline, require_paused,
-                                  open_component=None, require_durable_components=None, staging_fd=None):
+                                  open_component=None, require_durable_components=None, staging_fd=None,
+                                  retire_writer=False):
     """Publish, use and release one exact checkpoint on a pinned Linux stream.
 
     The caller supplies its already-held pause and keeps the host authority
-    responder available independently. Normal scope exit requests resumption.
+    responder available independently. Normal scope exit requests resumption
+    or, in explicit retirement mode, stops the same writer while still fenced.
     An exceptional exit closes the stream while the writer is still paused.
     """
     from .relay_final_checkpoint import _RelayFinalCheckpointPublisher
@@ -176,8 +179,11 @@ def with_relay_process_checkpoint(controller, listener, process, *, binding, hea
                                    attachment_limit=attachment_limit, total_limit=total_limit, broker_limit=broker_limit,
                                    deadline=deadline)
         yield record, lambda: capture.require_current(record.request)
-        publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
-                         deadline=deadline)
+        if retire_writer:
+            publisher.record_retirement(record, capture.stop_writer, deadline)
+        else:
+            publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
+                             deadline=deadline)
 
 
 class _RelayProcessCheckpointCapture:
@@ -202,6 +208,7 @@ class _RelayProcessCheckpointCapture:
         self._active = True
         self._started = False
         self._received = False
+        self._retired = False
 
     def require_current(self, request):
         if not self._active or request is None or (request is not self._request and request is not self._resume_request):
@@ -246,7 +253,7 @@ class _RelayProcessCheckpointCapture:
         try:
             options = dict(secret=self.secret, max_attachments=self._max_attachments,
                            max_broker_bytes=self._max_broker_bytes, deadline=deadline, require_paused=require)
-            channel_scope = accept_relay_checkpoint_peer(self._listener, self._process, deadline)
+            channel_scope = accept_relay_checkpoint_peer(self._listener, self._process, deadline, retired=lambda: self._retired)
             if self._retained is None:
                 with channel_scope as channel:
                     receipt = capture_relay_checkpoint_receipt(channel, request.wire(), **options)
@@ -297,6 +304,16 @@ class _RelayProcessCheckpointCapture:
             raise ValueError('Relay checkpoint capture has no staged receipt')
         _check_owner(lambda: self.require_current(self._request), deadline)
         return self._open(path, min(deadline, self._deadline))
+
+    def stop_writer(self, request, deadline):
+        if self._retained_receipt is None or self._resume_request is not None:
+            raise ValueError('Relay checkpoint retirement is outside its capture scope')
+        self.require_current(request)
+        try:
+            self._process.stop_checkpoint_writer(min(deadline, self._deadline, self._retained_receipt._deadline))
+            self._retired = True
+        finally:
+            self._active = False
 
     def require_durable_components(self, request, files, deadline):
         if not self._received:

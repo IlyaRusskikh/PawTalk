@@ -14,7 +14,7 @@ from time import monotonic
 from .config import lock
 from .controller import _relay_host_binding_scope, _relay_observation_integer, _remaining_relay_host_window
 from .relay_checkpoint import (
-    _check_host_locked, _check_owner, _exact, _hex, _receipt_context,
+    _check_host_checkpoint_scope_locked, _check_host_locked, _check_owner, _exact, _hex, _receipt_context,
     verify_staged_relay_checkpoint,
 )
 from .release import loads
@@ -66,7 +66,7 @@ def _read_record(database):
 
 def _parse_checkpoint_record(state):
     _exact(state, {'revision', 'phase', 'request', 'receiptMAC', 'manifestSHA256'})
-    if (not _relay_observation_integer(state['revision']) or state['phase'] not in ('final', 'writable', 'invalid')
+    if (not _relay_observation_integer(state['revision']) or state['phase'] not in ('final', 'retired', 'writable', 'invalid')
             or not _hex(state['receiptMAC'], 64) or not _hex(state['manifestSHA256'], 64)):
         raise ValueError('Invalid durable Relay checkpoint state')
     return _CheckpointRecord(state['revision'], state['phase'], _request_record(state['request']),
@@ -281,3 +281,20 @@ class _RelayFinalCheckpointPublisher:
                 if paused.resume_writes(request, deadline) is not None:
                     raise ValueError('Unable to resume the exact Relay writer')
                 return following
+
+    def record_retirement(self, record, stop_writer, deadline):
+        """Only the pinned capture can stop the writer with its fence still held."""
+        with self._serialized(deadline):
+            if record.phase != 'final' or _read_durable_checkpoint_record(self._controller, deadline) != record:
+                raise ValueError('Relay checkpoint retirement does not match the exact final record')
+            # A graceful Server shutdown may need the authority responder.
+            # Keep resumption serialized, without holding operation.lock here.
+            if stop_writer(record.request, deadline) is not None:
+                raise ValueError('Relay checkpoint writer retirement was not confirmed')
+            with lock(self._controller.relay_recovery.lock_file,
+                      timeout=_remaining_relay_host_window(deadline, 'checkpoint retirement')):
+                _check_host_checkpoint_scope_locked(self._controller, record.request)
+                with _checkpoint_transaction(self._path, deadline) as (database, _):
+                    retired = replace(record, revision=record.revision + 1, phase='retired')
+                    _write_record(database, record, retired)
+                return retired

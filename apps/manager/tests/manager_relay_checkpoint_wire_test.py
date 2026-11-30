@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import signal
 from pathlib import Path
 import select
 import socket
@@ -25,7 +26,8 @@ from manager_relay_checkpoint_storage_test import stage_checkpoint
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_archive import (
-    RelayCheckpointExportResumeUnknown, _with_current_relay_checkpoint_archive, export_relay_process_checkpoint,
+    RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, _with_current_relay_checkpoint_archive,
+    export_relay_process_checkpoint,
     verify_relay_checkpoint_archive,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
@@ -416,6 +418,44 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), _with_current_relay_checkpoint_archive(
                     self.scope.manager, path, deadline=deadline, attachment_limit=2, byte_limit=2**24):
                 self.fail('Archive remained current after Server resumed writing')
+
+    def test_terminal_export_stops_exact_writer_and_binds_the_retired_record(self):
+        path, deadline = self.terminal_export()
+        with _with_current_relay_checkpoint_archive(self.scope.manager, path, deadline=deadline,
+                                                    attachment_limit=2, byte_limit=2**24, require_retired=True) as archive:
+            self.assertEqual(archive.checkpoint.phase, 'final')
+            with archive.open_component(self.scope.broker) as stream:
+                self.assertEqual(stream.read(), self.scope.files[self.scope.broker])
+        with _checkpoint_transaction(self.scope.manager.directory / _STATE_FILE, deadline) as (database, _):
+            record = _read_record(database)
+            self.assertEqual((record.phase, record.revision), ('retired', 2))
+
+    def terminal_export(self, *, fail_stop=False):
+        expected = self.request.wire()
+        with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained') as (listener, process, child), patch(
+                'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID']):
+            deadline = time.monotonic()+5
+            options = dict(binding=expected['Binding'], head=expected['Head'], state_binding=expected['StateBinding'],
+                           secret=self.scope.secret, attachment_limit=2, byte_limit=2**24, broker_limit=1024,
+                           deadline=deadline, staging_fd=staging_fd, retire_writer=True,
+                           require_paused=lambda request: self.assertEqual(request.wire(), expected))
+            if fail_stop:
+                with (patch.object(process, 'stop_checkpoint_writer', side_effect=OSError('fixture failed to stop writer')),
+                      self.assertRaises(RelayCheckpointExportRetirementUnknown) as raised):
+                    export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
+                self.assertEqual(child.stdout.read(2), b'RE')  # Closed channel, never an authenticated release.
+                return raised.exception.archive_path, deadline
+            path = export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
+            self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
+            self.assertEqual(child.stdout.read(), b'R')
+            return path, deadline
+
+    def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
+        path, deadline = self.terminal_export(fail_stop=True)
+        self.assertTrue(path.is_file())
+        with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), _with_current_relay_checkpoint_archive(
+                self.scope.manager, path, deadline=deadline, attachment_limit=2, byte_limit=2**24, require_retired=True):
+            self.fail('Unconfirmed stop admitted the archive as retired')
 
     def test_pinned_process_reports_archive_path_if_resume_ack_is_lost(self):
         expected = self.request.wire()

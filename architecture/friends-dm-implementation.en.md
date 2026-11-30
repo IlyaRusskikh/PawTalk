@@ -442,6 +442,8 @@ The private restore preparation scope compares the archive to the exact durable 
 
 The managed Linux Relay launcher invalidates an existing final checkpoint under the same locks before it starts a new writer, including launches with archive capture disabled. A failed launch leaves the previous archive ineligible. A newly authenticated runtime can publish another checkpoint at a higher revision. Restore still requires a verified retired writer and an installed import path.
 
+The private terminal export keeps the authenticated checkpoint channel fenced, sends SIGTERM through the exact Linux process descriptor and waits for that descriptor to confirm exit. Manager then rechecks Host Anchor and commits a separate retired revision for those archive bytes. There is no release frame in this mode. An archive with an unconfirmed stop can still be inspected, and only the exact retired revision passes the retirement check. The ordinary private export continues to resume the writer. Docker may restart the container after the pinned process exits. Before import, Manager must separately establish ownership and isolation of the target volume and confirm broker retirement. The installed operator command, verified import and production broker remain pending.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
