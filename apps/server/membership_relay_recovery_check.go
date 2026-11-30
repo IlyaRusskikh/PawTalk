@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,11 +26,44 @@ func verifyRecoveredRelayRoom(ctx context.Context, dataDir, checkpoint string, s
 ) error {
 	restored := filepath.Join(dataDir, membershipDatabaseFile)
 	return verifyRecoveredRelayPayload(ctx, dataDir, scope, manifest, func(entries []relayAttachmentCheckpointEntry) error {
-		if err := verifyRecoveredRelayMembership(ctx, restored, checkpoint, scope, head, checkpointDigest); err != nil {
-			return err
-		}
-		return compareRecoveredAttachmentLedger(ctx, restored, scope, entries)
+		return verifyRecoveredRelayRoomMembership(ctx, restored, checkpoint, scope, head, checkpointDigest, entries)
 	})
+}
+
+// The inventory comes from a previously verified Relay archive. Require the
+// same exact ordering and encoding on all recovery platforms.
+func readRecoveredRelayAttachmentManifest(input io.Reader) ([]relayAttachmentCheckpointEntry, error) {
+	const limit = relayCheckpointWireFrameLimit
+	if input == nil {
+		return nil, errRelayAttachmentCheckpointInvalid
+	}
+	raw, err := io.ReadAll(io.LimitReader(input, limit+1))
+	var entries []relayAttachmentCheckpointEntry
+	if err != nil || len(raw) > limit || json.Unmarshal(raw, &entries) != nil || entries == nil {
+		return nil, errRelayAttachmentCheckpointInvalid
+	}
+	canonical, err := json.Marshal(entries)
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return nil, errRelayAttachmentCheckpointInvalid
+	}
+	previous := ""
+	for _, entry := range entries {
+		if entry.ID <= previous || !validHexID(entry.ID, 64) || !validHexID(entry.SHA256, 64) ||
+			entry.Size <= 0 || entry.Size > relayHostSafeInteger {
+			return nil, errRelayAttachmentCheckpointInvalid
+		}
+		previous = entry.ID
+	}
+	return entries, nil
+}
+
+func verifyRecoveredRelayRoomMembership(ctx context.Context, restored, checkpoint string, scope relaypolicy.FriendCodeScope,
+	head relayHostAuthorityHead, checkpointDigest string, entries []relayAttachmentCheckpointEntry,
+) error {
+	if err := verifyRecoveredRelayMembership(ctx, restored, checkpoint, scope, head, checkpointDigest); err != nil {
+		return err
+	}
+	return compareRecoveredAttachmentLedger(ctx, restored, scope, entries)
 }
 
 func compareRecoveredAttachmentLedger(ctx context.Context, restored string, scope relaypolicy.FriendCodeScope,

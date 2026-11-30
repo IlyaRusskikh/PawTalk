@@ -470,6 +470,8 @@ A disposable Docker fixture runs the actual Linux Server verifier as UID 65532 w
 
 The Linux candidate check holds one room payload lease through the SQLite comparison, the attachment ledger check and the active generation's file verification. The verified archive manifest must match the published attachment rows as well as the exact file names, lengths and digests. Missing objects, changed bytes and leftover staged uploads block preparation. Membership comparison accepts matching pairs of the qualified Community and protected standalone schema versions. Broker restoration and selection of the candidate volume remain pending.
 
+The Windows verifier uses the same manifest and SQLite checks. It reads the exact generation's files relative to a pinned local NTFS directory handle, with inventory checks before and after hashing. Its caller must keep the writer stopped, keep both SQLite paths pinned and prevent concurrent changes to the candidate throughout the check. Native tests cover the matching candidate, missing and surplus files, changed bytes, hard links and the wrong generation. The installed Windows Manager restore still needs to pass these pins to the verifier and gate activation on its result.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

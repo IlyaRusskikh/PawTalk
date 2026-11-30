@@ -1,0 +1,149 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func openRecoveredWindowsPayloadForTest(t *testing.T, directory string) windows.Handle {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := windows.CloseHandle(handle); err != nil {
+			t.Error(err)
+		}
+	})
+	return handle
+}
+
+func TestRecoveredWindowsRelayRoomVerifiesPinnedNTFSInventory(t *testing.T) {
+	fixture, mailbox, request, staging, _ := testRelayAttachmentCheckpoint(t)
+	ctx := t.Context()
+	body := []byte("synthetic published Relay ciphertext")
+	reserved := reserveTestCheckpointAttachment(t, fixture, mailbox, body)
+	if _, err := mailbox.upload(ctx, fixture.binding, fixture.senderToken, reserved.ID, int64(len(body)),
+		attachmentTestBody(bytes.NewReader(body))); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := mailbox.gate.produceSQLiteCheckpoint(ctx, staging, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived := filepath.Join(staging.Name(), request.OperationID, relaySQLiteCheckpointFile)
+	dataDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := filepath.Join(dataDir, membershipDatabaseFile)
+	if _, err := mailbox.gate.authority.db.ExecContext(ctx, "VACUUM INTO ?", restored); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
+	entry := relayAttachmentCheckpointEntry{ID: hex.EncodeToString(reserved.ID[:]), Size: int64(len(body)), SHA256: hex.EncodeToString(digest[:])}
+	entries, err := json.Marshal([]relayAttachmentCheckpointEntry{entry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makePayload := func(t *testing.T, name string) string {
+		t.Helper()
+		candidate := filepath.Join(t.TempDir(), name)
+		if err := os.Mkdir(candidate, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return candidate
+	}
+	leaf := "relay-payload-" + fixture.scope.RelayID + "-" + fixture.scope.GenerationID
+	verify := func(t *testing.T, handle windows.Handle, scope relaypolicy.FriendCodeScope, manifest []byte) error {
+		t.Helper()
+		return verifyRecoveredWindowsRelayRoom(t.Context(), dataDir, archived, handle, scope, request.Head, checkpoint.SHA256,
+			bytes.NewReader(manifest))
+	}
+	writeCiphertext := func(t *testing.T, directory, name string, contents []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(directory, name), contents, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("exact inventory and reusable pinned handle", func(t *testing.T) {
+		directory := makePayload(t, leaf)
+		writeCiphertext(t, directory, entry.ID, body)
+		handle := openRecoveredWindowsPayloadForTest(t, directory)
+		for pass := 1; pass <= 2; pass++ {
+			if err := verify(t, handle, fixture.scope, entries); err != nil {
+				t.Fatalf("exact pinned attachment pass %d failed: %v", pass, err)
+			}
+		}
+	})
+	t.Run("empty manifest cannot omit a published ledger row", func(t *testing.T) {
+		handle := openRecoveredWindowsPayloadForTest(t, makePayload(t, leaf))
+		if err := verify(t, handle, fixture.scope, []byte("[]")); !errors.Is(err, errRelayAttachmentCheckpointInvalid) {
+			t.Fatalf("empty file set bypassed the published ledger: %v", err)
+		}
+	})
+	t.Run("same-size altered ciphertext", func(t *testing.T) {
+		directory := makePayload(t, leaf)
+		writeCiphertext(t, directory, entry.ID, bytes.Repeat([]byte{'x'}, len(body)))
+		if err := verify(t, openRecoveredWindowsPayloadForTest(t, directory), fixture.scope, entries); err == nil {
+			t.Fatal("same-size ciphertext with the wrong digest verified")
+		}
+	})
+	for _, name := range []string{strings.Repeat("e", 64), "part-" + entry.ID} {
+		t.Run("surplus "+name[:4], func(t *testing.T) {
+			directory := makePayload(t, leaf)
+			writeCiphertext(t, directory, entry.ID, body)
+			writeCiphertext(t, directory, name, body)
+			if err := verify(t, openRecoveredWindowsPayloadForTest(t, directory), fixture.scope, entries); err == nil {
+				t.Fatal("extra entry in the pinned payload verified")
+			}
+		})
+	}
+	t.Run("hardlink with exact bytes", func(t *testing.T) {
+		directory := makePayload(t, leaf)
+		path := filepath.Join(filepath.Dir(directory), "other-link")
+		writeCiphertext(t, filepath.Dir(path), filepath.Base(path), body)
+		if err := os.Link(path, filepath.Join(directory, entry.ID)); err != nil {
+			t.Fatal(err)
+		}
+		if err := verify(t, openRecoveredWindowsPayloadForTest(t, directory), fixture.scope, entries); err == nil {
+			t.Fatal("hard-linked attachment with a matching digest verified")
+		}
+	})
+	t.Run("wrong scope or pinned folder", func(t *testing.T) {
+		directory := makePayload(t, leaf)
+		writeCiphertext(t, directory, entry.ID, body)
+		handle := openRecoveredWindowsPayloadForTest(t, directory)
+		otherScope := fixture.scope
+		otherScope.GenerationID = strings.Repeat("f", 64)
+		if otherScope == fixture.scope {
+			otherScope.GenerationID = strings.Repeat("e", 64)
+		}
+		if err := verify(t, handle, otherScope, entries); err == nil {
+			t.Fatal("exact payload was accepted for the wrong generation")
+		}
+		wrongFolder := makePayload(t, "wrong-payload")
+		writeCiphertext(t, wrongFolder, entry.ID, body)
+		if err := verify(t, openRecoveredWindowsPayloadForTest(t, wrongFolder), fixture.scope, entries); err == nil {
+			t.Fatal("a handle at the wrong generation path verified")
+		}
+	})
+}
