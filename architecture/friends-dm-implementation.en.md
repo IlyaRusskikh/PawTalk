@@ -46,6 +46,8 @@ The isolated libsignal 0.108.7 package ran in Windows Electron 45.2.1. An actual
 
 SQLCipher CE 4.20.0 with OpenSSL 3.5.9 passed its Linux engine run for key rejection, Unicode FTS, database and WAL encryption checks, and process-restart consistency. This is environment-specific evidence. Windows Electron packaging, the protected DB key lifecycle, encrypted-file reconciliation and real ratchet persistence still require verification.
 
+The cached OpenSSL 3.5.9 source tarball was checked against its detached release signature in an offline verifier. The expected release certificate fingerprint is `B146647E45A7B33947AB226B2A2C87D161692D40` and the signature used its certified signing subkey. The verified source archive SHA-256 is `603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a`. The native binary still needs the build and packaging provenance checks. [OpenSSL release certificates](https://openssl-library.org/source/) · [OpenSSL 3.5.9 release](https://github.com/openssl/openssl/releases/tag/openssl-3.5.9)
+
 ### Admission budgets and combined Windows qualification
 
 The grant store enforces explicit active-per-profile, delegated-per-issuer, lifetime and retained-record budgets. Expected admission denials leave no partial enrollment even when a surrounding transaction commits other work. Revocation can still run when capacity is exhausted. Production requires safe retention with restore freshness so expiration and ordinary churn can release retained metadata.
