@@ -6,8 +6,9 @@ import { Button } from './ui/Button';
 export type FriendsDeviceLinkAccess = NonNullable<NonNullable<Window['desktop']>['linkFriendsDevice']>;
 type LinkCode = Extract<FriendsDeviceLinkResult, { status: 'invitation' | 'approved' }>;
 
-export function FriendsDeviceLinkDialog({ profileId, link, onClear, onClose, onPrivacyDismiss, onLinked }: {
+export function FriendsDeviceLinkDialog({ profileId, reauthorizing, link, onClear, onClose, onPrivacyDismiss, onLinked }: {
   profileId?: string;
+  reauthorizing?: boolean;
   link: FriendsDeviceLinkAccess;
   onClear?(callback: () => void): () => void;
   onClose(): void;
@@ -75,7 +76,8 @@ export function FriendsDeviceLinkDialog({ profileId, link, onClear, onClose, onP
       onChange={event => setEntry(event.target.value)}/></label>;
   }
 
-  return <Modal title={t(profileId ? 'Добавить устройство Paw' : 'Подключить профиль Paw')} onClose={onClose}
+  return <Modal title={t(profileId ? 'Добавить устройство Paw' : reauthorizing
+    ? 'Авторизовать это устройство Paw' : 'Подключить профиль Paw')} onClose={onClose}
     className="friends-device-link" error={error ? t('Не удалось продолжить привязку. Проверьте код и срок его действия.') : undefined}>
     <div className="form-fields">
       {profileId ? result ? <>

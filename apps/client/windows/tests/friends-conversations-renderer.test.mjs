@@ -4242,17 +4242,20 @@ async function runIdentityRecovery() {
   const renderer = createRoot(host);
   const previousDesktop = window.desktop;
   const calls = [];
+  const links = [];
   let known = null;
+  let authorizedDevices = 0;
   window.desktop = {
     async getFriendsIdentity() { return known; },
     async createFriendsIdentity() { throw new Error('Recovery must not create a new profile'); },
     friendsIdentityRecovery: (...args) => deferred(calls, args),
+    linkFriendsDevice: (...args) => deferred(links, args),
     async listFriendsOwnDevices() { throw new Error('Recovered profile exposed the device roster'); },
     onFriendsHistoryCleared() { return () => {}; },
   };
   function render(key) {
     renderer.render(createElement(FriendsProfile, {
-      ...getFriendsProfileAccess(), key, page:'profile', onCreated() { throw new Error('Unexpected new profile'); },
+      ...getFriendsProfileAccess(), key, page:'profile', onCreated() { authorizedDevices++; },
     }));
   }
   try {
@@ -4271,6 +4274,19 @@ async function runIdentityRecovery() {
     await click('Показать код восстановления Paw');
     (await request(calls, 2, ['show', profileId])).resolve({ status:'shown' });
     check(!host.querySelector('textarea'), 'A secret recovery code field appeared in the renderer');
+    await click('Авторизовать это устройство Paw');
+    const linking = await until(() => host.querySelector('dialog.friends-device-link'), 'Recovery device authorization did not open');
+    check(linking.getAttribute('aria-label') === 'Авторизовать это устройство Paw', 'Recovery opened ordinary profile creation');
+    await click('У меня есть код подтверждения привязки');
+    const field = await until(() => linking.querySelector('textarea:not([readonly])'), 'Recovery link resume field did not open');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'signed-recovery-device-result');
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+    await click('Проверить подтверждение');
+    (await request(links, 0, ['adopt', 'signed-recovery-device-result'])).resolve({ status:'linked', profileId });
+    await until(() => !shown(message) && !host.querySelector('dialog.friends-device-link'),
+      'Recovered identity did not transition to the authorized profile');
+    check(authorizedDevices === 1 && button('Добавить устройство Paw') && !button('Создать личный профиль'),
+      'Recovered profile did not resume normal navigation');
   } finally {
     flushSync(() => renderer.unmount());
     host.remove();

@@ -3,27 +3,33 @@ const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { preparePrivateContactCard, readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
-const { createFriendsIdentityLink, readLinkedFriendsRoot } = require('./friends-identity-link.cjs');
+const { createFriendsIdentityLink, readLinkedFriendsAnchor, readLinkedFriendsRoot } = require('./friends-identity-link.cjs');
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
 const initializingByCredentials = new WeakMap();
 
-function storedRootKey(encoded) {
+function storedRootKey(encoded, canonical = false) {
   const invalid = () => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID' });
   if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(encoded)) throw invalid();
 
   const der = Buffer.from(encoded, 'base64url');
+  let canonicalDER;
   try {
     if (der.toString('base64url') !== encoded) throw invalid();
     const key = createPrivateKey({ format: 'der', type: 'pkcs8', key: der });
     if (key.asymmetricKeyType !== 'ed25519') throw invalid();
+    if (canonical) {
+      canonicalDER = key.export({ format: 'der', type: 'pkcs8' });
+      if (!canonicalDER.equals(der)) throw invalid();
+    }
     return key;
   } catch {
     throw invalid();
   } finally {
     der.fill(0);
+    canonicalDER?.fill(0);
   }
 }
 
@@ -39,6 +45,11 @@ function encodeRootCredential(encoded, genesis) {
 
 function encodeRecoveredCredential(encoded) {
   return JSON.stringify({ version: 4, privateKey: encoded });
+}
+
+function encodeReauthorizedRoot(encoded, device, rosterHead, pairingFingerprint) {
+  return JSON.stringify({ version: 5, privateKey: encoded, deviceId: device.deviceId, deviceKey: device.deviceKey,
+    rosterHead, pairingFingerprint });
 }
 
 function recoveryCode(key) {
@@ -84,7 +95,17 @@ function readRootCredential(saved) {
   }
   if (parsed?.version === 4) {
     if (encodeRecoveredCredential(parsed.privateKey) !== saved) throw invalid();
-    return { privateKey: storedRootKey(parsed.privateKey), recovered: true, legacy: true };
+    const privateKey = storedRootKey(parsed.privateKey, true);
+    return { privateKey, encoded: parsed.privateKey, recovered: true, recoveryIdentity: rootPublicIdentity(privateKey), legacy: true };
+  }
+  if (parsed?.version === 5) {
+    const privateKey = storedRootKey(parsed.privateKey, true);
+    const { profileKey } = rootPublicIdentity(privateKey);
+    const linked = readLinkedFriendsAnchor({ ...parsed, profileKey });
+    if (!linked || encodeReauthorizedRoot(parsed.privateKey, linked.device, linked.rosterHead, linked.pairingFingerprint) !== saved) {
+      throw invalid();
+    }
+    return { linked, privateKey, encoded: parsed.privateKey, reauthorized: true };
   }
   if (parsed?.version !== 2 || encodeRootCredential(parsed.privateKey, parsed.genesis) !== saved ||
       (parsed.genesis !== null && (!parsed.genesis || parsed.genesis.record?.revision !== 1))) throw invalid();
@@ -107,7 +128,7 @@ class FriendsIdentity {
 
   constructor(credentials) {
     this.#credentials = credentials;
-    this.#link = createFriendsIdentityLink({ credentials, rootCredential });
+    this.#link = createFriendsIdentityLink({ credentials, rootCredential, readRootCredential, encodeReauthorizedRoot });
   }
 
   async get() {
@@ -131,6 +152,11 @@ class FriendsIdentity {
     const { linked, privateKey, recovered } = readRootCredential(saved);
     if (recovered) return null;
     return linked ? Object.freeze({ profileId: linked.identity.profileId, ...linked.device }) : rootPublicIdentity(privateKey);
+  }
+
+  async readReauthorizedDevice(profileId) {
+    const root = await this.#loadBoundRoot(profileId);
+    return root.reauthorized ? root.linked.device.deviceId : null;
   }
 
   prepareDeviceLink(input) { return this.#link.prepare(input); }
@@ -261,7 +287,7 @@ class FriendsIdentity {
     if (routes === null) return { status: 'invalid-card-routes' };
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
-    if (root.linked || root.recovered) return { status: 'root-authority-required' };
+    if (!root.privateKey || root.recovered) return { status: 'root-authority-required' };
     const { privateKey, profileId, profileKey } = root;
     const result = preparePrivateContactCard({
       profileId, profileRoot: profileKey, purpose, routes, expiresAtMs, maxLifetimeMs, clock, readRouteDisclosure,
@@ -274,7 +300,7 @@ class FriendsIdentity {
   async issuePrivateFriendRequest({ expectedProfileId, recipientProfileId, requestId, issuedAtMs, expiresAtMs }) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
-    if (root.linked || root.recovered) return { status: 'root-authority-required' };
+    if (!root.privateKey || root.recovered) return { status: 'root-authority-required' };
     const prepared = preparePrivateFriendRequest({
       requestId, senderProfileId: root.profileId, senderRoot: root.profileKey, recipientProfileId, issuedAtMs, expiresAtMs,
     });
@@ -286,7 +312,7 @@ class FriendsIdentity {
   async issuePrivateFriendResolution({ expectedProfileId, request, kind, issuedAtMs }) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
-    if (root.linked || root.recovered) return { status: 'root-authority-required' };
+    if (!root.privateKey || root.recovered) return { status: 'root-authority-required' };
     const prepared = preparePrivateFriendResolution({
       request, kind, actorProfileId: root.profileId, actorRoot: root.profileKey, issuedAtMs,
     });

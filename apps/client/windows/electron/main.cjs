@@ -128,6 +128,7 @@ function authorized(event) {
 function configureFriendsHistory(identity, documentUrl, messaging) {
   const messengerRoot = path.join(app.getPath('userData'), 'messenger');
   const keyProvider = new DMStorageKeyProvider({ root: messengerRoot, safeStorage });
+  const reauthorizedStorage = new Map();
   const nativePath = app.isPackaged
     ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
     : path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
@@ -139,7 +140,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativeInteractive = nativeSignal?.interactive;
   const profileExchange = nativeSignal?.profileExchange;
-  const attachmentDirectory = profileId => path.join(messengerRoot, profileId, 'media');
+  const attachmentDirectory = profileId => path.join(reauthorizedStorage.get(profileId) ?? messengerRoot, profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
@@ -190,9 +191,16 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       });
     },
   });
-  const openStore = (profileId, initialize) => {
+  const openStore = async (profileId, initialize) => {
     if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
-    return openDMTransactionalState({ keyProvider, native: require(nativePath), profileId, initialize });
+    const linkedDeviceId = await identity.readReauthorizedDevice(profileId);
+    let selectedKeys = keyProvider;
+    if (linkedDeviceId) {
+      const root = path.join(messengerRoot, 'reauthorized', linkedDeviceId);
+      reauthorizedStorage.set(profileId, root);
+      selectedKeys = new DMStorageKeyProvider({ root, safeStorage });
+    }
+    return openDMTransactionalState({ keyProvider: selectedKeys, native: require(nativePath), profileId, initialize });
   };
   function mayRead() {
     return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';

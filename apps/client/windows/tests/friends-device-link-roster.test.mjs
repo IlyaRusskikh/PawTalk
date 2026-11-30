@@ -5,7 +5,7 @@ import test from 'node:test';
 
 const require = createRequire(import.meta.url);
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
-const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
+const { FriendsDeviceIdentity, friendsDeviceCredentialSlot } = require('../electron/friends-device-identity.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { encodeFriendsDeviceLinkCard, decodeFriendsDeviceLinkCard, readFriendsDeviceLinkPair,
@@ -14,11 +14,13 @@ const { encodeFriendsDeviceLinkCard, decodeFriendsDeviceLinkCard, readFriendsDev
 const start = 1_800_000_000_000;
 const community = 'pawtalk:identity:v2';
 const rootSlot = 'pawtalk:friends:root:v1';
+const pendingSlot = 'pawtalk:friends:link-device:v1';
 const approved = () => true;
 
 function party() {
   const records = new Map([[community, 'protected Community fixture']]);
   let loseRosterWriteAcknowledgement = false;
+  let interruptRootPublication = false;
   const access = () => ({
     async load(slot, options) {
       assert.equal(options?.required, true);
@@ -26,6 +28,10 @@ function party() {
     },
     async save(slot, value, { requireCurrent = approved } = {}) {
       if (requireCurrent() !== true) throw new Error('protected scope closed');
+      if (interruptRootPublication && slot === rootSlot && JSON.parse(value)?.version === 5) {
+        interruptRootPublication = false;
+        throw new Error('reauthorized root publication interrupted');
+      }
       if (value === null) records.delete(slot);
       else records.set(slot, value);
       if (loseRosterWriteAcknowledgement && slot.startsWith('pawtalk:friends:roster-checkpoint:v1:')) {
@@ -40,7 +46,8 @@ function party() {
     return { identity, devices: new FriendsDeviceIdentity({ credentials, friendsIdentity: identity }),
       rosters: new DMRosterReader(new DMRosterCheckpointStore(credentials)) };
   }
-  return { ...reopen(), reopen, records, loseNextRosterWriteAcknowledgement() { loseRosterWriteAcknowledgement = true; } };
+  return { ...reopen(), reopen, records, loseNextRosterWriteAcknowledgement() { loseRosterWriteAcknowledgement = true; },
+    interruptNextRootPublication() { interruptRootPublication = true; } };
 }
 
 async function founder() {
@@ -122,6 +129,127 @@ test('approved public copy/paste links the exact independently generated local k
   assert.equal(source.records.get(community), 'protected Community fixture');
   assert.equal(target.records.get(community), 'protected Community fixture');
   assert.equal(Object.hasOwn(JSON.parse(target.records.get(rootSlot)), 'privateKey'), false);
+  assert.equal(await reopened.identity.readReauthorizedDevice(source.root.profileId), null);
+});
+
+async function recoverParty(source) {
+  const target = party();
+  const code = await source.identity.exportRecoveryCode({ profileId: source.root.profileId, requireCurrent: approved });
+  assert.deepEqual(await target.identity.recoverIdentity({ code, expectedProfileId: source.root.profileId, requireCurrent: approved }),
+    source.root);
+  return { target, code };
+}
+
+async function recoveryApproval(source, target) {
+  const staged = await target.identity.prepareDeviceLink({ requireCurrent: approved });
+  assert.equal(staged.status, 'ready');
+  const invitation = await clipboardInvite(source);
+  const answer = await target.identity.signDeviceLinkResponse({ invite: invitation, requireCurrent: approved, clock: () => start });
+  assert.equal(answer.status, 'ready');
+  const { pairingFingerprint: confirmedFingerprint, response } = answer;
+  const result = await confirm(source, invitation, response, confirmedFingerprint, value => value === confirmedFingerprint);
+  assert.ok(result);
+  return { expectedDevice: staged, request: { result, confirmedFingerprint, rosters: target.rosters,
+    requireCurrent: value => value === confirmedFingerprint, clock: () => start } };
+}
+
+test('recovery activates only the exact new device after durable proof, survives interruption, and retains its root', async () => {
+  const source = await founder();
+  const { target, code } = await recoverParty(source);
+  const { profileId, profileKey } = source.root;
+  const scope = { localProfileId: profileId, pinnedRoot: profileKey };
+  const v4 = target.records.get(rootSlot);
+  assert.deepEqual(await target.identity.get(), { ...source.root, recoveryRequired: true });
+  assert.equal(await target.identity.getMessagingIdentity(), null);
+  assert.equal(await target.identity.readReauthorizedDevice(profileId), null);
+  assert.equal(await target.identity.readLocalDeviceIdentity(), null);
+
+  const staged = await target.identity.prepareDeviceLink({ requireCurrent: approved });
+  assert.equal(staged.status, 'ready');
+  assert.notEqual(staged.deviceId, source.first.deviceId);
+  assert.equal(JSON.parse(target.records.get(pendingSlot)).recoveryRoot, profileKey);
+  const foreign = await founder();
+  assert.deepEqual(await target.identity.signDeviceLinkResponse({ invite: await clipboardInvite(foreign),
+    requireCurrent: approved, clock: () => start }), { status: 'unavailable' });
+  assert.equal(JSON.parse(target.records.get(pendingSlot)).pair, null);
+  assert.deepEqual(await target.identity.cancelPreparedDeviceLink({ requireCurrent: approved }), { status: 'cancelled' });
+  assert.equal(target.records.get(rootSlot), v4);
+
+  const { expectedDevice, request } = await recoveryApproval(source, target);
+  assert.notEqual(expectedDevice.deviceId, staged.deviceId);
+  assert.deepEqual(await target.identity.adoptDeviceLink({ ...request, requireCurrent: () => false }), { status: 'unavailable' });
+  assert.equal(await target.rosters.readCheckpoint(scope), null);
+  target.interruptNextRootPublication();
+  await assert.rejects(target.identity.adoptDeviceLink(request), /reauthorized root publication interrupted/);
+  assert.equal(target.records.get(rootSlot), v4);
+  assert.equal(await target.identity.readLocalDeviceIdentity(), null);
+  assert.equal(await target.identity.getMessagingIdentity(), null);
+
+  const reopened = target.reopen();
+  const checkpoint = await reopened.rosters.readCheckpoint(scope);
+  assert.equal(checkpoint.head.revision, 2, 'verified successor precedes root activation');
+  assert.equal(await reopened.identity.readReauthorizedDevice(profileId), null);
+  assert.deepEqual(await reopened.identity.cancelPreparedDeviceLink({ requireCurrent: approved }), { status: 'unavailable' });
+  assert.deepEqual(await reopened.identity.adoptDeviceLink({ ...request, rosters: reopened.rosters,
+    confirmedFingerprint: '1'.repeat(64) }), { status: 'unavailable' });
+  const adopted = await reopened.identity.adoptDeviceLink({ ...request, rosters: reopened.rosters });
+  assert.deepEqual(adopted, { status: 'linked', profileId, deviceId: expectedDevice.deviceId, rosterHead: checkpoint.head.digest });
+  assert.equal(target.records.has(pendingSlot), false);
+  const v5 = target.records.get(rootSlot);
+  assert.equal(JSON.parse(v5).version, 5);
+  assert.equal(JSON.parse(v5).privateKey, JSON.parse(v4).privateKey);
+
+  const active = target.reopen();
+  assert.deepEqual(await active.identity.getMessagingIdentity(), source.root);
+  assert.equal(await active.identity.readReauthorizedDevice(profileId), expectedDevice.deviceId);
+  assert.equal(await active.identity.readReauthorizedDevice(foreign.root.profileId), null);
+  const expectedLocal = { profileId, deviceId: expectedDevice.deviceId, deviceKey: expectedDevice.deviceKey };
+  assert.deepEqual(await active.identity.readLocalDeviceIdentity(), expectedLocal);
+  assert.deepEqual(await active.devices.get(profileId), expectedLocal);
+  assert.equal(await active.identity.exportRecoveryCode({ profileId, requireCurrent: approved }), code);
+  assert.deepEqual(await active.identity.adoptDeviceLink({ ...request, rosters: active.rosters }), adopted);
+  assert.equal(target.records.get(rootSlot), v5);
+  assert.deepEqual(await active.identity.prepareDeviceLink({ requireCurrent: approved }), { status: 'unavailable' });
+  const issued = await active.identity.issuePrivateFriendRequest({
+    expectedProfileId: profileId, recipientProfileId: foreign.root.profileId,
+    requestId: 'a'.repeat(64), issuedAtMs: start, expiresAtMs: start + 1_000,
+  });
+  assert.equal(issued.status, 'issued-request');
+  assert.equal(issued.proof.senderRoot, profileKey);
+  assert.equal(target.records.get(community), 'protected Community fixture');
+  target.records.set(rootSlot, JSON.stringify({ ...JSON.parse(v5), deviceId: source.first.deviceId }));
+  await assert.rejects(active.identity.readReauthorizedDevice(profileId), { code: 'FRIENDS_ROOT_INVALID' });
+});
+
+test('recovery cannot reuse an orphaned local device credential or jump an existing stale checkpoint', async () => {
+  const source = await founder();
+  const { target } = await recoverParty(source);
+  const { profileId, profileKey } = source.root;
+  const scope = { localProfileId: profileId, pinnedRoot: profileKey };
+  const slot = friendsDeviceCredentialSlot(profileId);
+  const orphan = source.records.get(slot);
+  const initial = await source.rosters.readStoredProof({ ...scope, nowMs: start });
+  const v4 = target.records.get(rootSlot);
+  target.records.set(slot, orphan);
+  assert.equal(await target.identity.readLocalDeviceIdentity(), null);
+  await assert.rejects(target.devices.get(profileId), { code: 'FRIENDS_DEVICE_PROFILE_MISMATCH' });
+  const { request } = await recoveryApproval(source, target);
+  assert.deepEqual(await target.identity.adoptDeviceLink(request), { status: 'unavailable' });
+  assert.equal(target.records.get(slot), orphan);
+  assert.equal(target.records.get(rootSlot), v4);
+  assert.equal(await target.rosters.readCheckpoint(scope), null);
+  assert.equal(JSON.parse(target.records.get(pendingSlot)).targetHead, null);
+
+  const { target: stale } = await recoverParty(source);
+  const base = await stale.rosters.observe({ ...scope, proof: initial, nowMs: start });
+  assert.equal(base.decision, 'accepted');
+  const { request: later } = await recoveryApproval(source, stale);
+  assert.equal(later.result.proof.record.revision, 3);
+  assert.deepEqual(await stale.identity.adoptDeviceLink(later), { status: 'unavailable' });
+  assert.equal((await stale.rosters.readCheckpoint(scope)).head.digest, base.head.digest);
+  assert.equal(await stale.identity.getMessagingIdentity(), null);
+  assert.equal(stale.records.has(slot), false);
+  assert.equal(JSON.parse(stale.records.get(pendingSlot)).targetHead, null);
 });
 
 test('substituted response, stale roster head, expired code and transplanted result fail closed', async () => {

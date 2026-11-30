@@ -374,6 +374,9 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
       {state.status === 'recovered' && <>
         <label>{t('ID профиля')}<input ref={profileInput} value={state.profileId} readOnly onFocus={event => event.currentTarget.select()}/></label>
         <p role="status">{t('Профиль Paw восстановлен. Для переписки потребуется авторизовать это устройство отдельно.')}</p>
+        {linkDevice && <Button type="button" aria-haspopup="dialog" onClick={event => openDeviceLink(event.currentTarget)}>
+          {t('Авторизовать это устройство Paw')}
+        </Button>}
       </>}
       {recovery && (state.status === 'recovered' || (state.status === 'ready' && page === 'profile')) &&
         <Button type="button" aria-haspopup="dialog" onClick={() => void useRecovery('show', state.profileId)}>
@@ -450,8 +453,10 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
         {details && <FriendsProfileDetails key={state.profileId} profileId={state.profileId} {...details}/>}
       </>}
     </div>
-    {linkingDevice && linkDevice && (state.status === 'missing' || (state.status === 'ready' && page === 'profile')) &&
-      <FriendsDeviceLinkDialog profileId={state.status === 'ready' ? state.profileId : undefined} link={linkDevice}
+    {linkingDevice && linkDevice && (state.status === 'missing' || state.status === 'recovered' ||
+      (state.status === 'ready' && page === 'profile')) &&
+      <FriendsDeviceLinkDialog profileId={state.status === 'ready' ? state.profileId : undefined}
+        reauthorizing={state.status === 'recovered'} link={linkDevice}
         onClear={onPrivacyClear} onPrivacyDismiss={dismissDeviceLink} onClose={() => {
           restoreDeviceLinkFocus.current = true;
           setLinkingDevice(false);
