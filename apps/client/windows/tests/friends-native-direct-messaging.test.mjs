@@ -73,8 +73,7 @@ test('a dedicated inbox mailbox closes without lookup handoff if the saved offer
   assert.deepEqual(routes.mock.calls.at(-1).arguments, [[]]);
 });
 
-test('admitted inbox Relays beyond the first window receive polling turns without reviving retired routes', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('all admitted inbox Relays enter the same worker queue and retired routes are removed', async t => {
   const localProfileId = id('a');
   const localDeviceId = id('b');
   const routeId = number => number.toString(16).padStart(64, '0');
@@ -88,7 +87,7 @@ test('admitted inbox Relays beyond the first window receive polling turns withou
   const direct = createNativeFriendsDirectMessaging({
     api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } }, devices: { get() {} },
     consent: { authorize() { assert.fail('Scheduling a route must not open it'); } }, textTTL: 1000,
-    clock: () => 10_000, inboxRotationMs: 100,
+    clock: () => 10_000,
   });
   direct.inbox.subscribeRoutes({ profileId: localProfileId, deviceId: localDeviceId,
     signal: subscriber.signal, replaceRoutes(routes) { received.push(routes); } });
@@ -119,21 +118,14 @@ test('admitted inbox Relays beyond the first window receive polling turns withou
       storage, leaseSignal: lease.signal, requireCurrent: () => !lease.signal.aborted }), true);
   }
   const first = received.at(-1);
-  assert.equal(first.length, 16);
-  t.mock.timers.tick(100);
-  const next = received.at(-1);
-  assert.equal(next.length, 16);
-  assert.equal(new Set([...first, ...next].map(route => route.relayId)).size, 18);
-  for (const route of first) {
-    const retained = next.find(candidate => candidate.id === route.id);
-    if (retained) assert.equal(retained.open, route.open);
-  }
+  assert.equal(new Set(first.map(route => route.relayId)).size, 18);
   controllers[0].abort();
-  t.mock.timers.tick(300);
-  assert.ok(received.at(-1).every(route => route.relayId !== routeId(1)));
+  const next = received.at(-1);
+  assert.equal(next.length, 17);
+  assert.ok(next.every(route => route.relayId !== routeId(1) && route.open === first.find(candidate => candidate.id === route.id)?.open));
   subscriber.abort();
   const total = received.length;
-  t.mock.timers.tick(300);
+  controllers[1].abort();
   assert.equal(received.length, total);
 });
 

@@ -8,7 +8,7 @@ const local = { profileId: 'a'.repeat(64), deviceId: 'b'.repeat(64) };
 const cursor = 'c'.repeat(64);
 const resolvePeer = async () => null;
 const finished = { nextCursor: null };
-const snapshotLimit = 16;
+const snapshotLimit = 128;
 
 function fixture(t, processPage, overrides = {}) {
   const started = performance.now();
@@ -333,20 +333,37 @@ test('at most two routes do work concurrently and another route can start after 
   }
 });
 
-test('completed pages reuse idle slots without accumulating sockets across the Relay sweep', async t => {
+test('completed pages reuse idle slots across more than one earlier-sized group of verified Relays', async t => {
   const seen = new Set();
+  const pending = [];
+  const start = performance.now();
+  let timeOffset = 0;
   let peak = 0;
-  const routes = Array.from({ length: 5 }, (_, index) => route(index + 1, () => {
+  const routes = Array.from({ length: 32 }, (_, index) => route(index + 1, () => {
     peak = Math.max(peak, routes.flatMap(entry => entry.attempts).filter(attempt => !attempt.closes).length);
+    const phase = Promise.withResolvers();
+    pending.push(phase);
+    return phase.promise;
   }));
   const worker = fixture(t, async ({ inbox }) => {
     seen.add(routes.find(entry => entry.attempts.some(attempt => attempt.inbox === inbox)));
     return finished;
-  });
-  worker.replaceRoutes(routes.map(entry => entry.config));
-  await until('a verified cold route did not get a turn', () => seen.size === routes.length);
-  assert.equal(peak, 2);
-  await worker.stop();
+  }, { nowMs: () => Math.floor(performance.now() - start) + timeOffset, idleDelayMs: 300_000 });
+  worker.replaceRoutes(routes.map(entry => ({ ...entry.config, expiresAtMs: 500_000 })));
+  try {
+    for (let count = 2; count <= routes.length; count += 2) {
+      await until('a verified cold route never started opening', () => pending.length >= count);
+      timeOffset += 9_000;
+      pending[count - 2].resolve();
+      pending[count - 1].resolve();
+    }
+    await until('a verified cold route did not get a turn', () => seen.size === routes.length);
+    assert.equal(peak, 2);
+  } finally {
+    const stopping = worker.stop();
+    pending.forEach(phase => phase.resolve());
+    await stopping;
+  }
   assert.ok(routes.flatMap(entry => entry.attempts).every(attempt => attempt.closes === 1));
 });
 

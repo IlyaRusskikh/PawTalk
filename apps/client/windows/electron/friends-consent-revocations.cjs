@@ -468,7 +468,7 @@ async function retireFriendsDirectRouteFromTransaction(tx, { localProfileId, dig
   return true;
 }
 
-module.exports = { acceptedConsentBinding, siblingConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
+module.exports = { maxFriendsDirectRoutes: maxEntries, acceptedConsentBinding, siblingConsentBinding, trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction,
   listFriendsConsentRevocations, readFriendsConsentRevocationFromTransaction, readFriendsTrackedConsentFromTransaction, settleFriendsConsentRevocationFromTransaction,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, listFriendsDirectRoutes, listFriendsDirectRoutesFromTransaction,
   retireFriendsDirectRouteFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction,

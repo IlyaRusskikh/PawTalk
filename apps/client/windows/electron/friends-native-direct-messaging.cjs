@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentReceiptOriginFromTransaction, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
+const { maxFriendsDirectRoutes, listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentReceiptOriginFromTransaction, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
   retireFriendsDirectRouteFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
@@ -22,7 +22,6 @@ const { discoverFriendsConsentRoster, recoverHistoricalFriendsConsentRefresh, re
 const { createFriendsAlternateDeviceRequests } = require('./friends-alternate-device-requests.cjs');
 const { processNativeReadReceiptRoute } = require('./friends-native-read-receipt-route.cjs');
 
-const maxInboxRoutes = 16;
 const rosterDiscoveryIntervalMs = 60_000;
 const tick = () => Math.floor(performance.now());
 const peerKey = (profileId, peerId) => profileId + '.' + peerId;
@@ -42,10 +41,7 @@ class SiblingIntentAuthorityLost extends Error {}
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
-  enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now, inboxRotationMs = 60_000 }) {
-  if (!Number.isSafeInteger(inboxRotationMs) || inboxRotationMs < 1 || inboxRotationMs > 60_000) {
-    throw new RangeError('Invalid Friends Relay polling interval');
-  }
+  enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
   const entries = new Map();
   const preferred = new Map();
   const subscribers = new Set();
@@ -164,7 +160,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return subscriber.profileId === localProfileId && subscriber.deviceId === localDeviceId && isCurrent(entry);
   }
 
-  function refresh(subscriber, rotate = false) {
+  function refresh(subscriber) {
     if (subscriber.signal.aborted) return;
     const groups = new Map();
     for (const entry of entries.values()) {
@@ -174,27 +170,16 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const existing = groups.get(key);
       groups.set(key, { relayId: route.relayId, generationId: route.generationId,
         expiresAtMs: Math.max(existing?.expiresAtMs ?? 0, entry.expiresAtTick) });
-    }
-    let candidates = [...groups];
-    if (candidates.length > maxInboxRoutes) {
-      if (rotate) subscriber.after = subscriber.lastRoute;
-      candidates.sort(([left], [right]) => left === right ? 0 : left < right ? -1 : 1);
-      const start = subscriber.after ? candidates.findIndex(([id]) => id > subscriber.after) : 0;
-      const first = Math.max(start, 0);
-      candidates = [...candidates.slice(first, first + maxInboxRoutes),
-        ...candidates.slice(0, Math.max(0, first + maxInboxRoutes - candidates.length))];
-      subscriber.lastRoute = candidates.at(-1)[0];
-      subscriber.rotation ??= setTimeout(() => {
-        subscriber.rotation = undefined;
-        refresh(subscriber, true);
-      }, inboxRotationMs).unref();
-    } else {
-      clearTimeout(subscriber.rotation);
-      subscriber.rotation = undefined;
-      subscriber.after = undefined;
+      if (groups.size > maxFriendsDirectRoutes) {
+        subscriber.routes.clear();
+        subscriber.replaceRoutes([]);
+        return;
+      }
     }
     const routes = new Map();
-    for (const [id, scope] of candidates) {
+    // Keep eligible Relays in one bounded worker queue so a slow early route
+    // cannot cause a late route to be dropped on every polling cycle.
+    for (const [id, scope] of groups) {
       const open = subscriber.routes.get(id)?.open ?? (async signal => {
         for (const entry of entries.values()) {
           if (!eligible(subscriber, entry) || routeKey(entry.snapshot.context.route) !== id) continue;
@@ -221,7 +206,6 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const subscriber = { profileId, deviceId, signal, replaceRoutes, routes: new Map() };
     function unsubscribe() {
       subscribers.delete(subscriber);
-      clearTimeout(subscriber.rotation);
       signal.removeEventListener('abort', unsubscribe);
     }
     if (signal.aborted) return unsubscribe;
