@@ -12,6 +12,9 @@ import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-w
 import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
 import { beginFriendsMediaPublication, readFriendsMediaPublication } from '../electron/friends-media-publication.cjs';
 import { previewReceivedFriendsFile } from '../electron/friends-received-file-store.cjs';
+import { createFriendsHistoryService } from '../electron/friends-history-service.cjs';
+import { readVerifiedFriendsFile } from '../electron/friends-file-crypto.cjs';
+import { friendsFileReadOptions } from '../electron/friends-file-manifest.cjs';
 
 const id = digit => digit.repeat(64);
 const profileId = id('a');
@@ -163,6 +166,103 @@ async function previewOutgoing(t, native) {
 test('outgoing preview authenticates the local copy and follows the exact protected history row', t => previewOutgoing(t));
 test('native outgoing preview resolves after SQLCipher reopen and is revoked by deletion', { skip: !nativePath }, t =>
   previewOutgoing(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('native queue and media search retain byte-derived attachment types after SQLCipher reopen', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  // These are bounded container headers. They establish category only.
+  const mp4 = Buffer.from('000000186674797069736f6d0000000069736f6d6d703432', 'hex');
+  const largerMP4 = Buffer.concat([mp4, Buffer.alloc(70 * 1024, 0x71)]);
+  largerMP4.writeUInt32BE(largerMP4.length - mp4.length, mp4.length);
+  largerMP4.write('mdat', mp4.length + 4);
+  largerMP4.write('prefix boundary', 64 * 1024 - 5);
+  const webm = Buffer.from('1a45dfa39f4286810142f7810142f2810442f381084282847765626d4287810442858102', 'hex');
+  const badMP4 = Buffer.from(mp4);
+  badMP4.writeUInt32BE(mp4.length + 4);
+  const otherMP4Type = Buffer.from(mp4);
+  otherMP4Type[4] |= 0x80;
+  const badWebM = Buffer.from(webm);
+  badWebM[4] = 0x81;
+  const nestedDocType = Buffer.from('1a45dfa389ec874282847765626d', 'hex');
+  const fixtures = [
+    ['image-without-extension', png, 'image', 'image/png'],
+    ['Container.MP4', mp4, 'video', 'video/mp4'],
+    ['large-container.mp4', largerMP4, 'video', 'video/mp4'],
+    ['container.webm', webm, 'video', 'video/webm'],
+    ['only-name.png', payload, 'file', 'application/octet-stream'],
+    ['only-name.mp4', payload, 'file', 'application/octet-stream'],
+    ['bad-box.mp4', badMP4, 'file', 'application/octet-stream'],
+    ['non-ascii-box.mp4', otherMP4Type, 'file', 'application/octet-stream'],
+    ['bad-header.webm', badWebM, 'file', 'application/octet-stream'],
+    ['nested-doctype.webm', nestedDocType, 'file', 'application/octet-stream'],
+    ['unsupported.gif', gif, 'file', 'application/octet-stream'],
+    ['container-without-extension', mp4, 'file', 'application/octet-stream'],
+  ];
+  const records = [];
+  for (const [name, bytes, kind, mediaType] of fixtures) {
+    const sourcePath = path.join(path.dirname(f.sourcePath), name);
+    await fs.writeFile(sourcePath, bytes);
+    const { messageId, status } = await f.queue({ sourcePath });
+    assert.equal(status, 'queued');
+    await fs.unlink(sourcePath);
+    const logical = { profileId, peerId, messageId, nowMs: now() };
+    const { manifest } = await f.tx(tx => readStoredDMOutgoingFile(tx, logical));
+    const file = path.join(f.directory, `${manifest.file.fileId}.sealed`);
+    const sealed = await fs.readFile(file);
+    assert.equal(sealed.length, bytes.length + 16);
+    assert.equal(sealed.includes(bytes), false);
+    records.push({ logical, name, bytes, kind, mediaType, file, sealed });
+  }
+
+  await f.reopen();
+  const service = createFriendsHistoryService({ readIdentity: async () => ({ profileId }),
+    openStore: async () => ({ transaction: f.tx, close: async () => {} }), mayRead: () => true, now });
+  t.after(() => service.close());
+  for (const kind of ['image', 'video', 'file']) {
+    const result = await service.search({ peerId, query: '', cursor: null,
+      filters: { fromMs: null, toMs: null, linksOnly: false, senderId: profileId, attachmentKind: kind } });
+    assert.equal(result.status, 'ready');
+    assert.equal(result.nextCursor, null);
+    const expected = records.filter(record => record.kind === kind);
+    assert.deepEqual(result.items.map(hit => hit.messageId).sort(), expected.map(record => record.logical.messageId).sort());
+    for (const hit of result.items) {
+      const record = expected.find(item => item.logical.messageId === hit.messageId);
+      assert.equal(hit.text, record.name);
+      assert.equal(hit.direction, 'outgoing');
+      assert.deepEqual(Object.keys(hit).sort(), ['direction', 'messageId', 'peerId', 'sentAtMs', 'sequence', 'text']);
+    }
+  }
+  for (const { logical, name, bytes, kind, mediaType, sealed, file } of records) {
+    const row = await f.tx(tx => tx.readOutgoingHistory(logical));
+    assert.deepEqual(row.attachment, { name, bytes: bytes.length, mediaType, kind });
+    const { manifest } = await f.tx(tx => readStoredDMOutgoingFile(tx, logical));
+    assert.equal(manifest.file.kind, kind);
+    assert.equal(manifest.file.mediaType, mediaType);
+    if (bytes === largerMP4) {
+      const handle = await fs.open(file, 'r');
+      try {
+        let verified = 0;
+        await readVerifiedFriendsFile(handle, friendsFileReadOptions(manifest), (block, { offset }) => {
+          assert.deepEqual(block, bytes.subarray(offset, offset + block.length));
+          verified += block.length;
+        });
+        assert.equal(verified, bytes.length);
+      } finally {
+        await handle.close();
+      }
+    }
+    const preview = await previewReceivedFriendsFile({ directory: f.directory, manifest, direction: 'outgoing',
+      requireCurrent: () => true });
+    if (kind === 'image') {
+      assert.equal(preview.mediaType, mediaType);
+      assert.deepEqual(Buffer.from(preview.bytes), bytes);
+    } else {
+      assert.equal(preview, null);
+    }
+    assert.deepEqual(await fs.readFile(file), sealed, 'local preview did not replace the sealed copy');
+  }
+});
 
 test('source and pair validation fail closed before queuing; deletion prevents a new network attempt', async t => {
   const f = await fixture(t);
