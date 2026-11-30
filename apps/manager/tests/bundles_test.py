@@ -1,4 +1,4 @@
-from source_layout import copy_manager
+from source_layout import bundle_source, copy_manager
 import io
 import json
 import os
@@ -70,6 +70,51 @@ class BundleTests(unittest.TestCase):
                     item.linkname = '/etc/passwd'
                     output.addfile(item,io.BytesIO(b'x') if item.size else None)
                 with self.assertRaises(ValueError): bundles.unpack(archive,p/'output')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Expanded bundles are for Linux Manager')
+    def test_relay_archive_bridge_requires_one_complete_layout(self):
+        extension = bundles.LINUX_RELAY_FILES - bundles.FILES
+        self.assertTrue(extension)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for label, members in (
+                ('legacy', bundles.FILES),
+                ('expanded', bundles.LINUX_RELAY_FILES),
+                ('partial', bundles.FILES | {min(extension)}),
+                ('foreign', bundles.LINUX_RELAY_FILES | {'manager/pawtalk_manager/extra.py'}),
+            ):
+                with self.subTest(label=label):
+                    archive = root/f'{label}.tar.gz'
+                    destination = root/label
+                    with tarfile.open(archive, 'w:gz') as output:
+                        for name in sorted(members):
+                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_FILES else b''
+                            item = tarfile.TarInfo(name)
+                            item.size = len(data)
+                            output.addfile(item, io.BytesIO(data))
+                    if label in ('partial', 'foreign'):
+                        with self.assertRaises(ValueError):
+                            bundles.unpack(archive, destination)
+                    else:
+                        bundles.unpack(archive, destination)
+                        bundles.self_test(destination)
+                        package = destination/'manager/pawtalk_manager'
+                        self.assertEqual(bundles.has_linux_relay_modules(package), label == 'expanded')
+                        if label == 'expanded':
+                            save(destination/'verified.json', {'linuxRelay': True})
+                            for name in extension:
+                                (destination/name).unlink()
+                            with self.assertRaisesRegex(ValueError, 'self-test failed'):
+                                bundles.self_test(destination)
+                        else:
+                            script = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pawtalk_manager.cli import tui_relay_archive_actions
+assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', False, False)) == {}
+'''
+                            subprocess.run([sys.executable, '-B', '-I', '-c', script, str(package.parent)],
+                                           check=True, timeout=15)
 
     def test_unsupported_os_and_architecture_fail(self):
         with tempfile.TemporaryDirectory() as directory:

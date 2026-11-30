@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import shutil
 import socket
 import stat
@@ -12,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 
-from .config import lock
+from .config import lock, valid_checkpoint_id
 from .relay_checkpoint_archive import (
     RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed, export_relay_process_recovery_pair,
 )
@@ -57,24 +56,20 @@ def _operator_channel(runtime_root, supervisor_pid):
         yield channel
 
 
-def _checkpoint_id(value):
-    return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) is not None and value != '0' * 32
-
-
 def observe_relay_checkpoint_operator(runtime_root, supervisor_pid):
     """Read the exact current operator run without starting a capture."""
     with _operator_channel(runtime_root, supervisor_pid) as channel:
         channel.settimeout(1)
         channel.sendall(_STATUS)
         reply = channel.recv(33).decode('ascii')
-    if not _checkpoint_id(reply):
+    if not valid_checkpoint_id(reply):
         raise ValueError('Relay checkpoint operator did not confirm its runtime')
     return reply
 
 
 def request_relay_checkpoint(runtime_root, supervisor_pid, *, expected_runtime=None):
     """Request a stop once, only from the registered systemd process."""
-    if expected_runtime is not None and not _checkpoint_id(expected_runtime):
+    if expected_runtime is not None and not valid_checkpoint_id(expected_runtime):
         raise ValueError('Invalid Relay checkpoint runtime')
     with _operator_channel(runtime_root, supervisor_pid) as channel:
         request = _REQUEST if expected_runtime is None else _REQUEST + b':' + expected_runtime.encode('ascii')
@@ -90,7 +85,7 @@ def request_relay_checkpoint(runtime_root, supervisor_pid, *, expected_runtime=N
     operation = response.get('checkpointOperation') if status is not None else None
     if (status not in ('published', 'retired', 'retirement-unconfirmed')
             or set(response) != {'status', 'checkpointOperation'}
-            or not _checkpoint_id(operation)):
+            or not valid_checkpoint_id(operation)):
         raise ValueError('Invalid Relay checkpoint outcome')
     return response
 
@@ -179,7 +174,7 @@ class RelayCheckpointOperator:
                                 continue
                             if request != _REQUEST:
                                 action, _, runtime_id = request.partition(b':')
-                                if action != _REQUEST or not _checkpoint_id(runtime_id.decode('ascii')):
+                                if action != _REQUEST or not valid_checkpoint_id(runtime_id.decode('ascii')):
                                     continue
                                 if runtime_id != current:
                                     channel.sendall(b'{"status":"runtime-changed"}')

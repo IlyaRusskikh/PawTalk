@@ -14,18 +14,26 @@ export const managerSourceFiles = {
   'THIRD_PARTY_NOTICES.md': 'THIRD_PARTY_NOTICES.md',
 };
 
-const windowsRelayModules = [
+const sharedRelayModules = [
   'relay_host_worker', 'relay_checkpoint', 'relay_checkpoint_archive', 'relay_checkpoint_storage',
-  'relay_checkpoint_wire', 'relay_final_checkpoint',
-  'relay_room_selection', 'windows_relay_archive_handles', 'windows_relay_checkpoint', 'windows_relay_pair_export', 'windows_relay_recovery',
+  'relay_checkpoint_wire', 'relay_final_checkpoint', 'relay_room_selection',
 ];
+const windowsRelayModules = [...sharedRelayModules, 'windows_relay_archive_handles', 'windows_relay_checkpoint',
+  'windows_relay_pair_export', 'windows_relay_recovery'];
 const windowsBootstrapFiles = {
   ...managerSourceFiles,
   ...Object.fromEntries(windowsRelayModules.map(name => ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
 
-export async function stageManagerSource(root, destination, { windowsBootstrap = false } = {}) {
-  const files = windowsBootstrap ? windowsBootstrapFiles : managerSourceFiles;
+const linuxRelayBundleFiles = {
+  ...managerSourceFiles,
+  ...Object.fromEntries([...sharedRelayModules, 'relay_checkpoint_operator', 'relay_status'].map(name =>
+    ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
+};
+
+export async function stageManagerSource(root, destination, { windowsBootstrap = false, linuxRelayBundle = false } = {}) {
+  if (windowsBootstrap && linuxRelayBundle) throw new Error('Choose one Manager source layout');
+  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayBundle ? linuxRelayBundleFiles : managerSourceFiles;
   for (const [installed, source] of Object.entries(files)) {
     const output = path.join(destination, installed);
     await mkdir(path.dirname(output), { recursive: true });

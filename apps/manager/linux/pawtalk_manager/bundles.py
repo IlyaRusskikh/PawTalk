@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from .config import atomic, save
 from .controller import checksum
-from .release import REPO, fetch, semver
+from .release import FLOOR_FILE, RELAY_PROVISIONED_FILE, REPO, fetch, semver
 from .platforms import WINDOWS, host, sync_directory, admin, protect, secure
 
 FILES = {'manager/VERSION','manager/trust.json','manager/compose.server.yaml','manager/launcher','manager/pawtalkctl',
@@ -19,13 +19,42 @@ FILES = {'manager/VERSION','manager/trust.json','manager/compose.server.yaml','m
          'LICENSE','THIRD_PARTY_NOTICES.md'}
 MODULES = {'__init__','release','config','runtime','controller','preflight','bundles','cli','platforms','native','admission'}
 FILES |= {'manager/pawtalk_manager/'+name+'.py' for name in MODULES}
+LINUX_RELAY_MODULES = {
+    'relay_checkpoint', 'relay_checkpoint_archive', 'relay_checkpoint_operator', 'relay_checkpoint_storage',
+    'relay_checkpoint_wire', 'relay_final_checkpoint', 'relay_host_worker', 'relay_room_selection', 'relay_status',
+}
+LINUX_RELAY_FILES = FILES | {'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_MODULES}
+
+
+def has_linux_relay_modules(package=None):
+    if package is None:
+        package = Path(__file__).resolve().parent
+    return all((package/f'{module}.py').is_file() for module in LINUX_RELAY_MODULES)
+
+
+def linux_relay_state_present(controller):
+    for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, 'relay-final-checkpoint.sqlite',
+                 'relay-reset-operation.json', 'relay-restore-receipt.json'):
+        try:
+            (controller.directory/name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    try:
+        state = controller.state()
+    except FileNotFoundError:
+        return False
+    if not isinstance(state, dict):
+        raise ValueError('Invalid installed Server state')
+    return state.get('relayRecoveryActivated', False) is not False or 'relayRoomRestoreOperation' in state
 
 
 def unpack(file,destination):
     seen,total = set(),0
+    allowed = FILES if WINDOWS else LINUX_RELAY_FILES
     with tarfile.open(file,'r:gz') as contents:
         for item in contents:
-            if item.name not in FILES or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
+            if item.name not in allowed or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
                 raise ValueError('Unexpected/unsafe Manager archive entry')
             seen.add(item.name)
             total += item.size
@@ -36,7 +65,7 @@ def unpack(file,destination):
             secure(output.parent)
             with contents.extractfile(item) as source:
                 atomic(output,source.read(),0o700 if item.name in ('manager/launcher','manager/pawtalkctl') else 0o600)
-    if seen != FILES:
+    if seen != FILES and seen != allowed:
         raise ValueError('Incomplete Manager bundle')
 
 
@@ -83,7 +112,10 @@ def stage(root,manifest,keys,file=None,get=fetch):
         if launcher.exists() and launcher.read_bytes() != (content/'manager/launcher').read_bytes():
             raise ValueError('Stable launcher changes require explicit maintenance')
         self_test(content)
-        save(content/'verified.json',dict(sha256=manifest['sha256'],version=manifest['version']))
+        receipt = dict(sha256=manifest['sha256'], version=manifest['version'])
+        if not WINDOWS and has_linux_relay_modules(content/'manager/pawtalk_manager'):
+            receipt['linuxRelay'] = True
+        save(content/'verified.json',receipt)
         if '_signed' not in manifest:
             raise ValueError('Verified Manager signature receipt required')
         atomic(content/'manager-manifest.json',manifest['_signed'].encode())
@@ -148,6 +180,10 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
         field = manager_installer_field()
         if field in manifest or field == 'windowsTuiInstaller':
             return queue_manager_installer(controller,manifest)
+    relay_state = not WINDOWS and linux_relay_state_present(controller)
+    bridge_repair = relay_state and not has_linux_relay_modules()
+    if bridge_repair and semver(manifest['version']) <= semver(state['managerVersion']):
+        raise ValueError('Relay Manager repair needs a newer signed expanded package or verified maintenance')
     if semver(manifest['version']) == semver(state['managerVersion']):
         receipt = root/'opt/pawtalk-manager/versions'/state['managerVersion']/'verified.json'
         if json.loads(receipt.read_text()).get('sha256') != manifest['sha256']:
@@ -155,6 +191,8 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
     if semver(manifest['version']) <= semver(state['managerVersion']):
         return False
     destination = stage(root,manifest,keys,file)
+    if relay_state and not has_linux_relay_modules(destination/'manager/pawtalk_manager'):
+        raise ValueError('Installed DM Relay state requires a Manager package with Linux Relay support')
     # Compose comments/formatting changes do not cause a server restart.
     from .runtime import Runtime
     new_template = destination/'manager/compose.server.yaml'
@@ -164,6 +202,8 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
     # Compose includes its source filename in labels on some versions; service
     # config itself is otherwise deterministic. Normal config output omits those labels.
     if before != after:
+        if bridge_repair:
+            raise ValueError('Repair through the bridge cannot change the running Server configuration')
         controller.require_compatible_server(state)
     entry = controller.transaction(state,config,'manager-update')
     try:

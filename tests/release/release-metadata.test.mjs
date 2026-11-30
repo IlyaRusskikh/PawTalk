@@ -60,5 +60,6 @@ test('real component artifact builder signs exact digests/bundle bytes with sepa
     const listing = (await exec('tar',['-tzf',path.join(directory,'release/manager',manifest.bundle)],{windowsHide:true})).stdout;
     assert.match(listing,/manager\/pawtalk_manager\/cli.py/); assert.match(listing,/LICENSE/);
     assert.doesNotMatch(listing,/generated|__pycache__|\.exe|node_modules|local_debug/);
+    assert.doesNotMatch(listing,/manager\/pawtalk_manager\/relay_/);
   } finally { await rm(directory,{recursive:true,force:true}); }
 });

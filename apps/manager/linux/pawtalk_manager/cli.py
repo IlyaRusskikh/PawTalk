@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from . import bundles, preflight, release
-from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file
+from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file, valid_checkpoint_id
 from .controller import Controller, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
 from .runtime import run
 from .platforms import WINDOWS, TerminalMaintenance, WindowsConsole, admin, default_root, host, protect
@@ -710,8 +710,6 @@ def tui_relay_supervisor_actions(snapshot):
 
 
 def tui_relay_archive_actions(execute, snapshot):
-    from .relay_checkpoint_operator import _checkpoint_id
-
     state, service, _, _ = snapshot
     if state != 'checkpoint' or service not in ('active', 'inactive', 'failed'):
         return {}
@@ -722,9 +720,9 @@ def tui_relay_archive_actions(execute, snapshot):
             required = {'captureRuntime', 'retryOperation'}
             if isinstance(result, dict) and required <= result.keys() <= required | {'candidate'}:
                 runtime, operation = result['captureRuntime'], result['retryOperation']
-                if service == 'active' and operation is None and _checkpoint_id(runtime):
+                if service == 'active' and operation is None and valid_checkpoint_id(runtime):
                     return {'checkpoint-room': ('--runtime-id', runtime, '--yes')}
-                if service in ('inactive', 'failed') and runtime is None and _checkpoint_id(operation):
+                if service in ('inactive', 'failed') and runtime is None and valid_checkpoint_id(operation):
                     args = ('--checkpoint', operation)
                     actions = {'publish-room-checkpoint': (*args, '--yes')}
                     candidate = result.get('candidate')
@@ -1348,7 +1346,8 @@ def _relay_authority_status(controller):
     supervisor = _relay_supervisor_state() if registered else 'unregistered'
     start_allowed = False
     register_allowed = False
-    if registered is None or registered[1] == RELAY_SUPERVISOR_UNIT or supervisor in ('inactive', 'failed'):
+    if bundles.has_linux_relay_modules() and (
+            registered is None or registered[1] == RELAY_SUPERVISOR_UNIT or supervisor in ('inactive', 'failed')):
         try:
             controller.registered_relay_id()
         except (OSError, ValueError):
@@ -1373,6 +1372,12 @@ def relay_authority_command(controller, args):
         controller.provision_relay_authority(args.relay_id, args.generation)
         return 0
     _require_relay_host_manager(controller)
+    if not bundles.has_linux_relay_modules():
+        if args.action == 'archive-status':
+            print(json.dumps({'captureRuntime': None, 'retryOperation': None}))
+            return 0
+        if args.action not in ('status', 'stop'):
+            raise ValueError('DM Relay operations require a Manager package with Linux Relay support')
     if args.action == 'provision':
         controller.provision_relay_authority(args.relay_id, args.generation)
         return 0
@@ -1777,8 +1782,15 @@ def main(argv=None):
     if args.command == 'desktop':
         return desktop_main(args.root,args.action)
     if args.self_test:
-        for module in bundles.MODULES:
-            compile((source/'pawtalk_manager'/f'{module}.py').read_text(encoding='utf-8'),module,'exec')
+        modules = bundles.MODULES
+        package = source/'pawtalk_manager'
+        if not WINDOWS:
+            receipt = source.parent/'verified.json'
+            installed_relay = receipt.is_file() and json.loads(receipt.read_text(encoding='utf-8')).get('linuxRelay') is True
+            if installed_relay or any((package/f'{module}.py').exists() for module in bundles.LINUX_RELAY_MODULES):
+                modules = modules | bundles.LINUX_RELAY_MODULES
+        for module in modules:
+            compile((package/f'{module}.py').read_text(encoding='utf-8'),module,'exec')
         release.semver((source_file(source, 'VERSION')).read_text().strip())
         if not (source_file(source, 'compose.server.yaml')).is_file():
             return 1
@@ -1818,6 +1830,12 @@ def main(argv=None):
         # Let the interactive invitation request wait; watchdog/mutations remain
         # nonblocking so stopping maintenance from a foreground operation cannot deadlock.
         with lock(controller.directory/'operation.lock',timeout=10 if args.command in ('initial-admin','settings') else 0) as release_lock:
+            if (not WINDOWS and not bundles.has_linux_relay_modules()
+                    and bundles.linux_relay_state_present(controller)
+                    and args.command not in ('status', 'doctor')):
+                if (args.command != 'manager' or args.action != 'now' or not args.manifest
+                        or controller.journal.exists()):
+                    raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
             if (not WINDOWS and args.command not in ('status', 'doctor', 'health', 'start', 'stop')
                     and controller.relay_recovery.reset_lock_file.exists()):
                 # Holding operation.lock also fences reset startup after this probe.

@@ -14,6 +14,10 @@ if WINDOWS:
 else:
     import fcntl
 
+
+def valid_checkpoint_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) is not None and value != '0' * 32
+
 DEFAULTS = dict(PAWTALK_PORT='18443',
                 PAWTALK_CHAT_MAX_MB='128',PAWTALK_UPDATE_PROXY='true',
                 PAWTALK_BACKUP_KEEP='5',
