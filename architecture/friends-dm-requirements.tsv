@@ -88,7 +88,7 @@ requirement	dag_area	status	verification_reference	revision
 В87	A4, A5	open	-	-
 В88	A4, A5	partial	E-26, E-27, E-42	-
 В89	A5	partial	E-375	5bed5875
-В90	A5	open	-	-
+В90	A5	partial	E-463, E-464	dc35175
 В91	A5	partial	E-460	d578fdf
 В92	A5	partial	E-415, E-426, E-430, E-432, E-434, E-438	50d167ac
 В93	A5	partial	E-415	-
