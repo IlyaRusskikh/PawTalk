@@ -310,7 +310,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     captureForeground, identity, credentials });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
-    captureForeground, identity, devices: relayDevice, rosters: rosterReader,
+    captureForeground, identity, devices: relayDevice, rosters: rosterReader, deviceNames: credentials,
     writerTransfer: {
       credentials,
       async confirm({ role, profileId, profileKey, targetDeviceId, expectedRosterHead, transferFingerprint, retry }) {

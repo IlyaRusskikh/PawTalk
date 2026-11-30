@@ -61,7 +61,7 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, friendsIdentityRecovery, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
-    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, revokeFriendsOwnDevice,
+    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, renameFriendsOwnDevice, revokeFriendsOwnDevice,
     publishFriendsOwnRoster, refreshFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
@@ -93,7 +93,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       deviceRoster: listFriendsOwnDevices && onFriendsHistoryCleared
-        ? { list: listFriendsOwnDevices, revoke: revokeFriendsOwnDevice, publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
+        ? { list: listFriendsOwnDevices, rename: renameFriendsOwnDevice, revoke: revokeFriendsOwnDevice,
+          publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
           issueTransfer: issueFriendsRosterTransfer, acceptTransfer: acceptFriendsRosterTransfer,
           onClear: onFriendsHistoryCleared } : undefined,
       linkDevice: linkFriendsDevice,

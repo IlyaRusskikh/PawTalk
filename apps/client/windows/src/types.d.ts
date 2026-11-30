@@ -26,9 +26,10 @@ type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string 
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
 type FriendsDeviceRosterResult = { status: 'ready'; expiresAtMs: number; rosterHead: string; canRevoke: boolean;
   transfer?: { canIssue: boolean; canAccept: boolean; fenced: boolean; retryTargetDeviceId: string | null };
-  devices: Array<{ deviceId: string; current: boolean }> }
+  devices: Array<{ deviceId: string; current: boolean; name?: string | null; activity?: 'foreground-local' | 'unknown' }> }
   | { status: 'roster-expired' | 'locked' | 'unavailable' };
 type FriendsDeviceRevocationResult = { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' };
+type FriendsDeviceRenameResult = { status: 'saved' | 'invalid' | 'locked' | 'unavailable' };
 type FriendsRosterPublicationResult = { status: 'checked'; accepted: number; pending: number; quarantined: number }
   | { status: 'locked' | 'unavailable' };
 type FriendsRosterRefreshResult = { status: 'updated' | 'unchanged' | 'locked' | 'unavailable' };
@@ -241,6 +242,7 @@ interface Window {
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
+    renameFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string, name: string): Promise<FriendsDeviceRenameResult>;
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;
     refreshFriendsOwnRoster?(profileId: string): Promise<FriendsRosterRefreshResult>;

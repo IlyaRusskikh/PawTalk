@@ -276,8 +276,9 @@ async function run() {
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
   const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [];
-  const rosterTransferIssues = [], rosterTransferAccepts = [];
+  const rosterTransferIssues = [], rosterTransferAccepts = [], deviceNameEdits = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
+  window.desktop.renameFriendsOwnDevice = (...args) => deferred(deviceNameEdits, args);
   window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
   window.desktop.publishFriendsOwnRoster = (...args) => deferred(ownDevicePublications, args);
   window.desktop.refreshFriendsOwnRoster = (...args) => deferred(ownDeviceChecks, args);
@@ -374,7 +375,39 @@ async function run() {
     'Accepted authority did not expose current author actions');
   transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !transferDialog(), 'Transfer roster did not close');
+
+  const namesRoster = { ...deviceRoster, devices:[
+    { deviceId:selfDevice, current:true, name:'Desktop QA', activity:'foreground-local' },
+    { deviceId:linkedDevice, current:false, name:'Travel Paw', activity:'unknown' },
+  ] };
+  const renameLabel = 'Изменить имя устройства ' + linkedDevice;
+  const renameAction = () => [...(transferDialog()?.querySelectorAll('button') ?? [])]
+    .find(element => element.getAttribute('aria-label') === renameLabel && !element.disabled);
+  async function enterName(name) {
+    (await until(renameAction, 'Exact linked-device rename action did not appear')).click();
+    const field = await until(() => transferDialog()?.querySelector('input[type=text]'), 'Device name input did not open');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, name);
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+    await click('Сохранить');
+  }
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 10, [profileId])).resolve(namesRoster);
+  await until(() => shown('Travel Paw') && shown('Имена устройств видны только на этом компьютере.'), 'Private names did not render');
+  const renderedRow = deviceId => [...transferDialog().querySelectorAll('li')].find(item => item.textContent.includes(deviceId)).textContent;
+  check(renderedRow(selfDevice).includes('Paw открыт на этом устройстве') && renderedRow(linkedDevice).includes('Активность неизвестна') &&
+    !renderedRow(linkedDevice).includes('Paw открыт на этом устройстве'), 'Remote activity was inferred from roster membership');
+  await enterName('Hotel laptop');
+  (await request(deviceNameEdits, 0, [profileId, linkedDevice, namesRoster.rosterHead, 'Hotel laptop'])).resolve({ status:'saved' });
+  (await request(ownDeviceReads, 11, [profileId])).resolve({ ...namesRoster, devices:[namesRoster.devices[0],
+    { ...namesRoster.devices[1], name:'Hotel laptop' }] });
+  await until(() => shown('Hotel laptop') && !shown('Travel Paw'), 'Saved private name was not reread');
+  await enterName('Dismissed name');
+  const lateName = await request(deviceNameEdits, 1, [profileId, linkedDevice, namesRoster.rosterHead, 'Dismissed name']);
+  window.dispatchEvent(new Event('blur'));
+  lateName.resolve({ status:'saved' });
+  await until(() => !transferDialog() && !shown('Hotel laptop') && !shown('Dismissed name'), 'Blur left a private device name or late reply visible');
   delete window.desktop.listFriendsOwnDevices;
+  delete window.desktop.renameFriendsOwnDevice;
   delete window.desktop.revokeFriendsOwnDevice;
   delete window.desktop.publishFriendsOwnRoster;
   delete window.desktop.refreshFriendsOwnRoster;
