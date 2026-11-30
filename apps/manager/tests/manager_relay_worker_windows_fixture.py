@@ -96,6 +96,7 @@ def project_runtime_status_fixture(root):
     attestation = json.load(sys.stdin)
     overview = controller.read_windows_relay_overview(instance.directory, lambda: attestation)
     expected = {key: attestation['sample'][key] for key in ('observedAtMs', 'metrics')}
+    expected['state'] = {key: attestation['sample'][key] for key in ('desiredMode', 'appliedMode', 'health', 'pressure')}
     if 'disk' in attestation['sample']:
         expected['disk'] = attestation['sample']['disk']
     if overview['hostState'] != 'checkpoint' or overview['runtimeObservation'] != expected:

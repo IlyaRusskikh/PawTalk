@@ -98,15 +98,19 @@ class RelayRuntimeStatusTests(unittest.TestCase):
             with patch.object(operator, '_RUNTIME_STATUS_TIMEOUT', .25):
                 return operator._observe_current_runtime(listen, process, self.binding, self.secret, exact_head, self.cancel)
 
-    def test_private_status_round_trip_projects_only_observed_aggregates(self):
+    def test_private_status_round_trip_projects_mode_separately_from_counters(self):
         status = self.run_observation()
-        self.assertEqual(set(status), {'observedAtMs', 'metrics', 'disk'})
+        self.assertEqual(set(status), {'observedAtMs', 'metrics', 'disk', 'state'})
+        self.assertEqual(status['state'], {'desiredMode': 'running', 'appliedMode': None,
+                                          'health': 'unknown', 'pressure': 'unknown'})
         self.assertEqual(status['metrics'], {'profiles': {'value': 2}, 'connections': {'value': 1, 'limit': 3}})
         self.assertEqual({key: status['disk'][key] for key in ('freeBytes', 'minimum', 'recovery')},
                          {'freeBytes': 0, 'minimum': 20, 'recovery': 40})
 
     def test_only_clean_pre_response_close_falls_back_to_legacy(self):
-        self.assertNotIn('disk', self.run_observation(legacy=True))
+        observed = self.run_observation(legacy=True)
+        self.assertNotIn('disk', observed)
+        self.assertIsNone(observed['state']['appliedMode'])
         self.assertEqual(self.offers, [b'\x02', b''])
         with self.assertRaises(ValueError):
             self.run_observation(partial=True)

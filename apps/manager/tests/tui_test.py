@@ -96,6 +96,7 @@ def execute(*command):
         if relay_reads == 1:
             return 0, json.dumps({'hostState':'checkpoint','supervisorState':'active','startAllowed':True,
                 'mailboxReadiness':'unverified','runtimeObservation':{'observedAtMs':time.time_ns()//1000000,
+                    'state':{'desiredMode':'running','appliedMode':'paused-ingress','health':'unknown','pressure':'over-limit'},
                     'metrics':{'profiles':{'value':2,'limit':2},'externalProfiles':{'value':1,'limit':0},
                         'queueBytes':{'value':60,'limit':64},'attachmentBytes':{'value':0,'limit':128}}}})
         return 0, '{"hostState":"quarantined","supervisorState":"active","startAllowed":false,"mailboxReadiness":"unverified"}'
@@ -166,7 +167,8 @@ raise SystemExit(fullscreen_tui('en',execute))
             relay = wait_for(b'What to do')
             self.assertIn(b'Community: Server is not installed.',relay)
             self.assertIn(b'Host service: active',relay)
-            self.assertIn(b'Relay mode, intake and delivery are unconfirmed.',relay)
+            self.assertIn('UTC · Goal: running · Applied: intake paused'.encode(),relay)
+            self.assertIn(b'Relay delivery is unconfirmed.',relay)
             self.assertIn(b'admitted profiles 2 / 2',relay)
             self.assertIn(b'external profiles 1 / 0',relay)
             self.assertIn(b'At limit',relay)
@@ -330,6 +332,51 @@ raise SystemExit(fullscreen_tui('en',execute))
                         self.assertNotIn(at_limit,'\n'.join(status))
                         self.assertNotIn(over_limit,'\n'.join(status))
                         self.assertIn(cli.text('tui_relay_live',lang),status)
+
+    def test_relay_modes_expire_and_do_not_grant_supervisor_actions(self):
+        now = 1796000000000
+        for windows in (False, True):
+            for lang in ('ru', 'en'):
+                with self.subTest(windows=windows, lang=lang):
+                    panels = []
+                    states = iter((('checkpoint', now, None), ('checkpoint', now, 'paused-ingress'),
+                                   ('checkpoint', now - 5000, 'paused-ingress'), ('quarantined', now, 'paused-ingress')))
+
+                    def execute(*command):
+                        if command in (('tui-relay-overview',), ('relay-authority', 'status')):
+                            host, time_ms, mode = next(states)
+                            result = {'hostState': host, 'runtimeObservation': dict(
+                                observedAtMs=time_ms, metrics={}, state=dict(desiredMode='running',
+                                    appliedMode=mode, health='unknown', pressure='unknown'))}
+                            if not windows:
+                                result |= {'supervisorState': 'active', 'startAllowed': host == 'checkpoint',
+                                           'mailboxReadiness': 'unverified'}
+                            return 0, json.dumps(result)
+                        if command == ('status',):
+                            return 0, '{"installed":false}'
+                        return 1, ''
+
+                    def choose(_heading, items, *, status, selected):
+                        panels.append((items, status))
+                        return 0 if len(panels) < 4 else None
+
+                    with (patch.object(cli, 'WINDOWS', windows),
+                          patch.object(cli.sys, 'platform', 'win32' if windows else 'linux'),
+                          patch.object(cli.time, 'time_ns', return_value=now * 1000000)):
+                        cli.tui_relay_overview(execute, SimpleNamespace(lang=lang, choose=choose))
+                    for index, value in enumerate(('unknown', 'paused-ingress')):
+                        items, status = panels[index]
+                        self.assertIn(cli.text('tui_relay_modes', lang).format(
+                            time=time.strftime('%H:%M:%S', time.gmtime(now // 1000)),
+                            desired=cli.text('tui_relay_mode_running', lang),
+                            applied=cli.text('tui_relay_mode_' + value, lang)), status)
+                        self.assertIn(cli.text('tui_relay_delivery_unconfirmed', lang), status)
+                        self.assertIn(cli.text('tui_relay_metrics_unavailable', lang), status)
+                        self.assertEqual(cli.text('tui_relay_stop', lang) in items, not windows)
+                    for _, status in panels[2:]:
+                        self.assertIn(cli.text('tui_relay_live', lang), status)
+                        self.assertFalse(any(cli.text('tui_relay_mode_paused-ingress', lang) in line for line in status))
+                    self.assertNotIn(cli.text('tui_relay_restart', lang), panels[-1][0])
 
     def test_relay_capacity_reference_preserves_action_positions_and_only_reads(self):
         for lang in ('ru', 'en'):

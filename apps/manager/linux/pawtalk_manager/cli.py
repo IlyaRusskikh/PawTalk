@@ -136,6 +136,21 @@ MESSAGES = {
  'tui_relay_guide_windows':('В этом терминале доступны запись хоста и журнал восстановления. Проверьте локальные сведения или передайте код диагностики оператору.',
                           'This terminal can read the host record and recovery history. Check the local evidence or share the diagnostic code with the operator.'),
  'tui_relay_live':('Режим, приём и доставка Relay не подтверждены.','Relay mode, intake and delivery are unconfirmed.'),
+ 'tui_relay_modes':('На {time} UTC · Цель: {desired} · Факт: {applied}','At {time} UTC · Goal: {desired} · Applied: {applied}'),
+ 'tui_relay_mode_running':('работа','running'),
+ 'tui_relay_mode_paused-ingress':('пауза приёма','intake paused'),
+ 'tui_relay_mode_stopped':('остановка','stopped'),
+ 'tui_relay_mode_disabled':('отключён','disabled'),
+ 'tui_relay_mode_unknown':('не подтверждён','unconfirmed'),
+ 'tui_relay_delivery_unconfirmed':('Доставка Relay не подтверждена.','Relay delivery is unconfirmed.'),
+ 'tui_relay_health_healthy':('Relay исправен','Relay healthy'),
+ 'tui_relay_health_degraded':('Работа Relay нарушена','Relay degraded'),
+ 'tui_relay_health_quarantined':('Relay в карантине','Relay quarantined'),
+ 'tui_relay_pressure_normal':('нагрузка в норме','normal pressure'),
+ 'tui_relay_pressure_constrained':('нагрузка ограничена','constrained'),
+ 'tui_relay_pressure_over-limit':('лимит превышен','over limit'),
+ 'tui_relay_control_unavailable':('Управление службой Relay здесь недоступно.','Relay service controls are unavailable here.'),
+ 'tui_relay_pause_unavailable':('В Manager нельзя приостановить приём.','Manager cannot pause intake.'),
  'tui_relay_metrics':('Счётчики Relay на {time}','Relay counters at {time}'),
  'tui_relay_metrics_unavailable':('Текущие счётчики Relay недоступны','Current Relay counters are unavailable'),
  'tui_relay_at_limit':('Достигнут лимит','At limit'),
@@ -780,6 +795,20 @@ def _tui_relay_observation_fresh(observation):
     return observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000
 
 
+def _tui_relay_runtime_state(observation, lang):
+    state = observation.get('state') if _tui_relay_observation_fresh(observation) else None
+    if state is None:
+        return (text('tui_relay_live', lang),)
+    observed_at = time.strftime('%H:%M:%S', time.gmtime(observation['observedAtMs'] // 1000))
+    modes = text('tui_relay_modes', lang).format(
+        time=observed_at,
+        desired=text('tui_relay_mode_' + state['desiredMode'], lang),
+        applied=text('tui_relay_mode_' + (state['appliedMode'] or 'unknown'), lang))
+    condition = ' · '.join(text(f'tui_relay_{key}_{state[key]}', lang)
+                           for key in ('health', 'pressure') if state[key] != 'unknown')
+    return (modes, *((condition,) if condition else ()), text('tui_relay_delivery_unconfirmed', lang))
+
+
 def _tui_relay_capacity_reference(observation, lang):
     presets = (
         ('home', 50, 25, 2, 128, 14),
@@ -912,7 +941,6 @@ def tui_relay_reset_progress(lang,execute):
 
 def tui_relay_overview(execute, ui):
     lang = ui.lang
-    live = text('tui_relay_live',lang)
     guide_label = text('tui_relay_guide',lang)
     diagnostics = text('tui_relay_diagnostics',lang)
     progress = text('tui_relay_progress',lang)
@@ -939,9 +967,16 @@ def tui_relay_overview(execute, ui):
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
         capacity_index = len(items)
         items.append(capacity)
-        details = (community, host, supervisor, live)
+        details = (community, host, supervisor, *_tui_relay_runtime_state(observation, lang))
+        if not actions:
+            details += (text('tui_relay_control_unavailable', lang),)
+        else:
+            details += (text('tui_relay_pause_unavailable', lang),)
         if _tui_relay_observation_fresh(observation):
-            details += _tui_relay_metrics(observation, lang)
+            if observation['metrics'] or 'disk' in observation:
+                details += _tui_relay_metrics(observation, lang)
+            else:
+                details += (text('tui_relay_metrics_unavailable', lang),)
         elif state == 'checkpoint' and (WINDOWS or service == 'active'):
             details += (text('tui_relay_metrics_unavailable', lang),)
         choice = ui.choose(text('tui_relay',lang),items,status=details,selected=selected)
@@ -961,7 +996,8 @@ def tui_relay_overview(execute, ui):
                 guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
             while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
-                ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{live}')
+                status = '\n'.join(_tui_relay_runtime_state(observation, lang))
+                ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{status}')
         elif choice == capacity_index:
             current = observation if _tui_relay_observation_fresh(observation) else None
             ui.show(capacity, _tui_relay_capacity_reference(current, lang))

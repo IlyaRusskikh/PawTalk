@@ -1,7 +1,7 @@
 """Decode a private v1 Relay host snapshot from an authenticated host adapter.
 
-This module only decodes snapshots. It does not open a transport, check
-observation freshness, discover capabilities, or expose controls.
+The host adapter verifies the transport and authority. The projection retains
+only the authenticated status and counters needed by Manager views.
 """
 import json
 import re
@@ -17,6 +17,7 @@ _REQUIRED_FIELDS = frozenset({
 })
 _OPTIONAL_FIELDS = frozenset({'reason', 'metrics', 'disk'})
 _DISK_FIELDS = frozenset({'observedAtMs', 'expiresAtMs', 'freeBytes', 'minimum', 'recovery'})
+_RUNTIME_STATE_FIELDS = frozenset({'desiredMode', 'appliedMode', 'health', 'pressure'})
 
 
 class RelayStatusState(StrEnum):
@@ -146,6 +147,22 @@ def _validate_disk(value, observed_at_ms):
     return value
 
 
+def _decode_runtime_state(value, metrics):
+    desired_mode = RelayMode(value['desiredMode'])
+    applied_mode = None if value['appliedMode'] is None else RelayMode(value['appliedMode'])
+    health = RelayHealth(value['health'])
+    reason = None if value.get('reason') is None else RelayHealthReason(value['reason'])
+    if reason not in _HEALTH_REASONS[health]:
+        raise ValueError('Health and reason disagree')
+    if health == RelayHealth.QUARANTINED and applied_mode in (RelayMode.RUNNING, RelayMode.PAUSED_INGRESS):
+        raise ValueError('An active relay mode cannot be applied during quarantine')
+    pressure = RelayPressure(value['pressure'])
+    above_limit = any(metric.limit is not None and metric.value > metric.limit for metric in metrics)
+    if (pressure == RelayPressure.OVER_LIMIT) != above_limit:
+        raise ValueError('Pressure and measured limits disagree')
+    return desired_mode, applied_mode, health, reason, pressure
+
+
 def _decode_snapshot(value, expected_server_id):
     if not _REQUIRED_FIELDS <= value.keys() <= _REQUIRED_FIELDS | _OPTIONAL_FIELDS:
         raise ValueError('Invalid relay status fields')
@@ -156,15 +173,6 @@ def _decode_snapshot(value, expected_server_id):
             or not _bounded_integer(observed_at_ms, minimum=1)):
         raise ValueError('Invalid relay observation')
 
-    desired_mode = RelayMode(value['desiredMode'])
-    applied_mode = None if value['appliedMode'] is None else RelayMode(value['appliedMode'])
-    health = RelayHealth(value['health'])
-    reason = None if value.get('reason') is None else RelayHealthReason(value['reason'])
-    if reason not in _HEALTH_REASONS[health]:
-        raise ValueError('Health and reason disagree')
-    if health == RelayHealth.QUARANTINED and applied_mode in (RelayMode.RUNNING, RelayMode.PAUSED_INGRESS):
-        raise ValueError('An active relay mode cannot be applied during quarantine')
-
     metrics = _decode_metrics(value.get('metrics', {}))
     by_name = {metric.name: metric for metric in metrics}
     profiles = by_name.get(RelayMetricName.PROFILES)
@@ -174,13 +182,7 @@ def _decode_snapshot(value, expected_server_id):
             raise ValueError('External profiles exceed the total profile count')
         if profiles.limit is not None and external.limit is not None and external.limit > profiles.limit:
             raise ValueError('External profile limit exceeds the total profile limit')
-    pressure = RelayPressure(value['pressure'])
-    above_limit = any(metric.limit is not None and metric.value > metric.limit for metric in metrics)
-    # The producer must report pressure explicitly. Counters may validate that
-    # report, but are never used to manufacture a pressure or health state.
-    if (pressure == RelayPressure.OVER_LIMIT) != above_limit:
-        raise ValueError('Pressure and measured limits disagree')
-
+    desired_mode, applied_mode, health, reason, pressure = _decode_runtime_state(value, metrics)
     disk = _validate_disk(value['disk'], observed_at_ms) if 'disk' in value else None
     return RelaySnapshot(server_id, observed_at_ms, desired_mode, applied_mode, health, reason, pressure, metrics, disk)
 
@@ -214,24 +216,38 @@ def _decode_status(raw, expected_server_id):
 
 
 def decode_verified_runtime_projection(raw):
-    """Project metrics after the caller has bound the bytes to the exact runtime and authority."""
+    """Project status after the caller has bound the bytes to the exact runtime and authority."""
     status = _decode_status(raw, None)
-    if status.state != RelayStatusState.AVAILABLE or not status.snapshot.metrics:
+    if status.state != RelayStatusState.AVAILABLE:
         raise ValueError('Verified Relay response did not contain runtime observations')
-    observation = {'observedAtMs': status.snapshot.observed_at_ms,
+    snapshot = status.snapshot
+    observation = {'observedAtMs': snapshot.observed_at_ms,
                    'metrics': {metric.name.value: {'value': metric.value, **({} if metric.limit is None else {'limit': metric.limit})}
-                               for metric in status.snapshot.metrics}}
-    if status.snapshot.disk is not None:
-        observation['disk'] = status.snapshot.disk
+                               for metric in snapshot.metrics},
+                   'state': {'desiredMode': snapshot.desired_mode.value,
+                             'appliedMode': snapshot.applied_mode.value if snapshot.applied_mode is not None else None,
+                             'health': snapshot.health.value, 'pressure': snapshot.pressure.value}}
+    if snapshot.reason is not None:
+        observation['state']['reason'] = snapshot.reason.value
+    if snapshot.disk is not None:
+        observation['disk'] = snapshot.disk
     return observation
 
 
 def validate_runtime_projection(value, *, now_ms):
     required = {'observedAtMs', 'metrics'}
-    if (not isinstance(value, dict) or not required <= value.keys() <= required | {'disk'}
+    if (not isinstance(value, dict) or not required <= value.keys() <= required | {'disk', 'state'}
             or not _bounded_integer(value['observedAtMs'], minimum=1)
-            or not 0 <= now_ms - value['observedAtMs'] < 5000 or not _decode_metrics(value['metrics'])):
+            or not 0 <= now_ms - value['observedAtMs'] < 5000):
         raise ValueError('Relay runtime observation is unavailable or stale')
+    metrics = _decode_metrics(value['metrics'])
+    if 'state' in value:
+        state = value['state']
+        if not isinstance(state, dict) or not _RUNTIME_STATE_FIELDS <= state.keys() <= _RUNTIME_STATE_FIELDS | {'reason'}:
+            raise ValueError('Invalid verified Relay runtime state')
+        _decode_runtime_state(state, metrics)
+    elif not metrics:
+        raise ValueError('Relay runtime observation is unavailable')
     if 'disk' in value and _validate_disk(value['disk'], value['observedAtMs'])['expiresAtMs'] <= now_ms:
-        return {key: value[key] for key in required}
+        return {key: entry for key, entry in value.items() if key != 'disk'}
     return value

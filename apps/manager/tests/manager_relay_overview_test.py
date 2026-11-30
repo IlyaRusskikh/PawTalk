@@ -171,6 +171,7 @@ class RelayOverviewTest(unittest.TestCase):
             result = read_windows_relay_overview(self.directory, lambda: signed)
             self.assertEqual(result, baseline | {'runtimeObservation': {
                 'observedAtMs': sample['observedAtMs'], 'metrics': sample['metrics'],
+                'state': {'desiredMode': 'running', 'appliedMode': None, 'health': 'unknown', 'pressure': 'unknown'},
             }})
             self.assertEqual(read_windows_relay_overview(self.directory, lambda: signed | {'head': self.successor}), baseline)
             self.write('transaction.json', {'state': 'validation'})

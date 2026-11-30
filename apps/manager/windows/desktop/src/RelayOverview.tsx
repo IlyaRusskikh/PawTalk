@@ -14,12 +14,29 @@ const capacityReference = [
   {label: 'relayPresetRetention', values: [14, 30, 30]},
 ];
 type MetricName = keyof typeof metricLabels;
+const modeLabels = {
+  running: 'relayModeRunning', 'paused-ingress': 'relayModePaused', stopped: 'relayModeStopped', disabled: 'relayModeDisabled',
+};
+const healthLabels = {healthy: 'relayHealthHealthy', degraded: 'relayHealthDegraded', quarantined: 'relayHealthQuarantined'};
+const pressureLabels = {normal: 'relayPressureNormal', constrained: 'relayPressureConstrained', 'over-limit': 'relayOverLimit'};
+type RelayMode = keyof typeof modeLabels;
+type RuntimeState = {
+  desiredMode: RelayMode;
+  appliedMode: RelayMode | null;
+  health: keyof typeof healthLabels | 'unknown';
+  pressure: keyof typeof pressureLabels | 'unknown';
+};
 type DiskObservation = {observedAtMs: number; expiresAtMs: number; freeBytes: number; minimum: number; recovery: number};
 type RuntimeObservation = {
   observedAtMs: number;
   metrics: Partial<Record<MetricName, {value: number; limit?: number}>>;
+  state?: RuntimeState;
   disk?: DiskObservation;
 };
+
+function runtimeLabel(labels: Readonly<Record<string, string>>, value: unknown) {
+  return typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : undefined;
+}
 const runtimeObservationLifetimeMs = 5000;
 type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
@@ -107,15 +124,22 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
     const timeout = window.setTimeout(() => setDiskExpiresAt(null), remaining);
     return () => window.clearTimeout(timeout);
   }, [disk]);
-  const metrics = observation && expiresAt === observation.observedAtMs + runtimeObservationLifetimeMs && Date.now() < expiresAt ?
+  const fresh = observation && expiresAt === observation.observedAtMs + runtimeObservationLifetimeMs && Date.now() < expiresAt
+    ? observation : undefined;
+  const metrics = fresh ?
     (Object.keys(metricLabels) as MetricName[]).map(name => {
-      const metric = observation.metrics?.[name];
+      const metric = fresh.metrics?.[name];
       if (!metric || !Number.isSafeInteger(metric.value) || metric.value < 0 ||
           (metric.limit !== undefined && (!Number.isSafeInteger(metric.limit) || metric.limit < 0))) return null;
       return {name, value: metric.value, limit: metric.limit};
     }).filter(metric => metric !== null) : [];
-  const currentDisk = disk && metrics.length && diskExpiresAt === disk.expiresAtMs && Date.now() < disk.expiresAtMs
+  const currentDisk = fresh && disk && diskExpiresAt === disk.expiresAtMs && Date.now() < disk.expiresAtMs
     ? disk : undefined;
+  const runtime = fresh?.state;
+  const desired = runtimeLabel(modeLabels, runtime?.desiredMode);
+  const applied = desired ? runtimeLabel(modeLabels, runtime?.appliedMode) : undefined;
+  const health = desired ? runtimeLabel(healthLabels, runtime?.health) : undefined;
+  const pressure = desired ? runtimeLabel(pressureLabels, runtime?.pressure) : undefined;
   const hostStatus = request === 'idle' ? 'relayWaiting' : request === 'reading' ? 'relayReading' :
     record ? hostStatusKeys[record.hostState] : 'relayRecordUnavailable';
   const current = record?.recovery.available ? record.recovery.current : null;
@@ -127,13 +151,22 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
         <h2 id="relay-service-heading">{t('relayServices')}</h2>
         <dl className="relay-facts">
           <dt>Community</dt><dd>{communityStatus}</dd>
+          <dt>{t('relayRuntimeGoal')}</dt><dd>{t(desired ?? 'relayModeUnconfirmed')}</dd>
+          <dt>{t('relayRuntimeApplied')}</dt><dd>{t(applied ?? 'relayModeUnconfirmed')}</dd>
+          {desired && fresh && <><dt>{t('relayModeObservedAt')}</dt>
+            <dd><time dateTime={new Date(fresh.observedAtMs).toISOString()}>
+              {new Intl.DateTimeFormat(language, {timeStyle: 'medium'}).format(fresh.observedAtMs)}
+            </time></dd></>}
+          {health && <><dt>{t('relayRuntimeHealth')}</dt><dd>{t(health)}</dd></>}
+          {pressure && <><dt>{t('relayRuntimePressure')}</dt><dd>{t(pressure)}</dd></>}
           <dt>{t('relayDelivery')}</dt><dd>{t('relayDeliveryUnconfirmed')}</dd>
         </dl>
-        {record?.hostState === 'checkpoint' && (observation && metrics.length ? <>
+        <p>{t('relayControlsUnavailable')}</p>
+        {record?.hostState === 'checkpoint' && (fresh && (metrics.length || currentDisk) ? <>
           <h3>{t('relayRuntimeCounters')}</h3>
           <dl className="relay-facts">
             <dt>{t('relayObservedAt')}</dt>
-            <dd><time dateTime={new Date(observation.observedAtMs).toISOString()}>{new Intl.DateTimeFormat(language, {timeStyle: 'medium'}).format(observation.observedAtMs)}</time></dd>
+            <dd><time dateTime={new Date(fresh.observedAtMs).toISOString()}>{new Intl.DateTimeFormat(language, {timeStyle: 'medium'}).format(fresh.observedAtMs)}</time></dd>
             {metrics.map(({name, value, limit}) => {
               const capacity = name !== 'grantRecords' && limit !== undefined && value >= limit
                 ? (value > limit ? 'over-limit' : 'at-limit') : null;

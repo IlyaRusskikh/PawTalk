@@ -7,12 +7,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 from pawtalk_manager.relay_status import (
     RelayHealth, RelayHealthReason, RelayMetric, RelayMetricName, RelayMode,
     RelayPressure, RelayStatusState, decode_relay_status,
+    decode_verified_runtime_projection, validate_runtime_projection,
 )
 
 
 _SERVER_ID = 'a' * 32
 _OBSERVED_AT = 1_795_665_600_000
 _MAX_INTEGER = 2**53 - 1
+
+
+class RelayRuntimeProjectionTests(unittest.TestCase):
+    def test_state_only_attestation_retains_confirmed_pause_and_omits_expired_disk(self):
+        state = {'desiredMode': 'running', 'appliedMode': 'paused-ingress',
+                 'health': 'degraded', 'reason': 'broker', 'pressure': 'unknown'}
+        raw = json.dumps(snapshot(**state, disk={'observedAtMs': _OBSERVED_AT - 1, 'expiresAtMs': _OBSERVED_AT + 1,
+                                                 'freeBytes': 0, 'minimum': 20, 'recovery': 40})).encode()
+        observed = decode_verified_runtime_projection(raw)
+        self.assertEqual(observed['state'], state)
+        self.assertEqual(validate_runtime_projection(observed, now_ms=_OBSERVED_AT + 1),
+                         {'observedAtMs': _OBSERVED_AT, 'metrics': {}, 'state': state})
+        with self.assertRaises(ValueError):
+            validate_runtime_projection(observed, now_ms=_OBSERVED_AT + 5000)
+
+    def test_a_metrics_only_bridge_does_not_infer_current_mode(self):
+        legacy = {'observedAtMs': _OBSERVED_AT, 'metrics': {'profiles': {'value': 2}}}
+        self.assertEqual(validate_runtime_projection(legacy, now_ms=_OBSERVED_AT), legacy)
+        with self.assertRaises(ValueError):
+            validate_runtime_projection(legacy | {'state': {'desiredMode': 'running'}}, now_ms=_OBSERVED_AT)
 
 
 def snapshot(**overrides):
