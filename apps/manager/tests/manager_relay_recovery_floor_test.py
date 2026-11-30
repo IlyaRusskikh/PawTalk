@@ -1,6 +1,7 @@
 """Managed compatibility boundaries for the local Relay floor."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -12,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -443,6 +445,55 @@ class RecoveryFloorTests(unittest.TestCase):
                                                    checkpoint_state_binding=digest, checkpoint_binding=binding):
                             self.fail('an omitted, wrong or duplicate checkpoint state digest was accepted')
                     process.return_value.close.assert_called_once()
+
+    @requires_linux_root
+    def test_terminal_checkpoint_launch_requests_no_restart_and_checks_docker_policy(self):
+        with self.relay_launch_fixture() as (compose, authority, binding, _secret):
+            stage = self.checkpoint_stage_fixture(binding['runtimeId'])
+            _, _, snapshot = self.relay_process_fixture(preserve_floor=True)
+            snapshot['Mounts'][0]['Source'] = str(authority)
+            self.checkpoint_mount_fixture(snapshot, binding, stage)
+            snapshot['Mounts'].append(dict(Type='volume', Name=self.state['volume'], Destination='/data', RW=True))
+            snapshot['HostConfig']['RestartPolicy'] = {'Name': 'unless-stopped'}
+            snapshot['RestartCount'] = 0
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container', return_value=snapshot)):
+                with self.assertRaisesRegex(ValueError, 'restart policy disabled'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage, terminal_checkpoint=True)
+                options = json.loads(launch.call_args.kwargs['_override'])['services']['server']
+                self.assertEqual(options['restart'], 'no')
+                snapshot['HostConfig']['RestartPolicy']['Name'] = 'no'
+                compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage, terminal_checkpoint=True)
+                compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+                self.assertNotIn('restart', json.loads(launch.call_args.kwargs['_override'])['services']['server'])
+
+    def test_terminal_checkpoint_observes_same_docker_epoch_before_and_after_exit(self):
+        _, _, live = self.relay_process_fixture()
+        live['State']['Status'] = 'running'
+        live['HostConfig']['RestartPolicy'] = {'Name': 'no'}
+        live['RestartCount'] = 0
+        volume = self.state['volume']
+        live['Mounts'].append(dict(Type='volume', Name=volume, Destination='/data', RW=True))
+        epoch = (live['Id'], live['State']['Pid'], live['State']['StartedAt'])
+        exited = deepcopy(live)
+        exited['State'].update(Pid=0, Status='exited', Running=False)
+        with (patch.dict(os.environ, {'DOCKER_HOST': 'tcp://different-daemon.invalid:2375'}),
+              patch.object(runtime, 'run', side_effect=[json.dumps([record]).encode() for record in (live, live, exited)]) as inspect,
+              ThreadPoolExecutor(max_workers=1) as worker):
+            worker.submit(runtime._verify_terminal_relay_epoch, epoch, volume, stopped=False, deadline=time.monotonic()+2).result()
+            worker.submit(runtime._verify_terminal_relay_epoch, epoch, volume, stopped=True, deadline=time.monotonic()+2).result()
+        self.assertEqual([call.args for call in inspect.call_args_list], [([*LOCAL_DOCKER, 'inspect', live['Id']],)] * 3)
+        for call in inspect.call_args_list:
+            self.assertNotIn('DOCKER_HOST', call.kwargs['env'])
+        changed = deepcopy(exited)
+        changed['State']['StartedAt'] = 'replacement'
+        other_volume = deepcopy(exited)
+        other_volume['Mounts'][-1]['Name'] = volume + '-other'
+        for rejected in (changed, {**exited, 'RestartCount': 1}, other_volume):
+            with (self.subTest(snapshot=rejected), patch.object(runtime, 'run', return_value=json.dumps([rejected]).encode()),
+                  self.assertRaisesRegex(ValueError, 'Terminal Relay checkpoint')):
+                runtime._verify_terminal_relay_epoch(epoch, volume, stopped=True, deadline=time.monotonic()+2)
 
     @requires_linux_root
     def test_relay_start_attaches_one_readonly_stdin_override_and_resolves_owned_server(self):

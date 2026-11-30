@@ -1268,7 +1268,7 @@ class Controller:
             yield authority['relayId']
 
     def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None,
-                              checkpoint_stage=None, checkpoint_job=None):
+                              checkpoint_stage=None, checkpoint_job=None, terminal_checkpoint=False):
         """Run one supervised Relay launch and an optional trusted checkpoint job.
 
         The paired stage factory receives the fresh runtime binding and owns
@@ -1283,6 +1283,8 @@ class Controller:
         if ((checkpoint_stage is not None or checkpoint_job is not None)
                 and not (callable(checkpoint_stage) and callable(checkpoint_job))):
             raise ValueError('Relay checkpoint staging and job must be enabled together')
+        if terminal_checkpoint and checkpoint_job is None:
+            raise ValueError('Terminal Relay checkpoint requires a checkpoint job')
         from .relay_final_checkpoint import _LOCK_FILE, _invalidate_checkpoint_for_writer_launch_locked
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
@@ -1303,6 +1305,8 @@ class Controller:
                         raise ValueError('Relay checkpoint installed Server state changed')
                     state_binding = hashlib.sha256(installed).hexdigest()
                     stage_options.update(checkpoint_directory=directory, checkpoint_state_binding=state_binding)
+                    if terminal_checkpoint:
+                        stage_options['terminal_checkpoint'] = True
                 run_directory, listener, secret = resources.enter_context(
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)

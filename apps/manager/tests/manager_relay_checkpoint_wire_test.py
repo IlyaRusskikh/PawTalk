@@ -445,9 +445,15 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                     export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
                 self.assertEqual(child.stdout.read(2), b'RE')  # Closed channel, never an authenticated release.
                 return raised.exception.archive_path, deadline
+            states = []
+            def verify(*, stopped, deadline):
+                self.assertLess(time.monotonic(), deadline)
+                states.append(stopped)
+            process._checkpoint_stop_verifier = verify
             path = export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
             self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
             self.assertEqual(child.stdout.read(), b'R')
+            self.assertEqual(states, [False, True])
             return path, deadline
 
     def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
