@@ -34,13 +34,15 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "", false) })
 	t.Run("scoped managed input", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "", true) })
 	t.Run("scoped terminal checkpoint", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "terminal", true) })
+	t.Run("scoped embedded checkpoint", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "embedded", true) })
 	t.Run("changed installed bytes", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "installed bytes", false) })
 	t.Run("wrong volume owner", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "volume owner", false) })
 }
 
 func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState string, managedInput bool) {
 	t.Helper()
-	terminalMode := changedState == "terminal"
+	embedded := changedState == "embedded"
+	terminalMode := changedState == "terminal" || embedded
 	if terminalMode {
 		changedState = ""
 	}
@@ -188,8 +190,15 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 			t.Fatal(err)
 		}
 		defer capability.close()
+		brokerLimit := int64(1024)
+		if embedded {
+			if err := capability.openBroker(root, dir, binding, descriptor, nil); err != nil {
+				t.Fatal(err)
+			}
+			brokerLimit = 64 << 10
+		}
 		terminal = &windowsRelayTerminalCapture{launch: capability, stateBinding: stateBinding,
-			limits:   windowsRelayCheckpointLimits{AttachmentLimit: 2, TotalLimit: 16 << 20, BrokerLimit: 1024},
+			limits:   windowsRelayCheckpointLimits{AttachmentLimit: 2, TotalLimit: 16 << 20, BrokerLimit: brokerLimit},
 			requests: make(chan windowsRelayCheckpointRequest),
 			command: func(ctx context.Context, args []string) *exec.Cmd {
 				cmd := exec.CommandContext(ctx, python, append([]string{"-B", "-I", fixture}, args...)...)
@@ -210,6 +219,9 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		}
 		if terminalMode {
 			args[2] = "serve-scoped-terminal-checkpoint"
+		}
+		if embedded {
+			args[2] = "serve-scoped-embedded-checkpoint"
 		}
 		return args
 	}, dir, environment, 0, descriptor, payload, nil, managedInput, capability)
@@ -338,6 +350,9 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 	if terminalMode {
 		const ready = "fixture-checkpoint-ready"
 		for {
+			if diagnostic, err := os.ReadFile(filepath.Join(dir, "fixture-checkpoint-start-error")); err == nil {
+				t.Fatalf("embedded Relay fixture did not start: %s", diagnostic)
+			}
 			if _, err := os.Stat(filepath.Join(dir, ready)); err == nil {
 				break
 			} else if !errors.Is(err, os.ErrNotExist) || ctx.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {

@@ -22,7 +22,7 @@ import (
 )
 
 func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit, installedRoot string,
-	managedInput, terminalCheckpoint bool) {
+	managedInput, terminalCheckpoint, embedded bool) {
 	t.Helper()
 	if !filepath.IsAbs(directory) || (installedRoot == "" && filepath.Base(directory) != "fixture-server") || !filepath.IsAbs(livekit) {
 		t.Fatal("invalid standalone fixture paths")
@@ -145,7 +145,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 		}
 	}
 	if terminalCheckpoint {
-		serveWindowsRelayTerminalFixture(t, ctx, runtime, state, certificate, directory, binding, policy, ownerWithPolicy, listener)
+		serveWindowsRelayTerminalFixture(t, ctx, runtime, state, certificate, directory, binding, policy, ownerWithPolicy, listener, embedded)
 		return
 	}
 
@@ -210,7 +210,7 @@ func (broker *windowsTerminalFixtureBroker) freezeFinalRelayBrokerCheckpoint(ctx
 
 func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime *protectedRuntime, state serverState,
 	certificate tls.Certificate, directory string, binding relayHostBinding, policy standaloneRelayPolicy,
-	ownerWithPolicy func(standaloneRelayPolicy) standaloneRelayOwner, listener net.Listener) {
+	ownerWithPolicy func(standaloneRelayPolicy) standaloneRelayOwner, listener net.Listener, embedded bool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -221,10 +221,23 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 		binding: binding,
 		ready:   make(chan struct{}),
 	}
-	policy.broker = broker
+	var exchangeDevices [2]managedRelayExchangeDevice
+	brokerLimit := int64(1024)
+	if embedded {
+		policy.broker = nil
+		policy.embeddedBroker = true
+		policy.queue.DeviceBrokerBudget = &relaypolicy.DeviceMailboxBrokerBudget{
+			MaxRecords: 8, MaxBytes: 8 << 10, PayloadOverheadBytes: 512, MarkerBytes: 512,
+		}
+		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+		policy, exchangeDevices = enhancedManagedRelayExchangePolicy(t, policy, scope)
+		brokerLimit = 64 << 10
+	} else {
+		policy.broker = broker
+	}
 	policy.checkpoint = &relayCheckpointWirePolicy{
 		maxAttachments:     2,
-		maxBrokerBytes:     1024,
+		maxBrokerBytes:     brokerLimit,
 		retainUntilRelease: true,
 		requirePaused: func(observed relayHostBinding) error {
 			if observed != binding {
@@ -245,6 +258,16 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 		ready <- handler.mailbox
 		return handler, release, nil
 	}
+	if embedded {
+		provisioned := provisionedManagedRelayExchangeOwner(base, exchangeDevices, ready)
+		relayOwner = func(ctx context.Context, store *membershipStore, room string) (*relayMailboxHTTPHandler, func(), error) {
+			handler, stop, err := provisioned(ctx, store, room)
+			if err != nil {
+				_ = os.WriteFile(filepath.Join(directory, "fixture-checkpoint-start-error"), []byte(err.Error()), 0600)
+			}
+			return handler, stop, err
+		}
+	}
 	ended := make(chan struct{})
 	var serverError error
 	go func() {
@@ -259,9 +282,13 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 		}
 	}()
 	mailbox := waitManagedRelayExchangeMailbox(t, ctx, ready)
-	peer := managedRelayExchangePeer(t, ctx, listener.Addr().String(), certificate)
-	if err := peer.connection.Close(); err != nil {
-		t.Fatal(err)
+	if embedded {
+		verifyManagedStandaloneRelayExchange(t, ctx, listener.Addr().String(), certificate, mailbox, exchangeDevices)
+	} else {
+		peer := managedRelayExchangePeer(t, ctx, listener.Addr().String(), certificate)
+		if err := peer.connection.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	head, err := mailbox.gate.authority.readStartupHead(ctx)
 	if err != nil {
@@ -279,6 +306,13 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 		t.Fatal("checkpoint Manager did not stop the Server through managed stdin", ctx.Err())
 	}
 	<-ended
+	if embedded {
+		realBroker, valid := mailbox.broker.(*embeddedRelayBroker)
+		if !valid || realBroker.server != nil || realBroker.stream != nil {
+			t.Fatal("qualified Windows Relay did not close the exact embedded broker")
+		}
+		return
+	}
 	if !slices.Contains(broker.trace, "verify") || !slices.Contains(broker.trace, "retire") || slices.Contains(broker.trace, "close") {
 		t.Fatalf("checkpoint broker was not verified and retired: %v", broker.trace)
 	}

@@ -33,15 +33,20 @@ func qualifyWindowsRelayCheckpoint(policy standaloneRelayPolicy, stateBinding st
 		policy.attachments == nil || policy.attachments.limits.MaxReservations > configured.maxAttachments {
 		return relayCheckpointWirePolicy{}, errRelayCheckpointWireDenied
 	}
-	_, staged := policy.broker.(relayBrokerCheckpointProvider)
-	_, retained := policy.broker.(relayFinalBrokerCheckpointProvider)
 	_, bounded := relayCheckpointReplyLimit(configured.maxAttachments)
-	if !staged || !retained || !bounded {
+	if !bounded || (!policy.embeddedBroker && !windowsRelayCanCheckpointBroker(policy.broker)) ||
+		(policy.embeddedBroker && policy.broker != nil) {
 		return relayCheckpointWirePolicy{}, errRelayCheckpointWireDenied
 	}
 	qualified := *configured
 	qualified.stateBinding = stateBinding
 	return qualified, nil
+}
+
+func windowsRelayCanCheckpointBroker(broker relayDeviceBroker) bool {
+	_, staged := broker.(relayBrokerCheckpointProvider)
+	_, retained := broker.(relayFinalBrokerCheckpointProvider)
+	return staged && retained
 }
 
 type windowsRelayCheckpoint struct {

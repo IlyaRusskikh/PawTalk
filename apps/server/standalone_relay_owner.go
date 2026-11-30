@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -154,7 +155,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	consent, err := policy.consentMailboxPolicy()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("validate Relay consent policy: %w", err)
 	}
 	directRoute := policy.directRoute
 	if consent != nil {
@@ -195,7 +196,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
 		time.Now, transport.observe, transport.genesis); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("verify Relay Host authority: %w", err)
 	}
 	if consent != nil && consent.sibling != nil {
 		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {
@@ -214,7 +215,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if policy.embeddedBroker {
 		broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("open embedded Relay broker: %w", err)
 		}
 		mailbox.broker = broker
 		embeddedFiles = payload.files
@@ -235,7 +236,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		}
 		mailbox.attachments, err = newRelayAttachmentMailbox(gate, files, directRoute, policy.attachments.limits)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("open Relay attachment storage: %w", err)
 		}
 	}
 	stopCheckpoint, err := startStandaloneRelayCheckpoint(ctx, mailbox, policy.checkpoint)
@@ -288,7 +289,7 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		return err
 	}
 	if err := gate.withCurrent(ctx, inspect); err != nil {
-		return nil, empty, err
+		return nil, empty, fmt.Errorf("inspect pinned Relay broker budgets: %w", err)
 	}
 	payload, err := policy.openEmbeddedPayload(scope)
 	if err != nil || payload.close == nil {
@@ -326,7 +327,7 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 	if err != nil {
 		broker.Close()
 		payload.close()
-		return nil, empty, err
+		return nil, empty, fmt.Errorf("persist Relay broker budgets: %w", err)
 	}
 	return broker, payload, nil
 }

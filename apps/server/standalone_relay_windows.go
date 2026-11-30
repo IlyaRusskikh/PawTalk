@@ -52,24 +52,45 @@ func prepareStandaloneWindowsRelay(ctx context.Context, store *membershipStore, 
 
 func prepareStandaloneWindowsRelayBootstrap(ctx context.Context, store *membershipStore, owner *windows.SID,
 	binding relayHostBinding, genesis string, policy standaloneRelayPolicy, bootstrap *relayWindowsBootstrap) (*relayMailboxHTTPHandler, func(), error) {
-	// The existing bootstrap handle authorizes attachments only. It cannot
-	// authorize opening JetStream by a path derived from that handle.
-	if policy.embeddedBroker || policy.openEmbeddedPayload != nil {
+	return prepareStandaloneWindowsRelayPayload(ctx, store, owner, binding, genesis, policy, bootstrap, nil)
+}
+
+func prepareStandaloneWindowsRelayPayload(ctx context.Context, store *membershipStore, owner *windows.SID,
+	binding relayHostBinding, genesis string, policy standaloneRelayPolicy, bootstrap *relayWindowsBootstrap,
+	openBroker func() (*windowsRelayBrokerLease, error)) (*relayMailboxHTTPHandler, func(), error) {
+	if policy.embeddedBroker != (openBroker != nil) || policy.openEmbeddedPayload != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
 	var payload *windowsRelayAttachmentLease
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 	if bootstrap.payload != 0 {
-		if policy.attachments == nil || policy.attachments.files != nil || !windowsRelayPayloadMatchesScope(bootstrap.payload, binding) {
+		if policy.attachments == nil || policy.attachments.files != nil || policy.attachments.openFiles != nil ||
+			!windowsRelayPayloadMatchesScope(bootstrap.payload, binding) {
 			return nil, nil, errRelayHostObservationDenied
 		}
 		var err error
-		payload, err = openWindowsRelayAttachmentLease(
-			relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation},
-			bootstrap.payload)
+		payload, err = openWindowsRelayAttachmentLease(scope, bootstrap.payload)
 		if err != nil {
 			return nil, nil, err
 		}
-		policy.attachments = &standaloneRelayAttachmentPolicy{files: payload, limits: policy.attachments.limits}
+		if !policy.embeddedBroker {
+			policy.attachments = &standaloneRelayAttachmentPolicy{files: payload, limits: policy.attachments.limits}
+		}
+	}
+	if openBroker != nil {
+		if payload == nil {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.openEmbeddedPayload = func(requested relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+			if requested != scope {
+				return standaloneRelayEmbeddedPayload{}, errRelayHostObservationDenied
+			}
+			lease, err := openBroker()
+			if err != nil {
+				return standaloneRelayEmbeddedPayload{}, err
+			}
+			return standaloneRelayEmbeddedPayload{brokerDir: lease.path, files: payload, close: lease.close}, nil
+		}
 	}
 	closePayload := func() {
 		if payload != nil {

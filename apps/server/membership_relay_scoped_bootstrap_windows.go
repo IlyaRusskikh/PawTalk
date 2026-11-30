@@ -12,12 +12,15 @@ import (
 
 const relayWindowsScopedBootstrapMagic = "PTRLYW03"
 const relayWindowsCheckpointBootstrapMagic = "PTRLYW04"
+const relayWindowsBrokerBootstrapMagic = "PTRLYW05"
 const relayWindowsScopedBootstrapPolicy = "pawtalk-relay-v1"
 const relayWindowsScopedBootstrapMetadataLimit = 2048
 const relayWindowsScopedBootstrapHandleBytes = 72
 const relayWindowsScopedBootstrapHeaderBytes = relayWindowsScopedBootstrapHandleBytes + 2
 const relayWindowsCheckpointBootstrapHandleBytes = relayWindowsScopedBootstrapHandleBytes + 16
 const relayWindowsCheckpointBootstrapHeaderBytes = relayWindowsCheckpointBootstrapHandleBytes + 2
+const relayWindowsBrokerBootstrapHandleBytes = relayWindowsCheckpointBootstrapHandleBytes + 8
+const relayWindowsBrokerBootstrapHeaderBytes = relayWindowsBrokerBootstrapHandleBytes + 2
 
 type relayWindowsScopedBootstrapMetadata struct {
 	relayHostBinding
@@ -30,15 +33,16 @@ type relayWindowsScopedBootstrap struct {
 	relayWindowsBootstrap
 	metadata                        relayWindowsScopedBootstrapMetadata
 	checkpointPipe, checkpointStage windows.Handle
+	brokerDirectory                 windows.Handle
 }
 
 func (bootstrap *relayWindowsScopedBootstrap) close() {
-	for _, handle := range []windows.Handle{bootstrap.checkpointPipe, bootstrap.checkpointStage} {
+	for _, handle := range []windows.Handle{bootstrap.checkpointPipe, bootstrap.checkpointStage, bootstrap.brokerDirectory} {
 		if handle != 0 {
 			_ = windows.CloseHandle(handle)
 		}
 	}
-	bootstrap.checkpointPipe, bootstrap.checkpointStage = 0, 0
+	bootstrap.checkpointPipe, bootstrap.checkpointStage, bootstrap.brokerDirectory = 0, 0, 0
 	bootstrap.relayWindowsBootstrap.close()
 	bootstrap.manager, bootstrap.payload = 0, 0
 }
@@ -67,6 +71,8 @@ func decodeWindowsRelayScopedBootstrap(wire []byte) (relayWindowsScopedBootstrap
 	case relayWindowsScopedBootstrapMagic:
 	case relayWindowsCheckpointBootstrapMagic:
 		header = relayWindowsCheckpointBootstrapHeaderBytes
+	case relayWindowsBrokerBootstrapMagic:
+		header = relayWindowsBrokerBootstrapHeaderBytes
 	default:
 		return denied, errRelayHostObservationDenied
 	}
@@ -167,6 +173,20 @@ func (bootstrap *relayWindowsScopedBootstrap) takeCheckpointHandles(wire []byte,
 	return nil
 }
 
+func (bootstrap *relayWindowsScopedBootstrap) takeBrokerDirectory(wire []byte, inherited windows.Handle) error {
+	value := binary.BigEndian.Uint64(wire)
+	handle := windows.Handle(value)
+	if uint64(handle) != value || handle == 0 || handle == windows.InvalidHandle || handle == inherited ||
+		handle == bootstrap.manager || handle == bootstrap.checkpointPipe || !relayWindowsHandleInherited(handle) ||
+		!windowsRelayCheckpointStageMatches(handle, bootstrap.payload) ||
+		!windowsRelayCheckpointStageMatches(handle, bootstrap.checkpointStage) ||
+		windows.SetHandleInformation(handle, windows.HANDLE_FLAG_INHERIT, 0) != nil {
+		return errRelayHostObservationDenied
+	}
+	bootstrap.brokerDirectory = handle
+	return nil
+}
+
 // Callers still compare the state binding with qualified installed state and
 // authenticate the exact Manager named-pipe peer before opening the writer.
 func readWindowsRelayScopedBootstrap(inherited windows.Handle, owner *windows.SID) (relayWindowsScopedBootstrap, error) {
@@ -176,7 +196,7 @@ func readWindowsRelayScopedBootstrap(inherited windows.Handle, owner *windows.SI
 		return denied, err
 	}
 	defer source.Close()
-	var wire [relayWindowsCheckpointBootstrapHeaderBytes + relayWindowsScopedBootstrapMetadataLimit + 1]byte
+	var wire [relayWindowsBrokerBootstrapHeaderBytes + relayWindowsScopedBootstrapMetadataLimit + 1]byte
 	defer clear(wire[:])
 	n, err := io.ReadFull(source, wire[:])
 	if err != io.ErrUnexpectedEOF {
@@ -199,9 +219,16 @@ func readWindowsRelayScopedBootstrap(inherited windows.Handle, owner *windows.SI
 		clear(bootstrap.secret[:])
 		clear(result.secret[:])
 	}()
-	if (bootstrap.payload != 0 && !windowsRelayPayloadMatchesScope(bootstrap.payload, metadata.relayHostBinding)) ||
-		(string(wire[:8]) == relayWindowsCheckpointBootstrapMagic &&
-			result.takeCheckpointHandles(wire[relayWindowsScopedBootstrapHandleBytes:relayWindowsCheckpointBootstrapHandleBytes], inherited, owner) != nil) {
+	if bootstrap.payload != 0 && !windowsRelayPayloadMatchesScope(bootstrap.payload, metadata.relayHostBinding) {
+		return denied, errRelayHostObservationDenied
+	}
+	version := string(wire[:8])
+	if version != relayWindowsScopedBootstrapMagic &&
+		result.takeCheckpointHandles(wire[relayWindowsScopedBootstrapHandleBytes:relayWindowsCheckpointBootstrapHandleBytes], inherited, owner) != nil {
+		return denied, errRelayHostObservationDenied
+	}
+	if version == relayWindowsBrokerBootstrapMagic && (bootstrap.payload == 0 ||
+		result.takeBrokerDirectory(wire[relayWindowsCheckpointBootstrapHandleBytes:relayWindowsBrokerBootstrapHandleBytes], inherited) != nil) {
 		return denied, errRelayHostObservationDenied
 	}
 	state, err := windows.WaitForSingleObject(bootstrap.manager, 0)

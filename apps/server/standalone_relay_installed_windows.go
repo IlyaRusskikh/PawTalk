@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -52,7 +53,7 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 	authorize func(windows.Handle, bool) bool) (*relayMailboxHTTPHandler, func(), error) {
 	bootstrap, err := readWindowsRelayScopedBootstrap(inherited, owner)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("read scoped Windows Relay launch: %w", err)
 	}
 	defer bootstrap.close()
 	if ctx.Err() != nil {
@@ -60,13 +61,16 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 	}
 	snapshot, err := pinWindowsRelayInstalledSnapshot(root, roomDir, binding.Project, authorize)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("pin installed Windows Relay state: %w", err)
 	}
 	defer snapshot.close()
 	expected := relayWindowsScopedBootstrapMetadata{relayHostBinding: binding, Genesis: genesis,
 		Policy: relayWindowsScopedBootstrapPolicy, StateBinding: snapshot.digest}
 	if bootstrap.metadata != expected || ctx.Err() != nil {
-		return nil, nil, errRelayHostObservationDenied
+		return nil, nil, fmt.Errorf("bind installed Windows Relay state: %w", errRelayHostObservationDenied)
+	}
+	if policy.embeddedBroker != (bootstrap.brokerDirectory != 0) {
+		return nil, nil, fmt.Errorf("match Windows Relay broker policy to launch capability: %w", errRelayHostObservationDenied)
 	}
 	if bootstrap.checkpointPipe == 0 && bootstrap.checkpointStage == 0 {
 		return prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap.relayWindowsBootstrap)
@@ -80,10 +84,22 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 		return nil, nil, err
 	}
 	policy.checkpoint = nil
-	relay, stopRelay, err := prepareStandaloneWindowsRelayBootstrap(ctx, store, owner, binding, genesis, policy, &bootstrap.relayWindowsBootstrap)
+	var openBroker func() (*windowsRelayBrokerLease, error)
+	if bootstrap.brokerDirectory != 0 {
+		openBroker = func() (*windowsRelayBrokerLease, error) {
+			return openWindowsRelayBrokerLease(root, roomDir, binding, bootstrap.brokerDirectory, owner)
+		}
+	}
+	relay, stopRelay, err := prepareStandaloneWindowsRelayPayload(ctx, store, owner, binding, genesis, policy,
+		&bootstrap.relayWindowsBootstrap, openBroker)
 	if err != nil {
 		checkpoint.close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("prepare installed Windows Relay mailbox: %w", err)
+	}
+	if !windowsRelayCanCheckpointBroker(relay.mailbox.broker) {
+		checkpoint.close()
+		stopRelay()
+		return nil, nil, errRelayCheckpointWireDenied
 	}
 	stopCheckpoint := checkpoint.start(ctx, relay.mailbox, checkpointPolicy)
 	return relay, func() {

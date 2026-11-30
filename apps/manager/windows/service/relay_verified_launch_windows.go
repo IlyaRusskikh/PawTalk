@@ -37,6 +37,7 @@ type windowsRelayVerifiedLaunchPlan struct {
 	genesis, stateBinding      string
 	payload                    windows.Handle
 	checkpoint                 *windowsRelayCheckpointLaunch
+	brokerRoom                 string // exact room of an explicitly selected embedded broker policy
 	checkpointLimits           windowsRelayCheckpointLimits
 	terminal                   *windowsRelayTerminalCapture
 }
@@ -149,6 +150,16 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	}
 	if plan.checkpoint != nil && (plan.terminal == nil || !plan.checkpointLimits.valid() ||
 		!plan.checkpoint.matches(root, plan.binding, descriptor, account)) {
+		return errWindowsRelayCheckpointLaunch
+	}
+	if plan.brokerRoom != "" {
+		if plan.checkpoint == nil || plan.payload == 0 || plan.checkpoint.broker != 0 {
+			return errWindowsRelayCheckpointLaunch
+		}
+		if err := plan.checkpoint.openBroker(root, plan.brokerRoom, plan.binding, descriptor, account); err != nil {
+			return err
+		}
+	} else if plan.checkpoint != nil && plan.checkpoint.broker != 0 {
 		return errWindowsRelayCheckpointLaunch
 	}
 	if err := ctx.Err(); err != nil {

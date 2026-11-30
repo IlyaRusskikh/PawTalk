@@ -2,10 +2,12 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -16,10 +18,12 @@ var errWindowsRelayCheckpointLaunch = errors.New("Windows Relay checkpoint capab
 // The caller retains the Manager endpoint and stage throughout the scoped
 // capture and terminal proof. Only the opposite endpoint goes to Server.
 type windowsRelayCheckpointLaunch struct {
-	parent *os.File
-	peer   windows.Handle
-	stage  windows.Handle
-	path   string
+	parent     *os.File
+	peer       windows.Handle
+	stage      windows.Handle
+	path       string
+	broker     windows.Handle
+	brokerPath string
 }
 
 func openWindowsRelayCheckpointLaunch(root string, binding windowsRelayWorkerBinding, descriptor *windows.SECURITY_DESCRIPTOR,
@@ -45,11 +49,7 @@ func openWindowsRelayCheckpointLaunch(root string, binding windowsRelayWorkerBin
 	// Release the final path pin for mkdir. The qualified Manager control ACL
 	// protects the name until this process opens and pins the new directory.
 	directories.close()
-	stageACL := "O:" + owner.String() + "D:P(A;OICI;FA;;;" + owner.String() + ")"
-	if service != nil {
-		stageACL += "(A;;0x001201bf;;;" + service.String() + ")(A;OICIIO;0x001301ff;;;" + service.String() + ")"
-	}
-	stageDescriptor, err := windows.SecurityDescriptorFromString(stageACL)
+	stageDescriptor, err := windowsRelayCheckpointDirectorySecurity(owner, service)
 	if err != nil {
 		return nil, err
 	}
@@ -81,6 +81,69 @@ func openWindowsRelayCheckpointLaunch(root string, binding windowsRelayWorkerBin
 	return launch, nil
 }
 
+func windowsRelayCheckpointDirectorySecurity(owner, service *windows.SID) (*windows.SECURITY_DESCRIPTOR, error) {
+	sddl := "O:" + owner.String() + "D:P(A;OICI;FA;;;" + owner.String() + ")"
+	if service != nil {
+		sddl += "(A;;0x001201bf;;;" + service.String() + ")(A;OICIIO;0x001301ff;;;" + service.String() + ")"
+	}
+	return windows.SecurityDescriptorFromString(sddl)
+}
+
+// Called only by the qualified owner with its selected room. The Server
+// independently binds the transferred object to its installed room snapshot.
+func (launch *windowsRelayCheckpointLaunch) openBroker(root, room string, binding windowsRelayWorkerBinding,
+	descriptor *windows.SECURITY_DESCRIPTOR, service *windows.SID) error {
+	if !launch.matches(root, binding, descriptor, service) || launch.broker != 0 ||
+		!strings.EqualFold(filepath.Dir(room), filepath.Join(root, "var", "lib", "pawtalk-data")) ||
+		!validWindowsRelayPlanVolume(binding.Project, filepath.Base(room)) ||
+		!windowsRelayLaunchHex(binding.RelayID, 64) || !windowsRelayLaunchHex(binding.Generation, 64) {
+		return errWindowsRelayCheckpointLaunch
+	}
+	parents, err := pinWindowsRelayLaunchDirectories(room)
+	if err != nil {
+		return err
+	}
+	defer parents.close()
+	if service != nil && !windowsRelayPlanDataOwnerSecurity(parents[len(parents)-1]) {
+		return errWindowsRelayCheckpointLaunch
+	}
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	controlParents, err := pinWindowsRelayLaunchDirectories(control)
+	if err != nil {
+		return err
+	}
+	defer controlParents.close()
+	if service != nil && !windowsRelayRegistrationAnchorSecurity(controlParents[len(controlParents)-1]) {
+		return errWindowsRelayCheckpointLaunch
+	}
+	owner, _, err := descriptor.Owner()
+	if err != nil || owner == nil {
+		return errWindowsRelayCheckpointLaunch
+	}
+	security, err := windowsRelayCheckpointDirectorySecurity(owner, service)
+	if err != nil {
+		return err
+	}
+	key := sha256.Sum256([]byte(binding.RelayID + ":" + binding.Generation + ":" + strings.ToLower(filepath.Base(room))))
+	path := filepath.Join(control, "relay-broker-"+hex.EncodeToString(key[:]))
+	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: security}
+	if err := windows.CreateDirectory(wide(path), &attributes); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return err
+	}
+	broker, err := windows.CreateFile(wide(path), windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	if _, exact := windowsRelayFinalLaunchPath(broker, path, true); !exact || !windowsRelayLaunchPayloadMatches(broker, descriptor, service) {
+		_ = windows.CloseHandle(broker)
+		return errWindowsRelayCheckpointLaunch
+	}
+	launch.broker, launch.brokerPath = broker, path
+	return nil
+}
+
 func (launch *windowsRelayCheckpointLaunch) matches(root string, binding windowsRelayWorkerBinding, descriptor *windows.SECURITY_DESCRIPTOR,
 	service *windows.SID) bool {
 	if launch == nil || launch.stage == 0 || launch.stage == windows.InvalidHandle ||
@@ -105,6 +168,10 @@ func (launch *windowsRelayCheckpointLaunch) close() {
 	if launch.stage != 0 && launch.stage != windows.InvalidHandle {
 		windows.CloseHandle(launch.stage)
 		launch.stage = 0
+	}
+	if launch.broker != 0 && launch.broker != windows.InvalidHandle {
+		windows.CloseHandle(launch.broker)
+		launch.broker = 0
 	}
 }
 
