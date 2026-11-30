@@ -1319,7 +1319,7 @@ test('attachment history only projects bounded display metadata and the literal 
   await setup.service.close();
 });
 
-function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } = {}) {
+function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile, archived = false } = {}) {
   let shown = true;
   let documentCurrent = true;
   let currentProfile = profileId;
@@ -1327,6 +1327,7 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
   let record = { address: { senderProfileId: peerId, recipientProfileId: profileId },
     manifest: { file: { originalName: '**literal**.bin' }, key: 'synthetic manifest key' } };
   let outgoingRecord = { manifest: { file: { originalName: 'outgoing.png' }, key: 'outgoing manifest key' } };
+  let archivedSealed = 'AQID';
   let nowMs = 100;
   const stores = [];
   let actions;
@@ -1360,7 +1361,14 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
         async transaction(work) {
           assert.equal(store.closed, false);
           writers++;
-          try { return await work({ store }); } finally { writers--; }
+          try {
+            return await work({ store, ...(archived && { readImportedFriendsHistoryAttachment(selection) {
+              assert.equal(writers, 1);
+              return selection.profileId === scope && scope === profileId && selection.peerId === peerId &&
+                selection.messageId === messageId && selection.direction === 'incoming'
+                ? { manifest: record.manifest, sealed: archivedSealed } : null;
+            } }) });
+          } finally { writers--; }
         },
         async close() {
           assert.equal(writers, 0, 'the fixture closes an idle writer');
@@ -1378,7 +1386,7 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
         assert.equal(writers, 1);
         assert.equal(tx.store.scope, scope.profileId);
         reads.push(scope);
-        return scope.profileId === profileId && scope.peerId === peerId && scope.messageId === messageId ? record : null;
+        return !archived && scope.profileId === profileId && scope.peerId === peerId && scope.messageId === messageId ? record : null;
       },
       readOutgoing: async (tx, scope) => {
         assert.equal(writers, 1);
@@ -1395,6 +1403,7 @@ function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile } =
     rotateDocument: () => { documentCurrent = false; },
     rotateProfile: () => { currentProfile = otherProfileId; },
     changeFile: () => { record = { ...record, manifest: { ...record.manifest, key: 'different manifest key' } }; },
+    changeArchivedFile: () => { archivedSealed = 'BAUG'; },
     deleteFile: () => { record = null; },
     changeOutgoingFile: () => { outgoingRecord = { manifest: { ...outgoingRecord.manifest, key: 'replaced outgoing key' } }; },
     expireOutgoingFile: () => { nowMs = 200; },
@@ -1420,6 +1429,19 @@ test('native Save As tolerates only modal foreground turnover and opens a fresh 
   const [handoff] = setup.save.mock.calls[0].arguments;
   assert.equal(handoff.destination, 'explicit user destination');
   assert.equal(handoff.directory, 'profile media directory: ' + profileId);
+});
+
+test('archived Save As uses the exact protected sealed row and clears its owned copy', async t => {
+  const saved = attachmentExportFixture(t, { archived: true, exportFile: options => options.withCurrent(async () => {
+    assert.equal(options.address, undefined);
+    assert.deepEqual(options.sealed, Buffer.of(1, 2, 3));
+    return true;
+  }) });
+  assert.deepEqual(await saved.saveAttachment(), { status: 'saved' });
+  assert.deepEqual(saved.save.mock.calls[0].arguments[0].sealed, Buffer.alloc(3));
+  const changed = attachmentExportFixture(t, { archived: true, prepare: actions => actions.changeArchivedFile() });
+  assert.deepEqual(await changed.saveAttachment(), { status: 'none' });
+  assert.deepEqual(changed.save.mock.calls[0].arguments[0].sealed, Buffer.alloc(3));
 });
 
 test('attachment export fails closed on invalid input, cancel, profile or record turnover', async t => {

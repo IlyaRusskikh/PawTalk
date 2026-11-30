@@ -9,6 +9,7 @@ const { readVerifiedFriendsFile } = require('./friends-file-crypto.cjs');
 const { friendsFileReadOptions, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
 const { outgoingFriendsMediaDescriptor, receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
 const { withFriendsMediaDirectory } = require('./friends-media-quota.cjs');
+const { maxArchivedAttachmentBytes, useArchivedFriendsAttachment } = require('./friends-history-attachment-transfer.cjs');
 const { beginFriendsMediaPublication, reconcileFriendsMediaPublication, requireAbsentFriendsMediaNames,
   syncFriendsMediaDirectory } = require('./friends-media-publication.cjs');
 
@@ -81,6 +82,33 @@ async function useExistingFile(file, use) {
     return true;
   } finally {
     await handle.close();
+  }
+}
+
+async function readSealedFriendsFileForHistory({ directory, address, manifest, direction, requireCurrent }) {
+  const check = () => checkCurrent(requireCurrent);
+  check();
+  if (!path.isAbsolute(directory) || !(await fs.lstat(directory)).isDirectory() ||
+      manifest.ciphertextBytes > maxArchivedAttachmentBytes) throw integrityError();
+  const descriptor = direction === 'outgoing' ? outgoingFriendsMediaDescriptor(manifest) : receivedFriendsMediaDescriptor(address, manifest);
+  const sealed = Buffer.alloc(manifest.ciphertextBytes);
+  let ready = false;
+  try {
+    if (!await useExistingFile(path.join(directory, descriptor.name), async handle => {
+      for (let offset = 0; offset < sealed.length;) {
+        check();
+        const { bytesRead } = await handle.read(sealed, offset, sealed.length - offset, offset);
+        if (bytesRead <= 0) throw integrityError();
+        offset += bytesRead;
+      }
+      if ((await handle.stat()).size !== sealed.length) throw integrityError();
+      await useArchivedFriendsAttachment(sealed, manifest, () => {}, requireCurrent);
+    })) throw integrityError();
+    check();
+    ready = true;
+    return sealed;
+  } finally {
+    if (!ready) sealed.fill(0);
   }
 }
 
@@ -189,14 +217,14 @@ async function publishReceivedFriendsFile({ directory, descriptor, manifest, req
 // Read the verified content into bounded main-process memory before creating
 // an explicit user destination. No plaintext staging file is created.
 async function saveReceivedFriendsFile({ directory, address, manifest: rawManifest, destination,
-  requireCurrent, withCurrent, signal, protectedRoot = directory }) {
+  requireCurrent, withCurrent, signal, protectedRoot = directory, sealed }) {
   if (!path.isAbsolute(directory) || !path.isAbsolute(destination) || typeof requireCurrent !== 'function' ||
       typeof withCurrent !== 'function') throw new TypeError('Invalid received Friends file export inputs');
   const manifest = readFriendsFileManifest(rawManifest);
-  const file = path.join(directory, receivedFriendsMediaDescriptor(address, manifest).name);
+  const file = sealed === undefined ? path.join(directory, receivedFriendsMediaDescriptor(address, manifest).name) : null;
   const check = () => checkCurrent(requireCurrent, signal);
   check();
-  if (!(await fs.lstat(directory)).isDirectory()) throw integrityError();
+  if (file && !(await fs.lstat(directory)).isDirectory()) throw integrityError();
   const mediaRoot = await fs.realpath(protectedRoot);
   const parent = await fs.realpath(path.dirname(destination));
   const relative = path.relative(mediaRoot, parent);
@@ -206,9 +234,9 @@ async function saveReceivedFriendsFile({ directory, address, manifest: rawManife
   check();
   const bytes = Buffer.alloc(manifest.file.plaintextBytes);
   try {
-    const found = await useExistingFile(file, handle => verifyFile(handle, manifest, requireCurrent, signal,
-      (block, { offset }) => block.copy(bytes, offset)));
-    if (!found) throw integrityError();
+    const consume = (block, { offset }) => block.copy(bytes, offset);
+    if (file === null) await useArchivedFriendsAttachment(sealed, manifest, consume, requireCurrent, signal);
+    else if (!await useExistingFile(file, handle => verifyFile(handle, manifest, requireCurrent, signal, consume))) throw integrityError();
     check();
     let saved = false;
     await withCurrent(async () => {
@@ -252,25 +280,26 @@ async function saveReceivedFriendsFile({ directory, address, manifest: rawManife
   }
 }
 
-async function previewReceivedFriendsFile({ directory, address, manifest: rawManifest, requireCurrent, signal, direction }) {
+async function previewReceivedFriendsFile({ directory, address, manifest: rawManifest, requireCurrent, signal, direction, sealed }) {
   if (!path.isAbsolute(directory) || typeof requireCurrent !== 'function') {
     throw new TypeError('Invalid received Friends file preview inputs');
   }
   const manifest = readFriendsFileManifest(rawManifest);
   // Direction is resolved with the protected history locator by the caller.
-  const descriptor = direction === 'outgoing' ? outgoingFriendsMediaDescriptor(manifest) : receivedFriendsMediaDescriptor(address, manifest);
-  const file = path.join(directory, descriptor.name);
+  const descriptor = sealed !== undefined ? null :
+    direction === 'outgoing' ? outgoingFriendsMediaDescriptor(manifest) : receivedFriendsMediaDescriptor(address, manifest);
   const check = () => checkCurrent(requireCurrent, signal);
   check();
   if (manifest.file.plaintextBytes > maxPreviewBytes) return null;
-  if (!(await fs.lstat(directory)).isDirectory()) throw integrityError();
+  if (descriptor && !(await fs.lstat(directory)).isDirectory()) throw integrityError();
   const bytes = new ArrayBuffer(manifest.file.plaintextBytes);
   const content = Buffer.from(bytes);
   let ready = false;
   try {
-    const found = await useExistingFile(file, handle => verifyFile(handle, manifest, requireCurrent, signal,
-      (block, { offset }) => block.copy(content, offset)));
-    if (!found) throw integrityError();
+    const consume = (block, { offset }) => block.copy(content, offset);
+    if (!descriptor) await useArchivedFriendsAttachment(sealed, manifest, consume, requireCurrent, signal);
+    else if (!await useExistingFile(path.join(directory, descriptor.name),
+      handle => verifyFile(handle, manifest, requireCurrent, signal, consume))) throw integrityError();
     check();
     const image = inspectImage(content);
     if (!image) return null;
@@ -309,4 +338,4 @@ async function thumbnailReceivedFriendsFile(input, nativeImage) {
 }
 
 module.exports = { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile,
-  thumbnailReceivedFriendsFile, maxFriendsThumbnailBytes };
+  thumbnailReceivedFriendsFile, readSealedFriendsFileForHistory, maxFriendsThumbnailBytes };

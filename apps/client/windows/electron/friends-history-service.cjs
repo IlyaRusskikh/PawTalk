@@ -1135,8 +1135,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!requireCurrent()) throw new AttachmentActionStopped('locked');
       const pair = pairs ? await readCurrentFriend(tx, pairs, profileId, peerId) : null;
       if (pairs && !pair) throw new AttachmentActionStopped('none');
-      const record = direction === 'outgoing' ? await outgoing(tx, { profileId, peerId, messageId, nowMs: now() }) :
+      let record = direction === 'outgoing' ? await outgoing(tx, { profileId, peerId, messageId, nowMs: now() }) :
         await incoming(tx, { profileId, peerId, messageId });
+      if (!record) {
+        const archived = await tx.readImportedFriendsHistoryAttachment?.({ profileId, peerId, messageId, direction: direction ?? 'incoming' });
+        if (archived) record = { manifest: archived.manifest, archivedSealed: archived.sealed };
+      }
       const confirmed = await readIdentity();
       if (!requireCurrent() || confirmed?.profileId !== profileId) throw new AttachmentActionStopped('locked');
       if (!record) throw new AttachmentActionStopped('none');
@@ -1176,14 +1180,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (attachmentStamp(record) !== selected.stamp) throw new AttachmentActionStopped('none');
         return record;
       };
-      const { address, manifest } = await withAttachment(lease, epoch, signal, verify);
-      const saved = await attachmentFiles.save({ directory: attachmentFiles.directory(selected.profileId),
-        address, manifest, destination, requireCurrent, signal,
-        withCurrent: work => withAttachment(lease, epoch, signal, record => {
-          verify(record);
-          return work();
-        }),
-      });
+      const { address, manifest, archivedSealed } = await withAttachment(lease, epoch, signal, verify);
+      const sealed = archivedSealed === undefined ? undefined : Buffer.from(archivedSealed, 'base64url');
+      let saved;
+      try {
+        saved = await attachmentFiles.save({ directory: attachmentFiles.directory(selected.profileId),
+          address, manifest, destination, requireCurrent, signal, ...(sealed !== undefined && { sealed }),
+          withCurrent: work => withAttachment(lease, epoch, signal, record => {
+            verify(record);
+            return work();
+          }),
+        });
+      } finally {
+        sealed?.fill(0);
+      }
       return { status: saved === true ? 'saved' : 'unavailable' };
     } catch (error) {
       if (error instanceof AttachmentActionStopped) return { status: error.status };
@@ -1216,12 +1226,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const { signal } = controller;
       const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch) && documentIsCurrent();
       const stored = await withStoredAttachment(lease, selection, requireCurrent);
-      const { address, manifest } = stored;
+      const { address, manifest, archivedSealed } = stored;
       const originalStamp = attachmentStamp(stored);
       // Decryption and image validation do not hold the protected writer.
       const method = selection.thumbnail ? 'thumbnail' : 'preview';
-      preview = await attachmentFiles[method]({ directory: attachmentFiles.directory(lease.profileId),
-        address, manifest, direction: selection.direction, requireCurrent, signal });
+      const sealed = archivedSealed === undefined ? undefined : Buffer.from(archivedSealed, 'base64url');
+      try {
+        preview = await attachmentFiles[method]({ directory: attachmentFiles.directory(lease.profileId),
+          address, manifest, direction: selection.direction, requireCurrent, signal, ...(sealed !== undefined && { sealed }) });
+      } finally {
+        sealed?.fill(0);
+      }
       if (signal.reason === thumbnailSuperseded) return { status: 'unavailable' };
       if (!requireCurrent()) return { status: 'locked' };
       if (!validAttachmentPreview(preview, selection.thumbnail)) return { status: 'unavailable' };

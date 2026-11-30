@@ -1,10 +1,13 @@
 'use strict';
 
 const { createHash, randomBytes } = require('node:crypto');
+const path = require('node:path');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
+const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
+  require('./friends-history-attachment-transfer.cjs');
 
 const sent = 'own-device-profile-outbox';
 const received = 'own-device-profile-inbox';
@@ -133,17 +136,24 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function') throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
-  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent']) ||
+  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : [])]) ||
       !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
       typeof history.requireCurrent !== 'function')) throw invalid();
+  const requested = history?.attachment;
+  if (requested && (!exact(requested, ['direction', 'messageId', ...(role === 'sender' ? ['directory'] : [])]) ||
+      !['incoming', 'outgoing'].includes(requested.direction) || !isId(requested.messageId) ||
+      (role === 'sender' && (typeof requested.directory !== 'string' || !path.isAbsolute(requested.directory))))) throw invalid();
+  const attachmentScope = requested && Object.freeze({ direction: requested.direction, messageId: requested.messageId });
+  const attachmentDirectory = requested?.directory;
   const historyScope = history && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
     rosterHead: context.rosterHead, route: context.route, routeRevision: context.routeRevision, expiresAtMs: context.expiresAtMs,
-    role, peerId: history.peerId, transferId: history.transferId });
+    role, peerId: history.peerId, transferId: history.transferId, ...(attachmentScope && { attachment: attachmentScope }) });
   const verifyHistory = history?.requireCurrent;
   const local = { profileId, deviceId };
-  const key = [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : [])].join('.');
-  const outbox = historyScope ? 'own-device-history-outbox' : sent;
-  const inbox = historyScope ? 'own-device-history-inbox' : received;
+  const key = [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
+    ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : [])].join('.');
+  const outbox = attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
+  const inbox = attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
   const receivedRow = row => readReceived(row, historyScope);
   const binding = contextDigest(context);
   let last = 0;
@@ -201,14 +211,17 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   function historyPacket(envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, rows) {
     if (!positive(revision) || !positive(pageCount) || revision > pageCount || pageCount > maxHistoryPages || !isId(snapshotDigest)) throw invalid();
-    return { version: 2, kind: 'own-history-text', binding, envelopeId, expiresAtMs, revision, pageCount, snapshotDigest,
-      transferId: historyScope.transferId, peerId: historyScope.peerId, rows: readFriendsHistoryTransferRows(rows) };
+    const payload = attachmentScope ? { ...attachmentScope, chunk: decodeArchiveChunk(rows) } : { rows: readFriendsHistoryTransferRows(rows) };
+    if (attachmentScope && revision < pageCount && payload.chunk.length !== chunkLength) throw invalid();
+    return { version: 2, kind: attachmentScope ? 'own-history-attachment' : 'own-history-text', binding, envelopeId, expiresAtMs,
+      revision, pageCount, snapshotDigest, transferId: historyScope.transferId, peerId: historyScope.peerId, ...payload };
   }
 
   function readHistoryBody(bytes, envelopeId, expiresAtMs) {
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxHistoryPlaintextBytes) throw invalid();
     const parsed = JSON.parse(bytes.toString('utf8'));
-    const expected = historyPacket(envelopeId, expiresAtMs, parsed?.revision, parsed?.pageCount, parsed?.snapshotDigest, parsed?.rows);
+    const expected = historyPacket(envelopeId, expiresAtMs, parsed?.revision, parsed?.pageCount, parsed?.snapshotDigest,
+      attachmentScope ? parsed?.chunk : parsed?.rows);
     const canonical = Buffer.from(JSON.stringify(expected));
     try {
       if (!canonical.equals(bytes)) throw invalid();
@@ -220,6 +233,22 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function captureHistory(tx, deadline) {
     const live = () => current(deadline);
+    if (attachmentScope) {
+      const attachment = await captureArchivedFriendsAttachment(tx, { profileId, peerId: historyScope.peerId, ...attachmentScope },
+        attachmentDirectory, live(), () => Boolean(live()));
+      if (attachment?.status === 'too-large') throw new HistoryTooLarge();
+      if (attachment?.status !== 'captured') return null;
+      const encoded = Buffer.from(JSON.stringify(attachment.attachment));
+      try {
+        const serialized = encoded.toString('base64url');
+        const pages = [];
+        for (let offset = 0; offset < serialized.length; offset += chunkLength) pages.push(serialized.slice(offset, offset + chunkLength));
+        if (pages.length > maxHistoryPages) throw new HistoryTooLarge();
+        return { pages, snapshotDigest: digest(encoded) };
+      } finally {
+        encoded.fill(0);
+      }
+    }
     const snapshot = await captureFriendsHistoryTransferTextFromTransaction(tx,
       { profileId, peerId: historyScope.peerId }, live(), live);
     if (snapshot.status === 'too-large') throw new HistoryTooLarge();
@@ -248,18 +277,40 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       throw invalid();
     }
     const pageKey = revision => key + '.' + revision;
+    const readPage = attachmentScope ? decodeArchiveChunk : readFriendsHistoryTransferRows;
+    const payload = attachmentScope ? body.chunk : body.rows;
     if (body.revision < body.pageCount) {
-      if (await readState(tx, historyPages, pageKey(body.revision), readFriendsHistoryTransferRows) !== null) throw invalid();
-      await writeState(tx, historyPages, pageKey(body.revision), body.rows);
+      if (await readState(tx, historyPages, pageKey(body.revision), readPage) !== null) throw invalid();
+      await writeState(tx, historyPages, pageKey(body.revision), payload);
       return 'page-staged';
     }
     const pages = [];
     for (let revision = 1; revision < body.revision; revision++) {
-      const rows = await readState(tx, historyPages, pageKey(revision), readFriendsHistoryTransferRows);
+      const rows = await readState(tx, historyPages, pageKey(revision), readPage);
       if (!rows) throw invalid();
       pages.push(rows);
     }
-    pages.push(body.rows);
+    pages.push(payload);
+    if (attachmentScope) {
+      const serialized = pages.join('');
+      const encoded = Buffer.from(serialized, 'base64url');
+      try {
+        if (encoded.toString('base64url') !== serialized || digest(encoded) !== body.snapshotDigest) throw invalid();
+        const scope = { profileId, peerId: historyScope.peerId, ...attachmentScope };
+        const attachment = readArchivedFriendsAttachment(scope, JSON.parse(encoded.toString('utf8')));
+        const canonical = Buffer.from(JSON.stringify(attachment));
+        try {
+          if (!encoded.equals(canonical)) throw invalid();
+        } finally {
+          canonical.fill(0);
+        }
+        await tx.importFriendsHistoryAttachment({ ...scope, attachment, requireCurrent: () => Boolean(current(body.expiresAtMs)) });
+        for (let revision = 1; revision < body.revision; revision++) await tx.removeState(historyPages, pageKey(revision));
+        return 'applied';
+      } finally {
+        encoded.fill(0);
+      }
+    }
     const all = pages.flat();
     if (new Set(all.map(item => item.direction + '.' + item.messageId)).size !== all.length ||
         digest(JSON.stringify(all)) !== body.snapshotDigest) throw invalid();
@@ -319,7 +370,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     return stage(operationId, expectedRevision, expiresAtMs, () => normalizeNickname(nickname));
   }
 
-  async function stageHistoryText({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
+  async function stageHistory({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
     return stage(operationId, expectedRevision, expiresAtMs, tx => captureHistory(tx, expiresAtMs));
   }
 
@@ -483,7 +534,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     }
   }
 
-  return historyScope ? Object.freeze({ stageHistoryText, sendPending, receive, readHistoryProgress })
+  return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
+    sendPending, receive, readHistoryProgress })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });
 }
 

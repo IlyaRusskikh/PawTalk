@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { mkdtempSync, mkdirSync, readFileSync } = require('node:fs');
-const { rm } = require('node:fs/promises');
+const { mkdir, open, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { app, safeStorage } = require('electron');
@@ -23,6 +23,11 @@ const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { ensureFriendsSignalIdentity, readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
+const { encodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
+const { projectFileManifest } = require('../electron/dm-history-attachment.cjs');
+const { sealFriendsFile } = require('../electron/friends-file-crypto.cjs');
+const { friendsFileAAD, buildFriendsFileManifest } = require('../electron/friends-file-manifest.cjs');
+const { persistReceivedFriendsFile, saveReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 
 const directory = mkdtempSync(path.join(tmpdir(), 'pawtalk-own-device-sync-'));
 const userData = path.join(directory, 'electron');
@@ -536,6 +541,114 @@ async function exercise() {
     assert(complete.items.every(item => item.historyImported && item.sequence === null));
     console.log('PASS complete history committed only after bounded authenticated pages and separate database reopens');
     console.log('PASS protected old history followed the same authenticated Signal lane into normal Paw timeline without delivery state');
+
+    const filePeer = id();
+    const fileQuery = { profileId: profile.profileId, peerId: filePeer, messageId: id(), direction: 'incoming' };
+    const fileAddress = { ...oldIncoming, senderProfileId: filePeer, envelopeId: id() };
+    const fileBytes = randomBytes(2300);
+    const fileContext = { fileId: id(), messageId: fileQuery.messageId, originProfileId: filePeer,
+      originDeviceId: fileAddress.senderDeviceId, originAuthorization: id(), peerProfileId: profile.profileId,
+      plaintextBytes: fileBytes.length, kind: 'file', mediaType: 'application/octet-stream', originalName: 'история.bin' };
+    const fixtureSource = path.join(directory, 'archive-fixture-source');
+    const fixtureSealed = path.join(directory, 'archive-fixture-sealed');
+    const media = path.join(directory, 'archive-media');
+    await mkdir(media);
+    await writeFile(fixtureSource, fileBytes);
+    const rawInput = await open(fixtureSource, 'r');
+    const rawOutput = await open(fixtureSealed, 'wx');
+    let fileManifest;
+    try {
+      const sealedFile = await sealFriendsFile(rawInput, rawOutput, { plaintextBytes: fileBytes.length, aad: friendsFileAAD(fileContext) });
+      fileManifest = buildFriendsFileManifest(fileContext, sealedFile);
+      sealedFile.key.fill(0);
+    } finally {
+      await rawOutput.close();
+      await rawInput.close();
+    }
+    const signedManifest = sha(JSON.stringify(fileManifest));
+    const originalFileReference = { relayId: id(), generationId: id(), objectId: id(), routeRevision: 7, expiresAtMs: clock() + 15_000 };
+    const originalEnvelope = encodeDMFileEnvelope(fileAddress, fileManifest,
+      { recipientAuthorization: id(), reference: originalFileReference });
+    const storedRecord = Buffer.from(JSON.stringify({ version: 1, packetDigest: id(),
+      envelope: originalEnvelope.toString('base64url'), receipt: Buffer.of(1).toString('base64url') }));
+    await persistReceivedFriendsFile({ directory: media, address: fileAddress, manifest: fileManifest, requireCurrent: () => active,
+      async download({ consume }) { await consume(await readFile(fixtureSealed)); } });
+    await writer.storage.transaction(async tx => {
+      await tx.reserveIncomingFile(fileAddress, { messageId: fileQuery.messageId, manifestDigest: signedManifest, record: storedRecord });
+      await tx.publishIncomingFileHistory(fileAddress, { messageId: fileQuery.messageId,
+        manifestDigest: signedManifest, metadata: projectFileManifest(fileManifest) });
+    });
+    const fileSelection = { messageId: fileQuery.messageId, direction: 'incoming' };
+    const corruptedAttachment = await readFile(fixtureSealed);
+    corruptedAttachment[0] ^= 1;
+    await assert.rejects(replica.storage.transaction(tx => tx.importFriendsHistoryAttachment({ ...fileQuery, requireCurrent: () => true,
+      attachment: { row: { ...fileSelection, text: fileContext.originalName, timeMs: clock() },
+        manifest: fileManifest, sealed: corruptedAttachment.toString('base64url') } })), { code: 'FRIENDS_FILE_INTEGRITY' });
+    corruptedAttachment.fill(0);
+    assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
+    const fileConsent = randomBytes(16).toString('hex');
+    const archivedSync = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
+      capability: await acquire(authority, role), clock,
+      history: { peerId: filePeer, transferId: fileConsent, attachment: { ...fileSelection, ...(role === 'sender' && { directory: media }) },
+        requireCurrent: scope => active && scope.profileId === profile.profileId && scope.peerId === filePeer &&
+          scope.transferId === fileConsent && scope.attachment.messageId === fileQuery.messageId && scope.attachment.direction === 'incoming' } });
+    let fileWriter = await archivedSync(writer, mainAuthority, 'sender');
+    let fileReader = await archivedSync(replica, replicaAuthority, 'recipient');
+    const fileExpires = clock() + 15_000;
+    let fileProgress = 0;
+    for (;;) {
+      const stage = await fileWriter.stageHistoryAttachment({ operationId: randomBytes(16).toString('hex'),
+        expiresAtMs: fileExpires, expectedRevision: fileProgress });
+      if (stage.status === 'complete') break;
+      assert(fileProgress < 8, 'expected a bounded streamed file');
+      assert.deepEqual(stage, { status: 'staged', revision: ++fileProgress });
+      assert.deepEqual(await fileWriter.sendPending({ transport: await transport('sender'), signal }),
+        { status: 'relay-accepted', revision: fileProgress });
+      const pendingFile = await mailbox.reference();
+      const receivedFile = await fileReader.receive({ reference: pendingFile, transport: await transport('recipient'), signal });
+      assert.equal(receivedFile.acknowledged, true);
+      if (receivedFile.status === 'applied') continue;
+      assert.equal(receivedFile.status, 'page-staged');
+      assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
+      if (fileProgress === 1) {
+        await writer.storage.close();
+        await replica.storage.close();
+        writer.storage = writer.open('open');
+        replica.storage = replica.open('open');
+        fileWriter = await archivedSync(writer, mainAuthority, 'sender');
+        fileReader = await archivedSync(replica, replicaAuthority, 'recipient');
+        assert.deepEqual(await fileReader.readHistoryProgress(), { status: 'progress', stagedThrough: 1, complete: false });
+        assert.deepEqual(await fileReader.receive({ reference: pendingFile, transport: await transport('recipient'), signal }),
+          { status: 'duplicate', acknowledged: true });
+      }
+    }
+    assert(fileProgress > 1);
+    await replica.storage.close();
+    replica.storage = replica.open('open');
+    await replica.storage.transaction(async tx => {
+      const page = await tx.readConversationTimeline({ ...fileQuery, nowMs: clock() });
+      assert.deepEqual(page.items.map(item => [item.historyImported, item.sequence, item.attachment]),
+        [[true, null, projectFileManifest(fileManifest)]]);
+      assert.equal(await tx.readImportedFriendsHistoryAttachment({ ...fileQuery, direction: 'outgoing' }), null);
+      assert.equal(await tx.readIncomingFileLocator(fileQuery), null);
+    });
+    const savedArchive = path.join(directory, 'archive-copy.bin');
+    const archive = await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery));
+    const sealedArchive = Buffer.from(archive.sealed, 'base64url');
+    try {
+      await saveReceivedFriendsFile({ directory: path.join(directory, 'replica-media-not-created'), protectedRoot: media,
+        manifest: archive.manifest, sealed: sealedArchive, destination: savedArchive, requireCurrent: () => active,
+        withCurrent: work => work() });
+    } finally {
+      sealedArchive.fill(0);
+    }
+    assert.deepEqual(await readFile(savedArchive), fileBytes);
+    await replica.storage.transaction(async tx => {
+      await tx.removeIncomingHistory(fileQuery);
+      assert.equal(await tx.readImportedFriendsHistoryAttachment(fileQuery), null);
+      assert.equal(await tx.importFriendsHistoryAttachment({ ...fileQuery, attachment: archive, requireCurrent: () => true }), false);
+    });
+    console.log('PASS archived sealed attachment resumed after separate SQLCipher reopens, exported exact verified bytes and respected tombstone');
     receiver = await sync(replica, replicaAuthority, 'recipient');
     for (const party of parties) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
     const approvalFrame = friendsRosterWriterFrame(profile.profileKey, proof.approval);
