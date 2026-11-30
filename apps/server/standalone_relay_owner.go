@@ -225,6 +225,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		time.Now, transport.observe, transport.genesis); err != nil {
 		return nil, nil, fmt.Errorf("verify Relay Host authority: %w", err)
 	}
+	if err := gate.ensureRelayProfileBanSchema(ctx); err != nil {
+		return nil, nil, fmt.Errorf("open Relay profile ban ledger: %w", err)
+	}
 	if consent != nil && consent.sibling != nil {
 		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {
 			return nil, nil, err

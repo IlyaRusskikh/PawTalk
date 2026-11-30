@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -136,6 +137,9 @@ var relayOptionalAuthorityProjection = []struct {
 	{relaypolicy.FirstContactBrokerBudgetTable, relayAuthorityRows{"first-contact-broker-budget", `
 		SELECT json_array(max_envelope_bytes,max_reserved_bytes,max_reservations,max_retained_reservations,resolutions)
 		FROM main.relay_first_contact_broker_budget WHERE relay_id=? AND generation_id=?`, true}},
+	{relaypolicy.ProfileBanTable, relayAuthorityRows{"relay-profile-bans", `
+		SELECT json_array(profile_id,banned,revision,changed_at_ms)
+		FROM main.relay_admission_profile_bans ORDER BY profile_id`, false}},
 }
 
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
@@ -182,7 +186,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		return "", err
 	}
 	remaining := authority.maxRows
-	project := func(projection relayAuthorityRows, optional bool) error {
+	project := func(projection relayAuthorityRows, optional bool, budget *int) error {
 		if !optional {
 			if err := writeFrame("table", projection.label); err != nil {
 				return err
@@ -192,14 +196,14 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		if projection.scoped {
 			args = append(args, authority.scope.RelayID, authority.scope.GenerationID)
 		}
-		args = append(args, int64(remaining)+1)
+		args = append(args, int64(*budget)+1)
 		rows, err := tx.QueryContext(ctx, projection.query+" LIMIT ?", args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			if remaining == 0 {
+			if *budget == 0 {
 				return errRelayServerAuthorityMismatch
 			}
 			if optional {
@@ -208,7 +212,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 				}
 				optional = false
 			}
-			remaining--
+			*budget -= 1
 			var row string
 			if err := rows.Scan(&row); err != nil {
 				return err
@@ -220,7 +224,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		return rows.Err()
 	}
 	for _, projection := range relayAuthorityProjection {
-		if err := project(projection, false); err != nil {
+		if err := project(projection, false, &remaining); err != nil {
 			return "", err
 		}
 	}
@@ -228,11 +232,18 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 	if err != nil {
 		return "", err
 	}
+	// A full ordinary ledger cannot prevent the first revocation of a profile.
+	// The separate moderation ledger is bounded by the same configured ceiling.
+	banRemaining := authority.maxRows
 	for _, projection := range relayOptionalAuthorityProjection {
 		if !present[projection.table] {
 			continue
 		}
-		if err := project(projection.rows, true); err != nil {
+		budget := &remaining
+		if projection.table == relaypolicy.ProfileBanTable {
+			budget = &banRemaining
+		}
+		if err := project(projection.rows, true, budget); err != nil {
 			return "", err
 		}
 		if projection.table == relayDirectConsentOfferTable {
@@ -321,7 +332,7 @@ func requirePristineRelayState(ctx context.Context, tx *sql.Tx) error {
 		return errRelayServerAuthorityMismatch
 	}
 	// Older qualified databases can predate the additive device mailbox tables.
-	for _, table := range relayOptionalMailboxTables {
+	for _, table := range slices.Concat(relayOptionalMailboxTables, []string{relaypolicy.ProfileBanTable}) {
 		present, err := relayResetTableExists(ctx, tx, table)
 		if err != nil {
 			return err

@@ -91,6 +91,7 @@ var relayResetTables = []string{
 	"relay_admission_grants",
 	"relay_community_memberships",
 	"relay_membership_revocations",
+	relaypolicy.ProfileBanTable,
 	"relay_server_authority",
 }
 
@@ -215,8 +216,11 @@ func clearPreviousRelayState(ctx context.Context, tx *sql.Tx, previous relaypoli
 	if err := requireRelayResetScopeRows(ctx, tx, previous); err != nil {
 		return err
 	}
+	if _, err := relayStrictRouteTablePresent(ctx, tx, relaypolicy.ProfileBanTable); err != nil {
+		return err
+	}
 	for _, table := range relayResetTables {
-		if optionalRelayMailboxTable(table) {
+		if optionalRelayMailboxTable(table) || table == relaypolicy.ProfileBanTable {
 			present, err := relayResetTableExists(ctx, tx, table)
 			if err != nil {
 				return err
@@ -287,9 +291,12 @@ func requireEmptyRelayResetTables(ctx context.Context, tx *sql.Tx) error {
 }
 
 func verifyRelayResetWriteBoundary(ctx context.Context, tx *sql.Tx) error {
-	// Schema names are fixed above. Unknown triggers or cross-table FK
-	// delete actions could otherwise mutate Community during a Relay reset.
-	names := "'" + strings.Join(relayResetTables, "','") + "'"
+	return verifyRelayWriteBoundary(ctx, tx, relayResetTables, false)
+}
+
+func verifyRelayWriteBoundary(ctx context.Context, tx *sql.Tx, tables []string, updates bool) error {
+	// Only callers with fixed internal identifiers specify this list.
+	names := "'" + strings.Join(tables, "','") + "'"
 	var unsafe bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
@@ -305,8 +312,8 @@ func verifyRelayResetWriteBoundary(ctx context.Context, tx *sql.Tx) error {
 		SELECT 1 FROM main.sqlite_schema AS source JOIN pragma_foreign_key_list(source.name, 'main') AS fk
 			WHERE source.type='table' AND source.name COLLATE NOCASE NOT IN (`+names+`)
 			AND fk."table" COLLATE NOCASE IN (`+names+`)
-			AND fk.on_delete IN ('CASCADE','SET NULL','SET DEFAULT')
-	)`).Scan(&unsafe)
+			AND CASE WHEN ? THEN fk.on_update ELSE fk.on_delete END IN ('CASCADE','SET NULL','SET DEFAULT')
+	)`, updates).Scan(&unsafe)
 	if err != nil {
 		return err
 	}

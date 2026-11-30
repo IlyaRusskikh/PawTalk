@@ -79,8 +79,10 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 	if version != relaySchemaVersion {
 		return ErrUnsupportedSchema
 	}
-	_, err := tx.ExecContext(ctx, grantsSchema)
-	return err
+	if _, err := tx.ExecContext(ctx, grantsSchema); err != nil {
+		return err
+	}
+	return EnsureProfileBanSchema(ctx, tx)
 }
 
 func validGrantID(value string) bool {
@@ -301,6 +303,15 @@ func issueGrant(ctx context.Context, tx *sql.Tx, now time.Time, policy Admission
 	nowMS := now.UnixMilli()
 	if !request.valid(nowMS) {
 		return ErrInvalidGrant
+	}
+	var banned bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM main.relay_admission_profile_bans WHERE profile_id=? AND banned=1
+	)`, request.ProfileID).Scan(&banned); err != nil {
+		return err
+	}
+	if banned {
+		return ErrRelayProfileBanned
 	}
 	switch request.Source {
 	case MembershipGrant:

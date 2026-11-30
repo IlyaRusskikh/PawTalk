@@ -76,6 +76,9 @@ func (fixture relayResetTestFixture) seedOldAuthority(t *testing.T, communityPro
 		}); err != nil {
 			return err
 		}
+		if _, _, err := relaypolicy.SetProfileBan(ctx, tx, fixture.now, strings.Repeat("3", 64), 0, true); err != nil {
+			return err
+		}
 		return relaypolicy.RevokeCommunityMemberships(ctx, tx, fixture.now.Add(time.Millisecond), 2, []string{communityProfile})
 	}
 	ctx := t.Context()
@@ -154,6 +157,7 @@ func expectRelayResetMetadata(t *testing.T, fixture relayResetTestFixture, retai
 		count int
 	}{
 		{"relay_admission_grants", 3}, {"relay_community_memberships", 1}, {"relay_membership_revocations", 1},
+		{relaypolicy.ProfileBanTable, 1},
 		{"relay_friend_codes", 2}, {"relay_friend_code_uses", 2}, {"relay_friend_request_reservations", 2},
 		{"relay_friend_request_publications", 2}, {"relay_session_rosters", 1},
 		{relaypolicy.SignalPreKeyPublicationTable, 1}, {relaypolicy.SignalPreKeyClaimTable, 1},
