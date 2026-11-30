@@ -112,10 +112,9 @@ func startWindowsRelayRecoveredCommunity(root string) error {
 	if err != nil || !windowsRelayExistingParkRoot(root) {
 		return errors.Join(errWindowsRelayCommunityRecovery, err)
 	}
-	enrolled, err := readWindowsRelayEnrollment(root, windowsRelayEnrollmentSIDs)
-	if err != nil || !enrolled {
-		return errors.Join(errWindowsRelayCommunityRecovery, err)
-	}
+	// The enrollment marker and launch fence grant read access to the exact
+	// Server service SID. The SCM wrapper checks both under that SID before
+	// it can start a Job. The interactive administrator must not read them.
 	operation, err := windowsRelayCommunityRecoveryOperation(root)
 	if err != nil {
 		return err

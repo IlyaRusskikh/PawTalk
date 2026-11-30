@@ -1,21 +1,92 @@
 """Linux Relay export from an exact persisted final checkpoint."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import hashlib
+from io import BytesIO
 import json
 import os
 import sys
 import tarfile
+from tempfile import TemporaryFile
 import time
 import unittest
 from unittest.mock import patch
 
 import manager_relay_checkpoint_receiver_test as fixture
 from manager_relay_checkpoint_storage_test import stage_checkpoint
-from pawtalk_manager.relay_checkpoint_archive import export_relay_checkpoint
+from pawtalk_manager.relay_checkpoint_archive import (
+    _archive_component_name, _archive_entry, _archive_metadata, _parse_relay_checkpoint_archive_stream,
+    export_relay_checkpoint,
+)
 from pawtalk_manager.relay_checkpoint_storage import retain_relay_checkpoint
 from pawtalk_manager.relay_final_checkpoint import (
-    _CheckpointRecord, _STATE_FILE, _checkpoint_transaction, _manifest_digest, _request_record, _write_record,
+    _CheckpointRecord, _STATE_FILE, _checkpoint_transaction, _manifest_bytes, _manifest_digest, _request_record, _write_record,
 )
+
+
+class RelayCheckpointArchiveStreamTests(unittest.TestCase):
+    def setUp(self):
+        self.scope = fixture.RelayCheckpointReceiverTests('test_scoped_exact_streams_return_immutable_evidence')
+        self.addCleanup(self.scope.doCleanups)
+        self.scope.setUp()
+        self.scope.files[self.scope.broker] = b'B' * (192 * 1024)
+        self.scope.files[self.scope.media] = b'C' * (128 * 1024)
+        self.options = dict(deadline=time.monotonic()+5, attachment_limit=2, byte_limit=512 * 1024)
+        proof = self.scope.verify(total_limit=512 * 1024, broker_limit=256 * 1024)
+        wire = self.scope.receipt()
+        request = _request_record({key: wire[key] for key in ('Binding', 'Head', 'OperationID', 'StateBinding')})
+        self.record = _CheckpointRecord(1, 'final', request, proof.receipt_mac, _manifest_digest(proof.files))
+        encoded = BytesIO()
+        with tarfile.open(fileobj=encoded, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+            entries = {'checkpoint.json': _archive_metadata(self.record), 'manifest.json': _manifest_bytes(proof.files)}
+            entries.update((_archive_component_name(component.path), self.scope.files[component.path]) for component in proof.files)
+            for path, body in entries.items():
+                _archive_entry(archive, path, len(body), BytesIO(body))
+        self.encoded = encoded.getvalue()
+        self.path = self.scope.manager.directory/'fixture.tar'
+        self.path.write_bytes(self.encoded)
+
+    def test_stage_supplies_independent_components_after_the_source_closes(self):
+        with TemporaryFile() as stage:
+            with self.path.open('rb') as stream:
+                verified = _parse_relay_checkpoint_archive_stream(stream, stage, **self.options)
+            self.assertEqual(verified.checkpoint, self.record)
+            self.assertEqual(verified.archive_sha256, hashlib.sha256(self.encoded).hexdigest())
+            self.path.write_bytes(b'replaced source after inspection')
+            position = stage.tell()
+            with (verified.open_component(self.scope.broker) as broker, verified.open_component(self.scope.media) as media):
+                self.assertEqual(broker.read(70 * 1024), self.scope.files[self.scope.broker][:70 * 1024])
+                self.assertEqual(media.read(65 * 1024), self.scope.files[self.scope.media][:65 * 1024])
+                self.assertEqual(broker.read(), self.scope.files[self.scope.broker][70 * 1024:])
+                self.assertEqual(media.read(), self.scope.files[self.scope.media][65 * 1024:])
+
+            def read_component(path):
+                with verified.open_component(path) as component:
+                    return component.read()
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                self.assertEqual(list(workers.map(read_component, self.scope.files)), list(self.scope.files.values()))
+            self.assertEqual(stage.tell(), position)
+
+    def test_direct_parser_denies_oversized_or_changed_evidence_and_nonempty_stage(self):
+        with (self.path.open('rb') as stream, TemporaryFile() as stage,
+              self.assertRaisesRegex(ValueError, 'exceeds the export byte limit|oversized')):
+            _parse_relay_checkpoint_archive_stream(stream, stage, **dict(self.options, byte_limit=1024))
+        with self.path.open('rb') as stream, TemporaryFile() as stage:
+            stage.write(b'existing private data')
+            stage.flush()
+            stage.seek(0)
+            with self.assertRaisesRegex(ValueError, 'distinct empty file'):
+                _parse_relay_checkpoint_archive_stream(stream, stage, **self.options)
+        broken = self.encoded.replace(b'B' * 64, b'D' * 64, 1)
+        for body, reason in ((broken, 'component digest mismatch'),
+                             (self.encoded + b'x', 'Unexpected data after')):
+            with self.subTest(reason=reason):
+                self.path.write_bytes(body)
+                with (self.path.open('rb') as stream, TemporaryFile() as stage,
+                      self.assertRaisesRegex(ValueError, reason)):
+                    _parse_relay_checkpoint_archive_stream(stream, stage, **self.options)
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'Linux host root required')
