@@ -818,7 +818,8 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
         ):
             archive = BytesIO(b'synthetic archive')
             ownership = json.dumps([info]).encode()
-            with (self.subTest(name=name), patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'linux', b'', ownership]) as docker,
+            with (self.subTest(name=name), patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'linux', b'', ownership,
+                                                                                   ownership, b'', ownership, b'']) as docker,
                   patch.object(runtime.subprocess, 'run', side_effect=[SimpleNamespace(returncode=int(not existing)),
                                                                       SimpleNamespace(returncode=0)]) as cli):
                 if raises is None:
@@ -837,7 +838,7 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
                 if not existing:
                     self.assertEqual(docker.call_args_list[2].args[0][-3:],
                                      ['--label', 'io.pawtalk.restore-creation=' + token, self.state['volume']])
-                    self.assertEqual(docker.call_args.args[0], [*LOCAL_DOCKER, 'volume', 'inspect', self.state['volume']])
+                    self.assertEqual(docker.call_args_list[3].args[0], [*LOCAL_DOCKER, 'volume', 'inspect', self.state['volume']])
         with patch.object(runtime, 'run') as docker:
             for invalid in ('', 'x' * 64, True):
                 with self.assertRaisesRegex(ValueError, 'Invalid local Docker restore operation'):
@@ -846,6 +847,27 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
         with patch.object(runtime, 'run', return_value=LOCAL_CONTEXT), compose.relay_reset_daemon():
             with self.assertRaisesRegex(ValueError, 'host-issued operation'):
                 compose.import_backup(self.state, BytesIO())
+
+    def test_restore_import_requires_detached_candidate_before_and_after_extraction(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        token = '1' * 64
+        ownership = json.dumps([{'Name': self.state['volume'], 'Labels': {
+            'io.pawtalk.project': self.project, 'io.pawtalk.restore-creation': token,
+        }}]).encode()
+        attached = ('7' * 64 + '\n').encode()
+        for before, after, extracted in ((attached, b'', False), (b'', attached, True)):
+            results = [LOCAL_CONTEXT, b'linux', b'', ownership, ownership, before, ownership, after]
+            archive = BytesIO(b'synthetic archive')
+            with (self.subTest(extracted=extracted), patch.object(runtime, 'run', side_effect=results) as docker,
+                  patch.object(runtime.subprocess, 'run', side_effect=[SimpleNamespace(returncode=1),
+                                                                      SimpleNamespace(returncode=0)]) as cli):
+                with self.assertRaisesRegex(ValueError, 'volume is in use'):
+                    compose.import_backup(self.state, archive, restore_operation=token)
+                self.assertEqual(cli.call_count, 2 if extracted else 1)
+                scans = [call.args[0] for call in docker.call_args_list if call.args[0][3:4] == ['ps']]
+                expected = [*LOCAL_DOCKER, 'ps', '--all', '--quiet', '--no-trunc', '--filter', 'volume='+self.state['volume']]
+                self.assertEqual(scans, [expected] * (2 if extracted else 1))
+                self.assertFalse(archive.closed)
 
     def test_stock_import_still_accepts_existing_owned_volume_without_restore_token(self):
         compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)

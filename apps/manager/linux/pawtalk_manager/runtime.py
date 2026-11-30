@@ -652,12 +652,15 @@ class Runtime:
                 or (requested.get('VolumeOptions') or {}).get('NoCopy') is not True):
             raise ValueError('Unrecognized Relay reset worker volume')
 
-    def _require_relay_reset_volume_offline(self, state, restore_operation):
+    def _require_relay_reset_volume_offline(self, state, restore_operation, *, require_detached=False):
         if restore_operation is None:
             self.check_volume(state)
         else:
             self.verify_restored_volume(state, restore_operation)
-        if _docker_run('ps', '--quiet', '--no-trunc', '--filter', 'volume=' + state['volume'],
+        # A fresh import must have no other container configured to use it,
+        # including a stopped container that could later be restarted.
+        scope = ['--all'] if require_detached else []
+        if _docker_run('ps', *scope, '--quiet', '--no-trunc', '--filter', 'volume=' + state['volume'],
                        timeout=_RELAY_RESET_DOCKER_TIMEOUT).strip():
             raise ValueError('Managed Relay data volume is in use')
 
@@ -1093,6 +1096,7 @@ class Runtime:
                 with self.relay_reset_daemon():
                     return self.import_backup(state, source, restore_operation=restore_operation)
             self.create_volume(state, restore_operation=restore_operation)
+            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True)
         elif scoped:
             raise ValueError('Local Docker restore requires the host-issued operation')
         else:
@@ -1109,3 +1113,5 @@ class Runtime:
             p = subprocess.run(args, stdin=stream, capture_output=True, timeout=600, **options)
             if p.returncode:
                 raise RuntimeError('Restore extraction failed; original room data retained')
+        if scoped:
+            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True)

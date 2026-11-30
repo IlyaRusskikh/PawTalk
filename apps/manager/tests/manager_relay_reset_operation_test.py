@@ -466,15 +466,22 @@ class RelayResetOperationTests(unittest.TestCase):
         self.assertEqual(self.read_restore_receipt()['phase'], 'complete')
         self.runtime.verify_restored_volume.assert_called_once_with(restored, self.read_restore_receipt()['restoreOperation'])
 
-        # A failed second import invalidates the prior completion receipt.
+        # A failed candidate check after extraction invalidates the prior
+        # receipt without selecting or starting the new Community volume.
         prior = self.read_restore_receipt()
-        self.runtime.import_backup.side_effect = OSError('fixture import failed')
-        with controller.lock(self.authority.lock_file, timeout=0), self.assertRaisesRegex(OSError, 'fixture import failed'):
-            self.manager._restore_snapshot(meta, archive, resume=False)
+        config = (self.manager.etc / 'config.env').read_bytes()
+        template = self.manager.template.read_bytes()
+        self.runtime.import_backup.side_effect = ValueError('Managed Relay data volume is in use')
+        with controller.lock(self.authority.lock_file, timeout=0), self.assertRaisesRegex(ValueError, 'volume is in use'):
+            self.manager._restore_snapshot(meta, archive, resume=True)
         receipt = self.read_restore_receipt()
         self.assertEqual(receipt['phase'], 'prepared')
         self.assertNotEqual(receipt['restoreOperation'], prior['restoreOperation'])
         self.assertEqual(self.manager.state(), restored)
+        self.assertEqual((self.manager.etc / 'config.env').read_bytes(), config)
+        self.assertEqual(self.manager.template.read_bytes(), template)
+        self.assertTrue(self.read_floor()['authority']['quarantined'])
+        self.runtime.start.assert_not_called()
         with self.assertRaisesRegex(ValueError, 'does not match a completed import'):
             self.manager.reset_relay_authority(*self.args)
         self.runtime.run_relay_reset_worker.assert_not_called()
