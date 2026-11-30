@@ -1,0 +1,181 @@
+requirement	dag_area	status	verification_reference	revision
+В1	A4	open	-	-
+В2	A4	open	-	-
+В3	A4	open	-	-
+В4	A4	open	-	-
+В5	A3	open	-	-
+В6	A2, A5	partial	E-22, E-23, E-31, E-32, E-42	-
+В7	A4	partial	E-11	-
+В8	A4	partial	E-11	-
+В9	A4	open	-	-
+В10	A5	open	-	-
+В11	A5	open	-	-
+В12	A1, A5	partial	E-35, E-43	-
+В13	A4, A5	open	-	-
+В14	A6	open	-	-
+В15	A0, A6	partial	E-07, E-08, E-18, E-20, E-44	-
+В16	A4, A6	open	-	-
+В17	A1	partial	E-29, E-30, E-39	-
+В18	A4	partial	E-407	-
+В19	A4	partial	E-409	02b8d4e6
+В20	A4	partial	E-29, E-30, E-39	-
+В21	A4, A6	partial	E-232, E-289	1e378e8, 1b68c1e1
+В22	A4	partial	E-72, E-74, E-232, E-290, E-291, E-292	1e378e8, 3a5cbd7c, 164feef4, 1a8905d9
+В23	A4, A5	partial	E-76, E-81, E-293, E-294, E-295, E-296, E-297	2fb15225, ac3f37c4, 0f0b45b1, 4101a2ba, ff9d1700
+В24	A4, A5	partial	E-69, E-302	467778fd
+В25	A4, A5	partial	E-69	-
+В26	A1, A4	partial	E-71, E-74	-
+В27	A4	partial	E-407	-
+В28	A4	open	-	-
+В29	A4	partial	E-407	-
+В30	A4	partial	E-407	-
+В31	A4, A6	partial	E-195, E-431	466b713
+В32	A4, A6	implemented-local	E-431	-
+В33	A4, A6	implemented-local	E-182	881ff9a
+В34	A4	partial	E-195, E-215	466b713
+В35	A4	partial	E-195	466b713
+В36	A4	partial	E-45	-
+В37	A3, A4	open	-	-
+В38	A4	open	-	-
+В39	A3	partial	E-28, E-38, E-46	-
+В40	A3, A7	partial	E-28, E-38, E-46	-
+В41	A3	partial	E-28, E-38, E-46	-
+В42	A3	partial	E-82, E-114	-
+В43	A3, A4	partial	E-73	-
+В44	A3, A4	partial	E-75	-
+В45	A3, A4	partial	E-321	-
+В46	A3, A4	partial	E-25, E-27, E-33	-
+В47	A3, A4	partial	E-28, E-38, E-46	-
+В48	A4, A5	open	-	-
+В49	A2	partial	E-22, E-23, E-31, E-32, E-42	-
+В50	A2	partial	E-22, E-23, E-31, E-32, E-42	-
+В51	A2, A5	partial	E-22, E-23, E-31, E-32, E-42	-
+В52	A2, A5	partial	E-22, E-23, E-31, E-32, E-42, E-226, E-227, E-229, E-231, E-233, E-235, E-237, E-238, E-240, E-243, E-256, E-260	050f94e, 9bdae54, b0c8473, ed39800, 394fa08, 7392e2b, f4a2e33, 53d8d09, 3dada71, 86f77fa, 48b2d5d
+В53	A4, A6	open	-	-
+В54	A3, A4	partial	E-28, E-38, E-46	-
+В55	A3, A4	open	-	-
+В56	A1, A5	partial	E-35, E-43	-
+В57	A1, A5	partial	E-35, E-43	-
+В58	A1, A5	partial	E-35, E-43	-
+В59	A1, A5	partial	E-37	-
+В60	A1, A5	partial	E-37	-
+В61	A1, A5	partial	E-35, E-43	-
+В62	A1, A5	partial	E-35, E-43	-
+В63	A1, A5	implemented-local	E-417	-
+В64	A0, A1, A5	partial	E-417, E-424, E-425	-
+В65	A1, A5	partial	E-415, E-426	-
+В66	A1, A5	partial	E-426, E-429	-
+В67	A1, A5	partial	E-417, E-420	-
+В68	A1, A5	partial	E-416, E-417, E-419, E-420, E-423, E-427, E-433	-
+В69	A1, A5	partial	E-421, E-424	-
+В70	A1, A5	partial	E-421, E-424	-
+В71	A1, A5	partial	E-36, E-41	-
+В72	A1, A5	partial	E-406	-
+В73	A1, A5	partial	E-194	fd1e343
+В74	A1, A5	open	-	-
+В75	A3	partial	E-28, E-38, E-46	-
+В76	A3	partial	E-28, E-38, E-46	-
+В77	A3	open	-	-
+В78	A3	partial	E-28, E-38, E-46	-
+В79	A4	partial	E-11	-
+В80	A4	partial	E-11	-
+В81	A2, A5	partial	E-197, E-301, E-302	941f5b8, 8ca3b80e, 467778fd
+В82	A5	partial	E-35, E-43	-
+В83	A5	partial	E-313	-
+В84	A2, A5	partial	E-201, E-202	-
+В85	A5	partial	E-201, E-202	-
+В86	A5	partial	E-202	-
+В87	A4, A5	open	-	-
+В88	A4, A5	partial	E-26, E-27, E-42	-
+В89	A5	partial	E-375	5bed5875
+В90	A5	open	-	-
+В91	A5	open	-	-
+В92	A5	partial	E-415, E-426, E-430, E-432	-
+В93	A5	partial	E-415	-
+В94	A5	partial	E-350, E-351, E-356, E-357, E-358, E-359	167677dd, ef44bb97, 8503ea93, 861d7e47, 32920f00
+В95	A6	open	-	-
+В96	A6	implemented-local	E-181	4bd9314
+В97	A6	partial	E-183, E-185, E-347	728ac72c, 509044e1
+В98	A0, A6	partial	E-07, E-08, E-18, E-20, E-44	-
+В99	A6	partial	E-199, E-202, E-239	dcd05fb
+В100	A0, A6	partial	E-199, E-202, E-205, E-209, E-225, E-228, E-230, E-245	01f5427, 722c9b0, ebbc811, 86f77fa
+В101	A6	partial	E-286, E-346	681c3da2
+В102	A6	partial	E-187, E-213, E-215	1922f14, 1c8c4bb
+В103	A6	partial	E-347, E-348	8c6ee387, 2740971b
+В104	A6	partial	E-192	a81b2b8
+В105	A6	implemented-local	E-189	c05fe11
+В106	A6	partial	E-190, E-191, E-205	6f6f711
+В107	A6	partial	E-183, E-184, E-202, E-223	a48095a
+В108	A6	partial	E-193	f7882e9
+В109	A6	partial	E-193, E-194	f7882e9, fd1e343
+В110	A6	open	-	-
+В111	A5, A6	partial	E-349, E-351	167677dd
+В112	A5, A6	partial	E-209	-
+В113	A5, A6	implemented-local	E-186	b509159
+В114	A6	partial	E-399, E-402, E-407	-
+В115	A6, A7	partial	E-396	-
+В116	A3, A7	open	-	-
+В117	A3, A7	open	-	-
+В118	A3, A7	partial	E-28, E-38, E-46	-
+В119	A3, A7	partial	E-28, E-38, E-46	-
+В120	A3, A7	partial	E-28, E-38, E-46	-
+В121	A3, A7	open	-	-
+В122	A3, A7	open	-	-
+В123	A3, A7	open	-	-
+В124	A3, A7	open	-	-
+В125	A3, A7	partial	E-28, E-38, E-46	-
+В126	A3	open	-	-
+В127	A3	open	-	-
+В128	A6	open	-	-
+В129	A4, A6	open	-	-
+В130	A3, A4	partial	E-25, E-27, E-33	-
+В131	A2, A7	partial	E-22, E-23, E-31, E-32, E-42	-
+В132	A2, A7	partial	E-404, E-405, E-406	-
+В133	A2, A7	open	-	-
+В134	A7	open	-	-
+В135	A7	open	-	-
+В136	A3, A8	partial	E-28, E-38, E-46	-
+В137	A0, A8	partial	E-07, E-08, E-18, E-20, E-44	-
+В138	A0, A8	partial	E-07, E-08, E-18, E-20, E-44	-
+В139	A0, A7, A8	partial	E-28, E-38, E-46	-
+В140	A0, A6, A8	partial	E-29, E-30, E-39	-
+В141	A0, A7, A8	partial	E-28, E-38, E-46	-
+В142	A0, A7, A8	open	-	-
+В143	A4, A8	open	-	-
+В144	A4, A8	open	-	-
+В145	A1, A8	partial	E-35, E-43	-
+В146	A2, A8	partial	E-412, E-414	-
+В147	A2, A5, A7, A8	partial	E-412, E-413, E-414	-
+В148	A1, A8	partial	E-35, E-43	-
+В149	A1, A8	open	-	-
+В150	A0, A6, A8	partial	E-07, E-08, E-18, E-20, E-44	-
+В151	A0, A8	partial	-	-
+В152	A0, A8	partial	-	-
+В153	A0, A8	partial	-	-
+В154	A0, A8	partial	-	-
+В155	A0, A8	open	-	-
+В156	A0	partial	E-07, E-08, E-18, E-20, E-44	-
+В157	A0	partial	E-07, E-08, E-18, E-20, E-44	-
+В158	A0	partial	E-07, E-08, E-18, E-20, E-44	-
+В159	A0	partial	E-07, E-08, E-18, E-20, E-44	-
+В160	A0	partial	E-07, E-08, E-18, E-20, E-44	-
+В161	A0	partial	E-07, E-08, E-18, E-20, E-44	-
+В162	A8	partial	-	-
+В163	A8	partial	-	-
+В164	A8	partial	-	-
+В165	A8	partial	-	-
+В166	A8	partial	-	-
+В167	A8	partial	-	-
+В168	A9	partial	-	-
+В169	A9	partial	-	-
+В170	A9	partial	-	-
+В171	A9	partial	-	-
+В172	A9	partial	-	-
+В173	A9	partial	-	-
+В174	A9	partial	-	-
+В175	A9	partial	-	-
+В176	A9	partial	-	-
+В177	A9	partial	-	-
+В178	A9	partial	-	-
+В179	A9	partial	-	-
+В180	A8	partial	-	-

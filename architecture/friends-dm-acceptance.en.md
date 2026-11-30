@@ -1,0 +1,54 @@
+# Friends and DM Relay acceptance plan
+
+[Русский](friends-dm-acceptance.ru.md) · [Approved specification](friends-dm-spec.en.md) · [Implementation ledger](friends-dm-implementation.en.md) · [Numbered requirements](friends-dm-requirements.tsv)
+
+The requirement index covers В1–В180. Its baseline is the checked working tree through `34844aa5`. It links each requirement to an accountable work area and references local evidence where the verification ledger identifies it. Consult the bilingual implementation ledger for the environment and limits of a result. EAR is tracked below in addition to the numbered requirements.
+
+| Index status | Meaning |
+| --- | --- |
+| `open` | Acceptance is open and this index has no proof for that requirement yet. |
+| `partial` | There is scoped implementation or evidence. The requirement has outstanding conditions. |
+| `implemented-local` | The local feature is implemented and verified within its recorded scope. Installed and cross-component acceptance can still be open. |
+
+## Work ownership
+
+The DAG below maps the index to the working roadmap. Ownership follows the component. Each worker reserves the production and test paths it changes. Check/test routing and the final candidate procedure follow the repository rules. [Verification levels and routing](../agents/testing/README.md)
+
+| DAG | Roadmap | Accountable area and code | Prerequisites |
+| --- | --- | --- | --- |
+| A0 | V1 | Lead and compatibility review. Community, public APIs and existing behavior across Client, Server and Manager. | Each baseline scenario should be run on the relevant reference and candidate. |
+| A1 | C1 | Client security. `apps/client/windows/electron`, protected native storage, identity, device roster and recovery. | Approved dependencies, independently authenticated identity and current device trust. |
+| A2 | R1 | Server Relay. `apps/server` and `internal/relaypolicy` broker, quotas and queues. | Selected dependencies, compatible schemas and confirmed Host authority. |
+| A3 | R1 | Server and access policy. `apps/server` admissions, invitations, access and revocations. | A1 device proofs, A2 storage boundaries and explicit authorized policy. |
+| A4 | C1 and R1 | Client relationship state and route selection, plus the guarded Server transport. | Current admitted permissions, same pinned peer and verified Relay identity. |
+| A5 | C1 | Client transport and protected persistence with Server Relay. Text, media, receipts and own-device sync. | A1–A4 contracts and participant authorization. |
+| A6 | C2 | Windows Client UI. `apps/client/windows/src`, guarded Electron operations and `shared/en.json`. | Use the C1 contracts and existing Community controls. |
+| A7 | R2 | Windows and Linux Manager. `apps/manager` and Server Host integration, recovery and operations. | A2 and A3 schema/authorization, local host trust and compatible release surfaces. |
+| A8 | V1 | Independent verification and release boundaries. Component test suites, installers and bilingual docs. | Integrated R1/R2 and C1/C2 candidates and approval of the remaining gates. |
+| A9 | All | Lead. Keep decisions, work ownership, evidence and unresolved gates current. | The working branch and applicable repository rules. |
+
+## Acceptance by product path
+
+| Path | Evidence at this revision | Outstanding acceptance |
+| --- | --- | --- |
+| R1 Relay | Real pinned HTTPS, JetStream, admission, revocation, retries and receipts on Windows and Linux. Independent same-profile directions, ordinary EC/PQ pool claims and the native Signal handshake are verified in the harness. | Owner authorization for dependency adoption and independent user permissions, clean installed activation, limits under load, power loss and delivery with independent hostile Relay nodes. |
+| R2 Manager | Staged native Windows Manager and Server, signed Linux Compose, archive/checkpoint and detached restore with quarantine. Linux TUI checked in RU and EN. | Real elevated Windows SCM and Linux systemd, authenticated live statistics and supported action paths, power loss and fail-closed recovery. |
+| C1 Windows delivery | Real native Signal and SQLCipher using HTTP/TLS Relay, including exact retry, protected receipts and previous text/archive import. Authenticated device linking and reopens were tested. | Ordinary Client composition, production dependency and updater qualification, all required payloads, user-visible pending states, full own-device sync and eligible multi-Relay paths. |
+| C2 Windows UI | Protected Paw routes, linked-device names and revocation, search across pages, conversation and attachment views are covered by scoped checks. | Verify the supplied Windows design against the final implementation, complete remaining message actions and privacy settings, and run metadata, keyboard, notification and installed-window checks. |
+| V1 release candidate verification | On `92bfbb85`, 1,639 Windows build/regression checks passed with the native paths enabled. On `34844aa5`, 1,446 Windows Client checks passed and the separate Relay group reran native end to end. These were working-branch candidates. | Security and regression review on the exact final candidate. Verify installed clean/upgrade paths and Community API 2/3, regular and Shift-delete, voice and sharing, external networks, real OS privileges, restart and power loss. Record every unavailable target explicitly. |
+
+The supplied Manager and Paw HTML handoffs specify their layouts and interactions. R2 compares the terminal actions against the Manager handoff. C2 compares Paw navigation, dialogs and delivery states against the Client handoff. T3 preserves existing behavior and T4 runs on the complete candidate. The owner will test the delivered branch before a separate release decision.
+
+## External architecture reviews and decisions
+
+| Review | Applied boundary and remaining gate |
+| --- | --- |
+| EAR-01 | Separate Friends root and device keys. libsignal may continue qualification. Exact production adoption, verified dependency supply chain, and ordinary-only asynchronous sessions across independent Relay nodes remain gated. [Prekey decision](../agents/decisions/018-first-session-prekeys.en.md) |
+| EAR-02 | Isolated SQLCipher qualification and an encrypted transactional store. Confirm approved production build and distribution, installed upgrade/restore and the selected lock/background policy. |
+| EAR-03 | Local Host authority, quarantine, explicit generation reset. Verify on supported installed service accounts, including recovery durability. [Recovery decision](../agents/decisions/019-relay-recovery-authority.en.md) |
+| EAR-04 | Automatic bilateral consent on the already selected authorized Relay and distinct removal/block behavior. Finish ordinary product activation and revocation acceptance. |
+| EAR-05 | Mutable per-profile vote, designated closing device, deterministic conflict state and author-controlled checklist structure. Validate the installed flow and multi-device state. |
+| EAR-06 | Whole-file AES-256-GCM with authenticated complete verification and identical ciphertext retry. Finish installed delivery and large file behavior. |
+| EAR-07 | Verified existing pair may refresh consent. A new pair requires separate confirmation. Verify stock receipt recovery on renewal, replacing a device and revoked authority. |
+
+Independent own-device grant issuance still requires an approved rule. Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.

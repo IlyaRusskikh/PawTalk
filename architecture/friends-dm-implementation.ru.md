@@ -1,6 +1,6 @@
 # Журнал реализации Friends и DM Relay
 
-[English](friends-dm-implementation.en.md) · [Спецификация](friends-dm-spec.ru.md) · [Исторический backlog](../docs/future-ideas.ru.md)
+[English](friends-dm-implementation.en.md) · [Спецификация](friends-dm-spec.ru.md) · [Исторический backlog](../docs/future-ideas.ru.md) · [План приёмки](friends-dm-acceptance.ru.md)
 
 Исходное поведение Community зафиксировано публичным main `8c8427ec3bf459a8139a4e67f99871a81d663e67`. Ветка реализации начинается с инженерного bootstrap `762dc7ce774d399b1821056e79983d198781222b` над этим исходным состоянием. Реализация в работе.
 

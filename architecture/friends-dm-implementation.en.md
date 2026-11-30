@@ -1,6 +1,6 @@
 # Friends and DM Relay implementation ledger
 
-[Русский](friends-dm-implementation.ru.md) · [Specification](friends-dm-spec.en.md) · [Historical backlog](../docs/future-ideas.en.md)
+[Русский](friends-dm-implementation.ru.md) · [Specification](friends-dm-spec.en.md) · [Historical backlog](../docs/future-ideas.en.md) · [Acceptance plan](friends-dm-acceptance.en.md)
 
 Community baseline is public main `8c8427ec3bf459a8139a4e67f99871a81d663e67`. The implementation branch starts from the existing engineering bootstrap `762dc7ce774d399b1821056e79983d198781222b`, which adds workflow rules above that baseline. The initial status is development in progress.
 
