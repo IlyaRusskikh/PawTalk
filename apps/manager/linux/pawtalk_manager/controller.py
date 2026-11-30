@@ -1283,8 +1283,10 @@ class Controller:
         if ((checkpoint_stage is not None or checkpoint_job is not None)
                 and not (callable(checkpoint_stage) and callable(checkpoint_job))):
             raise ValueError('Relay checkpoint staging and job must be enabled together')
+        from .relay_final_checkpoint import _LOCK_FILE, _invalidate_checkpoint_for_writer_launch_locked
+
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
-            with lock(self.relay_recovery.lock_file, timeout=5):
+            with lock(self.directory / _LOCK_FILE, timeout=5), lock(self.relay_recovery.lock_file, timeout=5):
                 state, authority = self._qualified_relay_authority_locked(relay_id=relay_id)
                 binding = {'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
                            'runtimeId': secrets.token_hex(16)}
@@ -1303,6 +1305,7 @@ class Controller:
                     stage_options.update(checkpoint_directory=directory, checkpoint_state_binding=state_binding)
                 run_directory, listener, secret = resources.enter_context(
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
+                _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 self.runtime.start_relay(state, config, run_directory, binding, **bootstrap, **stage_options)
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
             with self.runtime.relay_process(state, config, run_directory, **attachment_options) as process:

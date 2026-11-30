@@ -143,6 +143,25 @@ def _read_durable_checkpoint_record(controller, deadline):
         return _read_record(database)
 
 
+def _invalidate_checkpoint_for_writer_launch_locked(controller, deadline):
+    """Forget restore eligibility before admitting a new qualified writer.
+
+    The supervisor holds the checkpoint lock and operation lock in that order
+    through launch. A failed launch leaves the old archive ineligible.
+    """
+    controller.relay_recovery._require_admin()
+    path = controller.directory / _STATE_FILE
+    if _file_info(path) is None:
+        for suffix in ('-journal', '-wal', '-shm'):
+            if _file_info(path.with_name(path.name + suffix)) is not None:
+                raise ValueError('Missing durable Relay checkpoint state with journal files')
+        return
+    with _checkpoint_transaction(path, deadline) as (database, _):
+        prior = _read_record(database)
+        if prior.phase != 'writable':
+            _write_record(database, prior, replace(prior, revision=prior.revision + 1, phase='writable'))
+
+
 class _RelayFinalCheckpointPublisher:
     """Compose only with the trusted local supervisor and its pinned streams.
 
@@ -183,7 +202,9 @@ class _RelayFinalCheckpointPublisher:
             if _file_info(self._path) is not None:
                 with _checkpoint_transaction(self._path, deadline) as (database, _):
                     prior = _read_record(database)
-                if prior.phase != 'writable' or prior.request.binding != request.binding:
+                # The prior writable row is a revision floor only. The new
+                # request still proves its exact live runtime and Host Anchor.
+                if prior.phase != 'writable':
                     raise ValueError('Durable Relay checkpoint owner or phase changed')
             return self._publish(request, prior, attachment_limit, total_limit, broker_limit, deadline)
 

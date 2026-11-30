@@ -151,6 +151,16 @@ class RelayFinalCheckpointTests(unittest.TestCase):
             self.publish()
         self.assertEqual(self.read().phase, 'writable')
 
+    def test_a_new_runtime_can_publish_after_previous_final_record_was_invalidated(self):
+        first = self.publish()
+        self.resume(first)
+        self.fixture.binding = dict(self.fixture.binding, runtimeId='9' * 32)
+        second = self.publish()
+        self.assertEqual((second.phase, second.revision), ('final', 3))
+        self.assertEqual(second.request.wire()['Binding'], self.fixture.binding)
+        with self.assertRaisesRegex(ValueError, 'current final owner'):
+            self.resume(first)
+
     def test_unretained_components_never_publish_and_corrupt_state_denies_resume(self):
         with self.assertRaisesRegex(ValueError, 'Missing durable'):
             self.publisher.resume(binding=self.fixture.binding, revision=1, operation_id='a' * 32,

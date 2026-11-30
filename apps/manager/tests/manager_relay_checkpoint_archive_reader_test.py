@@ -9,11 +9,14 @@ import sys
 import tarfile
 import time
 import unittest
+from unittest.mock import patch
 
 import manager_relay_checkpoint_archive_test as exporter
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_archive import _with_current_relay_checkpoint_archive, verify_relay_checkpoint_archive
-from pawtalk_manager.relay_final_checkpoint import _LOCK_FILE, _STATE_FILE, _checkpoint_transaction, _write_record
+from pawtalk_manager.relay_final_checkpoint import (
+    _LOCK_FILE, _STATE_FILE, _checkpoint_transaction, _read_durable_checkpoint_record, _write_record,
+)
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'Linux host root required')
@@ -199,6 +202,42 @@ class RelayCheckpointArchiveReaderTests(unittest.TestCase):
             _write_record(database, record, replace(record, manifest_digest='a' * 64))
         with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), self.current():
             self.fail('Different durable manifest admitted an archive')
+
+    def test_managed_launch_without_checkpoint_job_invalidates_archive_even_if_start_fails(self):
+        runtime_root = self.manager.directory / 'run'
+        runtime_root.mkdir(mode=0o700)
+        relay_id = self.scope.binding['relayId']
+        initial = self.exporter.record
+
+        def fail_start(*_args, **_kwargs):
+            self.assertEqual(_read_durable_checkpoint_record(self.manager, time.monotonic()+5),
+                             replace(initial, revision=initial.revision+1, phase='writable'))
+            raise OSError('fixture Server launch failed')
+
+        with self.current():
+            pass
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=fail_start) as start):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'fixture Server launch failed'):
+                    self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.assertEqual(start.call_count, 2)
+        with self.assertRaisesRegex(ValueError, 'exact durable final checkpoint'), self.current():
+            self.fail('A launch failure restored archive eligibility')
+        with self.verify() as historical:
+            self.assertEqual(historical.checkpoint, initial)
+
+    def test_managed_launch_denied_by_missing_checkpoint_with_leftover_journal(self):
+        runtime_root = self.manager.directory / 'run'
+        runtime_root.mkdir(mode=0o700)
+        state = self.manager.directory / _STATE_FILE
+        state.unlink()
+        state.with_name(state.name+'-journal').write_bytes(b'interrupted state')
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay') as start):
+            with self.assertRaisesRegex(ValueError, 'checkpoint state with journal files'):
+                self.manager.serve_relay_authority(runtime_root, self.scope.binding['relayId'])
+            start.assert_not_called()
 
 
 if __name__ == '__main__':

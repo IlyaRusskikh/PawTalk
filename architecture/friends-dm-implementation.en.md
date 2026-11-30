@@ -440,6 +440,8 @@ The reader admits only the exact ordered members, verifies all component lengths
 
 The private restore preparation scope compares the archive to the exact durable final checkpoint under the checkpoint and Host Anchor locks. It also checks the committed authority head, generation and installed Server state. An export remains readable as historical evidence after the supervised writer resumes, but cannot pass this freshness check. A match supplies evidence for a later restore operation that must establish that no later writer ran, prove writer retirement and verify the imported components before opening Relay.
 
+The managed Linux Relay launcher invalidates an existing final checkpoint under the same locks before it starts a new writer, including launches with archive capture disabled. A failed launch leaves the previous archive ineligible. A newly authenticated runtime can publish another checkpoint at a higher revision. Restore still requires a verified retired writer and an installed import path.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
