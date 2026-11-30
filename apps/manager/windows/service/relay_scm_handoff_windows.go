@@ -456,17 +456,13 @@ func acceptWindowsRelayPark(startup, lifetime context.Context, root string, proc
 		return nil, errWindowsRelayPark
 	}
 	offer := []byte(windowsRelayParkOffer)
-	written, err := transport.overlapped(startup, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(pipe, offer, count, io)
-	})
+	written, err := transport.write(startup, offer)
 	runtime.KeepAlive(offer)
 	if err != nil || written != uint32(len(offer)) {
 		return nil, errWindowsRelayPark
 	}
 	body := make([]byte, len(windowsRelayParkReady)+1)
-	read, err := transport.overlapped(startup, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, body, count, io)
-	})
+	read, err := transport.read(startup, body)
 	if err != nil || read != uint32(len(windowsRelayParkReady)) || string(body[:read]) != windowsRelayParkReady ||
 		!transport.matchesPeer() || lifetime.Err() != nil {
 		return nil, errWindowsRelayPark
@@ -477,9 +473,7 @@ func acceptWindowsRelayPark(startup, lifetime context.Context, root string, proc
 	source.ready.Store(true)
 	go func() {
 		var unexpected [1]byte
-		_, _ = transport.overlapped(watch, func(io *windows.Overlapped, count *uint32) error {
-			return windows.ReadFile(pipe, unexpected[:], count, io)
-		})
+		_, _ = transport.read(watch, unexpected[:])
 		source.ready.Store(false)
 		close(source.done)
 	}()

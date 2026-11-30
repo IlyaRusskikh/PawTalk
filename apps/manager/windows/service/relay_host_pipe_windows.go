@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -229,9 +230,7 @@ func (host *windowsRelayHostPipe) serveWithLoss(ctx context.Context, handle func
 
 func (host *windowsRelayHostPipe) exchange(ctx context.Context, handle func(context.Context, []byte, func() bool) ([]byte, error)) {
 	var frame [windowsRelayFrameLimit + 5]byte
-	count, err := host.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(host.pipe, frame[:], count, io)
-	})
+	count, err := host.read(ctx, frame[:])
 	if err != nil {
 		return
 	}
@@ -245,16 +244,35 @@ func (host *windowsRelayHostPipe) exchange(ctx context.Context, handle func(cont
 	}
 	response := binary.BigEndian.AppendUint32(make([]byte, 0, len(reply)+4), uint32(len(reply)))
 	response = append(response, reply...)
-	count, err = host.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(host.pipe, response, count, io)
-	})
+	count, err = host.write(ctx, response)
 	if err != nil || int(count) != len(response) {
 		return
 	}
 	// DisconnectNamedPipe discards unread response data. Keep the instance open
 	// while the client reads and closes it, bounded by the same call deadline.
-	_, _ = host.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(host.pipe, frame[:1], count, io)
+	_, _ = host.read(ctx, frame[:1])
+}
+
+func (host *windowsRelayHostPipe) read(ctx context.Context, data []byte) (uint32, error) {
+	return host.transfer(ctx, data, windows.ReadFile)
+}
+
+func (host *windowsRelayHostPipe) write(ctx context.Context, data []byte) (uint32, error) {
+	return host.transfer(ctx, data, windows.WriteFile)
+}
+
+func (host *windowsRelayHostPipe) transfer(ctx context.Context, data []byte,
+	start func(windows.Handle, []byte, *uint32, *windows.Overlapped) error) (uint32, error) {
+	// An overlapped operation can retain the slice's address after the syscall
+	// returns. Force stack-backed data onto the heap and pin it until normal
+	// completion or until cancellation has drained the pending I/O.
+	var pin runtime.Pinner
+	if len(data) != 0 {
+		pin.Pin(&data[0])
+		defer pin.Unpin()
+	}
+	return host.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
+		return start(host.pipe, data, count, io)
 	})
 }
 

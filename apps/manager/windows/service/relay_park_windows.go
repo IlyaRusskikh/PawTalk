@@ -200,25 +200,19 @@ func windowsRelayParkClient(ctx context.Context, name string, qualified func(win
 	startup, stop := context.WithTimeout(ctx, windowsRelayCallLimit)
 	defer stop()
 	body := make([]byte, len(windowsRelayParkOffer)+1)
-	read, err := transport.overlapped(startup, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, body, count, io)
-	})
+	read, err := transport.read(startup, body)
 	if err != nil || read != uint32(len(windowsRelayParkOffer)) || string(body[:read]) != windowsRelayParkOffer {
 		return errWindowsRelayPark
 	}
 	ready := []byte(windowsRelayParkReady)
-	written, err := transport.overlapped(startup, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(pipe, ready, count, io)
-	})
+	written, err := transport.write(startup, ready)
 	runtime.KeepAlive(ready)
 	if err != nil || written != uint32(len(ready)) || ctx.Err() != nil {
 		return errWindowsRelayPark
 	}
 	onParked()
 	var unexpected [1]byte
-	_, _ = transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, unexpected[:], count, io)
-	})
+	_, _ = transport.read(ctx, unexpected[:])
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

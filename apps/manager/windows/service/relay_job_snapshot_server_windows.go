@@ -115,9 +115,7 @@ func serveWindowsRelayJobSnapshots(ctx context.Context, pipe, process, job windo
 
 func exchangeWindowsRelayJobSnapshot(ctx context.Context, transport *windowsRelayHostPipe, pid uint32, job windows.Handle, client *windows.SID) {
 	var request [windowsRelayJobSnapshotNonceBytes + 1]byte
-	read, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(transport.pipe, request[:], count, io)
-	})
+	read, err := transport.read(ctx, request[:])
 	if err != nil || read != windowsRelayJobSnapshotNonceBytes || ctx.Err() != nil ||
 		!windowsRelayPipeClientIs(transport.pipe, client) {
 		return
@@ -131,9 +129,7 @@ func exchangeWindowsRelayJobSnapshot(ctx context.Context, transport *windowsRela
 	copy(reply[:windowsRelayJobSnapshotNonceBytes], request[:])
 	binary.BigEndian.PutUint32(reply[windowsRelayJobSnapshotNonceBytes:], pid)
 	binary.BigEndian.PutUint64(reply[windowsRelayJobSnapshotNonceBytes+4:], uint64(job))
-	written, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(transport.pipe, reply[:], count, io)
-	})
+	written, err := transport.write(ctx, reply[:])
 	runtime.KeepAlive(reply)
 	if err != nil || written != windowsRelayJobSnapshotReplyBytes {
 		return
@@ -141,9 +137,7 @@ func exchangeWindowsRelayJobSnapshot(ctx context.Context, transport *windowsRela
 	// DisconnectNamedPipe may discard unread bytes. Hold both objects until
 	// the client has read and validated the response or its request ends.
 	var ack [2]byte
-	read, err = transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(transport.pipe, ack[:], count, io)
-	})
+	read, err = transport.read(ctx, ack[:])
 	if err != nil || read != 1 || ack[0] != 1 {
 		return
 	}

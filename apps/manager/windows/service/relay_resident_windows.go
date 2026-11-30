@@ -209,9 +209,7 @@ func serveWindowsRelayLocalPipe(ctx context.Context, transport *windowsRelayHost
 
 func (owner *windowsRelayResidentOwner) exchange(ctx context.Context, transport *windowsRelayHostPipe, system *windows.SID) {
 	var request [windowsRelayResidentFrame + 1]byte
-	read, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(transport.pipe, request[:], count, io)
-	})
+	read, err := transport.read(ctx, request[:])
 	if err != nil || read != windowsRelayResidentFrame || ctx.Err() != nil ||
 		[sha256.Size]byte(request[windowsRelayResidentRoot:windowsRelayResidentRunID]) != windowsRelayResidentRootDigest(owner.root) ||
 		!windowsRelayPipeClientIs(transport.pipe, system) || ctx.Err() != nil {
@@ -224,13 +222,9 @@ func (owner *windowsRelayResidentOwner) exchange(ctx context.Context, transport 
 	reply[0] = byte(state)
 	copy(reply[1:windowsRelayResidentRunID], request[1:windowsRelayResidentRunID])
 	copy(reply[windowsRelayResidentRunID:], current[:])
-	wrote, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(transport.pipe, reply[:], count, io)
-	})
+	wrote, err := transport.write(ctx, reply[:])
 	if err == nil && wrote == windowsRelayResidentFrame {
 		// Keep the instance until the client consumes the reply and closes.
-		_, _ = transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-			return windows.ReadFile(transport.pipe, request[:1], count, io)
-		})
+		_, _ = transport.read(ctx, request[:1])
 	}
 }

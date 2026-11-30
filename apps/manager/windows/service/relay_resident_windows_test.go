@@ -55,16 +55,12 @@ func fixtureWindowsRelayResidentRoundTrip(t *testing.T, ctx context.Context, nam
 	}
 	defer windows.CloseHandle(process)
 	transport := &windowsRelayHostPipe{pipe: pipe, process: process}
-	wrote, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(pipe, request, count, io)
-	})
+	wrote, err := transport.write(ctx, request)
 	if err != nil || wrote != uint32(len(request)) {
 		t.Fatalf("fixture request write: %d, %v", wrote, err)
 	}
 	var reply [windowsRelayResidentFrame + 1]byte
-	read, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, reply[:], count, io)
-	})
+	read, err := transport.read(ctx, reply[:])
 	return reply[:read], err
 }
 

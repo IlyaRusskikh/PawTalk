@@ -132,9 +132,7 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 	resetProposal func(context.Context) []byte, inventory func(context.Context, string) []byte) {
 	readContext, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
 	var request [windowsRelayResidentFrame + windowsRelayInventoryCursorLimit + 1]byte
-	count, err := transport.overlapped(readContext, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(transport.pipe, request[:], count, io)
-	})
+	count, err := transport.read(readContext, request[:])
 	cancel()
 	action := windowsRelayRecoveryAction(request[0])
 	if err != nil || count < windowsRelayResidentFrame || count > windowsRelayResidentFrame+windowsRelayInventoryCursorLimit ||
@@ -175,13 +173,9 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 			return
 		}
 		reply := append(request[:requestSize:requestSize], payload...)
-		count, err := transport.overlapped(call, func(io *windows.Overlapped, count *uint32) error {
-			return windows.WriteFile(transport.pipe, reply, count, io)
-		})
+		count, err := transport.write(call, reply)
 		if err == nil && int(count) == len(reply) {
-			_, _ = transport.overlapped(call, func(io *windows.Overlapped, count *uint32) error {
-				return windows.ReadFile(transport.pipe, request[:1], count, io)
-			})
+			_, _ = transport.read(call, request[:1])
 		}
 		return
 	}
@@ -210,14 +204,10 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 	}
 	writeContext, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
 	defer cancel()
-	count, err = transport.overlapped(writeContext, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(transport.pipe, request[:windowsRelayResidentFrame], count, io)
-	})
+	count, err = transport.write(writeContext, request[:windowsRelayResidentFrame])
 	if err == nil && count == windowsRelayResidentFrame {
 		// DisconnectNamedPipe discards an unread reply.
-		_, _ = transport.overlapped(writeContext, func(io *windows.Overlapped, count *uint32) error {
-			return windows.ReadFile(transport.pipe, request[:1], count, io)
-		})
+		_, _ = transport.read(writeContext, request[:1])
 	}
 }
 
@@ -344,17 +334,13 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 		return "", errWindowsRelayRecoveryOperator
 	}
 	transport := &windowsRelayHostPipe{pipe: pipe, process: process}
-	count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(pipe, request[:], count, io)
-	})
+	count, err := transport.write(ctx, request[:])
 	if err != nil || int(count) != len(request) {
 		return "", errors.Join(errWindowsRelayRecoveryOperator, err)
 	}
 	if action.readOnly() {
 		var observed [windowsRelayResidentFrame + windowsRelayInventoryCursorLimit + windowsRelayRuntimeStatusLimit + 1]byte
-		count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-			return windows.ReadFile(pipe, observed[:], count, io)
-		})
+		count, err := transport.read(ctx, observed[:])
 		if err != nil || int(count) <= len(request) || int(count) > len(request)+windowsRelayRuntimeStatusLimit ||
 			!bytes.Equal(observed[:len(request)], request) || !qualify(pipe) || !windowsRelayProcessAlive(process) || ctx.Err() != nil {
 			return "", errors.Join(errWindowsRelayRecoveryOperator, err)
@@ -362,9 +348,7 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 		return string(observed[len(request):count]), nil
 	}
 	var reply [windowsRelayResidentFrame + 1]byte
-	count, err = transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, reply[:], count, io)
-	})
+	count, err = transport.read(ctx, reply[:])
 	if err != nil || count != windowsRelayResidentFrame {
 		return "", errors.Join(errWindowsRelayRecoveryOperator, err)
 	}

@@ -73,16 +73,12 @@ func openFixtureWindowsRelaySnapshotClient(t *testing.T, ctx context.Context, na
 
 func sendFixtureWindowsRelaySnapshot(t *testing.T, ctx context.Context, transport *windowsRelayHostPipe, request []byte) ([]byte, error) {
 	t.Helper()
-	written, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(transport.pipe, request, count, io)
-	})
+	written, err := transport.write(ctx, request)
 	if err != nil || int(written) != len(request) {
 		t.Fatalf("fixture request could not be written: %d, %v", written, err)
 	}
 	var reply [windowsRelayJobSnapshotReplyBytes + 1]byte
-	read, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(transport.pipe, reply[:], count, io)
-	})
+	read, err := transport.read(ctx, reply[:])
 	return reply[:read], err
 }
 
@@ -184,9 +180,7 @@ func TestWindowsRelayJobSnapshotServesOnlyExactRequestFromIdentifiedPeer(t *test
 			if _, err := windows.WaitForSingleObject(child, 0); err != nil {
 				t.Fatalf("controller handle was released before acknowledgement: %v", err)
 			}
-			if wrote, err := transport.overlapped(scope, func(io *windows.Overlapped, count *uint32) error {
-				return windows.WriteFile(pipe, []byte{1}, count, io)
-			}); err != nil || wrote != 1 {
+			if wrote, err := transport.write(scope, []byte{1}); err != nil || wrote != 1 {
 				t.Fatalf("reader could not acknowledge: %d, %v", wrote, err)
 			}
 		})

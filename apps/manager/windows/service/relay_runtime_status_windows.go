@@ -167,15 +167,11 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 	}); err != nil || !transport.matchesPeer() {
 		return nil, false
 	}
-	if count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.WriteFile(pipe, nonce, count, io)
-	}); err != nil || count != uint32(len(nonce)) {
+	if count, err := transport.write(ctx, nonce); err != nil || count != uint32(len(nonce)) {
 		return nil, false
 	}
 	var response [windowsRelayRuntimeStatusLimit + 1]byte
-	count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, response[:], count, io)
-	})
+	count, err := transport.read(ctx, response[:])
 	if errors.Is(err, windows.ERROR_BROKEN_PIPE) && count == 0 && ctx.Err() == nil && windowsRelayProcessAlive(host.process) {
 		return nil, true
 	}

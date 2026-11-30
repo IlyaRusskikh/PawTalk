@@ -52,9 +52,7 @@ func TestWindowsRelayOperationsObservationAuthenticatesExactOfferWithoutFallback
 			}()
 			client := windowsRelayHostPipe{pipe: pipe, process: host.process}
 			var offer [34]byte
-			count, err := client.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-				return windows.ReadFile(pipe, offer[:], count, io)
-			})
+			count, err := client.read(ctx, offer[:])
 			if count != 33 || err != nil || offer[0] != 3 || [32]byte(offer[1:33]) == ([32]byte{}) {
 				t.Fatalf("unexpected operations offer length=%d marker=%d error=%v", count, offer[0], err)
 			}
@@ -91,9 +89,7 @@ func TestWindowsRelayOperationsObservationAuthenticatesExactOfferWithoutFallback
 			reply = append(reply, digest[:]...)
 			reply = append(reply, mac.Sum(nil)...)
 			reply = append(reply, payload...)
-			count, err = client.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-				return windows.WriteFile(pipe, reply, count, io)
-			})
+			count, err = client.write(ctx, reply)
 			if int(count) != len(reply) || err != nil {
 				t.Fatalf("write fixture response: %v", err)
 			}

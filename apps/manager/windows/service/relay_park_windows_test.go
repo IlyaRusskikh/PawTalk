@@ -277,18 +277,14 @@ func TestWindowsRelayParkPipeRequiresExactOfferAndLiveLease(t *testing.T) {
 				if mode == "wrong-offer" {
 					offer = append(offer, 'X')
 				}
-				written, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-					return windows.WriteFile(pipe, offer, count, io)
-				})
+				written, err := transport.write(ctx, offer)
 				if err != nil || written != uint32(len(offer)) {
 					t.Fatalf("failed to send fixture offer: %d, %v", written, err)
 				}
 			}
 			if mode == "ready" {
 				var reply [16]byte
-				count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-					return windows.ReadFile(pipe, reply[:], count, io)
-				})
+				count, err := transport.read(ctx, reply[:])
 				if err != nil || string(reply[:count]) != windowsRelayParkReady {
 					t.Fatalf("incorrect fixture ready response: %q, %v", reply[:count], err)
 				}

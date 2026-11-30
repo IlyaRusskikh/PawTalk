@@ -156,9 +156,7 @@ func readWindowsRelayJobSnapshot(ctx context.Context, root string, wrapper windo
 		return nil, err
 	}
 	write := func(data []byte) error {
-		count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-			return windows.WriteFile(pipe, data, count, io)
-		})
+		count, err := transport.write(ctx, data)
 		if err != nil || int(count) != len(data) {
 			return errors.Join(errWindowsRelayEnrollmentDrain, err)
 		}
@@ -168,9 +166,7 @@ func readWindowsRelayJobSnapshot(ctx context.Context, root string, wrapper windo
 		return nil, err
 	}
 	var response [windowsRelayJobSnapshotReplyBytes + 1]byte
-	count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
-		return windows.ReadFile(pipe, response[:], count, io)
-	})
+	count, err := transport.read(ctx, response[:])
 	if err != nil || count != windowsRelayJobSnapshotReplyBytes || !bytes.Equal(response[:windowsRelayJobSnapshotNonceBytes], nonce[:]) || !windowsRelayProcessAlive(wrapper) {
 		return nil, errors.Join(errWindowsRelayEnrollmentDrain, err)
 	}
