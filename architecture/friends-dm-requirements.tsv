@@ -89,7 +89,7 @@ requirement	dag_area	status	verification_reference	revision
 В88	A4, A5	partial	E-26, E-27, E-42	-
 В89	A5	partial	E-375	5bed5875
 В90	A5	open	-	-
-В91	A5	open	-	-
+В91	A5	partial	E-460	d578fdf
 В92	A5	partial	E-415, E-426, E-430, E-432, E-434, E-438	50d167ac
 В93	A5	partial	E-415	-
 В94	A5	partial	E-350, E-351, E-356, E-357, E-358, E-359	167677dd, ef44bb97, 8503ea93, 861d7e47, 32920f00
@@ -98,7 +98,7 @@ requirement	dag_area	status	verification_reference	revision
 В97	A6	partial	E-183, E-185, E-347	728ac72c, 509044e1
 В98	A0, A6	partial	E-07, E-08, E-18, E-20, E-44, E-436	34844aa5
 В99	A6	partial	E-199, E-202, E-239	dcd05fb
-В100	A0, A6	partial	E-199, E-202, E-205, E-209, E-225, E-228, E-230, E-245	01f5427, 722c9b0, ebbc811, 86f77fa
+В100	A0, A6	partial	E-199, E-202, E-205, E-209, E-225, E-228, E-230, E-245, E-460	01f5427, 722c9b0, ebbc811, 86f77fa, d578fdf
 В101	A6	partial	E-286, E-346	681c3da2
 В102	A6	partial	E-187, E-213, E-215	1922f14, 1c8c4bb
 В103	A6	partial	E-347, E-348	8c6ee387, 2740971b
