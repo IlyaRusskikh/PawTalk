@@ -100,6 +100,71 @@ def project_runtime_status_fixture(root):
         raise ValueError('Unable to project the exact runtime attestation')
 
 
+def reset_generation_fixture(root_arg, fence):
+    from pawtalk_manager.native import _inherited_recovery_fence
+
+    checkpoint_fixture_setup()
+    incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
+    root, request = relay_host_worker._read_windows_plan_request(incoming)
+    if str(root) != root_arg or not (root / 'windows-reset-worker-fixture-only').is_file():
+        raise ValueError('Windows reset generation requires a disposable fixture')
+    instance = controller.Controller(root)
+    recovery = instance.relay_recovery
+
+    def read():
+        data = relay_host_worker._read_frame(incoming)
+        if data is None:
+            raise ValueError('Unexpected reset coordinator EOF')
+        value = json.loads(data, object_pairs_hook=controller._unique_relay_socket_json_object)
+        return None if value == {'operation': 'server-eof'} else value
+
+    def write(value):
+        relay_host_worker._write_frame(outgoing, json.dumps(value, separators=(',', ':')).encode())
+
+    with _inherited_recovery_fence(instance.directory, fence) as stopped, recovery.reset_runtime_lease():
+        with config.lock(recovery.lock_file, timeout=0), relay_host_worker._windows_reset_offer_locked(instance, stopped, request) as offer:
+            write(offer)
+            decision = read()
+            bootstrap = decision['bootstrap']
+            binding = bootstrap['binding']
+            prior = (bootstrap['previousRelayId'], bootstrap['previousGeneration'])
+            target = (binding['relayId'], binding['generation'])
+            head = controller._relay_reset_head(bootstrap['head'])
+            retirement = bootstrap['retirementDigest']
+            if (decision['proposal'] != offer['proposal'] or not controller._relay_observation_matches(retirement, r'[a-f0-9]{64}')
+                    or binding['project'] != offer['plan']['project']
+                    or binding['runtimeId'] != offer['plan']['runtimeId']
+                    or prior[1] != offer['previousGeneration']
+                    or bootstrap.get('restoreOperation', '') != offer['restoreOperation']):
+                raise ValueError('Windows reset approval no longer matches the stopped room')
+            operation = instance._read_relay_reset_operation()
+            _, scope, _ = instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
+            if operation is not None and operation['head'] != head:
+                raise ValueError('Windows reset retry differs from the durable operation')
+
+            def verify_retirement():
+                write({'operation': 'verify-retirement'})
+                if read() != {'retirementDigest': retirement}:
+                    raise ValueError('Exact Windows payload retirement was not verified')
+
+            verify_retirement()
+            if operation is None:
+                config.save(instance.relay_reset_journal, {**scope, 'head': head, 'resume': False})
+        write({'operation': 'prepared'})
+        recovery.drive_reset_worker(binding, *prior, head, bytes.fromhex(bootstrap['key']), bootstrap['nonce'], read, write,
+                                    restore_operation=bootstrap.get('restoreOperation'),
+                                    retirement_digest=retirement, verify_retirement=verify_retirement)
+        with config.lock(recovery.lock_file, timeout=5):
+            recovery._require_reset_worker_head_locked(binding['project'], *target, head)
+            operation = instance._read_relay_reset_operation()
+            _, _, receipt = instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
+            if receipt is not None and receipt['phase'] == 'complete':
+                config.save(instance.relay_restore_receipt, dict(receipt, phase='consumed'))
+            controller.record_relay_reset_result(instance.directory, binding['project'], *target, head['operation'])
+            instance.relay_reset_journal.unlink()
+        write({'operation': 'completed'})
+
+
 def _open_peer(name):
     deadline = time.monotonic() + 2
     while True:
@@ -184,6 +249,9 @@ if __name__ == '__main__':
         except (OSError, ValueError, RuntimeError) as error:
             print(f'Windows reset proposal refused: {error}', file=sys.stderr, flush=True)
             raise SystemExit(1) from None
+        raise SystemExit(0)
+    if sys.argv[1] == 'reset-generation-fixture':
+        reset_generation_fixture(*sys.argv[2:])
         raise SystemExit(0)
     if sys.argv[1:] == ['server']:
         raise SystemExit(server())

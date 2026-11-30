@@ -761,7 +761,7 @@ class RelayRecoveryAuthority:
             return {'mac': mac}
 
     def drive_reset_worker(self, binding, previous_relay_id, previous_generation, head, secret, nonce, read_frame, write_frame,
-                           *, restore_operation=None):
+                           *, restore_operation=None, retirement_digest=None, verify_retirement=None):
         """Drive a bounded private pipe; caller holds reset lease and has stopped the old runtime.
 
         The callbacks decode/encode a single bounded frame, with None for clean
@@ -781,12 +781,19 @@ class RelayRecoveryAuthority:
             if not _relay_observation_matches(restore_operation, r'[a-f0-9]{64}'):
                 raise ValueError('Invalid managed Relay restore operation')
             fields += (restore_operation,)
+        if retirement_digest is not None or verify_retirement is not None:
+            if not _relay_observation_matches(retirement_digest, r'[a-f0-9]{64}') or not callable(verify_retirement):
+                raise ValueError('Invalid native Relay retirement verifier')
+            fields += ('windows-ntfs-retirement', retirement_digest)
         _require_reset_worker_receipt(read_frame(), 'isolated', secret, _RESET_WORKER_ISOLATED_DOMAIN, fields)
 
+        if verify_retirement is not None:
+            verify_retirement()
         try:
             self._confirm_reset_worker_head(project, relay_id, generation, head)
         except ValueError:
-            self.stage_reset(project, previous_relay_id, previous_generation, relay_id, generation, head, lambda: None)
+            self.stage_reset(project, previous_relay_id, previous_generation, relay_id, generation, head,
+                             verify_retirement if verify_retirement is not None else lambda: None)
         write_frame({'ready': True})
 
         for exchanges in range(_RESET_WORKER_MAX_EXCHANGES + 1):
@@ -795,6 +802,8 @@ class RelayRecoveryAuthority:
                 _require_reset_worker_receipt(frame, 'complete', secret, _RESET_WORKER_COMPLETE_DOMAIN, fields)
                 if read_frame() is not None:
                     raise ValueError('Trailing Relay reset worker frame')
+                if verify_retirement is not None:
+                    verify_retirement()
                 self._confirm_reset_worker_head(project, relay_id, generation, head)
                 return
             if exchanges == _RESET_WORKER_MAX_EXCHANGES:
@@ -808,7 +817,8 @@ class RelayRecoveryAuthority:
                         (request.get('previousRelayId'), request.get('previousGeneration')) != (previous_relay_id, previous_generation)):
                     raise ValueError('Relay reset worker request does not match the staged reset')
                 handler = self.reset_runtime if operation == 'reset' else self.observe_runtime
-                response = handler(binding, request, secret, time.time_ns() // 1_000_000)
+                guard = {} if verify_retirement is None else {'_require_live': verify_retirement}
+                response = handler(binding, request, secret, time.time_ns() // 1_000_000, **guard)
             except (OSError, ValueError):
                 response = {'denied': True}
             write_frame(response)

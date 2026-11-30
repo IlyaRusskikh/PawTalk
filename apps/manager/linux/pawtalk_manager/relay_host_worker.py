@@ -1,6 +1,7 @@
 """Private local Windows host-authority worker, started by the native Manager."""
 
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
 import hashlib
 import json
@@ -193,7 +194,7 @@ def _inspect_plan(incoming, outgoing):
 
 
 def _inspect_reset_plan(root_arg, fence, incoming, outgoing):
-    from pawtalk_manager.native import _inherited_recovery_fence, _pin_candidate_directory, _windows_file_information
+    from pawtalk_manager.native import _inherited_recovery_fence
 
     root, request = _read_windows_plan_request(incoming)
     if str(root) != root_arg or request['root'] != str(root):
@@ -201,26 +202,34 @@ def _inspect_reset_plan(root_arg, fence, incoming, outgoing):
     controller = Controller(root)
     controller.relay_recovery._require_admin()
     with (_inherited_recovery_fence(controller.directory, fence) as stopped,
-          lock(controller.relay_recovery.lock_file, timeout=0)):
-        installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
-        state = loads(installed.decode('utf-8')) if installed is not None else None
-        floor = read_relay_recovery_floor(controller.directory)
-        if not isinstance(state, dict) or floor is None or floor['schema'] != 2:
-            raise ValueError('Missing Windows Relay installation or recovery authority')
-        authority = floor['authority']
-        room = controller.runtime.data(state)
-        restore = state.get('relayRoomRestoreOperation', '')
-        if (state['volume'] == state['project']) != (restore == ''):
-            raise ValueError('Windows Relay reset requires the original room or an exact selected recovery volume')
-        info = _windows_file_information(_windows_kernel(), stopped)
-        fence_identity = {'volumeSerial': f'{info.serial:08x}', 'fileIndex': f'{info.indexHigh:08x}{info.indexLow:08x}'}
-        with _pin_candidate_directory(room) as identity:
-            plan = _windows_installed_plan_locked(controller, request, state, authority)
-            witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
-            proposal, _ = controller._relay_reset_proposal_locked(lambda: witness, windows=True)
-            _write_windows_plan(outgoing, {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore})
-            if _read_frame(incoming) != b'qualified' or incoming.read(1):
-                raise ValueError('Native Windows Relay reset plan qualification failed')
+          lock(controller.relay_recovery.lock_file, timeout=0),
+          _windows_reset_offer_locked(controller, stopped, request) as offer):
+        _write_windows_plan(outgoing, offer)
+        if _read_frame(incoming) != b'qualified' or incoming.read(1):
+            raise ValueError('Native Windows Relay reset plan qualification failed')
+
+
+@contextmanager
+def _windows_reset_offer_locked(controller, stopped, request):
+    from pawtalk_manager.native import _pin_candidate_directory, _windows_file_information
+
+    installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
+    state = loads(installed.decode('utf-8')) if installed is not None else None
+    floor = read_relay_recovery_floor(controller.directory)
+    if not isinstance(state, dict) or floor is None or floor['schema'] != 2:
+        raise ValueError('Missing Windows Relay installation or recovery authority')
+    authority = floor['authority']
+    room = controller.runtime.data(state)
+    restore = state.get('relayRoomRestoreOperation', '')
+    if (state['volume'] == state['project']) != (restore == ''):
+        raise ValueError('Windows Relay reset requires the original room or an exact selected recovery volume')
+    info = _windows_file_information(_windows_kernel(), stopped)
+    fence_identity = {'volumeSerial': f'{info.serial:08x}', 'fileIndex': f'{info.indexHigh:08x}{info.indexLow:08x}'}
+    with _pin_candidate_directory(room) as identity:
+        plan = _windows_installed_plan_locked(controller, request, state, authority)
+        witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
+        proposal, _ = controller._relay_reset_proposal_locked(lambda: witness, windows=True)
+        yield {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore}
 
 
 def main(args):
