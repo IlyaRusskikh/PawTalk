@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { ContextMenu, type MenuItem } from './ContextMenu';
 import { ChecklistDialog } from './Checklist';
 import { Icon } from './Controls';
+import { FriendsAttachmentThumbnail, useFriendsAttachmentThumbnails } from './FriendsAttachmentThumbnails';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
@@ -94,6 +95,9 @@ type AttachmentPreview = FriendsReplyTarget & { peerId: string } &
   ({ status: 'loading' | 'failed' } | { status: 'ready'; src: string; epoch: number });
 const previewImageLimit = 16 * 1024 * 1024;
 const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const thumbnailSourceLimit = 2 * 1024 * 1024;
+const recentThumbnailLimit = 4;
+let showSessionThumbnails = true;
 type AttachmentRetryFeedback = { peerId: string; messageId: string; status: 'queued' | 'failed' };
 type MessageMenu = { key: string; epoch: number; x: number; y: number; anchor: HTMLElement };
 type HistoryItem = HistoryView['items'][number];
@@ -107,6 +111,12 @@ function canPreviewAttachment(item: HistoryItem | undefined) {
   const file = item?.attachment;
   return !!file && file.bytes > 0 && file.bytes <= previewImageLimit &&
     (previewImageTypes.has(file.mediaType) || /\.(?:png|jpe?g|webp)$/i.test(file.name));
+}
+
+function thumbnailKey(peerId: string, item: HistoryItem) {
+  const file = item.attachment;
+  return file?.kind === 'image' && file.bytes > 0 && file.bytes <= thumbnailSourceLimit && previewImageTypes.has(file.mediaType)
+    ? JSON.stringify([peerId, historyKey(item), file.name, file.bytes, file.mediaType]) : null;
 }
 
 function focusHistoryRow(row: HTMLElement | null) {
@@ -180,6 +190,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [copyError, setCopyError] = useState(false);
   const [attachmentFeedback, setAttachmentFeedback] = useState<AttachmentFeedback | null>(null);
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null);
+  const [showThumbnails, setShowThumbnails] = useState(() => showSessionThumbnails);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
   const [interactiveFeedback, setInteractiveFeedback] = useState<{ token: string; key: string; status: 'pending' | 'failed' }>();
   const [interactiveEditor, setInteractiveEditor] = useState<{ token: string; kind: FriendsInteractiveCreation['kind'] }>();
@@ -241,6 +252,23 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     retireAttachmentPreview();
     setAttachmentPreview(null);
   }, [retireAttachmentPreview]);
+  const thumbnailConversation = view?.kind === 'conversation' && view.status === 'ready' ? view : null;
+  const thumbnailPeerId = thumbnailConversation?.peerId;
+  const thumbnailItems = thumbnailConversation?.items;
+  const thumbnailRows = useMemo(() => {
+    if (!thumbnailPeerId || !thumbnailItems) return [];
+    const rows = [];
+    for (const item of thumbnailItems) {
+      const key = thumbnailKey(thumbnailPeerId, item);
+      if (key) rows.push({ key, messageId: item.messageId, direction: item.direction ?? 'incoming' as const });
+      if (rows.length === recentThumbnailLimit) break;
+    }
+    return rows;
+  }, [thumbnailPeerId, thumbnailItems]);
+  const { sources: thumbnails, clear: clearThumbnails, bindImage: bindThumbnail } = useFriendsAttachmentThumbnails({
+    peerId: thumbnailPeerId, viewToken: thumbnailConversation?.deliveryToken, rows: thumbnailRows, preview: previewAttachment,
+    enabled: showThumbnails, paused: attachmentPreview !== null && attachmentPreview.status !== 'failed',
+  });
 
   useLayoutEffect(() => {
     if (attachmentPreview && (!previewAttachment || !view || view.kind === 'list' || view.peerId !== attachmentPreview.peerId ||
@@ -321,6 +349,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setCopyError(false);
       setAttachmentFeedback(null);
       clearAttachmentPreview();
+      clearThumbnails();
       setAttachmentRetryFeedback(null);
       setInteractiveFeedback(undefined);
       setInteractiveEditor(undefined);
@@ -373,7 +402,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [clearAttachmentPreview, onClear, open, resume]);
+  }, [clearAttachmentPreview, clearThumbnails, onClear, open, resume]);
 
   useLayoutEffect(() => {
     if (screen) heading.current?.focus();
@@ -551,6 +580,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setCopyError(false);
     setAttachmentFeedback(null);
     clearAttachmentPreview();
+    clearThumbnails();
     setAttachmentRetryFeedback(null);
     setInteractiveFeedback(undefined);
     setInteractiveEditor(undefined);
@@ -562,7 +592,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
-  }, [clearAttachmentPreview]);
+  }, [clearAttachmentPreview, clearThumbnails]);
 
   useLayoutEffect(() => {
     liveView.current = view;
@@ -1451,6 +1481,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         </ul>}
         {view.kind !== 'list' && <>
           <p className="friends-conversations-peer" dir="ltr">{view.peerId}</p>
+          {thumbnailPeerId && previewAttachment && thumbnailRows.length > 0 &&
+            <Button type="button" aria-pressed={showThumbnails} onClick={() => {
+              if (showThumbnails) clearThumbnails();
+              showSessionThumbnails = !showThumbnails;
+              setShowThumbnails(showSessionThumbnails);
+            }}>{t('Миниатюры изображений')}</Button>}
           {view.status === 'ready' && resultKey && !timelineItems?.has(resultKey) && <p role="status">{t(view.cursor
             ? 'Чтобы найти выбранное сообщение, загрузите более раннюю историю.'
             : 'Выбранное сообщение больше недоступно в истории.')}</p>}
@@ -1494,9 +1530,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 ? attachmentPreview : null;
               const previewExpanded = preview !== null && preview.status !== 'failed';
               const previewId = `${rowId}-attachment-preview`;
+              const smallKey = thumbnailPeerId ? thumbnailKey(thumbnailPeerId, item) : null;
+              const thumbnail = showThumbnails && !previewExpanded && smallKey ? thumbnails.get(smallKey) : null;
               const body = item.attachment ? <div className="chat-file friends-attachment">
                 <div className="member-message-text"><bdi>{item.attachment.name}</bdi>{' · '}
                   <small>{Math.ceil(item.attachment.bytes / 1024)} {t('КБ')}</small></div>
+                {thumbnail && <FriendsAttachmentThumbnail thumbnail={thumbnail} bindImage={bindThumbnail}/>}
                 {(canSaveAttachment || canPreview) && <div className="friends-attachment-actions">
                   {canSaveAttachment && <Button type="button" aria-disabled={writingConversation || searching || undefined}
                     onClick={() => saveCurrentAttachment(item.messageId)}>{t('Сохранить файл')}</Button>}

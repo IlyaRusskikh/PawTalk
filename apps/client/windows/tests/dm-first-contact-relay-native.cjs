@@ -6,7 +6,7 @@ const { createHash, randomBytes } = require('node:crypto');
 const { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
-const { app, safeStorage } = require('electron');
+const { app, nativeImage, safeStorage } = require('electron');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
@@ -32,7 +32,7 @@ const { createNativeFriendsTargetLookup } = require('../electron/friends-native-
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
-const { saveReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
+const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
@@ -212,19 +212,41 @@ async function sendThroughHistory({ sender, recipient, senderHistory, recipientH
 }
 
 function historyAttachments(sender, recipient, route, observations) {
-  const source = path.join(temporary, 'native-transfer.bin');
-  const destination = path.join(temporary, 'saved-transfer.bin');
+  const source = path.join(temporary, 'native-transfer.png');
+  const destination = path.join(temporary, 'saved-transfer.png');
   const protectedRoot = path.join(temporary, 'protected-media');
   const directory = profileId => path.join(protectedRoot, profileId, 'media');
-  const bytes = randomBytes(1024 * 1024 + 257);
+  const width = 704;
+  const height = 560;
+  const pixels = randomBytes(width * height * 4);
+  for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+  const bytes = nativeImage.createFromBitmap(pixels, { width, height }).toPNG();
+  pixels.fill(0);
+  assert.ok(bytes.length > 1024 * 1024 && bytes.length + 16 <= 2 * 1024 * 1024);
   writeFileSync(source, bytes, { flag: 'wx' });
   for (const party of [sender, recipient]) mkdirSync(directory(party.local.profileId), { recursive: true });
-  const metadata = { name: path.basename(source), bytes: bytes.length, mediaType: 'application/octet-stream', kind: 'file' };
+  const metadata = { name: path.basename(source), bytes: bytes.length, mediaType: 'image/png', kind: 'image' };
   return {
     metadata,
     onFileRead() {
       const saved = readFileSync(destination);
       assert.equal(saved.equals(bytes), true, 'Save As must return the exact bytes selected in the original file');
+    },
+    async checkPreviews({ senderHistory, recipientHistory, to, from, messageId }) {
+      for (const [history, target] of [[senderHistory, { ...to, direction: 'outgoing' }], [recipientHistory, from]]) {
+        const thumbnail = await history.previewAttachment({ ...target, messageId, thumbnail: true }, requireCurrent);
+        assert.equal(thumbnail.status, 'ready');
+        assert.equal(thumbnail.mediaType, 'image/png');
+        assert.ok(thumbnail.bytes.byteLength > 0 && thumbnail.bytes.byteLength <= 384 * 1024);
+        const size = nativeImage.createFromBuffer(Buffer.from(thumbnail.bytes)).getSize();
+        assert.equal(size.width, 288);
+        assert.ok(size.height > 0 && size.height < size.width);
+        new Uint8Array(thumbnail.bytes).fill(0);
+      }
+      const original = await recipientHistory.previewAttachment({ ...from, messageId }, requireCurrent);
+      assert.equal(original.status, 'ready');
+      assert.deepEqual(Buffer.from(original.bytes), bytes);
+      new Uint8Array(original.bytes).fill(0);
     },
     files: {
       directory, pickSource: async () => source,
@@ -233,6 +255,8 @@ function historyAttachments(sender, recipient, route, observations) {
         return destination;
       },
       save: options => saveReceivedFriendsFile({ ...options, protectedRoot }),
+      preview: previewReceivedFriendsFile,
+      thumbnail: options => thumbnailReceivedFriendsFile(options, nativeImage),
       queue: queueFriendsFileIntent,
     },
     transport(party) {
@@ -288,6 +312,7 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
   }
   assert.equal(incoming.direction, undefined);
   assert.deepEqual(incoming.attachment, attachment.metadata);
+  await attachment.checkPreviews({ senderHistory, recipientHistory, to, from, messageId });
   assert.deepEqual(await recipientHistory.saveAttachment({ ...from, messageId }, requireCurrent), { status: 'saved' });
   attachment.onFileRead();
   return { messageId, text: attachment.metadata.name };

@@ -11,7 +11,7 @@ import store from '../electron/friends-received-file-store.cjs';
 
 const { sealFriendsFile } = crypto;
 const { buildFriendsFileManifest, friendsFileAAD } = manifests;
-const { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile } = store;
+const { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile, thumbnailReceivedFriendsFile } = store;
 const id = char => char.repeat(64);
 const address = Object.freeze({ senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
   recipientDeviceId: id('d'), envelopeId: id('e') });
@@ -28,10 +28,10 @@ async function fixture(t) {
     await fs.rmdir(root);
   });
   let fixtureNumber = 0;
-  async function seal(payload = plaintext) {
+  async function seal(payload = plaintext, metadata) {
     const context = { fileId: id('f'), messageId: id('1'), originProfileId: address.senderProfileId,
       originDeviceId: address.senderDeviceId, originAuthorization: id('2'), peerProfileId: address.recipientProfileId,
-      plaintextBytes: payload.length, kind: 'file', mediaType: 'text/plain', originalName: 'synthetic.txt' };
+      plaintextBytes: payload.length, kind: 'file', mediaType: 'text/plain', originalName: 'synthetic.txt', ...metadata };
     const name = String(++fixtureNumber);
     const origin = path.join(root, name + '.input');
     const encrypted = path.join(root, name + '.encrypted');
@@ -114,6 +114,31 @@ test('image preview returns only authenticated supported image content in memory
   assert.equal(await preview({ manifest: f.manifest }), null);
   const oversized = await f.seal(Buffer.alloc(16 * 1024 * 1024 + 1));
   assert.equal(await preview({ manifest: oversized.manifest }), null);
+});
+
+test('automatic thumbnails reject generic, oversized, corrupt and high-pixel sources before native decode', async t => {
+  const f = await fixture(t);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+  const metadata = { kind: 'image', mediaType: 'image/png', originalName: 'synthetic.png' };
+  const preview = manifest => thumbnailReceivedFriendsFile({ directory: f.directory, address, manifest,
+    requireCurrent: () => true }, { createFromBuffer() { assert.fail('ineligible bytes must not reach the native decoder'); } });
+  assert.equal(await preview((await f.seal(png)).manifest), null);
+  assert.equal(await preview((await f.seal(Buffer.alloc(2 * 1024 * 1024 + 1), metadata)).manifest), null);
+
+  // The authenticated fixture passes the small header inspector. Its pixel
+  // dimensions exceed the automatic budget before the PNG decoder is called.
+  const larger = Buffer.from(png);
+  larger.writeUInt32BE(2200, 16);
+  larger.writeUInt32BE(2200, 20);
+  const oversized = await f.seal(larger, metadata);
+  await f.persist({ manifest: oversized.manifest, download: ({ consume }) => consume(oversized.blob) });
+  assert.equal(await preview(oversized.manifest), null);
+
+  const [name] = await fs.readdir(f.directory);
+  const corrupt = Buffer.from(oversized.blob);
+  corrupt[0] ^= 1;
+  await fs.writeFile(path.join(f.directory, name), corrupt);
+  await assert.rejects(preview(oversized.manifest), { code: 'FRIENDS_FILE_INTEGRITY' });
 });
 
 test('interruption, revocation, incorrect length and bad GCM never publish a file', async t => {

@@ -389,6 +389,32 @@ test('attachment preview IPC accepts only exact address fields and suppresses st
   assert.equal(calls.length, 5);
 });
 
+test('attachment thumbnail IPC accepts only literal true and a bounded PNG response', async () => {
+  const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64), thumbnail: true };
+  const responses = [
+    { mediaType: 'image/jpeg', bytes: Uint8Array.of(1).buffer },
+    { mediaType: 'image/png', bytes: new Uint8Array(384 * 1024 + 1).fill(2).buffer },
+    { mediaType: 'image/png', bytes: Uint8Array.of(3).buffer },
+  ];
+  let calls = 0;
+  const setup = fixture(undefined, undefined, undefined, {
+    capture: () => ({ confirm: () => true }),
+    async preview(input) {
+      assert.deepEqual(input, target);
+      return { status: 'ready', ...responses[calls++] };
+    },
+  });
+  for (const thumbnail of [false, undefined, 'true', 1]) {
+    assert.deepEqual(await setup.previewAttachment({ ...target, thumbnail }), { status: 'unavailable' });
+  }
+  assert.deepEqual(await setup.previewAttachment({ ...target, width: 800 }), { status: 'unavailable' });
+  assert.equal(calls, 0);
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'unavailable' });
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'unavailable' });
+  assert.ok(responses.slice(0, 2).every(value => new Uint8Array(value.bytes).every(byte => byte === 0)));
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'ready', ...responses[2] });
+});
+
 test('blocked directory and relationship IPC authorize one argument and fence replies after revocation', async () => {
   let allowed = true;
   const setup = fixture(async () => page, () => allowed);

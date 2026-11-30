@@ -14,6 +14,10 @@ const { beginFriendsMediaPublication, reconcileFriendsMediaPublication, requireA
 
 const exportBlockBytes = 1024 * 1024;
 const maxPreviewBytes = 16 * 1024 * 1024;
+const maxThumbnailSourceBytes = 2 * 1024 * 1024;
+const maxThumbnailSourcePixels = 4 * 1024 * 1024;
+const thumbnailEdge = 288;
+const maxFriendsThumbnailBytes = 384 * 1024;
 
 function integrityError() {
   return Object.assign(new Error('Received Friends file failed verification'), { code: 'DM_FILE_RECEIVED_INTEGRITY' });
@@ -277,4 +281,32 @@ async function previewReceivedFriendsFile({ directory, address, manifest: rawMan
   }
 }
 
-module.exports = { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile };
+async function thumbnailReceivedFriendsFile(input, nativeImage) {
+  const manifest = readFriendsFileManifest(input.manifest);
+  if (manifest.file.kind !== 'image' || manifest.file.plaintextBytes > maxThumbnailSourceBytes) return null;
+  const original = await previewReceivedFriendsFile({ ...input, manifest });
+  if (!original) return null;
+  const content = Buffer.from(original.bytes);
+  let encoded;
+  try {
+    checkCurrent(input.requireCurrent, input.signal);
+    const raster = inspectImage(content);
+    if (!raster || raster.width * raster.height > maxThumbnailSourcePixels) return null;
+    const image = nativeImage.createFromBuffer(content);
+    const { width, height } = image.getSize();
+    if (image.isEmpty() || width <= 0 || height <= 0 || width * height > maxThumbnailSourcePixels) return null;
+    const resized = Math.max(width, height) <= thumbnailEdge ? image : image.resize(width >= height ?
+      { width: thumbnailEdge } : { height: thumbnailEdge });
+    if (resized.isEmpty()) return null;
+    encoded = resized.toPNG();
+    checkCurrent(input.requireCurrent, input.signal);
+    if (!encoded.length || encoded.length > maxFriendsThumbnailBytes) return null;
+    return { mediaType: 'image/png', bytes: Uint8Array.from(encoded).buffer };
+  } finally {
+    content.fill(0);
+    encoded?.fill(0);
+  }
+}
+
+module.exports = { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile,
+  thumbnailReceivedFriendsFile, maxFriendsThumbnailBytes };

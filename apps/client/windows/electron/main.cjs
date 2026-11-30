@@ -41,7 +41,7 @@ const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
-const { saveReceivedFriendsFile, previewReceivedFriendsFile } = require('./friends-received-file-store.cjs');
+const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
@@ -234,6 +234,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       },
       save: input => saveReceivedFriendsFile({ ...input, protectedRoot: messengerRoot }),
       preview: previewReceivedFriendsFile,
+      thumbnail: input => thumbnailReceivedFriendsFile(input, nativeImage),
       queue: queueFriendsFileIntent,
     },
   });

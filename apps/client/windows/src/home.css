@@ -139,6 +139,7 @@
 .friends-outgoing-actions { display: flex; align-items: center; justify-self: end; }
 .friends-attachment-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .friends-attachment-preview { display: block; max-inline-size: 100%; max-block-size: min(45vh, 360px); object-fit: contain; }
+.friends-attachment-thumbnail { max-inline-size: min(100%, 176px); block-size: auto; object-fit: contain; }
 .friends-interactive-card { min-width: 0; max-inline-size: min(100%, 500px); }
 .friends-interactive-card.chat-checklist { border: 1px solid var(--line); border-radius: var(--ui-radius); padding: 12px; }
 .friends-interactive-card .poll-answer { text-align: start; }

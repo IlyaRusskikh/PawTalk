@@ -2301,7 +2301,8 @@ async function run() {
     attachment:{ ...fileItem.attachment, name:'image.gif', mediaType:'image/gif' } };
   const largeImage = { ...fileItem, messageId:'2'.repeat(64), sequence:4,
     attachment:{ ...fileItem.attachment, bytes:16 * 1024 * 1024 + 1 } };
-  const previewPage = { ...queuePage, items:[largeImage, unsupportedImage, genericImage, fileItem] };
+  const legacyFileItem = { ...fileItem, attachment:{ ...fileItem.attachment, kind:'file' } };
+  const previewPage = { ...queuePage, items:[largeImage, unsupportedImage, genericImage, legacyFileItem] };
   const attachmentRow = item => [...(messages()?.querySelectorAll('li') ?? [])]
     .find(row => row.id.endsWith('-' + (item.direction ?? 'incoming') + ':' + item.messageId));
   const previewToggleFor = item => attachmentRow(item)?.querySelector('.friends-attachment-actions button[aria-expanded]');
@@ -2356,7 +2357,7 @@ async function run() {
   }));
   (await request(removals, imageRemovalIndex, [peerId, fileItem.messageId])).resolve({ status:'removed' });
   await until(() => !previewImage() && !removedImage.hasAttribute('src'), 'Deleting the row retained rendered image data');
-  (await request(opens, removePreviewOpen + 1, [peerId, null])).resolve({ ...previewPage, items:previewPage.items.filter(item => item !== fileItem) });
+  (await request(opens, removePreviewOpen + 1, [peerId, null])).resolve({ ...previewPage, items:previewPage.items.filter(item => item !== legacyFileItem) });
 
   (await until(() => previewToggleFor(genericImage), 'Remaining preview action did not recover after deletion')).click();
   (await request(previewRequests, 5, [{ peerId, messageId:genericImage.messageId }])).resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
@@ -2369,7 +2370,7 @@ async function run() {
   await click(peerId);
   const outgoingImageName = 'Sent [image](https://file-preview.invalid/outgoing.png)';
   const outgoingImage = { ...queuedFile, messageId:fileItem.messageId, text:outgoingImageName,
-    attachment:{ ...fileItem.attachment, name:outgoingImageName } };
+    attachment:{ ...legacyFileItem.attachment, name:outgoingImageName } };
   (await request(opens, unmountOpen, [peerId, null])).resolve({ ...previewPage, outgoingHistory:true,
     items:[outgoingImage, ...previewPage.items] });
   (await until(() => previewToggleFor(fileItem), 'Preview action did not return after reopening')).click();
@@ -2403,6 +2404,72 @@ async function run() {
   const lastImage = await until(previewImage, 'Missing preview before leaving Friends');
   showPage('profile');
   await until(() => !previewImage() && !lastImage.hasAttribute('src'), 'Leaving Friends did not release the active preview');
+
+  const thumbnailImages = () => [...(messages()?.querySelectorAll('.friends-attachment-thumbnail') ?? [])];
+  const thumbRequests = previewRequests.length;
+  const outgoingThumbnail = { ...outgoingImage, attachment:{ ...outgoingImage.attachment, kind:'image' } };
+  const olderThumbs = ['a','b','c'].map(digit => ({ ...fileItem, messageId:digit.repeat(64) }));
+  const thumbnailPage = { ...previewPage, items:[fileItem, outgoingThumbnail, ...olderThumbs, genericImage] };
+  await enterFriends([{ peerId }]);
+  const thumbOpen = opens.length;
+  await click(peerId);
+  (await request(opens, thumbOpen, [peerId, null])).resolve(thumbnailPage);
+  const firstThumb = await request(previewRequests, thumbRequests, [{ peerId, messageId:fileItem.messageId, thumbnail:true }]);
+  check(previewRequests.length === thumbRequests + 1 && thumbnailImages().length === 0,
+    'Automatic thumbnail requests overlapped');
+  const thumbnailPNG = previewBytes();
+  firstThumb.resolve({ status:'ready', mediaType:'image/png', bytes:thumbnailPNG.buffer });
+  await until(() => thumbnailImages()[0]?.naturalWidth === 1 && thumbnailPNG.every(byte => byte === 0),
+    'Verified thumbnail did not render or release its byte buffer');
+  const inline = thumbnailImages()[0];
+  check(inline.closest('li') === attachmentRow(fileItem) && inline.src.startsWith('data:image/png;base64,'),
+    'Thumbnail used the wrong direction row or a nonlocal source');
+  const tooWide = previewBytes();
+  new DataView(tooWide.buffer).setUint32(16, 289);
+  (await request(previewRequests, thumbRequests + 1, [{ ...outgoingPreviewAddress, thumbnail:true }]))
+    .resolve({ status:'ready', mediaType:'image/png', bytes:tooWide.buffer });
+  await until(() => tooWide.every(byte => byte === 0), 'Rejected oversized thumbnail retained data');
+  (await request(previewRequests, thumbRequests + 2, [{ peerId, messageId:olderThumbs[0].messageId, thumbnail:true }]))
+    .resolve({ status:'unavailable' });
+  (await request(previewRequests, thumbRequests + 3, [{ peerId, messageId:olderThumbs[1].messageId, thumbnail:true }]))
+    .resolve({ status:'none' });
+  await delay(70);
+  check(thumbnailImages().length === 1 && !attachmentRow(outgoingThumbnail).querySelector('.friends-attachment-thumbnail') &&
+    previewRequests.length === thumbRequests + 4, 'The automatic lane exceeded four rows or retried unavailable images');
+
+  const imageThumbnails = () => button('Миниатюры изображений');
+  check(imageThumbnails()?.getAttribute('aria-pressed') === 'true', 'Thumbnail display lacked its session control');
+  imageThumbnails().click();
+  await until(() => !thumbnailImages().length && !inline.hasAttribute('src'), 'Turning off thumbnails retained image data');
+  showPage('profile');
+  await enterFriends([{ peerId }]);
+  const reenterThumbnails = opens.length;
+  await click(peerId);
+  (await request(opens, reenterThumbnails, [peerId, null])).resolve(thumbnailPage);
+  await until(() => imageThumbnails()?.getAttribute('aria-pressed') === 'false',
+    'Leaving and returning to Paw forgot the session thumbnail preference');
+  check(previewRequests.length === thumbRequests + 4, 'The muted thumbnail lane resumed before explicit reactivation');
+  previewToggleFor(fileItem).click();
+  (await request(previewRequests, thumbRequests + 4, [{ peerId, messageId:fileItem.messageId }]))
+    .resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  await until(() => previewImage()?.naturalWidth === 1, 'Disabling automatic thumbnails blocked the original preview');
+  previewToggleFor(fileItem).click();
+  imageThumbnails().click();
+  const interruptedThumb = await request(previewRequests, thumbRequests + 5, [{ peerId, messageId:fileItem.messageId, thumbnail:true }]);
+  previewToggleFor(fileItem).click();
+  const priorityPreview = await request(previewRequests, thumbRequests + 6, [{ peerId, messageId:fileItem.messageId }]);
+  interruptedThumb.resolve({ status:'unavailable' });
+  await delay(40);
+  check(previewRequests.length === thumbRequests + 7, 'Automatic thumbnails resumed before closing the manual preview');
+  priorityPreview.resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
+  await until(() => previewImage()?.naturalWidth === 1, 'An active thumbnail delayed the manual preview');
+  previewToggleFor(fileItem).click();
+  const lateThumb = await request(previewRequests, thumbRequests + 7, [{ peerId, messageId:fileItem.messageId, thumbnail:true }]);
+  const latePNG = previewBytes();
+  window.dispatchEvent(new Event('blur'));
+  lateThumb.resolve({ status:'ready', mediaType:'image/png', bytes:latePNG.buffer });
+  await until(() => !thumbnailImages().length && !imageThumbnails() && latePNG.every(byte => byte === 0),
+    'A thumbnail response after blur restored the history or retained its buffer');
   check(blobUrls === 0, 'A protected preview used Chromium Blob storage');
   URL.createObjectURL = originalCreateObjectURL;
 

@@ -1482,6 +1482,49 @@ test('outgoing preview rechecks its selected record and expiry before returning 
   }
 });
 
+test('automatic thumbnails yield to manual preview and stay in the current friendship', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const target = { peerId: contact.id, messageId };
+  const automatic = { ...target, thumbnail: true };
+  const firstBytes = Uint8Array.of(1).buffer;
+  const secondBytes = Uint8Array.of(2).buffer;
+  const original = { mediaType: 'image/jpeg', bytes: Uint8Array.of(3).buffer };
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let requests = 0;
+  const thumbnail = t.mock.fn(async ({ signal, requireCurrent }) => {
+    assert.equal(requireCurrent(), true);
+    if (++requests === 1) {
+      entered.resolve(signal);
+      await resume.promise;
+      return { mediaType: 'image/png', bytes: firstBytes };
+    }
+    await setup.setFriend(contact, null);
+    await setup.setFriend(contact, 60);
+    return { mediaType: 'image/png', bytes: secondBytes };
+  });
+  const service = setup.start(undefined, {
+    directory: () => 'protected media',
+    read: async () => ({ address: target, manifest: { file: { kind: 'image' } } }),
+    preview: async () => original, thumbnail,
+  });
+  const result = service.previewAttachment(automatic, () => true);
+  const signal = await entered.promise;
+  assert.deepEqual(await service.previewAttachment(automatic, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.previewAttachment(target, () => true), { status: 'ready', ...original });
+  assert.equal(signal.aborted, true);
+  resume.resolve();
+  assert.deepEqual(await result, { status: 'unavailable' });
+  assert.deepEqual([...new Uint8Array(firstBytes)], [0]);
+  assert.deepEqual(await service.previewAttachment(automatic, () => true), { status: 'none' });
+  assert.deepEqual([...new Uint8Array(secondBytes)], [0]);
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await service.previewAttachment(automatic, () => true), { status: 'none' });
+  assert.equal(thumbnail.mock.callCount(), 2);
+});
+
 test('an attachment token queues the native file after modal refocus without touching draft or text authority', async t => {
   const setup = conversationFixture(t);
   const contact = setup.peer();

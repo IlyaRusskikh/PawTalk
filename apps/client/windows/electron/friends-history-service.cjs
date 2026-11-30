@@ -18,6 +18,7 @@ const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
 const { readStoredDMOutgoingFile, retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
+const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs');
 const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive-history.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
@@ -46,6 +47,7 @@ const maxRequestTokens = 128;
 const maxClipboardTextBytes = 64 * 1024; // Same bound as stored protected message text.
 const maxAttachmentPreviewBytes = 16 * 1024 * 1024;
 const attachmentPreviewMedia = ['image/png', 'image/jpeg', 'image/webp'];
+const thumbnailSuperseded = Symbol('thumbnail superseded');
 const maxDirectoryPreviewPoints = 160;
 const lastConversationNamespace = 'friends-last-conversation';
 const lastConversationVersion = 1;
@@ -293,6 +295,11 @@ function readAttachmentSelection(input, fields) {
       !Object.hasOwn(input, 'peerId') || typeof input.peerId !== 'string' || !profilePattern.test(input.peerId)) return null;
   const selection = { peerId: input.peerId };
   for (const field of fields) {
+    if (field === 'thumbnail') {
+      if (!Object.hasOwn(input, field) || input[field] !== true) return null;
+      selection.thumbnail = true;
+      continue;
+    }
     const pattern = field === 'token' ? cursorPattern : profilePattern;
     if (!Object.hasOwn(input, field) || typeof input[field] !== 'string') return null;
     if (field === 'direction' ? input[field] !== 'outgoing' : !pattern.test(input[field])) return null;
@@ -302,13 +309,18 @@ function readAttachmentSelection(input, fields) {
 }
 
 function readAttachmentPreviewSelection(input) {
-  const hasDirection = input && typeof input === 'object' && Object.hasOwn(input, 'direction');
-  return readAttachmentSelection(input, hasDirection ? ['messageId', 'direction'] : ['messageId']);
+  const fields = ['messageId'];
+  if (input && typeof input === 'object') {
+    if (Object.hasOwn(input, 'direction')) fields.push('direction');
+    if (Object.hasOwn(input, 'thumbnail')) fields.push('thumbnail');
+  }
+  return readAttachmentSelection(input, fields);
 }
 
-function validAttachmentPreview(preview) {
-  return attachmentPreviewMedia.includes(preview?.mediaType) && preview.bytes instanceof ArrayBuffer &&
-    preview.bytes.byteLength > 0 && preview.bytes.byteLength <= maxAttachmentPreviewBytes;
+function validAttachmentPreview(preview, thumbnail) {
+  const validType = thumbnail ? preview?.mediaType === 'image/png' : attachmentPreviewMedia.includes(preview?.mediaType);
+  return validType && preview.bytes instanceof ArrayBuffer && preview.bytes.byteLength > 0 &&
+    preview.bytes.byteLength <= (thumbnail ? maxFriendsThumbnailBytes : maxAttachmentPreviewBytes);
 }
 
 function clearAttachmentPreview(preview) {
@@ -479,6 +491,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   let sending;
   let attachmentAction = false;
   let attachmentTransfer;
+  let thumbnailAction = false;
+  let thumbnailTransfer;
   let attachmentAudience;
   let attachmentSlot;
   let closure = Promise.resolve();
@@ -826,6 +840,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     revokeSend();
     attachmentSlot = undefined;
     attachmentTransfer?.abort();
+    thumbnailTransfer?.abort();
     deliverySlot = undefined;
     return retireCurrentStore();
   }
@@ -894,12 +909,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function runAttachmentAction(selection, confirmDocument, enabled, work) {
-    if (!selection || !enabled || typeof confirmDocument !== 'function' || attachmentAction || ended || failed) {
+    const thumbnail = selection?.thumbnail === true;
+    if (!selection || !enabled || typeof confirmDocument !== 'function' || attachmentAction ||
+        (thumbnail && thumbnailAction) || ended || failed) {
       return Promise.resolve({ status: 'unavailable' });
     }
-    attachmentAction = true;
+    if (thumbnail) thumbnailAction = true;
+    else {
+      attachmentAction = true;
+      thumbnailTransfer?.abort(thumbnailSuperseded);
+    }
     return work(selection, () => validAttachmentDocument(confirmDocument)).finally(() => {
-      attachmentAction = false;
+      if (thumbnail) thumbnailAction = false;
+      else attachmentAction = false;
     });
   }
 
@@ -910,17 +932,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   function withStoredAttachment(lease, selection, requireCurrent, use = record => record) {
     const { profileId, store } = lease;
-    const { peerId, messageId, direction } = selection;
+    const { peerId, messageId, direction, thumbnail } = selection;
+    const pairs = thumbnail ? new FriendsPairStore({ storage: store, localProfileId: profileId }) : null;
     const incoming = attachmentFiles.read ?? readStoredDMIncomingFile;
     const outgoing = attachmentFiles.readOutgoing ?? readStoredDMOutgoingFile;
     return store.transaction(async tx => {
       if (!requireCurrent()) throw new AttachmentActionStopped('locked');
+      const pair = pairs ? await readCurrentFriend(tx, pairs, profileId, peerId) : null;
+      if (pairs && !pair) throw new AttachmentActionStopped('none');
       const record = direction === 'outgoing' ? await outgoing(tx, { profileId, peerId, messageId, nowMs: now() }) :
         await incoming(tx, { profileId, peerId, messageId });
       const confirmed = await readIdentity();
       if (!requireCurrent() || confirmed?.profileId !== profileId) throw new AttachmentActionStopped('locked');
       if (!record) throw new AttachmentActionStopped('none');
-      return use(record);
+      return use(pair ? { ...record, friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision } : record);
     });
   }
 
@@ -975,8 +1000,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function previewAttachment(input, confirmDocument) {
-    const enabled = typeof attachmentFiles?.preview === 'function' && typeof attachmentFiles.directory === 'function';
-    return runAttachmentAction(readAttachmentPreviewSelection(input), confirmDocument, enabled, previewAttachmentFromHistory);
+    const selection = readAttachmentPreviewSelection(input);
+    const method = selection?.thumbnail ? 'thumbnail' : 'preview';
+    const enabled = typeof attachmentFiles?.[method] === 'function' && typeof attachmentFiles.directory === 'function';
+    return runAttachmentAction(selection, confirmDocument, enabled, previewAttachmentFromHistory);
   }
 
   async function previewAttachmentFromHistory(selection, documentIsCurrent) {
@@ -987,18 +1014,22 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     try {
       if (!documentIsCurrent()) return { status: 'locked' };
       const lease = await acquireAttachmentStore(epoch);
+      if (selection.thumbnail && attachmentAction) return { status: 'unavailable' };
       controller = new AbortController();
-      attachmentTransfer = controller;
+      if (selection.thumbnail) thumbnailTransfer = controller;
+      else attachmentTransfer = controller;
       const { signal } = controller;
       const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch) && documentIsCurrent();
       const stored = await withStoredAttachment(lease, selection, requireCurrent);
       const { address, manifest } = stored;
       const originalStamp = attachmentStamp(stored);
       // Decryption and image validation do not hold the protected writer.
-      preview = await attachmentFiles.preview({ directory: attachmentFiles.directory(lease.profileId),
+      const method = selection.thumbnail ? 'thumbnail' : 'preview';
+      preview = await attachmentFiles[method]({ directory: attachmentFiles.directory(lease.profileId),
         address, manifest, direction: selection.direction, requireCurrent, signal });
+      if (signal.reason === thumbnailSuperseded) return { status: 'unavailable' };
       if (!requireCurrent()) return { status: 'locked' };
-      if (!validAttachmentPreview(preview)) return { status: 'unavailable' };
+      if (!validAttachmentPreview(preview, selection.thumbnail)) return { status: 'unavailable' };
       await withStoredAttachment(lease, selection, requireCurrent, record => {
         if (attachmentStamp(record) !== originalStamp) throw new AttachmentActionStopped('none');
       });
@@ -1006,12 +1037,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       handedOff = true;
       return { status: 'ready', mediaType: preview.mediaType, bytes: preview.bytes };
     } catch (error) {
+      if (controller?.signal.reason === thumbnailSuperseded) return { status: 'unavailable' };
       if (error instanceof AttachmentActionStopped) return { status: error.status };
       if (!allowed(epoch) || controller?.signal.aborted || !documentIsCurrent()) return { status: 'locked' };
       return { status: 'unavailable' };
     } finally {
       if (!handedOff) clearAttachmentPreview(preview);
       if (attachmentTransfer === controller) attachmentTransfer = undefined;
+      if (thumbnailTransfer === controller) thumbnailTransfer = undefined;
     }
   }
 
@@ -2887,7 +2920,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       result = await history.previewAttachment(selection, confirm);
       authorized(event);
       if (!confirm() || !mayReply()) return { status: 'locked' };
-      if (result?.status === 'ready' && validAttachmentPreview(result)) {
+      if (result?.status === 'ready' && validAttachmentPreview(result, selection.thumbnail)) {
         handedOff = true;
         return { status: 'ready', mediaType: result.mediaType, bytes: result.bytes };
       }
