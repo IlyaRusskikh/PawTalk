@@ -58,39 +58,21 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 	}
 	stop := context.AfterFunc(call, func() { _ = stream.SetDeadline(time.Now()) })
 	defer stop()
-	var challenge [34]byte
+	var challenge [34 + relayGrantInventoryCursorLimit]byte
 	length, err := stream.Read(challenge[:])
-	offer, valid := relayRuntimeStatusOffer(challenge[:length])
-	if err != nil || !valid || call.Err() != nil {
+	if err != nil || call.Err() != nil {
 		return
 	}
-	var response []byte
-	sample, cancelSample := context.WithTimeout(call, relayRuntimeStatusSampleLimit)
-	err = collectRelayRuntimeStatus(sample, mailbox, broker, func(held context.Context, observation verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
-		if !transport.matchesPeer(pipe) || held.Err() != nil {
-			return errRelayHostObservationDenied
-		}
-		gate := mailbox.gate
-		raw, err := gate.marshalRelayRuntimeStatus(offer, snapshot)
-		if err != nil {
-			return err
-		}
-		head := observation.head
-		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, challenge[:length], raw)
-		if err != nil {
-			return err
-		}
+	head, payload, err := collectRelayPrivateStatusReply(call, mailbox, broker, challenge[:length], func() bool {
+		return transport.matchesPeer(pipe)
+	})
+	if err == nil && 72+len(payload) <= relayRuntimeStatusLimit && call.Err() == nil && transport.matchesPeer(pipe) {
 		operation, _ := hex.DecodeString(head.Operation) // The attested head already passed canonical validation.
 		digest, _ := hex.DecodeString(head.Digest)
-		response = binary.BigEndian.AppendUint64(make([]byte, 0, 104+len(raw)), uint64(head.Revision))
+		response := binary.BigEndian.AppendUint64(make([]byte, 0, 72+len(payload)), uint64(head.Revision))
 		response = append(response, operation...)
 		response = append(response, digest...)
-		response = append(response, mac...)
-		response = append(response, raw...)
-		return nil
-	})
-	cancelSample()
-	if err == nil && len(response) <= relayRuntimeStatusLimit && call.Err() == nil && transport.matchesPeer(pipe) {
+		response = append(response, payload...)
 		// Keep the room fence released during the socket write.
 		_, _ = stream.Write(response)
 	}

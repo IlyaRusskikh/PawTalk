@@ -19,7 +19,8 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 		"capture-published", "capture-retired", "capture-refused", "capture-foreign-token",
 		"publish-retry", "publish-wrong-id", "publish-foreign-token", "publish-busy",
 		"proposal-ready", "proposal-unavailable", "proposal-foreign-token", "proposal-with-operation",
-		"operations-ready", "operations-unavailable", "operations-foreign-token", "operations-with-operation", "operations-oversize"} {
+		"operations-ready", "operations-unavailable", "operations-foreign-token", "operations-with-operation", "operations-oversize",
+		"inventory-ready", "inventory-first", "inventory-foreign-token", "inventory-bad-cursor"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			operation := strings.Repeat("af", 16)
@@ -36,8 +37,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			if strings.HasPrefix(mode, "operations-") {
 				action = windowsRelayObserveOperations
 			}
+			if strings.HasPrefix(mode, "inventory-") {
+				action = windowsRelayObserveInventory
+			}
 			proposal := `{"proposal":"fixture"}`
 			operations := `{"sample":{"version":1,"windows":[]}}`
+			inventory := `{"sample":{"version":1,"entries":[]}}`
 			name := windowsRelayRecoveryPipeName(root)
 			descriptor, err := windows.SecurityDescriptorFromString("O:" + user.User.Sid.String() + "D:P(A;;0x00120183;;;" + user.User.Sid.String() + ")")
 			if err != nil {
@@ -121,6 +126,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 							return nil
 						}
 						return []byte(proposal)
+					}, func(_ context.Context, cursor string) []byte {
+						if action != windowsRelayObserveInventory {
+							t.Error("non-inventory command reached the inventory callback")
+						}
+						entered <- cursor
+						return []byte(inventory)
 					})
 				})
 			}()
@@ -155,6 +166,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			if action.readOnly() && !strings.HasSuffix(mode, "with-operation") {
 				request = ""
 			}
+			if mode == "inventory-ready" || mode == "inventory-foreign-token" {
+				request = strings.Repeat("x", windowsRelayInventoryCursorLimit)
+			}
+			if mode == "inventory-bad-cursor" {
+				request = "invalid!"
+			}
 			if mode == "publish-wrong-id" {
 				request = strings.Repeat("bf", 16)
 			}
@@ -165,7 +182,8 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 				})
 				result <- response{confirmed, err}
 			}()
-			expectSelection := mode != "foreign-root" && !strings.HasSuffix(mode, "foreign-token") && !strings.HasSuffix(mode, "with-operation")
+			expectSelection := mode != "foreign-root" && !strings.HasSuffix(mode, "foreign-token") &&
+				!strings.HasSuffix(mode, "with-operation") && mode != "inventory-bad-cursor"
 			if expectSelection {
 				select {
 				case checkpoint := <-entered:
@@ -179,6 +197,9 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 					if action == windowsRelayObserveOperations {
 						expected = "operations"
 					}
+					if action == windowsRelayObserveInventory {
+						expected = request
+					}
 					if checkpoint != expected {
 						t.Fatalf("operation mismatch: %s", checkpoint)
 					}
@@ -191,8 +212,9 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			reply := <-result
 			published := mode == "publish-retry" || mode == "publish-busy"
+			inventoryReady := mode == "inventory-first" || mode == "inventory-ready"
 			if (reply.err == nil) != (mode == "selected" || mode == "capture-published" || published ||
-				mode == "proposal-ready" || mode == "operations-ready") {
+				mode == "proposal-ready" || mode == "operations-ready" || inventoryReady) {
 				t.Fatalf("%s: %v", mode, reply.err)
 			}
 			if (reply.operation == operation) != (mode == "capture-published" || mode == "capture-retired" || mode == "selected" || published) {
@@ -209,6 +231,9 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			if mode == "operations-ready" && reply.operation != operations {
 				t.Fatalf("read-only operations mismatch: %q", reply.operation)
+			}
+			if inventoryReady && reply.operation != inventory {
+				t.Fatalf("read-only inventory mismatch: %q", reply.operation)
 			}
 		})
 	}

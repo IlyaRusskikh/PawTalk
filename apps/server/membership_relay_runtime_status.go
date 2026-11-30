@@ -55,15 +55,63 @@ func relayRuntimeStatusOffer(challenge []byte) (byte, bool) {
 	}
 }
 
-func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relayHostAuthorityHead, nonce, body []byte) ([]byte, error) {
+func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relayHostAuthorityHead, offer byte, challenge, body []byte) ([]byte, error) {
 	digest := sha256.Sum256(body)
 	domain := "pawtalk-relay-runtime-status-reply-v1"
-	if offer, valid := relayRuntimeStatusOffer(nonce); valid && offer == relayOperationsOffer {
+	switch offer {
+	case relayOperationsOffer:
 		domain = "pawtalk-relay-operations-reply-v1"
+	case relayGrantInventoryOffer:
+		domain = "pawtalk-relay-grant-inventory-reply-v1"
 	}
 	return relayHostMAC(secret, domain, binding.Project, binding.RelayID,
 		binding.Generation, binding.RuntimeID, strconv.FormatInt(head.Revision, 10), head.Operation, head.Digest,
-		hex.EncodeToString(nonce), hex.EncodeToString(digest[:]))
+		hex.EncodeToString(challenge), hex.EncodeToString(digest[:]))
+}
+
+func collectRelayPrivateStatusReply(ctx context.Context, mailbox relayDeviceMailbox, broker *embeddedRelayBroker,
+	challenge []byte, samePeer func() bool) (relayHostAuthorityHead, []byte, error) {
+	offer, valid := relayRuntimeStatusOffer(challenge)
+	cursor := ""
+	if len(challenge) >= 33 && len(challenge) <= 33+relayGrantInventoryCursorLimit && challenge[0] == relayGrantInventoryOffer {
+		offer, valid = relayGrantInventoryOffer, [32]byte(challenge[1:33]) != ([32]byte{})
+		cursor = string(challenge[33:])
+	}
+	if !valid || ctx.Err() != nil || !samePeer() {
+		return relayHostAuthorityHead{}, nil, errRelayHostObservationDenied
+	}
+	sample, cancel := context.WithTimeout(ctx, relayRuntimeStatusSampleLimit)
+	defer cancel()
+	gate := mailbox.gate
+	var head relayHostAuthorityHead
+	var response []byte
+	frame := func(held context.Context, observation verifiedRelayHostObservation, raw []byte, err error) error {
+		if err != nil {
+			return err
+		}
+		if held.Err() != nil || !samePeer() {
+			return errRelayHostObservationDenied
+		}
+		head = observation.head
+		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), head, offer, challenge, raw)
+		if err != nil {
+			return err
+		}
+		response = append(mac, raw...)
+		return nil
+	}
+	if offer == relayGrantInventoryOffer {
+		err := collectRelayGrantInventory(sample, gate, cursor, func(held context.Context, observation verifiedRelayHostObservation, page relayGrantInventoryPage) error {
+			raw, err := json.Marshal(page)
+			return frame(held, observation, raw, err)
+		})
+		return head, response, err
+	}
+	err := collectRelayRuntimeStatus(sample, mailbox, broker, func(held context.Context, observation verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
+		raw, err := gate.marshalRelayRuntimeStatus(offer, snapshot)
+		return frame(held, observation, raw, err)
+	})
+	return head, response, err
 }
 
 func (gate *relayAuthorityGate) marshalRelayRuntimeStatus(offer byte, status relayRuntimeStatus) ([]byte, error) {

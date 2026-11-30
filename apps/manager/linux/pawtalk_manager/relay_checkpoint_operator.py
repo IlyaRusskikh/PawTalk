@@ -29,6 +29,7 @@ _REQUEST = b'pawtalk-terminal-checkpoint-v1'
 _STATUS = b'pawtalk-terminal-checkpoint-status-v1'
 _RUNTIME_STATUS = b'pawtalk-runtime-observation-v1'
 _OPERATIONS = b'pawtalk-relay-operations-v1'
+_GRANT_INVENTORY = b'pawtalk-relay-grant-inventory-v1:'
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
 _RUNTIME_STATUS_TIMEOUT = 2
@@ -99,21 +100,37 @@ def collect_relay_runtime_operations(runtime_root, supervisor_pid):
         return channel.recv(3) == b'OK'
 
 
-def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation, *, operations=False):
+def observe_relay_grant_inventory(runtime_root, supervisor_pid, cursor=''):
+    from .relay_operations import decode_relay_grant_inventory, valid_grant_inventory_cursor
+
+    if cursor != '' and not valid_grant_inventory_cursor(cursor):
+        raise ValueError('Invalid Relay grant inventory cursor')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.settimeout(_RUNTIME_STATUS_TIMEOUT + 1)
+        channel.sendall(_GRANT_INVENTORY + cursor.encode('ascii'))
+        data, _, flags, _ = channel.recvmsg(_MAX_RUNTIME_STATUS)
+    if not data or data == b'null' or flags & socket.MSG_TRUNC:
+        raise ValueError('Relay grant inventory is unavailable. Restart from the first page.')
+    return decode_relay_grant_inventory(data, now_ms=time.time_ns() // 1_000_000, continuation=bool(cursor))
+
+
+def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation, *,
+                             operations=False, inventory_cursor=None):
     deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
     requested_at = time.time_ns() // 1_000_000
     process.require_live()
     head = read_head(deadline)
-    offers = (b'\x03',) if operations else (b'\x02', b'')
+    inventory = inventory_cursor is not None
+    offers = (b'\x04',) if inventory else (b'\x03',) if operations else (b'\x02', b'')
+    cursor_bytes = inventory_cursor.encode('ascii') if inventory else b''
     for extension in offers:
         nonce = secrets.token_bytes(32)
         with listener_factory() as listener, accept_relay_checkpoint_peer(listener, process, deadline) as channel:
             _send_frame(channel, nonce, deadline)
             if extension:
-                # V1 consumes exactly one unexpected byte before closing.
-                channel.sendall(extension)
+                channel.sendall(extension + cursor_bytes)
             channel.shutdown(socket.SHUT_WR)
-            if extension and not operations:
+            if extension and not operations and not inventory:
                 # The older peer closes without writing a response to an
                 # unsupported offer. A partial response is never retried.
                 channel.settimeout(_remaining_relay_host_window(deadline, 'runtime status'))
@@ -126,21 +143,28 @@ def _observe_current_runtime(listener_factory, process, binding, secret, read_he
         break
     mac, raw = frame[:32], frame[32:]
     scope = _relay_host_binding_scope(binding, 'runtime status')
-    fields = (*scope, str(head['revision']), head['operation'], head['digest'], (extension + nonce).hex(), hashlib.sha256(raw).hexdigest())
+    fields = (*scope, str(head['revision']), head['operation'], head['digest'],
+              (extension + nonce + cursor_bytes).hex(), hashlib.sha256(raw).hexdigest())
     purpose = 'pawtalk-relay-operations-reply-v1' if operations else 'pawtalk-relay-runtime-status-reply-v1'
+    if inventory:
+        purpose = 'pawtalk-relay-grant-inventory-reply-v1'
     expected = _relay_host_mac(secret, purpose, fields)
     if not hmac.compare_digest(mac.hex(), expected):
         raise ValueError('Relay runtime status did not authenticate this request')
     now_ms = time.time_ns() // 1_000_000
-    if operations:
+    if inventory:
+        from .relay_operations import decode_relay_grant_inventory
+
+        projection = decode_relay_grant_inventory(raw, now_ms=now_ms, continuation=bool(inventory_cursor))
+    elif operations:
         from .relay_operations import decode_relay_operations
         projection = decode_relay_operations(raw, now_ms=now_ms)
     else:
         projection = decode_verified_runtime_projection(raw)
-    if cancellation.is_set() or read_head(deadline) != head or projection['observedAtMs'] < requested_at:
+    if cancellation.is_set() or read_head(deadline) != head or (not inventory_cursor and projection['observedAtMs'] < requested_at):
         raise ValueError('Relay runtime authority changed during observation')
     process.require_live()
-    if operations:
+    if inventory or operations:
         return raw
     return validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
 
@@ -248,7 +272,9 @@ class RelayCheckpointOperator:
                             _, uid, gid = _peer(channel)
                             if (uid, gid) != (0, 0):
                                 continue
-                            request = channel.recv(len(_REQUEST) + 34)
+                            request, _, flags, _ = channel.recvmsg(max(len(_REQUEST) + 34, len(_GRANT_INVENTORY) + 408))
+                            if flags & socket.MSG_TRUNC:
+                                continue
                             if request == _STATUS:
                                 if not cancellation.is_set():
                                     process.require_live()
@@ -267,6 +293,18 @@ class RelayCheckpointOperator:
                                     next_collection = time.monotonic() + 60
                                 channel.sendall(b'OK' if collected else b'NO')
                                 continue
+                            if request.startswith(_GRANT_INVENTORY):
+                                from .relay_operations import valid_grant_inventory_cursor
+
+                                cursor = request[len(_GRANT_INVENTORY):].decode('ascii')
+                                if cursor and not valid_grant_inventory_cursor(cursor):
+                                    continue
+                                page = None
+                                if status_listener is not None and not cancellation.is_set():
+                                    page = self._observe(status_listener, process, binding, secret, state_binding,
+                                                         cancellation, inventory_cursor=cursor)
+                                channel.sendall(page if page is not None else b'null')
+                                continue
                             if request != _REQUEST:
                                 action, _, runtime_id = request.partition(b':')
                                 if action != _REQUEST or not valid_checkpoint_id(runtime_id.decode('ascii')):
@@ -274,7 +312,7 @@ class RelayCheckpointOperator:
                                 if runtime_id != current:
                                     channel.sendall(b'{"status":"runtime-changed"}')
                                     continue
-                        except (OSError, ValueError):
+                        except (ImportError, OSError, ValueError):
                             continue
                         if cancellation.is_set():
                             return
@@ -291,7 +329,8 @@ class RelayCheckpointOperator:
             finally:
                 os.unlink(_SOCKET, dir_fd=descriptor)
 
-    def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation, *, operations=False):
+    def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation, *,
+                 operations=False, inventory_cursor=None):
         controller = self.controller
 
         def exact_head(deadline):
@@ -308,7 +347,8 @@ class RelayCheckpointOperator:
                 return _relay_authority_head(authority['committed'])
 
         try:
-            return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation, operations=operations)
+            return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation,
+                                            operations=operations, inventory_cursor=inventory_cursor)
         except (ImportError, OSError, ValueError, RuntimeError, RecursionError):
             return None
 

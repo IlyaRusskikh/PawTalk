@@ -19,7 +19,7 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func TestRelayOperationsUnixOfferBindsExactPeerHeadAndPurpose(t *testing.T) {
+func TestRelayOperationsAndGrantInventoryUnixOffersBindExactPeerHeadAndPurpose(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root for protected Compose socket ownership")
 	}
@@ -34,7 +34,7 @@ func TestRelayOperationsUnixOfferBindsExactPeerHeadAndPurpose(t *testing.T) {
 	nonce[0] = 5
 	transitions := host.transitions
 
-	offer := func(mode byte, samePeer bool) ([]byte, error) {
+	offer := func(mode byte, samePeer bool, cursor ...byte) ([]byte, error) {
 		t.Helper()
 		// Keep the socket path within the Unix sockaddr length limit.
 		directory, err := os.MkdirTemp("", "paw-op-")
@@ -79,7 +79,7 @@ func TestRelayOperationsUnixOfferBindsExactPeerHeadAndPurpose(t *testing.T) {
 			return nil, err
 		}
 		if mode != 0 {
-			if _, err := connection.Write([]byte{mode}); err != nil {
+			if _, err := connection.Write(append([]byte{mode}, cursor...)); err != nil {
 				return nil, err
 			}
 		}
@@ -117,6 +117,30 @@ func TestRelayOperationsUnixOfferBindsExactPeerHeadAndPurpose(t *testing.T) {
 	frame, err = offer(0, true)
 	if err != nil || !verify(frame, host.confirmed, 0, statusDomain) || strings.Contains(string(frame[32:]), "coverageStartedAtMs") {
 		t.Fatal("default status offer changed its established wire", err)
+	}
+	frame, err = offer(relayRuntimeStatusDiskOffer, true)
+	if err != nil || !verify(frame, host.confirmed, relayRuntimeStatusDiskOffer, statusDomain) || strings.Contains(string(frame[32:]), "entries") {
+		t.Fatal("disk status offer changed its established wire", err)
+	}
+	const inventoryDomain = "pawtalk-relay-grant-inventory-reply-v1"
+	frame, err = offer(relayGrantInventoryOffer, true)
+	if err != nil || !verify(frame, host.confirmed, relayGrantInventoryOffer, inventoryDomain) ||
+		verify(frame, host.confirmed, relayGrantInventoryOffer, operationalDomain) {
+		t.Fatal("private inventory did not authenticate only its own purpose", err)
+	}
+	var inventory relayGrantInventoryPage
+	if json.Unmarshal(frame[32:], &inventory) != nil || inventory.Version != 1 || inventory.Entries == nil ||
+		strings.Contains(string(frame[32:]), "coverageStartedAtMs") {
+		t.Fatal("inventory returned an invalid or mixed snapshot")
+	}
+	if frame, _ := offer(relayGrantInventoryOffer, false); len(frame) != 0 {
+		t.Fatal("wrong Unix process received inventory")
+	}
+	if frame, _ := offer(relayGrantInventoryOffer, true, []byte("not-a-cursor")...); len(frame) != 0 {
+		t.Fatal("malformed cursor received inventory")
+	}
+	if frame, _ := offer(relayGrantInventoryOffer, true, make([]byte, relayGrantInventoryCursorLimit+1)...); len(frame) != 0 {
+		t.Fatal("oversized cursor received inventory")
 	}
 	if frame, _ := offer(relayOperationsOffer, false); len(frame) != 0 {
 		t.Fatal("wrong Unix process received operational counters")

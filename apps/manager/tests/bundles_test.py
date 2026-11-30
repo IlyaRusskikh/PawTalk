@@ -102,6 +102,11 @@ class BundleTests(unittest.TestCase):
                         bundles.self_test(destination)
                         package = destination/'manager/pawtalk_manager'
                         self.assertEqual(bundles.has_linux_relay_modules(package), label in ('expanded', 'legacy-relay'))
+                        if label == 'legacy-relay':
+                            subprocess.run([sys.executable, '-B', '-I', '-c',
+                                            'import sys; sys.path.insert(0, sys.argv[1]); '
+                                            'from pawtalk_manager.relay_checkpoint_operator import RelayCheckpointOperator',
+                                            str(package.parent)], check=True, capture_output=True)
                         if label == 'expanded':
                             save(destination/'verified.json', {'linuxRelay': True})
                             for name in extension:

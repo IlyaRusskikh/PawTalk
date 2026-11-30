@@ -567,7 +567,7 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 				err := publish(ctx, operation)
 				callbackErrors <- err
 				return err
-			}, owner.observeRuntime, nil)
+			}, owner.observeRuntime, nil, owner.observeInventory)
 		})
 	}()
 	defer func() { cancel(); <-finished }()
@@ -653,6 +653,34 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 			t.Fatalf("unsupported writer changed the local operations export: %s", got)
 		}
 	}
+	inventoryQualified := runtimeBrokerLimit > 0 && os.Getenv("PAWTALK_TEST_RELAY_GRANT_INVENTORY") == "1"
+	if inventoryQualified {
+		raw, err := call(windowsRelayObserveInventory, "")
+		var attestation struct {
+			Sample struct {
+				Version int `json:"version"`
+				Entries []struct {
+					ProfileID string `json:"profileId"`
+					GrantID   string `json:"grantId"`
+					Source    int    `json:"source"`
+				} `json:"entries"`
+			} `json:"sample"`
+		}
+		if err != nil || json.Unmarshal([]byte(raw), &attestation) != nil ||
+			attestation.Sample.Version != 1 || len(attestation.Sample.Entries) != 2 {
+			t.Fatalf("unexpected operator grant inventory: %v", err)
+		}
+		for _, row := range attestation.Sample.Entries {
+			if row.ProfileID == "" || row.GrantID == "" || row.Source != 1 {
+				t.Fatal("expected individually approved fixture profiles")
+			}
+		}
+		projectObservation("grant-inventory-fixture", raw)
+		if got, err := call(windowsRelayObserveInventory, "unsupported-cursor"); got != "" || err == nil {
+			t.Fatal("an invalid continuation supplied a page")
+		}
+		t.Log("Manager projected the exact active grants through the protected operator pipe")
+	}
 	operation, err := call(windowsRelayCaptureRoom, "")
 	if !errors.Is(err, errWindowsRelayCheckpointPair) || !windowsRelayLaunchHex(operation, 32) {
 		select {
@@ -668,6 +696,11 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	}
 	if observed, err := call(windowsRelayObserveRuntime, ""); observed != "" || err == nil {
 		t.Fatal("a retired writer supplied a runtime observation")
+	}
+	if inventoryQualified {
+		if observed, err := call(windowsRelayObserveInventory, ""); observed != "" || err == nil {
+			t.Fatal("a retired writer supplied a grant inventory")
+		}
 	}
 	if operationsQualified || operationsUnsupported {
 		if observed, err := call(windowsRelayObserveOperations, ""); observed != "" || err == nil {

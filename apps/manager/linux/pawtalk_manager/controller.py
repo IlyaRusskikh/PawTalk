@@ -450,7 +450,7 @@ def read_relay_overview(directory):
     return {'hostState': state}
 
 
-def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None):
+def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None, inventory_cursor=None):
     """Project the Windows host evidence and reset journal under the same lock."""
     def read(directory):
         state, authority = _read_relay_overview_locked(directory, windows=True)
@@ -496,6 +496,12 @@ def read_windows_relay_overview(directory, observe=None, *, operations=False, re
                     after['project'], after['relayId'], after['generation'], after['head'], after['stateBinding']):
                 return view
             raw = json.dumps(reply['sample'], separators=(',', ':')).encode()
+            if inventory_cursor is not None:
+                from .relay_operations import decode_relay_grant_inventory
+
+                view['grantInventory'] = decode_relay_grant_inventory(
+                    raw, now_ms=time.time_ns() // 1_000_000, continuation=bool(inventory_cursor))
+                return view
             if operations:
                 from .relay_operations import record_relay_operations
                 record_relay_operations(directory, scope, raw, now_ms=time.time_ns() // 1_000_000,

@@ -45,7 +45,7 @@ func (owner *windowsRelayResidentOwner) collectOperationsOnce(ctx context.Contex
 	stop := context.AfterFunc(run.launch.life, cancel)
 	defer stop()
 	observe, finishObservation := context.WithTimeout(scope, windowsRelayRuntimeStatusTimeout)
-	sample := run.launch.readRuntimeObservation(observe, windowsRelayOperationsObservation, false)
+	sample := run.launch.readRuntimeObservation(observe, windowsRelayOperationsObservation, "", false)
 	finishObservation()
 	if len(sample) == 0 || scope.Err() != nil || run.launch.life.Err() != nil {
 		return

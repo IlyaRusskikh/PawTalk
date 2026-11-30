@@ -42,7 +42,7 @@ func TestWindowsRelayOperationsObservationAuthenticatesExactOfferWithoutFallback
 			defer cancel()
 			result := make(chan []byte, 1)
 			go func() {
-				result <- observeWindowsRelayChildRuntime(ctx, host, binding, stateBinding, secret, windowsRelayOperationsObservation)
+				result <- observeWindowsRelayChildRuntime(ctx, host, binding, stateBinding, secret, windowsRelayOperationsObservation, "")
 			}()
 			pipe := openOperationsFixturePipe(t, ctx, host)
 			defer func() {

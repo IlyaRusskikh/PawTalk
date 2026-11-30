@@ -77,34 +77,24 @@ func serveRelayRuntimeStatusOffer(ctx context.Context, transport relayHostUnixTr
 	n, err := connection.Read(trailing[:])
 	if n == 1 {
 		nonce = append([]byte{trailing[0]}, nonce...)
-		n, err = connection.Read(trailing[:])
+		if trailing[0] == relayGrantInventoryOffer {
+			cursor, cursorErr := io.ReadAll(io.LimitReader(connection, relayGrantInventoryCursorLimit+1))
+			if cursorErr != nil || len(cursor) > relayGrantInventoryCursorLimit {
+				return
+			}
+			nonce = append(nonce, cursor...)
+			n, err = 0, io.EOF
+		} else {
+			n, err = connection.Read(trailing[:])
+		}
 	}
-	mode, valid := relayRuntimeStatusOffer(nonce)
-	if !valid || n != 0 || err != io.EOF {
+	if n != 0 || err != io.EOF {
 		return
 	}
-	if current, valid := inspectRelayComposeCheckpointOffer(transport.path); !valid || current != offer {
-		return
-	}
-	var response []byte
-	sample, cancelSample := context.WithTimeout(ctx, relayRuntimeStatusSampleLimit)
-	err = collectRelayRuntimeStatus(sample, mailbox, broker, func(held context.Context, observation verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
-		if current, valid := inspectRelayComposeCheckpointOffer(transport.path); !valid || current != offer || held.Err() != nil {
-			return errRelayHostObservationDenied
-		}
-		gate := mailbox.gate
-		raw, err := gate.marshalRelayRuntimeStatus(mode, snapshot)
-		if err != nil {
-			return err
-		}
-		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), observation.head, nonce, raw)
-		if err != nil {
-			return err
-		}
-		response = append(mac, raw...)
-		return nil
+	_, response, err := collectRelayPrivateStatusReply(ctx, mailbox, broker, nonce, func() bool {
+		current, valid := inspectRelayComposeCheckpointOffer(transport.path)
+		return valid && current == offer && transport.matchesPeer(connection)
 	})
-	cancelSample()
 	if err != nil {
 		return
 	}

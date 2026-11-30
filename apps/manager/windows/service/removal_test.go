@@ -171,4 +171,8 @@ func TestRelayAuthorityUsesShippedWindowsController(t *testing.T) {
 	if !bootstrapCommand([]string{"--lang", "en", "relay-authority", "provision"}) {
 		t.Fatal("Windows Relay authority commands must use the installed Manager")
 	}
+	if !bootstrapCommand([]string{"relay-grant-inventory", "--cursor=opaque_token"}) ||
+		bootstrapCommand([]string{"relay-grant-inventory-native"}) {
+		t.Fatal("Windows Relay grant inventory must route public and private commands separately")
+	}
 }

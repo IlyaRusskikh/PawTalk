@@ -253,6 +253,33 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertIn(cli.text('tui_relay_op_started', language) + ' 1', report)
                 self.assertIn(cli.text('tui_relay_op_quotaDenied', language) + ' 3', report)
 
+    def test_relay_inventory_pages_remain_read_only_and_refuse_changed_observation(self):
+        now = time.time_ns() // 1_000_000
+        rows = [{'profileId': f'profile{i}', 'grantId': f'grant{i}', 'source': 2,
+                 'issuedAtMs': now - 100, 'expiresAtMs': now + 60_000} for i in range(9)]
+        first = {'version': 1, 'observedAtMs': now, 'entries': rows[:8], 'next': 'cursor_1'}
+        last = {'version': 1, 'observedAtMs': now, 'entries': rows[8:]}
+        for language in ('ru', 'en'):
+            for changed in (False, True):
+                with self.subTest(language=language, changed=changed):
+                    rendered, commands = [], []
+                    def execute(*command):
+                        commands.append(command)
+                        if len(commands) == 1:
+                            return 0, json.dumps(first)
+                        return 0, json.dumps(last | {'observedAtMs': now - 1} if changed else last)
+
+                    ui = SimpleNamespace(lang=language, choose=lambda title, items: 0,
+                                         show=lambda title, body: rendered.append(body))
+                    cli._tui_relay_grant_inventory(execute, ui)
+                    self.assertEqual(commands, [('relay-grant-inventory',), ('relay-grant-inventory', '--cursor=cursor_1')])
+                    self.assertIn('profile7', rendered[0])
+                    self.assertNotIn('cursor_1', ''.join(rendered))
+                    if changed:
+                        self.assertEqual(rendered[1], cli.text('tui_relay_inventory_changed', language))
+                    else:
+                        self.assertIn('profile8', rendered[1])
+
     def test_relay_overview_refresh_and_guidance_are_read_only_in_both_languages(self):
         for lang in ('ru', 'en'):
             with self.subTest(lang=lang):

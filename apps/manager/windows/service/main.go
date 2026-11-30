@@ -719,6 +719,19 @@ func main() {
 		if err == nil {
 			_, err = fmt.Fprintln(os.Stdout, observation)
 		}
+	} else if len(args) == 2 && args[0] == "relay-grant-inventory-native" {
+		var cursor []byte
+		cursor, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayInventoryCursorLimit+1))
+		if err == nil && !validWindowsRelayInventoryCursor(string(cursor)) {
+			err = errWindowsRelayRecoveryOperator
+		}
+		if err == nil {
+			var page string
+			page, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayObserveInventory, string(cursor))
+			if err == nil {
+				_, err = fmt.Fprintln(os.Stdout, page)
+			}
+		}
 	} else if len(args) == 2 && args[0] == "relay-reset-proposal" {
 		var proposal string
 		proposal, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayReadResetProposal, "")
@@ -770,8 +783,11 @@ func main() {
 		if len(args) >= 2 && args[0] == "--root" {
 			root = args[1]
 			args = args[2:]
-		} else if controllerCommand(args) == "tui" {
-			root = registeredDataRoot(root)
+		} else {
+			switch controllerCommand(args) {
+			case "tui", "relay-grant-inventory":
+				root = registeredDataRoot(root)
+			}
 		}
 		err = launch(context.Background(), root, args, 0, true)
 	}

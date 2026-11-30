@@ -128,6 +128,18 @@ def project_operations_fixture(root):
     print(json.dumps(previous, sort_keys=True, separators=(',', ':')))
 
 
+def project_grant_inventory_fixture(root):
+    checkpoint_fixture_setup()
+    directory = controller.Controller(Path(root)).directory
+    attestation = json.load(sys.stdin)
+    overview = controller.read_windows_relay_overview(directory, lambda: attestation, inventory_cursor='')
+    if overview.get('grantInventory') != attestation['sample']:
+        raise ValueError('Unable to project the exact grant inventory')
+    stale = attestation | {'stateBinding': '0' * 64}
+    if 'grantInventory' in controller.read_windows_relay_overview(directory, lambda: stale, inventory_cursor=''):
+        raise ValueError('Grant inventory was projected for a different installed Server')
+
+
 def reset_generation_fixture(root_arg, fence, supervisor, supervisor_image):
     checkpoint_fixture_setup()
     if not (Path(root_arg) / 'windows-reset-worker-fixture-only').is_file():
@@ -216,6 +228,8 @@ if __name__ == '__main__':
         raise SystemExit(project_runtime_status_fixture(*sys.argv[2:]))
     if sys.argv[1] == 'operations-projection-fixture':
         raise SystemExit(project_operations_fixture(*sys.argv[2:]))
+    if sys.argv[1] == 'grant-inventory-fixture':
+        raise SystemExit(project_grant_inventory_fixture(*sys.argv[2:]))
     if sys.argv[1] == 'operations-inherited-fixture':
         checkpoint_fixture_setup()
         relay_host_worker._record_inherited_windows_operations(relay_host_worker._windows_kernel(), *sys.argv[2:])

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from .config import atomic, lock
@@ -19,6 +20,44 @@ _EVENTS = {
     'started', 'maintenanceFailure', 'authorityUncertain', 'quotaDenied', 'authDenied', 'authRateDenied',
     'requestRateDenied', 'busy', 'grantIssued', 'grantRevoked', 'ingressConstrained', 'ingressRecovered',
 }
+_GRANT_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
+_GRANT_CURSOR = re.compile(r'[A-Za-z0-9_-]{1,408}')
+
+
+def valid_grant_inventory_cursor(cursor):
+    return isinstance(cursor, str) and _GRANT_CURSOR.fullmatch(cursor) is not None
+
+
+def decode_relay_grant_inventory(raw, *, now_ms, continuation=False):
+    if not isinstance(raw, bytes) or len(raw) > 4096:
+        raise ValueError('Invalid Relay grant inventory payload')
+    value = json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_invalid_number, parse_float=_invalid_number)
+    if (not isinstance(value, dict) or value.keys() not in (
+            {'version', 'observedAtMs', 'entries'}, {'version', 'observedAtMs', 'entries', 'next'})
+            or type(value['version']) is not int or value['version'] != 1
+            or not _bounded_integer(value['observedAtMs'], minimum=1)
+            or not 0 <= now_ms - value['observedAtMs'] < (60_000 if continuation else 5000)):
+        raise ValueError('Invalid or stale Relay grant inventory')
+    observed_at = value['observedAtMs']
+    entries = value['entries']
+    if (not isinstance(entries, list) or len(entries) > 8
+            or ('next' in value and (len(entries) != 8 or not valid_grant_inventory_cursor(value['next'])))):
+        raise ValueError('Invalid Relay grant inventory page')
+    previous = ('', '')
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.keys() != {'profileId', 'grantId', 'source', 'issuedAtMs', 'expiresAtMs'}
+                or not all(isinstance(entry[key], str) and _GRANT_ID.fullmatch(entry[key]) for key in ('profileId', 'grantId'))
+                or type(entry['source']) is not int or entry['source'] not in (1, 2, 3)
+                or not _bounded_integer(entry['issuedAtMs'], minimum=1)
+                or not _bounded_integer(entry['expiresAtMs'], minimum=1)
+                or not entry['issuedAtMs'] <= observed_at < entry['expiresAtMs']
+                or entry['expiresAtMs'] <= now_ms):
+            raise ValueError('Invalid entry in Relay grant inventory')
+        key = (entry['profileId'], entry['grantId'])
+        if key <= previous:
+            raise ValueError('Unordered Relay grant inventory')
+        previous = key
+    return value
 
 
 def _minute(ms):

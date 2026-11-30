@@ -17,29 +17,40 @@ import (
 
 const windowsRelayRuntimeStatusLimit = 4096
 const windowsRelayRuntimeStatusTimeout = 2 * time.Second
+const windowsRelayInventoryCursorLimit = 408
 
 type windowsRelayObservation byte
 
 const (
 	windowsRelayStatusObservation windowsRelayObservation = iota + 1
 	windowsRelayOperationsObservation
+	windowsRelayInventoryObservation
 )
+
+func validWindowsRelayInventoryCursor(cursor string) bool {
+	if len(cursor) > windowsRelayInventoryCursorLimit {
+		return false
+	}
+	for _, c := range []byte(cursor) {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 type windowsRelayRuntimeStatusRequest struct {
 	ctx         context.Context
 	observation windowsRelayObservation
+	cursor      string
 	reply       chan []byte
 }
 
-func (launch *windowsRelayManagedLaunch) observeRuntime(ctx context.Context, observation windowsRelayObservation) []byte {
-	return launch.readRuntimeObservation(ctx, observation, true)
-}
-
-func (launch *windowsRelayManagedLaunch) readRuntimeObservation(ctx context.Context, observation windowsRelayObservation, wait bool) []byte {
+func (launch *windowsRelayManagedLaunch) readRuntimeObservation(ctx context.Context, observation windowsRelayObservation, cursor string, wait bool) []byte {
 	if launch.status == nil || ctx.Err() != nil {
 		return nil
 	}
-	request := windowsRelayRuntimeStatusRequest{ctx: ctx, observation: observation, reply: make(chan []byte, 1)}
+	request := windowsRelayRuntimeStatusRequest{ctx: ctx, observation: observation, cursor: cursor, reply: make(chan []byte, 1)}
 	if wait {
 		select {
 		case launch.status <- request:
@@ -66,6 +77,14 @@ func (launch *windowsRelayManagedLaunch) readRuntimeObservation(ctx context.Cont
 }
 
 func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context, observation windowsRelayObservation) []byte {
+	return owner.observeRuntimePage(ctx, observation, "")
+}
+
+func (owner *windowsRelayResidentOwner) observeInventory(ctx context.Context, cursor string) []byte {
+	return owner.observeRuntimePage(ctx, windowsRelayInventoryObservation, cursor)
+}
+
+func (owner *windowsRelayResidentOwner) observeRuntimePage(ctx context.Context, observation windowsRelayObservation, cursor string) []byte {
 	owner.mu.Lock()
 	run := owner.run
 	owned := !owner.closing && run != nil && run.state() == windowsRelayResidentOwned
@@ -73,7 +92,7 @@ func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context, obse
 	if !owned {
 		return nil
 	}
-	result := run.launch.observeRuntime(ctx, observation)
+	result := run.launch.readRuntimeObservation(ctx, observation, cursor, true)
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	if owner.closing || owner.run != run || run.state() != windowsRelayResidentOwned || ctx.Err() != nil {
@@ -83,7 +102,7 @@ func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context, obse
 }
 
 func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHostPipe, binding windowsRelayWorkerBinding,
-	stateBinding string, secret [32]byte, observation windowsRelayObservation) []byte {
+	stateBinding string, secret [32]byte, observation windowsRelayObservation, cursor string) []byte {
 	const statusDomain = "pawtalk-relay-runtime-status-reply-v1"
 	var extended [33]byte
 	domain := statusDomain
@@ -93,13 +112,23 @@ func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHost
 	case windowsRelayOperationsObservation:
 		extended[0] = 3
 		domain = "pawtalk-relay-operations-reply-v1"
+	case windowsRelayInventoryObservation:
+		extended[0] = 4
+		domain = "pawtalk-relay-grant-inventory-reply-v1"
 	default:
 		return nil
 	}
 	if _, err := rand.Read(extended[1:]); err != nil {
 		return nil
 	}
-	result, cleanClose := observeWindowsRelayChildRuntimeOffer(ctx, host, binding, stateBinding, secret, extended[:], domain)
+	challenge := extended[:]
+	if observation == windowsRelayInventoryObservation {
+		if !validWindowsRelayInventoryCursor(cursor) {
+			return nil
+		}
+		challenge = append(challenge, cursor...)
+	}
+	result, cleanClose := observeWindowsRelayChildRuntimeOffer(ctx, host, binding, stateBinding, secret, challenge, domain)
 	if !cleanClose || observation != windowsRelayStatusObservation {
 		return result
 	}

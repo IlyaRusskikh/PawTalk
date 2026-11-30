@@ -152,6 +152,16 @@ MESSAGES = {
  'tui_relay_control_unavailable':('Управление службой Relay здесь недоступно.','Relay service controls are unavailable here.'),
  'tui_relay_pause_unavailable':('В Manager нельзя приостановить приём.','Manager cannot pause intake.'),
  'tui_relay_journal':('Журнал Relay','Relay journal'),
+ 'tui_relay_inventory':('Действующие допуски','Active grants'),
+ 'tui_relay_inventory_empty':('Нет действующих допусков.','There are no active grants.'),
+ 'tui_relay_inventory_changed':('Список недоступен или изменился. Откройте его заново.','The list is unavailable or has changed. Open it again.'),
+ 'tui_relay_inventory_next':('Следующая страница','Next page'),
+ 'tui_relay_inventory_as_of':('Допуски на {time}','Grants as of {time}'),
+ 'tui_relay_inventory_entry':('Допуск {grant}\nОснование — {source}. Выдан {issued}. Действует до {expires}.',
+                              'Grant {grant}\nSource — {source}. Issued {issued}. Expires {expires}.'),
+ 'tui_relay_inventory_source_1':('оператор Relay','Relay operator'),
+ 'tui_relay_inventory_source_2':('участие в Community','Community membership'),
+ 'tui_relay_inventory_source_3':('делегированный допуск','delegated grant'),
  'tui_relay_journal_empty':('Нет сохранённых наблюдений.','No stored observations.'),
  'tui_relay_journal_unavailable':('Текущее наблюдение недоступно.','The current observation is unavailable.'),
  'tui_relay_journal_partial':('неполное окно','partial window'),
@@ -851,6 +861,49 @@ def _tui_relay_operations(execute, lang):
         return unavailable
 
 
+def _tui_relay_grant_inventory(execute, ui):
+    lang = ui.lang
+    title = text('tui_relay_inventory', lang)
+    try:
+        from .relay_operations import decode_relay_grant_inventory
+    except ImportError:
+        ui.show(title, text('tui_relay_inventory_changed', lang))
+        return
+    cursor, observed_at, last_key = '', None, ('', '')
+    while True:
+        command = ('relay-grant-inventory', '--cursor=' + cursor) if cursor else ('relay-grant-inventory',)
+        code, output = execute(*command)
+        try:
+            if code:
+                raise ValueError('Relay observation unavailable')
+            page = decode_relay_grant_inventory(output.strip().encode(), now_ms=time.time_ns() // 1_000_000,
+                                                continuation=bool(cursor))
+            if observed_at is not None and observed_at != page['observedAtMs']:
+                raise ValueError('Relay observation changed')
+            observed_at = page['observedAtMs']
+            lines = []
+            def at(value):
+                return time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(value // 1000))
+            for entry in page['entries']:
+                key = (entry['profileId'], entry['grantId'])
+                if key <= last_key:
+                    raise ValueError('Repeated Relay grant')
+                last_key = key
+                lines.extend((entry['profileId'], text('tui_relay_inventory_entry', lang).format(
+                    grant=entry['grantId'], source=text('tui_relay_inventory_source_' + str(entry['source']), lang),
+                    issued=at(entry['issuedAtMs']), expires=at(entry['expiresAtMs'])), ''))
+            if page.get('next') == cursor:
+                raise ValueError('Repeated Relay cursor')
+            header = text('tui_relay_inventory_as_of', lang).format(time=at(observed_at))
+        except (OSError, ValueError, RecursionError, OverflowError):
+            ui.show(title, text('tui_relay_inventory_changed', lang))
+            return
+        ui.show(title, '\n'.join((header, '', *(lines or [text('tui_relay_inventory_empty', lang)]))))
+        cursor = page.get('next')
+        if cursor is None or ui.choose(title, [text('tui_relay_inventory_next', lang)]) is None:
+            return
+
+
 def _tui_relay_capacity_reference(observation, lang):
     presets = (
         ('home', 50, 25, 2, 128, 14),
@@ -1037,7 +1090,13 @@ def tui_relay_overview(execute, ui):
                 guide = text('tui_relay_reset_windows' if state == 'quarantined' else 'tui_relay_guide_windows',lang)
             else:
                 guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
-            while (action := ui.choose(guide_label,[diagnostics, journal],status=(guide,))) is not None:
+            help_items = [diagnostics, journal]
+            if state == 'checkpoint' and (WINDOWS or service == 'active'):
+                help_items.append(text('tui_relay_inventory', lang))
+            while (action := ui.choose(guide_label,help_items,status=(guide,))) is not None:
+                if action == 2:
+                    _tui_relay_grant_inventory(execute, ui)
+                    continue
                 if action == 1:
                     ui.show(journal, _tui_relay_operations(execute, lang))
                     continue
@@ -1649,6 +1708,32 @@ def relay_operations_command(controller):
     return 0
 
 
+def relay_grant_inventory_command(controller, cursor):
+    try:
+        from .relay_operations import valid_grant_inventory_cursor
+    except ImportError:
+        raise ValueError('This Manager bundle does not provide Relay grant inventory') from None
+
+    if cursor and not valid_grant_inventory_cursor(cursor):
+        raise ValueError('Invalid Relay grant inventory cursor')
+    if WINDOWS:
+        page = _windows_relay_runtime_overview(controller, inventory_cursor=cursor).get('grantInventory')
+    else:
+        _require_relay_host_manager(controller)
+        if not _registered_relay_unit(controller, required=False) or _relay_supervisor_state() != 'active':
+            raise ValueError('The local Relay supervisor is unavailable')
+        from .relay_checkpoint_operator import observe_relay_grant_inventory
+
+        pid = _relay_supervisor_main_pid()
+        page = observe_relay_grant_inventory(_RELAY_SUPERVISOR_RUNTIME, pid, cursor)
+        if _relay_supervisor_main_pid() != pid or read_relay_overview(controller.directory)['hostState'] != 'checkpoint':
+            page = None
+    if page is None:
+        raise ValueError('Relay grant inventory is unavailable. Restart from the first page.')
+    print(json.dumps(page, separators=(',', ':')))
+    return 0
+
+
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
     if WINDOWS and args.action == 'provision':
@@ -1831,6 +1916,8 @@ def arguments(argv):
     migration.add_argument('--yes',action='store_true')
     migration.add_argument('--approval',type=Path)
     sub.add_parser('relay-operations', help='Read recent local Relay diagnostics')
+    inventory = sub.add_parser('relay-grant-inventory', help='Read active Relay grants as local host operator')
+    inventory.add_argument('--cursor', default='')
     relay_authority = sub.add_parser('relay-authority')
     relay_action = relay_authority.add_subparsers(dest='action', required=True)
     relay_provision = relay_action.add_parser('provision')
@@ -1970,18 +2057,22 @@ def publish_desktop_status(controller):
         raise ValueError('Unable to publish Manager status')
 
 
-def _windows_relay_runtime_overview(controller, *, operations=False):
+def _windows_relay_runtime_overview(controller, *, operations=False, inventory_cursor=None):
     def observe():
         try:
             verb = 'relay-operations-status' if operations else 'relay-runtime-status'
-            response = host(verb, controller.root, timeout=4)
+            if inventory_cursor is not None:
+                response = host('relay-grant-inventory-native', controller.root, input=inventory_cursor.encode('ascii'), timeout=4)
+            else:
+                response = host(verb, controller.root, timeout=4)
             if response.returncode == 0 and 0 < len(response.stdout) <= 4097:
                 return json.loads(response.stdout)
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             pass
         return None
 
-    return read_windows_relay_overview(controller.directory, observe if WINDOWS else None, operations=operations)
+    return read_windows_relay_overview(controller.directory, observe if WINDOWS else None,
+                                       operations=operations, inventory_cursor=inventory_cursor)
 
 
 def desktop_execute(controller,action,request):
@@ -2126,6 +2217,8 @@ def main(argv=None):
             return serve(args.root)
         if not admin():
             raise ValueError(text('tui_admin_windows',lang) if WINDOWS and args.command == 'tui' else 'Run with sudo/root')
+        if args.command == 'relay-grant-inventory':
+            return relay_grant_inventory_command(Controller(args.root), args.cursor)
         if WINDOWS:
             protect(args.root)
         controller = Controller(args.root)
