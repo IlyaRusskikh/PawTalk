@@ -512,6 +512,7 @@ class RecoveryFloorTests(unittest.TestCase):
             self.assertTrue(all(args[:3] == LOCAL_DOCKER for args in commands))
             self.assertEqual(export.call_args.args[0][:4], [*LOCAL_DOCKER, 'run'])
             self.assertIn('type=volume,source='+self.state['volume']+',target=/data,readonly', export.call_args.args[0])
+            self.assertEqual(export.call_args.args[0][-5:], ['-C', '/data', '-cf', '-', '.'])
             self.assertIs(export.call_args.args[1], stream)
             self.assertEqual(export.call_args.kwargs['byte_limit'], 1024)
         self.assertEqual(seen, [(self.state['volume'], deadline)] * 2)

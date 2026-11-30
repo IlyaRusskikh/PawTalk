@@ -1203,7 +1203,7 @@ class Runtime:
             command = _docker_args('run', '--rm', '--pull=never', '--network', 'none', '--read-only', '--user', '65532:65532',
                                    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--mount',
                                    'type=volume,source='+state['volume']+',target=/data,readonly', '--entrypoint', 'tar', image,
-                                   '-C', '/data', '-cf', '-')
+                                   '-C', '/data', '-cf', '-', '.')
             _write_bounded_volume_export(command, stream, deadline=deadline, byte_limit=byte_limit)
             require_offline()
 
