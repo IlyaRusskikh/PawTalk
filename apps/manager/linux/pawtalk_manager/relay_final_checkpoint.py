@@ -13,6 +13,7 @@ from time import monotonic
 
 from .config import lock
 from .controller import _relay_host_binding_scope, _relay_observation_integer, _remaining_relay_host_window
+from .platforms import secure
 from .relay_checkpoint import (
     _check_host_checkpoint_scope_locked, _check_host_locked, _check_owner, _exact, _hex, _receipt_context,
     verify_staged_relay_checkpoint,
@@ -111,6 +112,8 @@ def _checkpoint_transaction(path, deadline, *, create=False):
             raise ValueError('Missing durable Relay checkpoint state')
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         os.close(descriptor)
+        if os.name == 'nt':
+            secure(path)
         created = True
     timeout = _remaining_relay_host_window(deadline, 'checkpoint')
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)) as database:

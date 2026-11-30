@@ -240,6 +240,13 @@ func TestRelayCheckpointWireManagerPythonTerminalInterop(t *testing.T) {
 	}
 }
 
+func TestRelayCheckpointWireManagerPythonWindowsTerminalInterop(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows NTFS retention")
+	}
+	testRelayCheckpointWireManagerPythonInterop(t, true, true, true)
+}
+
 func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, managerRetained, terminal bool) {
 	t.Helper()
 	python := os.Getenv("PAWTALK_CHECKPOINT_TEST_PYTHON")
@@ -247,6 +254,23 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 		t.Skip("set PAWTALK_CHECKPOINT_TEST_PYTHON to an existing Python 3.13")
 	}
 	fixture, mailbox, broker, expected, staging := testRelayAggregateCheckpoint(t)
+	windowsTerminal := terminal && runtime.GOOS == "windows"
+	if windowsTerminal {
+		path := filepath.Join(t.TempDir(), "var", "lib", "pawtalk-manager", "relay-checkpoint-stage-"+expected.Binding.RuntimeID)
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staging, err = os.OpenRoot(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer staging.Close()
+	}
 	installed := []byte(`{"project":"pawtalk-012345abcdef","image":"ghcr.io/ilyarusskikh/pawtalk-server@sha256:` +
 		strings.Repeat("a", 64) + `","windows":{"sha256":"` + strings.Repeat("b", 64) + `"}}`)
 	state := sha256.Sum256(installed)
@@ -271,7 +295,7 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	wireCtx := ctx
-	if terminal {
+	if terminal && !windowsTerminal {
 		shutdown, stop := standaloneShutdownContext()
 		defer stop()
 		wireCtx = shutdown
@@ -301,7 +325,9 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 		mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
 	}
 	args := []string{managerTest, mode, listener.Addr().String(), string(body), staging.Name()}
-	if terminal {
+	if windowsTerminal {
+		args[1] = "--interop-windows-terminal"
+	} else if terminal {
 		args[1] = "--interop-terminal"
 		args = append(args, strconv.Itoa(os.Getpid()))
 	}
@@ -326,7 +352,7 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 	_ = connection.Close()
 	waitErr := command.Wait()
 	if terminal {
-		if waitErr != nil || err == nil || shutdownErr != context.Canceled || !fixture.gate.runtime.closed ||
+		if waitErr != nil || err == nil || (!windowsTerminal && shutdownErr != context.Canceled) || !fixture.gate.runtime.closed ||
 			len(broker.trace) == 0 || broker.trace[len(broker.trace)-1] != "retire" {
 			t.Fatalf("terminal exchange did not retire the writer: Server %v, Manager %v, broker %v, %s", err, waitErr, broker.trace, diagnostic.String())
 		}

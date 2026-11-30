@@ -151,6 +151,56 @@ class CheckpointWireTests(unittest.TestCase):
             self.capture()
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'Windows NTFS checkpoint retention required')
+class WindowsTerminalCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.wire = CheckpointWireTests('test_exact_receipt_feeds_independent_host_and_bytes_verifier')
+        self.addCleanup(self.wire.doCleanups)
+        self.wire.setUp()
+        self.scope = self.wire.scope
+        self.staging = self.scope.manager.directory / ('relay-checkpoint-stage-' + self.scope.binding['runtimeId'])
+        self.staging.mkdir()
+        for path, content in self.scope.files.items():
+            target = Path('\\\\?\\' + str(self.staging.joinpath(*path)))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        values = self.scope.binding
+        mac = self.wire.mac('retained-challenge', values['project'], values['relayId'], values['generation'],
+                            values['runtimeId'], self.scope.state_binding, self.wire.nonce).hex()
+        challenge = json.dumps({'nonce': self.wire.nonce, 'mac': mac}, separators=(',', ':')).encode('ascii')
+        self.wire.incoming = bytearray(struct.pack('>I', len(challenge)) + challenge)
+        self.enterContext(patch('pawtalk_manager.windows_relay_archive_handles._protected_manager_acl', return_value=True))
+        self.enterContext(patch('pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.scope.operation))
+
+    def capture(self, stop_writer, *, different_identity=False):
+        from pawtalk_manager.native import _pin_candidate_directory
+        from pawtalk_manager.windows_relay_checkpoint import retire_windows_relay_checkpoint
+        with _pin_candidate_directory(self.staging) as identity:
+            if different_identity:
+                identity = {**identity, 'fileIndex': '0' * 16}
+            return retire_windows_relay_checkpoint(self.scope.manager, self.wire, self.staging, identity,
+                binding=self.scope.binding, head=self.scope.head, state_binding=self.scope.state_binding, secret=self.scope.secret,
+                attachment_limit=2, total_limit=2**24, broker_limit=1024, deadline=time.monotonic()+5,
+                require_paused=lambda _request: self.wire.require_paused(), stop_writer=stop_writer)
+
+    def test_declined_terminal_stop_keeps_checkpoint_ineligible(self):
+        with self.assertRaisesRegex(ValueError, 'retirement was not confirmed'):
+            self.capture(lambda _request, _deadline: False)
+        self.assertEqual(len(self.wire.sent), 1)
+        path = self.scope.manager.directory / _STATE_FILE
+        with _checkpoint_transaction(path, time.monotonic()+5) as (database, _):
+            record = _read_record(database)
+            self.assertEqual(record.phase, 'final')
+        retained = self.scope.manager.directory / 'relay-checkpoints' / self.scope.stage
+        self.assertEqual((retained/'broker.snapshot').read_bytes(), self.scope.files[self.scope.broker])
+
+    def test_other_staging_identity_is_rejected_before_wire_request(self):
+        with self.assertRaisesRegex(ValueError, 'staging directory was replaced'):
+            self.capture(lambda *_args: self.fail('must not request a stop'), different_identity=True)
+        self.assertEqual(self.wire.sent, [])
+        self.assertFalse((self.scope.manager.directory / _STATE_FILE).exists())
+
+
 @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd required')
 class CheckpointPeerTests(unittest.TestCase):
     def test_socket_uses_pinned_runtime_directory_and_never_replaces_existing_endpoint(self):
@@ -825,12 +875,12 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 self.assertEqual(_read_record(database).phase, 'final')
 
 
-def interop(address, raw_expected, root, *, retained=False, terminal_pid=None):
+def interop(address, raw_expected, root, *, retained=False, terminal_pid=None, windows_terminal=False):
     """Run the private publisher against the Go test's isolated staged server."""
     expected = json.loads(raw_expected)
     binding, head = expected['Binding'], expected['Head']
     host, port = address.split(':')
-    staging = Path(root)
+    staging = Path(root).resolve() if windows_terminal else Path(root)
     installed = (staging / 'installed-fixture.json').read_bytes()
 
     class ScopedSupervisor:
@@ -906,18 +956,48 @@ def interop(address, raw_expected, root, *, retained=False, terminal_pid=None):
                     if os.fstat(stream.fileno()).st_size != component.size:
                         raise ValueError('interop staged file changed size')
 
-    with (TemporaryDirectory() as directory,
+    manager_root = nullcontext(staging.parents[3]) if windows_terminal else TemporaryDirectory()
+    with (manager_root as directory,
           patch.object(controller, 'admin', return_value=True), patch('pawtalk_manager.config.secure'),
           patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'windows': {'b' * 64: 2}, 'compose': {'sha256:' + 'a' * 64: 2}}),
           patch('pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID'])):
         manager = controller.Controller(directory)
-        manager.directory.mkdir(parents=True)
+        manager.directory.mkdir(parents=True, exist_ok=windows_terminal)
         manager.state_file.write_bytes(installed)
         save(manager.directory / release.RELAY_PROVISIONED_FILE, {'schema': 1, 'project': binding['project']})
         save(manager.relay_recovery.path, {'schema': 2, 'project': binding['project'], 'minimumProtocol': 2,
                                          'authority': {'relayId': binding['relayId'], 'generation': binding['generation'],
                                                        'committed': head, 'pending': None}})
         with socket.create_connection((host, int(port)), timeout=4) as channel:
+            if windows_terminal:
+                from pawtalk_manager.native import _pin_candidate_directory
+                from pawtalk_manager.windows_relay_checkpoint import retire_windows_relay_checkpoint
+
+                def require_paused(request):
+                    if request.wire() != expected:
+                        raise ValueError('Windows terminal fixture lost the paused channel')
+
+                def stop_fixture(request, deadline):
+                    require_paused(request)
+                    if select.select([channel], [], [], 0)[0]:
+                        raise ValueError('Windows terminal fixture channel closed before retirement')
+                    channel.settimeout(deadline - time.monotonic())
+                    channel.shutdown(socket.SHUT_WR)
+                    if channel.recv(1) != b'':
+                        raise ValueError('Windows terminal fixture unexpectedly released the writer')
+
+                with _pin_candidate_directory(staging) as identity, patch('pawtalk_manager.windows_relay_archive_handles._protected_manager_acl', return_value=True):
+                    record = retire_windows_relay_checkpoint(manager, channel, staging, identity, binding=binding, head=head,
+                        state_binding=expected['StateBinding'], secret=hashlib.sha256(b'fixture-only private runtime key').digest(),
+                        attachment_limit=2, total_limit=2**24, broker_limit=1024, deadline=time.monotonic()+5,
+                        require_paused=require_paused, stop_writer=stop_fixture)
+                with _checkpoint_transaction(manager.directory / _STATE_FILE, time.monotonic()+5) as (database, _):
+                    if record.phase != 'retired' or _read_record(database) != record:
+                        raise ValueError('Windows fixture did not persist retired checkpoint')
+                retained = manager.directory / 'relay-checkpoints' / ('checkpoint-' + expected['OperationID'])
+                if hashlib.sha256((retained/'manifest.json').read_bytes()).hexdigest() != record.manifest_digest:
+                    raise ValueError('Windows fixture did not retain the matching manifest')
+                return
             supervisor = ScopedSupervisor(channel)
             publisher = _RelayFinalCheckpointPublisher(manager, supervisor)
             record = publisher.publish(binding=binding, head=head, state_binding=expected['StateBinding'],
@@ -946,5 +1026,7 @@ if __name__ == '__main__':
         interop(*sys.argv[2:], retained=sys.argv[1] == '--interop-retained')
     elif len(sys.argv) == 6 and sys.argv[1] == '--interop-terminal':
         interop(*sys.argv[2:5], retained=True, terminal_pid=int(sys.argv[5]))
+    elif len(sys.argv) == 5 and sys.argv[1] == '--interop-windows-terminal':
+        interop(*sys.argv[2:5], windows_terminal=True)
     else:
         unittest.main()
