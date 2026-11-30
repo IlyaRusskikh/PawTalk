@@ -52,7 +52,7 @@ const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electr
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
-const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { DMRosterReader, rosterPublicationWire } = require('../electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 
 const hexId = digit => digit.repeat(64);
@@ -95,7 +95,8 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
   verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
-  const { friendTargetHeader, directConsentRefreshHeader, refreshedConsentReceiptHeader, ...claimFields } = claims;
+  const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader,
+    refreshedConsentReceiptHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -157,6 +158,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
             ...(directConsentRefreshHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh': directConsentRefreshHeader }),
+            ...(directConsentRefreshRosterHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Roster': directConsentRefreshRosterHeader }),
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
@@ -1438,7 +1440,8 @@ test('direct consent issuance is opt-in without changing existing consent capabi
 test('direct consent refresh uses independently guarded anchor and successor requests over TLS', async t => {
   const anchorDigest = hexId('a');
   const offer = { digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'),
-    challengeExpiresAtMs: 1_800_000_001_000, routeExpiresAtMs: 1_800_000_002_000 };
+    challengeExpiresAtMs: 1_800_000_001_000, routeExpiresAtMs: 1_800_000_002_000,
+    localRosterHead: hexId('5'), peerRosterHead: hexId('6') };
   let confirmations = 0;
   const relay = await fixture(t, (input, response, reply) => {
     if (input.op === 'issueDirectConsentRefresh') {
@@ -1490,12 +1493,14 @@ test('direct consent refresh is opt-in and needs both direct scopes', async t =>
   }
 });
 
-test('direct consent refresh rejects an old digest or missing or invalid route expiry in the offer', async t => {
+test('direct consent refresh rejects an old digest, invalid route expiry or mismatched roster heads', async t => {
   const digest = hexId('a');
   const base = { digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'),
-    challengeExpiresAtMs: 1_800_000_001_000 };
+    challengeExpiresAtMs: 1_800_000_001_000, localRosterHead: hexId('5'), peerRosterHead: hexId('6') };
+  const valid = { ...base, routeExpiresAtMs: 1_800_000_002_000 };
+  const { localRosterHead: _local, peerRosterHead: _peer, ...missingHeads } = valid;
   for (const replyBody of [base, { ...base, routeExpiresAtMs: base.challengeExpiresAtMs },
-    { ...base, routeExpiresAtMs: 1_800_000_002_000, digest }]) {
+    { ...valid, digest }, missingHeads, { ...valid, localRosterHead: hexId('7') }, { ...valid, peerRosterHead: 'bad' }]) {
     const relay = await fixture(t, (input, response, reply) => {
       assert.deepEqual(input, { op: 'issueDirectConsentRefresh', digest });
       reply(response, 200, replyBody);
@@ -1504,6 +1509,104 @@ test('direct consent refresh rejects an old digest or missing or invalid route e
     const mailbox = await relay.open();
     await assert.rejects(mailbox.issueDirectConsentRefresh({ digest }, { withSend: handoff => handoff() }), protocol);
     mailbox.close();
+  }
+});
+
+function signedRefreshRosters(count = 3) {
+  const root = generateKeyPairSync('ed25519');
+  const writer = generateKeyPairSync('ed25519');
+  const rootKey = root.publicKey.export({ format: 'jwk' }).x;
+  const writerKey = writer.publicKey.export({ format: 'jwk' }).x;
+  const writerDevice = createHash('sha256').update(Buffer.from(writerKey, 'base64url')).digest('hex');
+  const approval = { writerDevice, writerKey, afterRevision: 0, afterDigest: '', formerAuthority: '',
+    validUntilMs: 1_800_000_010_000 };
+  const authorityFrame = friendsRosterWriterFrame(rootKey, approval);
+  const authoritySignature = sign(null, authorityFrame, root.privateKey);
+  approval.signature = authoritySignature.toString('base64url');
+  const authority = createHash('sha256').update(authorityFrame).update(authoritySignature).digest('hex');
+  let head = '';
+  return Array.from({ length: count }, (_, index) => {
+    const record = { revision: index + 1, predecessor: head, expiresAtMs: 1_800_000_005_000,
+      devices: [{ deviceId: writerDevice, deviceKey: writerKey }] };
+    const frame = friendsRosterRecordFrame(rootKey, authority, record);
+    const signature = sign(null, frame, writer.privateKey);
+    record.signature = signature.toString('base64url');
+    head = createHash('sha256').update(frame).update(signature).digest('hex');
+    return { head, proof: { version: 2, root: rootKey, approval, record } };
+  });
+}
+
+test('refresh roster lookup supplies the exact signed path for a known head and returns empty history when current', async t => {
+  const [first, next, current] = signedRefreshRosters();
+  const known = { digest: hexId('a'), knownRevision: 1, knownHead: first.head };
+  const alreadyCurrent = { ...known, knownRevision: 3, knownHead: current.head };
+  const history = { roster: current.proof, chain: [first.proof, next.proof] };
+  const unchanged = { ...history, chain: [] };
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'getDirectConsentRefreshRoster', ...(input.knownRevision === 1 ? known : alreadyCurrent) });
+    reply(response, 200, input.knownRevision === 1 ? history : unchanged);
+    return true;
+  }, undefined, { directConsentRefreshHeader: '1', directConsentRefreshRosterHeader: '1' }, true, false,
+  undefined, undefined, undefined, undefined, '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDirectConsentRefreshRoster, true);
+  const guard = { withSend: handoff => handoff() };
+  for (const input of [{ ...known, digest: 'bad' }, { ...known, knownRevision: 0 }, { ...known, knownRevision: 1.5 },
+    { ...known, knownRevision: Number.MAX_SAFE_INTEGER + 1 }, { ...known, knownHead: hexId('B') },
+    { ...known, peerDeviceId: hexId('9') }]) await assert.rejects(mailbox.getDirectConsentRefreshRoster(input, guard), invalid);
+  await assert.rejects(mailbox.getDirectConsentRefreshRoster(known), invalid);
+  await assert.rejects(mailbox.getDirectConsentRefreshRoster(known, {
+    withSend() { throw Object.assign(new Error('local fence'), denied); },
+  }), denied);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  const draft = { ...known };
+  const reply = await mailbox.getDirectConsentRefreshRoster(draft, { withSend(handoff) {
+    draft.knownHead = hexId('e');
+    draft.knownRevision = 3;
+    handoff();
+  } });
+  assert.deepEqual(reply, history);
+  assert.ok(Object.isFrozen(reply) && Object.isFrozen(reply.roster.record.devices) && Object.isFrozen(reply.chain));
+  assert.deepEqual(await mailbox.getDirectConsentRefreshRoster(alreadyCurrent, guard), unchanged);
+});
+
+test('refresh roster lookup requires explicit capability and both direct scopes', async t => {
+  const input = { digest: hexId('a'), knownRevision: 1, knownHead: hexId('b') };
+  for (const [roster, refresh, scopes, advertised] of [
+    [undefined, '1', 12, false], [['1', '1'], '1', 12, false], ['1', undefined, 12, false],
+    ['1', '1', 4, true], ['1', '1', 8, true],
+  ]) {
+    const relay = await fixture(t, () => assert.fail('ineligible roster lookup must not reach Relay'), undefined,
+      { directConsentRefreshHeader: refresh, directConsentRefreshRosterHeader: roster, scopes },
+      true, false, undefined, undefined, undefined, undefined, '1', '1');
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsDirectConsentRefreshRoster, advertised);
+    await assert.rejects(mailbox.getDirectConsentRefreshRoster(input, friendTargetGuard), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    mailbox.close();
+  }
+});
+
+test('refresh roster lookup rejects a missing, forked, oversized or unrooted chain', async t => {
+  const signed = signedRefreshRosters(18);
+  const [first, next, current] = signed;
+  const known = { digest: hexId('a'), knownRevision: 1, knownHead: first.head };
+  const history = { roster: current.proof, chain: [first.proof, next.proof] };
+  const [otherRoot] = signedRefreshRosters(1);
+  for (const [input, body] of [
+    [{ ...known, knownHead: hexId('b') }, history],
+    [known, { ...history, chain: [first.proof] }],
+    [known, { ...history, chain: [otherRoot.proof, next.proof] }],
+    [known, { ...history, roster: { ...current.proof, record: { ...current.proof.record, predecessor: hexId('b') } } }],
+    [known, { roster: signed.at(-1).proof, chain: signed.slice(0, -1).map(({ proof }) => proof) }],
+    [{ ...known, knownRevision: 3, knownHead: hexId('b') }, { roster: current.proof, chain: [] }],
+  ]) {
+    const relay = await fixture(t, (_input, response, reply) => { reply(response, 200, body); return true; }, undefined,
+      { directConsentRefreshHeader: '1', directConsentRefreshRosterHeader: '1' },
+      true, false, undefined, undefined, undefined, undefined, '1', '1');
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.getDirectConsentRefreshRoster(input, friendTargetGuard), protocol);
+    await assert.rejects(mailbox.getDirectConsentRefreshRoster(input, friendTargetGuard), closed);
   }
 });
 
@@ -1712,11 +1815,28 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
     peerRoot: peer.proof.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: peer.profileId,
       blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: friendSinceMs, friendSinceMs, requests: [request] },
   }));
+  const peerApproval = friendsRosterWriterFrame(peer.proof.root, peer.proof.approval);
+  const peerAuthority = createHash('sha256').update(peerApproval)
+    .update(Buffer.from(peer.proof.approval.signature, 'base64url')).digest('hex');
+  const nextRecord = { ...peer.proof.record, revision: 2, predecessor: peer.rosterHead };
+  const nextFrame = friendsRosterRecordFrame(peer.proof.root, peerAuthority, nextRecord);
+  nextRecord.signature = sign(null, nextFrame, peer.device.privateKey).toString('base64url');
+  const nextHead = createHash('sha256').update(nextFrame).update(Buffer.from(nextRecord.signature, 'base64url')).digest('hex');
+  const roster = rosterPublicationWire({ ...peer.proof, record: nextRecord });
+  const chain = [rosterPublicationWire(peer.proof)];
+  let corruptRoster = true;
   const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'getDirectConsentRefreshRoster') {
+      assert.deepEqual(input, { op: 'getDirectConsentRefreshRoster', digest, knownRevision: 1, knownHead: peer.rosterHead });
+      const wire = corruptRoster ? { ...roster, record: { ...roster.record, signature: peer.proof.record.signature } } : roster;
+      reply(response, 200, { roster: wire, chain });
+      return true;
+    }
     assert.deepEqual(input, { op: 'lookupDirectConsent', digest });
     reply(response, 200, { active: false });
     return true;
-  }, undefined, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: local.rosterHead },
+  }, undefined, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: local.rosterHead,
+    directConsentRefreshHeader: '1', directConsentRefreshRosterHeader: '1' },
   true, false, undefined, undefined, undefined, undefined, '1', '1', (input, socket, challenge) => {
     const binding = socket.exportKeyingMaterial(32, 'EXPORTER-PawTalk-Relay-Session-v1').toString('hex');
     const bytes = signatureFrame('pawtalk-relay-device-session-prototype-v1', challenge.relayId, challenge.generationId,
@@ -1764,6 +1884,21 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   assert.equal(lease.expiresAtMs, at + 25_000);
   assert.equal((await provider.authorize(input)).mailbox, lease.mailbox);
   assert.deepEqual(await lease.mailbox.lookupDirectConsent({ digest }, { withSend: lease.withCurrent }), { active: false });
+  const discovery = await provider.authorizeRosterDiscovery({ ...input, previousAuthority: expectedAuthority });
+  assert.ok(discovery.mailbox.supportsDirectConsentRefreshRoster);
+  const args = { digest, knownRevision: discovery.rosterDiscovery.knownRevision, knownHead: discovery.rosterDiscovery.knownHead };
+  const corrupt = await discovery.mailbox.getDirectConsentRefreshRoster(args, { withSend: discovery.withCurrent });
+  assert.equal(await discovery.rosterDiscovery.observe(corrupt.roster, corrupt.chain, () => true), false);
+  assert.equal((await rosters.readCheckpoint({ localProfileId: local.profileId, pinnedRoot: peer.proof.root })).head.digest, peer.rosterHead);
+  corruptRoster = false;
+  const signed = await discovery.mailbox.getDirectConsentRefreshRoster(args, { withSend: discovery.withCurrent });
+  assert.equal(await discovery.rosterDiscovery.observe(signed.roster, signed.chain, () => false), false);
+  assert.equal((await rosters.readCheckpoint({ localProfileId: local.profileId, pinnedRoot: peer.proof.root })).head.digest, peer.rosterHead);
+  assert.equal(await discovery.rosterDiscovery.observe(signed.roster, signed.chain, () => true), true);
+  const refresh = await provider.authorizeRefresh({ ...input, previousAuthority: expectedAuthority });
+  assert.equal(refresh.authority.peerRosterHead, nextHead);
+  assert.equal(await discovery.withCurrent(() => assert.fail('old peer proof reached a handoff')), null);
+
   assert.equal((await admissions.retire({ result: grant, expectedRevision: 1, requireCurrent })).status, 'retired');
   assert.equal(await lease.withCurrent(() => assert.fail('retired admission reached handoff')), null);
   assert.equal(await offline.withCurrent(() => assert.fail('retired admission reached local staging')), null);
@@ -1777,7 +1912,7 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   assert.equal(await renewed.withCurrent(() => assert.fail('reselecting the same route revived a stale handoff')), null);
   assert.equal(await provider.authorize(input), null);
   assert.equal((await provider.authorize({ ...input, context: { ...input.context, selectionRevision: 3 } })).mailbox, renewed.mailbox);
-  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupDirectConsent', 'begin', 'finish']);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupDirectConsent', 'getDirectConsentRefreshRoster', 'getDirectConsentRefreshRoster', 'begin', 'finish']);
 });
 
 test('accepted consent reauthorizes selection after the Relay offers or reports an active route', async t => {

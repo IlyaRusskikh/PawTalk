@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import messaging from '../electron/friends-native-direct-messaging.cjs';
 import revocations from '../electron/friends-consent-revocations.cjs';
+import refreshWorker from '../electron/friends-consent-refresh-worker.cjs';
 
 const { createNativeFriendsDirectMessaging } = messaging;
 const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, retireFriendsDirectRouteFromTransaction,
@@ -227,13 +228,16 @@ test('native route refresh resumes a saved half after restart and installs only 
   let friendship = false;
   let refreshRevision = 0;
   let confirms = 0;
+  let wrongOfferHeads = false;
+  let discovered = 0;
   let issues = 0;
   const mailbox = {
     supportsDirectConsentRefresh: true,
     async issueDirectConsentRefresh(input, { withSend }) {
       assert.deepEqual(input, { digest: original });
       await withSend(() => { issues++; });
-      return { digest: successor, peerProfileId, peerDeviceId, challengeExpiresAtMs: 13_000, routeExpiresAtMs: 19_000 };
+      return { digest: successor, peerProfileId, peerDeviceId, challengeExpiresAtMs: 13_000, routeExpiresAtMs: 19_000,
+        localRosterHead: authority.localRosterHead, peerRosterHead: wrongOfferHeads ? oldAuthority.peerRosterHead : authority.peerRosterHead };
     },
     async confirmDirectConsentRefresh(input, { withSend }) {
       assert.deepEqual(input, { digest: successor, anchorDigest: original });
@@ -251,6 +255,23 @@ test('native route refresh resumes a saved half after restart and installs only 
   const consent = {
     authorize: async () => null,
     refreshRevision: () => refreshRevision,
+    async authorizeRosterDiscovery(input) {
+      assert.deepEqual(input.previousAuthority, oldAuthority);
+      return {
+        binding, requireCurrent: () => true, verifyPair: () => friendship, withCurrent: work => work(),
+        mailbox: { supportsDirectConsentRefreshRoster: true, async getDirectConsentRefreshRoster(request, { withSend }) {
+          assert.deepEqual(request, { digest: original, knownHead: oldAuthority.peerRosterHead, knownRevision: 2 });
+          await withSend(() => { discovered++; });
+          return { roster: { current: true }, chain: [{ prior: true }] };
+        } },
+        rosterDiscovery: { knownRevision: 2, knownHead: oldAuthority.peerRosterHead,
+          observe(roster, chain) {
+            assert.deepEqual(roster, { current: true });
+            assert.deepEqual(chain, [{ prior: true }]);
+            return true;
+          } },
+      };
+    },
     async authorizeRefresh(input) {
       if (input.context.peerDeviceId !== peerDeviceId) return null;
       assert.deepEqual(input.previousAuthority, oldAuthority);
@@ -260,7 +281,7 @@ test('native route refresh resumes a saved half after restart and installs only 
   };
   const open = () => createNativeFriendsDirectMessaging({
     api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } },
-    devices: { get() {} }, consent, textTTL: 10_000, clock: () => now,
+    devices: { get() {} }, consent: { ...consent, authorizeRosterDiscovery: undefined }, textTTL: 10_000, clock: () => now,
   });
   const lease = new AbortController();
   const resumedLease = new AbortController();
@@ -271,12 +292,25 @@ test('native route refresh resumes a saved half after restart and installs only 
   const first = open();
   assert.deepEqual((await run(first, lease.signal)).activeSnapshots, []);
   assert.equal(issues, 0);
+  const record = await storage.transaction(tx => revocations.readFriendsConsentRefreshAnchorFromTransaction(tx, {
+    localProfileId, digest: original, nowMs: now,
+  }));
+  const discovery = { record, consent, storage, signal: lease.signal, leaseSignal: lease.signal, requireCurrent: () => true, clock: () => now };
+  assert.equal(await refreshWorker.discoverFriendsConsentRoster(discovery), false);
+  assert.equal(discovered, 0);
   friendship = true;
+  assert.equal(await refreshWorker.discoverFriendsConsentRoster(discovery), true);
+  assert.equal(discovered, 1);
+  refreshRevision++;
+  wrongOfferHeads = true;
+  assert.deepEqual((await run(first, lease.signal)).activeSnapshots, []);
+  assert.equal(confirms, 0);
+  wrongOfferHeads = false;
   refreshRevision++;
   const half = await run(first, lease.signal);
   assert.deepEqual(half.activeSnapshots, []);
   assert.equal(half.retry, true);
-  assert.equal(issues, 1);
+  assert.equal(issues, 2);
   assert.equal(confirms, 1);
   assert.equal(await storage.transaction(tx => revocations.readFriendsDirectRouteFromTransaction(tx, {
     localProfileId, digest: successor, nowMs: now,
@@ -287,7 +321,7 @@ test('native route refresh resumes a saved half after restart and installs only 
   const resumed = await run(open(), resumedLease.signal);
   assert.deepEqual(resumed.activeSnapshots.map(({ digest, sendRevision, receiveRevision }) =>
     ({ digest, sendRevision, receiveRevision })), [{ digest: successor, sendRevision: 2, receiveRevision: 3 }]);
-  assert.equal(issues, 2);
+  assert.equal(issues, 3);
   assert.equal(confirms, 1);
   assert.equal(await storage.transaction(tx => revocations.readFriendsDirectRouteFromTransaction(tx, {
     localProfileId, digest: original, nowMs: now,

@@ -96,10 +96,10 @@ function namesHead(proof, revision, digest) {
 }
 
 // Verifies signed membership at the supplied time without consulting a checkpoint.
-function readSignedRosterDevice({ pinnedRoot, proof, deviceId, nowMs }) {
+function readSignedRosterDevice({ pinnedRoot, proof, deviceId, nowMs }, allowExpired = false) {
   if (!positiveTime(nowMs) || !isHex(deviceId, 64)) return null;
   const roster = readVerifiedProof(pinnedRoot, proof);
-  if (!roster?.deviceEntries || roster.expiresAtMs <= nowMs) return null;
+  if (!roster?.deviceEntries || (!allowExpired && roster.expiresAtMs <= nowMs)) return null;
   const device = roster.deviceEntries.find(entry => entry.deviceId === deviceId);
   if (!device) return null;
   const { digest: rosterHead, revision } = roster.checkpoint;
@@ -193,13 +193,13 @@ class DMRosterReader {
     return this.#checkpoints.load({ localProfileId, pinnedRoot });
   }
 
-  async readStoredProof({ localProfileId, pinnedRoot, nowMs }) {
+  async readStoredProof({ localProfileId, pinnedRoot, nowMs, allowExpired = false }) {
     if (!positiveTime(nowMs)) return null;
     return this.#checkpoints.useCurrentProof({ localProfileId, pinnedRoot }, (state, saved) => {
       if (!state || state.quarantined || !saved) return null;
       const proof = snapshotV2Proof(pinnedRoot, saved);
       const verified = verifiedV2Proof(pinnedRoot, proof);
-      return namesHead(verified, state.head.revision, state.head.digest) && verified.expiresAtMs > nowMs ? proof : null;
+      return namesHead(verified, state.head.revision, state.head.digest) && (allowExpired || verified.expiresAtMs > nowMs) ? proof : null;
     });
   }
 
@@ -242,9 +242,9 @@ class DMRosterReader {
     });
   }
 
-  #lookupDevice({ localProfileId, pinnedRoot, proof, deviceId, nowMs }) {
+  #lookupDevice({ localProfileId, pinnedRoot, proof, deviceId, nowMs, allowExpired = false }) {
     if (!isHex(localProfileId, 64)) return null;
-    const signedDevice = readSignedRosterDevice({ pinnedRoot, proof, deviceId, nowMs });
+    const signedDevice = readSignedRosterDevice({ pinnedRoot, proof, deviceId, nowMs }, allowExpired);
     if (!signedDevice) return null;
     const { revision, ...device } = signedDevice;
     return {
@@ -285,7 +285,7 @@ class DMRosterReader {
     return observation(candidate, previous, result);
   }
 
-  async observeChain({ localProfileId, pinnedRoot, proof, chain, nowMs }) {
+  async observeChain({ localProfileId, pinnedRoot, proof, chain, nowMs, retainedDevice, withCommit }) {
     if (!positiveTime(nowMs)) return { decision: 'invalid-time' };
     const scope = { localProfileId, pinnedRoot };
     const verifiedProof = snapshotV2Proof(pinnedRoot, proof);
@@ -312,6 +312,10 @@ class DMRosterReader {
     if (path.some(record => record === null)) return { decision: 'invalid-proof' };
     if (!namesHead(path[0], head.revision, head.digest)) return { decision: 'missing-authority-proof' };
     path.push(candidate);
+    if (retainedDevice && path.some(record => !record.deviceEntries.some(entry =>
+      entry.deviceId === retainedDevice.deviceId && entry.deviceKey === retainedDevice.deviceKey))) {
+      return { decision: 'device-continuity-unproven' };
+    }
 
     const checkpoints = [];
     let conflict = false;
@@ -333,7 +337,7 @@ class DMRosterReader {
       // The first item proves the accepted floor. Its durable proof comes
       // only from the checkpoint store. Retain the validated intervening
       // items when every step was accepted.
-      verifiedIntermediates: conflict ? [] : signedPath.slice(1),
+      verifiedIntermediates: conflict ? [] : signedPath.slice(1), withCommit,
     });
     return observation(candidate, previous, result);
   }

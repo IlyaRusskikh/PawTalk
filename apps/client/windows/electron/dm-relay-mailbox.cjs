@@ -1,9 +1,11 @@
 'use strict';
 
 const https = require('node:https');
+const { createHash } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { addAbortSignal, Readable } = require('node:stream');
 const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-checkpoint.mjs');
+const { friendsRosterWriterFrame, friendsRosterRecordFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
@@ -257,6 +259,31 @@ function friendRosterChainFrom(reply, knownRevision) {
     throw mailboxError('PROTOCOL');
   }
   return Object.freeze(chain);
+}
+
+function rosterProofHead({ root, approval, record }) {
+  const authority = createHash('sha256').update(friendsRosterWriterFrame(root, approval))
+    .update(Buffer.from(approval.signature, 'base64url')).digest('hex');
+  return createHash('sha256').update(friendsRosterRecordFrame(root, authority, record))
+    .update(Buffer.from(record.signature, 'base64url')).digest('hex');
+}
+
+function refreshRosterFrom(reply, { knownRevision, knownHead }) {
+  if (!isShape(reply, ['roster', 'chain']) || !Array.isArray(reply.chain)) throw mailboxError('PROTOCOL');
+  const roster = friendRoster(reply.roster);
+  const missing = roster.record.revision - knownRevision;
+  if (missing < 0 || missing > maximumRosterChainProofs || reply.chain.length !== missing) throw mailboxError('PROTOCOL');
+  const chain = missing ? friendRosterChainFrom({ chain: reply.chain }, knownRevision) : Object.freeze([]);
+  const path = [...chain, roster];
+  let predecessor = knownHead;
+  for (const [index, proof] of path.entries()) {
+    if (proof.root !== roster.root || (index > 0 && proof.record.predecessor !== predecessor)) throw mailboxError('PROTOCOL');
+    const head = rosterProofHead(proof);
+    if (index === 0 && head !== knownHead) throw mailboxError('PROTOCOL');
+    predecessor = head;
+  }
+  // The protected roster reader still verifies signatures and the pinned root.
+  return Object.freeze({ roster, chain });
 }
 
 function friendTargetFrom(reply, { knownRevision, recipientDeviceId }) {
@@ -594,6 +621,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsent = false;
   let supportsDirectConsentIssue = false;
   let supportsDirectConsentRefresh = false;
+  let supportsDirectConsentRefreshRoster = false;
   let supportsSiblingConsent = false;
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
@@ -647,6 +675,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
             const consentRefresh = response.headersDistinct['pawtalk-direct-consent-refresh'];
             supportsDirectConsentRefresh = supportsDirectConsentIssue && consentRefresh?.length === 1 && consentRefresh[0] === '1';
+            const refreshRoster = response.headersDistinct['pawtalk-direct-consent-refresh-roster'];
+            supportsDirectConsentRefreshRoster = supportsDirectConsentRefresh && refreshRoster?.length === 1 && refreshRoster[0] === '1';
             const siblingConsent = response.headersDistinct['pawtalk-sibling-consent'];
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
             const consentIdentity = response.headersDistinct['pawtalk-consent-signal-identity'];
@@ -883,16 +913,20 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return serial(() => payload, parse, maxControlBytes, beforeSend, operationSignal, withSend);
   }
 
-  function directConsentOfferFrom(reply, includeRouteExpiry) {
+  function directConsentOfferFrom(reply, includeRouteExpiry, includeRosterHeads = false) {
     const fields = ['digest', 'peerProfileId', 'peerDeviceId', 'challengeExpiresAtMs'];
-    if (!isShape(reply, includeRouteExpiry ? [...fields, 'routeExpiresAtMs'] : fields) ||
+    if (includeRouteExpiry) fields.push('routeExpiresAtMs');
+    if (includeRosterHeads) fields.push('localRosterHead', 'peerRosterHead');
+    if (!isShape(reply, fields) ||
         ![reply.digest, reply.peerProfileId, reply.peerDeviceId].every(value => hex(value)) ||
         reply.peerProfileId === selected.profileId || !timestamp(reply.challengeExpiresAtMs) ||
-        (includeRouteExpiry && (!timestamp(reply.routeExpiresAtMs) || reply.routeExpiresAtMs <= reply.challengeExpiresAtMs))) {
+        (includeRouteExpiry && (!timestamp(reply.routeExpiresAtMs) || reply.routeExpiresAtMs <= reply.challengeExpiresAtMs)) ||
+        (includeRosterHeads && (reply.localRosterHead !== selected.rosterHead || !hex(reply.peerRosterHead)))) {
       throw mailboxError('PROTOCOL');
     }
     return { digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
-      challengeExpiresAtMs: reply.challengeExpiresAtMs, ...(includeRouteExpiry && { routeExpiresAtMs: reply.routeExpiresAtMs }) };
+      challengeExpiresAtMs: reply.challengeExpiresAtMs, ...(includeRouteExpiry && { routeExpiresAtMs: reply.routeExpiresAtMs }),
+      ...(includeRosterHeads && { localRosterHead: reply.localRosterHead, peerRosterHead: reply.peerRosterHead }) };
   }
 
   function directConsentResultFrom(reply) {
@@ -943,6 +977,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
     get supportsDirectConsentRefresh() { return supportsDirectConsentRefresh; },
+    get supportsDirectConsentRefreshRoster() { return supportsDirectConsentRefreshRoster; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
@@ -1148,10 +1183,23 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!supportsDirectConsentRefresh) throw mailboxError('DENIED');
       const anchorDigest = input?.digest;
       return directConsentControl('issueDirectConsentRefresh', input, ['digest'], guard, reply => {
-        const offer = directConsentOfferFrom(reply, true);
+        const offer = directConsentOfferFrom(reply, true, true);
         if (offer.digest === anchorDigest) throw mailboxError('PROTOCOL');
         return offer;
       });
+    },
+    async getDirectConsentRefreshRoster(input, guard) {
+      if (!supportsDirectConsentRefreshRoster || (selected.scopes & directConsentScopes) !== directConsentScopes) {
+        throw mailboxError('DENIED');
+      }
+      if (!isShape(input, ['digest', 'knownRevision', 'knownHead'])) throw mailboxError('INVALID');
+      const { digest, knownRevision, knownHead } = input;
+      if (!hex(digest) || !timestamp(knownRevision) || !hex(knownHead)) throw mailboxError('INVALID');
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      const payload = { op: 'getDirectConsentRefreshRoster', digest, knownRevision, knownHead };
+      return serial(() => payload, reply => refreshRosterFrom(reply, payload), maxFriendTargetBytes,
+        beforeSend, operationSignal, withSend);
     },
     async confirmDirectConsentRefresh(input, guard) {
       if (!supportsDirectConsentRefresh) throw mailboxError('DENIED');

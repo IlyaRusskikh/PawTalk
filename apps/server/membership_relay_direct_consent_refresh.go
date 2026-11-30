@@ -16,6 +16,41 @@ func (publisher relayDirectConsentPublisher) prepareSamePairConsentRefresh(ctx c
 	actor relayDirectRoutePairParticipant, anchorDigest string, window relayDirectConsentIssueWindow,
 ) (relayDirectConsentTerms, error) {
 	denied := relayDirectConsentTerms{}
+	state, err := publisher.readSamePairConsentRefreshState(ctx, tx, now, actor, anchorDigest)
+	if err != nil {
+		return denied, err
+	}
+	old, route := state.old, state.route
+	if window.challenge == old.challenge || !validHexID(window.challenge, 64) ||
+		(route.First.RosterHead == old.route.First.RosterHead && route.Second.RosterHead == old.route.Second.RosterHead) {
+		return denied, errRelayDirectRouteDenied
+	}
+	next := old
+	next.route = route
+	next.challenge = window.challenge
+	window.policyEnds = earlierRelayDeadline(window.policyEnds, time.UnixMilli(old.route.PolicyExpiresAtMS))
+	next.route.PolicyExpiresAtMS = window.policyEnds.UnixMilli()
+	next.route.ExpiresAtMS = earlierRelayDeadline(earlierRelayDeadline(window.leaseEnds, state.deadline), window.policyEnds).UnixMilli()
+	next.challengeExpires = earlierRelayDeadline(window.challengeEnds, time.UnixMilli(next.route.ExpiresAtMS-1)).UnixMilli()
+	if err := publisher.verifyTerms(ctx, tx, now, old.pair(), next); err != nil {
+		return denied, err
+	}
+	return next, nil
+}
+
+type relaySamePairConsentRefreshState struct {
+	old      relayDirectConsentTerms
+	route    relayVerifiedDirectRoutePairConsent
+	rosters  [2]storedRelayRoster
+	deadline time.Time
+}
+
+// Read only the current authority snapshot for the exact completed pair.
+// Discovery may use equal roster heads. Issuing a refresh requires a change.
+func (publisher relayDirectConsentPublisher) readSamePairConsentRefreshState(ctx context.Context, tx *sql.Tx, now time.Time,
+	actor relayDirectRoutePairParticipant, anchorDigest string,
+) (relaySamePairConsentRefreshState, error) {
+	denied := relaySamePairConsentRefreshState{}
 	if publisher.gate == nil || tx == nil || !publisher.limits.valid(publisher.gate.authority.maxRows) {
 		return denied, errRelayDirectRouteDenied
 	}
@@ -26,8 +61,9 @@ func (publisher relayDirectConsentPublisher) prepareSamePairConsentRefresh(ctx c
 	}
 	old := anchor.Terms
 	digest, err := old.digest(publisher.limits.policy)
-	if err != nil || digest != anchorDigest || window.challenge == old.challenge ||
-		!validHexID(window.challenge, 64) || old.route.ExpiresAtMS <= now.UnixMilli() {
+	if err != nil || digest != anchorDigest || old.route.ExpiresAtMS <= now.UnixMilli() ||
+		!(actor.Device == old.route.First.Device && actor.GrantID == old.route.First.GrantID ||
+			actor.Device == old.route.Second.Device && actor.GrantID == old.route.Second.GrantID) {
 		return denied, errRelayDirectRouteDenied
 	}
 
@@ -42,11 +78,8 @@ func (publisher relayDirectConsentPublisher) prepareSamePairConsentRefresh(ctx c
 		return denied, errRelayDirectRouteDenied
 	}
 
-	next := old
-	next.challenge = window.challenge
-	window.leaseEnds = earlierRelayDeadline(window.leaseEnds, time.UnixMilli(old.route.ExpiresAtMS))
-	window.policyEnds = earlierRelayDeadline(window.policyEnds, time.UnixMilli(old.route.PolicyExpiresAtMS))
-	for i, participant := range [2]*relayDirectRoutePairParticipant{&next.route.First, &next.route.Second} {
+	result := relaySamePairConsentRefreshState{old: old, route: old.route, deadline: time.UnixMilli(old.route.ExpiresAtMS)}
+	for i, participant := range [2]*relayDirectRoutePairParticipant{&result.route.First, &result.route.Second} {
 		permission := permissions[i]
 		peer := permissions[1-i]
 		if permission.Revision != old.route.ExpectedRevisions[i]+1 || permission.ExpiresAtMS != old.route.ExpiresAtMS ||
@@ -65,21 +98,14 @@ func (publisher relayDirectConsentPublisher) prepareSamePairConsentRefresh(ctx c
 			return denied, errRelayDirectRouteDenied
 		}
 		participant.RosterHead = roster.head
-		next.route.ExpectedRevisions[i] = permission.Revision
-		window.leaseEnds = earlierRelayDeadline(window.leaseEnds, grantDeadline)
-		window.leaseEnds = earlierRelayDeadline(window.leaseEnds, time.UnixMilli(roster.proof.Record.ExpiresMS))
+		result.rosters[i] = roster
+		result.route.ExpectedRevisions[i] = permission.Revision
+		result.deadline = earlierRelayDeadline(result.deadline, earlierRelayDeadline(grantDeadline, time.UnixMilli(roster.proof.Record.ExpiresMS)))
 	}
-	if (actor != next.route.First && actor != next.route.Second) ||
-		(next.route.First.RosterHead == old.route.First.RosterHead && next.route.Second.RosterHead == old.route.Second.RosterHead) {
+	if actor != result.route.First && actor != result.route.Second {
 		return denied, errRelayDirectRouteDenied
 	}
-	next.route.PolicyExpiresAtMS = window.policyEnds.UnixMilli()
-	next.route.ExpiresAtMS = earlierRelayDeadline(window.leaseEnds, window.policyEnds).UnixMilli()
-	next.challengeExpires = earlierRelayDeadline(window.challengeEnds, time.UnixMilli(next.route.ExpiresAtMS-1)).UnixMilli()
-	if err := publisher.verifyTerms(ctx, tx, now, pair, next); err != nil {
-		return denied, err
-	}
-	return next, nil
+	return result, nil
 }
 
 // The offer key ties one proposal to the old completed consent. The caller

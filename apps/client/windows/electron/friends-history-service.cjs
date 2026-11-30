@@ -1763,6 +1763,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     let timer;
     let pending = false;
     let failures = 0;
+    let nextRosterCheckAtMs;
 
     async function profileIsCurrent(requireCurrent) {
       if (!requireCurrent()) return false;
@@ -1778,6 +1779,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const recovered = await provider.refreshActiveRoutes?.({
           storage: store, profileId, signal: passSignal, leaseSignal: controller.signal, requireCurrent,
         });
+        nextRosterCheckAtMs = recovered?.nextRosterCheckAtMs;
         if (recovered?.receiptsRecovered && requireCurrent() && onTimelineChanged) {
           void Promise.resolve().then(() => { if (requireCurrent()) return onTimelineChanged(); }).catch(() => {});
         }
@@ -1820,6 +1822,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         timer = undefined;
         if (!live()) return;
         pending = false;
+        nextRosterCheckAtMs = undefined;
         running = runOutsideWriter(() => runRequestJob(lease, epoch, run, provider.recoverSiblingReceipts === true))
           .catch(error => !(error instanceof RequestActionRevoked))
           .then(retry => {
@@ -1828,6 +1831,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (pending || !retry) {
               failures = 0;
               if (pending) schedule(0);
+              else if (Number.isSafeInteger(nextRosterCheckAtMs)) schedule(Math.min(5 * 60_000, Math.max(0, nextRosterCheckAtMs - now())));
               return;
             }
             const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5, baseDelayMs: 5000,

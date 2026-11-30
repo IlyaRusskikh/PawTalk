@@ -14,9 +14,10 @@ const { createFriendsSiblingSignalClaim } = require('./friends-sibling-signal-cl
 const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 const { publishSavedSiblingReceipt } = require('./friends-sibling-receipt-publication.cjs');
 const { recoverSavedSiblingReceipt } = require('./friends-sibling-receipt-recovery.cjs');
-const { refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
+const { discoverFriendsConsentRoster, refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
 
 const maxInboxRoutes = 16;
+const rosterDiscoveryIntervalMs = 60_000;
 const tick = () => Math.floor(performance.now());
 const peerKey = (profileId, peerId) => profileId + '.' + peerId;
 const entryKey = ({ localProfileId, peerProfileId, peerDeviceId }) => peerKey(localProfileId, peerProfileId) + '.' + peerDeviceId;
@@ -420,13 +421,25 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       state.refreshRevision = revision;
       state.refreshVisited = new Set();
     }
+    const probes = state.rosterDiscoveryAt ??= new Map();
+    const anchorDigests = new Set(anchors.map(record => record.digest));
+    for (const digest of probes.keys()) {
+      if (!anchorDigests.has(digest)) probes.delete(digest);
+    }
+    const discover = typeof consent.authorizeRosterDiscovery === 'function';
     const remaining = anchors.filter(record => !state.refreshVisited.has(record.digest));
     let retry = remaining.length > 4;
     for (const record of remaining.slice(0, 4)) {
       if (!live()) break;
       state.refreshVisited.add(record.digest);
       try {
-        const result = await refreshFriendsConsent({ ...input, record, consent, clock, requireCurrent: live });
+        const attempt = { ...input, record, consent, clock, requireCurrent: live };
+        const at = clock();
+        if (discover && (probes.get(record.digest) ?? 0) <= at) {
+          probes.set(record.digest, at + rosterDiscoveryIntervalMs);
+          try { await discoverFriendsConsentRoster(attempt); } catch { /* A failed read cannot block a locally verified refresh. */ }
+        }
+        const result = await refreshFriendsConsent(attempt);
         retry ||= result?.retry === true;
         const snapshot = install(result?.record, { storage, leaseSignal, requireCurrent });
         if (snapshot) {
@@ -439,7 +452,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       }
     }
     if (remaining.length <= 4) state.refreshVisited.clear();
-    return { snapshots, retry };
+    const nextRosterCheckAtMs = discover && probes.size ? Math.min(...probes.values()) : undefined;
+    return { snapshots, retry, nextRosterCheckAtMs };
   }
 
   async function refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent }, state, records) {
@@ -525,7 +539,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       ? await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() }) : records;
     const receipts = enableSiblingReceiptRecovery && live()
       ? await refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent: live }, state, receiptRoutes) : null;
-    return { activeSnapshots, ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
+    return { activeSnapshots, nextRosterCheckAtMs: refresh.nextRosterCheckAtMs,
+      ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
       retry: refresh.retry || retrySibling || receipts?.retry === true || remaining.some(record => !state.verified.has(record.digest)) };
   }
 

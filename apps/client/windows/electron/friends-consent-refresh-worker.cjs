@@ -11,13 +11,53 @@ function sameAuthority(left, right) {
     left.localRosterHead === right.localRosterHead && left.peerRosterHead === right.peerRosterHead;
 }
 
+function refreshContext(record) {
+  const { context } = record.direct;
+  const expiresAtMs = context.kind === 'sibling' ? Math.min(context.expiresAtMs, record.routeExpiresAtMs) : record.routeExpiresAtMs;
+  return { ...context, expiresAtMs };
+}
+
+async function discoverFriendsConsentRoster({ record, consent, storage, signal, leaseSignal, requireCurrent, clock = Date.now }) {
+  const { localProfileId, digest, direct } = record;
+  const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
+  if (!live()) return false;
+  const authority = await consent.authorizeRosterDiscovery({
+    context: refreshContext(record), binding: direct.binding, previousAuthority: direct.authority,
+    storage, signal: leaseSignal, requireCurrent: live,
+  });
+  if (!authority?.mailbox?.supportsDirectConsentRefreshRoster || authority.binding !== direct.binding ||
+      !authority.rosterDiscovery || !live()) return false;
+  const { knownRevision, knownHead, observe } = authority.rosterDiscovery;
+  async function verifyAnchor(tx) {
+    const stored = await readFriendsConsentRefreshAnchorFromTransaction(tx, { localProfileId, digest, nowMs: clock() });
+    return stored?.direct.binding === direct.binding && sameAuthority(stored.direct.authority, direct.authority);
+  }
+  try {
+    const { roster, chain } = await authority.mailbox.getDirectConsentRefreshRoster({ digest, knownRevision, knownHead }, {
+      signal,
+      withSend: start => authority.withCurrent(() => storage.transaction(async tx => {
+        if (!live() || !authority.requireCurrent() || !await verifyAnchor(tx) || !await authority.verifyPair(tx) ||
+            !live() || !authority.requireCurrent()) throw new RefreshAuthorityLost();
+        start();
+      })),
+    });
+    // Observation can advance the peer checkpoint. Acquire it outside the
+    // guarded handoff, which holds the old checkpoint through network start.
+    return live() && authority.requireCurrent() && chain.length > 0 ? observe(roster, chain, verifyAnchor) : false;
+  } catch (error) {
+    if (!live() || error instanceof RefreshAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED' ||
+        error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') return false;
+    throw error;
+  }
+}
+
 async function refreshFriendsConsent({ record, consent, storage, signal, leaseSignal, requireCurrent, clock = Date.now }) {
   const { digest: anchorDigest, localProfileId, direct, routeExpiresAtMs } = record;
   const { context, binding, authority: previousAuthority } = direct;
   const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
   if (!live()) return null;
   const authority = await consent.authorizeRefresh({
-    context: { ...context, expiresAtMs: context.kind === 'sibling' ? Math.min(context.expiresAtMs, routeExpiresAtMs) : routeExpiresAtMs },
+    context: refreshContext(record),
     binding, previousAuthority, storage, signal: leaseSignal, requireCurrent: live,
   });
   if (!authority?.mailbox?.supportsDirectConsentRefresh || authority.binding !== binding || !live()) return null;
@@ -51,6 +91,7 @@ async function refreshFriendsConsent({ record, consent, storage, signal, leaseSi
       signal, withSend: start => withWriter(() => { check(); start(); }),
     });
     if (offer.peerProfileId !== context.peerProfileId || offer.peerDeviceId !== context.peerDeviceId ||
+        offer.localRosterHead !== authority.authority.localRosterHead || offer.peerRosterHead !== authority.authority.peerRosterHead ||
         offer.routeExpiresAtMs > routeExpiresAtMs || offer.routeExpiresAtMs <= check()) return null;
     const { digest, challengeExpiresAtMs } = offer;
     const expected = { localProfileId, anchorDigest, digest };
@@ -94,4 +135,4 @@ async function refreshFriendsConsent({ record, consent, storage, signal, leaseSi
   }
 }
 
-module.exports = { refreshFriendsConsent };
+module.exports = { discoverFriendsConsentRoster, refreshFriendsConsent };

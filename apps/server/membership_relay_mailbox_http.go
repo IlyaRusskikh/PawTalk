@@ -204,6 +204,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"digest"}
+	case "getDirectConsentRefreshRoster":
+		if nullTargetField || !validHexID(request.digest, 64) || !validHexID(request.knownHead, 64) ||
+			request.knownRevision < 1 || request.knownRevision > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"digest", "knownRevision", "knownHead"}
 	case "confirmDirectConsentRefresh", "getRefreshedConsentReceipt":
 		if !validHexID(request.digest, 64) || !validHexID(request.anchorDigest, 64) || request.digest == request.anchorDigest {
 			return request, errRelaySessionDenied
@@ -353,6 +359,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.directConsentIssueHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent-Issue", "1")
 			w.Header().Set("PawTalk-Direct-Consent-Refresh", "1")
+			w.Header().Set("PawTalk-Direct-Consent-Refresh-Roster", "1")
 		}
 		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
@@ -495,6 +502,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	switch request.op {
 	case "issueDirectConsentRefresh", "confirmDirectConsentRefresh":
 		return mailbox.directConsentRefreshHTTP(ctx, controller, request, binding, credential, reply)
+	case "getDirectConsentRefreshRoster":
+		return mailbox.directConsentRefreshRosterHTTP(ctx, controller, request, binding, credential, reply)
 	case "requestSiblingConsent", "listSiblingConsentRequests", "acceptSiblingConsent":
 		return mailbox.siblingConsentHTTP(ctx, controller, request, binding, credential, reply)
 	}

@@ -185,8 +185,16 @@ class DMRosterCheckpointStore {
         const change = { previous: current.raw, next, state, proof, history };
         // A failed save must not make a previously observed advance or fork
         // disappear for subsequent readers in this process.
-        this.#scopes.uncommitted.set(scope.slot, change);
-        await this.#commit(scope, change);
+        const persist = async () => {
+          this.#scopes.uncommitted.set(scope.slot, change);
+          await this.#commit(scope, change);
+          return true;
+        };
+        if (typeof input.withCommit === 'function') {
+          if (await input.withCommit(persist) !== true) return { decision: 'scope-lost' };
+        } else {
+          await persist();
+        }
       }
       return result;
     });

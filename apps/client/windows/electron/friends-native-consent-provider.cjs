@@ -2,7 +2,7 @@
 
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
-const { DMRosterReader } = require('./dm-roster-reader.cjs');
+const { DMRosterReader, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
@@ -127,7 +127,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return withTextRoster(input, ({ requireCurrent, verifyPair, ...roster }) => Object.freeze(roster));
   }
 
-  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }, previousAuthority) {
+  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }, previousAuthority, discover = false) {
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
     if (!isRevision(selectionRevision) || localProfileId === peerProfileId || typeof localOnly !== 'boolean' ||
         (localOnly && expectedAuthority === undefined)) return null;
@@ -157,11 +157,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     const pairs = new FriendsPairStore({ storage, localProfileId });
     const peer = await pairs.readPair(localProfileId, peerProfileId);
     const at = readTime();
-    if (!live() || at === null || !peer || peer.pair.blocked || peer.pair.friendSinceMs !== friendSinceMs ||
+    if (!live() || at === null || !peer || peer.peerRoot === identity.profileKey || peer.pair.blocked || peer.pair.friendSinceMs !== friendSinceMs ||
         peer.pair.revision !== pairRevision || peer.pair.changedAtMs > at) return null;
 
     const localInput = { localProfileId, pinnedRoot: identity.profileKey, deviceId: localDeviceId };
-    const peerInput = { localProfileId, pinnedRoot: peer.peerRoot, deviceId: peerDeviceId };
+    const peerInput = { localProfileId, pinnedRoot: peer.peerRoot, deviceId: peerDeviceId, ...(discover && { allowExpired: true }) };
     const proofs = await Promise.all([localInput, peerInput].map(input => rosters.readStoredProof({ ...input, nowMs: at })));
     if (proofs.some(proof => !proof) || !live()) return null;
     const [localScope, peerScope] = [localInput, peerInput].map((input, index) => ({ ...input, proof: proofs[index] }));
@@ -171,8 +171,10 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       localRosterHead: localRoster.rosterHead, peerRosterHead: peerRoster.rosterHead });
     if (expectedAuthority !== undefined && !sameAuthority(expectedAuthority, authority)) return null;
     if (previousAuthority !== undefined) {
-      if (!previousAuthority || previousAuthority.grantId !== authority.grantId || previousAuthority.grantRevision !== authority.grantRevision ||
-          (previousAuthority.localRosterHead === authority.localRosterHead && previousAuthority.peerRosterHead === authority.peerRosterHead)) return null;
+      if (!previousAuthority || previousAuthority.grantId !== authority.grantId || previousAuthority.grantRevision !== authority.grantRevision) return null;
+    }
+    if (previousAuthority && !discover) {
+      if (previousAuthority.localRosterHead === authority.localRosterHead && previousAuthority.peerRosterHead === authority.peerRosterHead) return null;
       const [retainedLocal, retainedPeer] = await Promise.all([
         rosters.readRetainedDevice({ ...localInput, previousHead: previousAuthority.localRosterHead, currentHead: authority.localRosterHead, nowMs: at }),
         rosters.readRetainedDevice({ ...peerInput, previousHead: previousAuthority.peerRosterHead, currentHead: authority.peerRosterHead, nowMs: at }),
@@ -180,7 +182,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       if (retainedLocal?.deviceKey !== localRoster.deviceKey || retainedPeer?.deviceKey !== peerRoster.deviceKey || !live()) return null;
     }
     const expiresAtMs = Math.min(admission.admission.result.expiresAtMs, localRoster.expiresAtMs,
-      peerRoster.expiresAtMs, context.expiresAtMs);
+      discover ? Infinity : peerRoster.expiresAtMs, context.expiresAtMs);
     function current() {
       const time = readTime();
       return time !== null && time < expiresAtMs && live();
@@ -224,6 +226,28 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       ...(previousAuthority && { async verifyPair(tx) {
         return pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId));
       } }),
+      ...(discover && { rosterDiscovery: Object.freeze({
+        knownRevision: proofs[1].record.revision, knownHead: peerRoster.rosterHead,
+        observe(roster, chain, verifyAnchor) {
+          return picked.withCurrent(() => withLocalAuthority(async requireLocal => {
+            const checkedAt = readTime();
+            if (!requireLocal() || !checkedAt || typeof verifyAnchor !== 'function' || roster?.root !== peer.peerRoot) return false;
+            const device = readSignedRosterDevice({ pinnedRoot: peer.peerRoot, proof: roster, deviceId: peerDeviceId, nowMs: checkedAt });
+            if (!device || device.deviceKey !== peerRoster.deviceKey || device.rosterHead === peerRoster.rosterHead) return false;
+            const result = await rosters.observeChain({ localProfileId, pinnedRoot: peer.peerRoot, proof: roster, chain, nowMs: checkedAt,
+              retainedDevice: { deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey },
+              withCommit: persist => storage.transaction(async tx => {
+                if (!requireLocal() || !pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId)) ||
+                    !await verifyAnchor(tx) || !requireLocal()) return false;
+                const beforePersist = readTime();
+                if (beforePersist === null || beforePersist >= device.expiresAtMs) return false;
+                return persist();
+              }),
+            });
+            return result.decision === 'accepted' && requireLocal();
+          }));
+        },
+      }) }),
     };
     // An offline stage receives only the guarded local authority. The
     // authenticated positive Relay observation belongs to its caller.
@@ -303,6 +327,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return authorize(input, input.previousAuthority);
   }
 
+  function authorizeRosterDiscovery(input) {
+    if (!input.previousAuthority) return null;
+    return authorize(input, input.previousAuthority, true);
+  }
+
   function subscribeChanges({ profileId, signal, requireCurrent, wake }) {
     const unsubscribe = checkpoints.subscribeChanges(profileId, () => {
       if (!signal.aborted && requireCurrent()) {
@@ -313,7 +342,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return unsubscribe;
   }
 
-  return Object.freeze({ authorize, authorizeRefresh, resolveTextRoster, withTextRoster, subscribeChanges,
+  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, resolveTextRoster, withTextRoster, subscribeChanges,
     refreshRevision: profileId => refreshRevisions.get(profileId), ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 

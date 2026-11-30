@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+type relayDirectConsentRefreshIssueReply struct {
+	relayDirectConsentIssueReply
+	LocalRosterHead string `json:"localRosterHead"`
+	PeerRosterHead  string `json:"peerRosterHead"`
+}
+
 func (mailbox relayDeviceMailbox) directConsentRefreshHTTP(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error,
 ) error {
@@ -75,7 +81,18 @@ func (mailbox relayDeviceMailbox) directConsentRefreshHTTP(ctx context.Context, 
 			offerDeadline = time.UnixMilli(status.ExpiresAtMS)
 		}
 		deadline = earlierRelayDeadline(deadline, offerDeadline)
-		result = directConsentOfferReply(terms, digest, actor)
+		ours, peer := terms.route.First, terms.route.Second
+		if ours != actor {
+			ours, peer = peer, ours
+		}
+		if ours != actor {
+			return errRelayDirectRouteDenied
+		}
+		result = relayDirectConsentRefreshIssueReply{
+			relayDirectConsentIssueReply: directConsentOfferReply(terms, digest, actor),
+			LocalRosterHead:              ours.RosterHead,
+			PeerRosterHead:               peer.RosterHead,
+		}
 		return issueErr
 	})
 	if err != nil && (!errors.Is(err, errRelayDirectConsentUnchanged) || gate.runtime.authorityUncertain) {
