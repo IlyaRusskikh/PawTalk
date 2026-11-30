@@ -1099,10 +1099,10 @@ class Controller:
 
         self._run_relay_reset(exact_scope)
 
-    def _relay_reset_proposal_locked(self, stopped_supervisor):
-        if sys.platform != 'linux':
-            raise ValueError('Relay generation reset requires the local Linux host Manager')
-        host_state, authority = _read_relay_overview_locked(self.directory)
+    def _relay_reset_proposal_locked(self, stopped_supervisor, *, windows=False):
+        if sys.platform != ('win32' if windows else 'linux'):
+            raise ValueError('Relay generation reset proposal requires the local host Manager')
+        host_state, authority = _read_relay_overview_locked(self.directory, windows=windows)
         operation = self._read_relay_reset_operation()
         if host_state not in ('quarantined', 'checkpoint') or (host_state == 'checkpoint' and operation is None):
             raise ValueError('No eligible Relay generation reset')
@@ -1111,7 +1111,7 @@ class Controller:
             scope = (previous, authority['generation'], previous, None)
         else:
             scope = tuple(operation.get(key) for key in ('previousRelayId', 'previousGeneration', 'relayId', 'generation'))
-        state, _, receipt = self._validate_relay_reset_locked(*scope, operation)
+        state, _, receipt = self._validate_relay_reset_locked(*scope, operation, windows=windows)
         evidence = {
             'installed': state, 'floor': read_relay_recovery_floor(self.directory), 'receipt': receipt,
             'operation': operation, 'supervisor': stopped_supervisor(),
@@ -1201,7 +1201,7 @@ class Controller:
             raise ValueError('Managed Relay restore receipt does not match a completed import')
         return receipt
 
-    def _validate_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation, operation):
+    def _validate_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation, operation, *, windows=False):
         if (previous_generation == generation
                 or any(not _relay_observation_matches(value, r'[a-f0-9]{64}')
                        for value in (previous_relay_id, previous_generation, relay_id))
@@ -1213,7 +1213,7 @@ class Controller:
         floor = read_relay_recovery_floor(self.directory)
         if state is None or floor is None or floor['schema'] != 2:
             raise ValueError('Relay reset requires an installed room and a registered recovery floor')
-        require_relay_recovery_artifact(floor, state, windows=False)
+        require_relay_recovery_artifact(floor, state, windows=windows)
         scope = {'schema': 1, 'project': state['project'], 'image': state['image'], 'volume': state['volume'],
                  'previousRelayId': previous_relay_id, 'previousGeneration': previous_generation,
                  'relayId': relay_id, 'generation': generation}

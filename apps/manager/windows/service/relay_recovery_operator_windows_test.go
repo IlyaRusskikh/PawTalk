@@ -17,7 +17,8 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 	}
 	for _, mode := range []string{"selected", "refused", "foreign-root", "foreign-token", "service-stopped",
 		"capture-published", "capture-retired", "capture-refused", "capture-foreign-token",
-		"publish-retry", "publish-wrong-id", "publish-foreign-token", "publish-busy"} {
+		"publish-retry", "publish-wrong-id", "publish-foreign-token", "publish-busy",
+		"proposal-ready", "proposal-unavailable", "proposal-foreign-token", "proposal-with-operation"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			operation := strings.Repeat("af", 16)
@@ -28,6 +29,10 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			if strings.HasPrefix(mode, "publish-") {
 				action = windowsRelayPublishRoom
 			}
+			if strings.HasPrefix(mode, "proposal-") {
+				action = windowsRelayReadResetProposal
+			}
+			proposal := `{"proposal":"fixture"}`
 			name := windowsRelayRecoveryPipeName(root)
 			descriptor, err := windows.SecurityDescriptorFromString("O:" + user.User.Sid.String() + "D:P(A;;0x00120183;;;" + user.User.Sid.String() + ")")
 			if err != nil {
@@ -89,7 +94,16 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 							return errors.New("not the retired checkpoint")
 						}
 						return nil
-					}, nil)
+					}, nil, func(_ context.Context) []byte {
+						if action != windowsRelayReadResetProposal {
+							t.Error("non-proposal command reached the read-only callback")
+						}
+						entered <- "proposal"
+						if mode == "proposal-unavailable" {
+							return nil
+						}
+						return []byte(proposal)
+					})
 				})
 			}()
 			defer func() { stopServer(); <-done }()
@@ -120,6 +134,9 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			if action == windowsRelayCaptureRoom {
 				request = ""
 			}
+			if action == windowsRelayReadResetProposal && mode != "proposal-with-operation" {
+				request = ""
+			}
 			if mode == "publish-wrong-id" {
 				request = strings.Repeat("bf", 16)
 			}
@@ -130,13 +147,16 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 				})
 				result <- response{confirmed, err}
 			}()
-			expectSelection := mode != "foreign-root" && !strings.HasSuffix(mode, "foreign-token")
+			expectSelection := mode != "foreign-root" && !strings.HasSuffix(mode, "foreign-token") && mode != "proposal-with-operation"
 			if expectSelection {
 				select {
 				case checkpoint := <-entered:
 					expected := operation
 					if action == windowsRelayPublishRoom {
 						expected = request
+					}
+					if action == windowsRelayReadResetProposal {
+						expected = "proposal"
 					}
 					if checkpoint != expected {
 						t.Fatalf("operation mismatch: %s", checkpoint)
@@ -150,7 +170,7 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			reply := <-result
 			published := mode == "publish-retry" || mode == "publish-busy"
-			if (reply.err == nil) != (mode == "selected" || mode == "capture-published" || published) {
+			if (reply.err == nil) != (mode == "selected" || mode == "capture-published" || published || mode == "proposal-ready") {
 				t.Fatalf("%s: %v", mode, reply.err)
 			}
 			if (reply.operation == operation) != (mode == "capture-published" || mode == "capture-retired" || mode == "selected" || published) {
@@ -161,6 +181,9 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			if !expectSelection && len(entered) != 0 {
 				t.Fatal("unqualified request reached selection")
+			}
+			if mode == "proposal-ready" && reply.operation != proposal {
+				t.Fatalf("read-only proposal mismatch: %q", reply.operation)
 			}
 		})
 	}

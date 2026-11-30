@@ -24,6 +24,7 @@ const (
 	windowsRelayCaptureRoom
 	windowsRelayPublishRoom
 	windowsRelayObserveRuntime
+	windowsRelayReadResetProposal
 )
 
 var errWindowsRelayRecoveryOperator = errors.New("Windows Manager could not confirm the Relay recovery operation")
@@ -62,7 +63,7 @@ func (owner *windowsRelayResidentOwner) openRecoveryPipe(ctx context.Context, sy
 					return err
 				}
 				return selectWindowsRelayRecoveredCommunity(ctx, owner.root, operation)
-			}, owner.captureRecoveryPair, owner.publishRecoveryPair, owner.observeRuntime)
+			}, owner.captureRecoveryPair, owner.publishRecoveryPair, owner.observeRuntime, owner.inspectResetProposal)
 		})
 	}()
 	return done
@@ -120,7 +121,7 @@ func windowsRelayRecoveryOperatorToken(token windows.Token) bool {
 
 func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windowsRelayHostPipe, root string, authorize func() bool,
 	selectRoom func(context.Context, string) error, capture func(context.Context) (string, error),
-	publish func(context.Context, string) error, observe func(context.Context) []byte) {
+	publish func(context.Context, string) error, observe, resetProposal func(context.Context) []byte) {
 	readContext, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
 	var request [windowsRelayResidentFrame + 1]byte
 	count, err := transport.overlapped(readContext, func(io *windows.Overlapped, count *uint32) error {
@@ -128,19 +129,23 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 	})
 	cancel()
 	action := windowsRelayRecoveryAction(request[0])
-	if err != nil || count != windowsRelayResidentFrame || action < windowsRelaySelectRoom || action > windowsRelayObserveRuntime ||
+	if err != nil || count != windowsRelayResidentFrame || action < windowsRelaySelectRoom || action > windowsRelayReadResetProposal ||
 		[windowsRelayResidentNonce]byte(request[1:windowsRelayResidentRoot]) == ([windowsRelayResidentNonce]byte{}) ||
 		[32]byte(request[windowsRelayResidentRoot:windowsRelayResidentRunID]) != windowsRelayResidentRootDigest(root) || !authorize() || ctx.Err() != nil {
 		return
 	}
 	end := request[windowsRelayResidentRunID:windowsRelayResidentFrame]
-	if action == windowsRelayObserveRuntime {
-		if observe == nil || [windowsRelayResidentID]byte(end) != ([windowsRelayResidentID]byte{}) {
+	if action == windowsRelayObserveRuntime || action == windowsRelayReadResetProposal {
+		readback, timeout := observe, windowsRelayRuntimeStatusTimeout
+		if action == windowsRelayReadResetProposal {
+			readback, timeout = resetProposal, windowsRelayResetProposalTimeout
+		}
+		if readback == nil || [windowsRelayResidentID]byte(end) != ([windowsRelayResidentID]byte{}) {
 			return
 		}
-		call, cancel := context.WithTimeout(ctx, windowsRelayRuntimeStatusTimeout)
+		call, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		payload := observe(call)
+		payload := readback(call)
 		if len(payload) == 0 || len(payload) > windowsRelayRuntimeStatusLimit || call.Err() != nil {
 			return
 		}
@@ -232,6 +237,8 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 	timeout := 350 * time.Second
 	if action == windowsRelayObserveRuntime {
 		timeout = 3 * time.Second
+	} else if action == windowsRelayReadResetProposal {
+		timeout = windowsRelayResetProposalTimeout + time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -291,7 +298,7 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	digest := windowsRelayResidentRootDigest(root)
 	copy(request[windowsRelayResidentRoot:windowsRelayResidentRunID], digest[:])
 	switch action {
-	case windowsRelayCaptureRoom, windowsRelayObserveRuntime:
+	case windowsRelayCaptureRoom, windowsRelayObserveRuntime, windowsRelayReadResetProposal:
 		if operation != "" {
 			return "", errWindowsRelayRecoveryOperator
 		}
@@ -312,7 +319,7 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	if err != nil || count != windowsRelayResidentFrame {
 		return "", errors.Join(errWindowsRelayRecoveryOperator, err)
 	}
-	if action == windowsRelayObserveRuntime {
+	if action == windowsRelayObserveRuntime || action == windowsRelayReadResetProposal {
 		var observed [windowsRelayResidentFrame + windowsRelayRuntimeStatusLimit + 1]byte
 		count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
 			return windows.ReadFile(pipe, observed[:], count, io)

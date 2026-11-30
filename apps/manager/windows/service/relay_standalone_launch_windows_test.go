@@ -557,7 +557,7 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 				err := publish(ctx, operation)
 				callbackErrors <- err
 				return err
-			}, owner.observeRuntime)
+			}, owner.observeRuntime, nil)
 		})
 	}()
 	defer func() { cancel(); <-finished }()

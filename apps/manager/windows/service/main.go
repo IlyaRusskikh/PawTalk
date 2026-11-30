@@ -713,6 +713,12 @@ func main() {
 		if err == nil {
 			_, err = fmt.Fprintln(os.Stdout, observation)
 		}
+	} else if len(args) == 2 && args[0] == "relay-reset-proposal" {
+		var proposal string
+		proposal, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayReadResetProposal, "")
+		if err == nil {
+			_, err = fmt.Fprintln(os.Stdout, proposal)
+		}
 	} else if len(args) == 2 && args[0] == "start-recovered-community" {
 		err = startWindowsRelayRecoveredCommunity(args[1])
 	} else if len(args) == 3 && args[0] == "select-recovered-community" {

@@ -177,6 +177,14 @@ if __name__ == '__main__':
         raise SystemExit(publish_retired_fixture(*sys.argv[2:]))
     if sys.argv[1] == 'runtime-projection-fixture':
         raise SystemExit(project_runtime_status_fixture(*sys.argv[2:]))
+    if sys.argv[1] == 'reset-proposal-fixture':
+        checkpoint_fixture_setup()
+        try:
+            relay_host_worker._inspect_reset_plan(*sys.argv[2:], sys.stdin.buffer, sys.stdout.buffer)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f'Windows reset proposal refused: {error}', file=sys.stderr, flush=True)
+            raise SystemExit(1) from None
+        raise SystemExit(0)
     if sys.argv[1:] == ['server']:
         raise SystemExit(server())
     if len(sys.argv) == 3 and sys.argv[1] == 'lease':

@@ -21,7 +21,7 @@ from pawtalk_manager.controller import (
 )
 from pawtalk_manager.platforms import secure
 
-from pawtalk_manager.release import _read_relay_file, _read_relay_record, loads, verify_snapshot
+from pawtalk_manager.release import _read_relay_file, _read_relay_record, loads, read_relay_recovery_floor, verify_snapshot
 
 _PLAN_SCHEMA = 'pawtalk-windows-relay-plan-v1'
 _PLAN_LIMIT = 4096
@@ -139,9 +139,9 @@ def _serve(controller, incoming, outgoing, require_live):
             _write_frame(outgoing, response)
 
 
-def _inspect_plan(incoming, outgoing):
+def _read_windows_plan_request(incoming, *, terminal=False):
     raw = _read_frame(incoming)
-    if raw is None or len(raw) > _PLAN_LIMIT or incoming.read(1):
+    if raw is None or len(raw) > _PLAN_LIMIT or (terminal and incoming.read(1)):
         raise ValueError('Invalid Windows Relay plan request frame')
     request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
                          parse_constant=_reject_relay_socket_json_constant)
@@ -154,39 +154,82 @@ def _inspect_plan(incoming, outgoing):
     root = Path(request['root'])
     if not root.is_absolute() or root.resolve() != root:
         raise ValueError('Invalid Windows Relay installation root')
+    return root, request
+
+
+def _windows_installed_plan_locked(controller, request, state, authority):
+    relay_id = authority.get('relayId')
+    identity = state.get('identity')
+    if relay_id is None or not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
+        raise ValueError('Windows Relay requires initialized installed authority')
+    installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
+    if installed is None or loads(installed.decode('utf-8')) != state:
+        raise ValueError('Windows Relay installed state changed')
+    hashes = _qualify_windows_relay_files(controller, state)
+    return {
+        **request, 'root': str(controller.root), 'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
+        'genesis': authority['committed']['operation'] if authority.get('genesisAvailable') is True else '',
+        'version': state['version'], 'volume': state['volume'], 'archiveSHA256': state['windows']['sha256'],
+        'serverSHA256': hashes['pawtalk-server.exe'], 'livekitSHA256': hashes['livekit-server.exe'],
+        'installedSHA256': hashlib.sha256(installed).hexdigest(),
+    }
+
+
+def _write_windows_plan(outgoing, response):
+    body = json.dumps(response, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if len(body) > _PLAN_LIMIT:
+        raise ValueError('Windows Relay plan exceeds the frame limit')
+    _write_frame(outgoing, body)
+
+
+def _inspect_plan(incoming, outgoing):
+    root, request = _read_windows_plan_request(incoming, terminal=True)
     controller = Controller(root)
     with lock(controller.relay_recovery.lock_file, timeout=5):
         if _read_relay_record(controller.journal, 256 * 1024, 'Windows Manager transaction') is not None:
             raise ValueError('Complete the Windows Manager transaction before qualifying Relay')
         state, authority = controller._qualified_relay_authority_locked()
-        relay_id = authority.get('relayId')
-        identity = state.get('identity')
-        if relay_id is None or not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
-            raise ValueError('Windows Relay requires initialized installed authority')
+        _write_windows_plan(outgoing, _windows_installed_plan_locked(controller, request, state, authority))
+
+
+def _inspect_reset_plan(root_arg, fence, incoming, outgoing):
+    from pawtalk_manager.native import _inherited_recovery_fence, _pin_candidate_directory, _windows_file_information
+
+    root, request = _read_windows_plan_request(incoming)
+    if str(root) != root_arg or request['root'] != str(root):
+        raise ValueError('Windows Relay reset plan does not match the installation root')
+    controller = Controller(root)
+    controller.relay_recovery._require_admin()
+    with (_inherited_recovery_fence(controller.directory, fence) as stopped,
+          lock(controller.relay_recovery.lock_file, timeout=0)):
         installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
-        if installed is None or loads(installed.decode('utf-8')) != state:
-            raise ValueError('Windows Relay installed state changed')
-        hashes = _qualify_windows_relay_files(controller, state)
-        response = {
-            'schema': _PLAN_SCHEMA, 'nonce': request['nonce'], 'root': str(root), 'runtimeId': request['runtimeId'],
-            'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
-            'genesis': authority['committed']['operation'] if authority.get('genesisAvailable') is True else '',
-            'version': state['version'], 'volume': state['volume'], 'archiveSHA256': state['windows']['sha256'],
-            'serverSHA256': hashes['pawtalk-server.exe'], 'livekitSHA256': hashes['livekit-server.exe'],
-            'installedSHA256': hashlib.sha256(installed).hexdigest(),
-        }
-        body = json.dumps(response, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        if len(body) > _PLAN_LIMIT:
-            raise ValueError('Windows Relay launch plan exceeds the frame limit')
-        _write_frame(outgoing, body)
+        state = loads(installed.decode('utf-8')) if installed is not None else None
+        floor = read_relay_recovery_floor(controller.directory)
+        if not isinstance(state, dict) or floor is None or floor['schema'] != 2:
+            raise ValueError('Missing Windows Relay installation or recovery authority')
+        authority = floor['authority']
+        room = controller.runtime.data(state)
+        restore = state.get('relayRoomRestoreOperation', '')
+        if (state['volume'] == state['project']) != (restore == ''):
+            raise ValueError('Windows Relay reset requires the original room or an exact selected recovery volume')
+        info = _windows_file_information(_windows_kernel(), stopped)
+        fence_identity = {'volumeSerial': f'{info.serial:08x}', 'fileIndex': f'{info.indexHigh:08x}{info.indexLow:08x}'}
+        with _pin_candidate_directory(room) as identity:
+            plan = _windows_installed_plan_locked(controller, request, state, authority)
+            witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
+            proposal, _ = controller._relay_reset_proposal_locked(lambda: witness, windows=True)
+            _write_windows_plan(outgoing, {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore})
+            if _read_frame(incoming) != b'qualified' or incoming.read(1):
+                raise ValueError('Native Windows Relay reset plan qualification failed')
 
 
 def main(args):
     inspect_plan = args == ['--inspect-plan']
+    inspect_reset = len(args) == 3 and args[0] == '--inspect-reset-plan'
     select_room = len(args) == 4 and args[0] == '--select-recovered-room'
     publish_room = len(args) == 4 and args[0] == '--publish-retired-room'
     capture_room = len(args) == 5 and args[0] == '--capture-retire-room'
-    if sys.platform != 'win32' or (not inspect_plan and not select_room and not publish_room and not capture_room and len(args) != 3):
+    if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or select_room or publish_room or capture_room) and len(args) != 3):
         return 1
     try:
         kernel = _windows_kernel()
@@ -194,6 +237,9 @@ def main(args):
             return 1
         if inspect_plan:
             _inspect_plan(sys.stdin.buffer, sys.stdout.buffer)
+            return 0
+        if inspect_reset:
+            _inspect_reset_plan(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
             return 0
         if select_room:
             _select_recovered_room(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
