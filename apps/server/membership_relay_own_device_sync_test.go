@@ -188,6 +188,51 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 	receiver := open(fixture.replica, permission.ProfileID, relayOwnDeviceReceive, "1")
 	direct := open(fixture.writer, permission.ProfileID, relayDirectSend, "")
 	directReceiver := open(fixture.replica, permission.ProfileID, relayDirectReceive, "")
+	lookup := func(role relayRequestScope, sender, recipient string) map[string]any {
+		return map[string]any{"op": "lookupOwnDeviceSync", "scopes": role, "senderDeviceId": sender, "recipientDeviceId": recipient}
+	}
+	fromWriter := lookup(relayOwnDeviceSend, permission.SenderDevice, permission.RecipientDevice)
+	fromReplica := lookup(relayOwnDeviceReceive, permission.SenderDevice, permission.RecipientDevice)
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, fromWriter), http.StatusForbidden, nil)
+	publish := func(connection *relayAttachmentHTTPTestPeer, key ed25519.PrivateKey, scopes relayRequestScope, value byte, status int) string {
+		t.Helper()
+		signal := base64.RawURLEncoding.EncodeToString(append([]byte{5}, bytes.Repeat([]byte{value}, 32)...))
+		device := publicKeyID(key.Public().(ed25519.PublicKey))
+		frame, err := signatureFrame(relaySignalIdentityDomain, "1", permission.ProfileID, device, permission.RosterHead, signal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readRelayAttachmentHTTPTestResponse(t, connection.post(t, ctx, map[string]any{
+			"op": "publishOwnDeviceSyncIdentity", "scopes": scopes, "rosterHead": permission.RosterHead,
+			"signalPublicKey": signal, "signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, frame)),
+		}), status, nil)
+		return signal
+	}
+	publish(receiver, fixture.replica, relayOwnDeviceSend, 7, http.StatusForbidden)
+	publish(direct, fixture.writer, relayOwnDeviceSend, 6, http.StatusForbidden)
+	writerSignal := publish(sender, fixture.writer, relayOwnDeviceSend, 6, http.StatusOK)
+	replicaSignal := publish(receiver, fixture.replica, relayOwnDeviceReceive, 7, http.StatusOK)
+	publish(receiver, fixture.replica, relayOwnDeviceReceive, 8, http.StatusForbidden)
+	for _, check := range []struct {
+		connection *relayAttachmentHTTPTestPeer
+		request    map[string]any
+		peer, key  string
+	}{
+		{sender, fromWriter, permission.RecipientDevice, replicaSignal},
+		{receiver, fromReplica, permission.SenderDevice, writerSignal},
+	} {
+		var observed relayOwnDeviceSyncAuthorityReply
+		readRelayAttachmentHTTPTestResponse(t, check.connection.post(t, ctx, check.request), http.StatusOK, &observed)
+		if observed.RouteRevision != permission.Revision || observed.ExpiresAtMS != permission.ExpiresMS ||
+			observed.RosterHead != permission.RosterHead || observed.PeerSignalProof.ProfileID != permission.ProfileID ||
+			observed.PeerSignalProof.DeviceID != check.peer || observed.PeerSignalProof.SignalPublicKey != check.key {
+			t.Fatalf("lookup did not return the exact active direction and peer")
+		}
+	}
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, fromWriter), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, direct.post(t, ctx, fromWriter), http.StatusForbidden, nil)
+	other := publicKeyID(fixture.other.Public().(ed25519.PublicKey))
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, lookup(relayOwnDeviceSend, permission.SenderDevice, other)), http.StatusForbidden, nil)
 	const body = "same-profile-only"
 	id := strings.Repeat("c", 64)
 	expires := fixture.base.now.Add(30 * time.Second).UnixMilli()
@@ -256,6 +301,7 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, pending), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, fromReplica), http.StatusForbidden, nil)
 	begin(dial(ctx), permission.SenderDevice, permission.RosterHead, relayOwnDeviceSend, permission.ProfileID)
 }
 
@@ -318,6 +364,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 		"relayId": fixture.base.scope.RelayID, "generationId": fixture.base.scope.GenerationID,
 		"tlsFingerprint": hex.EncodeToString(fingerprint[:]), "profileId": permission.ProfileID, "rosterHead": permission.RosterHead,
 		"routeRevision": permission.Revision, "expiresAtMs": permission.ExpiresMS, "roster": fixture.proof,
+		"grantId": permission.GrantID,
 		"writerSeed": hex.EncodeToString(fixture.writer.Seed()), "replicaSeed": hex.EncodeToString(fixture.replica.Seed()),
 	})
 	if err != nil {

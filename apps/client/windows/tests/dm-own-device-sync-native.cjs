@@ -16,6 +16,8 @@ const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createFriendsOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
+const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/friends-native-own-device-permission.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
@@ -296,13 +298,46 @@ async function exercise() {
       routeRevision: input?.routeRevision ?? 11, expiresAtMs: input?.expiresAtMs ?? clock() + 60_000 };
     const signal = new AbortController().signal;
     let active = true;
+    const openControlTLS = input && fixtureTLS({ origin: input.dialOrigin, certPem: input.certPem }, context.route.origin,
+      context.route.tlsFingerprint, { pinOnly: true });
+    const permissionReaders = new WeakMap();
+    if (input) {
+      for (const party of parties) {
+        const admissions = new FriendsRelayAdmissions({ storage: party.storage, profileId: profile.profileId, clock });
+        const saved = await admissions.save({ expectedRevision: 0, requireCurrent: () => true, signal,
+          result: { origin: input.origin, relayId: input.relayId, generationId: input.generationId,
+            fingerprint: input.tlsFingerprint, grantId: input.grantId, profileId: profile.profileId,
+            deviceId: party.local.deviceId, expiresAtMs: input.expiresAtMs },
+        });
+        assert.equal(saved.status, 'saved');
+      }
+    }
     function resolver(party, device, peer) {
+      const readPermission = input && device.deviceId === party.local.deviceId
+        ? claim => {
+          const { deviceId, role } = claim;
+          if (role !== (party === writer ? 'sender' : 'recipient')) return null;
+          const storage = party.storage;
+          let reader = permissionReaders.get(storage);
+          if (!reader) {
+            reader = createAdmittedOwnDeviceSyncPermissionReader({
+              identity: { get: () => profile }, devices: party.devices, rosters: party.rosters, storage, api,
+              admissions: new FriendsRelayAdmissions({ storage, profileId: profile.profileId, clock }),
+              profileId: profile.profileId, deviceId, role, requireCurrent: () => active && party.storage === storage,
+              senderDeviceId: context.senderDeviceId, recipientDeviceId: context.recipientDeviceId,
+              route: context.route, openTLS: openControlTLS, clock,
+            });
+            permissionReaders.set(storage, reader);
+          }
+          return reader(claim);
+        }
+        : () => ({ context, peerSignalProof: peer.proof,
+          requireCurrent: () => active, withCurrent: work => active ? work() : null });
       return createFriendsOwnDeviceSyncAuthority({ api, clock, rosters: party.rosters,
         identity: { get: () => profile },
         devices: device.deviceId === party.local.deviceId ? party.devices
           : { get: () => ({ profileId: profile.profileId, deviceId: device.deviceId, deviceKey: device.deviceKey }) },
-        readPermission: () => ({ context, peerSignalProof: peer.proof,
-          requireCurrent: () => active, withCurrent: work => active ? work() : null }),
+        readPermission,
       });
     }
     const acquire = (resolver, role) => resolver.acquire({ profileId: profile.profileId, role, signal, requireCurrent: () => true });
@@ -310,6 +345,12 @@ async function exercise() {
     const replicaAuthority = resolver(replica, ownDevice, writer);
     assert.equal(await acquire(mainAuthority, 'recipient'), null, 'source is not its own receiver');
     assert.equal(await acquire(resolver(replica, stranger, writer), 'recipient'), null, 'unconfirmed third device has no grant');
+    if (input) {
+      assert.equal(await acquire(mainAuthority, 'sender'), null, 'opposite device has yet to publish its Signal proof');
+      assert.equal((await acquire(replicaAuthority, 'recipient'))?.deviceId, ownDevice.deviceId);
+      const ready = await acquire(mainAuthority, 'sender');
+      assert.deepEqual(ready?.context, context, 'Relay permission lookup must match the independent operator-approved route');
+    }
     assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage,
       capability: { context, role: 'sender', deviceId: mainDevice.deviceId } }), /Invalid protected own-device sync record/);
     const sync = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
@@ -361,6 +402,141 @@ async function exercise() {
       { status: 'duplicate', acknowledged: true });
     assert.deepEqual(mailbox.counts(), [2, 2], 'the older acknowledged version cannot fetch or advance the ratchet again');
     assert.deepEqual(await receiver.readNickname(), { status: 'ready', revision: 2, nickname: second.nickname });
+    const peerId = id();
+    const oldIncoming = { senderProfileId: peerId, senderDeviceId: id(), recipientProfileId: profile.profileId,
+      recipientDeviceId: writer.local.deviceId, envelopeId: id() };
+    const oldOutgoing = { senderProfileId: profile.profileId, senderDeviceId: writer.local.deviceId, recipientProfileId: peerId,
+      recipientDeviceId: oldIncoming.senderDeviceId, envelopeId: id() };
+    const incomingId = id();
+    const outgoingId = id();
+    const historyAt = clock();
+    await writer.storage.transaction(async tx => {
+      await tx.saveIncoming(oldIncoming, { messageId: incomingId, text: 'Old incoming message', digest: id(), receipt: Buffer.of(1) });
+      await tx.saveOutgoing(oldOutgoing, Buffer.of(2));
+      await tx.saveOutgoingHistory(oldOutgoing, { messageId: outgoingId, text: 'Old outgoing reply', sentAtMs: clock(),
+        expiresAtMs: historyAt + 5000, replyTo: { author: 'recipient', messageId: incomingId } });
+      await tx.markDelivered(oldOutgoing, id());
+    });
+    const historyConsent = randomBytes(16).toString('hex');
+    const cancelledConsent = randomBytes(16).toString('hex');
+    const pagedPeer = id();
+    const pagedConsent = randomBytes(16).toString('hex');
+    function historyAuthority(scope) {
+      const authorized = scope.peerId === peerId && [historyConsent, cancelledConsent].includes(scope.transferId) ||
+        scope.peerId === pagedPeer && scope.transferId === pagedConsent;
+      return authorized && scope.profileId === profile.profileId &&
+        scope.rosterHead === context.rosterHead && scope.routeRevision === context.routeRevision &&
+        scope.senderDeviceId === mainDevice.deviceId && scope.recipientDeviceId === ownDevice.deviceId;
+    }
+    const createHistory = async (party, authority, role, transferId = historyConsent, selectedPeer = peerId) => createDMOwnDeviceSync({ api,
+      storage: party.storage, capability: await acquire(authority, role), clock,
+      history: { peerId: selectedPeer, transferId, requireCurrent: historyAuthority } });
+    const historySender = await createHistory(writer, mainAuthority, 'sender');
+    let historyReceiver = await createHistory(replica, replicaAuthority, 'recipient');
+    const historyPublication = { operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 15_000 };
+    assert.deepEqual(await historySender.stageHistoryText(historyPublication), { status: 'staged', revision: 1 });
+    assert.deepEqual(await historySender.stageHistoryText(historyPublication), { status: 'already-staged', revision: 1 });
+    assert.deepEqual(await historySender.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted', revision: 1 });
+    const historyReference = await mailbox.reference();
+    const wrongScope = await createHistory(replica, replicaAuthority, 'recipient', randomBytes(16).toString('hex'));
+    assert.deepEqual(await wrongScope.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
+    const otherGrant = await createHistory(replica, replicaAuthority, 'recipient', cancelledConsent);
+    assert.deepEqual(await otherGrant.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'retry' });
+    assert.deepEqual(await historyReceiver.receive({ reference: historyReference, transport: await transport('recipient'), signal }),
+      { status: 'applied', acknowledged: true });
+    await replica.storage.close();
+    replica.storage = replica.open('open');
+    historyReceiver = await createHistory(replica, replicaAuthority, 'recipient');
+    assert.deepEqual(await historyReceiver.receive({ reference: historyReference, transport: await transport('recipient'), signal }),
+      { status: 'duplicate', acknowledged: true });
+    await replica.storage.transaction(async tx => {
+      const scope = { profileId: profile.profileId, peerId, nowMs: clock() };
+      const page = await tx.readConversationTimeline(scope);
+      assert.deepEqual(page.items.map(row => row.text), ['Old outgoing reply', 'Old incoming message']);
+      assert(page.items.every(row => row.historyImported === true && row.sequence === null));
+      assert.equal(page.items[0].replyTo.preview, 'Old incoming message');
+      assert.deepEqual(await tx.listIncomingConversations({ profileId: profile.profileId }), { peers: [peerId], nextCursor: null });
+      assert.deepEqual(await tx.readIncomingUnread(scope), { head: 0, readThrough: 0 });
+      assert.equal(await tx.readOutgoingHistory({ ...scope, messageId: outgoingId }), null);
+      assert.equal(await tx.getOutgoing(oldOutgoing), null);
+    });
+    const newerId = id();
+    await replica.storage.transaction(async tx => {
+      const scope = { profileId: profile.profileId, peerId, nowMs: clock() };
+      await tx.saveIncoming({ ...oldIncoming, recipientDeviceId: replica.local.deviceId, envelopeId: id() },
+        { messageId: newerId, text: 'New live message', digest: id(), receipt: Buffer.of(1) });
+      const first = await tx.readConversationTimeline({ ...scope, limit: 1 });
+      assert.equal(first.items[0].messageId, newerId);
+      assert.equal(first.nextCursor.phase, 'chronological');
+      const older = await tx.readConversationTimeline({ ...scope, cursor: first.nextCursor });
+      assert.deepEqual(older.items.map(row => row.text), ['Old outgoing reply', 'Old incoming message']);
+      assert.equal(older.items[0].deliveryStatus, undefined);
+      const liveOnly = await tx.readConversationTimeline({ ...scope, cursor: { phase: 'timeline', before: '0000000000000002' } });
+      assert.deepEqual(liveOnly.items.map(row => row.messageId), [newerId]);
+      assert.equal((await tx.readConversationTimelineHead(scope)).head, 1, 'archive data must leave the old persisted live timeline intact');
+    });
+    const abandoned = await createHistory(writer, mainAuthority, 'sender', cancelledConsent);
+    assert.deepEqual(await abandoned.stageHistoryText(historyPublication), { status: 'staged', revision: 1 });
+    await writer.storage.transaction(tx => tx.removeIncomingHistory({ profileId: profile.profileId, peerId, messageId: incomingId }));
+    const wireBefore = mailbox.counts();
+    const activeTransport = await transport('sender');
+    const unreachableTransport = { ...activeTransport, async submit(packet, guard) {
+      return activeTransport.submit(packet, { ...guard, async withSend(start) {
+        return guard.withSend(() => { throw new Error('deleted history reached the network handoff'); });
+      } });
+    } };
+    assert.deepEqual(await abandoned.sendPending({ transport: unreachableTransport, signal }), { status: 'unavailable' });
+    assert.deepEqual(mailbox.counts(), wireBefore);
+    const pagedRows = Array.from({ length: 7 }, (_, index) => ({ messageId: id(), text: `Page fixture ${index}: ` + 't'.repeat(275) }));
+    await writer.storage.transaction(async tx => {
+      for (const row of pagedRows) await tx.saveIncoming({ ...oldIncoming, senderProfileId: pagedPeer, envelopeId: id() },
+        { ...row, digest: id(), receipt: Buffer.of(1) });
+    });
+    let pagedWriter = await createHistory(writer, mainAuthority, 'sender', pagedConsent, pagedPeer);
+    let pagedReader = await createHistory(replica, replicaAuthority, 'recipient', pagedConsent, pagedPeer);
+    const pagedScope = () => ({ profileId: profile.profileId, peerId: pagedPeer, nowMs: clock() });
+    const pagedExpires = clock() + 15_000;
+    let progress = 0;
+    for (;;) {
+      const stage = await pagedWriter.stageHistoryText({ operationId: randomBytes(16).toString('hex'),
+        expiresAtMs: pagedExpires, expectedRevision: progress });
+      if (stage.status === 'complete') break;
+      assert(progress < 8, 'fixture must finish within eight bounded packets');
+      progress++;
+      assert.deepEqual(stage, { status: 'staged', revision: progress });
+      assert.deepEqual(await pagedWriter.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted', revision: progress });
+      const pendingHistory = await mailbox.reference();
+      const receivedPage = await pagedReader.receive({ reference: pendingHistory, transport: await transport('recipient'), signal });
+      assert.equal(receivedPage.acknowledged, true);
+      if (receivedPage.status === 'applied') {
+        assert(progress > 1, 'large fixture must require multiple pages');
+        continue;
+      }
+      assert.equal(receivedPage.status, 'page-staged');
+      assert.equal(await replica.storage.transaction(tx => tx.readConversationTimeline(pagedScope())), null);
+      if (progress === 1) {
+        await writer.storage.close();
+        await replica.storage.close();
+        writer.storage = writer.open('open');
+        replica.storage = replica.open('open');
+        pagedWriter = await createHistory(writer, mainAuthority, 'sender', pagedConsent, pagedPeer);
+        pagedReader = await createHistory(replica, replicaAuthority, 'recipient', pagedConsent, pagedPeer);
+        const writerProgress = await pagedWriter.readHistoryProgress();
+        assert.deepEqual(writerProgress, { status: 'progress', stagedThrough: 1, relayAcceptedThrough: 1 });
+        assert.deepEqual(await pagedReader.readHistoryProgress(), { status: 'progress', stagedThrough: 1, complete: false });
+        progress = writerProgress.relayAcceptedThrough;
+        assert.deepEqual(await pagedReader.receive({ reference: pendingHistory, transport: await transport('recipient'), signal }),
+          { status: 'duplicate', acknowledged: true });
+      }
+    }
+    assert(progress > 1);
+    const complete = await replica.storage.transaction(tx => tx.readConversationTimeline(pagedScope()));
+    assert.deepEqual(await pagedReader.readHistoryProgress(), { status: 'progress', stagedThrough: progress, complete: true });
+    assert.deepEqual(complete.items.map(item => item.messageId).sort(), pagedRows.map(row => row.messageId).sort());
+    assert(complete.items.every(item => item.historyImported && item.sequence === null));
+    console.log('PASS complete history committed only after bounded authenticated pages and separate database reopens');
+    console.log('PASS protected old history followed the same authenticated Signal lane into normal Paw timeline without delivery state');
+    receiver = await sync(replica, replicaAuthority, 'recipient');
     for (const party of parties) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
     const approvalFrame = friendsRosterWriterFrame(profile.profileKey, proof.approval);
     const authorityId = createHash('sha256').update(approvalFrame).update(Buffer.from(proof.approval.signature, 'base64url')).digest('hex');

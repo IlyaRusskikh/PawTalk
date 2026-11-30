@@ -69,13 +69,18 @@ func requireRelaySignalIdentitySchema(ctx context.Context, tx *sql.Tx) error {
 // Only an authenticated sending device may publish for itself. Superseded
 // roster heads are removed so churn cannot grow proof history per profile.
 func (mailbox relayDeviceMailbox) publishSignalIdentity(ctx context.Context, binding [32]byte, credential, rosterHead, publicKey, signature string) error {
+	return mailbox.publishSignalIdentityForScope(ctx, binding, credential, relayDirectSend, rosterHead, publicKey, signature)
+}
+
+func (mailbox relayDeviceMailbox) publishSignalIdentityForScope(ctx context.Context, binding [32]byte, credential string,
+	required relayRequestScope, rosterHead, publicKey, signature string) error {
 	if mailbox.gate == nil || binding == [32]byte{} {
 		return errRelayDirectRouteDenied
 	}
 	gate := mailbox.gate
 	scope := gate.authority.scope
 	return gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayDirectSend)
+		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, required)
 		if err != nil {
 			return err
 		}

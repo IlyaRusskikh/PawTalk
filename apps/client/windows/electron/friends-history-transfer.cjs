@@ -1,0 +1,149 @@
+'use strict';
+
+const pageSize = 25;
+const maxPages = 64;
+const maxSnapshotBytes = 2 * 1024 * 1024;
+const maxTextBytes = 64 * 1024;
+const phases = ['timeline', 'recent', 'legacy', 'chronological'];
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
+const isTime = value => Number.isSafeInteger(value) && value > 0;
+const unavailable = Object.freeze({ status: 'unavailable' });
+const tooLarge = Object.freeze({ status: 'too-large' });
+const invalid = () => new Error('Invalid protected Friends history transfer source');
+
+class CaptureRetired extends Error {}
+
+function nextHistoryCursor(next, current) {
+  if (next === null) return null;
+  const { phase, before } = next ?? {};
+  const following = phases.indexOf(phase);
+  const preceding = current === null ? -1 : phases.indexOf(current.phase);
+  if (following < 0 || following < preceding || typeof before !== 'string' ||
+      (phase === 'chronological' ? !isFriendsChronologicalCursor(before)
+        : phase === 'legacy' ? before !== '' && !isId(before) : before.length !== 16 || /\D/.test(before)) ||
+      (following === preceding && ((current.before !== '' && before >= current.before) || before === ''))) throw invalid();
+  return { phase, before };
+}
+
+function isFriendsChronologicalCursor(before) {
+  return typeof before === 'string' && before.length === 81 && /^[0-9]{16}[01][a-f0-9]{64}$/.test(before) &&
+    Number(before.slice(0, 16)) <= 8.64e15;
+}
+
+function projectText(row, direction) {
+  const { messageId, text, replyTo } = row;
+  const timeMs = (direction === 'outgoing' ? row.sentAtMs : row.receivedAtMs) ?? null;
+  if (typeof text !== 'string' || text.length === 0 || Buffer.byteLength(text) > maxTextBytes ||
+      (timeMs !== null && !isTime(timeMs))) throw invalid();
+  const result = { direction, messageId, text, timeMs };
+  if (replyTo !== undefined) {
+    if (!isId(replyTo?.messageId) || !['incoming', 'outgoing'].includes(replyTo.direction)) throw invalid();
+    result.replyTo = Object.freeze({ direction: replyTo.direction, messageId: replyTo.messageId });
+  }
+  return Object.freeze(result);
+}
+
+function readFriendsHistoryTransferRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > pageSize) throw invalid();
+  const seen = new Set();
+  return Object.freeze(rows.map(row => {
+    const { direction, messageId, text, timeMs, replyTo } = row ?? {};
+    const fields = replyTo === undefined ? ['direction', 'messageId', 'text', 'timeMs'] : ['direction', 'messageId', 'text', 'timeMs', 'replyTo'];
+    const key = direction + '.' + messageId;
+    if (!row || typeof row !== 'object' || Reflect.ownKeys(row).length !== fields.length || !fields.every(field => Object.hasOwn(row, field)) ||
+        !['incoming', 'outgoing'].includes(direction) || !isId(messageId) || seen.has(key) ||
+        (timeMs === null ? direction === 'outgoing' : !isTime(timeMs) || timeMs > 8.64e15) ||
+        (replyTo !== undefined && (!replyTo || typeof replyTo !== 'object' || Reflect.ownKeys(replyTo).length !== 2 ||
+          !Object.hasOwn(replyTo, 'direction') || !Object.hasOwn(replyTo, 'messageId') ||
+          !isId(replyTo.messageId) || !['incoming', 'outgoing'].includes(replyTo.direction) ||
+          (replyTo.direction === direction && replyTo.messageId === messageId)))) throw invalid();
+    seen.add(key);
+    return projectText({ messageId, text, sentAtMs: timeMs, receivedAtMs: timeMs, replyTo }, direction);
+  }));
+}
+
+async function readTextHistory(tx, scope, nowMs, requireLive) {
+  if (typeof tx.readIncomingHistory !== 'function') return unavailable;
+  const rows = [];
+  const excluded = { attachments: 0, interactive: 0, unconfirmedOutgoing: 0 };
+  const seen = new Set();
+  let encodedBytes = 0;
+  let cursor = null;
+
+  for (let index = 0; index < maxPages; index++) {
+    requireLive();
+    const options = { ...scope, nowMs, cursor, limit: pageSize, includeReceivedAt: true,
+      mayRead() { requireLive(); return true; } };
+    const mayReadTimeline = !cursor || cursor.phase === 'timeline' || cursor.phase === 'chronological';
+    const timeline = mayReadTimeline ? await tx.readConversationTimeline?.({ ...options, localOnly: true }) : null;
+    requireLive();
+    if (!timeline && mayReadTimeline && cursor) throw invalid();
+    const page = timeline ?? await tx.readIncomingHistory(options);
+    requireLive();
+    if (!Array.isArray(page?.items) || page.items.length > pageSize) throw invalid();
+    for (const row of page.items) {
+      const { direction = 'incoming', messageId } = row ?? {};
+      const key = direction + '.' + messageId;
+      if (!['incoming', 'outgoing'].includes(direction) || !isId(messageId) || seen.has(key)) throw invalid();
+      seen.add(key);
+      if (row.attachment !== undefined) {
+        excluded.attachments++;
+        continue;
+      }
+      if (typeof tx.hasConversationInteractiveHistory !== 'function') return unavailable;
+      const interactive = await tx.hasConversationInteractiveHistory({ ...scope, messageId, direction });
+      requireLive();
+      if (typeof interactive !== 'boolean') throw invalid();
+      if (interactive) {
+        excluded.interactive++;
+        continue;
+      }
+      if (direction === 'outgoing' && row.historyImported !== true) {
+        const delivery = await tx.readOutgoingHistoryDelivery?.({ ...scope, messageId, nowMs });
+        requireLive();
+        if (delivery?.messageId !== messageId || !['queued', 'expired', 'relay-accepted', 'device-delivered', 'read'].includes(delivery.deliveryStatus)) {
+          throw invalid();
+        }
+        if (delivery.deliveryStatus !== 'device-delivered' && delivery.deliveryStatus !== 'read') {
+          excluded.unconfirmedOutgoing++;
+          continue;
+        }
+      }
+      const item = projectText(row, direction);
+      encodedBytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (encodedBytes > maxSnapshotBytes) return tooLarge;
+      rows.push(item);
+    }
+    cursor = nextHistoryCursor(page.nextCursor, cursor);
+    if (cursor === null) return Object.freeze({ status: 'captured', rows: Object.freeze(rows), excluded: Object.freeze(excluded) });
+  }
+  return tooLarge;
+}
+
+// Main-process prerequisite only. The authenticated transfer owner must keep
+// its exact profile, pairing/backup approval and foreground current for this
+// detached, in-memory text projection. Publication needs a separate protected
+// encryption/import lane. This is never a database or device-state export.
+async function captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent, clock = Date.now } = {}) {
+  if (!isId(profileId) || !isId(peerId) || peerId === profileId || typeof requireCurrent !== 'function' ||
+      typeof clock !== 'function' || typeof storage?.transaction !== 'function') return unavailable;
+  let last = 0;
+  function requireLive() {
+    const at = clock();
+    if (requireCurrent() !== true || !isTime(at) || at < last) throw new CaptureRetired();
+    last = at;
+    return at;
+  }
+  try {
+    requireLive();
+    const snapshot = await storage.transaction(tx => readTextHistory(tx, { profileId, peerId }, requireLive(), requireLive), requireLive);
+    requireLive();
+    return snapshot;
+  } catch (error) {
+    if (error instanceof CaptureRetired) return unavailable;
+    throw error;
+  }
+}
+
+module.exports = { captureFriendsHistoryTransferText, readFriendsHistoryTransferRows, isFriendsChronologicalCursor,
+  captureFriendsHistoryTransferTextFromTransaction: readTextHistory };

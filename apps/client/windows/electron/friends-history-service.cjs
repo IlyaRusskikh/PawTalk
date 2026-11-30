@@ -31,6 +31,7 @@ const { readFriendsReadReceiptPreference, resolveFriendsReadReceiptPreference, w
   require('./friends-read-receipt-preferences.cjs');
 const { normalizeSearchQuery, normalizeSearchFilters, scanHistory, validReceivedAt } =
   require('./friends-history-search.cjs');
+const { isFriendsChronologicalCursor } = require('./friends-history-transfer.cjs');
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
@@ -399,6 +400,10 @@ function encodeLastConversation(peerId, friendSinceMs) {
   return record;
 }
 
+function usesTimelineCursor(cursor) {
+  return cursor?.phase === 'timeline' || cursor?.phase === 'chronological';
+}
+
 function projectPage(page, includeReceivedAt = false, outgoingMode = false, canRequestRecovery = false) {
   if (!Array.isArray(page?.items) || page.items.length > pageSize) throw new Error('Invalid Friends history page');
   const items = page.items.map(item => {
@@ -451,11 +456,13 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     }
     if (outgoingMode && item.direction === 'outgoing') {
       const { sentAtMs, deliveryStatus } = item;
+      const imported = item.historyImported === true;
       if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
-          (outgoingMode === 'delivery' && !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(deliveryStatus))) {
+          (imported ? deliveryStatus !== undefined : outgoingMode === 'delivery' &&
+            !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(deliveryStatus))) {
         throw new Error('Invalid outgoing Friends history item');
       }
-      return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && { deliveryStatus }) };
+      return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && !imported && { deliveryStatus }) };
     }
     if (bookmarked) projection.bookmarked = true;
     if (includeReceivedAt && receivedAtMs !== undefined) {
@@ -468,6 +475,7 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
   if (cursor === null) return { payload: { items }, cursor };
   if (typeof cursor?.before !== 'string' ||
       !(((cursor.phase === 'recent' || (outgoingMode && cursor.phase === 'timeline')) && /^\d{16}$/.test(cursor.before)) ||
+        (outgoingMode && cursor.phase === 'chronological' && isFriendsChronologicalCursor(cursor.before)) ||
         (cursor.phase === 'legacy' && (cursor.before === '' || profilePattern.test(cursor.before))))) {
     throw new Error('Invalid Friends history cursor');
   }
@@ -518,7 +526,7 @@ function projectDirectoryPreview(item) {
   const text = points.length > maxDirectoryPreviewPoints ? points.slice(0, maxDirectoryPreviewPoints).join('') + '…' : points.join('');
   const atMs = item.direction === 'outgoing' ? item.sentAtMs : item.receivedAtMs;
   const preview = { text, ...(validReceivedAt(atMs) && { atMs }) };
-  if (item.direction === 'outgoing') {
+  if (item.direction === 'outgoing' && item.historyImported !== true) {
     if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired'].includes(item.deliveryStatus)) {
       throw new Error('Invalid outgoing Friends directory preview');
     }
@@ -2550,11 +2558,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
       }
       if (!allowed(epoch)) return { status: 'locked' };
-      const useTimeline = options.cursor === null || options.cursor.phase === 'timeline';
+      const useTimeline = options.cursor === null || usesTimelineCursor(options.cursor);
       const downloadPair = { pairRevision: pair.revision, friendSinceMs };
       const timeline = useTimeline && typeof tx.readConversationTimeline === 'function'
-        ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now(), downloadPair }) : null;
-      if (options.cursor?.phase === 'timeline' && !timeline) throw new Error('Friends conversation timeline is unavailable');
+        ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now(), downloadPair, mayRead: () => allowed(epoch) }) : null;
+      if (usesTimelineCursor(options.cursor) && !timeline) throw new Error('Friends conversation timeline is unavailable');
       const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, nowMs: now(), downloadPair, includeCoverage: true });
       const projected = projectPage(page, false, timeline === null ? false : 'delivery', canRequestAttachmentRecovery());
       const { payload, cursor } = await includeInteractiveHistory(tx, { profileId, peerId, epoch }, projected);
@@ -2609,11 +2617,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   async function readLocalHistory(tx, input, incomingOnly = false) {
     const { profileId, peerId, cursor, includeReceivedAt } = input;
     const mixed = !incomingOnly && peerId !== profileId && typeof tx.readConversationTimeline === 'function';
-    if (mixed && (cursor === null || cursor.phase === 'timeline')) {
+    if (mixed && (cursor === null || usesTimelineCursor(cursor))) {
       const timeline = await tx.readConversationTimeline({ ...input, nowMs: now(), localOnly: true });
       if (timeline) return projectPage(timeline, includeReceivedAt, 'local');
     }
-    if (cursor?.phase === 'timeline') throw new Error('Friends local timeline is unavailable');
+    if (usesTimelineCursor(cursor)) throw new Error('Friends local timeline is unavailable');
     return projectPage(await tx.readIncomingHistory(input), includeReceivedAt, mixed ? 'local' : false);
   }
 
@@ -2877,7 +2885,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           cursor: options.cursor, mayRead: () => allowed(epoch),
           listPeers: (cursor, incomingOnly) => readLocalPeers(tx, profileId, cursor, incomingOnly),
           readHistory: (peerId, cursor, limit, incomingOnly) => readLocalHistory(tx, {
-            profileId, peerId, cursor, limit, includeReceivedAt: true,
+            profileId, peerId, cursor, limit, includeReceivedAt: true, mayRead: () => allowed(epoch),
           }, incomingOnly),
         }));
       } else if (directory) {
@@ -2898,7 +2906,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         page = await store.transaction?.(async tx => {
           if (typeof tx.readConversationTimeline !== 'function') return null;
           const archived = await includeInteractiveHistory(tx, { profileId, peerId: request.peerId, epoch },
-            await readLocalHistory(tx, input));
+            await readLocalHistory(tx, { ...input, mayRead: () => allowed(epoch) }));
           archived.payload.outgoingHistory = true;
           return archived;
         }) ?? projectPage(await store.readIncomingHistory(input));

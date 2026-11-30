@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import transfer from '../electron/friends-history-transfer.cjs';
+import storageAPI from '../electron/dm-transactional-state.cjs';
+
+const { captureFriendsHistoryTransferText } = transfer;
+const { DMTransactionalState } = storageAPI;
+const require = createRequire(import.meta.url);
+const id = value => value.repeat(64);
+const profileId = id('a');
+const peerId = id('b');
+const expiresAtMs = 800;
+const clock = () => 500;
+const requireCurrent = () => true;
+const incoming = envelopeId => ({ senderProfileId: peerId, senderDeviceId: id('d'),
+  recipientProfileId: profileId, recipientDeviceId: id('e'), envelopeId });
+const outgoing = envelopeId => ({ senderProfileId: profileId, senderDeviceId: id('e'),
+  recipientProfileId: peerId, recipientDeviceId: id('d'), envelopeId });
+const scan = (storage, options) => captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent, clock, ...options });
+
+function memoryConnection() {
+  const records = new Map();
+  let pending;
+  const list = (prefix, before, limit) => [...pending].filter(([name]) => name.startsWith(prefix) && (!before || name < prefix + before))
+    .sort(([left], [right]) => (left < right) - (left > right)).slice(0, limit)
+    .map(([name, value]) => [name.slice(prefix.length), Buffer.from(value)]);
+  return () => ({
+    begin() { pending = new Map(records); },
+    commit() { records.clear(); for (const [key, value] of pending) records.set(key, value); pending = undefined; },
+    rollback() { pending = undefined; },
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, value, insertOnly) {
+      if (insertOnly && pending.has(key)) throw new Error('Duplicate history test record');
+      pending.set(key, Buffer.from(value));
+    },
+    remove(key) { pending.delete(key); },
+    close() {},
+    listInbox: list,
+    listInboxPeers: () => ({ peers: [], nextBefore: null }),
+    listConversationTimeline: (owner, peer, before, limit) => list(`timeline.${owner}.${peer}.`, before, limit),
+    countIncomingUnread(owner, peer, after) {
+      const prefix = `history.${owner}.${peer}.`;
+      const visible = [...pending].filter(([key, value]) => key.startsWith(prefix) && Number(key.slice(prefix.length)) > after &&
+        !pending.has(`history-deleted.${owner}.${peer}.${value.toString('hex')}`));
+      return { count: visible.length, firstSequence: visible.length ? Math.min(...visible.map(([key]) => Number(key.slice(prefix.length)))) : null };
+    },
+  });
+}
+
+test('a protected snapshot follows mixed and prior history, omits deleted and non-text rows, and copies no protocol state', async t => {
+  const addon = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+  const memory = memoryConnection();
+  const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-history-transfer-'));
+  const database = path.join(directory, 'messenger.db');
+  const key = randomBytes(32);
+  t.after(async () => {
+    key.fill(0);
+    await rm(directory, { recursive: true, force: true });
+  });
+  const reads = [];
+  const open = (legacy, mode) => {
+    const connection = addon ? require(path.resolve(addon)).open(database, key, mode) : memory();
+    const functions = Object.getOwnPropertyNames(connection).filter(method => !(legacy && method === 'listConversationTimeline'));
+    const view = Object.fromEntries(functions.map(method => [method, connection[method].bind(connection)]));
+    view.get = record => { reads.push(record); return connection.get(record); };
+    return new DMTransactionalState(view, profileId);
+  };
+  const first = open(true, 'initialize');
+  try {
+    await first.transaction(tx => tx.saveIncoming(incoming(id('1')), { messageId: id('1'), text: 'previous indexed text',
+      digest: id('9'), receipt: Buffer.of(1) }));
+  } finally { await first.close(); }
+
+  const storage = open(false, 'open');
+  try {
+    await storage.transaction(async tx => {
+      const received = { digest: id('9'), receipt: Buffer.of(1) };
+      await tx.saveIncoming(incoming(id('2')), { ...received, messageId: id('2'), text: 'deleted text' });
+      await tx.saveIncoming(incoming(id('3')), { ...received, messageId: id('3'), text: 'visible incoming',
+        replyTo: { author: 'sender', messageId: id('2') } });
+      await tx.removeIncomingHistory({ profileId, peerId, messageId: id('2') });
+      const sent = outgoing(id('4'));
+      await tx.saveOutgoing(sent, Buffer.from('ciphertext not needed for history'));
+      await tx.saveOutgoingHistory(sent, { messageId: id('4'), text: 'visible delivered', sentAtMs: 100, expiresAtMs });
+      await tx.markDelivered(sent, id('9'));
+      await tx.saveOutgoing(outgoing(id('5')), Buffer.of(3));
+      await tx.saveOutgoingHistory(outgoing(id('5')), { messageId: id('5'), text: 'unsent text', sentAtMs: 110, expiresAtMs });
+      await tx.saveOutgoing(outgoing(id('6')), Buffer.of(4));
+      await tx.saveOutgoingInteractiveHistory(outgoing(id('6')), { messageId: id('6'), text: 'private poll title', sentAtMs: 120, expiresAtMs });
+      await tx.saveOutgoingFileHistory({ profileId, peerId, messageId: id('7'), sentAtMs: 130,
+        metadata: { name: 'unexported.txt', bytes: 1, mediaType: 'text/plain', kind: 'file' } });
+      await tx.putState('private-ratchet', 'scope', Buffer.from('independent protected state'));
+    });
+
+    reads.length = 0;
+    const snapshot = await scan(storage);
+    assert.equal(snapshot.status, 'captured');
+    assert.deepEqual(snapshot.excluded, { attachments: 1, interactive: 1, unconfirmedOutgoing: 1 });
+    assert.deepEqual(snapshot.rows.map(({ timeMs, ...item }) => item), [
+      { direction: 'outgoing', messageId: id('4'), text: 'visible delivered' },
+      { direction: 'incoming', messageId: id('3'), text: 'visible incoming', replyTo: { direction: 'incoming', messageId: id('2') } },
+      { direction: 'incoming', messageId: id('1'), text: 'previous indexed text' },
+    ]);
+    assert.equal(snapshot.rows[0].timeMs, 100);
+    assert(!reads.some(name => name.startsWith('out.') || name.includes('private-ratchet')));
+    assert.equal(await storage.transaction(async tx => (await tx.getState('private-ratchet', 'scope')).toString()), 'independent protected state');
+    if (addon) {
+      const bytes = await readFile(database);
+      assert.notEqual(bytes.subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
+      assert.equal(bytes.includes(Buffer.from('visible incoming')), false);
+    }
+  } finally { await storage.close(); }
+});
+
+test('an oversized snapshot and a broken continuation never return partial plaintext', async () => {
+  const messageId = value => value.toString(16).padStart(64, '0');
+  const item = count => ({ messageId: messageId(count), text: 'x'.repeat(64 * 1024) });
+  const tx = {
+    hasConversationInteractiveHistory: () => false,
+    readIncomingHistory: ({ cursor }) => cursor ? { items: Array.from({ length: 10 }, (_, i) => item(i + 26)), nextCursor: null }
+      : { items: Array.from({ length: 25 }, (_, i) => item(i + 1)), nextCursor: { phase: 'legacy', before: id('d') } },
+  };
+  const storage = { transaction: callback => callback(tx) };
+  assert.deepEqual(await scan(storage), { status: 'too-large' });
+  tx.readIncomingHistory = () => ({ items: [], nextCursor: { phase: 'legacy', before: id('d') } });
+  await assert.rejects(scan(storage), /Invalid protected Friends history transfer source/);
+});
+
+test('retiring or rolling back authorization withholds plaintext and stops further page reads', async () => {
+  let live = true;
+  let reads = 0;
+  const tx = {
+    async readConversationTimeline() {
+      live = false;
+      return null;
+    },
+    readIncomingHistory() { reads++; assert.fail('revoked scope reached previous history'); },
+  };
+  assert.deepEqual(await scan({ transaction: callback => callback(tx) }, { requireCurrent: () => live }), { status: 'unavailable' });
+  assert.equal(reads, 0);
+
+  live = true;
+  let time = 500;
+  tx.readConversationTimeline = () => ({ items: [], nextCursor: null });
+  const storage = { async transaction(callback, beforeCommit) {
+    const captured = await callback(tx);
+    time -= 1;
+    beforeCommit();
+    return captured;
+  } };
+  assert.deepEqual(await scan(storage, { clock: () => time }), { status: 'unavailable' });
+  assert.deepEqual(await scan({ transaction() { assert.fail('self scope opened history'); } }, { peerId: profileId }), { status: 'unavailable' });
+});
+
+test('the historical destination uses normal timeline and directory reads with independent local tombstones', async t => {
+  const storage = new DMTransactionalState(memoryConnection()(), profileId);
+  t.after(() => storage.close());
+  const scope = { profileId, peerId, nowMs: 500 };
+  const saved = [
+    { direction: 'outgoing', messageId: id('4'), text: 'Old reply', timeMs: 50, replyTo: { direction: 'incoming', messageId: id('3') } },
+    { direction: 'incoming', messageId: id('3'), text: 'Old message', timeMs: null },
+  ];
+  const load = () => storage.transaction(tx => tx.readConversationTimeline(scope));
+  const restore = rows => storage.transaction(tx => tx.importFriendsHistoryText({ profileId, peerId, rows }));
+  assert.equal(await restore(saved), 2);
+  assert.equal(await restore(saved), 0);
+  assert.equal((await load()).items[0].replyTo.preview, 'Old message');
+  assert.deepEqual(await storage.listIncomingConversations({ profileId }), { peers: [peerId], nextCursor: null });
+  assert.deepEqual(await storage.transaction(tx => tx.readIncomingUnread(scope)), { head: 0, readThrough: 0 });
+  assert.equal(await storage.transaction(tx => tx.readOutgoingHistory({ ...scope, messageId: id('4') })), null);
+  assert.equal(await storage.transaction(tx => tx.getOutgoing(outgoing(id('4')))), null);
+  await assert.rejects(restore([{ ...saved[0], text: 'conflict' }, { ...saved[1], messageId: id('5') }]), /Conflicting imported DM history row/);
+  assert.equal((await load()).items.length, 2, 'a conflict rolls back prior rows from the same page');
+
+  assert.equal(await storage.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId: id('3') })), true);
+  assert.equal((await load()).items[0].replyTo.status, 'unavailable');
+  assert.equal(await restore(saved), 0);
+  await storage.transaction(tx => tx.clearConversationHistory({ ...scope, mayContinue: requireCurrent }));
+  assert.equal(await load(), null);
+  assert.deepEqual(await storage.listIncomingConversations({ profileId }), { peers: [], nextCursor: null });
+  assert.equal(await restore(saved), 0);
+});
+
+test('mixed history paginates by original timestamp while existing ordinary timeline cursors stay valid', async t => {
+  const open = memoryConnection();
+  const connection = open();
+  const storage = new DMTransactionalState(connection, profileId);
+  t.after(() => storage.close());
+  const scope = { profileId, peerId, nowMs: 10_000 };
+  const messageId = value => value.toString(16).padStart(64, '0');
+  const stageLive = async (tx, index, sentAtMs) => {
+    const address = outgoing(messageId(index));
+    await tx.saveOutgoing(address, Buffer.of(2));
+    await tx.saveOutgoingHistory(address, { messageId: messageId(index), text: 'live ' + index, sentAtMs, expiresAtMs });
+  };
+  const timeline = (cursor, limit = 3) => storage.transaction(tx => tx.readConversationTimeline({ ...scope, cursor, limit }));
+  const ordinary = Array.from({ length: 85 }, (_, index) => ({ id: ++index, time: 100 + (index * 37) % 300 }));
+  await storage.transaction(async tx => {
+    for (const row of ordinary) await stageLive(tx, row.id, row.time);
+  });
+  const original = await timeline(null);
+  assert.deepEqual(original.items.map(item => item.messageId), [85, 84, 83].map(messageId));
+  assert.equal(original.nextCursor.phase, 'timeline');
+
+  const archived = [
+    { direction: 'incoming', messageId: messageId(301), text: 'archived newest', timeMs: 410 },
+    { direction: 'outgoing', messageId: messageId(302), text: 'archived middle', timeMs: 352 },
+    { direction: 'incoming', messageId: messageId(303), text: 'archived unknown date', timeMs: null },
+  ];
+  await storage.transaction(tx => tx.importFriendsHistoryText({ ...scope, rows: archived }));
+  const unchanged = await timeline(original.nextCursor);
+  assert.deepEqual(unchanged.items.map(item => item.messageId), [82, 81, 80].map(messageId));
+  connection.begin();
+  try {
+    assert(connection.listConversationTimeline(profileId, peerId, '', 40).every(([, row]) => row[0] === 1));
+    assert.equal(connection.get(`timeline-head.${profileId}.${peerId}`).readBigUInt64BE(), 85n);
+  } finally { connection.commit(); }
+
+  let page = await timeline(null, 11);
+  const before = page.nextCursor;
+  assert.equal(page.items[0].messageId, messageId(301));
+  assert.equal(before.phase, 'chronological');
+  await storage.transaction(tx => stageLive(tx, 180, 420));
+  const all = [...page.items];
+  while (page.nextCursor !== null) {
+    page = await timeline(page.nextCursor, 11);
+    all.push(...page.items);
+  }
+  const expected = [...ordinary.map(row => ({ id: row.id, time: row.time, direction: 1 })),
+    { id: 301, time: 410, direction: 0 }, { id: 302, time: 352, direction: 1 }, { id: 303, time: 0, direction: 0 }]
+    .sort((left, right) => right.time - left.time || right.direction - left.direction || right.id - left.id);
+  assert.deepEqual(all.map(item => item.messageId), expected.map(item => messageId(item.id)));
+  assert.equal(all.find(item => item.messageId === messageId(302)).deliveryStatus, undefined);
+  assert.equal((await timeline(null)).items[0].messageId, messageId(180));
+  await assert.rejects(storage.transaction(tx => tx.readConversationTimeline({ ...scope, cursor: before, mayRead: () => false })),
+    /chronological history scope retired/);
+});
+
+test('ordinary messages and existing deletion evidence take precedence over a transferred row', async t => {
+  const storage = new DMTransactionalState(memoryConnection()(), profileId);
+  t.after(() => storage.close());
+  const scope = { profileId, peerId, nowMs: 500 };
+  const live = (envelopeId, messageId, text) => storage.transaction(tx =>
+    tx.saveIncoming(incoming(envelopeId), { messageId, text, receipt: Buffer.of(2), digest: id('9') }));
+  await live(id('1'), id('3'), 'deleted local message');
+  await storage.transaction(tx => tx.removeIncomingHistory({ ...scope, messageId: id('3') }));
+  const restore = () => storage.transaction(tx => tx.importFriendsHistoryText({ profileId, peerId, rows: [
+    { direction: 'incoming', messageId: id('3'), text: 'deleted local message', timeMs: null },
+    { direction: 'incoming', messageId: id('4'), text: 'imported observation', timeMs: null },
+  ] }));
+  assert.equal(await restore(), 1);
+  await live(id('2'), id('4'), 'live authenticated message');
+  assert.equal(await restore(), 0);
+  const visible = await storage.transaction(tx => tx.readConversationTimeline(scope));
+  assert.deepEqual(visible.items.map(item => item.text), ['live authenticated message']);
+  assert.equal(visible.items[0].historyImported, undefined);
+});

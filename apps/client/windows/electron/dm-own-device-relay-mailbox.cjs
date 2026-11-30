@@ -13,15 +13,10 @@ const addressFields = ['senderProfileId', 'senderDeviceId', 'recipientProfileId'
 const packetFields = ['address', 'expiresAtMs', 'routeRevision'];
 const maxPacketBytes = 2048;
 
-async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAutomaticRelayTLS, signal, clock = Date.now }) {
-  const authority = readOwnDeviceSyncAuthority(capability);
-  if (!authority || typeof devices?.signRelayOwnDeviceChallenge !== 'function' || typeof openTLS !== 'function' ||
+async function openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock }) {
+  if (typeof devices?.signRelayOwnDeviceChallenge !== 'function' || typeof openTLS !== 'function' ||
       typeof clock !== 'function' || !(signal instanceof AbortSignal) || !authority.current()) throw mailboxError('DENIED');
-  const { context, role, deviceId } = capability;
-  const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs, route } = context;
-  const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
-  const scopes = role === 'sender' ? 16 : 32;
-  const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
+  const { profileId, deviceId, rosterHead, scopes } = selected;
   const target = mailboxTarget(origin, selected);
   const socket = await openPinnedMailboxSocket(origin, target, selected, signal, openTLS);
   const agent = new MailboxAgent(socket);
@@ -119,6 +114,47 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     close();
     throw error;
   }
+  return { run, handshakeSend, requireCurrent, close };
+}
+
+async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId,
+  rosterHead, localSignalProof, authority, devices, signal, openTLS = openAutomaticRelayTLS, clock = Date.now }) {
+  if (!['sender', 'recipient'].includes(role) || ![senderDeviceId, recipientDeviceId].every(value => hex(value)) ||
+      senderDeviceId === recipientDeviceId || deviceId !== (role === 'sender' ? senderDeviceId : recipientDeviceId) ||
+      typeof authority?.current !== 'function' || typeof authority?.withCurrent !== 'function' ||
+      localSignalProof?.profileId !== profileId || localSignalProof.deviceId !== deviceId ||
+      localSignalProof.rosterHead !== rosterHead) throw mailboxError('INVALID');
+  const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
+  const scopes = role === 'sender' ? 16 : 32;
+  const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
+  const { run, handshakeSend, close } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock });
+  try {
+    await run({ op: 'publishOwnDeviceSyncIdentity', scopes, rosterHead,
+      signalPublicKey: localSignalProof.signalPublicKey, signature: localSignalProof.signature }, reply => {
+      if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+      return true;
+    }, handshakeSend);
+    return await run({ op: 'lookupOwnDeviceSync', scopes, senderDeviceId, recipientDeviceId }, reply => {
+      if (!isShape(reply, ['rosterHead', 'routeRevision', 'expiresAtMs', 'peerSignalProof']) ||
+          reply.rosterHead !== rosterHead || !timestamp(reply.routeRevision) || !timestamp(reply.expiresAtMs)) throw mailboxError('PROTOCOL');
+      return Object.freeze(reply);
+    }, handshakeSend);
+  } finally {
+    close();
+  }
+}
+
+async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAutomaticRelayTLS, signal, clock = Date.now }) {
+  const authority = readOwnDeviceSyncAuthority(capability);
+  if (!authority) throw mailboxError('DENIED');
+  const { context, role, deviceId } = capability;
+  const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs, route } = context;
+  const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
+  const scopes = role === 'sender' ? 16 : 32;
+  const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
+  const { run, handshakeSend, requireCurrent, close } = await openOwnDeviceRelaySession({
+    selected, origin, authority, devices, openTLS, signal, clock,
+  });
 
   function exactPacket(input, field) {
     const packet = input?.address;
@@ -179,4 +215,4 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
   });
 }
 
-module.exports = { openOwnDeviceRelayMailbox };
+module.exports = { openOwnDeviceRelayMailbox, queryOwnDeviceRelayPermission };

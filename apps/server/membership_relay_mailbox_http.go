@@ -159,6 +159,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitOwnDeviceSync":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "routeRevision"}
+	case "lookupOwnDeviceSync":
+		expected = []string{"scopes", "senderDeviceId", "recipientDeviceId"}
+	case "publishOwnDeviceSyncIdentity":
+		expected = []string{"scopes", "rosterHead", "signalPublicKey", "signature"}
 	case "submitWithAttachments":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
 	case "reserveAttachment", "reserveAttachmentV2":
@@ -542,6 +546,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return err
 	}
 	switch request.op {
+	case "lookupOwnDeviceSync", "publishOwnDeviceSyncIdentity":
+		return mailbox.handleOwnDeviceSyncAuthorityHTTP(ctx, controller, request, binding, credential, reply)
 	case "submitOwnDeviceSync", "pendingOwnDeviceSync", "fetchOwnDeviceSync", "acknowledgeOwnDeviceSync":
 		return handler.handleOwnDeviceSyncHTTP(ctx, controller, request, binding, credential, reply)
 	}

@@ -12,12 +12,14 @@ const { readFriendsReadReceiptAuthorization } = require('./friends-read-receipt-
 const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm-reply-reference.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
+const { readFriendsHistoryTransferRows, isFriendsChronologicalCursor } = require('./friends-history-transfer.cjs');
 
 const previewHistoryLimit = 8;
 
 const activeStore = new AsyncLocalStorage();
 const ownedConnections = new WeakSet();
 const maxTextBytes = 64 * 1024;
+const maxImportedHistoryBytes = maxTextBytes + 512;
 const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const historyPageLimit = 40;
@@ -232,6 +234,8 @@ function openTransaction(connection, profileId) {
       interactiveChanges: 'interactive-history-change.' + pair + '.',
       readReceiptRevision: 'read-receipt-history-revision.' + pair,
       readReceiptChanges: 'read-receipt-history-change.' + pair + '.',
+      imported: 'imported-history.' + pair + '.', importedDeleted: 'imported-history-deleted.' + pair + '.',
+      importedPeer: 'imported-history-peer.' + owner + '.' + peerId, peerId,
       index: 'timeline.' + pair + '.', outgoing: 'outgoing-history.' + pair + '.' };
   }
 
@@ -281,6 +285,120 @@ function openTransaction(connection, profileId) {
       : { ...reference, status: 'available', preview: Array.from(body.text.slice(0, 480)).slice(0, 240).join(''),
         ...(body.attachment && { attachment: true }) };
     return { ...item, replyTo };
+  }
+
+  function importedHistoryKeys(timeline, direction, messageId) {
+    const outgoing = direction === 'outgoing';
+    const importedId = direction + '.' + messageId;
+    return {
+      local: (outgoing ? timeline.outgoing : timeline.incoming.legacy) + messageId,
+      localDeleted: (outgoing ? timeline.outgoingDeleted : timeline.incoming.deleted) + messageId,
+      imported: timeline.imported + importedId,
+      importedDeleted: timeline.importedDeleted + importedId,
+    };
+  }
+
+  async function readVisibleImportedHistory(timeline, direction, messageId) {
+    const keys = importedHistoryKeys(timeline, direction, messageId);
+    const data = await read(keys.imported, maxImportedHistoryBytes);
+    const deleted = await read(keys.importedDeleted, 1, 1);
+    if (deleted !== null) {
+      if (data !== null || !deleted.equals(bookmarkMarker)) throw new Error('Invalid imported DM history tombstone');
+      return null;
+    }
+    if (data === null) return undefined;
+    if (await connection.get(keys.local) !== null || await read(keys.localDeleted, 32, 32) !== null) return null;
+    const [record] = readFriendsHistoryTransferRows([JSON.parse(data.toString('utf8'))]);
+    if (record.direction !== direction || record.messageId !== messageId || !Buffer.from(JSON.stringify(record)).equals(data)) {
+      throw new Error('Invalid imported DM history row');
+    }
+    return record;
+  }
+
+  async function projectImportedHistory(timeline, owner, peerId, direction, messageId) {
+    const record = await readVisibleImportedHistory(timeline, direction, messageId);
+    if (record === undefined) throw new Error('Missing imported DM timeline reference');
+    if (record === null) return null;
+    const item = { messageId, text: record.text, sequence: null, historyImported: true };
+    if (direction === 'outgoing') {
+      item.direction = direction;
+      item.sentAtMs = record.timeMs;
+    } else if (record.timeMs !== null) item.receivedAtMs = record.timeMs;
+    if (record.replyTo) {
+      const { direction: parentDirection, messageId: parentId } = record.replyTo;
+      const parent = await replyTargetBody(timeline, owner, peerId, record.replyTo) ??
+        await readVisibleImportedHistory(timeline, parentDirection, parentId);
+      item.replyTo = parent ? { ...record.replyTo, status: 'available', preview: Array.from(parent.text.slice(0, 480)).slice(0, 240).join(''),
+        ...(parent.attachment && { attachment: true }) } : { ...record.replyTo, status: 'unavailable' };
+    }
+    return item;
+  }
+
+  async function deleteImportedBody(timeline, direction, messageId) {
+    const keys = importedHistoryKeys(timeline, direction, messageId);
+    if (await read(keys.imported, maxImportedHistoryBytes) === null) return false;
+    await connection.put(keys.importedDeleted, Buffer.from(bookmarkMarker), true);
+    await connection.remove(keys.imported);
+    return true;
+  }
+
+  function importedReference(direction, messageId) {
+    return (direction === 'outgoing' ? '1' : '0') + messageId;
+  }
+
+  function importedDirection(reference) { return reference[0] === '1' ? 'outgoing' : 'incoming'; }
+
+  async function importedHistoryIndex(timeline) {
+    const raw = await read(timeline.importedPeer, maxStateBytes);
+    if (raw === null) return [];
+    const references = JSON.parse(raw.toString('utf8'));
+    if (!Array.isArray(references) || !references.length || references.some((ref, index) =>
+      typeof ref !== 'string' || ref.length !== 65 || !/^[01][a-f0-9]{64}$/.test(ref) ||
+      (index > 0 && ref <= references[index - 1])) || !Buffer.from(JSON.stringify(references)).equals(raw)) {
+      throw new Error('Invalid imported DM history index');
+    }
+    return references;
+  }
+
+  async function removeImportedHistory(timeline, direction, messageId) {
+    if (!await deleteImportedBody(timeline, direction, messageId)) return false;
+    const previous = await importedHistoryIndex(timeline);
+    const reference = importedReference(direction, messageId);
+    const retained = previous.filter(item => item !== reference);
+    if (retained.length === previous.length) throw new Error('Missing imported DM history index reference');
+    await writeImportedHistoryIndex(timeline, previous, retained);
+    return true;
+  }
+
+  async function writeImportedHistoryIndex(timeline, previous, references) {
+    if (!references.length) await connection.remove(timeline.importedPeer);
+    else await connection.put(timeline.importedPeer, blob(Buffer.from(JSON.stringify(references)), maxStateBytes), false);
+    if ((!previous.length) !== (!references.length)) {
+      const { recordKey, peers } = await importedHistoryPeers();
+      const found = peers.indexOf(timeline.peerId);
+      if (!references.length) {
+        if (found === -1) throw new Error('Missing imported DM history peer');
+        peers.splice(found, 1);
+      } else {
+        if (found !== -1) throw new Error('Duplicate imported DM history peer');
+        peers.push(timeline.peerId);
+        peers.sort().reverse();
+      }
+      if (!peers.length) await connection.remove(recordKey);
+      else await connection.put(recordKey, blob(Buffer.from(JSON.stringify(peers)), maxStateBytes), false);
+    }
+  }
+
+  async function importedHistoryPeers() {
+    const recordKey = 'imported-history-peers.' + profileId;
+    const raw = await read(recordKey, maxStateBytes);
+    if (raw === null) return { recordKey, peers: [] };
+    const peers = JSON.parse(raw.toString('utf8'));
+    if (!Array.isArray(peers) || !peers.length || peers.some((peer, index) => identifier(peer) === profileId ||
+        (index > 0 && peer >= peers[index - 1])) || !Buffer.from(JSON.stringify(peers)).equals(raw)) {
+      throw new Error('Invalid imported DM history directory');
+    }
+    return { recordKey, peers };
   }
 
   async function appendTimeline(timeline, direction, messageId, inboxHead) {
@@ -357,6 +475,87 @@ function openTransaction(connection, profileId) {
       throw new Error('Invalid DM timeline boundary');
     }
     return { head, inboxHead, cleared, base };
+  }
+
+  function readOrdinaryTimeline(timeline, owner, peerId, options) {
+    const { cursor, limit, nowMs, includeReceivedAt, localOnly, downloadPair } = options;
+    const before = cursor?.before ?? '';
+    return run(async () => {
+      const { head, inboxHead, cleared, base } = await readTimelineBounds(timeline);
+      if (base === null) {
+        if (before === '') return null;
+        throw new Error('Invalid DM timeline head');
+      }
+      const highest = before === '' ? head : sequenceNumber(before) - 1;
+      if (highest < cleared || highest > head) throw new Error('Invalid DM timeline range');
+      const count = Math.min(limit + 1, highest - cleared);
+      const rows = count > 0 ? await listTimelineRows(owner, peerId, before, highest, count) : [];
+      const { items, coverage } = await projectTimelineRows(rows.slice(0, limit), timeline, owner, peerId,
+        { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair });
+      const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
+        : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
+        : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
+      return { items, coverage, nextCursor };
+    });
+  }
+
+  function chronologicalKey(item) {
+    const outgoing = item.direction === 'outgoing';
+    const time = (outgoing ? item.sentAtMs : item.receivedAtMs) ?? 0;
+    if (time !== 0 && !validHistoryTime(time)) throw new Error('Invalid DM chronological timestamp');
+    return sequenceSuffix(time) + importedReference(outgoing ? 'outgoing' : 'incoming', item.messageId);
+  }
+
+  // Only conversations with an archive use this overlay. Each pass scans the
+  // existing indexes in short batches and holds at most two display pages of
+  // projections, even when the ordinary conversation later grows.
+  async function readChronologicalTimeline(timeline, owner, peerId, imported, options) {
+    const { cursor, limit, includeReceivedAt, mayRead } = options;
+    const before = cursor?.before;
+    let candidates = [];
+    function collect(items) {
+      for (const item of items) {
+        const key = chronologicalKey(item);
+        if (before === undefined || key < before) candidates.push({ key, item });
+      }
+      candidates.sort((left, right) => left.key < right.key ? 1 : left.key > right.key ? -1 : 0);
+      candidates.length = Math.min(limit + 1, candidates.length);
+    }
+    async function checkpoint() {
+      await yieldToEventLoop();
+      if (mayRead && mayRead() !== true) throw new Error('DM chronological history scope retired');
+    }
+    let ordinaryCursor = null;
+    do {
+      if (mayRead && mayRead() !== true) throw new Error('DM chronological history scope retired');
+      const readOptions = { ...options, profileId: owner, peerId, cursor: ordinaryCursor, limit: historyPageLimit, includeReceivedAt: true };
+      const timelinePage = ordinaryCursor === null || ordinaryCursor.phase === 'timeline'
+        ? await readOrdinaryTimeline(timeline, owner, peerId, readOptions) : null;
+      const page = timelinePage ?? await operations.readIncomingHistory(readOptions);
+      collect(page.items);
+      ordinaryCursor = page.nextCursor;
+      await checkpoint();
+    } while (ordinaryCursor !== null);
+
+    for (let offset = 0; offset < imported.length; offset += historyPageLimit) {
+      const items = await run(async () => {
+        const rows = [];
+        for (const ref of imported.slice(offset, offset + historyPageLimit)) {
+          const row = await projectImportedHistory(timeline, owner, peerId, importedDirection(ref), ref.slice(1));
+          if (row !== null) rows.push(row);
+        }
+        return rows;
+      });
+      collect(items);
+      await checkpoint();
+    }
+    const items = candidates.slice(0, limit).map(({ item }) => {
+      if (!includeReceivedAt) delete item.receivedAtMs;
+      return item;
+    });
+    const coverage = items.filter(item => item.sequence !== null).map(item => item.sequence).sort((a, b) => b - a);
+    const nextCursor = candidates.length > limit ? { phase: 'chronological', before: candidates[limit - 1].key } : null;
+    return { items, coverage, nextCursor };
   }
 
   async function projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair }) {
@@ -1286,34 +1485,51 @@ function openTransaction(connection, profileId) {
       });
     },
     readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false,
-      localOnly = false, downloadPair }) {
+      localOnly = false, downloadPair, mayRead }) {
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
           !Number.isSafeInteger(nowMs) || nowMs <= 0 || typeof includeReceivedAt !== 'boolean' ||
           (downloadPair !== undefined && !validDownloadPair(downloadPair))) {
         throw new Error('Invalid DM timeline options');
       }
       const timeline = timelineKeys(owner, peerId);
-      const before = cursor?.before ?? '';
-      if (cursor !== null) {
-        if (cursor.phase !== 'timeline' || !/^\d{16}$/.test(before)) throw new Error('Invalid DM timeline cursor');
-        sequenceNumber(before);
+      const options = { cursor, limit, nowMs, includeReceivedAt, localOnly, downloadPair, mayRead };
+      if (cursor?.phase === 'timeline') {
+        if (!/^\d{16}$/.test(cursor.before)) throw new Error('Invalid DM timeline cursor');
+        sequenceNumber(cursor.before);
+        return readOrdinaryTimeline(timeline, owner, peerId, options);
       }
+      if (cursor !== null && (cursor.phase !== 'chronological' || !isFriendsChronologicalCursor(cursor.before))) {
+        throw new Error('Invalid DM timeline cursor');
+      }
+      return run(() => importedHistoryIndex(timeline)).then(imported => imported.length || cursor !== null
+        ? readChronologicalTimeline(timeline, owner, peerId, imported, options) : readOrdinaryTimeline(timeline, owner, peerId, options));
+    },
+    importFriendsHistoryText({ profileId: owner, peerId, rows }) {
+      const timeline = timelineKeys(owner, peerId);
+      const records = readFriendsHistoryTransferRows(rows);
       return run(async () => {
-        const { head, inboxHead, cleared, base } = await readTimelineBounds(timeline);
-        if (base === null) {
-          if (before === '') return null;
-          throw new Error('Invalid DM timeline head');
+        const previousIndex = await importedHistoryIndex(timeline);
+        const inserted = [];
+        for (const record of records) {
+          const { direction, messageId } = record;
+          const keys = importedHistoryKeys(timeline, direction, messageId);
+          if (await connection.get(keys.local) !== null || await read(keys.localDeleted, 32, 32) !== null ||
+              await read(keys.importedDeleted, 1, 1) !== null) continue;
+          const previous = await readVisibleImportedHistory(timeline, direction, messageId);
+          if (previous) {
+            if (previous.text !== record.text || JSON.stringify(previous.replyTo) !== JSON.stringify(record.replyTo)) {
+              throw new Error('Conflicting imported DM history row');
+            }
+            continue;
+          }
+          await connection.put(keys.imported, blob(Buffer.from(JSON.stringify(record)), maxImportedHistoryBytes), true);
+          inserted.push(importedReference(direction, messageId));
         }
-        const highest = before === '' ? head : sequenceNumber(before) - 1;
-        if (highest < cleared || highest > head) throw new Error('Invalid DM timeline range');
-        const count = Math.min(limit + 1, highest - cleared);
-        const rows = count > 0 ? await listTimelineRows(owner, peerId, before, highest, count) : [];
-        const { items, coverage } = await projectTimelineRows(rows.slice(0, limit), timeline, owner, peerId,
-          { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair });
-        const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
-          : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
-          : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
-        return { items, coverage, nextCursor };
+        if (inserted.length) {
+          await writeImportedHistoryIndex(timeline, previousIndex, [...previousIndex, ...inserted].sort());
+          await advanceActivity(timeline.incoming);
+        }
+        return inserted.length;
       });
     },
     async readConversationPreview({ profileId: owner, peerId, nowMs, mayRead }) {
@@ -1323,11 +1539,11 @@ function openTransaction(connection, profileId) {
       // preview if the last live message is deeper or stored without an index.
       for (let checked = 0; checked < previewHistoryLimit && mayRead(); checked++) {
         const input = { profileId: owner, peerId, cursor, limit: 1, includeReceivedAt: true };
-        const page = hasTimeline && (cursor === null || cursor.phase === 'timeline')
-          ? await operations.readConversationTimeline({ ...input, nowMs }) : null;
+        const page = hasTimeline && (cursor === null || cursor.phase === 'timeline' || cursor.phase === 'chronological')
+          ? await operations.readConversationTimeline({ ...input, nowMs, mayRead }) : null;
         const history = page ?? await operations.readIncomingHistory(input);
         const item = history.items[0];
-        if (item) return item.direction === 'outgoing' || item.sequence !== null ? item : null;
+        if (item) return item.direction === 'outgoing' || item.sequence !== null || item.historyImported ? item : null;
         cursor = history.nextCursor;
         if (cursor === null || cursor.phase === 'legacy') break;
       }
@@ -1416,6 +1632,11 @@ function openTransaction(connection, profileId) {
       const timeline = timelineKeys(owner, peerId);
       return run(() => readSequence(timeline.interactiveRevision));
     },
+    hasConversationInteractiveHistory({ profileId: owner, peerId, messageId, direction }) {
+      timelineKeys(owner, peerId);
+      const marker = interactiveHistoryKey(owner, peerId, direction, messageId);
+      return run(() => hasInteractiveHistory(marker));
+    },
     readConversationInteractiveItem({ profileId: owner, peerId, messageId, direction, nowMs }) {
       const timeline = timelineKeys(owner, peerId);
       const marker = interactiveHistoryKey(owner, peerId, direction, messageId);
@@ -1485,13 +1706,27 @@ function openTransaction(connection, profileId) {
     removeOutgoingHistory({ profileId: owner, peerId, messageId }) {
       const timeline = timelineKeys(owner, peerId);
       identifier(messageId);
-      return run(() => removeOutgoingHistoryBody(timeline, owner, peerId, messageId));
+      return run(async () => {
+        const removed = await removeOutgoingHistoryBody(timeline, owner, peerId, messageId);
+        return await removeImportedHistory(timeline, 'outgoing', messageId) || removed;
+      });
     },
     clearConversationHistory({ profileId: owner, peerId, mayContinue }) {
       const timeline = timelineKeys(owner, peerId);
       const ensurePermission = checkHistoryClear(mayContinue);
       return run(async () => {
         await clearIncomingHistoryRows(timeline.incoming, ensurePermission);
+        const imported = await importedHistoryIndex(timeline);
+        for (const [index, ref] of imported.entries()) {
+          if (index % historyClearBatchSize === 0) {
+            await yieldToEventLoop();
+            ensurePermission();
+          }
+          if (!await deleteImportedBody(timeline, importedDirection(ref), ref.slice(1))) {
+            throw new Error('Missing imported DM history reference');
+          }
+        }
+        if (imported.length) await writeImportedHistoryIndex(timeline, imported, []);
         const head = await readSequence(timeline.head);
         const cleared = await readSequence(timeline.cleared);
         if (cleared > head) throw new Error('Invalid DM timeline clear boundary');
@@ -1794,7 +2029,7 @@ function openTransaction(connection, profileId) {
         const content = await read(logical, maxTextBytes);
         const { removed, indexed } = await removeHistoryBody(history, messageId, content);
         if (indexed) await connection.put(history.indexedDeletion, Buffer.from([1]), false);
-        return removed;
+        return await removeImportedHistory(timelineKeys(owner, peerId), 'incoming', messageId) || removed;
       });
     },
     clearIncomingHistory({ profileId: owner, peerId, mayContinue }) {
@@ -1921,7 +2156,17 @@ function openTransaction(connection, profileId) {
         if (nextCursor !== null && ((before && nextCursor >= before) || (previous && nextCursor > previous))) {
           throw new Error('Invalid DM conversation cursor');
         }
-        return { peers, nextCursor };
+        if (!hasTimeline) return { peers, nextCursor };
+        const imported = (await importedHistoryPeers()).peers;
+        const start = before === '' ? 0 : imported.findIndex(peer => peer < before);
+        if (start < 0 || start >= imported.length) return { peers, nextCursor };
+        const historical = imported.slice(start, start + limit);
+        const importedCursor = start + limit < imported.length ? historical.at(-1) : '';
+        const boundary = importedCursor > (nextCursor ?? '') ? importedCursor : nextCursor;
+        const combined = [...new Set([...peers, ...historical])].sort().reverse()
+          .filter(peer => !boundary || peer >= boundary);
+        const items = combined.slice(0, limit);
+        return { peers: items, nextCursor: combined.length > limit ? items.at(-1) : boundary };
       });
     },
     getOutgoing(address) {
@@ -2017,6 +2262,7 @@ function openTransaction(connection, profileId) {
   if (!hasInboxHistory) delete operations.readConversationPreview;
   if (!hasTimeline) {
     delete operations.readConversationTimeline;
+    delete operations.importFriendsHistoryText;
     delete operations.readConversationTimelineHead;
     delete operations.readConversationTimelineUpdates;
     delete operations.markInteractiveHistoryChanged;
@@ -2024,6 +2270,7 @@ function openTransaction(connection, profileId) {
     delete operations.readConversationReadReceiptHead;
     delete operations.readConversationReadReceiptUpdates;
     delete operations.readConversationInteractiveHead;
+    delete operations.hasConversationInteractiveHistory;
     delete operations.readConversationInteractiveItem;
     delete operations.readConversationInteractiveUpdates;
     delete operations.scanArchivedOutgoing;

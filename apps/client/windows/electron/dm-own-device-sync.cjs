@@ -4,12 +4,16 @@ const { createHash, randomBytes } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
+const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
 
 const sent = 'own-device-profile-outbox';
 const received = 'own-device-profile-inbox';
 const maxPacketBytes = 2048;
 const maxStoredBytes = 16 * 1024;
 const maxSeen = 32;
+const maxHistoryPages = maxSeen;
+const maxHistoryPlaintextBytes = 1536;
+const historyPages = 'own-device-history-pages';
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isOperation = value => typeof value === 'string' && value.length === 32 && !/[^a-f0-9]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -18,6 +22,7 @@ const unavailable = Object.freeze({ status: 'unavailable' });
 const retry = Object.freeze({ status: 'retry' });
 
 class ScopeLost extends Error {}
+class HistoryTooLarge extends Error {}
 const invalid = () => new Error('Invalid protected own-device sync record');
 
 function exact(value, fields) {
@@ -72,9 +77,13 @@ function readSent(row) {
   return row;
 }
 
-function readReceived(row) {
-  if (!exact(row, ['version', 'revision', 'binding', 'nickname', 'seen']) || row.version !== 1 || !positive(row.revision) ||
-      !isId(row.binding) || normalizeNickname(row.nickname) !== row.nickname ||
+function readReceived(row, history) {
+  const field = history ? 'historyDigest' : 'nickname';
+  if (!exact(row, ['version', 'revision', 'binding', field, 'seen', ...(history ? ['pageCount', 'historyExpiresAtMs'] : [])]) ||
+      row.version !== (history ? 2 : 1) || !positive(row.revision) ||
+      !isId(row.binding) || (history ? !isId(row.historyDigest) : normalizeNickname(row.nickname) !== row.nickname) ||
+      (history && (!positive(row.pageCount) || row.pageCount > maxHistoryPages || row.revision > row.pageCount ||
+        !positive(row.historyExpiresAtMs))) ||
       !Array.isArray(row.seen) || row.seen.length < 1 || row.seen.length > maxSeen) throw invalid();
   const ids = new Set();
   for (const seen of row.seen) {
@@ -118,20 +127,31 @@ async function writeState(tx, namespace, key, value) {
 // transport belongs to the trusted owner and has already authenticated this
 // role, exact device, pinned route and scope revision. It must only start a
 // network request inside the provided synchronous handoff callback.
-function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
+function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history }) {
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function') throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
+  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent']) ||
+      !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
+      typeof history.requireCurrent !== 'function')) throw invalid();
+  const historyScope = history && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
+    rosterHead: context.rosterHead, route: context.route, routeRevision: context.routeRevision, expiresAtMs: context.expiresAtMs,
+    role, peerId: history.peerId, transferId: history.transferId });
+  const verifyHistory = history?.requireCurrent;
   const local = { profileId, deviceId };
-  const key = [profileId, senderDeviceId, recipientDeviceId].join('.');
+  const key = [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : [])].join('.');
+  const outbox = historyScope ? 'own-device-history-outbox' : sent;
+  const inbox = historyScope ? 'own-device-history-inbox' : received;
+  const receivedRow = row => readReceived(row, historyScope);
   const binding = contextDigest(context);
   let last = 0;
 
   function current(deadline = context.expiresAtMs) {
     const time = clock();
-    if (!positive(time) || time < last || time >= deadline || authority.current() !== true) throw new ScopeLost();
+    if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
+        (historyScope && verifyHistory(historyScope) !== true)) throw new ScopeLost();
     last = time;
     return time;
   }
@@ -179,27 +199,109 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
     };
   });
 
-  async function stageNickname({ operationId, expectedRevision, nickname, expiresAtMs } = {}) {
+  function historyPacket(envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, rows) {
+    if (!positive(revision) || !positive(pageCount) || revision > pageCount || pageCount > maxHistoryPages || !isId(snapshotDigest)) throw invalid();
+    return { version: 2, kind: 'own-history-text', binding, envelopeId, expiresAtMs, revision, pageCount, snapshotDigest,
+      transferId: historyScope.transferId, peerId: historyScope.peerId, rows: readFriendsHistoryTransferRows(rows) };
+  }
+
+  function readHistoryBody(bytes, envelopeId, expiresAtMs) {
+    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxHistoryPlaintextBytes) throw invalid();
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    const expected = historyPacket(envelopeId, expiresAtMs, parsed?.revision, parsed?.pageCount, parsed?.snapshotDigest, parsed?.rows);
+    const canonical = Buffer.from(JSON.stringify(expected));
+    try {
+      if (!canonical.equals(bytes)) throw invalid();
+      return expected;
+    } finally {
+      canonical.fill(0);
+    }
+  }
+
+  async function captureHistory(tx, deadline) {
+    const live = () => current(deadline);
+    const snapshot = await captureFriendsHistoryTransferTextFromTransaction(tx,
+      { profileId, peerId: historyScope.peerId }, live(), live);
+    if (snapshot.status === 'too-large') throw new HistoryTooLarge();
+    if (snapshot.status !== 'captured' || !snapshot.rows.length) return null;
+    const snapshotDigest = digest(JSON.stringify(snapshot.rows));
+    const pages = [];
+    let rows = [];
+    const fits = candidate => candidate.length <= 25 && Buffer.byteLength(JSON.stringify(historyPacket('0'.repeat(64), deadline,
+      maxHistoryPages, maxHistoryPages, snapshotDigest, candidate))) <= maxHistoryPlaintextBytes;
+    for (const row of snapshot.rows) {
+      if (fits([...rows, row])) rows.push(row);
+      else {
+        if (!rows.length || !fits([row]) || pages.length + 1 === maxHistoryPages) throw new HistoryTooLarge();
+        pages.push(rows);
+        rows = [row];
+      }
+    }
+    pages.push(rows);
+    return { pages, snapshotDigest };
+  }
+
+  async function saveHistoryPage(tx, previous, body) {
+    if (body.revision !== (previous?.revision ?? 0) + 1 ||
+        (previous && (previous.binding !== binding || previous.pageCount !== body.pageCount || previous.historyDigest !== body.snapshotDigest ||
+          previous.historyExpiresAtMs !== body.expiresAtMs))) {
+      throw invalid();
+    }
+    const pageKey = revision => key + '.' + revision;
+    if (body.revision < body.pageCount) {
+      if (await readState(tx, historyPages, pageKey(body.revision), readFriendsHistoryTransferRows) !== null) throw invalid();
+      await writeState(tx, historyPages, pageKey(body.revision), body.rows);
+      return 'page-staged';
+    }
+    const pages = [];
+    for (let revision = 1; revision < body.revision; revision++) {
+      const rows = await readState(tx, historyPages, pageKey(revision), readFriendsHistoryTransferRows);
+      if (!rows) throw invalid();
+      pages.push(rows);
+    }
+    pages.push(body.rows);
+    const all = pages.flat();
+    if (new Set(all.map(item => item.direction + '.' + item.messageId)).size !== all.length ||
+        digest(JSON.stringify(all)) !== body.snapshotDigest) throw invalid();
+    for (const [index, rows] of pages.entries()) {
+      await tx.importFriendsHistoryText({ profileId, peerId: historyScope.peerId, rows });
+      if (index + 1 < body.revision) await tx.removeState(historyPages, pageKey(index + 1));
+    }
+    return 'applied';
+  }
+
+  async function stage(operationId, expectedRevision, expiresAtMs, prepare) {
     if (role !== 'sender' || !isOperation(operationId) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
         !positive(expectedRevision + 1) || !positive(expiresAtMs) || expiresAtMs > context.expiresAtMs) return unavailable;
-    const snap = normalizeNickname(nickname);
-    const bodyDigest = digest(snap);
     try {
       return await writer(delivery, expiresAtMs, async tx => {
-        const previous = await readState(tx, sent, key, readSent);
+        const previous = await readState(tx, outbox, key, readSent);
+        const snap = await prepare(tx);
+        if (snap === null) return unavailable;
+        const bodyDigest = historyScope ? snap.snapshotDigest : digest(snap);
         if (previous?.operationId === operationId) {
           return previous.revision === expectedRevision + 1 && previous.binding === binding && previous.expiresAtMs === expiresAtMs &&
             previous.bodyDigest === bodyDigest ? { status: 'already-staged', revision: previous.revision } : unavailable;
         }
         if ((previous?.revision ?? 0) !== expectedRevision ||
             (previous?.binding === binding && !previous.accepted && previous.expiresAtMs > current(expiresAtMs))) return unavailable;
+        if (historyScope && previous && (previous.binding !== binding || !previous.accepted || previous.expiresAtMs !== expiresAtMs ||
+            previous.bodyDigest !== bodyDigest)) return unavailable;
+        if (historyScope && expectedRevision === snap.pages.length) return { status: 'complete', revision: expectedRevision };
         const envelopeId = randomBytes(32).toString('hex');
         const revision = expectedRevision + 1;
-        const plaintext = Buffer.from(JSON.stringify(packetBody(binding, envelopeId, expiresAtMs, revision, snap)));
+        const plaintext = Buffer.from(JSON.stringify(historyScope ? historyPacket(envelopeId, expiresAtMs, revision, snap.pages.length,
+          bodyDigest, snap.pages[revision - 1])
+          : packetBody(binding, envelopeId, expiresAtMs, revision, snap)));
         try {
+          if (historyScope && plaintext.length > maxHistoryPlaintextBytes) throw new HistoryTooLarge();
           const packet = await tx.encryptMessage(address(envelopeId), plaintext);
-          if (!Buffer.isBuffer(packet) || !packet.length || packet.length > maxPacketBytes) throw invalid();
-          await writeState(tx, sent, key, { version: 1, binding, operationId, envelopeId, expiresAtMs, revision, bodyDigest,
+          if (!Buffer.isBuffer(packet) || !packet.length) throw invalid();
+          if (packet.length > maxPacketBytes) {
+            if (historyScope) throw new HistoryTooLarge();
+            throw invalid();
+          }
+          await writeState(tx, outbox, key, { version: 1, binding, operationId, envelopeId, expiresAtMs, revision, bodyDigest,
             ciphertext: packet.toString('base64'), accepted: false });
           return { status: 'staged', revision };
         } finally {
@@ -208,8 +310,17 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
       }) ?? unavailable;
     } catch (error) {
       if (error instanceof ScopeLost) return unavailable;
+      if (error instanceof HistoryTooLarge) return { status: 'too-large' };
       throw error;
     }
+  }
+
+  async function stageNickname({ operationId, expectedRevision, nickname, expiresAtMs } = {}) {
+    return stage(operationId, expectedRevision, expiresAtMs, () => normalizeNickname(nickname));
+  }
+
+  async function stageHistoryText({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
+    return stage(operationId, expectedRevision, expiresAtMs, tx => captureHistory(tx, expiresAtMs));
   }
 
   function transportCurrent(transport, method) {
@@ -249,20 +360,25 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
   async function sendPending({ transport, signal } = {}) {
     if (role !== 'sender' || !transportCurrent(transport, 'submit')) return unavailable;
     try {
-      const row = await writer(storage, context.expiresAtMs, tx => readState(tx, sent, key, readSent));
+      const row = await writer(storage, context.expiresAtMs, tx => readState(tx, outbox, key, readSent));
       if (!row || row.binding !== binding || row.accepted || row.expiresAtMs <= current()) return unavailable;
       const reference = referenceFor(row);
       const ciphertext = packetBytes(row.ciphertext);
       async function exactQueued(tx) {
-        const live = await readState(tx, sent, key, readSent);
+        const live = await readState(tx, outbox, key, readSent);
         return live && !live.accepted && Object.keys(row).every(field => live[field] === row[field]);
       }
-      const accepted = await transfer(transport, 'submit', { ...reference, ciphertext }, signal, row.expiresAtMs, exactQueued);
+      const accepted = await transfer(transport, 'submit', { ...reference, ciphertext }, signal, row.expiresAtMs, async tx => {
+        if (!await exactQueued(tx)) return false;
+        if (!historyScope) return true;
+        const snapshot = await captureHistory(tx, row.expiresAtMs);
+        return snapshot !== null && snapshot.snapshotDigest === row.bodyDigest && snapshot.pages.length >= row.revision;
+      });
       if (accepted?.status !== 'accepted') return retry;
       return await writer(storage, row.expiresAtMs, async tx => {
         if (!await exactQueued(tx) || !transportCurrent(transport, 'submit')) return unavailable;
         signal?.throwIfAborted();
-        await writeState(tx, sent, key, { ...row, accepted: true });
+        await writeState(tx, outbox, key, { ...row, accepted: true });
         return { status: 'relay-accepted', revision: row.revision };
       }) ?? unavailable;
     } catch (error) {
@@ -281,7 +397,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
       return found;
     }
     try {
-      const before = await writer(storage, expiresAtMs, tx => readState(tx, received, key, readReceived));
+      const before = await writer(storage, expiresAtMs, tx => readState(tx, inbox, key, receivedRow));
       let saved = marker(before);
       let status = 'duplicate';
       if (!saved) {
@@ -291,7 +407,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
         const packetDigest = digest(packet.ciphertext);
         const result = await writer(delivery, expiresAtMs, async tx => {
           signal?.throwIfAborted();
-          const previous = await readState(tx, received, key, readReceived);
+          const previous = await readState(tx, inbox, key, receivedRow);
           const existing = marker(previous);
           if (existing) {
             if (existing.digest !== packetDigest) throw invalid();
@@ -304,15 +420,19 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
           if (recent.length === maxSeen) return null;
           const plaintext = await tx.decryptMessage(reference.address, packet.ciphertext);
           try {
-            const body = readBody(plaintext, binding, { envelopeId, expiresAtMs });
-            if (previous?.revision === body.revision && (previous.nickname !== body.nickname || previous.binding !== binding)) throw invalid();
+            const body = historyScope ? readHistoryBody(plaintext, envelopeId, expiresAtMs) : readBody(plaintext, binding, { envelopeId, expiresAtMs });
+            const valueField = historyScope ? 'historyDigest' : 'nickname';
+            const bodyValue = historyScope ? body.snapshotDigest : body.nickname;
+            if (previous?.revision === body.revision && (previous[valueField] !== bodyValue || previous.binding !== binding)) throw invalid();
             const item = { binding, envelopeId, expiresAtMs, digest: packetDigest };
             const changed = !previous || body.revision > previous.revision;
-            const head = changed ? { version: 1, revision: body.revision, binding, nickname: body.nickname }
-              : { version: 1, revision: previous.revision, binding: previous.binding, nickname: previous.nickname };
-            await writeState(tx, received, key, { ...head, seen: [...recent, item] });
+            const historyStatus = historyScope ? await saveHistoryPage(tx, previous, body) : undefined;
+            const head = changed ? { version: historyScope ? 2 : 1, revision: body.revision, binding, [valueField]: bodyValue,
+              ...(historyScope && { pageCount: body.pageCount, historyExpiresAtMs: body.expiresAtMs }) }
+              : { version: 1, revision: previous.revision, binding: previous.binding, [valueField]: previous[valueField] };
+            await writeState(tx, inbox, key, { ...head, seen: [...recent, item] });
             signal?.throwIfAborted();
-            return { saved: item, status: changed ? 'applied' : body.revision < previous.revision ? 'stale' : 'duplicate' };
+            return { saved: item, status: historyStatus ?? (changed ? 'applied' : body.revision < previous.revision ? 'stale' : 'duplicate') };
           } finally {
             if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
           }
@@ -321,7 +441,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
         ({ saved, status } = result);
       }
       const result = await transfer(transport, 'acknowledge', { ...reference, digest: saved.digest }, signal, expiresAtMs, async tx => {
-        const existing = marker(await readState(tx, received, key, readReceived));
+        const existing = marker(await readState(tx, inbox, key, receivedRow));
         return existing?.digest === saved.digest;
       });
       current(expiresAtMs);
@@ -335,7 +455,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
     if (role !== 'recipient') return unavailable;
     try {
       return await writer(storage, context.expiresAtMs, async tx => {
-        const saved = await readState(tx, received, key, readReceived);
+        const saved = await readState(tx, inbox, key, receivedRow);
         return saved?.binding === binding ? { status: 'ready', revision: saved.revision, nickname: saved.nickname } : unavailable;
       }) ?? unavailable;
     } catch (error) {
@@ -344,7 +464,27 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now }) {
     }
   }
 
-  return Object.freeze({ stageNickname, sendPending, receive, readNickname });
+  async function readHistoryProgress() {
+    try {
+      return await writer(storage, context.expiresAtMs, async tx => {
+        if (role === 'sender') {
+          const row = await readState(tx, outbox, key, readSent);
+          if (row && (row.binding !== binding || row.expiresAtMs <= current())) return unavailable;
+          const stagedThrough = row?.revision ?? 0;
+          return { status: 'progress', stagedThrough, relayAcceptedThrough: stagedThrough - (row && !row.accepted ? 1 : 0) };
+        }
+        const row = await readState(tx, inbox, key, receivedRow);
+        if (row && (row.binding !== binding || row.historyExpiresAtMs <= current())) return unavailable;
+        return { status: 'progress', stagedThrough: row?.revision ?? 0, complete: !!row && row.revision === row.pageCount };
+      }) ?? unavailable;
+    } catch (error) {
+      if (error instanceof ScopeLost) return unavailable;
+      throw error;
+    }
+  }
+
+  return historyScope ? Object.freeze({ stageHistoryText, sendPending, receive, readHistoryProgress })
+    : Object.freeze({ stageNickname, sendPending, receive, readNickname });
 }
 
 module.exports = { createDMOwnDeviceSync };

@@ -566,6 +566,32 @@ test('opaque cursors are peer and profile scoped and results expose only public 
   assert.equal(store.readIncomingHistory.mock.callCount(), 3);
 });
 
+test('chronological archive pagination keeps sort keys private and does not expose a historical send status', async t => {
+  const { service, store } = fixture(t);
+  t.after(() => service.close());
+  const before = '00000000000005001' + messageId;
+  const timeline = t.mock.fn(async ({ cursor, mayRead }) => {
+    assert.equal(mayRead(), true);
+    if (cursor !== null) {
+      assert.deepEqual(cursor, { phase: 'chronological', before });
+      return { items: [{ ...item, messageId: id('f'), sequence: null }], nextCursor: null };
+    }
+    return { items: [{ ...item, direction: 'outgoing', historyImported: true, sequence: null, sentAtMs: 500 }],
+      nextCursor: { phase: 'chronological', before } };
+  });
+  store.transaction = async callback => callback({ readConversationTimeline: timeline,
+    readIncomingHistory() { assert.fail('an archive cursor reached the older inbox reader'); } });
+  const first = await service.read({ peerId, cursor: null });
+  assert.equal(first.status, 'ready');
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(first.items, [{ ...item, sequence: null, direction: 'outgoing', sentAtMs: 500 }]);
+  assert.deepEqual(await service.read({ peerId: otherPeerId, cursor: first.nextCursor }), { status: 'invalid-request' });
+  const second = await service.read({ peerId, cursor: first.nextCursor });
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual(second.items, [{ ...item, messageId: id('f'), sequence: null }]);
+  assert.equal(timeline.mock.callCount(), 2);
+});
+
 test('invalid read parameters do not open a database and close permanently revokes reads', async t => {
   const { service, store, openStore } = fixture(t);
   for (const input of [
