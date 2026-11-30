@@ -432,6 +432,8 @@ A qualified Compose launch can opt into a dedicated writable staging mount for i
 
 A qualified standalone owner can opt into the sibling-device bootstrap capabilities together. The owner validates the collection limits, signed Signal identity and prekey capabilities, and the durable receipt schema before it exposes the signed TLS capabilities. Ordinary standalone configurations leave the capability set disabled.
 
+An opted-in Manager supervisor opens the private checkpoint socket for one job while the authority responder remains available. It passes the exact installed-state digest into the qualified Compose launch for the authenticated exchange. Server attempts each current socket once and rechecks its identity before sending a challenge. Manager cancels and joins the worker before releasing the process and socket references. The ordinary launcher leaves the operation disabled.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

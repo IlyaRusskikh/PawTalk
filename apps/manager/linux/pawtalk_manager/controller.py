@@ -17,11 +17,14 @@ import tarfile
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
-from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, _read_relay_record, read_relay_installation,
+from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, _read_relay_file, _read_relay_record, loads,
+                      read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor,
                       require_compatible_relay_server, require_relay_recovery_artifact, semver,
                       supports_protected_server)
@@ -1264,11 +1267,22 @@ class Controller:
                 raise ValueError('No registered Relay identity')
             yield authority['relayId']
 
-    def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None):
-        """Run one supervised Relay launch. A successor requires a fresh invocation."""
+    def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None,
+                              checkpoint_stage=None, checkpoint_job=None):
+        """Run one supervised Relay launch and an optional trusted checkpoint job.
+
+        The paired stage factory receives the fresh runtime binding and owns
+        the directory lifetime. The private job receives its checkpoint socket,
+        pinned Server, binding, secret, installed-state digest and cancellation
+        Event. It must bound its I/O and cooperate with cancellation before the
+        runtime is released.
+        """
         self.relay_recovery._require_admin()
         if sys.platform != 'linux' or not _relay_observation_matches(relay_id, r'[a-f0-9]{64}'):
             raise ValueError('Invalid managed Linux Relay identity')
+        if ((checkpoint_stage is not None or checkpoint_job is not None)
+                and not (callable(checkpoint_stage) and callable(checkpoint_job))):
+            raise ValueError('Relay checkpoint staging and job must be enabled together')
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
             with lock(self.relay_recovery.lock_file, timeout=5):
                 state, authority = self._qualified_relay_authority_locked(relay_id=relay_id)
@@ -1277,14 +1291,58 @@ class Controller:
                 config = self.config()
                 committed = authority['committed']
                 bootstrap = {'genesis_operation': committed['operation']} if authority.get('genesisAvailable') is True else {}
+                stage_options = {}
+                if checkpoint_stage is not None:
+                    directory = checkpoint_stage(dict(binding))
+                    if directory is None:
+                        raise ValueError('Relay checkpoint stage factory did not supply a directory')
+                    installed = _read_relay_file(self.state_file, 4 * 1024 * 1024, 'installed Server state')
+                    if installed is None or loads(installed.decode('utf-8')) != state:
+                        raise ValueError('Relay checkpoint installed Server state changed')
+                    state_binding = hashlib.sha256(installed).hexdigest()
+                    stage_options.update(checkpoint_directory=directory, checkpoint_state_binding=state_binding)
                 run_directory, listener, secret = resources.enter_context(
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
-                self.runtime.start_relay(state, config, run_directory, binding, **bootstrap)
-            with self.runtime.relay_process(state, config, run_directory) as process:
-                if on_ready is not None:
-                    process.require_live()
-                    on_ready()
-                self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
+                self.runtime.start_relay(state, config, run_directory, binding, **bootstrap, **stage_options)
+            attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
+            with self.runtime.relay_process(state, config, run_directory, **attachment_options) as process:
+                def serve_authority():
+                    if on_ready is not None:
+                        process.require_live()
+                        on_ready()
+                    self.relay_recovery.serve_runtime_process(listener, binding, secret, process)
+
+                if checkpoint_job is None:
+                    serve_authority()
+                    return
+
+                # Compose initially qualifies authority.sock and runtime.key
+                # only. Publish this endpoint once the exact process is pinned.
+                from .relay_checkpoint_wire import relay_compose_checkpoint_listener
+
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix='pawtalk-relay-checkpoint') as worker:
+                    cancellation = Event()
+                    listener_ready = Event()
+
+                    def run_checkpoint():
+                        try:
+                            process.require_live()
+                            if cancellation.is_set():
+                                return
+                            with relay_compose_checkpoint_listener(run_directory) as checkpoint_listener:
+                                listener_ready.set()
+                                if not cancellation.is_set():
+                                    checkpoint_job(checkpoint_listener, process, dict(binding), secret, state_binding, cancellation)
+                        finally:
+                            listener_ready.set()
+
+                    job = worker.submit(run_checkpoint)
+                    try:
+                        listener_ready.wait()
+                        serve_authority()
+                    finally:
+                        cancellation.set()
+                    job.result()
 
     def transaction(self,state,config,kind,*,resume=None):
         if kind in ('backup', 'configure', 'protected-migration', 'restore', 'server-update'):

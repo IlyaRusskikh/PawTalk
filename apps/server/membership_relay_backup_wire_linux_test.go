@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -46,6 +48,83 @@ func TestRelayCheckpointWireComposeOpensQualifiedLiveMount(t *testing.T) {
 	}
 	if err := root.Remove("mount-fixture"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRelayCheckpointWireComposeAttemptsEachFreshOfferOnce(t *testing.T) {
+	first := relayComposeCheckpointOffer{device: 1, inode: 2, changed: syscall.Timespec{Sec: 3}}
+	replacement := relayComposeCheckpointOffer{device: 1, inode: 2, changed: syscall.Timespec{Sec: 4}}
+	offers := []relayComposeCheckpointOffer{{}, first, first, {}, first, replacement, first, replacement}
+	ticks := make(chan time.Time, len(offers))
+	for range offers {
+		ticks <- time.Now()
+	}
+	close(ticks)
+	var attempted []relayComposeCheckpointOffer
+	watchRelayComposeCheckpointOffers(t.Context(), ticks, func() (relayComposeCheckpointOffer, bool) {
+		offer := offers[0]
+		offers = offers[1:]
+		return offer, offer != (relayComposeCheckpointOffer{})
+	}, func(offer relayComposeCheckpointOffer) { attempted = append(attempted, offer) })
+	if !slices.Equal(attempted, []relayComposeCheckpointOffer{first, replacement}) {
+		t.Fatalf("checkpoint offer attempted more than once: %v", attempted)
+	}
+}
+
+func TestRelayCheckpointWireComposeKeepsUnqualifiedLaunchDisabled(t *testing.T) {
+	t.Setenv(relayComposeCheckpointBinding, strings.Repeat("a", 64))
+	stop, err := startStandaloneRelayCheckpoint(t.Context(), relayDeviceMailbox{}, nil)
+	if err != nil || stop == nil {
+		t.Fatalf("stock launch tried to activate checkpoint work: %v", err)
+	}
+	stop()
+	policy := relayCheckpointWirePolicy{stateBinding: strings.Repeat("b", 64), retainUntilRelease: true}
+	if stop, err := startStandaloneRelayCheckpoint(t.Context(), relayDeviceMailbox{}, &policy); stop != nil || !errors.Is(err, errRelayCheckpointWireDenied) {
+		t.Fatalf("mismatched installed state opened checkpoint work: %v", err)
+	}
+}
+
+func TestRelayCheckpointWireComposeRejectsChangedOfferBeforeSending(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires a fixture socket with host-root ownership")
+	}
+	path := filepath.Join(t.TempDir(), "checkpoint.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := os.Chown(path, 0, relayComposeServerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0660); err != nil {
+		t.Fatal(err)
+	}
+	offer, valid := inspectRelayComposeCheckpointOffer(path)
+	if !valid {
+		t.Fatal("qualified fixture socket was denied")
+	}
+	transport := relayHostUnixTransport{path: path, peer: relayHostUnixPeer{pid: int32(os.Getpid()), uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}}
+	offer.inode++
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := serveRelayComposeCheckpointOffer(ctx, transport, offer, relayDeviceMailbox{}, nil, relayCheckpointWirePolicy{}); !errors.Is(err, errRelayCheckpointWireDenied) {
+		t.Fatalf("wrong offer was not denied: %v", err)
+	}
+	deadline, _ := ctx.Deadline()
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	connection, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	if err := connection.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRelayCheckpointFrame(connection, relayCheckpointRequestLimit); err == nil {
+		t.Fatal("replacement socket received a challenge")
 	}
 }
 
@@ -88,7 +167,21 @@ func TestRelayCheckpointWireUnixPinsPeerBeforeSendingChallenge(t *testing.T) {
 	}
 	_ = rejected.Close()
 	done := make(chan error, 1)
-	go func() { done <- serveRelayUnixCheckpoint(ctx, transport, mailbox, staging, policy) }()
+	if os.Geteuid() == 0 {
+		if err := os.Chown(path, 0, relayComposeServerID); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0660); err != nil {
+			t.Fatal(err)
+		}
+		offer, valid := inspectRelayComposeCheckpointOffer(path)
+		if !valid {
+			t.Fatal("qualified checkpoint offer was rejected")
+		}
+		go func() { done <- serveRelayComposeCheckpointOffer(ctx, transport, offer, mailbox, staging, policy) }()
+	} else {
+		go func() { done <- serveRelayUnixCheckpoint(ctx, transport, mailbox, staging, policy) }()
+	}
 	channel, err := listener.AcceptUnix()
 	if err != nil {
 		t.Fatal(err)

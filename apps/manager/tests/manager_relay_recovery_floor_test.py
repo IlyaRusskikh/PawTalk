@@ -410,6 +410,41 @@ class RecoveryFloorTests(unittest.TestCase):
                 daemon.assert_not_called()
 
     @requires_linux_root
+    def test_relay_checkpoint_state_binding_must_match_launch_and_process_environment(self):
+        variable, digest = 'PAWTALK_RELAY_CHECKPOINT_STATE_BINDING=', 'e' * 64
+        with self.relay_launch_fixture() as (compose, authority, binding, _secret):
+            stage = self.checkpoint_stage_fixture(binding['runtimeId'])
+            _, image_id, snapshot = self.relay_process_fixture(preserve_floor=True)
+            snapshot['Mounts'][0]['Source'] = str(authority)
+            self.checkpoint_mount_fixture(snapshot, binding, stage)
+            snapshot['Config']['Env'].append(variable + digest)
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container', return_value=snapshot)):
+                with self.assertRaisesRegex(ValueError, 'Invalid Relay checkpoint installed state binding'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_state_binding=digest)
+                launch.assert_not_called()
+                compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage,
+                                    checkpoint_state_binding=digest)
+            environment = json.loads(launch.call_args.kwargs['_override'])['services']['server']['environment']
+            self.assertEqual(environment[variable[:-1]], digest)
+
+            with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, _, _, process, _):
+                with compose.relay_process(self.state, {}, authority, checkpoint_directory=stage,
+                                           checkpoint_state_binding=digest, checkpoint_binding=binding) as attached:
+                    self.assertIs(attached, process.return_value)
+            for state_fields in ([], [variable + 'f' * 64], [variable + digest, variable + digest]):
+                changed = deepcopy(snapshot)
+                changed['Config']['Env'][1:] = state_fields
+                with self.subTest(state_fields=state_fields), self.mock_relay_process(
+                        image_id, [snapshot, changed]) as (compose, _, _, process, _):
+                    with self.assertRaisesRegex(ValueError, 'installed state does not match'):
+                        with compose.relay_process(self.state, {}, authority, checkpoint_directory=stage,
+                                                   checkpoint_state_binding=digest, checkpoint_binding=binding):
+                            self.fail('an omitted, wrong or duplicate checkpoint state digest was accepted')
+                    process.return_value.close.assert_called_once()
+
+    @requires_linux_root
     def test_relay_start_attaches_one_readonly_stdin_override_and_resolves_owned_server(self):
         config = {'PAWTALK_PUBLIC_IP': '203.0.113.10'}
         before, after = 'a' * 64, 'b' * 64
@@ -568,7 +603,7 @@ class RecoveryFloorTests(unittest.TestCase):
             with (patch.object(compose, '_check_managed_start') as preflight,
                   patch.object(runtime, 'run', return_value=LOCAL_CONTEXT),
                   patch.object(compose, 'compose') as launch,
-                  patch.object(compose, 'container')):
+                  patch.object(compose, 'container', return_value={})):
                 for authority in (dict(floor['authority']), dict(floor['authority'], genesisAvailable=False),
                                   dict(floor['authority'], genesisAvailable=True, committed=dict(initial, revision=2)),
                                   dict(floor['authority'], genesisAvailable=True, pending=dict(initial, revision=2)),
@@ -906,8 +941,9 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
                                    '--env-file', '/dev/null', 'up', '-d', '--no-deps', 'server'])
         self.assertNotIn('input', launch.call_args.kwargs)
 
-    def relay_process_fixture(self):
-        self.write_floor()
+    def relay_process_fixture(self, *, preserve_floor=False):
+        if not preserve_floor:
+            self.write_floor()
         directory = self.root / 'relay-authority-run'
         directory.mkdir()
         image_id = 'sha256:' + '6' * 64
@@ -950,7 +986,8 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
                     self.fail('ordinary launch accepted checkpoint storage')
             proc.assert_not_called()
         with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, _, _, proc, _):
-            with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage) as pinned:
+            with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage,
+                                       checkpoint_binding=binding) as pinned:
                 self.assertIs(pinned, proc.return_value)
                 descriptor, _ = pinned._bind_checkpoint_staging.call_args.args
                 self.assertTrue(os.path.samestat(os.fstat(descriptor), stage.stat()))
@@ -963,17 +1000,19 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
             changed['Mounts'][1][field] = value
             with self.subTest(field=field), self.mock_relay_process(image_id, [snapshot, changed]) as (compose, _, _, proc, _):
                 with self.assertRaisesRegex(ValueError, 'checkpoint staging mount'):
-                    with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage):
+                    with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage, checkpoint_binding=binding):
                         self.fail('changed staging mount was accepted')
                 proc.return_value.close.assert_called_once()
 
-        changed = deepcopy(snapshot)
-        changed['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(dict(binding, runtimeId='4' * 32))]
-        with self.mock_relay_process(image_id, [changed]) as (compose, _, _, proc, _):
-            with self.assertRaisesRegex(ValueError, 'match this Compose launch'):
-                with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage):
-                    self.fail('other launch runtime was accepted')
-            proc.assert_not_called()
+        for field, replacement in (('project', 'pawtalk-' + 'f' * 12), ('relayId', 'f' * 64),
+                                   ('generation', 'f' * 64), ('runtimeId', 'f' * 32)):
+            changed = deepcopy(snapshot)
+            changed['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(dict(binding, **{field: replacement}))]
+            with self.subTest(field=field), self.mock_relay_process(image_id, [changed]) as (compose, _, _, proc, _):
+                with self.assertRaisesRegex(ValueError, 'match this Compose launch'):
+                    with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage, checkpoint_binding=binding):
+                        self.fail('other launch binding was accepted')
+                proc.assert_not_called()
 
     @requires_linux_root
     @unittest.skipUnless(hasattr(os, 'pidfd_open'), 'Linux pidfd is required')

@@ -21,6 +21,7 @@ type standaloneRelayPolicy struct {
 	friendRequest     *relayFriendRequestPolicy
 	signalPreKeys     *relaySignalPreKeyPolicy
 	attachments       *standaloneRelayAttachmentPolicy
+	checkpoint        *relayCheckpointWirePolicy
 	directConsent     *standaloneRelayDirectConsentPolicy
 	rosterPublication *relayRosterPublicationPolicy
 	enrollment        *relayEnrollmentHTTPPolicy
@@ -187,6 +188,11 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 			return nil, nil, err
 		}
 	}
+	stopCheckpoint, err := startStandaloneRelayCheckpoint(ctx, mailbox, policy.checkpoint)
+	if err != nil {
+		stop()
+		return nil, nil, err
+	}
 	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
 	if policy.enrollment != nil {
@@ -194,6 +200,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		handler.enrollment = &enrollment
 	}
 	return handler, func() {
+		stopCheckpoint()
 		stopMaintenance()
 		stop()
 	}, nil

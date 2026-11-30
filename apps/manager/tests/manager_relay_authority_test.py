@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 import base64
+import hashlib
 import json
 import hmac
 import os
@@ -509,6 +510,172 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         ])
         self.assertNotEqual(launches[0][0], launches[1][0])
         self.assertNotEqual(launches[0][2], launches[1][2])
+        self.assertEqual(list(runtime_root.iterdir()), [])
+
+    @requires_linux_root
+    def test_supervised_checkpoint_joins_before_closing_scoped_resources(self):
+        self.explicit_genesis_fixture()
+        relay_id = self.manager.registered_relay_id()
+        runtime_root, workspace = self.root / 'run', self.root / 'checkpoint-workspace'
+        runtime_root.mkdir(mode=0o700)
+        workspace.mkdir(mode=0o700)
+        state_binding = hashlib.sha256(self.manager.state_file.read_bytes()).hexdigest()
+        for fault in (None, 'authority', 'checkpoint'):
+            with self.subTest(fault=fault):
+                started_job, finished_job = Event(), Event()
+                launched = {}
+                listeners = []
+                process = FixtureRuntimeProcess()
+
+                def stage(binding):
+                    launched['binding'] = dict(binding)
+                    directory = workspace / ('checkpoint-stage-' + binding['runtimeId'])
+                    directory.mkdir(mode=0o700)
+                    os.chown(directory, 65532, 65532)
+                    launched['stage'] = directory
+                    binding['runtimeId'] = '0' * 32  # The private job gets its own copy.
+                    return directory
+
+                def start(_state, _config, directory, binding, **options):
+                    self.assertEqual(binding, launched['binding'])
+                    self.assertEqual(options['checkpoint_directory'], launched['stage'])
+                    self.assertEqual(options['checkpoint_state_binding'], state_binding)
+                    self.assertEqual({item.name for item in directory.iterdir()}, {'runtime.key', 'authority.sock'})
+                    launched['directory'] = directory
+                    launched['secret'] = (directory / 'runtime.key').read_bytes()
+
+                @contextmanager
+                def pin(_state, _config, directory, *, checkpoint_directory, checkpoint_state_binding, checkpoint_binding):
+                    self.assertEqual(directory, launched['directory'])
+                    self.assertEqual(checkpoint_directory, launched['stage'])
+                    self.assertEqual(checkpoint_state_binding, state_binding)
+                    self.assertEqual(checkpoint_binding, launched['binding'])
+                    self.assertFalse((directory / 'checkpoint.sock').exists())
+                    try:
+                        yield process
+                    finally:
+                        self.assertTrue(finished_job.is_set())
+                        self.assertEqual([item.fileno() for item in listeners], [-1])
+                        self.assertFalse((directory / 'checkpoint.sock').exists())
+
+                def ready():
+                    self.assertTrue((launched['directory'] / 'checkpoint.sock').is_socket())
+
+                def job(listener, current, binding, secret, installed_digest, cancellation):
+                    listeners.append(listener)
+                    self.assertIs(current, process)
+                    self.assertEqual(binding, launched['binding'])
+                    self.assertEqual(secret, launched['secret'])
+                    self.assertEqual(installed_digest, state_binding)
+                    binding['runtimeId'] = '0' * 32
+                    with controller.lock(self.authority.lock_file, timeout=1):
+                        started_job.set()
+                    self.assertTrue(cancellation.wait(timeout=2))
+                    self.assertGreaterEqual(listener.fileno(), 0)
+                    current.require_live()
+                    finished_job.set()
+                    if fault == 'checkpoint':
+                        raise RuntimeError('fixture checkpoint failure')
+
+                def serve(listener, binding, secret, current):
+                    self.assertTrue(started_job.wait(timeout=2))
+                    self.assertFalse(finished_job.is_set())
+                    self.assertIsNot(listener, listeners[0])
+                    self.assertIs(current, process)
+                    self.assertEqual(binding, launched['binding'])
+                    self.assertEqual(secret, launched['secret'])
+                    if fault == 'authority':
+                        raise RuntimeError('fixture authority failure')
+
+                with (patch.object(self.manager, 'config', return_value={}),
+                      patch.object(self.manager.runtime, 'start_relay', side_effect=start),
+                      patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+                      patch.object(self.authority, 'serve_runtime_process', side_effect=serve)):
+                    check = self.assertRaisesRegex(RuntimeError, f'fixture {fault} failure') if fault else nullcontext()
+                    with check:
+                        self.manager.serve_relay_authority(runtime_root, relay_id, on_ready=ready,
+                                                           checkpoint_stage=stage, checkpoint_job=job)
+                self.assertEqual(len(listeners), 1)
+                self.assertTrue(launched['stage'].is_dir())
+                self.assertFalse(launched['directory'].exists())
+
+    @requires_linux_root
+    def test_failed_checkpoint_worker_unlinks_offer_while_authority_remains_live(self):
+        from pawtalk_manager import relay_checkpoint_wire
+
+        self.explicit_genesis_fixture()
+        relay_id = self.manager.registered_relay_id()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        process = FixtureRuntimeProcess()
+        original_listener = relay_checkpoint_wire.relay_compose_checkpoint_listener
+        closed = Event()
+        paths = []
+
+        @contextmanager
+        def watch_listener(directory):
+            paths.append(directory)
+            try:
+                with original_listener(directory) as listener:
+                    yield listener
+            finally:
+                closed.set()
+
+        def failed_job(*_args):
+            raise RuntimeError('fixture checkpoint failed while Server stayed alive')
+
+        def serve(listener, _binding, _secret, current):
+            self.assertTrue(closed.wait(timeout=2))
+            self.assertFalse((paths[0] / 'checkpoint.sock').exists())
+            self.assertTrue((paths[0] / 'authority.sock').is_socket())
+            self.assertGreaterEqual(listener.fileno(), 0)
+            self.assertIs(current, process)
+            current.require_live()
+
+        stage = self.root / 'checkpoint-stage-fixture'
+        stage.mkdir()
+        with (patch.object(self.manager, 'config', return_value={}), patch.object(self.manager.runtime, 'start_relay'),
+              patch.object(self.manager.runtime, 'relay_process', return_value=nullcontext(process)),
+              patch.object(relay_checkpoint_wire, 'relay_compose_checkpoint_listener', side_effect=watch_listener),
+              patch.object(self.authority, 'serve_runtime_process', side_effect=serve),
+              self.assertRaisesRegex(RuntimeError, 'checkpoint failed while Server stayed alive')):
+            self.manager.serve_relay_authority(runtime_root, relay_id, checkpoint_stage=lambda _binding: stage,
+                                               checkpoint_job=failed_job)
+        self.assertTrue(stage.is_dir())
+
+    @requires_linux_root
+    def test_supervised_checkpoint_requires_a_paired_nonempty_stage_factory(self):
+        self.explicit_genesis_fixture()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        relay_id = self.manager.registered_relay_id()
+        with patch.object(self.manager.runtime, 'start_relay') as launch:
+            for options in (dict(checkpoint_stage=lambda binding: runtime_root), dict(checkpoint_job=lambda *_: None),
+                            dict(checkpoint_stage=runtime_root, checkpoint_job=lambda *_: None)):
+                with self.assertRaisesRegex(ValueError, 'enabled together'):
+                    self.manager.serve_relay_authority(runtime_root, relay_id, **options)
+            with patch.object(self.manager, 'config', return_value={}):
+                with self.assertRaisesRegex(ValueError, 'factory did not supply'):
+                    self.manager.serve_relay_authority(runtime_root, relay_id, checkpoint_stage=lambda binding: None,
+                                                       checkpoint_job=lambda *_: None)
+            launch.assert_not_called()
+        self.assertEqual(list(runtime_root.iterdir()), [])
+
+    @requires_linux_root
+    def test_supervised_checkpoint_rejects_installed_state_substitution_before_launch(self):
+        self.explicit_genesis_fixture()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        relay_id = self.manager.registered_relay_id()
+
+        def stage(_binding):
+            save(self.manager.state_file, dict(self.installed, identity='changed during qualification'))
+            return self.root / 'unused-checkpoint-stage'
+
+        with (patch.object(self.manager.runtime, 'start_relay') as launch, patch.object(self.manager, 'config', return_value={}),
+              self.assertRaisesRegex(ValueError, 'installed Server state changed')):
+            self.manager.serve_relay_authority(runtime_root, relay_id, checkpoint_stage=stage, checkpoint_job=lambda *_: None)
+        launch.assert_not_called()
         self.assertEqual(list(runtime_root.iterdir()), [])
 
     @requires_linux_root
