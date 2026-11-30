@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -44,6 +45,9 @@ func (mailbox relayDeviceMailbox) resolveDirectConsentTerms(ctx context.Context,
 		offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, mailbox.gate.authority.scope, request.digest)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return relayDirectConsentTerms{}, err
+		}
+		if err == nil && request.op == "confirmDirectConsent" && strings.HasPrefix(offer.Key.RequestID, relayDirectRefreshOfferPrefix) {
+			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}
 		resolved, issued = offer.Terms, err == nil
 	} else if policy.issued != nil {

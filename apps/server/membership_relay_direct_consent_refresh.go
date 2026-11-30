@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 // prepareSamePairConsentRefresh runs on the authority snapshot with a current
@@ -77,4 +80,174 @@ func (publisher relayDirectConsentPublisher) prepareSamePairConsentRefresh(ctx c
 		return denied, err
 	}
 	return next, nil
+}
+
+// The offer key ties one proposal to the old completed consent. The caller
+// authenticates the exact device against the same writer snapshot.
+func (publisher relayDirectConsentPublisher) issueSamePairConsentRefresh(ctx context.Context, tx *sql.Tx, now time.Time,
+	actor relayDirectRoutePairParticipant, anchorDigest string, window relayDirectConsentIssueWindow, maxOffers int,
+) (relayDirectConsentTerms, error) {
+	if !validHexID(window.challenge, 64) || maxOffers < 1 || maxOffers > publisher.gate.authority.maxRows {
+		return relayDirectConsentTerms{}, errRelayDirectRouteDenied
+	}
+	scope := publisher.gate.authority.scope
+	record, err := loadRelayDirectConsentRefresh(ctx, tx, scope, anchorDigest)
+	replacing := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return relayDirectConsentTerms{}, err
+	}
+
+	var previous relayDirectConsentOffer
+	if replacing {
+		previous, err = publisher.loadSamePairRefreshOffer(ctx, tx, record)
+		if err != nil {
+			return relayDirectConsentTerms{}, err
+		}
+		if record.confirmations == 3 || previous.Terms.challengeExpires > now.UnixMilli() {
+			if err := publisher.checkSamePairRefresh(ctx, tx, now, actor, record, previous.Terms); err != nil {
+				return relayDirectConsentTerms{}, err
+			}
+			return previous.Terms, errRelayDirectConsentUnchanged
+		}
+	}
+
+	// The existing canonical consent digest binds this challenge along with
+	// the exact participants, revisions, grants, expiry and Relay generation.
+	window.challenge, err = relayDirectConsentDigest("pawtalk-relay-direct-consent-refresh-v1", anchorDigest, window.challenge)
+	if err != nil {
+		return relayDirectConsentTerms{}, err
+	}
+	terms, err := publisher.prepareSamePairConsentRefresh(ctx, tx, now, actor, anchorDigest, window)
+	if err != nil {
+		return relayDirectConsentTerms{}, err
+	}
+	key := relaypolicy.FriendRequestInboxKey{
+		RequesterID: terms.route.First.Device.ProfileID, RequestID: relayDirectRefreshOfferPrefix + anchorDigest,
+	}
+	digest, err := terms.digest(publisher.limits.policy)
+	if err != nil {
+		return relayDirectConsentTerms{}, err
+	}
+	offer := relayDirectConsentOffer{Key: key, Terms: terms, Digest: digest}
+	if !offer.valid() {
+		return relayDirectConsentTerms{}, errRelayDirectRouteDenied
+	}
+	var result sql.Result
+	if replacing {
+		result, err = tx.ExecContext(ctx, `UPDATE main.relay_direct_consent_offers
+			SET terms_digest=?,first_roster=?,second_roster=?,expires_at_ms=?,policy_expires_at_ms=?,challenge=?,challenge_expires_at_ms=?
+			WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=? AND terms_digest=?`,
+			digest, terms.route.First.RosterHead, terms.route.Second.RosterHead, terms.route.ExpiresAtMS,
+			terms.route.PolicyExpiresAtMS, terms.challenge, terms.challengeExpires, scope.RelayID, scope.GenerationID,
+			key.RequesterID, key.RequestID, previous.Digest)
+	} else {
+		result, err = insertRelayDirectConsentOffer(ctx, tx, offer, maxOffers)
+	}
+	if err != nil {
+		return relayDirectConsentTerms{}, err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return relayDirectConsentTerms{}, errors.Join(errRelayDirectRouteDenied, err)
+	}
+	if err := saveRelayDirectConsentRefresh(ctx, tx, scope,
+		relayDirectConsentRefreshRecord{anchorDigest: anchorDigest, digest: digest}, maxOffers); err != nil {
+		return relayDirectConsentTerms{}, err
+	}
+	return terms, nil
+}
+
+func (publisher relayDirectConsentPublisher) loadSamePairRefreshOffer(ctx context.Context, tx *sql.Tx,
+	record relayDirectConsentRefreshRecord,
+) (relayDirectConsentOffer, error) {
+	offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, publisher.gate.authority.scope, record.digest)
+	if err != nil || offer.Key.RequestID != relayDirectRefreshOfferPrefix+record.anchorDigest ||
+		offer.Key.RequesterID != offer.Terms.route.First.Device.ProfileID {
+		return relayDirectConsentOffer{}, errRelayDirectRouteDenied
+	}
+	digest, err := offer.Terms.digest(publisher.limits.policy)
+	if err != nil || digest != record.digest {
+		return relayDirectConsentOffer{}, errRelayDirectRouteDenied
+	}
+	return offer, nil
+}
+
+func (publisher relayDirectConsentPublisher) checkSamePairRefresh(ctx context.Context, tx *sql.Tx, now time.Time,
+	actor relayDirectRoutePairParticipant, record relayDirectConsentRefreshRecord, terms relayDirectConsentTerms,
+) error {
+	route := terms.route
+	if actor != route.First && actor != route.Second {
+		return errRelayDirectRouteDenied
+	}
+	if record.confirmations == 3 {
+		live, err := loadRelayDirectConsent(ctx, tx, terms.pair())
+		if err != nil || live.digest != record.digest || live.fence != terms.fence {
+			return errRelayDirectRouteDenied
+		}
+		authorize := authorizeConsentManagedRelayDirectRoute(publisher.limits.policy)
+		address := directRoutePairAddresses(route.First.Device, route.Second.Device)[0]
+		window, err := authorize(ctx, tx, route.Scope, address, now)
+		if err != nil || window.Revision != route.ExpectedRevisions[0]+1 {
+			return errRelayDirectRouteDenied
+		}
+		return nil
+	}
+	window := relayDirectConsentIssueWindow{
+		challenge: terms.challenge, challengeEnds: time.UnixMilli(terms.challengeExpires),
+		leaseEnds: time.UnixMilli(route.ExpiresAtMS), policyEnds: time.UnixMilli(route.PolicyExpiresAtMS),
+	}
+	eligible, err := publisher.prepareSamePairConsentRefresh(ctx, tx, now, actor, record.anchorDigest, window)
+	if err != nil || eligible != terms {
+		return errRelayDirectRouteDenied
+	}
+	return nil
+}
+
+// Both fresh halves are stored separately from the historical consent. The
+// second half installs both directions and replaces the live consent in one
+// host-fenced transaction. Revocation remains on the existing pair ledger.
+func (publisher relayDirectConsentPublisher) confirmSamePairConsentRefresh(ctx context.Context, tx *sql.Tx, now time.Time,
+	actor relayDirectRoutePairParticipant, anchorDigest, digest string,
+) (bool, error) {
+	scope := publisher.gate.authority.scope
+	record, err := loadRelayDirectConsentRefresh(ctx, tx, scope, anchorDigest)
+	if err != nil || record.digest != digest {
+		return false, errRelayDirectRouteDenied
+	}
+	offer, err := publisher.loadSamePairRefreshOffer(ctx, tx, record)
+	if err != nil {
+		return false, err
+	}
+	terms := offer.Terms
+	if err := publisher.checkSamePairRefresh(ctx, tx, now, actor, record, terms); err != nil {
+		return false, err
+	}
+	mask := 1
+	if actor == terms.route.Second {
+		mask = 2
+	}
+	if record.confirmations&mask != 0 {
+		return record.confirmations == 3, errRelayDirectConsentUnchanged
+	}
+	record.confirmations |= mask
+	if record.confirmations == 3 {
+		pair := terms.pair()
+		prior, err := loadRelayDirectConsent(ctx, tx, pair)
+		if err != nil || prior.digest != anchorDigest || prior.fence != terms.fence {
+			return false, errRelayDirectRouteDenied
+		}
+		changed, err := storeRelayDirectRoutePair(ctx, tx, scope, now, terms.route)
+		if err != nil || !changed {
+			return false, errors.Join(errRelayDirectRouteDenied, err)
+		}
+		prior.digest = digest
+		prior.challenge = terms.challenge
+		prior.challengeEnds = terms.challengeExpires
+		if err := saveRelayDirectConsent(ctx, tx, pair, prior, true, publisher.limits.maxPairs); err != nil {
+			return false, err
+		}
+	}
+	if err := saveRelayDirectConsentRefresh(ctx, tx, scope, record, publisher.gate.authority.maxRows); err != nil {
+		return false, err
+	}
+	return record.confirmations == 3, nil
 }

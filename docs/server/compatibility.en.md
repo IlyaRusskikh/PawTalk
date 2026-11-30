@@ -32,6 +32,8 @@ The mailbox advertises `PawTalk-Friend-Target: 1` on authenticated session estab
 
 The development Relay returns a direct route deadline only to a client that requests `includeRouteExpiry: true` in `issueDirectConsent`. The native revocation worker requires that deadline before confirming a route. Existing clients receive the original reply shape when they omit the option. Upgrade the Relay first to enable the new confirmation path.
 
+A development Relay with the durable consent issuer advertises `PawTalk-Direct-Consent-Refresh: 1` after device authentication. A client can request an offer using the previous consent digest and confirm it using both digests. The Relay accepts the two confirmations only from the exact original devices with their current roster proofs. The new route revisions become available together after the second confirmation. Older clients use the existing consent operations. The first receipt can still be retrieved through the existing operation while its original consent is current. Receipt recovery across roster revisions and automatic scheduling in Windows Client require additional integration.
+
 Native queued direct text and receipts send the expected direction revision in the `submit` request. The updated Relay checks this value atomically with the reservation. Existing clients can still omit `routeRevision`. The native bound queue requires a Relay that understands the field.
 
 `PawTalk-Attachment-Resume: 1` additionally indicates support for querying the committed upload offset, sending bounded chunks and finalizing publication. Clients can still choose a whole upload for a new reservation. A reservation with a committed partial prefix must continue using the resumable operations.

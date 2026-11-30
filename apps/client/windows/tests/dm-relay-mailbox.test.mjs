@@ -95,7 +95,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
   verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
-  const { friendTargetHeader, ...claimFields } = claims;
+  const { friendTargetHeader, directConsentRefreshHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -156,6 +156,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
+            ...(directConsentRefreshHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh': directConsentRefreshHeader }),
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
@@ -1429,6 +1430,78 @@ test('direct consent issuance is opt-in without changing existing consent capabi
     await assert.rejects(mailbox.issueDirectConsent({ requesterId: hexId('d'), requestId: hexId('a') }, guard), denied);
     assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
     if (header === '1' && scopes === 12) assert.deepEqual(await mailbox.confirmDirectConsent({ digest: hexId('b') }, guard), { committed: false });
+    mailbox.close();
+  }
+});
+
+test('direct consent refresh uses independently guarded anchor and successor requests over TLS', async t => {
+  const anchorDigest = hexId('a');
+  const offer = { digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'),
+    challengeExpiresAtMs: 1_800_000_001_000, routeExpiresAtMs: 1_800_000_002_000 };
+  let confirmations = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'issueDirectConsentRefresh') {
+      assert.deepEqual(input, { op: 'issueDirectConsentRefresh', digest: anchorDigest });
+      reply(response, 200, offer);
+    } else {
+      assert.deepEqual(input, { op: 'confirmDirectConsentRefresh', digest: offer.digest, anchorDigest });
+      confirmations++;
+      reply(response, 200, confirmations === 3 ? { committed: 'true' } : { committed: confirmations === 2 });
+    }
+    return true;
+  }, undefined, { directConsentRefreshHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDirectConsentRefresh, true);
+  const issue = { digest: anchorDigest };
+  const confirm = { digest: offer.digest, anchorDigest };
+  const guard = { withSend: handoff => handoff() };
+  const deniedGuard = { withSend() { throw Object.assign(new Error('local fence'), denied); } };
+  await assert.rejects(mailbox.issueDirectConsentRefresh(issue), invalid);
+  await assert.rejects(mailbox.issueDirectConsentRefresh({ ...issue, includeRouteExpiry: true }, guard), invalid);
+  await assert.rejects(mailbox.issueDirectConsentRefresh(issue, deniedGuard), denied);
+  await assert.rejects(mailbox.confirmDirectConsentRefresh(confirm), invalid);
+  await assert.rejects(mailbox.confirmDirectConsentRefresh({ ...confirm, digest: anchorDigest }, guard), invalid);
+  await assert.rejects(mailbox.confirmDirectConsentRefresh({ ...confirm, anchorDigest: 'bad' }, guard), invalid);
+  await assert.rejects(mailbox.confirmDirectConsentRefresh(confirm, deniedGuard), denied);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+
+  assert.deepEqual(await mailbox.issueDirectConsentRefresh(issue, guard), offer);
+  assert.deepEqual(await mailbox.confirmDirectConsentRefresh(confirm, guard), { committed: false });
+  assert.deepEqual(await mailbox.confirmDirectConsentRefresh(confirm, guard), { committed: true });
+  await assert.rejects(mailbox.confirmDirectConsentRefresh(confirm, guard), protocol);
+  await assert.rejects(mailbox.confirmDirectConsentRefresh(confirm, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+});
+
+test('direct consent refresh is opt-in and needs both direct scopes', async t => {
+  for (const [refresh, issue, scopes, advertised] of [
+    [undefined, '1', 12, false], [['1', '1'], '1', 12, false], ['0', '1', 12, false],
+    ['1', undefined, 12, false], ['1', '1', 4, true], ['1', '1', 8, true],
+  ]) {
+    const relay = await fixture(t, () => assert.fail('ineligible refresh must not reach Relay'), undefined,
+      { directConsentRefreshHeader: refresh, scopes }, true, false, undefined, undefined, undefined, undefined, '1', issue);
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsDirectConsentRefresh, advertised);
+    const guard = { withSend: handoff => handoff() };
+    await assert.rejects(mailbox.issueDirectConsentRefresh({ digest: hexId('a') }, guard), denied);
+    await assert.rejects(mailbox.confirmDirectConsentRefresh({ digest: hexId('b'), anchorDigest: hexId('a') }, guard), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    mailbox.close();
+  }
+});
+
+test('direct consent refresh rejects an old digest or missing or invalid route expiry in the offer', async t => {
+  const digest = hexId('a');
+  const base = { digest: hexId('b'), peerProfileId: hexId('e'), peerDeviceId: hexId('f'),
+    challengeExpiresAtMs: 1_800_000_001_000 };
+  for (const replyBody of [base, { ...base, routeExpiresAtMs: base.challengeExpiresAtMs },
+    { ...base, routeExpiresAtMs: 1_800_000_002_000, digest }]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      assert.deepEqual(input, { op: 'issueDirectConsentRefresh', digest });
+      reply(response, 200, replyBody);
+      return true;
+    }, undefined, { directConsentRefreshHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1');
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox.issueDirectConsentRefresh({ digest }, { withSend: handoff => handoff() }), protocol);
     mailbox.close();
   }
 });

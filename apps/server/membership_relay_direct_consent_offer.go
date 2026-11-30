@@ -12,6 +12,7 @@ import (
 
 const relayDirectConsentOfferTable = "relay_direct_consent_offers"
 const relayDirectSiblingOfferPrefix = "sibling:"
+const relayDirectRefreshOfferPrefix = "refresh:"
 
 const relayDirectConsentOfferSchema = `CREATE TABLE IF NOT EXISTS main.relay_direct_consent_offers (
 	relay_id TEXT NOT NULL, generation_id TEXT NOT NULL,
@@ -51,7 +52,8 @@ const relayDirectConsentOfferCurrentScope = `EXISTS (SELECT 1 FROM main.relay_se
 
 func validRelayStoredConsentOfferID(id string) bool {
 	return validHexID(id, 64) || strings.HasPrefix(id, relayDirectSiblingOfferPrefix) &&
-		validHexID(strings.TrimPrefix(id, relayDirectSiblingOfferPrefix), 64)
+		validHexID(strings.TrimPrefix(id, relayDirectSiblingOfferPrefix), 64) ||
+		strings.HasPrefix(id, relayDirectRefreshOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectRefreshOfferPrefix), 64)
 }
 
 func loadRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
@@ -197,19 +199,7 @@ func storeRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, key relaypoli
 			route.PolicyExpiresAtMS, terms.challenge, terms.challengeExpires, scope.RelayID, scope.GenerationID,
 			key.RequesterID, key.RequestID)
 	} else {
-		if _, err := tx.ExecContext(ctx, relayDirectConsentOfferSchema); err != nil {
-			return false, err
-		}
-		result, err = tx.ExecContext(ctx, `INSERT INTO main.relay_direct_consent_offers
-			(relay_id,generation_id,requester_id,request_id,terms_digest,first_profile,first_device,first_grant,first_roster,
-			 second_profile,second_device,second_grant,second_roster,first_revision,second_revision,expires_at_ms,
-			 policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
-			SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM main.relay_direct_consent_offers
-			WHERE relay_id=? AND generation_id=?) < ?`, scope.RelayID, scope.GenerationID, key.RequesterID, key.RequestID,
-			digest, route.First.Device.ProfileID, route.First.Device.DeviceID, route.First.GrantID, route.First.RosterHead,
-			route.Second.Device.ProfileID, route.Second.Device.DeviceID, route.Second.GrantID, route.Second.RosterHead,
-			route.ExpectedRevisions[0], route.ExpectedRevisions[1], route.ExpiresAtMS, route.PolicyExpiresAtMS,
-			terms.challenge, terms.challengeExpires, terms.fence, scope.RelayID, scope.GenerationID, maxOffers)
+		result, err = insertRelayDirectConsentOffer(ctx, tx, offer, maxOffers)
 	}
 	if err != nil {
 		return false, err
@@ -219,6 +209,25 @@ func storeRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, key relaypoli
 		return false, errRelayDirectRouteDenied
 	}
 	return err == nil, err
+}
+
+func insertRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, offer relayDirectConsentOffer, maxOffers int) (sql.Result, error) {
+	key, terms, digest := offer.Key, offer.Terms, offer.Digest
+	route := terms.route
+	scope := route.Scope
+	if _, err := tx.ExecContext(ctx, relayDirectConsentOfferSchema); err != nil {
+		return nil, err
+	}
+	return tx.ExecContext(ctx, `INSERT INTO main.relay_direct_consent_offers
+			(relay_id,generation_id,requester_id,request_id,terms_digest,first_profile,first_device,first_grant,first_roster,
+			 second_profile,second_device,second_grant,second_roster,first_revision,second_revision,expires_at_ms,
+			 policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
+			SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM main.relay_direct_consent_offers
+			WHERE relay_id=? AND generation_id=?) < ?`, scope.RelayID, scope.GenerationID, key.RequesterID, key.RequestID,
+		digest, route.First.Device.ProfileID, route.First.Device.DeviceID, route.First.GrantID, route.First.RosterHead,
+		route.Second.Device.ProfileID, route.Second.Device.DeviceID, route.Second.GrantID, route.Second.RosterHead,
+		route.ExpectedRevisions[0], route.ExpectedRevisions[1], route.ExpiresAtMS, route.PolicyExpiresAtMS,
+		terms.challenge, terms.challengeExpires, terms.fence, scope.RelayID, scope.GenerationID, maxOffers)
 }
 
 // Unsettled offers reserve the missing rows for both directions and for the

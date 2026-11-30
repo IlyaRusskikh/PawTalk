@@ -579,6 +579,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendResolution = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentIssue = false;
+  let supportsDirectConsentRefresh = false;
   let supportsSiblingConsent = false;
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
@@ -629,6 +630,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentIssue = response.headersDistinct['pawtalk-direct-consent-issue'];
             supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
+            const consentRefresh = response.headersDistinct['pawtalk-direct-consent-refresh'];
+            supportsDirectConsentRefresh = supportsDirectConsentIssue && consentRefresh?.length === 1 && consentRefresh[0] === '1';
             const siblingConsent = response.headersDistinct['pawtalk-sibling-consent'];
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
             const consentIdentity = response.headersDistinct['pawtalk-consent-signal-identity'];
@@ -862,6 +865,23 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return serial(() => payload, parse, maxControlBytes, beforeSend, operationSignal, withSend);
   }
 
+  function directConsentOfferFrom(reply, includeRouteExpiry) {
+    const fields = ['digest', 'peerProfileId', 'peerDeviceId', 'challengeExpiresAtMs'];
+    if (!isShape(reply, includeRouteExpiry ? [...fields, 'routeExpiresAtMs'] : fields) ||
+        ![reply.digest, reply.peerProfileId, reply.peerDeviceId].every(value => hex(value)) ||
+        reply.peerProfileId === selected.profileId || !timestamp(reply.challengeExpiresAtMs) ||
+        (includeRouteExpiry && (!timestamp(reply.routeExpiresAtMs) || reply.routeExpiresAtMs <= reply.challengeExpiresAtMs))) {
+      throw mailboxError('PROTOCOL');
+    }
+    return { digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
+      challengeExpiresAtMs: reply.challengeExpiresAtMs, ...(includeRouteExpiry && { routeExpiresAtMs: reply.routeExpiresAtMs }) };
+  }
+
+  function directConsentResultFrom(reply) {
+    if (!isShape(reply, ['committed']) || typeof reply.committed !== 'boolean') throw mailboxError('PROTOCOL');
+    return { committed: reply.committed };
+  }
+
   function siblingConsentControl(op, input, guard, parse) {
     if (!supportsSiblingConsent || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
     const [beforeSend, operationSignal, withSend] = sendGuard(guard);
@@ -904,6 +924,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
+    get supportsDirectConsentRefresh() { return supportsDirectConsentRefresh; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
@@ -1101,17 +1122,22 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     async issueDirectConsent(input, guard) {
       if (!supportsDirectConsentIssue) throw mailboxError('DENIED');
       const includeRouteExpiry = input?.includeRouteExpiry === true;
-      return directConsentControl('issueDirectConsent', input, ['requesterId', 'requestId'], guard, reply => {
-        const fields = ['digest', 'peerProfileId', 'peerDeviceId', 'challengeExpiresAtMs'];
-        if (!isShape(reply, includeRouteExpiry ? [...fields, 'routeExpiresAtMs'] : fields) ||
-            ![reply.digest, reply.peerProfileId, reply.peerDeviceId].every(value => hex(value)) ||
-            reply.peerProfileId === selected.profileId || !timestamp(reply.challengeExpiresAtMs) ||
-            (includeRouteExpiry && (!timestamp(reply.routeExpiresAtMs) || reply.routeExpiresAtMs <= reply.challengeExpiresAtMs))) {
-          throw mailboxError('PROTOCOL');
-        }
-        return { digest: reply.digest, peerProfileId: reply.peerProfileId, peerDeviceId: reply.peerDeviceId,
-          challengeExpiresAtMs: reply.challengeExpiresAtMs, ...(includeRouteExpiry && { routeExpiresAtMs: reply.routeExpiresAtMs }) };
-      }, includeRouteExpiry);
+      return directConsentControl('issueDirectConsent', input, ['requesterId', 'requestId'], guard,
+        reply => directConsentOfferFrom(reply, includeRouteExpiry), includeRouteExpiry);
+    },
+    async issueDirectConsentRefresh(input, guard) {
+      if (!supportsDirectConsentRefresh) throw mailboxError('DENIED');
+      const anchorDigest = input?.digest;
+      return directConsentControl('issueDirectConsentRefresh', input, ['digest'], guard, reply => {
+        const offer = directConsentOfferFrom(reply, true);
+        if (offer.digest === anchorDigest) throw mailboxError('PROTOCOL');
+        return offer;
+      });
+    },
+    async confirmDirectConsentRefresh(input, guard) {
+      if (!supportsDirectConsentRefresh) throw mailboxError('DENIED');
+      if (input?.digest === input?.anchorDigest) throw mailboxError('INVALID');
+      return directConsentControl('confirmDirectConsentRefresh', input, ['digest', 'anchorDigest'], guard, directConsentResultFrom);
     },
     async requestSiblingConsent(input, guard) {
       if (!isShape(input, ['anchorDigest', 'attemptId', 'siblingDeviceId', 'replaceDigest']) ||
@@ -1130,10 +1156,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       return siblingConsentControl('acceptSiblingConsent', { attemptId, ticket }, guard, siblingOfferFrom);
     },
     async confirmDirectConsent(input, guard) {
-      return directConsentControl('confirmDirectConsent', input, ['digest'], guard, reply => {
-        if (!isShape(reply, ['committed']) || typeof reply.committed !== 'boolean') throw mailboxError('PROTOCOL');
-        return { committed: reply.committed };
-      });
+      return directConsentControl('confirmDirectConsent', input, ['digest'], guard, directConsentResultFrom);
     },
     async lookupDirectConsent(input, guard) {
       return directConsentControl('lookupDirectConsent', input, ['digest'], guard, reply => {

@@ -107,8 +107,66 @@ func TestRelaySamePairConsentRefreshPreparation(t *testing.T) {
 	if peerTerms, err := prepare(unchanged, digest, window); err != nil || peerTerms != next || host.transitions != transitions {
 		t.Fatalf("peer calculated different terms or preparation wrote authority: %+v, %v", peerTerms, err)
 	}
+	issue := func(actor relayDirectRoutePairParticipant) string {
+		t.Helper()
+		var offered relayDirectConsentTerms
+		operation, err := randomHex(32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = publisher.gate.change(ctx, operation, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			offered, err = publisher.issueSamePairConsentRefresh(ctx, tx, fixture.now, actor, digest, window, 10)
+			return err
+		})
+		if err != nil && !errors.Is(err, errRelayDirectConsentUnchanged) {
+			t.Fatal(err)
+		}
+		value, err := offered.digest(publisher.limits.policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	confirm := func(actor relayDirectRoutePairParticipant, offer string, wantErr error) {
+		t.Helper()
+		operation, err := randomHex(32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = publisher.gate.change(ctx, operation, func(ctx context.Context, tx *sql.Tx) error {
+			committed, err := publisher.confirmSamePairConsentRefresh(ctx, tx, fixture.now, actor, digest, offer)
+			if committed {
+				t.Fatal("one confirmation activated the route")
+			}
+			return err
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("refresh confirmation: %v, want %v", err, wantErr)
+		}
+	}
+	firstOffer := issue(changed)
+	if offered := issue(unchanged); firstOffer != offered {
+		t.Fatal("issued different offers to the two devices")
+	}
+	confirm(changed, firstOffer, nil)
+	confirm(changed, firstOffer, errRelayDirectConsentUnchanged)
+
+	fixture.now = window.challengeEnds.Add(time.Millisecond)
+	window.challenge = strings.Repeat("6", 64)
+	window.challengeEnds = fixture.now.Add(10 * time.Second)
+	window.policyEnds = fixture.now.Add(publisher.limits.maxLease)
+	confirm(unchanged, firstOffer, errRelayDirectRouteDenied)
+	secondOffer := issue(unchanged)
+	if firstOffer == secondOffer {
+		t.Fatal("expired challenge was reused")
+	}
+	confirm(changed, firstOffer, errRelayDirectRouteDenied)
+	confirm(unchanged, secondOffer, nil)
+
 	if err := publisher.invalidate(ctx, old.pair(), old.fence, strings.Repeat("2", 64), directConsentTestActor(changed)); err != nil {
 		t.Fatal(err)
 	}
 	denied(changed, digest, window)
+	confirm(changed, secondOffer, errRelayDirectRouteDenied)
 }

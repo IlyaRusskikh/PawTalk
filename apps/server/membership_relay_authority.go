@@ -264,6 +264,19 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		}
 		remaining -= int(needed)
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentRefreshTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"direct-consent-refreshes", `
+			SELECT json_array(anchor_digest,terms_digest,confirmations)
+			FROM main.relay_direct_consent_refreshes WHERE relay_id=? AND generation_id=?
+			ORDER BY anchor_digest`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	present, err = relayStrictRouteTablePresent(ctx, tx, relayDirectConsentContactTable)
 	if err != nil {
 		return "", err
