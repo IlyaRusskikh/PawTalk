@@ -46,6 +46,7 @@ import { MemberRosterPanel } from './MemberRosterPanel';
 import { setMemberDrag } from './memberMention';
 import { ProtectedTimeoutDialog } from './ProtectedTimeoutDialog';
 import { ProtectedAuditDialog } from './ProtectedAuditDialog';
+import { ProtectedRelayAccessPanel, useProtectedRelayAccess } from './ProtectedRelayAccessPanel';
 import { ProtectedInvitesDialog } from './ProtectedInvitesDialog';
 import { RecoverDeviceDialog, RecoverySetupDialog } from './ProtectedRecoveryDialogs';
 import { ProtectedOwnershipDialog } from './ProtectedOwnershipDialog';
@@ -71,14 +72,14 @@ type VoiceSidebarTarget = { serverId: string; sourceChannelId: string; targetSes
 const voiceParticipantDragType = 'application/x-pawtalk-voice-participant';
 
 
-type ServerSettingsTab = 'profile' | 'members' | 'roles' | 'invites' | 'audit' | 'bans' | 'devices' | 'access';
+type ServerSettingsTab = 'profile' | 'members' | 'roles' | 'invites' | 'audit' | 'bans' | 'devices' | 'access' | 'relay';
 const serverSettingsLabels = {
   profile: 'Профиль сервера', members: 'Участники', roles: 'Роли',
-  invites: 'Приглашения', audit: 'Журнал аудита', bans: 'Баны', devices: 'Профиль и устройства', access: 'Доступ к серверу',
+  invites: 'Приглашения', audit: 'Журнал аудита', bans: 'Баны', devices: 'Профиль и устройства', access: 'Доступ к серверу', relay: 'Relay',
 } satisfies Record<ServerSettingsTab, string>;
 const serverSettingsIcons: Record<ServerSettingsTab, string> = {
   profile: 'user', members: 'users', roles: 'shield', invites: 'invite',
-  audit: 'list', bans: 'ban', devices: 'devices', access: 'lock',
+  audit: 'list', bans: 'ban', devices: 'devices', access: 'lock', relay: 'shield',
 };
 const emptyVoice: Snapshot = { state: 'disconnected', people: [], db: -100, speaking: false };
 type ProtectedMentionAlert = { channelId: string; position: number; kind: 'direct' | 'group' };
@@ -1089,12 +1090,15 @@ export function ServerApp() {
     );
     return items;
   }
+  const relayAccess = useProtectedRelayAccess(selected, !!selected && serverSettings?.serverId === selected &&
+    !!protectedState?.profileId && !protectedState.joinPending && !protectedOffline && record?.status === 'online' && !activeRoleView);
   const settingsTabs: ServerSettingsTab[] = [];
   if (protectedState?.community || record) settingsTabs.push('profile');
   if (protectedState?.canListMembers) settingsTabs.push('members');
   if (protectedState?.canManageChannels || protectedState?.canEditRoles) settingsTabs.push('roles');
   if (protectedState?.canListInvites) settingsTabs.push('invites');
   if (protectedState?.canViewAudit) settingsTabs.push('audit');
+  if (relayAccess) settingsTabs.push('relay');
   if (protectedState?.canManageBans) settingsTabs.push('bans');
   if (protectedState?.profileId && !protectedState.joinPending) settingsTabs.push('devices');
   if (protectedState && record) settingsTabs.push('access');
@@ -1793,6 +1797,7 @@ export function ServerApp() {
               serverId={selected} profileId={protectedState.profileId} ownAvatar={ownAvatar}
               canListMembers={protectedState.canListMembers} textChannelId={protectedText?.id}
               onClose={() => setServerSettings(undefined)}/>}
+            {serverSettingsTab === 'relay' && relayAccess && <ProtectedRelayAccessPanel key={selected} serverId={selected} access={relayAccess}/>}
             {serverSettingsTab === 'audit' && <ProtectedAuditDialog inline key={selected} serverId={selected}
               channelNames={Object.fromEntries(protectedChannels.map(channel => [channel.id, channel.name ?? channel.id]))}
               onClose={() => setServerSettings(undefined)}/>}

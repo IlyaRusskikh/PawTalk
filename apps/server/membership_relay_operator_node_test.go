@@ -1,0 +1,99 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
+	executable := os.Getenv("PAWTALK_TEST_RELAY_OPERATOR_ELECTRON")
+	if executable == "" {
+		var err error
+		executable, err = exec.LookPath("node")
+		if err != nil {
+			t.Skip("Node is required for the Windows Client wire check")
+		}
+	}
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate, runtime := fixture.gate, fixture.runtime
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	gate.operatorAccess = &admission
+	issuedAt := fixture.clock
+	grant := relaypolicy.GrantRequest{ID: "operator-fixture-grant", ProfileID: strings.Repeat("d", 64),
+		Source: relaypolicy.OperatorGrant, ExpiresAt: issuedAt.Add(time.Hour)}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, err := gate.change(ctx, strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, issuedAt, admission, grant)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mailbox := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate}, 2).(*relayMailboxHTTPHandler)
+	server, certificate := newRelayAttachmentHTTPTestServer(t, protectedStandaloneHTTPHandler(runtime, config{}, nil, mailbox))
+	fingerprint := sha256.Sum256(certificate.Certificate[0])
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})
+	input := map[string]any{
+		"base": server.URL, "certificate": string(cert), "fingerprint": hex.EncodeToString(fingerprint[:]),
+		"serverId": runtime.serverID, "cutoverDigest": runtime.cutoverDigest, "profileId": grant.ProfileID, "grantId": grant.ID,
+		"beforeMs": grant.ExpiresAt.UnixMilli(), "afterMs": grant.ExpiresAt.Add(-time.Minute).UnixMilli(),
+		"fixtureDirectory": t.TempDir(), "credentials": map[string]string{
+			"root": hex.EncodeToString(fixture.communityKey.root.Seed()), "device": hex.EncodeToString(fixture.communityKey.device.Seed()),
+		},
+	}
+	script := filepath.Join("..", "client", "windows", "tests", "protected-relay-operator-https.cjs")
+	invoke := func(mode string) {
+		t.Helper()
+		input["mode"] = mode
+		payload, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.CommandContext(ctx, executable, script)
+		command.Stdin = bytes.NewReader(payload)
+		result, err := command.CombinedOutput()
+		if err != nil || !bytes.Contains(result, []byte("PASS Relay operator protected HTTPS "+mode)) {
+			t.Fatalf("Client %s failed: %v\n%s", mode, err, result)
+		}
+		t.Log(strings.TrimSpace(string(result)))
+	}
+	invoke("denied")
+	if _, err := gate.change(ctx, strings.Repeat("3", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := relaypolicy.EnsureRelayOperatorSchema(ctx, tx); err != nil {
+			return err
+		}
+		binding, err := runtime.store.relayOperatorBinding(ctx, tx, fixture.scope, fixture.member.DeviceID)
+		if err != nil {
+			return err
+		}
+		_, _, err = relaypolicy.SetRelayOperatorScopes(ctx, tx, binding, 0, relaypolicy.RelayOperatorView|
+			relaypolicy.RelayOperatorUsersView|relaypolicy.RelayOperatorUsersManage)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := fixture.transitions
+	invoke("manage")
+	if fixture.transitions != before+2 {
+		t.Fatalf("wanted one Host prepare/commit, transitions %d→%d", before, fixture.transitions)
+	}
+	var actual int64
+	if err := runtime.store.db.QueryRowContext(ctx, `SELECT expires_at_ms FROM relay_admission_grants WHERE grant_id=?`, grant.ID).Scan(&actual); err != nil ||
+		actual != input["afterMs"] {
+		t.Fatalf("signed requested expiry did not persist: %d %v", actual, err)
+	}
+}

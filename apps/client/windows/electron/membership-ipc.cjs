@@ -1,4 +1,5 @@
 const { randomBytes, createHash } = require('node:crypto');
+const { createProtectedRelayOperatorActions } = require('./protected-relay-operator-ipc.cjs');
 const { t } = require('../../../../shared/i18n.cjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
 const { permissionFitsACL } = require('../../../../shared/protected-access.mjs');
@@ -2053,11 +2054,14 @@ function registerMembershipIPC({ ipcMain, authorized, client, links, clipboard, 
       });
     },
   };
+  const relayOperatorActions = createProtectedRelayOperatorActions({ client, getConnection: serverId => protectedConnections.get(serverId), authorize: authorized });
   ipcMain.handle('membership', async (event, action, input = {}) => {
     authorized(event);
     try {
-      if (typeof action !== 'string' || !Object.hasOwn(actions, action) || !input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_ACTION');
-      const run = () => actions[action](input);
+      if (typeof action !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_ACTION');
+      const relayOperatorAction = Object.hasOwn(relayOperatorActions, action);
+      if (!relayOperatorAction && !Object.hasOwn(actions, action)) fail('INVALID_ACTION');
+      const run = relayOperatorAction ? () => relayOperatorActions[action](input, event) : () => actions[action](input);
       return { value: await (client.diagnostics ? client.diagnostics.action(action, run) : run()) };
     } catch (failure) {
       if(typeof input?.serverId==='string')await reportDeparture(input.serverId,failure);

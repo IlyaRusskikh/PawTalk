@@ -10,6 +10,9 @@ const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.c
 const { fetchCheckedFriendsRelayEnrollment } = require('./friends-relay-enrollment-fetch.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, hasScope: hasRelayOperatorScope,
+  sameHead: sameRelayHostHead, sameRelayOperator, validCursor: validRelayOperatorCursor, validHead: validRelayHostHead,
+  readRelayOperatorAccess, readRelayOperatorPage, prepareRelayOperatorExpiry } = require('./protected-relay-operator.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
@@ -465,10 +468,11 @@ class MembershipClient {
       { response: await request() };
     if (proof !== undefined) return proof;
     const enrollment = path.startsWith('/api/v3/relay/enrollment/');
-    const limit = enrollment ? 4096 : relayTransport ? 16 * 1024 :
+    const relayOperator = path.startsWith('/api/v3/relay/operator/');
+    const limit = enrollment ? 4096 : relayOperator ? 8192 : relayTransport ? 16 * 1024 :
       (attachmentBlock ? 2 : path.includes('/attachments/') ? 70 : 16) * 1024 * 1024;
     const data = await readBoundedResponse(response, limit);
-    if (enrollment && response.ok && response.status !== 200) throw failure('INVALID_API_RESPONSE');
+    if ((enrollment || relayOperator) && response.ok && response.status !== 200) throw failure('INVALID_API_RESPONSE');
     let result;
     try { result = JSON.parse(data.toString('utf8')); }
     catch { throw Object.assign(failure('INVALID_API_RESPONSE'), { status: response.status }); }
@@ -2445,6 +2449,76 @@ class MembershipClient {
       headers: { Authorization: `Bearer ${connection.token}` },
     });
   }
+  #relayOperatorSession(connection) {
+    const saved = this.#relayEnrollmentSessions.get(connection);
+    if (!saved || saved.expiresAt <= Date.now() || connection.pendingInvite ||
+        !Object.entries(saved).every(([field, value]) => connection[field] === value)) throw failure('NOT_CONNECTED');
+    return saved;
+  }
+
+  async #relayOperatorRequest(connection, operation, input, requireCurrent) {
+    const saved = this.#relayOperatorSession(connection);
+    if (!requireCurrent()) throw failure('NOT_CONNECTED');
+    const response = await this.fetchJSON(saved.base, '/api/v3/relay/operator/' + operation, {
+      method: input === undefined ? 'GET' : 'POST',
+      body: input === undefined ? undefined : JSON.stringify(input),
+      fingerprint: saved.fingerprint, headers: { Authorization: 'Bearer ' + saved.token },
+    });
+    if (!requireCurrent() || this.#relayOperatorSession(connection) !== saved) throw failure('NOT_CONNECTED');
+    return response;
+  }
+
+  async readProtectedRelayOperator(connection, requireCurrent) {
+    let result;
+    try {
+      result = await this.#relayOperatorRequest(connection, 'access', undefined, requireCurrent);
+    } catch (error) {
+      if (error.status === 404 || error.status === 403 && error.code === 'RELAY_OPERATOR_DENIED') return null;
+      throw error;
+    }
+    const access = readRelayOperatorAccess(result, connection);
+    if (!access) throw failure('INVALID_API_RESPONSE');
+    return access;
+  }
+
+  async listProtectedRelayGrants(connection, access, cursor, requireCurrent) {
+    if (!hasRelayOperatorScope(access, relayOperatorView | relayOperatorUsersView) || !validRelayOperatorCursor(cursor)) {
+      throw failure('RELAY_OPERATOR_DENIED');
+    }
+    const result = await this.#relayOperatorRequest(connection, 'grants/list', { cursor }, requireCurrent);
+    const page = readRelayOperatorPage(result, cursor);
+    if (!page) throw failure('INVALID_API_RESPONSE');
+    if (!sameRelayHostHead(page.head, access.head)) throw failure('RELAY_GRANT_CHANGED');
+    return page.grants;
+  }
+
+  async changeProtectedRelayGrantExpiry(connection, review, requireCurrent) {
+    const { access, entry, expiresAtMs, openedAt, validUntilMs } = review;
+    const fresh = await this.readProtectedRelayOperator(connection, requireCurrent);
+    if (!fresh || !hasRelayOperatorScope(fresh, relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage)) {
+      throw failure('RELAY_OPERATOR_DENIED');
+    }
+    if (!sameRelayOperator(access, fresh) || !sameRelayHostHead(access.head, fresh.head)) throw failure('RELAY_GRANT_CHANGED');
+    const session = this.#relayOperatorSession(connection);
+    const saved = await this.credentials.load('pawtalk:identity:v2', { required: true });
+    if (!saved) throw failure('NOT_CONNECTED');
+    const local = readMembershipIdentity(saved);
+    const now = Date.now();
+    if (!requireCurrent() || this.#relayOperatorSession(connection) !== session || local.deviceId !== fresh.deviceId ||
+        local.profileId !== fresh.originalProfileId || now < openedAt || now >= validUntilMs ||
+        entry.expiresAtMs <= now || expiresAtMs <= now || connection.expiresAt < validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
+    const operationId = randomBytes(32).toString('hex');
+    const operation = prepareRelayOperatorExpiry(fresh, entry, expiresAtMs, operationId, validUntilMs);
+    if (!operation) throw failure('INVALID_INPUT');
+    const receipt = await this.#relayOperatorRequest(connection, 'grants/expiry', {
+      ...operation.body, signature: sign(null, operation.frame, local.device).toString('base64url'),
+    }, requireCurrent);
+    if (!validRelayHostHead(receipt) || receipt.revision !== fresh.head.revision + 1 || receipt.operation !== operationId) {
+      throw failure('INVALID_API_RESPONSE');
+    }
+    return { expiresAtMs };
+  }
+
   async readProtectedAudit(connection, before) {
     if (before !== undefined && !hexID(before, 32)) throw failure('INVALID_INPUT');
     const page = await this.fetchJSON(connection.base, '/api/v3/audit' + (before ? `?before=${before}` : ''), {

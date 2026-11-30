@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { createPublicKey, verify } from 'node:crypto';
+import test from 'node:test';
+import membershipClient from '../electron/membership-client.cjs';
+import helper from '../electron/protected-relay-operator.cjs';
+import ipc from '../electron/protected-relay-operator-ipc.cjs';
+import shared from '../../../../shared/membership.cjs';
+
+const now = Date.now();
+const serverId = 'a'.repeat(32);
+const cutoverDigest = 'b'.repeat(64);
+const base = 'https://community.example.test';
+const fingerprint = '7'.repeat(64);
+const token = Buffer.alloc(32, 3).toString('base64url');
+const effectiveProfileId = '4'.repeat(64);
+const head = { revision: 3, operation: '5'.repeat(64), digest: '6'.repeat(64) };
+const target = { profileId: '8'.repeat(64), grantId: 'grant-1', source: 1, issuedAtMs: now - 60_000, expiresAtMs: now + 60_000 };
+const legacy = { ...target, profileId: 'older_Profile', grantId: 'old_grant', source: 2 };
+const expiry = target.expiresAtMs + 600_000;
+
+async function fixture() {
+  const requests = [];
+  const deviceRecord = JSON.stringify({ root: '01'.repeat(32), device: '02'.repeat(32) });
+  let visit = ({ path, body }) => {
+    if (path === '/access') return Response.json(view);
+    if (path === '/grants/list') return Response.json({ head, grants: { version: 1, observedAtMs: now, entries: [target, legacy] } });
+    if (path === '/grants/expiry') return Response.json({ revision: 4, operation: body.operationId, digest: '9'.repeat(64) });
+    assert.fail(`Unexpected operation ${path}`);
+  };
+  const client = new membershipClient.MembershipClient({
+    credentials: { load: async () => deviceRecord }, async fetcher(url, options) {
+      assert.equal(new URL(url).origin, base);
+      assert.equal(options.pawtalkTLSFingerprint, fingerprint);
+      assert.equal(options.redirect, 'error');
+      const path = new URL(url).pathname;
+      if (path === '/api/v3/session/challenge') return Response.json({ serverId, cutoverDigest, binding: fingerprint,
+        apiProtocolVersion: 3, nonce: '0'.repeat(64), expiresAt: now + 60_000 });
+      if (path === '/api/v3/session/open') return Response.json({ token, profileId: effectiveProfileId, deviceId: local.deviceId,
+        sessionId: 'd'.repeat(32), expiresAt: now + 180_000 });
+      assert.equal(options.headers.Authorization, 'Bearer ' + token);
+      assert.equal(options.method, path.endsWith('/access') ? 'GET' : 'POST');
+      const body = options.body === undefined ? undefined : JSON.parse(options.body);
+      const request = { path: path.replace('/api/v3/relay/operator', ''), body };
+      if (body !== undefined) assert.equal(options.headers['Content-Type'], 'application/json');
+      requests.push(request);
+      return visit(request);
+    },
+  });
+  client.pinnedMembershipTransport = async () => ({ base, fingerprint });
+  const local = await client.identity();
+  assert.notEqual(local.profileId, effectiveProfileId);
+  const view = { serverId, cutoverDigest, relayId: 'c'.repeat(64), generationId: 'd'.repeat(64), originalProfileId: local.profileId,
+    effectiveProfileId, deviceId: local.deviceId, scopes: 7, head, observedAtMs: now };
+  const connection = await client.openProtectedRuntimeSession(serverId, cutoverDigest);
+  let current = connection;
+  let authorized = true;
+  const actions = ipc.createProtectedRelayOperatorActions({ client, getConnection: () => current, authorize: () => {
+    if (!authorized) throw new Error('Unbound document');
+  } });
+  const call = (action, input = {}) => actions['relay.operator.' + action]({ serverId, ...input }, {});
+  const start = () => call('list');
+  const preview = (page, grant = target) => call('previewExpiry', { pageId: page.pageId, profileId: grant.profileId, grantId: grant.grantId, expiresAtMs: expiry });
+  const replaceVisit = handler => { const previous = visit; visit = request => handler(request, previous); };
+  return { call, local, view, requests, start, preview, replaceVisit, renew: () => { current = { ...connection }; }, blur: () => { authorized = false; } };
+}
+
+test('current linked Community device signs exact Relay expiry and only the Main preview target can commit', async () => {
+  const { call, local, view, requests, start, preview } = await fixture();
+  assert.deepEqual(await call('access'), { canList: true });
+  const page = await start();
+  assert.deepEqual(page.entries, [target, legacy]);
+  assert.deepEqual(requests.at(-1), { path: '/grants/list', body: { cursor: '' } });
+  assert.equal(page.canEdit, true);
+  assert.equal(Object.hasOwn(page, 'head'), false);
+  await assert.rejects(preview(page, legacy), { code: 'INVALID_INPUT' });
+  const first = await preview(page);
+  await call('cancelExpiry', { previewId: first.previewId });
+  await assert.rejects(call('commitExpiry', { previewId: first.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  const confirmation = await preview(page);
+  const result = await call('commitExpiry', { previewId: confirmation.previewId, grantId: 'untrusted edit' });
+  assert.deepEqual(result, { expiresAtMs: expiry });
+  const { body } = requests.at(-1);
+  assert.equal(body.grantId, target.grantId);
+  assert.equal(body.profileId, target.profileId);
+  assert.equal(body.serverId, serverId);
+  assert.equal(body.cutoverDigest, cutoverDigest);
+  assert.equal(body.expectedExpiresAtMs, target.expiresAtMs);
+  assert.equal(body.expiresAtMs, expiry);
+  assert.equal(body.validUntilMs, confirmation.validUntilMs);
+  assert.equal(body.headRevision, head.revision);
+  const frame = shared.signatureFrame('pawtalk-protected-relay-grant-expiry-v1', serverId, cutoverDigest, view.relayId, view.generationId,
+    local.profileId, effectiveProfileId, local.deviceId, head.operation, head.digest, String(head.revision), body.operationId,
+    target.profileId, target.grantId, String(target.expiresAtMs), String(expiry), String(body.validUntilMs));
+  assert.equal(verify(null, frame, createPublicKey(local.device), Buffer.from(body.signature, 'base64url')), true);
+  await assert.rejects(call('commitExpiry', { previewId: confirmation.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  assert.equal(requests.filter(request => request.path === '/grants/expiry').length, 1);
+});
+
+test('absent old wire, isolated view right and malformed projections fail closed', async () => {
+  const old = await fixture();
+  old.replaceVisit(({ path }) => { assert.equal(path, '/access'); return new Response('404 page not found', { status: 404 }); });
+  assert.equal(await old.call('access'), null);
+  const limited = await fixture();
+  limited.view.scopes = 1;
+  assert.deepEqual(await limited.call('access'), { canList: false });
+  await assert.rejects(limited.start(), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.ok(limited.requests.every(({ path }) => path === '/access'));
+  const malformed = await fixture();
+  malformed.view.deviceId = 'e'.repeat(64);
+  await assert.rejects(malformed.call('access'), { code: 'INVALID_API_RESPONSE' });
+  const readOnly = await fixture();
+  readOnly.view.scopes = 3;
+  const page = await readOnly.start();
+  assert.equal(page.canEdit, false);
+  await assert.rejects(readOnly.preview(page), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal(helper.readRelayOperatorPage({ head, grants: { version: 1, observedAtMs: now, entries: [target, target] } }, ''), null);
+});
+
+test('stale head, renewed session and changed document reject an old preview before signing', async () => {
+  for (const change of ['host', 'session', 'document']) {
+    const fixtureState = await fixture();
+    const confirmation = await fixtureState.preview(await fixtureState.start());
+    if (change === 'host') fixtureState.view.head = { ...head, revision: 4 };
+    if (change === 'session') fixtureState.renew();
+    if (change === 'document') fixtureState.blur();
+    await assert.rejects(fixtureState.call('commitExpiry', { previewId: confirmation.previewId }), {
+      code: { host: 'RELAY_GRANT_CHANGED', session: 'RELAY_PREVIEW_EXPIRED', document: 'NOT_CONNECTED' }[change],
+    });
+    assert.ok(fixtureState.requests.every(({ path }) => path !== '/grants/expiry'));
+  }
+});
+
+test('pagination hides the cursor, binds it to the current page and restarts on a stale head', async () => {
+  const fixtureState = await fixture();
+  const entries = Array.from({ length: 8 }, (_, index) => ({ ...target, grantId: 'grant-' + index }));
+  fixtureState.replaceVisit(({ path, body }, previous) => path === '/grants/list' ? Response.json({ head, grants: {
+    version: 1, observedAtMs: now, entries: body.cursor ? [legacy] : entries, ...(!body.cursor && { next: 'c3RyaWN0' }),
+  } }) : previous({ path, body }));
+  const first = await fixtureState.start();
+  assert.equal(first.hasMore, true);
+  assert.equal(Object.hasOwn(first, 'next'), false);
+  const next = await fixtureState.call('list', { pageId: first.pageId, cursor: 'renderer-controlled' });
+  assert.equal(next.hasMore, false);
+  assert.deepEqual(next.entries, [legacy]);
+  assert.equal(fixtureState.requests.at(-1).body.cursor, 'c3RyaWN0');
+  await assert.rejects(fixtureState.call('list', { pageId: first.pageId }), { code: 'RELAY_GRANT_CHANGED' });
+  const refreshed = await fixtureState.start();
+  fixtureState.view.head = { ...head, revision: 4 };
+  await assert.rejects(fixtureState.call('list', { pageId: refreshed.pageId }), { code: 'RELAY_GRANT_CHANGED' });
+});
