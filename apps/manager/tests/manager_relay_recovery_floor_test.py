@@ -479,7 +479,7 @@ class RecoveryFloorTests(unittest.TestCase):
         live['Mounts'].append(dict(Type='volume', Name=volume, Destination='/data', RW=True))
         epoch = (live['Id'], live['State']['Pid'], live['State']['StartedAt'])
         exited = deepcopy(live)
-        exited['State'].update(Pid=0, Status='exited', Running=False)
+        exited['State'].update(Pid=0, Status='exited', Running=False, ExitCode=0)
         with (patch.dict(os.environ, {'DOCKER_HOST': 'tcp://different-daemon.invalid:2375'}),
               patch.object(runtime, 'run', side_effect=[json.dumps([record]).encode() for record in (live, live, exited)]) as inspect,
               ThreadPoolExecutor(max_workers=1) as worker):
@@ -492,10 +492,25 @@ class RecoveryFloorTests(unittest.TestCase):
         changed['State']['StartedAt'] = 'replacement'
         other_volume = deepcopy(exited)
         other_volume['Mounts'][-1]['Name'] = volume + '-other'
-        for rejected in (changed, {**exited, 'RestartCount': 1}, other_volume):
+        nonzero = {**exited, 'State': {**exited['State'], 'ExitCode': 1}}
+        for rejected in (changed, {**exited, 'RestartCount': 1}, other_volume, nonzero):
             with (self.subTest(snapshot=rejected), patch.object(runtime, 'run', return_value=json.dumps([rejected]).encode()),
                   self.assertRaisesRegex(ValueError, 'Terminal Relay checkpoint')):
                 runtime._verify_terminal_relay_epoch(epoch, volume, stopped=True, deadline=time.monotonic()+2)
+
+        automatic = deepcopy(live)
+        automatic['HostConfig']['RestartPolicy']['Name'] = 'unless-stopped'
+        with patch.object(runtime, 'run', side_effect=[json.dumps([automatic]).encode(), b'', json.dumps([live]).encode()]) as docker:
+            runtime._verify_terminal_relay_epoch(epoch, volume, stopped=False, disable_restart=True, deadline=time.monotonic()+2)
+        self.assertEqual([call.args[0] for call in docker.call_args_list], [
+            [*LOCAL_DOCKER, 'inspect', live['Id']], [*LOCAL_DOCKER, 'update', '--restart=no', live['Id']],
+            [*LOCAL_DOCKER, 'inspect', live['Id']],
+        ])
+        automatic['State']['StartedAt'] = 'replacement'
+        with (patch.object(runtime, 'run', return_value=json.dumps([automatic]).encode()) as docker,
+              self.assertRaisesRegex(ValueError, 'epoch changed')):
+            runtime._verify_terminal_relay_epoch(epoch, volume, stopped=False, disable_restart=True, deadline=time.monotonic()+2)
+        docker.assert_called_once()
 
     def test_retired_room_export_is_local_read_only_and_requires_offline_volume(self):
         compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)

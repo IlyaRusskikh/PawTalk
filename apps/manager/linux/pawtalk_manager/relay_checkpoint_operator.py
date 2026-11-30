@@ -1,0 +1,202 @@
+"""Root-only operator command for the exact supervised Linux Relay."""
+
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import struct
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event
+
+from .config import lock
+from .relay_checkpoint_archive import (
+    RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed, export_relay_process_recovery_pair,
+)
+
+
+_SOCKET = 'checkpoint-operator.sock'
+_REQUEST = b'pawtalk-terminal-checkpoint-v1'
+_MAX_RESPONSE = 256
+_ARCHIVE_LIMIT = 64 * 1024**3
+_TIMEOUT = 300
+_SERVER_UID = 65532
+
+
+def _peer(channel):
+    return struct.unpack('3i', channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+
+
+@contextmanager
+def _private_runtime(root):
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, 0, 0o700):
+            raise ValueError('Unqualified Relay operator runtime directory')
+        yield descriptor, f'/proc/self/fd/{descriptor}/{_SOCKET}'
+    finally:
+        os.close(descriptor)
+
+
+def request_relay_checkpoint(runtime_root, supervisor_pid):
+    """Request a stop once, only from the registered systemd process."""
+    with (_private_runtime(runtime_root) as (_, path),
+          socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel):
+        channel.settimeout(5)
+        try:
+            channel.connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise ValueError('Relay checkpoint endpoint unavailable. Check any previous archive outcome before restarting.') from None
+        if _peer(channel) != (supervisor_pid, 0, 0):
+            raise ValueError('Relay operator endpoint does not belong to the registered supervisor')
+        channel.sendall(_REQUEST)
+        channel.settimeout(_TIMEOUT + 5)
+        data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
+    if not data or flags & socket.MSG_TRUNC:
+        raise ValueError('Relay checkpoint outcome was not confirmed')
+    response = json.loads(data)
+    status = response.get('status') if isinstance(response, dict) else None
+    if status in ('not-ready', 'unconfirmed') and set(response) == {'status'}:
+        return response
+    operation = response.get('checkpointOperation') if status is not None else None
+    if (status not in ('published', 'retired', 'retirement-unconfirmed')
+            or set(response) != {'status', 'checkpointOperation'}
+            or not isinstance(operation, str) or not re.fullmatch(r'[a-f0-9]{32}', operation)
+            or operation == '0' * 32):
+        raise ValueError('Invalid Relay checkpoint outcome')
+    return response
+
+
+class RelayCheckpointOperator:
+    def __init__(self, controller, runtime_root):
+        self.controller = controller
+        self.runtime_root = runtime_root
+        self.ready = Event()
+        self.stage = None
+        self.retired = False
+
+    def prepare_stage(self, binding):
+        control = self.controller.directory
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(control, flags)
+        try:
+            info = os.fstat(descriptor)
+            if (info.st_uid, info.st_gid) != (0, 0) or info.st_mode & 0o022:
+                raise ValueError('Unqualified Relay checkpoint Manager directory')
+            try:
+                os.mkdir('relay-checkpoint-staging', 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+            parent = os.open('relay-checkpoint-staging', flags, dir_fd=descriptor)
+            try:
+                info = os.fstat(parent)
+                if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, 0, 0o700):
+                    raise ValueError('Unqualified Relay checkpoint staging parent')
+                self.stage = control / 'relay-checkpoint-staging' / ('checkpoint-stage-' + binding['runtimeId'])
+                os.mkdir(self.stage.name, 0o700, dir_fd=parent)
+                try:
+                    os.chown(self.stage.name, _SERVER_UID, _SERVER_UID, dir_fd=parent, follow_symlinks=False)
+                except BaseException:
+                    os.rmdir(self.stage.name, dir_fd=parent)
+                    raise
+            finally:
+                os.close(parent)
+        finally:
+            os.close(descriptor)
+        return self.stage
+
+    def require_ready(self):
+        if not self.ready.wait(5):
+            raise ValueError('Relay operator control did not become ready')
+
+    def close(self):
+        if self.retired and self.stage is not None:
+            shutil.rmtree(self.stage)
+
+    def serve(self, checkpoint_listener, process, binding, secret, state_binding, cancellation):
+        # Only this supervisor can bind while it holds relay-supervisor.lock.
+        with (_private_runtime(self.runtime_root) as (descriptor, path),
+              socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener):
+            try:
+                prior = os.stat(_SOCKET, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISSOCK(prior.st_mode) or (prior.st_uid, prior.st_gid) != (0, 0):
+                    raise ValueError('Invalid previous Relay operator socket')
+                os.unlink(_SOCKET, dir_fd=descriptor)
+            listener.bind(path)
+            try:
+                os.chmod(_SOCKET, 0o600, dir_fd=descriptor)
+                listener.listen(1)
+                listener.settimeout(0.25)
+                self.ready.set()
+                while not cancellation.is_set():
+                    try:
+                        channel, _ = listener.accept()
+                    except TimeoutError:
+                        continue
+                    with channel:
+                        channel.settimeout(1)
+                        try:
+                            _, uid, gid = _peer(channel)
+                            if (uid, gid) != (0, 0) or channel.recv(len(_REQUEST) + 1) != _REQUEST:
+                                continue
+                        except OSError:
+                            continue
+                        if cancellation.is_set():
+                            return
+                        result = self._capture(checkpoint_listener, process, binding, secret, state_binding, cancellation)
+                        try:
+                            channel.sendall(json.dumps(result).encode('ascii'))
+                        except OSError:
+                            pass  # The capture result is retained on the host.
+                        if result['status'] == 'not-ready':
+                            continue  # No offer or retirement action was started.
+                        # An unconfirmed result can still follow a durable final
+                        # record or a closed broker. Never retry it on this run.
+                        return
+            finally:
+                os.unlink(_SOCKET, dir_fd=descriptor)
+
+    def _capture(self, checkpoint_listener, process, binding, secret, state_binding, cancellation):
+        controller = self.controller
+        deadline = time.monotonic() + _TIMEOUT
+        try:
+            with lock(controller.relay_recovery.lock_file, timeout=5):
+                _, authority = controller._qualified_relay_authority_locked(relay_id=binding['relayId'])
+                if authority['generation'] != binding['generation'] or authority.get('genesisAvailable') is True:
+                    raise ValueError('Relay checkpoint authority is not current')
+                head = authority['committed']
+            process.require_live()
+        except (OSError, ValueError):
+            return {'status': 'not-ready'}
+        scope = tuple(binding[key] for key in ('project', 'relayId', 'generation', 'runtimeId'))
+        observed_head = head['revision'], head['operation'], head['digest']
+
+        def require_paused(request):
+            if (cancellation.is_set() or request.binding != scope or request.head != observed_head
+                    or request.state_binding != state_binding):
+                raise ValueError('Relay checkpoint lost its exact supervised launch')
+            process.require_live()
+
+        try:
+            with checkpoint_listener() as listener:
+                pair = export_relay_process_recovery_pair(
+                    controller, listener, process, binding=binding, head=head, state_binding=state_binding, secret=secret,
+                    attachment_limit=4096, byte_limit=_ARCHIVE_LIMIT, broker_limit=_ARCHIVE_LIMIT,
+                    room_byte_limit=_ARCHIVE_LIMIT, deadline=deadline, require_paused=require_paused)
+        except RelayCheckpointRoomExportFailed as error:
+            self.retired = True
+            return {'status': 'retired', 'checkpointOperation': error.archive_path.stem.removeprefix('relay-checkpoint-')}
+        except RelayCheckpointExportRetirementUnknown as error:
+            return {'status': 'retirement-unconfirmed',
+                    'checkpointOperation': error.archive_path.stem.removeprefix('relay-checkpoint-')}
+        except (OSError, ValueError, RuntimeError):
+            return {'status': 'unconfirmed'}
+        self.retired = True
+        return {'status': 'published', 'checkpointOperation': Path(pair).parent.name.removeprefix('relay-room-')}

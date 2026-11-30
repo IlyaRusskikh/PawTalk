@@ -1189,6 +1189,14 @@ def _relay_supervisor_state():
     return state
 
 
+def _relay_supervisor_main_pid():
+    value = run(['systemctl', 'show', '--property=MainPID', '--value', _RELAY_SUPERVISOR_SERVICE],
+                timeout=5).decode('ascii').strip()
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', value) or not 1 < int(value) < 2**31:
+        raise ValueError('Relay supervisor process is not available')
+    return int(value)
+
+
 def _ensure_relay_notify_unit(controller, registered):
     # Callers hold the registration lock. Recovery and reset are fenced until
     # the unit is published. Releasing the operation lock before touching
@@ -1293,6 +1301,13 @@ def relay_authority_command(controller, args):
             run(['systemctl', args.action, _RELAY_SUPERVISOR_SERVICE])
         return 0
     _registered_relay_unit(controller)
+    if args.action == 'checkpoint-room':
+        from .relay_checkpoint_operator import request_relay_checkpoint
+        if not args.yes or _relay_supervisor_state() != 'active':
+            raise ValueError('Relay checkpoint requires confirmation and an active supervisor')
+        result = request_relay_checkpoint(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid())
+        print(json.dumps(result))
+        return 0 if result['status'] == 'published' else 1
     if args.action == 'stop':
         run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
@@ -1301,16 +1316,24 @@ def relay_authority_command(controller, args):
 
     relay_id = controller.registered_relay_id()
     notify_address = _relay_supervisor_notify_address()
+    from .relay_checkpoint_operator import RelayCheckpointOperator
+    operator = RelayCheckpointOperator(controller, _RELAY_SUPERVISOR_RUNTIME)
 
     def terminate(_signum, _frame):
         raise SystemExit(0)
 
+    def ready():
+        operator.require_ready()
+        _notify_relay_supervisor_ready(notify_address)
+
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True,
-                                         on_ready=lambda: _notify_relay_supervisor_ready(notify_address))
+        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
+                                         checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
+                                         operator_checkpoint=True)
     finally:
         signal.signal(signal.SIGTERM, previous)
+        operator.close()
     return 0
 
 def arguments(argv):
@@ -1369,6 +1392,8 @@ def arguments(argv):
         relay_reset.add_argument('--'+name, required=True)
     relay_reset.add_argument('--generation', help='resume only the reset with this recorded generation')
     relay_reset.add_argument('--yes', action='store_true', required=True)
+    checkpoint = relay_action.add_parser('checkpoint-room', help='Stop the current Server and publish a paired recovery archive')
+    checkpoint.add_argument('--yes', action='store_true', required=True, help='confirm stopping Community and Relay')
     room_candidate = relay_action.add_parser('room-candidate')
     room_candidate.add_argument('--checkpoint', required=True)
     candidate_action = room_candidate.add_mutually_exclusive_group()

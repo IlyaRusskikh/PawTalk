@@ -1309,7 +1309,8 @@ class Controller:
             yield authority['relayId']
 
     def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None,
-                              checkpoint_stage=None, checkpoint_job=None, terminal_checkpoint=False):
+                              checkpoint_stage=None, checkpoint_job=None, terminal_checkpoint=False,
+                              operator_checkpoint=False):
         """Run one supervised Relay launch and an optional trusted checkpoint job.
 
         The paired stage factory receives the fresh runtime binding and owns
@@ -1324,8 +1325,10 @@ class Controller:
         if ((checkpoint_stage is not None or checkpoint_job is not None)
                 and not (callable(checkpoint_stage) and callable(checkpoint_job))):
             raise ValueError('Relay checkpoint staging and job must be enabled together')
-        if terminal_checkpoint and checkpoint_job is None:
+        if (terminal_checkpoint or operator_checkpoint) and checkpoint_job is None:
             raise ValueError('Terminal Relay checkpoint requires a checkpoint job')
+        if terminal_checkpoint and operator_checkpoint:
+            raise ValueError('Relay checkpoint retirement modes conflict')
         from .relay_final_checkpoint import _LOCK_FILE, _invalidate_checkpoint_for_writer_launch_locked
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
@@ -1353,6 +1356,8 @@ class Controller:
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 self.runtime.start_relay(state, config, run_directory, binding, **bootstrap, **stage_options)
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
+            if operator_checkpoint:
+                attachment_options['terminal_checkpoint_on_request'] = True
             with self.runtime.relay_process(state, config, run_directory, **attachment_options) as process:
                 def serve_authority():
                     if on_ready is not None:
@@ -1376,6 +1381,11 @@ class Controller:
                         try:
                             process.require_live()
                             if cancellation.is_set():
+                                return
+                            if operator_checkpoint:
+                                listener_ready.set()
+                                checkpoint_job(lambda: relay_compose_checkpoint_listener(run_directory),
+                                               process, dict(binding), secret, state_binding, cancellation)
                                 return
                             with relay_compose_checkpoint_listener(run_directory) as checkpoint_listener:
                                 listener_ready.set()

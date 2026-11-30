@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import cli, config
+from pawtalk_manager import cli, config, relay_checkpoint_operator
 from pawtalk_manager.controller import Controller
 
 
@@ -52,6 +52,8 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             ['relay-authority', 'provision', '--relay-id', self.relay_id],
             ['relay-authority', 'register', '--unit', 'other.service'],
             ['relay-authority', 'supervise', '--runtime-root', '/tmp/fake'],
+            ['relay-authority', 'checkpoint-room'],
+            ['relay-authority', 'checkpoint-room', '--yes', '--output', '/tmp/foreign'],
         ):
             with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.arguments(invalid)
@@ -336,10 +338,14 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             signal = stack.enter_context(patch.object(cli.signal, 'signal', return_value=previous))
             stack.enter_context(patch.dict(os.environ, {'NOTIFY_SOCKET': '@/relay-testing'}))
             notify = stack.enter_context(patch.object(cli, '_notify_relay_supervisor_ready'))
+            operator = stack.enter_context(patch.object(relay_checkpoint_operator, 'RelayCheckpointOperator')).return_value
 
-            def terminate_fixture(runtime_root, relay_id, *, preserve_mount, on_ready):
+            def terminate_fixture(runtime_root, relay_id, *, preserve_mount, on_ready, checkpoint_stage, checkpoint_job,
+                                  operator_checkpoint):
                 self.assertEqual((runtime_root, relay_id), (Path('/run/pawtalk-relay-authority'), self.relay_id))
                 self.assertIs(preserve_mount, True)
+                self.assertIs(operator_checkpoint, True)
+                self.assertEqual((checkpoint_stage, checkpoint_job), (operator.prepare_stage, operator.serve))
                 on_ready()
                 sig, handler = signal.call_args.args
                 self.assertEqual(sig, cli.signal.SIGTERM)
@@ -351,10 +357,35 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         self.assertEqual(ex.exception.code, 0)
         self.controller.serve_relay_authority.assert_called_once()
         notify.assert_called_once_with('\0/relay-testing')
+        operator.require_ready.assert_called_once()
+        operator.close.assert_called_once()
         self.assertEqual(signal.call_count, 2)
         self.assertEqual(signal.call_args.args, (cli.signal.SIGTERM, previous))
         atomic.assert_not_called()
         run.assert_not_called()
+
+    def test_checkpoint_targets_active_supervisor_and_reports_partial_outcome(self):
+        for active, result, expected in (
+            (True, {'status': 'published', 'checkpointOperation': 'a' * 32}, 0),
+            (True, {'status': 'retired', 'checkpointOperation': 'a' * 32}, 1),
+            (False, None, None),
+        ):
+            with self.subTest(active=active, result=result):
+                stack, atomic, run = self.host_operations()
+                with stack, redirect_stdout(io.StringIO()) as output:
+                    stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat()))
+                    stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
+                    request = stack.enter_context(patch.object(relay_checkpoint_operator, 'request_relay_checkpoint', return_value=result))
+                    run.side_effect = [b'active\n', b'1234\n'] if active else [b'inactive\n']
+                    if active:
+                        self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('checkpoint-room', '--yes')), expected)
+                        self.assertEqual(json.loads(output.getvalue()), result)
+                        request.assert_called_once_with(Path('/run/pawtalk-relay-authority'), 1234)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'active supervisor'):
+                            cli.relay_authority_command(self.controller, self.arguments('checkpoint-room', '--yes'))
+                        request.assert_not_called()
+                atomic.assert_not_called()
 
     def test_supervise_requires_a_notification_address_before_starting(self):
         stack, atomic, run = self.host_operations()

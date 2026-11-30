@@ -336,6 +336,7 @@ class RelayRuntimeProcess:
         if verify is None:
             raise ValueError('Relay Server launch is not qualified for terminal checkpoint')
         descriptor = self.fileno()
+        require_paused()
         verify(stopped=False, deadline=signal_deadline)
         require_paused()
         self.require_live()
@@ -436,32 +437,42 @@ def _relay_authority_mount_matches(info, run_directory):
             and mounts[0].get('RW') is False and mounts[0].get('Source') == str(run_directory))
 
 
-def _require_terminal_relay_container(info, volume):
+def _require_terminal_relay_container(info, volume, *, allow_automatic_restart=False):
     policy = (info.get('HostConfig') or {}).get('RestartPolicy') or {}
     mounts = [entry for entry in info.get('Mounts') or [] if isinstance(entry.get('Destination'), str)
               and (entry['Destination'] == '/data' or entry['Destination'].startswith('/data/'))]
-    if (policy.get('Name') != 'no' or type(info.get('RestartCount')) is not int or info['RestartCount'] != 0):
+    allowed = ('no', 'unless-stopped') if allow_automatic_restart else ('no',)
+    if (policy.get('Name') not in allowed or type(info.get('RestartCount')) is not int or info['RestartCount'] != 0):
         raise ValueError('Terminal Relay checkpoint requires Docker restart policy disabled')
     if (len(mounts) != 1 or mounts[0].get('Destination') != '/data' or mounts[0].get('Type') != 'volume'
             or mounts[0].get('Name') != volume or mounts[0].get('RW') is not True):
         raise ValueError('Terminal Relay checkpoint requires the exact managed room volume')
 
 
-def _verify_terminal_relay_epoch(epoch, volume, *, stopped, deadline):
+def _verify_terminal_relay_epoch(epoch, volume, *, stopped, deadline, disable_restart=False):
     container_id, pid, started_at = epoch
     # The checkpoint executor does not inherit relay_reset_daemon's ContextVar.
     command = ['docker', '--host', _RELAY_LOCAL_HOST, 'inspect', container_id]
     while (remaining := deadline - time.monotonic()) > 0:
         info, = json.loads(run(command, env=_docker_cli_env(), timeout=remaining))
-        _require_terminal_relay_container(info, volume)
+        _require_terminal_relay_container(info, volume, allow_automatic_restart=not stopped and disable_restart)
         state = info.get('State') or {}
         if (info.get('Id') != container_id or state.get('StartedAt') != started_at
                 or state.get('Restarting') is not False or state.get('Paused') is not False
                 or type(state.get('Pid')) is not int):
             raise ValueError('Terminal Relay checkpoint container epoch changed')
         running = state.get('Running') is True and state.get('Status') == 'running' and state['Pid'] == pid
-        exited = state.get('Running') is False and state.get('Status') == 'exited' and state['Pid'] == 0
+        exited = (state.get('Running') is False and state.get('Status') == 'exited' and state['Pid'] == 0
+                  and type(state.get('ExitCode')) is int and state['ExitCode'] == 0)
         if (exited if stopped else running) and time.monotonic() < deadline:
+            if not stopped and disable_restart and info['HostConfig']['RestartPolicy']['Name'] != 'no':
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                run(['docker', '--host', _RELAY_LOCAL_HOST, 'update', '--restart=no', container_id],
+                    env=_docker_cli_env(), timeout=remaining)
+                disable_restart = False
+                continue
             return
         if not stopped or not running:
             raise ValueError('Terminal Relay checkpoint container epoch changed')
@@ -894,7 +905,7 @@ class Runtime:
 
     @contextmanager
     def relay_process(self, state, config, run_directory, *, checkpoint_directory=None, checkpoint_state_binding=None,
-                      checkpoint_binding=None, terminal_checkpoint=False):
+                      checkpoint_binding=None, terminal_checkpoint=False, terminal_checkpoint_on_request=False):
         """Hold a qualified one-launch Compose process reference for Relay."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay process binding requires the local host Manager')
@@ -902,7 +913,7 @@ class Runtime:
         if not run_directory.is_absolute() or not require_compatible_relay_server(self.control, state, windows=False):
             raise ValueError('Missing verified Relay Compose launch')
         _require_relay_checkpoint_state_option(checkpoint_directory, checkpoint_state_binding)
-        if terminal_checkpoint and checkpoint_directory is None:
+        if (terminal_checkpoint or terminal_checkpoint_on_request) and checkpoint_directory is None:
             raise ValueError('Terminal Relay checkpoint requires pinned staging')
         if checkpoint_directory is None:
             if checkpoint_binding is not None:
@@ -938,10 +949,11 @@ class Runtime:
                 require_stage()
                 if stage_fd is not None:
                     process._bind_checkpoint_staging(stage_fd, require_stage)
-                if terminal_checkpoint:
+                if terminal_checkpoint or terminal_checkpoint_on_request:
                     volume = state['volume']
                     process._checkpoint_stop_volume = volume
-                    process._checkpoint_stop_verifier = lambda **checks: _verify_terminal_relay_epoch(epoch, volume, **checks)
+                    process._checkpoint_stop_verifier = lambda **checks: _verify_terminal_relay_epoch(
+                        epoch, volume, disable_restart=terminal_checkpoint_on_request, **checks)
                 process.require_live()
                 yield process
             finally:
