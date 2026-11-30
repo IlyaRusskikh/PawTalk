@@ -67,6 +67,7 @@ function fixture(t) {
   let currentTime = at;
   let confirm = () => true;
   let changes = 0;
+  const clipboard = [];
   const show = t.mock.fn(async choice => confirm(choice));
   const scope = { localDeviceId: originalDevice, peerProfileId: issuer.profileId };
   const withSelectionAccess = t.mock.fn(async work => {
@@ -84,12 +85,14 @@ function fixture(t) {
       const captured = epoch;
       return () => { if (captured !== epoch) throw new Error('Document changed'); };
     },
-    withSelectionAccess, confirmChoice: show, onChanged: () => { changes++; }, now: () => currentTime,
+    withSelectionAccess, confirmChoice: show, copyReport: text => clipboard.push(JSON.parse(text)),
+    onChanged: () => { changes++; }, now: () => currentTime,
   });
-  return { issuer, show, event, scope, choices, storage, withSelectionAccess, changes: () => changes,
+  return { issuer, show, event, scope, choices, storage, withSelectionAccess, clipboard, changes: () => changes,
     preview: (...args) => handlers.get('friends-relay-choice-preview')(event, ...args),
     list: (...args) => handlers.get('friends-relay-selections-list')(event, ...args),
     denylist: (...args) => handlers.get('friends-relay-denylist-read')(event, ...args),
+    copyReport: (...args) => handlers.get('friends-relay-report-copy')(event, ...args),
     setDenied: (...args) => handlers.get('friends-relay-denylist-change')(event, ...args),
     reviewRevoke: (...args) => handlers.get('friends-relay-revoke-preview')(event, ...args),
     apply: (...args) => handlers.get('friends-relay-choice-apply')(event, ...args),
@@ -136,6 +139,37 @@ test('a local Relay ID block suppresses signed choices, survives local route rem
   assert.deepEqual(await f.setDenied({ relayId: firstRoute.relayId, denied: false }), { status: 'updated' });
   assert.deepEqual((await f.preview(signed)).choices.map(choice => choice.route), [firstRoute, secondRoute]);
   assert.equal((await f.choices.read(f.scope)).route, null);
+});
+
+test('a report copies only deliberate data for the exact Relay, including after a local Relay block', async t => {
+  const f = fixture(t);
+  const peerProfileId = f.issuer.profileId;
+  const input = { peerProfileId, route: firstRoute, includePeerProfileId: false, details: '  Repeated unsolicited requests  ' };
+  const unavailable = { status: 'unavailable' };
+  const signed = card(f.issuer, [firstRoute, secondRoute]);
+  const preview = await f.preview(signed);
+  assert.equal((await f.apply(preview.choices[0].token)).status, 'selected');
+  assert.deepEqual(await f.copyReport(input), unavailable);
+  await f.accept(f.issuer, 'Local alias');
+  assert.deepEqual(await f.copyReport({ ...input, route: secondRoute }), unavailable);
+  assert.deepEqual(await f.copyReport({ ...input, details: '' }), unavailable);
+  assert.deepEqual(await f.copyReport({ ...input, details: 'x'.repeat(2001) }), unavailable);
+  assert.deepEqual(await f.copyReport({ ...input, includeHistory: true }), unavailable);
+  assert.deepEqual(f.clipboard, []);
+  assert.deepEqual(await f.setDenied({ relayId: firstRoute.relayId, peerProfileId, denied: true }), { status: 'updated' });
+  const basic = { type: 'pawtalk-relay-report', version: 1,
+    relay: { origin: firstRoute.origin, id: firstRoute.relayId, generationId: firstRoute.generationId },
+    details: 'Repeated unsolicited requests' };
+  assert.deepEqual(await f.copyReport(input), { status: 'copied' });
+  assert.deepEqual(await f.copyReport({ ...input, includePeerProfileId: true }), { status: 'copied' });
+  assert.deepEqual(f.clipboard, [basic, { ...basic, peerProfileId }]);
+  const stale = f.copyReport(input);
+  f.navigate();
+  assert.deepEqual(await stale, unavailable);
+  const remove = await f.reviewRevoke(peerProfileId);
+  assert.equal((await f.apply(remove.choices[0].token)).status, 'revoked');
+  assert.deepEqual(await f.copyReport(input), unavailable);
+  assert.equal(f.clipboard.length, 2);
 });
 
 test('Relay list returns only protected selections for confirmed contacts and fences continuation', async t => {

@@ -281,6 +281,8 @@ interface Window {
     readFriendsRelayDenylist?(): Promise<{ status: 'ready'; relayIds: string[] } | { status: 'unavailable' }>;
     changeFriendsRelayDenylist?(input: { relayId: string } & ({ denied: true; peerProfileId: string } | { denied: false })):
       Promise<{ status: 'updated' | 'unchanged' | 'unavailable' }>;
+    copyFriendsRelayReport?(input: { peerProfileId: string; route: FriendsRelaySelectionRow['route'];
+      includePeerProfileId: boolean; details: string }): Promise<{ status: 'copied' | 'unavailable' }>;
     probeFriendsRelaySelection?(peerId: string, route: FriendsRelaySelectionRow['route']): Promise<FriendsRelaySelectionProbeResult>;
     previewFriendsRelayRevocation?(peerId: string): Promise<FriendsRelayChoicePreview>;
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;

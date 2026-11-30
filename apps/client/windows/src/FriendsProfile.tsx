@@ -55,6 +55,7 @@ type FriendsProfileAccess = {
   relayNodes?: NonNullable<NonNullable<Window['desktop']>['listFriendsRelaySelections']>;
   probeRelayNode?: NonNullable<NonNullable<Window['desktop']>['probeFriendsRelaySelection']>;
   relayDenylist?: FriendsRelayDenylistAccess;
+  copyRelayReport?: NonNullable<NonNullable<Window['desktop']>['copyFriendsRelayReport']>;
   firstContact?: FriendsFirstContactAccess;
   onPrivacyClear?(callback: () => void): () => void;
 };
@@ -69,7 +70,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections, probeFriendsRelaySelection,
-    readFriendsRelayDenylist, changeFriendsRelayDenylist,
+    readFriendsRelayDenylist, changeFriendsRelayDenylist, copyFriendsRelayReport,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     requestFriendsAttachmentDownload,
@@ -120,6 +121,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       probeRelayNode: onFriendsHistoryCleared ? probeFriendsRelaySelection : undefined,
       relayDenylist: readFriendsRelayDenylist && changeFriendsRelayDenylist && onFriendsHistoryCleared
         ? { read: readFriendsRelayDenylist, change: changeFriendsRelayDenylist } : undefined,
+      copyRelayReport: onFriendsHistoryCleared ? copyFriendsRelayReport : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
@@ -166,7 +168,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, recovery, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, relayDenylist, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
+  probeRelayNode, relayDenylist, copyRelayReport, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
   onOpenRelayNodes, onLeaveRelayNodes, railSearchHost, notificationTarget, onNotificationHandled }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -483,7 +485,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
       <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} relayChoices={relayChoices} firstContact={firstContact} onClear={onPrivacyClear}/>}
     {state.status === 'ready' && page === 'relay-nodes' && relayNodes && onPrivacyClear &&
       <FriendsRelayNodes key={state.profileId} list={relayNodes} inspect={inspectContactCard} choices={relayChoices}
-        probe={probeRelayNode} denylist={relayDenylist} onClear={onPrivacyClear} onBack={onLeaveRelayNodes}/>}
+        probe={probeRelayNode} denylist={relayDenylist} copyReport={copyRelayReport} onClear={onPrivacyClear} onBack={onLeaveRelayNodes}/>}
     {state.status === 'ready' && page !== 'friends' && railSearchHost && history?.search &&
       <FriendsRailHistorySearch key={state.profileId + ':' + page} host={railSearchHost} search={history.search} onClear={history.onClear}/>}
     {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}

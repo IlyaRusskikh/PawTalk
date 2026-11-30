@@ -2,6 +2,7 @@
 
 const { randomBytes } = require('node:crypto');
 const { readVerifiedContactCard } = require('./friends-contact-exchange.cjs');
+const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
@@ -23,7 +24,7 @@ async function canChoose(scope, peerProfileId, peerRoot, tx) {
 }
 
 function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument,
-  withSelectionAccess, confirmChoice, onChanged, onPolicyChanged, now = Date.now }) {
+  withSelectionAccess, confirmChoice, copyReport, onChanged, onPolicyChanged, now = Date.now }) {
   const staged = new Map();
   const listCursors = new Map();
   let turn = 0;
@@ -96,6 +97,43 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
       document();
       return policy ? { status: 'ready', relayIds: policy.deniedRelayIds } : { status: 'unavailable' };
     } catch { authorized(event); return { status: 'unavailable' }; }
+  });
+
+  ipcMain.handle('friends-relay-report-copy', async (event, input, ...extra) => {
+    authorized(event);
+    const unavailable = { status: 'unavailable' };
+    if (extra.length || typeof copyReport !== 'function' || !input || typeof input !== 'object' ||
+        Reflect.ownKeys(input).length !== 4 || !['peerProfileId', 'route', 'includePeerProfileId', 'details'].every(key => Object.hasOwn(input, key))) {
+      return unavailable;
+    }
+    const { peerProfileId, route, includePeerProfileId, details } = input;
+    if (!isId(peerProfileId) || typeof includePeerProfileId !== 'boolean' || typeof details !== 'string' ||
+        details.length > 2000 || !details.trim() || !readPrivateContactCardRoutes([route]) || !isId(route.generationId)) return unavailable;
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      return await withSelectionAccess(async scope => {
+        const { profileId, localDeviceId, storage, requireCurrent } = scope;
+        if (peerProfileId === profileId || !requireCurrent()) return unavailable;
+        const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+        const report = await storage.transaction(async tx => {
+          const { pair } = await pairs.readPairFromTransaction(tx, profileId, peerProfileId) ?? {};
+          const selected = await readFriendsRelaySelectionFromTransaction(tx, { localProfileId: profileId, localDeviceId, peerProfileId });
+          const at = now();
+          if (!Number.isSafeInteger(at) || !pair?.friendSinceMs || pair.blocked || pair.changedAtMs > at || !selected.route ||
+              !['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(key => selected.route[key] === route[key])) return null;
+          return JSON.stringify({ type: 'pawtalk-relay-report', version: 1,
+            relay: { origin: route.origin, id: route.relayId, generationId: route.generationId },
+            ...(includePeerProfileId && { peerProfileId }), details: details.trim() }, null, 2);
+        });
+        authorized(event);
+        foreground();
+        document();
+        if (!report || !requireCurrent()) return unavailable;
+        copyReport(report);
+        return { status: 'copied' };
+      }) ?? unavailable;
+    } catch { authorized(event); return unavailable; }
   });
 
   ipcMain.handle('friends-relay-denylist-change', async (event, input, ...extra) => {

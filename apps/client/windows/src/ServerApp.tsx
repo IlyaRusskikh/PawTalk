@@ -1949,6 +1949,7 @@ export function ServerApp() {
       relayNodes={!onboarding && friendsAvailable && friendsAccess?.relayNodes && friendsAccess.onPrivacyClear ? {
         list: friendsAccess.relayNodes, onClear: friendsAccess.onPrivacyClear,
         inspect: friendsAccess.inspectContactCard, choices: friendsAccess.relayChoices, probe: friendsAccess.probeRelayNode,
+        denylist: friendsAccess.relayDenylist, copyReport: friendsAccess.copyRelayReport,
       } : undefined}
       onOpenProfileDevices={onboarding ? undefined : openProfileDevices} protectedProfile={!onboarding && protectedState ? {
       serverId:selected, profileId:protectedState.profileId, canEdit:!!protectedState.canEditOwnNickname,

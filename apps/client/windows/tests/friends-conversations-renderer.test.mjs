@@ -2490,12 +2490,13 @@ async function run() {
   delete window.desktop.readFriendsRelayDiagnostics;
 
   const relayLists = [], relayPreviews = [], relayChanges = [], relayProbes = [];
-  const denyChanges = [];
+  const denyChanges = [], relayReports = [];
   let deniedRelays = [];
   const route = { origin:'https://selected.example', relayId:'a'.repeat(64), generationId:'b'.repeat(64), tlsFingerprint:'c'.repeat(64) };
   const node = { peerProfileId:peerId, alias:'Confirmed contact', route };
   const relayMethods = Object.fromEntries(['listFriendsRelaySelections','probeFriendsRelaySelection','inspectFriendsContactCard','previewFriendsRelayChoices',
-    'previewFriendsRelayRevocation','applyFriendsRelayChoice','readFriendsRelayDenylist','changeFriendsRelayDenylist'].map(key => [key, window.desktop[key]]));
+    'previewFriendsRelayRevocation','applyFriendsRelayChoice','readFriendsRelayDenylist','changeFriendsRelayDenylist',
+    'copyFriendsRelayReport'].map(key => [key, window.desktop[key]]));
   window.desktop.listFriendsRelaySelections = (...args) => deferred(relayLists, args);
   window.desktop.probeFriendsRelaySelection = (...args) => deferred(relayProbes, args);
   window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
@@ -2504,6 +2505,7 @@ async function run() {
   window.desktop.applyFriendsRelayChoice = (...args) => deferred(relayChanges, args);
   window.desktop.readFriendsRelayDenylist = async () => ({ status:'ready', relayIds:deniedRelays });
   window.desktop.changeFriendsRelayDenylist = (...args) => deferred(denyChanges, args);
+  window.desktop.copyFriendsRelayReport = (...args) => deferred(relayReports, args);
   await enterFriends([{ peerId }]);
   const relayOpen = opens.length;
   await click(peerId);
@@ -2583,6 +2585,32 @@ async function run() {
     'A locally blocked Relay lost its selected contact or did not enter the denylist');
   check(shown(node.alias) && !button('Проверить связь') && relayProbes.length === 3 && relayChanges.length === 1,
     'Blocking a Relay probed it or removed the preserved selected contact');
+  const reportTrigger = button('Подготовить жалобу');
+  reportTrigger.click();
+  const reportDialog = () => document.querySelector('dialog[open][aria-label="Жалоба оператору Relay"]');
+  const reportPanel = await until(reportDialog, 'No operator report for the blocked Relay');
+  const reportNote = reportPanel.querySelector('textarea');
+  const includeContact = reportPanel.querySelector('input[type="checkbox"]');
+  const copyReport = [...reportPanel.querySelectorAll('button')].find(item => item.textContent === 'Скопировать жалобу');
+  check(reportPanel.textContent.includes(route.origin) && reportPanel.textContent.includes(route.generationId) &&
+    !includeContact.checked && copyReport.disabled && relayReports.length === 0, 'Report did not stage only the intended Relay');
+  const reportText = 'Selected note for the operator';
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(reportNote, reportText);
+  reportNote.dispatchEvent(new Event('input', { bubbles:true }));
+  await until(() => !copyReport.disabled, 'A manually entered note did not enable report export');
+  copyReport.click();
+  (await request(relayReports, 0, [{ peerProfileId:peerId, route, includePeerProfileId:false, details:reportText }]))
+    .resolve({ status:'copied' });
+  await until(() => reportPanel.textContent.includes('Жалоба скопирована.'), 'The report export did not confirm the explicit copy');
+  includeContact.click();
+  await until(() => reportPanel.textContent.includes(peerId), 'The selected contact ID was not previewed');
+  copyReport.click();
+  (await request(relayReports, 1, [{ peerProfileId:peerId, route, includePeerProfileId:true, details:reportText }]))
+    .resolve({ status:'copied' });
+  await until(() => reportPanel.textContent.includes('Жалоба скопирована.'), 'Report with contact ID did not confirm export');
+  reportPanel.querySelector('.modal-actions button').click();
+  await until(() => !reportDialog() && document.activeElement === reportTrigger, 'Closing a report did not restore focus');
+  check(relayProbes.length === 3 && !reportDialog(), 'Preparing a report tried to contact a Relay');
   await click('Разблокировать Relay');
   deniedRelays = [];
   (await request(denyChanges, 1, [{ relayId:route.relayId, denied:false }])).resolve({ status:'updated' });

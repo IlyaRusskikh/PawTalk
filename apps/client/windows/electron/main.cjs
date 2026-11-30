@@ -587,7 +587,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
-    withSelectionAccess: withRelaySelection,
+    withSelectionAccess: withRelaySelection, copyReport: text => clipboard.writeText(text),
     onPolicyChanged() {
       void history.resumeOutbox();
       ownDeviceRelay?.wake();

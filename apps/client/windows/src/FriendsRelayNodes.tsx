@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsContactCardVerifier, sameRelayRoute, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { t } from './i18n';
+import { Modal } from './Modal';
 import { Button } from './ui/Button';
 
 type ListRoutes = NonNullable<NonNullable<Window['desktop']>['listFriendsRelaySelections']>;
 type ProbeRoute = NonNullable<NonNullable<Window['desktop']>['probeFriendsRelaySelection']>;
 type Desktop = NonNullable<Window['desktop']>;
+type CopyReport = NonNullable<Desktop['copyFriendsRelayReport']>;
 export type FriendsRelayDenylistAccess = { read: NonNullable<Desktop['readFriendsRelayDenylist']>;
   change: NonNullable<Desktop['changeFriendsRelayDenylist']> };
 type Ready = Extract<FriendsRelaySelectionPage, { status: 'ready' }>;
@@ -26,12 +28,13 @@ function retainedProbes(previous: Map<string, Probe>, page: Ready, replace: bool
   return updated;
 }
 
-export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onClear, onBack }: {
+export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, copyReport, onClear, onBack }: {
   list: ListRoutes;
   inspect?: NonNullable<NonNullable<Window['desktop']>['inspectFriendsContactCard']>;
   choices?: FriendsRelayChoiceAccess;
   probe?: ProbeRoute;
   denylist?: FriendsRelayDenylistAccess;
+  copyReport?: CopyReport;
   onClear(callback: () => void): () => void;
   onBack?(): void;
 }) {
@@ -39,6 +42,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onC
   const [working, setWorking] = useState(false);
   const [failed, setFailed] = useState(false);
   const [showCard, setShowCard] = useState(false);
+  const [report, setReport] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [observations, setObservations] = useState(() => new Map<string, Probe>());
   const [checking, setChecking] = useState<string>();
   const [deniedRelayIds, setDeniedRelayIds] = useState<string[]>();
@@ -46,6 +50,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onC
   const active = useRef<symbol | null>(null);
   const add = useRef<HTMLButtonElement>(null);
   const restoreAddFocus = useRef(false);
+  const restoreReportFocus = useRef<HTMLButtonElement>(null);
   const readDenylist = denylist?.read;
 
   const operate = useCallback(async (work: (mayDisplay: () => boolean) => Promise<void>) => {
@@ -101,10 +106,12 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onC
       setWorking(false);
       setFailed(false);
       setShowCard(false);
+      setReport(undefined);
       setObservations(new Map());
       setChecking(undefined);
       setDeniedRelayIds(undefined);
       restoreAddFocus.current = false;
+      restoreReportFocus.current = null;
     }
     function focus() {
       if (document.hidden || !document.hasFocus() || access.current) return;
@@ -142,6 +149,12 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onC
     restoreAddFocus.current = false;
     add.current?.focus();
   }, [showCard, working]);
+
+  useLayoutEffect(() => {
+    if (report || !restoreReportFocus.current) return;
+    restoreReportFocus.current.focus();
+    restoreReportFocus.current = null;
+  }, [report]);
 
   function revoke(row: FriendsRelaySelectionRow) {
     if (!choices) return;
@@ -224,20 +237,22 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onC
     {rows.length ? <table>
       <thead><tr><th scope="col">{t('Доступность Relay')}</th><th scope="col">{t('Узел доставки')}</th>
         <th scope="col">{t('Контакт')}</th>
-        {(probe || choices || denylist) && <th scope="col">{t('Действия')}</th>}</tr></thead>
+        {(probe || choices || denylist || copyReport) && <th scope="col">{t('Действия')}</th>}</tr></thead>
       <tbody>{measured.map(({ row, result, availability }) =>
         <tr key={row.peerProfileId}>
           <td><span role="status" className="friends-relay-availability" data-availability={availability}>
             {row.blocked ? t('Заблокирован на этом устройстве') : probe ? probeLabel(result, checking === row.peerProfileId) : t('Проверка недоступна')}
           </span></td>
           <td><bdi>{row.route.origin}</bdi></td><td><bdi>{row.alias ?? row.peerProfileId}</bdi></td>
-          {(probe || choices || denylist) && <td><div className="friends-relay-node-actions">
+          {(probe || choices || denylist || copyReport) && <td><div className="friends-relay-node-actions">
             {probe && !row.blocked && <Button type="button" aria-disabled={working || undefined} onClick={() => checkRoute(row)}>
               {t('Проверить связь')}
             </Button>}
             {choices && <Button type="button" disabled={working} onClick={() => revoke(row)}>{t('Отключить для контакта')}</Button>}
             {denylist && !row.blocked && <Button type="button" disabled={working || !deniedRelayIds}
               onClick={() => updateDenylist({ relayId: row.route.relayId, peerProfileId: row.peerProfileId, denied: true })}>{t('Заблокировать Relay')}</Button>}
+            {copyReport && <Button type="button" aria-haspopup="dialog" disabled={working}
+              onClick={event => setReport({ row, trigger: event.currentTarget })}>{t('Подготовить жалобу')}</Button>}
           </div></td>}
         </tr>)}</tbody>
     </table> : page && next === null && <p role="status">{t('Для подтверждённых контактов пока не выбраны узлы.')}</p>}
@@ -253,7 +268,52 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, onC
     </section>}
     {showCard && inspect && choices && <FriendsContactCardVerifier inspect={inspect} relayChoices={choices} onClear={onClear}
       onClose={() => { restoreAddFocus.current = true; setShowCard(false); void refresh(); }}/>}
+    {report && copyReport && <RelayReportDialog row={report.row} copy={copyReport} onClose={() => {
+      restoreReportFocus.current = report.trigger;
+      setReport(undefined);
+    }}/>}
   </div>;
+}
+
+function RelayReportDialog({ row, copy, onClose }: { row: FriendsRelaySelectionRow; copy: CopyReport; onClose(): void }) {
+  const [details, setDetails] = useState('');
+  const [includePeerProfileId, setIncludePeerProfileId] = useState(false);
+  const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'unavailable'>('idle');
+  const { peerProfileId, route } = row;
+
+  async function copySelection() {
+    if (status === 'copying' || !details.trim() || document.hidden || !document.hasFocus()) return;
+    setStatus('copying');
+    const result = await copy({ peerProfileId, route, includePeerProfileId, details }).catch(() => ({ status: 'unavailable' as const }));
+    setStatus(result.status);
+  }
+
+  return <Modal title={t('Жалоба оператору Relay')} className="friends-relay-report-dialog" onClose={onClose}
+    error={status === 'unavailable' ? t('Не удалось скопировать жалобу. Проверьте выбранный маршрут.') : undefined}>
+    <p>{t('Скопируйте жалобу и передайте её оператору этого Relay самостоятельно.')}</p>
+    <dl>
+      <dt>{t('Адрес Relay')}</dt><dd><bdi>{route.origin}</bdi></dd>
+      <dt>{t('ID Relay')}</dt><dd><bdi>{route.relayId}</bdi></dd>
+      <dt>{t('Поколение Relay')}</dt><dd><bdi>{route.generationId}</bdi></dd>
+    </dl>
+    <div className="form-fields">
+      <label>{t('Описание для оператора')}
+        <textarea autoFocus rows={4} maxLength={2000} value={details} disabled={status === 'copying'}
+          onChange={event => { setDetails(event.currentTarget.value); setStatus('idle'); }}/>
+      </label>
+      <label className="relay-report-include"><input type="checkbox" checked={includePeerProfileId} disabled={status === 'copying'} onChange={event => {
+        setIncludePeerProfileId(event.currentTarget.checked);
+        setStatus('idle');
+      }}/>{t('Включить ID контакта')}</label>
+      {includePeerProfileId && <bdi>{peerProfileId}</bdi>}
+    </div>
+    {status === 'copied' && <p role="status">{t('Жалоба скопирована.')}</p>}
+    <div className="modal-actions">
+      <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
+      <Button type="button" variant="primary" disabled={status === 'copying' || !details.trim()}
+        onClick={() => void copySelection()}>{t('Скопировать жалобу')}</Button>
+    </div>
+  </Modal>;
 }
 
 function routeAvailability(result?: FriendsRelaySelectionProbeResult) {
