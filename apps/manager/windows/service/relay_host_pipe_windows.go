@@ -189,7 +189,16 @@ func (host *windowsRelayHostPipe) matchesPeer() bool {
 // The handler receives the existing authority JSON inside its length frame.
 // It must honor context and the liveness callback before committing or signing.
 func (host *windowsRelayHostPipe) serve(ctx context.Context, handle func(context.Context, []byte, func() bool) ([]byte, error)) error {
-	defer host.close()
+	return host.serveWithLoss(ctx, handle, nil)
+}
+
+func (host *windowsRelayHostPipe) serveWithLoss(ctx context.Context, handle func(context.Context, []byte, func() bool) ([]byte, error), observeStop func()) error {
+	defer func() {
+		if observeStop != nil {
+			observeStop()
+		}
+		host.close()
+	}()
 	if handle == nil {
 		return errWindowsRelayPeer
 	}

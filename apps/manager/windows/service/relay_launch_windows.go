@@ -77,6 +77,7 @@ func verifyWindowsServerSCMRegistration(config mgr.Config, launcher, root string
 type windowsRelaySuspendedChild struct {
 	process               windows.ProcessInformation
 	provision, job        windows.Handle
+	stopInput             windows.Handle
 	inheritedManagerValue uint64
 	inheritedPayloadValue uint64
 	resumed               bool
@@ -95,6 +96,12 @@ func createWindowsRelaySuspendedChild(exe string, command func(readHandle window
 func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHandle windows.Handle) []string,
 	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
 	payload windows.Handle, service *windows.SID) (*windowsRelaySuspendedChild, error) {
+	return createWindowsRelaySuspendedChildWithInput(exe, command, workDir, environment, token, descriptor, payload, service, false)
+}
+
+func createWindowsRelaySuspendedChildWithInput(exe string, command func(readHandle windows.Handle) []string,
+	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
+	payload windows.Handle, service *windows.SID, managedInput bool) (*windowsRelaySuspendedChild, error) {
 	if !filepath.IsAbs(exe) || !filepath.IsAbs(workDir) || command == nil || descriptor == nil {
 		return nil, errWindowsRelayBootstrap
 	}
@@ -177,6 +184,29 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 		handles = append(handles, payloadHandle)
 		holder.inheritedPayloadValue = uint64(payloadHandle)
 	}
+	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
+	startup.Cb = uint32(unsafe.Sizeof(startup))
+	if managedInput {
+		var input windows.Handle
+		inputSecurity := inherit
+		inputSecurity.InheritHandle = 0
+		if err := windows.CreatePipe(&input, &holder.stopInput, &inputSecurity, 0); err != nil {
+			return nil, err
+		}
+		defer windows.CloseHandle(input)
+		if err := windows.SetHandleInformation(input, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+			return nil, err
+		}
+		null, err := windows.CreateFile(wide("NUL"), windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			&inherit, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer windows.CloseHandle(null)
+		startup.Flags = windows.STARTF_USESTDHANDLES
+		startup.StdInput, startup.StdOutput, startup.StdErr = input, null, null
+		handles = append(handles, input, null)
+	}
 	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
 		unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
 		return nil, err
@@ -186,8 +216,6 @@ func createWindowsRelaySuspendedChildWithPayload(exe string, command func(readHa
 	if err := attributes.Update(windowsServerJobListAttribute, unsafe.Pointer(&holder.job), unsafe.Sizeof(holder.job)); err != nil {
 		return nil, err
 	}
-	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
-	startup.Cb = uint32(unsafe.Sizeof(startup))
 	security := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: descriptor}
 	argv := append([]string{exe}, command(read)...)
@@ -340,6 +368,10 @@ func (child *windowsRelaySuspendedChild) resumeWithScope(pipe string, secret [32
 }
 
 func (child *windowsRelaySuspendedChild) close() {
+	if child.stopInput != 0 {
+		windows.CloseHandle(child.stopInput)
+		child.stopInput = 0
+	}
 	if child.provision != 0 {
 		windows.CloseHandle(child.provision)
 		child.provision = 0

@@ -83,6 +83,11 @@ func shippedWindowsRelayWorker(installer string) (string, error) {
 
 func startWindowsRelayAuthorityWorker(ctx context.Context, server windows.Handle, binding windowsRelayWorkerBinding,
 	secret [32]byte, command func(context.Context, []string) *exec.Cmd) (*windowsRelayAuthorityWorker, error) {
+	return startWindowsRelayAuthorityWorkerWithLoss(ctx, server, binding, secret, command, nil)
+}
+
+func startWindowsRelayAuthorityWorkerWithLoss(ctx context.Context, server windows.Handle, binding windowsRelayWorkerBinding,
+	secret [32]byte, command func(context.Context, []string) *exec.Cmd, observeStop func()) (*windowsRelayAuthorityWorker, error) {
 	if ctx.Err() != nil || !windowsRelayProcessAlive(server) || secret == ([32]byte{}) {
 		return nil, errWindowsRelayPeer
 	}
@@ -103,7 +108,13 @@ func startWindowsRelayAuthorityWorker(ctx context.Context, server windows.Handle
 		handles = append(handles, syscall.Handle(handle))
 		args = append(args, strconv.FormatUint(uint64(handle), 10))
 	}
-	lifetime, stop := context.WithCancel(ctx)
+	lifetime, cancelWorker := context.WithCancel(ctx)
+	stop := func() {
+		if observeStop != nil {
+			observeStop()
+		}
+		cancelWorker()
+	}
 	cmd := command(lifetime, args)
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}

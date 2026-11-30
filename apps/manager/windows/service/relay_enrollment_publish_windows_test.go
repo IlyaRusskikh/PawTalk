@@ -171,7 +171,9 @@ func readFixtureWindowsRelayJobNumber(t *testing.T, ctx context.Context, path st
 			}
 			return number
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		// Windows may briefly deny a read while the publishing rename still
+		// holds its file handle. Retry the observation under the same deadline.
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			t.Fatal(err)
 		}
 		select {

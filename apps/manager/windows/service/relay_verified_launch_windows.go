@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -30,7 +32,7 @@ type windowsRelayVerifiedLaunchPlan struct {
 	imageSHA256                [sha256.Size]byte
 	parked                     *windowsRelayParkedSource
 	serverArgs                 func(windows.Handle) []string
-	environment                *uint16
+	environment                []string
 	binding                    windowsRelayWorkerBinding
 	genesis, stateBinding      string
 	payload                    windows.Handle
@@ -68,6 +70,27 @@ func (plan windowsRelayVerifiedLaunchPlan) scopedBootstrap() ([]byte, error) {
 	}{plan.binding, plan.genesis, "pawtalk-relay-v1", plan.stateBinding})
 }
 
+func windowsRelayManagedEnvironment(values []string) ([]uint16, error) {
+	namesAndValues := make([]string, 0, len(values)+1)
+	for _, value := range values {
+		name, _, _ := strings.Cut(value, "=")
+		if !strings.EqualFold(name, "PAWTALK_MANAGED_STDIN") {
+			namesAndValues = append(namesAndValues, value)
+		}
+	}
+	namesAndValues = append(namesAndValues, "PAWTALK_MANAGED_STDIN=true")
+	slices.SortFunc(namesAndValues, func(a, b string) int { return strings.Compare(strings.ToUpper(a), strings.ToUpper(b)) })
+	var block []uint16
+	for _, value := range namesAndValues {
+		encoded, err := windows.UTF16FromString(value)
+		if err != nil || value == "" {
+			return nil, errors.Join(errWindowsRelayLaunchPlan, err)
+		}
+		block = append(block, encoded...)
+	}
+	return append(block, 0), nil
+}
+
 func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifiedLaunchPlan) (result error) {
 	if !plan.validInputs() {
 		return errWindowsRelayLaunchPlan
@@ -76,6 +99,10 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 		return ctx.Err()
 	}
 	scope, err := plan.scopedBootstrap()
+	if err != nil {
+		return err
+	}
+	environment, err := windowsRelayManagedEnvironment(plan.environment)
 	if err != nil {
 		return err
 	}
@@ -173,8 +200,8 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	if !live() {
 		return errWindowsRelayPeer
 	}
-	child, err := createWindowsRelaySuspendedChildWithPayload(image.Name(), plan.serverArgs, plan.workDir,
-		plan.environment, token, descriptor, plan.payload, account)
+	child, err := createWindowsRelaySuspendedChildWithInput(image.Name(), plan.serverArgs, plan.workDir,
+		&environment[0], token, descriptor, plan.payload, account, true)
 	if err != nil {
 		return err
 	}
@@ -374,8 +401,15 @@ func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild
 
 func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding, scope []byte,
 	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) error {
+	startupCancellation := func() error {
+		cause := context.Cause(ctx)
+		if child.stopInput != 0 && cause == errWindowsRelayManagedStopRequested {
+			return errors.Join(cause, errWindowsRelayGracefulStopUnproven)
+		}
+		return cause
+	}
 	if ctx.Err() != nil {
-		return context.Cause(ctx)
+		return startupCancellation()
 	}
 	if !sourceLive() {
 		return errWindowsRelayPeer
@@ -395,16 +429,36 @@ func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChi
 	if _, err := rand.Read(secret[:]); err != nil {
 		return err
 	}
-	worker, err := startWindowsRelayAuthorityWorker(ctx, host.process, binding, secret, command)
+	workerContext := ctx
+	stopStartup := func() bool { return true }
+	if child.stopInput != 0 {
+		// Preserve authority during a requested graceful stop, including
+		// cleanup calls from the exact child. Startup remains cancellable.
+		var cancel context.CancelFunc
+		workerContext, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		stopStartup = context.AfterFunc(ctx, cancel)
+	}
+	var authorityMu sync.Mutex
+	authorityLost := false
+	observeAuthorityStop := func() {
+		authorityMu.Lock()
+		defer authorityMu.Unlock()
+		if windowsRelayProcessAlive(child.process.Process) {
+			authorityLost = true
+		}
+	}
+	worker, err := startWindowsRelayAuthorityWorkerWithLoss(workerContext, host.process, binding, secret, command, observeAuthorityStop)
+	stopStartup()
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			return context.Cause(ctx)
+		if ctx.Err() != nil && (child.stopInput != 0 || errors.Is(err, ctx.Err())) {
+			return startupCancellation()
 		}
 		return err
 	}
 	defer worker.stop()
 	if ctx.Err() != nil {
-		return context.Cause(ctx)
+		return startupCancellation()
 	}
 	if !sourceLive() || worker.context.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {
 		return errWindowsRelayPeer
@@ -412,9 +466,9 @@ func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChi
 	serving = true
 	done := make(chan error, 1)
 	go func() {
-		done <- host.serve(worker.context, func(call context.Context, request []byte, peerLive func() bool) ([]byte, error) {
+		done <- host.serveWithLoss(worker.context, func(call context.Context, request []byte, peerLive func() bool) ([]byte, error) {
 			return worker.exchange(call, request, func() bool { return sourceLive() && peerLive() })
-		})
+		}, observeAuthorityStop)
 	}()
 	defer func() {
 		worker.cancel()
@@ -431,9 +485,24 @@ func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChi
 	for {
 		select {
 		case <-ctx.Done():
+			if child.stopInput != 0 && context.Cause(ctx) == errWindowsRelayManagedStopRequested {
+				grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+				err := stopWindowsRelayChildGracefully(grace, child, sourceLive, func() bool {
+					authorityMu.Lock()
+					defer authorityMu.Unlock()
+					return !authorityLost && (worker.context.Err() == nil || !windowsRelayProcessAlive(child.process.Process))
+				})
+				cancel()
+				if err != nil {
+					return errors.Join(errWindowsRelayManagedStopRequested, err)
+				}
+			}
 			return context.Cause(ctx)
 		case err := <-done:
 			serving = false
+			if child.stopInput != 0 && context.Cause(ctx) == errWindowsRelayManagedStopRequested {
+				return errors.Join(errWindowsRelayManagedStopRequested, errWindowsRelayGracefulStopUnproven, err)
+			}
 			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 				return context.Cause(ctx)
 			}

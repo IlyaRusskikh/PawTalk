@@ -20,6 +20,7 @@ var (
 	errWindowsRelayManagedStopRequested = errors.New("Windows Relay managed stop requested")
 	errWindowsRelayManagedDrainUnproven = errors.New("Windows Relay child and Job drain could not be verified")
 	errWindowsRelayManagedRunEnded      = errors.New("Windows Relay managed run ended without a verified stop request")
+	errWindowsRelayGracefulStopUnproven = errors.New("Windows Relay Server did not confirm a clean exit and empty Job")
 )
 
 type windowsRelayManagedLaunch struct {
@@ -90,6 +91,40 @@ func observeWindowsRelayChildDrained(process, job windows.Handle) (bool, error) 
 		return false, errors.Join(errWindowsRelayManagedDrainUnproven, err)
 	}
 	return state == windows.WAIT_OBJECT_0 && active == 0, nil
+}
+
+// Keep the launcher and authority worker alive until the same child has
+// exited successfully and its whole Job is empty. Forced cleanup belongs to
+// the caller and can never turn an ambiguous terminal stop into proof.
+func stopWindowsRelayChildGracefully(ctx context.Context, child *windowsRelaySuspendedChild, leaseLive, authorityIntact func() bool) error {
+	process := child.process.Process
+	if ctx.Err() != nil || !child.resumed || child.stopInput == 0 || !leaseLive() || !authorityIntact() || !windowsRelayProcessAlive(process) {
+		return errWindowsRelayGracefulStopUnproven
+	}
+	if err := windows.CloseHandle(child.stopInput); err != nil {
+		return errors.Join(errWindowsRelayGracefulStopUnproven, err)
+	}
+	child.stopInput = 0
+	ticks := time.NewTicker(25 * time.Millisecond)
+	defer ticks.Stop()
+	for {
+		drained, err := observeWindowsRelayChildDrained(process, child.job)
+		if err != nil || ctx.Err() != nil || !leaseLive() || !authorityIntact() {
+			return errors.Join(errWindowsRelayGracefulStopUnproven, err, ctx.Err())
+		}
+		if drained {
+			var exit uint32
+			if err := windows.GetExitCodeProcess(process, &exit); err != nil || exit != 0 {
+				return errors.Join(errWindowsRelayGracefulStopUnproven, err)
+			}
+			return nil
+		}
+		select {
+		case <-ticks.C:
+		case <-ctx.Done():
+			return errors.Join(errWindowsRelayGracefulStopUnproven, ctx.Err())
+		}
+	}
 }
 
 func drainWindowsRelayVerifiedChild(child *windowsRelaySuspendedChild, timeout time.Duration) error {

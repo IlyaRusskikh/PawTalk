@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit, installedRoot string) {
+func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit, installedRoot string, managedInput bool) {
 	t.Helper()
 	if !filepath.IsAbs(directory) || (installedRoot == "" && filepath.Base(directory) != "fixture-server") || !filepath.IsAbs(livekit) {
 		t.Fatal("invalid standalone fixture paths")
@@ -51,6 +51,14 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
+	if managedInput {
+		if os.Getenv("PAWTALK_MANAGED_STDIN") != "true" {
+			t.Fatal("managed Server did not receive its launch environment")
+		}
+		shutdown, stop := standaloneShutdownContext()
+		defer stop()
+		defer context.AfterFunc(shutdown, cancel)()
+	}
 	store, err := openMembershipStore(filepath.Join(directory, "membership.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -155,4 +163,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 		t.Fatal(err)
 	}
 	<-ctx.Done()
+	if managedInput && ctx.Err() != context.Canceled {
+		t.Fatal("managed stop did not cancel the Server before its deadline")
+	}
 }

@@ -30,13 +30,14 @@ import (
 )
 
 func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { testWindowsRelayManagedStandalone(t, false, "") })
-	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "") })
-	t.Run("changed installed bytes", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "installed bytes") })
-	t.Run("wrong volume owner", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "volume owner") })
+	t.Run("legacy", func(t *testing.T) { testWindowsRelayManagedStandalone(t, false, "", false) })
+	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "", false) })
+	t.Run("scoped managed input", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "", true) })
+	t.Run("changed installed bytes", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "installed bytes", false) })
+	t.Run("wrong volume owner", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "volume owner", false) })
 }
 
-func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState string) {
+func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState string, managedInput bool) {
 	t.Helper()
 	python := os.Getenv("PAWTALK_TEST_RELAY_AUTHORITY_PYTHON")
 	exe := os.Getenv("PAWTALK_TEST_RELAY_SERVER_BOOTSTRAP_EXE")
@@ -155,16 +156,27 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		}
 	}()
 	port := reserveWindowsRelayFixturePort(t)
+	var environment *uint16
+	if managedInput {
+		block, err := windowsRelayManagedEnvironment(append(os.Environ(), "pawtalk_managed_stdin=false"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		environment = &block[0]
+	}
 
-	child, err := createWindowsRelaySuspendedChildWithPayload(exe, func(inherited windows.Handle) []string {
+	child, err := createWindowsRelaySuspendedChildWithInput(exe, func(inherited windows.Handle) []string {
 		args := []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
 			genesis, dir, strconv.Itoa(port), livekit}
 		if scoped {
 			args[2] = "serve-scoped"
 			args = append(args, root)
 		}
+		if managedInput {
+			args[2] = "serve-scoped-managed-input"
+		}
 		return args
-	}, dir, nil, 0, descriptor, payload, nil)
+	}, dir, environment, 0, descriptor, payload, nil, managedInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,27 +189,41 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret := [32]byte{44, 31}
-	worker, err := startWindowsRelayAuthorityWorker(ctx, host.process, binding, secret,
-		func(lifetime context.Context, handles []string) *exec.Cmd {
-			workerMode := "worker"
-			if scoped {
-				workerMode = "worker-installed"
-			}
-			args := []string{"-B", "-I", fixture, workerMode, root}
-			cmd := exec.CommandContext(lifetime, python, append(append(args, handles...), string(checkpoint))...)
-			cmd.Stderr = os.Stderr
-			return cmd
-		})
-	if err != nil {
-		host.close()
-		t.Fatal(err)
+	command := func(lifetime context.Context, handles []string) *exec.Cmd {
+		workerMode := "worker"
+		if scoped {
+			workerMode = "worker-installed"
+		}
+		args := []string{"-B", "-I", fixture, workerMode, root}
+		cmd := exec.CommandContext(lifetime, python, append(append(args, handles...), string(checkpoint))...)
+		cmd.Stderr = os.Stderr
+		return cmd
 	}
-	defer worker.stop()
-	hostDone := make(chan error, 1)
-	go func() { hostDone <- host.serve(worker.context, worker.exchange) }()
-	if err := child.resumeWithScope(host.name, secret, scope); err != nil {
-		t.Fatal(err)
+	var launch *windowsRelayManagedLaunch
+	var worker *windowsRelayAuthorityWorker
+	var hostDone chan error
+	if managedInput {
+		launch = superviseWindowsRelayManagedLaunch(ctx, func(run context.Context) error {
+			return runWindowsRelayChild(run, child, binding, scope, func() bool { return true },
+				func() (*windowsRelayHostPipe, error) { return host, nil }, command)
+		})
+		defer func() {
+			launch.cancel(errWindowsRelayManagedStopRequested)
+			<-launch.done
+		}()
+	} else {
+		secret := [32]byte{44, 31}
+		worker, err = startWindowsRelayAuthorityWorker(ctx, host.process, binding, secret, command)
+		if err != nil {
+			host.close()
+			t.Fatal(err)
+		}
+		defer worker.stop()
+		hostDone = make(chan error, 1)
+		go func() { hostDone <- host.serve(worker.context, worker.exchange) }()
+		if err := child.resumeWithScope(host.name, secret, scope); err != nil {
+			t.Fatal(err)
+		}
 	}
 	defer func() {
 		if windowsRelayProcessAlive(child.process.Process) {
@@ -341,20 +367,29 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	worker.stop()
-	select {
-	case err := <-hostDone:
-		if err != nil && !errors.Is(err, errWindowsRelayPeer) && !errors.Is(err, context.Canceled) {
+	if managedInput {
+		client.CloseIdleConnections()
+		grace, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		if state, err := launch.stop(grace); state != windowsRelayManagedStopDrained || err != nil {
+			t.Fatalf("qualified launch did not complete a clean Server stop: %s, %v", state, err)
+		}
+	} else {
+		worker.stop()
+		select {
+		case err := <-hostDone:
+			if err != nil && !errors.Is(err, errWindowsRelayPeer) && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("authority pipe outlived worker teardown")
+		}
+		request(http.MethodPost, mailbox, challenge, http.StatusForbidden, nil)
+		request(http.MethodGet, "/healthz", "", http.StatusOK, nil)
+		request(http.MethodGet, "/api/v3/session/challenge", "", http.StatusOK, nil)
+		if err := os.WriteFile(filepath.Join(dir, "fixture-stop"), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-	case <-ctx.Done():
-		t.Fatal("authority pipe outlived worker teardown")
-	}
-	request(http.MethodPost, mailbox, challenge, http.StatusForbidden, nil)
-	request(http.MethodGet, "/healthz", "", http.StatusOK, nil)
-	request(http.MethodGet, "/api/v3/session/challenge", "", http.StatusOK, nil)
-	if err := os.WriteFile(filepath.Join(dir, "fixture-stop"), nil, 0600); err != nil {
-		t.Fatal(err)
 	}
 	if state, err := windows.WaitForSingleObject(child.process.Process, 6000); err != nil || state != windows.WAIT_OBJECT_0 {
 		t.Fatalf("standalone Server did not shut down: %d, %v", state, err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,90 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func TestWindowsRelayManagedInputFixture(t *testing.T) {
+	if len(os.Args) != 4 || os.Args[2] != "--" {
+		return
+	}
+	if os.Args[3] == "ignores EOF" {
+		time.Sleep(30 * time.Second)
+	}
+	if os.Args[3] == "job still active" {
+		command := exec.Command(executable(), "-test.run=^TestWindowsRelayManagedInputFixture$", "--", "ignores EOF")
+		if err := command.Start(); err != nil {
+			os.Exit(8)
+		}
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		os.Exit(6)
+	}
+	if os.Args[3] == "failed exit" {
+		os.Exit(7)
+	}
+	os.Exit(0)
+}
+
+func TestWindowsRelayGracefulStopProvesCleanExit(t *testing.T) {
+	for _, mode := range []string{"clean exit", "failed exit", "ignores EOF", "job still active", "lost lease", "lost authority", "authority withdrawn during stop"} {
+		t.Run(mode, func(t *testing.T) {
+			user, err := windows.GetCurrentProcessToken().GetTokenUser()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := user.User.Sid.String()
+			descriptor, err := windows.SecurityDescriptorFromString("O:" + sid + "D:P(A;;GA;;;" + sid + ")")
+			if err != nil {
+				t.Fatal(err)
+			}
+			child, err := createWindowsRelaySuspendedChildWithInput(executable(), func(_ windows.Handle) []string {
+				return []string{"-test.run=^TestWindowsRelayManagedInputFixture$", "--", mode}
+			}, t.TempDir(), nil, 0, descriptor, 0, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer child.close()
+			defer drainWindowsRelayVerifiedChild(child, 2*time.Second)
+			if err := child.resume(windowsRelayPipePrefix+"0123456789abcdef0123456789abcdef", [32]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			limit := 3 * time.Second
+			if mode == "ignores EOF" {
+				limit = 100 * time.Millisecond
+			}
+			if mode == "job still active" {
+				limit = 350 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			authorityChecks := 0
+			err = stopWindowsRelayChildGracefully(ctx, child, func() bool { return mode != "lost lease" }, func() bool {
+				authorityChecks++
+				return mode != "lost authority" && (mode != "authority withdrawn during stop" || authorityChecks == 1)
+			})
+			if mode == "clean exit" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := stopWindowsRelayChildGracefully(ctx, child, func() bool { return true }, func() bool { return true }); !errors.Is(err, errWindowsRelayGracefulStopUnproven) {
+					t.Fatalf("already exited child supplied a second terminal proof: %v", err)
+				}
+			} else if !errors.Is(err, errWindowsRelayGracefulStopUnproven) {
+				t.Fatalf("ineligible process shutdown was accepted: %v", err)
+			}
+			if mode == "ignores EOF" && !windowsRelayProcessAlive(child.process.Process) {
+				t.Fatal("graceful stop forcibly killed the unresponsive child")
+			}
+			if mode == "job still active" {
+				if ready, err := windows.WaitForSingleObject(child.process.Process, 1000); err != nil || ready != windows.WAIT_OBJECT_0 {
+					t.Fatalf("fixture Server did not exit: %d, %v", ready, err)
+				}
+				if active, err := windowsServerJobActiveProcesses(child.job); err != nil || active == 0 {
+					t.Fatalf("fixture Job had no surviving child: %d, %v", active, err)
+				}
+			}
+		})
+	}
+}
 
 func TestWindowsRelayManagedStopWaitsForExactChildAndJob(t *testing.T) {
 	job, err := windows.CreateJobObject(nil, nil)
