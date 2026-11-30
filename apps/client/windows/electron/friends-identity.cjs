@@ -325,6 +325,16 @@ class FriendsIdentity {
     return { status: 'issued-request', proof: Object.freeze({ ...prepared.proof, signature }) };
   }
 
+  async issueRelayRouteProposal({ expectedProfileId, claim, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true || claim?.address?.senderProfileId !== expectedProfileId) return null;
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (!root.privateKey || root.recovered || requireCurrent() !== true) return null;
+    const { prepareRelayRouteProposal } = require('./dm-relay-route-proposal.cjs');
+    const prepared = prepareRelayRouteProposal({ ...claim, root: root.profileKey });
+    if (!prepared) return null;
+    return Object.freeze({ ...prepared.proof, signature: sign(null, prepared.frame, root.privateKey).toString('base64url') });
+  }
+
   async issuePrivateFriendResolution({ expectedProfileId, request, kind, issuedAtMs }) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;

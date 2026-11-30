@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import test from 'node:test';
+import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
+import { acceptedFriendsEpisode } from '../electron/friends-accepted-episode.cjs';
+import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
+import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
+import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
+import { createNativeFriendsRouteProposal } from '../electron/friends-native-route-proposal.cjs';
+import { nativeInteractiveScope } from '../electron/friends-native-interactive-scope.cjs';
+import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
+import { decodeRelayRouteProposal, encodeRelayRouteProposal, prepareRelayRouteProposal, readSignedRelayRouteProposal }
+  from '../electron/dm-relay-route-proposal.cjs';
+import { createFriendsRelayProposalReceiver, readCurrentFriendsRelayProposal, readRelayRouteProposalReceipt }
+  from '../electron/friends-relay-route-proposals.cjs';
+
+const id = value => value.toString(16).padStart(64, '0');
+const now = 1_700_000_000_000;
+const candidate = { relayId: id(1), generationId: id(2), origin: 'https://candidate.pawtalk.net', tlsFingerprint: id(3) };
+const carrierRoute = { ...candidate, relayId: id(4), origin: 'https://carrier.pawtalk.net' };
+const carrier = id(5);
+const digest = value => createHash('sha256').update(value).digest('hex');
+
+function root() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const key = publicKey.export({ format: 'jwk' }).x;
+  return { privateKey, key, profileId: friendsProfileIdForRoot(key) };
+}
+
+function openStorage(profileId, records) {
+  let writing;
+  return new DMTransactionalState({
+    begin() { writing = new Map(records); },
+    commit() {
+      records.clear();
+      for (const [key, value] of writing) records.set(key, value);
+    },
+    rollback() { writing = undefined; },
+    get(key) { return writing.has(key) ? Buffer.from(writing.get(key)) : null; },
+    put(key, value, insertOnly) {
+      if (insertOnly && writing.has(key)) throw new Error('test duplicate');
+      writing.set(key, Buffer.from(value));
+    },
+    remove(key) { writing.delete(key); },
+    close() {},
+  }, profileId);
+}
+
+async function fixture(t) {
+  const sender = root(), recipient = root();
+  const address = { envelopeId: id(6), senderProfileId: sender.profileId, senderDeviceId: id(7),
+    recipientProfileId: recipient.profileId, recipientDeviceId: id(8) };
+  const request = { requestId: id(9), requestDigest: id(10), senderProfileId: sender.profileId,
+    recipientProfileId: recipient.profileId, issuedAtMs: now - 100, expiresAtMs: now + 30_000, status: 'accepted' };
+  const pair = { localProfileId: recipient.profileId, peerProfileId: sender.profileId, blocked: false, closedThroughMs: 0,
+    revision: 1, changedAtMs: now - 50, friendSinceMs: now - 50, requests: [request] };
+  const episodeId = acceptedFriendsEpisode(pair, recipient.profileId, sender.profileId);
+  assert.match(episodeId, /^[0-9a-f]{64}$/);
+  const persisted = new Map();
+  let storage = openStorage(recipient.profileId, persisted);
+  t.after(() => storage.close());
+  const snapshot = { peerRoot: sender.key, peerTrust: 'tofu', pair };
+  const pairStore = () => new FriendsPairStore({ storage, localProfileId: recipient.profileId });
+  assert.equal(await storage.transaction(tx =>
+    pairStore().compareAndSetPairFromTransaction(tx, recipient.profileId, sender.profileId, null, snapshot)), true);
+  let clock = now;
+  let allowed = true;
+  const requireCurrent = () => allowed;
+  const offer = (extra = {}) => ({ address, episodeId, carrier, route: candidate,
+    revision: 1, issuedAtMs: now, expiresAtMs: now + 6000, root: sender.key, ...extra });
+  function signed(extra) {
+    const prepared = prepareRelayRouteProposal(offer(extra));
+    return { ...prepared.proof, signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
+  }
+  const receiverFor = (target, options) => createFriendsRelayProposalReceiver({ storage, address: target, carrier, carrierRoute, requireCurrent,
+    verifyPair: () => true, clock: () => clock, ...options });
+  function stage(proof, target = proof.address, options) {
+    const body = encodeRelayRouteProposal(proof);
+    return storage.transaction(tx => receiverFor(target, options).stage(tx, target, body, digest(body), now + 2000));
+  }
+  const read = () => readCurrentFriendsRelayProposal({ storage, profileId: recipient.profileId, deviceId: address.recipientDeviceId,
+    peerId: sender.profileId, peerDeviceId: address.senderDeviceId, requireCurrent, clock: () => clock });
+  return { offer, signed, stage, read, address, receiverFor, recipient, episodeId, storage: () => storage, clock: () => clock,
+    transaction: (...args) => storage.transaction(...args), limit: time => { clock = time; }, authorize: value => { allowed = value; },
+    async reopen() { await storage.close(); storage = openStorage(recipient.profileId, persisted); },
+    async block() {
+      const { decision, nextState } = applyFriendshipEvent({ localProfileId: recipient.profileId, peerProfileId: sender.profileId,
+        previous: pair, event: { kind: 'block', actorProfileId: recipient.profileId, expectedRevision: pair.revision },
+        nowMs: now, maximumRequests: 8 });
+      assert.equal(decision, 'blocked');
+      assert.equal(await storage.transaction(tx => pairStore().compareAndSetPairFromTransaction(tx, recipient.profileId, sender.profileId,
+        snapshot, { ...snapshot, pair: nextState })), true);
+    },
+  };
+}
+
+test('a purpose-bound signed proposal rejects unsafe routes, altered proof, and noncanonical packets', async t => {
+  const f = await fixture(t);
+  const proof = f.signed();
+  assert.deepEqual(decodeRelayRouteProposal(encodeRelayRouteProposal(proof)), proof);
+  assert.equal(readSignedRelayRouteProposal({ ...proof, route: { ...candidate, tlsFingerprint: id(20) } }), null);
+  assert.equal(readSignedRelayRouteProposal({ ...proof, episodeId: id(20) }), null);
+  assert.equal(readSignedRelayRouteProposal({ ...proof, address: { ...proof.address, recipientDeviceId: id(20) } }), null);
+  assert.equal(prepareRelayRouteProposal(f.offer({ route: { ...candidate, origin: 'https://127.0.0.1' } })), null);
+  assert.equal(prepareRelayRouteProposal(f.offer({ route: { ...candidate, origin: 'https://169.254.169.254' } })), null);
+  assert.equal(prepareRelayRouteProposal(f.offer({ route: { ...candidate, origin: 'https://candidate.pawtalk.net/path' } })), null);
+  assert.equal(decodeRelayRouteProposal(Buffer.concat([encodeRelayRouteProposal(proof), Buffer.from(' ')])), null);
+});
+
+test('observed expiry of a prepared proposal survives reopening and rollback without a stale carrier handoff', async t => {
+  const f = await fixture(t);
+  const signal = new AbortController().signal;
+  const context = { localProfileId: f.recipient.profileId, localDeviceId: f.address.recipientDeviceId,
+    peerProfileId: f.address.senderProfileId, peerDeviceId: f.address.senderDeviceId, route: carrierRoute };
+  const lease = { context, routeBinding: { digest: id(99), sendRevision: 1 }, requireCurrent: () => true,
+    verifyPair: () => true, withCurrent: work => work() };
+  const binding = nativeInteractiveScope(lease, true);
+  const expiry = now + 2000;
+  const prepared = prepareRelayRouteProposal({ address: { envelopeId: id(100), senderProfileId: context.localProfileId,
+    senderDeviceId: context.localDeviceId, recipientProfileId: context.peerProfileId, recipientDeviceId: context.peerDeviceId },
+    episodeId: f.episodeId, carrier: binding.recipientAuthorization, route: candidate,
+    root: f.recipient.key, revision: 1, issuedAtMs: now, expiresAtMs: now + 6000 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, f.recipient.privateKey).toString('base64url') };
+  const requireCurrent = () => true;
+  const key = [context.localProfileId, context.localDeviceId, context.peerProfileId, context.peerDeviceId].join('.');
+  await f.transaction(tx => tx.putState('friends-relay-proposal-outbox', key, Buffer.from(JSON.stringify({
+    v: 1, proof, expiresAtMs: expiry, observedAtMs: now, accepted: false, ciphertext: Buffer.of(2, 8).toString('base64'),
+  }))));
+  const admission = { profileId: context.localProfileId, deviceId: context.localDeviceId, origin: candidate.origin,
+    relayId: candidate.relayId, generationId: candidate.generationId, fingerprint: candidate.tlsFingerprint,
+    grantId: 'fixture-proposal-only', expiresAtMs: now + 6000 };
+  assert.equal((await new FriendsRelayAdmissions({ storage: f.storage(), profileId: context.localProfileId, clock: f.clock })
+    .save({ expectedRevision: 0, requireCurrent, result: admission })).status, 'saved');
+  let carrierOpens = 0;
+  const sender = () => createNativeFriendsRouteProposal({ clock: f.clock, api: {}, devices: {},
+    policy: { identity: { issueRelayRouteProposal() {} }, ttlMs: 2000, supportsPeer: () => true, mayDisclose: () => true },
+    acquireRoute({ localOnly }) {
+      if (localOnly) return lease;
+      carrierOpens++;
+      return null;
+    },
+  });
+  const args = () => ({ storage: f.storage(), profileId: context.localProfileId, peerId: context.peerProfileId,
+    peerDeviceId: context.peerDeviceId, signal, requireCurrent });
+  assert.deepEqual(await sender().submit(args()), { status: 'unavailable' });
+  assert.equal(carrierOpens, 1, 'the current prepared record reaches carrier acquisition before expiry');
+  f.limit(expiry + 1);
+  assert.deepEqual(await sender().submit(args()), { status: 'unavailable' });
+  const observed = await f.transaction(async tx => JSON.parse((await tx.getState('friends-relay-proposal-outbox', key)).toString()));
+  assert.equal(observed.observedAtMs, expiry + 1);
+  await f.reopen();
+  f.limit(expiry - 1);
+  assert.deepEqual(await sender().submit(args()), { status: 'unavailable' });
+  assert.equal(carrierOpens, 1, 'an earlier clock cannot reopen the authenticated carrier for an elapsed packet');
+});
+
+test('only the current exact friendship episode and carrier can store dormant proposals; replay never lowers version', async t => {
+  const f = await fixture(t);
+  const proof = f.signed({ revision: 2 });
+  await assert.rejects(f.stage(f.signed({ episodeId: id(90) })), /Invalid protected/);
+  await assert.rejects(f.stage(f.signed({ carrier: id(90) })), /Invalid protected/);
+  await assert.rejects(f.stage(f.signed({ route: carrierRoute })), /Invalid protected/);
+  await assert.rejects(f.stage(proof, { ...f.address, recipientDeviceId: id(90) }), /Invalid protected/);
+  assert.equal(await f.read(), null);
+  assert.deepEqual(await f.stage(proof), { kind: 'friends-relay-route-proposal', duplicate: false });
+  await f.reopen();
+  const checked = { route: candidate, revision: 2, expiresAtMs: now + 6000 };
+  assert.deepEqual(await f.read(), checked);
+  const receipt = await f.transaction(tx => readRelayRouteProposalReceipt(tx, f.address));
+  const receiver = f.receiverFor(f.address);
+  assert.deepEqual(await f.transaction(tx => receiver.retry(tx, f.address, receipt, digest(encodeRelayRouteProposal(proof)), now + 2000)),
+    { kind: 'friends-relay-route-proposal', duplicate: true });
+  await assert.rejects(f.transaction(tx => receiver.retry(tx, f.address, receipt, id(91), now + 2000)), /Invalid protected/);
+  const olderAddress = { ...f.address, envelopeId: id(92) };
+  assert.equal((await f.stage(f.signed({ address: olderAddress, revision: 1 }))).duplicate, false);
+  assert.deepEqual(await f.read(), checked);
+  await assert.rejects(f.stage(f.signed({ address: { ...f.address, envelopeId: id(93) }, revision: 2 })), /Invalid protected/);
+  f.authorize(false);
+  assert.equal(await f.read(), null);
+  f.authorize(true);
+  f.limit(now + 6000);
+  assert.equal(await f.read(), null);
+  f.limit(now);
+  assert.equal(await f.read(), null);
+  await f.block();
+  assert.equal(await f.read(), null);
+});

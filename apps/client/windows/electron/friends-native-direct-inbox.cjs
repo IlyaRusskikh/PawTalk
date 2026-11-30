@@ -7,6 +7,7 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
+const { createFriendsRelayProposalReceiver } = require('./friends-relay-route-proposals.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
@@ -122,7 +123,7 @@ function bindInteractive(policy, lease, address, storage, current) {
 
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
-function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins,
+function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins, routeDisclosure,
   clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
@@ -233,6 +234,17 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         stage(...args) { usedProfile = true; return receiver.stage(...args); },
         retry(...args) { usedProfile = true; return receiver.retry(...args); },
       });
+      const proposalScope = !bootstrap && routeDisclosure && nativeInteractiveScope(lease, false);
+      let usedProposal = false;
+      const proposalAllowed = () => current() && routeDisclosure.supportsPeer(proposalScope.permission) === true;
+      const proposalReceiver = proposalScope && isId(envelopeId) && typeof lease.verifyPair === 'function' && proposalAllowed()
+        ? createFriendsRelayProposalReceiver({ storage, address: { ...address, envelopeId }, carrier: proposalScope.recipientAuthorization,
+          carrierRoute: route, requireCurrent: proposalAllowed, verifyPair: lease.verifyPair, clock })
+        : null;
+      const routeProposal = proposalReceiver && Object.freeze({
+        stage(...args) { usedProposal = true; return proposalReceiver.stage(...args); },
+        retry(...args) { usedProposal = true; return proposalReceiver.retry(...args); },
+      });
       const mutationScope = textMutations && nativeInteractiveScope(lease, false);
       let usedMutation = false;
       const mutationAllowed = () => current() && textMutations.supportsPeer(mutationScope.permission) === true;
@@ -258,7 +270,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
           },
         }) : null;
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
-        (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed());
+        (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
         tracksIncomingTextRead: true,
@@ -266,6 +278,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(attachment && { attachment }),
         ...(events && { interactive: events.interactive }),
         ...(profile && { profile }),
+        ...(routeProposal && { routeProposal }),
         ...(textMutation && { textMutation }),
         ...(sharedPin && { sharedPin }),
         requireCurrent: peerCurrent, withCurrent, release,
@@ -278,4 +291,4 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
   return Object.freeze({ getDeviceId, resolvePeer, subscribeRoutes });
 }
 
-module.exports = { createNativeFriendsDirectInbox };
+module.exports = { createNativeFriendsDirectInbox, readPinnedSignalKey };

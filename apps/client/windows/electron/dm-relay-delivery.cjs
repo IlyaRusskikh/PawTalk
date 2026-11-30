@@ -344,9 +344,14 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
           return true;
         } }),
       };
+      const routeProposal = !exact && peer.routeProposal && {
+        isEstablishedPacket: peer.isEstablishedPacket,
+        stage: (tx, address, plaintext, digest) => peer.routeProposal.stage(tx, address, plaintext, digest, reference.expiresAtMs),
+        retry: (tx, address, receipt, digest) => peer.routeProposal.retry(tx, address, receipt, digest, reference.expiresAtMs),
+      };
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, sharedPin, signal, requireCurrent: verifyPacket, reportNewText: true,
+        textMutation, sharedPin, routeProposal, signal, requireCurrent: verifyPacket, reportNewText: true,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });

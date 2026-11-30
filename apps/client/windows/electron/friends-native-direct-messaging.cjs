@@ -8,6 +8,7 @@ const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-out
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
 const { createNativeFriendsInteractiveOutbox } = require('./friends-native-interactive-outbox.cjs');
 const { createNativeFriendsProfileOutbox } = require('./friends-native-profile-outbox.cjs');
+const { createNativeFriendsRouteProposal } = require('./friends-native-route-proposal.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
@@ -40,6 +41,7 @@ class SiblingIntentAuthorityLost extends Error {}
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins,
+  routeDisclosure,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
   const entries = new Map();
@@ -49,6 +51,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const recovery = new WeakMap();
   const profileOutbox = profileExchange && createNativeFriendsProfileOutbox({ api, devices, acquireRoute, clock,
     ...profileExchange, withRecipients: (input, work) => withTextRecipients({ ...input, reconcileMissing: false }, work) });
+  const routeProposals = routeDisclosure && createNativeFriendsRouteProposal({ api, devices, acquireRoute, clock, policy: routeDisclosure });
   const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
     ? createFriendsSiblingConsentRequestWorker({ consent, clock, confirmTransport: consent.trackRevocations === true }) : null;
   const withSiblingBundle = enableSiblingBootstrap && requestSiblingConsent && consent.trackRevocations === true
@@ -691,8 +694,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(files && { fileOutbox: files.fileOutbox }),
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     ...(profileOutbox && { profileExchange: Object.freeze({ ...profileOutbox, read: readPeerProfile }) }),
+    ...(routeProposals && { routeProposals }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
-      attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins }) });
+      attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure }) });
 }
 
 module.exports = { createNativeFriendsDirectMessaging };

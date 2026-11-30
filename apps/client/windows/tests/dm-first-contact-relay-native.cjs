@@ -475,6 +475,11 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let revocationSettled = false;
   let revocationError = '';
   const observations = new Map();
+  const qualifyRouteProposal = historyProfile === 'profile' && process.env.PAWTALK_TEST_RELAY_ROUTE_PROPOSAL === '1';
+  const proposalPorts = new Map();
+  const candidate = { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
+    tlsFingerprint: '6'.repeat(64) };
+  let discloseCandidate = false;
   const authoredInteractive = new Map();
   const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
   const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations, recoverAfterExpiry) : undefined;
@@ -522,7 +527,14 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const readOwnProfileDetails = historyProfile
       ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
+      ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: 15_000,
+        supportsPeer: permission => permission.peerProfileId === (party === sender ? recipient : sender).local.profileId &&
+          permission.peerDeviceId === (party === sender ? recipient : sender).local.deviceId &&
+          permission.route.relayId === route.relayId,
+        mayDisclose: (_permission, proposed) => party === sender && discloseCandidate && proposed.relayId === candidate.relayId,
+      } }),
       textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
+    if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
       consent.onActiveSnapshot(input);
@@ -728,6 +740,45 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             signal, attachment }) : await sendThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, restoreOnline });
           if (historyProfile) await verifySharedProfile({ sender, recipient, senderHistory, recipientHistory,
             signal, details: profileDetails, complete: historyProfile === 'profile' });
+          if (qualifyRouteProposal) {
+            const io = (party, peer) => ({ storage: party.storage, profileId: party.local.profileId, peerId: peer.local.profileId,
+              peerDeviceId: peer.local.deviceId, signal, requireCurrent });
+            const outgoing = proposalPorts.get(sender), incoming = proposalPorts.get(recipient);
+            assert.equal(await incoming.read(io(recipient, sender)), null);
+            const grant = { origin: candidate.origin, relayId: candidate.relayId, generationId: candidate.generationId,
+              fingerprint: candidate.tlsFingerprint, profileId: sender.local.profileId, deviceId: sender.local.deviceId,
+              grantId: 'fixture-proposal-only', expiresAtMs: clock() + 120_000 };
+            const admissions = new FriendsRelayAdmissions({ storage: sender.storage, profileId: sender.local.profileId, clock });
+            assert.equal((await admissions.save({ result: grant, expectedRevision: 0, requireCurrent })).status, 'saved');
+            const proposed = { ...io(sender, recipient), route: candidate };
+            assert.deepEqual(await outgoing.stage(proposed), { status: 'unavailable' });
+            discloseCandidate = true;
+            assert.deepEqual(await outgoing.stage({ ...proposed, route: { ...candidate, tlsFingerprint: '1'.repeat(64) } }),
+              { status: 'unavailable' });
+            assert.deepEqual(await outgoing.stage(proposed), { status: 'queued' });
+            assert.equal(await incoming.read(io(recipient, sender)), null, 'local staging does not publish to the carrier');
+            discloseCandidate = false;
+            assert.deepEqual(await outgoing.submit(io(sender, recipient)), { status: 'unavailable' });
+            discloseCandidate = true;
+            assert.deepEqual(await outgoing.stage(proposed), { status: 'queued' });
+            assert.deepEqual(await outgoing.submit(io(sender, recipient)), { status: 'submitted' });
+            assert.deepEqual(await outgoing.submit(io(sender, recipient)), { status: 'submitted' });
+            let verified;
+            while (!(verified = await incoming.read(io(recipient, sender)))) await delay(50, undefined, { signal });
+            assert.deepEqual(verified.route, candidate);
+            assert.equal(verified.revision, 1);
+            assert.equal(verified.expiresAtMs, grant.expiresAtMs);
+            const selectedRoute = async () => new FriendsRelaySelections({ storage: recipient.storage,
+              localProfileId: recipient.local.profileId }).read({ localDeviceId: recipient.local.deviceId, peerProfileId: sender.local.profileId });
+            assert.deepEqual((await selectedRoute()).route, route);
+            assert.equal((await new FriendsRelayAdmissions({ storage: recipient.storage, profileId: recipient.local.profileId, clock })
+              .read({ relayId: candidate.relayId, deviceId: recipient.local.deviceId })).result, null);
+            await recipientHistory.close();
+            recipient.storage = recipient.open('open');
+            assert.deepEqual(await incoming.read(io(recipient, sender)), verified);
+            assert.deepEqual((await selectedRoute()).route, route);
+            recipientHistory = createHistory(recipient, createActions(recipient));
+          }
         }
       } else {
         directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, revoke, activate });

@@ -208,7 +208,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin,
+  textMutation, sharedPin, routeProposal,
   reportNewText = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -238,6 +238,16 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       profileRecord = await require('./dm-profile-receive.cjs').readDMProfileEnvelopeRecord(tx, target);
       textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
       sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
+      const proposalReceipt = await require('./friends-relay-route-proposals.cjs').readRelayRouteProposalReceipt(tx, target);
+      if (proposalReceipt !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord ||
+            sharedPinRecord || requireExistingAttachment || !routeProposal?.isEstablishedPacket(packet)) {
+          throw new Error('Conflicting or unavailable incoming Friends Relay proposal');
+        }
+        const result = await routeProposal.retry(tx, target, proposalReceipt, packetDigest);
+        requireCurrent();
+        return result;
+      }
       if (requireExistingAttachment && (file === null || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord || sharedPinRecord)) {
         throw new Error('No matching incoming DM file reservation');
       }
@@ -356,6 +366,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-shared-pin' && pending === null && sharedPin?.isEstablishedPacket(packet)) {
         const result = await sharedPin.receiver.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-relay-route-proposal' && pending === null && routeProposal?.isEstablishedPacket(packet)) {
+        const result = await routeProposal.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

@@ -4,7 +4,7 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { queueFriendsConsentRevocationsFromTransaction } = require('./friends-consent-revocations.cjs');
 const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction,
   readFriendsRelayAutoAddFromTransaction } = require('./friends-relay-policy.cjs');
-const { hasCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
+const { readCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
 
 const namespace = 'friends-relay-selection';
 const maxRecordBytes = 1024;
@@ -82,7 +82,7 @@ async function selectFirstAcceptedRelayFromTransaction(tx, { localProfileId, loc
   if (!exact || (await readSelection(tx, scope)).revision !== 0 ||
       await readFriendsRelayAutoAddFromTransaction(tx, localProfileId) !== true ||
       await friendsRelayDeniedFromTransaction(tx, localProfileId, exact.relayId) ||
-      !await hasCurrentFriendsRelayAdmissionFromTransaction(tx, { profileId: localProfileId, deviceId: localDeviceId, route: exact, nowMs })) return false;
+      !await readCurrentFriendsRelayAdmissionFromTransaction(tx, { profileId: localProfileId, deviceId: localDeviceId, route: exact, nowMs })) return false;
   const raw = encode(Object.freeze({ ...scope, revision: 1, route: exact }));
   try { await tx.insertState(namespace, keyFor(scope), raw); }
   finally { raw.fill(0); }
