@@ -7,7 +7,7 @@ requirement	dag_area	status	verification_reference	revision
 В6	A2, A5	partial	E-22, E-23, E-31, E-32, E-42	-
 В7	A4	partial	E-11	-
 В8	A4	partial	E-11	-
-В9	A4	partial	E-497	1e832762, d9afb140
+В9	A4	partial	E-497, E-502	1e832762, d9afb140, 3fc0fc42
 В10	A5	open	-	-
 В11	A5	open	-	-
 В12	A1, A5	partial	E-35, E-43	-
@@ -85,7 +85,7 @@ requirement	dag_area	status	verification_reference	revision
 В84	A2, A5	partial	E-201, E-202	-
 В85	A5	partial	E-201, E-202, E-441	21e20f0
 В86	A5	partial	E-202	-
-В87	A4, A5	partial	E-497	1e832762, d9afb140
+В87	A4, A5	partial	E-497, E-502	1e832762, d9afb140, 3fc0fc42
 В88	A4, A5	partial	E-26, E-27, E-42	-
 В89	A5	partial	E-375	5bed5875
 В90	A5	partial	E-463, E-464	dc35175
