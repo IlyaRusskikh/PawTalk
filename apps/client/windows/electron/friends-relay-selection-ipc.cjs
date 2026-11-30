@@ -5,6 +5,7 @@ const { readVerifiedContactCard } = require('./friends-contact-exchange.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
+const { readFriendsRelayPolicyFromTransaction, changeFriendsRelayDenylist } = require('./friends-relay-policy.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isToken = value => typeof value === 'string' && value.length === 32 && !/[^a-f0-9]/.test(value);
@@ -22,7 +23,7 @@ async function canChoose(scope, peerProfileId, peerRoot, tx) {
 }
 
 function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument,
-  withSelectionAccess, confirmChoice, onChanged, now = Date.now }) {
+  withSelectionAccess, confirmChoice, onChanged, onPolicyChanged, now = Date.now }) {
   const staged = new Map();
   const listCursors = new Map();
   let turn = 0;
@@ -46,6 +47,7 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
           const at = now();
           if (!requireCurrent() || !Number.isSafeInteger(at) || at <= 0) return null;
           const peers = await tx.listFriendsPairPeers(profileId, previous?.before ?? '', selectionPageSize + 1);
+          const policy = await readFriendsRelayPolicyFromTransaction(tx, profileId);
           const items = [];
           for (const peerProfileId of peers.slice(0, selectionPageSize)) {
             const { pair } = await pairs.readPairFromTransaction(tx, profileId, peerProfileId) ?? {};
@@ -53,7 +55,8 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
             const { route } = await readFriendsRelaySelectionFromTransaction(tx, { localProfileId: profileId, localDeviceId, peerProfileId });
             if (!route) continue;
             const alias = await pairs.readAliasFromTransaction(tx, profileId, peerProfileId);
-            items.push({ peerProfileId, route, ...(alias !== null && { alias }) });
+            items.push({ peerProfileId, route, ...(policy.deniedRelayIds.includes(route.relayId) && { blocked: true }),
+              ...(alias !== null && { alias }) });
           }
           if (!requireCurrent()) return null;
           const before = peers.length > selectionPageSize ? peers[selectionPageSize - 1] : null;
@@ -75,6 +78,62 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
       authorized(event);
       return { status: 'unavailable' };
     }
+  });
+
+  ipcMain.handle('friends-relay-denylist-read', async (event, ...extra) => {
+    authorized(event);
+    if (extra.length) return { status: 'unavailable' };
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      const policy = await withSelectionAccess(async scope => {
+        if (!scope.requireCurrent()) return null;
+        const snapshot = await scope.storage.transaction(tx => readFriendsRelayPolicyFromTransaction(tx, scope.profileId));
+        return scope.requireCurrent() ? snapshot : null;
+      });
+      authorized(event);
+      foreground();
+      document();
+      return policy ? { status: 'ready', relayIds: policy.deniedRelayIds } : { status: 'unavailable' };
+    } catch { authorized(event); return { status: 'unavailable' }; }
+  });
+
+  ipcMain.handle('friends-relay-denylist-change', async (event, input, ...extra) => {
+    authorized(event);
+    const { relayId, denied, peerProfileId } = input ?? {};
+    if (extra.length || !input || typeof input !== 'object' || !isId(relayId) || typeof denied !== 'boolean' ||
+        !Object.hasOwn(input, 'relayId') || !Object.hasOwn(input, 'denied') || Reflect.ownKeys(input).length !== (denied ? 3 : 2) ||
+        (denied && (!Object.hasOwn(input, 'peerProfileId') || !isId(peerProfileId)))) return { status: 'unavailable' };
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      const result = await withSelectionAccess(async scope => {
+        const { profileId, localDeviceId, storage } = scope;
+        const requireCurrent = () => {
+          try { foreground(); document(); } catch { return false; }
+          return scope.requireCurrent();
+        };
+        return changeFriendsRelayDenylist({ storage, profileId, relayId, denied, requireCurrent,
+          ...(denied && { async authorizeInTransaction(tx) {
+            if (peerProfileId === profileId) return false;
+            const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+            const { pair } = await pairs.readPairFromTransaction(tx, profileId, peerProfileId) ?? {};
+            if (!pair?.friendSinceMs || pair.blocked || pair.changedAtMs > now()) return false;
+            const current = await readFriendsRelaySelectionFromTransaction(tx, { localProfileId: profileId, localDeviceId, peerProfileId });
+            return current.route?.relayId === relayId;
+          } }) });
+      });
+      authorized(event);
+      foreground();
+      document();
+      if (result === 'updated') {
+        listCursors.clear();
+        staged.clear();
+        ++turn;
+        try { onPolicyChanged?.(); } catch { /* The protected policy already committed. */ }
+      }
+      return { status: ['updated', 'unchanged'].includes(result) ? result : 'unavailable' };
+    } catch { authorized(event); return { status: 'unavailable' }; }
   });
 
   async function prepare(event, load) {
@@ -116,8 +175,11 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
       return withSelectionAccess(async scope => {
         if (scope.profileId === peerProfileId || !await canChoose(scope, peerProfileId, peerRoot)) return { status: 'unavailable' };
         const current = await selectedChoices(scope).read({ localDeviceId: scope.localDeviceId, peerProfileId });
+        const policy = await scope.storage.transaction(tx => readFriendsRelayPolicyFromTransaction(tx, scope.profileId));
         if (!scope.requireCurrent() || now() >= card.expiresAtMs) return { status: 'unavailable' };
-        return { status: 'ready', peerProfileId, candidates: candidates.map(route => ({ operation: 'select', route,
+        const eligible = candidates.filter(route => !policy.deniedRelayIds.includes(route.relayId));
+        if (!eligible.length) return { status: 'none' };
+        return { status: 'ready', peerProfileId, candidates: eligible.map(route => ({ operation: 'select', route,
           profileId: scope.profileId, localDeviceId: scope.localDeviceId, revision: current.revision, expiresAtMs: card.expiresAtMs, peerRoot })) };
       });
     });

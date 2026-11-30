@@ -10,8 +10,9 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
   localDeviceId, peerProfileId, receive = false, requireCurrent, signal, clock }) {
   let lastTime = 0;
   let released = false;
+  let relayAllowed = () => true;
   function readTime() {
-    if (released || signal?.aborted || requireCurrent() !== true) return null;
+    if (released || signal?.aborted || requireCurrent() !== true || !relayAllowed()) return null;
     const at = clock();
     if (!Number.isSafeInteger(at) || at <= 0 || at < lastTime) return null;
     lastTime = at;
@@ -35,6 +36,9 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
   if (!saved) return null;
   const grant = { origin, relayId, generationId, fingerprint, grantId: saved.grantId, profileId, deviceId: localDeviceId };
   const admission = await admissions.acquire({ scope: grant, requireCurrent: live, signal });
+  // Avoid a recursive dependency: the admission's live closure calls live().
+  const relaySignal = admission?.policySignal;
+  relayAllowed = () => (!relaySignal || !relaySignal.aborted) && (!selection || !selection.policySignal?.aborted);
   const at = readTime();
   if (!admission || at === null) return null;
   const scope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: localDeviceId };
@@ -71,6 +75,7 @@ async function acquireNativeFriendsRequestRoute({ identity, devices, rosters, st
     expiresAtMs,
     requireCurrent: requireLive,
     readTime,
+    policySignal: relaySignal,
     withAuthority,
     withCurrent: work => selection ? selection.withCurrent(() => withAuthority(work)) : withAuthority(work),
     signChallenge: challenge => devices.signRelayChallenge({ ...challenge, clock,

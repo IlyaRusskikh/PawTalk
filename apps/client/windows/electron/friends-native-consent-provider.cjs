@@ -194,7 +194,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       discover ? Infinity : peerRoster.expiresAtMs, context.expiresAtMs);
     function current() {
       const time = readTime();
-      return time !== null && time < expiresAtMs && live();
+      return time !== null && time < expiresAtMs && live() && picked.policyCurrent() && admission.policyCurrent();
     }
 
     function pairCurrent(latest) {
@@ -269,7 +269,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     // An offline stage receives only the guarded local authority. The
     // authenticated positive Relay observation belongs to its caller.
     if (localOnly) return withCurrent(() => Object.freeze(scoped));
-    const transferOptions = Object.freeze({ origin: route.origin, signal, ...(openTLS && { openTLS }),
+    const policySignal = AbortSignal.any([signal, picked.policySignal, admission.policySignal].filter(Boolean));
+    const transferOptions = Object.freeze({ origin: route.origin, signal: policySignal, ...(openTLS && { openTLS }),
       withHandshakeSend: start => withCurrent(() => storage.transaction(async tx => {
         if (pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId))) start();
       })),
@@ -324,7 +325,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
         if (queued?.requestId === requestId && queued.localDeviceId === localDeviceId &&
             sameRoute(queued.route, route) && at !== null && at < queued.routeExpiresAtMs && current()) start();
       }));
-      mailbox = await openRelayMailbox({ origin: route.origin, signal, ...(openTLS && { openTLS }),
+      mailbox = await openRelayMailbox({ origin: route.origin, signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
+        ...(openTLS && { openTLS }),
         expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId, generationId: route.generationId,
           profileId: localProfileId, deviceId: localDeviceId, rosterHead: lease.rosterHead, scopes: directScopes },
         signChallenge: lease.signChallenge, withHandshakeSend: withSend,

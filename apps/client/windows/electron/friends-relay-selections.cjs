@@ -2,6 +2,7 @@
 
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { queueFriendsConsentRevocationsFromTransaction } = require('./friends-consent-revocations.cjs');
+const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 
 const namespace = 'friends-relay-selection';
 const maxRecordBytes = 1024;
@@ -117,6 +118,7 @@ class FriendsRelaySelections {
     return withSelectionGate(scope, () => this.#storage.transaction(async tx => {
       requireLive();
       if (authorizeInTransaction && await authorizeInTransaction(tx) !== true) throw new SelectionRevoked();
+      if (route && await friendsRelayDeniedFromTransaction(tx, this.#localProfileId, route.relayId)) throw new SelectionRevoked();
       const current = await readSelection(tx, scope);
       requireLive();
       if (expectedRevision !== current.revision) return { status: 'conflict' };
@@ -146,9 +148,15 @@ class FriendsRelaySelections {
   async acquire({ route: expected, requireCurrent, ...input }) {
     const route = normalizeRoute(expected);
     if (!route || typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
-    const selection = await this.read(input);
-    if (!sameRoute(selection.route, route) || requireCurrent() !== true) return null;
-    return Object.freeze({ selection, withCurrent: work => this.withCurrent(selection, work, requireCurrent) });
+    const policy = captureFriendsRelayPolicy(this.#localProfileId);
+    const live = () => requireCurrent() === true && policy.current();
+    if (!live()) return null;
+    const scope = scopeFor(this.#localProfileId, input);
+    const selection = await this.#storage.transaction(async tx =>
+      await friendsRelayDeniedFromTransaction(tx, this.#localProfileId, route.relayId) ? null : readSelection(tx, scope));
+    if (!selection || !sameRoute(selection.route, route) || !live()) return null;
+    return Object.freeze({ selection, withCurrent: work => this.withCurrent(selection, work, live),
+      policySignal: policy.signal, policyCurrent: live });
   }
 
   withCurrent(snapshot, work, requireCurrent) {
@@ -157,14 +165,17 @@ class FriendsRelaySelections {
     const { revision } = snapshot;
     if (snapshot.localProfileId !== this.#localProfileId || !route || !Number.isSafeInteger(revision) || revision < 1 ||
         typeof work !== 'function' || typeof requireCurrent !== 'function') return Promise.resolve(null);
+    const policy = captureFriendsRelayPolicy(this.#localProfileId);
+    const live = () => requireCurrent() === true && policy.current();
     return withSelectionGate(scope, async () => {
-      if (requireCurrent() !== true) return null;
-      const current = await this.#storage.transaction(tx => readSelection(tx, scope));
-      if (current.revision !== revision || !sameRoute(current.route, route) || requireCurrent() !== true) return null;
+      if (!live()) return null;
+      const current = await this.#storage.transaction(async tx =>
+        await friendsRelayDeniedFromTransaction(tx, this.#localProfileId, route.relayId) ? null : readSelection(tx, scope));
+      if (!current || current.revision !== revision || !sameRoute(current.route, route) || !live()) return null;
       // Hold the selection gate, with no writer open, just through the final
       // protected handoff. Work may open its own transaction. It must not wait
       // for a network reply or call another selection operation on this slot.
-      return work(current);
+      return work(current, live);
     });
   }
 }

@@ -7,6 +7,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { serverURL, invitation } = require('./address.cjs');
 const { readBoundedResponse, readProtectedProofResponse } = require('./protected-proof-response.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
+const { fetchCheckedFriendsRelayEnrollment } = require('./friends-relay-enrollment-fetch.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
@@ -321,8 +322,10 @@ class MembershipClient {
   #protectedRateLimits = new Map();
   #relayEnrollmentSessions = new WeakMap();
   #relayEnrollmentIntents = new WeakMap();
-  constructor({ credentials, fetcher, verify, trust, allowLoopback = false, protectedOnly = false, diagnostics }) {
+  constructor({ credentials, fetcher, verify, trust, allowLoopback = false, protectedOnly = false, diagnostics,
+    relayEnrollmentFetcher = fetchCheckedFriendsRelayEnrollment }) {
     this.credentials = credentials; this.fetcher = fetcher; this.verify = verify; this.trust = trust;
+    this.relayEnrollmentFetcher = relayEnrollmentFetcher;
     this.allowLoopback = allowLoopback; this.connections = new Map(); this.pendingIdentity = undefined;
     this.protectedOnly = protectedOnly;
     this.diagnostics = diagnostics;
@@ -438,7 +441,7 @@ class MembershipClient {
   #measure(stage, operation) {
     return this.diagnostics ? this.diagnostics.stage(stage, operation) : operation();
   }
-  async #fetchJSON(base, path, { method = 'GET', body, headers = {}, fingerprint, proofResponse, operationSignal } = {}) {
+  async #fetchJSON(base, path, { method = 'GET', body, headers = {}, fingerprint, proofResponse, operationSignal, relayTransport } = {}) {
     if (!path.startsWith('/api/') || path.includes('#') || path.includes('\\')) throw failure('INVALID_API_PATH');
     const protectedRequest = path.startsWith('/api/v3/');
     const authorization = headers.Authorization;
@@ -453,15 +456,18 @@ class MembershipClient {
     const attachmentBlock = path.startsWith('/api/v3/history/live-attachments/');
     const deadline = AbortSignal.timeout(path.includes('/attachments/') ? 120000 : 10000);
     const signal = operationSignal ? AbortSignal.any([deadline, operationSignal]) : deadline;
-    const request = extraHeaders => this.fetcher(base + path, {
-      method, redirect: 'error', signal, pawtalkTLSFingerprint: fingerprint,
-      headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers, ...extraHeaders }, body,
-    });
+    const request = extraHeaders => {
+      const options = { method, redirect: 'error', signal, pawtalkTLSFingerprint: fingerprint,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers, ...extraHeaders }, body };
+      return relayTransport ? this.relayEnrollmentFetcher(base + path, options, relayTransport) : this.fetcher(base + path, options);
+    };
     const { response, result: proof } = proofResponse ? await readProtectedProofResponse(request, proofResponse === 'claim') :
       { response: await request() };
     if (proof !== undefined) return proof;
     const enrollment = path.startsWith('/api/v3/relay/enrollment/');
-    const data = await readBoundedResponse(response, enrollment ? 4096 : (attachmentBlock ? 2 : path.includes('/attachments/') ? 70 : 16) * 1024 * 1024);
+    const limit = enrollment ? 4096 : relayTransport ? 16 * 1024 :
+      (attachmentBlock ? 2 : path.includes('/attachments/') ? 70 : 16) * 1024 * 1024;
+    const data = await readBoundedResponse(response, limit);
     if (enrollment && response.ok && response.status !== 200) throw failure('INVALID_API_RESPONSE');
     let result;
     try { result = JSON.parse(data.toString('utf8')); }
@@ -495,16 +501,22 @@ class MembershipClient {
     }
     return result;
   }
-  async discoverMembership(address, expectedServerId, expectedFingerprint, { trustAddress = true, operationSignal } = {}) {
+  async discoverMembership(address, expectedServerId, expectedFingerprint, { trustAddress = true, operationSignal, enrollment, canonicalOrigin } = {}) {
     operationSignal?.throwIfAborted();
     const clean = address.split('#')[0], base = serverURL(clean, this.allowLoopback);
     let fingerprint;
-    try { fingerprint = await this.verify(clean); } // Pin before invitation or session credentials.
-    catch(error) { if(error.code==='PAWTALK_CERTIFICATE_PIN')throw failure('SERVER_KEY_CHANGED');throw error; }
-    if (expectedFingerprint !== undefined && fingerprint !== expectedFingerprint) throw failure('SERVER_KEY_CHANGED');
+    if (enrollment) {
+      if (!hexID(expectedFingerprint, 64) || new URL(base).origin !== canonicalOrigin) throw failure('SERVER_KEY_CHANGED');
+      fingerprint = expectedFingerprint;
+    } else {
+      try { fingerprint = await this.verify(clean); } // Pin before invitation or session credentials.
+      catch(error) { if(error.code==='PAWTALK_CERTIFICATE_PIN')throw failure('SERVER_KEY_CHANGED');throw error; }
+      if (expectedFingerprint !== undefined && fingerprint !== expectedFingerprint) throw failure('SERVER_KEY_CHANGED');
+    }
     operationSignal?.throwIfAborted();
     if (trustAddress) await this.trust(clean);
-    const config = await this.fetchJSON(base, '/api/config', { fingerprint, operationSignal });
+    const config = await this.fetchJSON(enrollment ? canonicalOrigin : base, '/api/config',
+      { fingerprint, operationSignal, relayTransport: enrollment });
     if (![apiProtocolVersion, 3].includes(config?.apiProtocolVersion) || config.e2eeRequired !== true) throw failure('UNSUPPORTED_PROTOCOL');
     if (!hexID(config.serverId, 32) || (expectedServerId && config.serverId !== expectedServerId)) throw failure('SERVER_ID_CHANGED');
     const expectedTLS = hexID(fingerprint, 64) ? 'tls-sha256:' + fingerprint : '';
@@ -1003,30 +1015,20 @@ class MembershipClient {
   }
 
   async #sendRelayEnrollment({ connection, route, authenticated, operation, body, requireCurrent, withSend, clock, signal }) {
-    let response;
-    let open = true;
+    const live = () => requireCurrent() === true && this.#enrollmentConnection(connection, route, clock()) === authenticated;
+    if (!live()) return null;
     try {
-      await withSend(() => {
-        if (!open || response) throw failure('INVALID_RELAY_ENROLLMENT_HANDOFF');
-        signal?.throwIfAborted();
-        if (requireCurrent() !== true || this.#enrollmentConnection(connection, route, clock()) !== authenticated) return;
-        response = this.fetchJSON(authenticated.base, '/api/v3/relay/enrollment/' + operation, {
-          method: body === undefined ? 'GET' : 'POST', body, fingerprint: authenticated.fingerprint, operationSignal: signal,
-          headers: { Authorization: 'Bearer ' + authenticated.token },
-        });
-        response.catch(() => {});
+      const reply = await this.fetchJSON(authenticated.base, '/api/v3/relay/enrollment/' + operation, {
+        method: body === undefined ? 'GET' : 'POST', body, fingerprint: authenticated.fingerprint, operationSignal: signal,
+        headers: { Authorization: 'Bearer ' + authenticated.token },
+        relayTransport: { requireCurrent: live, withSend },
       });
+      signal?.throwIfAborted();
+      return live() ? { reply } : null;
     } catch (error) {
-      open = false;
-      if (response) await response.catch(() => {});
+      if (error.code === 'FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE') return null;
       throw error;
-    } finally {
-      open = false;
     }
-    if (!response) return null;
-    const reply = await response;
-    signal?.throwIfAborted();
-    return requireCurrent() === true && this.#enrollmentConnection(connection, route, clock()) === authenticated ? { reply } : null;
   }
 
   async readFriendsRelayEnrollmentPolicy({ connection, route, requireCurrent, withSend, clock = Date.now, signal }) {
@@ -2934,23 +2936,8 @@ class MembershipClient {
     };
     const request = async (target, options) => {
       if (!enrollment) return this.fetchJSON(base, target, options);
-      let response;
-      let handoffOpen = true;
-      try {
-        await enrollment.withSend(() => {
-          requireEnrollment();
-          if (!handoffOpen || response) throw failure('INVALID_RELAY_ENROLLMENT_HANDOFF');
-          response = this.fetchJSON(base, target, { ...options, operationSignal: enrollment.signal });
-          response.catch(() => {});
-        });
-      } catch (error) {
-        if (response) await response.catch(() => {});
-        throw error;
-      } finally {
-        handoffOpen = false;
-      }
-      if (!response) throw failure('FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE');
-      const result = await response;
+      requireEnrollment();
+      const result = await this.fetchJSON(base, target, { ...options, operationSignal: enrollment.signal, relayTransport: enrollment });
       requireEnrollment();
       return result;
     };

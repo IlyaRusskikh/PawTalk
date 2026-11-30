@@ -45,7 +45,7 @@ async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters,
   let expiresAtMs = Math.min(rosterDevice.expiresAtMs, proof.approval.validUntilMs, result.expiresAtMs);
   function current() {
     const at = clock();
-    if (!live() || !Number.isSafeInteger(at) || at < observedAt || at >= expiresAtMs) return false;
+    if (!live() || admission.policyCurrent?.() === false || !Number.isSafeInteger(at) || at < observedAt || at >= expiresAtMs) return false;
     observedAt = at;
     return true;
   }
@@ -63,7 +63,8 @@ async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters,
   let response;
   try {
     response = await query({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId, rosterHead,
-      localSignalProof, devices, authority, signal, clock, openTLS });
+      localSignalProof, devices, authority,
+      signal: admission.policySignal ? AbortSignal.any([signal, admission.policySignal].filter(Boolean)) : signal, clock, openTLS });
   } catch (error) {
     if (!live() || error?.code?.startsWith('DM_RELAY_MAILBOX_')) return null;
     throw error;

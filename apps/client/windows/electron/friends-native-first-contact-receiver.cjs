@@ -44,7 +44,8 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
     const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
     let mailbox;
     try {
-      mailbox = await openMailbox({ origin, signal, ...(openTLS && { openTLS }),
+      mailbox = await openMailbox({ origin, signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
+        ...(openTLS && { openTLS }),
         expected: { ...address, relayId, generationId, fingerprint, rosterHead: lease.rosterHead, scopes: requestReceiveScope },
         signChallenge: lease.signChallenge,
         withHandshakeSend: start => lease.withCurrent(current => { if (current()) start(); }),

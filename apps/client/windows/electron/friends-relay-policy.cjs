@@ -1,0 +1,90 @@
+'use strict';
+
+const namespace = 'friends-relay-local-policy';
+const maxBytes = 256 * 1024;
+const pending = new Map();
+const identifier = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const invalid = () => new Error('Invalid protected Friends Relay policy');
+
+function epoch(profileId) {
+  if (!identifier(profileId)) throw invalid();
+  let state = pending.get(profileId);
+  if (!state) {
+    state = { controller: new AbortController(), writes: 0 };
+    pending.set(profileId, state);
+  }
+  return state;
+}
+
+function captureFriendsRelayPolicy(profileId) {
+  const state = epoch(profileId);
+  const { signal } = state.controller;
+  return Object.freeze({ signal, current: () => !signal.aborted && state.writes === 0 });
+}
+
+function encode(deniedRelayIds) { return Buffer.from(JSON.stringify({ version: 1, deniedRelayIds })); }
+
+async function readFriendsRelayPolicyFromTransaction(tx, profileId) {
+  if (!identifier(profileId)) throw invalid();
+  const raw = await tx.getState(namespace, profileId);
+  if (raw === null) return { deniedRelayIds: [] };
+  let canonical;
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > maxBytes) throw invalid();
+    const data = JSON.parse(raw.toString('utf8'));
+    const { deniedRelayIds } = data ?? {};
+    if (!Array.isArray(deniedRelayIds) || deniedRelayIds.some((id, index) => !identifier(id) ||
+        (index > 0 && deniedRelayIds[index - 1] >= id))) throw invalid();
+    canonical = encode(deniedRelayIds);
+    if (!raw.equals(canonical)) throw invalid();
+    return { deniedRelayIds };
+  } finally {
+    if (Buffer.isBuffer(raw)) raw.fill(0);
+    canonical?.fill(0);
+  }
+}
+
+async function friendsRelayDeniedFromTransaction(tx, profileId, relayId) {
+  if (!identifier(relayId)) throw invalid();
+  return (await readFriendsRelayPolicyFromTransaction(tx, profileId)).deniedRelayIds.includes(relayId);
+}
+
+class PolicyRevoked extends Error {}
+
+async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied, requireCurrent, authorizeInTransaction }) {
+  if (!identifier(relayId) || typeof denied !== 'boolean' || typeof requireCurrent !== 'function' ||
+      (authorizeInTransaction !== undefined && typeof authorizeInTransaction !== 'function') || !requireCurrent()) return 'unavailable';
+  const state = epoch(profileId);
+  const requireLive = () => { if (!requireCurrent()) throw new PolicyRevoked(); };
+  let fenced = false;
+  try {
+    return await storage.transaction(async tx => {
+      requireLive();
+      if (authorizeInTransaction && !await authorizeInTransaction(tx)) throw new PolicyRevoked();
+      const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, profileId);
+      if (deniedRelayIds.includes(relayId) === denied) return 'unchanged';
+      const updated = denied ? [...deniedRelayIds, relayId].sort() : deniedRelayIds.filter(id => id !== relayId);
+      const raw = encode(updated);
+      try {
+        if (raw.length > maxBytes) return 'unavailable';
+        requireLive();
+        // Stop old leases before publishing the local policy. Starting a new
+        // route while this writer is unresolved is unsafe even on rollback.
+        fenced = true;
+        state.writes++;
+        const retired = state.controller;
+        state.controller = new AbortController();
+        retired.abort();
+        await tx.putState(namespace, profileId, raw);
+        return 'updated';
+      } finally { raw.fill(0); }
+    }, requireLive);
+  } catch (error) {
+    if (error instanceof PolicyRevoked) return 'unavailable';
+    throw error;
+  } finally {
+    if (fenced) state.writes--;
+  }
+}
+
+module.exports = { captureFriendsRelayPolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction, changeFriendsRelayDenylist };

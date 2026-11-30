@@ -19,6 +19,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
   function status(input) {
     if (!mayRun()) return 'unavailable';
     const state = statuses.get(keyFor(input));
+    if (state?.admission?.lease.policySignal?.aborted) return 'unavailable';
     return state?.revision === input.revision ? state.status : 'awaiting-permission';
   }
 
@@ -70,7 +71,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
 
     function matches(previous, next) {
       return previous?.choice.revision === next.choice.revision && previous.roster.rosterHead === next.roster.rosterHead &&
-        previous.admission?.revision === next.admission?.revision;
+        previous.admission?.revision === next.admission?.revision && !previous.admission?.lease.policySignal?.aborted;
     }
 
     function observe(candidate, status) {
@@ -93,7 +94,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     async function open(candidate) {
       const { choice, peerDeviceId, roster } = candidate;
       const controller = new AbortController();
-      const workerSignal = AbortSignal.any([signal, controller.signal]);
+      const { policySignal } = candidate.admission.lease;
+      const workerSignal = AbortSignal.any([signal, controller.signal, ...(policySignal ? [policySignal] : [])]);
       const current = () => live() && !workerSignal.aborted && clock() < roster.expiresAtMs &&
         clock() < candidate.admission.expiresAtMs;
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
@@ -105,7 +107,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
               roster, peerDeviceId, clock }, () => true);
             return checked === true && current() ? work() : null;
           }) } });
-      if (!worker || !live()) {
+      if (!worker || !current()) {
         controller.abort();
         await worker?.close();
         return null;

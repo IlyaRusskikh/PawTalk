@@ -1,7 +1,6 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const https = require('node:https');
 const { mkdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { CredentialStore } = require('../electron/credentials.cjs');
@@ -11,56 +10,13 @@ const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.c
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
-const { assertRelayTLSPin } = require('../electron/dm-relay-connection.cjs');
-const { membershipTransport } = require('../electron/membership-transport.cjs');
+const { fetchCheckedFriendsRelayEnrollment } = require('../electron/friends-relay-enrollment-fetch.cjs');
 const { enrollCurrentFriendsDevice } = require('../electron/friends-native-enrollment.cjs');
 const { publishCurrentFriendsRoster } = require('../electron/friends-native-roster-publication.cjs');
 const { fixtureProtector, fixtureAdmissionStorage, fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
 // The approved DNS origin is mapped to the test listener only. The Client
 // still sees a real TLS peer and asserts the exact pin before sending bytes.
-function pinnedFixtureFetcher(openTLS, approvedOrigin, loseCommit) {
-  return async (value, options) => {
-    const url = new URL(value);
-    assert.equal(url.origin, approvedOrigin);
-    assert.equal(options.redirect, 'error');
-    const { signal, pawtalkTLSFingerprint: fingerprint, method, body } = options;
-    const { socket } = await openTLS(url.origin, fingerprint, { signal });
-    const agent = new https.Agent({ keepAlive: false });
-    agent.createConnection = () => socket;
-    try {
-      assertRelayTLSPin(socket, fingerprint);
-      const headers = { ...options.headers, ...(body !== undefined && { 'Content-Length': Buffer.byteLength(body) }) };
-      const result = await new Promise((resolve, reject) => {
-        const request = https.request(url, { agent, method, headers, signal }, response => {
-          assert.equal(response.socket, socket);
-          const chunks = [];
-          let length = 0;
-          response.on('data', chunk => {
-            length += chunk.length;
-            if (length > 16 * 1024) request.destroy(new Error('Fixture response too large'));
-            else chunks.push(chunk);
-          });
-          response.once('error', reject);
-          response.once('end', () => resolve(new Response(Buffer.concat(chunks), {
-            status: response.statusCode, headers: response.headers,
-          })));
-        });
-        request.once('error', reject);
-        request.end(body);
-      });
-      if (loseCommit && url.pathname === '/api/v3/relay/enrollment/commit' && result.ok) {
-        await result.body.cancel();
-        throw Object.assign(new Error('Fixture lost committed enrollment response'), { code: 'ECONNRESET' });
-      }
-      return result;
-    } finally {
-      agent.destroy();
-      socket.destroy();
-    }
-  };
-}
-
 async function main(input, electron) {
   const key = Buffer.from(input.fixtureKey, 'base64');
   const approvedOrigin = 'https://relay.pawtalk.net:' + new URL(input.origin).port;
@@ -88,8 +44,8 @@ async function main(input, electron) {
     }
     const { profileId } = await identity.get();
     const { deviceId } = await devices.get(profileId);
-    // Match production's exact certificate pin for the self-signed Relay.
-    // Chromium enrollment uses its own independently pinned transport.
+    // Replace only name resolution/dialing with the fixture's loopback peer.
+    // Enrollment still uses the real pinned socket and protected HTTP handoff.
     const connectTLS = fixtureTLS(input, approvedOrigin, input.fingerprint, { pinOnly: Boolean(electron) });
     const openTLS = async (...args) => {
       try {
@@ -101,10 +57,18 @@ async function main(input, electron) {
     };
     const membership = new MembershipClient({
       credentials,
-      fetcher: electron ? membershipTransport(electron.session, (...args) => electron.net.fetch(...args))
-        : pinnedFixtureFetcher(openTLS, approvedOrigin, input.mode === 'lost'),
-      verify: async address => { assert.equal(address, approvedOrigin); return input.fingerprint; },
-      trust: async address => { assert.equal(address, approvedOrigin); },
+      fetcher: () => assert.fail('Enrollment must not use the regular Community fetcher'),
+      verify: () => assert.fail('Enrollment must not open an unchecked verification connection'),
+      trust: () => assert.fail('Enrollment must not change the stored Community trust'),
+      async relayEnrollmentFetcher(url, options, guard) {
+        assert.equal(new URL(url).origin, approvedOrigin);
+        const result = await fetchCheckedFriendsRelayEnrollment(url, options, guard, openTLS);
+        if (input.mode === 'lost' && new URL(url).pathname === '/api/v3/relay/enrollment/commit' && result.ok) {
+          await result.body.cancel();
+          throw Object.assign(new Error('Fixture lost committed enrollment response'), { code: 'ECONNRESET' });
+        }
+        return result;
+      },
     });
     const route = { origin: approvedOrigin, relayId: input.relayId, generationId: input.generationId, tlsFingerprint: input.fingerprint };
     const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({

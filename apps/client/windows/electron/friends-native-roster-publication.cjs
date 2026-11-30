@@ -24,6 +24,7 @@ async function publishCurrentFriendsRoster({ identity, devices, rosters, admissi
     profileId, deviceId: local.deviceId });
   const admission = await admissions.acquire({ scope: grant, requireCurrent, signal });
   if (!admission) return null;
+  const relaySignal = admission.policySignal ? (signal ? AbortSignal.any([signal, admission.policySignal]) : admission.policySignal) : signal;
   const scope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: local.deviceId };
   const at = clock();
   const roster = await rosters.readStoredProof({ ...scope, nowMs: at });
@@ -34,7 +35,7 @@ async function publishCurrentFriendsRoster({ identity, devices, rosters, admissi
   const expected = Object.freeze({ profileId, deviceId: local.deviceId, rosterHead: signed.rosterHead,
     relayId, generationId, fingerprint });
   const publication = {
-    origin, expected, grantId: grant.grantId, roster, clock, signal, openTLS,
+    origin, expected, grantId: grant.grantId, roster, clock, signal: relaySignal, openTLS,
     signPublication: input => devices.signRosterPublication({ ...input, rosters, clock }),
     withSend: handoff => withCurrentRoute(() => admission.withCurrentGrant(grant, requireGrant => {
       const nowMs = clock();

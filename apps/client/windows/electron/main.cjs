@@ -588,6 +588,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
+    onPolicyChanged() {
+      void history.resumeOutbox();
+      ownDeviceRelay?.wake();
+    },
     async confirmChoice({ operation, peerProfileId, route }) {
       relayPromptForeground = foregroundRevision;
       const remove = operation === 'revoke';

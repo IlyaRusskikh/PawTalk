@@ -98,7 +98,15 @@ async function enrollmentFixture(onEnrollment) {
   const binding = '2'.repeat(64);
   const token = Buffer.alloc(32, 2).toString('base64url');
   const visited = [];
-  const membership = new MembershipClient({ credentials: local.credentials, async fetcher(url, request) {
+  const membership = new MembershipClient({
+    credentials: local.credentials,
+    async relayEnrollmentFetcher(url, request, { requireCurrent, withSend }) {
+      let response;
+      await withSend(() => { if (requireCurrent() === true) response = membership.fetcher(url, request); });
+      if (!response) throw Object.assign(new Error('Fixture handoff unavailable'), { code: 'FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE' });
+      return response;
+    },
+    async fetcher(url, request) {
     assert.ok(url.startsWith(base + '/api/v3/'));
     assert.equal(request.pawtalkTLSFingerprint, fingerprint);
     assert.equal(request.redirect, 'error');

@@ -63,7 +63,8 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
       });
       const expectedLocator = JSON.stringify(locator);
       const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
-      mailbox = await openMailbox({ origin, signal, ...(openTLS && { openTLS }),
+      mailbox = await openMailbox({ origin, signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
+        ...(openTLS && { openTLS }),
         expected: { profileId, deviceId, relayId, generationId, fingerprint, rosterHead: lease.rosterHead,
           scopes: operation === 'send' ? 2 : 1 },
         signChallenge: lease.signChallenge,

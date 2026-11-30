@@ -2,6 +2,7 @@
 
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { captureFriendsRelayPolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 
 const namespace = 'friends-relay-admission';
 const indexNamespace = 'friends-relay-admission-index';
@@ -194,8 +195,9 @@ class FriendsRelayAdmissions {
       throw new Error('Invalid Friends Relay admission page');
     }
     const readTime = monotonicRead(this.#clock);
+    const policy = captureFriendsRelayPolicy(owner);
     function requireLive() {
-      if (signal?.aborted || requireCurrent() !== true) throw new AdmissionStale();
+      if (signal?.aborted || requireCurrent() !== true || !policy.current()) throw new AdmissionStale();
       const now = readTime();
       if (now === null || signal?.aborted) throw new AdmissionStale();
       return now;
@@ -205,6 +207,7 @@ class FriendsRelayAdmissions {
       const count = (await readIndexNumber(tx, key)) ?? 0;
       requireLive();
       if (start >= count) return { admissions: [], nextCursor: null };
+      const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, owner);
       const size = Math.min(routesPerPage, count - start);
       const raw = await readIndexPage(tx, key, page, size);
       const admissions = [];
@@ -217,7 +220,7 @@ class FriendsRelayAdmissions {
           }
           const admission = await readAdmission(tx, recordKey({ profileId: owner, deviceId, relayId }), owner);
           if (!admission.result) throw new Error('Invalid protected Friends Relay admission index');
-          if (!admission.retired) admissions.push(admission.result);
+          if (!admission.retired && !deniedRelayIds.includes(relayId)) admissions.push(admission.result);
         }
       } finally {
         raw.fill(0);
@@ -258,6 +261,7 @@ class FriendsRelayAdmissions {
     }
     return withAdmissionGate(key, () => this.#storage.transaction(async tx => {
       requireLive();
+      if (!retire && await friendsRelayDeniedFromTransaction(tx, this.#profileId, result.relayId)) throw new AdmissionStale();
       const previous = await readAdmission(tx, key, this.#profileId);
       requireLive();
       if (previous.revision !== expectedRevision) return { status: 'conflict' };
@@ -294,11 +298,14 @@ class FriendsRelayAdmissions {
     if (!scope || typeof requireCurrent !== 'function') return null;
     const key = recordKey(scope);
     const readTime = monotonicRead(this.#clock);
-    const live = () => !signal?.aborted && requireCurrent() === true;
+    const policy = captureFriendsRelayPolicy(this.#profileId);
+    const live = () => !signal?.aborted && requireCurrent() === true && policy.current();
+    const permittedAdmission = () => this.#storage.transaction(async tx =>
+      await friendsRelayDeniedFromTransaction(tx, this.#profileId, scope.relayId) ? null : readAdmission(tx, key, this.#profileId));
     if (!live() || readTime() === null) return null;
-    const admission = await this.#storage.transaction(tx => readAdmission(tx, key, this.#profileId));
+    const admission = await permittedAdmission();
     const now = readTime();
-    if (!live() || now === null || admission.retired || !sameScope(admission.result, scope) || now >= admission.result.expiresAtMs) return null;
+    if (!live() || now === null || !admission || admission.retired || !sameScope(admission.result, scope) || now >= admission.result.expiresAtMs) return null;
 
     const withCurrentGrant = (expected, work) => {
       if (!sameScope(readScope(expected, this.#profileId), scope) || typeof work !== 'function') return Promise.resolve(null);
@@ -311,8 +318,8 @@ class FriendsRelayAdmissions {
         };
         try {
           if (!requireGrant()) return null;
-          const current = await this.#storage.transaction(tx => readAdmission(tx, key, this.#profileId));
-          if (current.retired || current.revision !== admission.revision || !sameResult(current.result, admission.result) || !requireGrant()) {
+          const current = await permittedAdmission();
+          if (!current || current.retired || current.revision !== admission.revision || !sameResult(current.result, admission.result) || !requireGrant()) {
             return null;
           }
           // The caller rechecks requireGrant immediately before network handoff.
@@ -323,7 +330,7 @@ class FriendsRelayAdmissions {
         }
       });
     };
-    return Object.freeze({ admission, withCurrentGrant });
+    return Object.freeze({ admission, withCurrentGrant, policyCurrent: live, policySignal: policy.signal });
   }
 }
 

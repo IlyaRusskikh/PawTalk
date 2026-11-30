@@ -30,6 +30,8 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
     const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
     const selection = await selections.read({ localDeviceId: deviceId, peerProfileId });
     if (!selection.route || !requireCurrent()) return null;
+    const routeLease = await selections.acquire({ localDeviceId: deviceId, peerProfileId, route: selection.route, requireCurrent });
+    if (!routeLease || routeLease.selection.revision !== selection.revision) return null;
     const community = await membership.findFriendsRelayCommunity(selection.route);
     const root = await identity.get();
     if (!community || root?.profileId !== profileId || !requireCurrent()) return null;
@@ -38,8 +40,8 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
     const proof = await rosters.readStoredProof({ ...proofScope, nowMs });
     if (!proof || !requireCurrent()) return null;
     const current = await rosters.readCurrentDevice({ ...proofScope, proof, nowMs });
-    if (!current || !requireCurrent()) return null;
-    return { selections, selection, profileId, deviceId, isWriter: proof.approval.writerDevice === deviceId,
+    if (!current || !routeLease.policyCurrent()) return null;
+    return { routeLease, selection, profileId, deviceId, isWriter: proof.approval.writerDevice === deviceId,
       serverId: community.serverId, rosterHead: current.rosterHead,
       cutoverDigest: community.trust.cutoverDigest, anchorDigest: community.trust.anchorDigest };
   }
@@ -58,7 +60,7 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
       authorized(event);
       if (applying || turn !== revision || !snapshot) return unavailable();
       const token = randomBytes(16).toString('hex');
-      const { selections: _selections, ...details } = snapshot;
+      const { routeLease: _routeLease, ...details } = snapshot;
       pending = { token, peerProfileId, snapshot: details, foreground, document };
       return { status: 'ready', token, route: snapshot.selection.route };
     } catch {
@@ -92,14 +94,15 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
         if (!sameSnapshot(snapshot, current)) return unavailable();
         const requireCurrent = () => {
           try { document(); confirmDocument(); } catch { return false; }
-          return scope.requireCurrent();
+          return scope.requireCurrent() && current.routeLease.policyCurrent();
         };
-        const withCurrentRoute = work => current.selections.withCurrent(current.selection, work, requireCurrent);
+        const withCurrentRoute = work => current.routeLease.withCurrent(snapshot => requireCurrent() ? work(snapshot) : null);
         const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({
           route, serverId, cutoverDigest: snapshot.cutoverDigest, anchorDigest: snapshot.anchorDigest,
         }, () => requireCurrent() ? work() : null);
         const withSend = work => withCurrentRoute(() => withCurrentCommunity(work));
-        const { signal, storage } = scope;
+        const { storage } = scope;
+        const signal = scope.signal ? AbortSignal.any([scope.signal, current.routeLease.policySignal]) : current.routeLease.policySignal;
         if (!requireCurrent()) return unavailable();
         const connection = await membership.openFriendsRelayCommunity({ route, serverId, requireCurrent, withSend, signal, clock });
         if (!connection || connection.cutoverDigest !== snapshot.cutoverDigest ||

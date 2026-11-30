@@ -2490,16 +2490,20 @@ async function run() {
   delete window.desktop.readFriendsRelayDiagnostics;
 
   const relayLists = [], relayPreviews = [], relayChanges = [], relayProbes = [];
+  const denyChanges = [];
+  let deniedRelays = [];
   const route = { origin:'https://selected.example', relayId:'a'.repeat(64), generationId:'b'.repeat(64), tlsFingerprint:'c'.repeat(64) };
   const node = { peerProfileId:peerId, alias:'Confirmed contact', route };
   const relayMethods = Object.fromEntries(['listFriendsRelaySelections','probeFriendsRelaySelection','inspectFriendsContactCard','previewFriendsRelayChoices',
-    'previewFriendsRelayRevocation','applyFriendsRelayChoice'].map(key => [key, window.desktop[key]]));
+    'previewFriendsRelayRevocation','applyFriendsRelayChoice','readFriendsRelayDenylist','changeFriendsRelayDenylist'].map(key => [key, window.desktop[key]]));
   window.desktop.listFriendsRelaySelections = (...args) => deferred(relayLists, args);
   window.desktop.probeFriendsRelaySelection = (...args) => deferred(relayProbes, args);
   window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
   window.desktop.previewFriendsRelayChoices = () => Promise.resolve({ status:'none' });
   window.desktop.previewFriendsRelayRevocation = (...args) => deferred(relayPreviews, args);
   window.desktop.applyFriendsRelayChoice = (...args) => deferred(relayChanges, args);
+  window.desktop.readFriendsRelayDenylist = async () => ({ status:'ready', relayIds:deniedRelays });
+  window.desktop.changeFriendsRelayDenylist = (...args) => deferred(denyChanges, args);
   await enterFriends([{ peerId }]);
   const relayOpen = opens.length;
   await click(peerId);
@@ -2571,6 +2575,19 @@ async function run() {
   await until(() => exactDraft(preservedRelayDraft), 'Returning from Relays did not restore the saved draft');
   await click('Открыть узлы');
   (await request(relayLists, 5, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  await click('Заблокировать Relay');
+  deniedRelays = [route.relayId];
+  (await request(denyChanges, 0, [{ relayId:route.relayId, peerProfileId:peerId, denied:true }])).resolve({ status:'updated' });
+  (await request(relayLists, 6, [null])).resolve({ status:'ready', items:[{ ...node, blocked:true }], nextCursor:null });
+  await until(() => shown('Заблокирован на этом устройстве') && shown('Заблокированные Relay') && button('Разблокировать Relay'),
+    'A locally blocked Relay lost its selected contact or did not enter the denylist');
+  check(shown(node.alias) && !button('Проверить связь') && relayProbes.length === 3 && relayChanges.length === 1,
+    'Blocking a Relay probed it or removed the preserved selected contact');
+  await click('Разблокировать Relay');
+  deniedRelays = [];
+  (await request(denyChanges, 1, [{ relayId:route.relayId, denied:false }])).resolve({ status:'updated' });
+  (await request(relayLists, 7, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  await until(() => shown('Не проверен') && !shown('Заблокированные Relay'), 'Allowing the exact Relay revived old reachability or lost its choice');
   await click('Проверить связь');
   const lateRelayProbe = await request(relayProbes, 3, [peerId, route]);
   for (const listener of listeners) listener();

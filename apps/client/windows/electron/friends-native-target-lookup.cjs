@@ -32,7 +32,8 @@ function createNativeFriendsTargetLookup({ identity, devices, rosters, clock = D
     try {
       const previous = await rosters.readCheckpoint(remoteScope);
       if (previous?.quarantined || !lease.requireCurrent()) return null;
-      mailbox = await openRelayMailbox({ origin, signal, ...(openTLS && { openTLS }),
+      mailbox = await openRelayMailbox({ origin, signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
+        ...(openTLS && { openTLS }),
         expected: { profileId, deviceId: localDeviceId, rosterHead: lease.rosterHead,
           relayId, generationId, fingerprint, scopes: requestSubmitScope },
         signChallenge: lease.signChallenge,

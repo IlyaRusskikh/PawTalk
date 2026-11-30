@@ -219,7 +219,8 @@ function createFriendsConsentReceiver({ identity, devices, rosters, consent, api
         }
       }
       if (!mailbox) {
-        mailbox = await openRelayMailbox({ origin, signal, ...(openTLS && { openTLS }),
+        mailbox = await openRelayMailbox({ origin, signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
+          ...(openTLS && { openTLS }),
           expected: { profileId, deviceId: initial.localDeviceId, rosterHead: lease.rosterHead,
             relayId, generationId, fingerprint, scopes: directScopes },
           signChallenge: lease.signChallenge, withHandshakeSend: withSend });

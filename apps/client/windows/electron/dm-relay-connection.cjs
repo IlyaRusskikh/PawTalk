@@ -1,6 +1,7 @@
 const { X509Certificate } = require('node:crypto');
 const dns = require('node:dns/promises');
 const tls = require('node:tls');
+const { isIP } = require('node:net');
 const { checkAutomaticRelayTargets, parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 
 const maxPendingLookups = 16;
@@ -69,6 +70,20 @@ function requireFingerprint(expectedFingerprint) {
   }
 }
 
+function assertCheckedRemote(socket, target, addresses) {
+  const { remoteAddress, remotePort } = socket;
+  const family = typeof remoteAddress === 'string' && !remoteAddress.includes('%') ? isIP(remoteAddress) : 0;
+  const actual = family === 6 ? new URL('https://[' + remoteAddress + ']').hostname.slice(1, -1) : remoteAddress;
+  const checked = family > 0 && remotePort === target.port && addresses.some(entry => {
+    if (entry.family === family) return entry.address === actual;
+    // A mapped socket address can only satisfy an already checked IPv4
+    // result. Mapped literals and DNS results remain rejected by policy.
+    return family === 6 && entry.family === 4 &&
+      new URL('https://[::ffff:' + entry.address + ']').hostname.slice(1, -1) === actual;
+  });
+  if (!checked) throw Object.assign(new Error('Relay socket did not reach a checked address'), { code: 'DM_RELAY_REMOTE_CHANGED' });
+}
+
 function assertRelayTLSPin(socket, expectedFingerprint) {
   requireFingerprint(expectedFingerprint);
   const rawCertificate = !socket.destroyed && socket.getPeerCertificate()?.raw;
@@ -109,6 +124,7 @@ async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {
   try {
     await awaitRelayHandshake(socket, deadline);
     deadline.throwIfAborted();
+    assertCheckedRemote(socket, target, addresses);
     assertRelayTLSPin(socket, expectedFingerprint);
     return { socket, origin: target.origin };
   } catch (error) {

@@ -17,6 +17,7 @@ import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-pub
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
 import { readOwnDeviceRelayChoice } from '../electron/friends-own-device-relay-choice.cjs';
 import { createFriendsOwnDeviceRelayRuntime } from '../electron/friends-own-device-relay-runtime.cjs';
+import { changeFriendsRelayDenylist } from '../electron/friends-relay-policy.cjs';
 
 function keyPair() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -238,4 +239,37 @@ test('the foreground runtime joins the cleared pair before opening another retai
   await runtime.stop();
   assert.equal(open, 0);
   assert.equal(runtime.status({ ...scope, peerDeviceId: first, revision: 1 }), 'unavailable');
+});
+
+test('a deny then allow retires cached readiness and rechecks the same own-device choice', { timeout: 5000 }, async t => {
+  const { input } = await fixture(t);
+  const controller = new AbortController();
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: controller.signal,
+    requireCurrent: () => !controller.signal.aborted };
+  const { changeOwnDeviceRelayChoice, readOwnDeviceRelayRoster } = await import('../electron/friends-own-device-relay-choice.cjs');
+  const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+  const peerDeviceId = input.recipientDeviceId;
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId, route: input.route,
+    expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const checked = [Promise.withResolvers(), Promise.withResolvers()];
+  let opened = 0;
+  const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
+    policy: { packetTTL: 1000, preKeyTTL: 2000 }, openWorker: async ({ selection, signal }) => {
+      assert.deepEqual(selection.route, input.route);
+      const current = checked[opened++];
+      return { poll: async () => ({ status: 'ready' }), async close() { current.resolve(signal); } };
+    } });
+  t.after(() => runtime.stop());
+  const key = { ...scope, peerDeviceId, revision: 1 };
+  runtime.wake();
+  await checked[0].promise;
+  assert.equal(runtime.status(key), 'ready');
+  const policy = { ...scope, relayId: input.route.relayId };
+  assert.equal(await changeFriendsRelayDenylist({ ...policy, denied: true }), 'updated');
+  assert.equal(await changeFriendsRelayDenylist({ ...policy, denied: false }), 'updated');
+  assert.equal(runtime.status(key), 'unavailable');
+  runtime.wake();
+  await checked[1].promise;
+  assert.equal(runtime.status(key), 'ready');
+  assert.deepEqual(await readOwnDeviceRelayChoice(scope, peerDeviceId), { route: input.route, revision: 1 });
 });

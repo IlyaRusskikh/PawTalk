@@ -89,6 +89,8 @@ function fixture(t) {
   return { issuer, show, event, scope, choices, storage, withSelectionAccess, changes: () => changes,
     preview: (...args) => handlers.get('friends-relay-choice-preview')(event, ...args),
     list: (...args) => handlers.get('friends-relay-selections-list')(event, ...args),
+    denylist: (...args) => handlers.get('friends-relay-denylist-read')(event, ...args),
+    setDenied: (...args) => handlers.get('friends-relay-denylist-change')(event, ...args),
     reviewRevoke: (...args) => handlers.get('friends-relay-revoke-preview')(event, ...args),
     apply: (...args) => handlers.get('friends-relay-choice-apply')(event, ...args),
     confirmWith(value) { confirm = value; },
@@ -113,6 +115,28 @@ function fixture(t) {
     changeProfile() { currentProfile = id('e'); }, blur() { windowRevision++; }, navigate() { epoch++; },
   };
 }
+
+test('a local Relay ID block suppresses signed choices, survives local route removal, and leaves friendship available', async t => {
+  const f = fixture(t);
+  await f.accept(f.issuer, 'Paw relay friend');
+  const signed = card(f.issuer, [firstRoute, secondRoute]);
+  const ready = await f.preview(signed);
+  assert.equal((await f.apply(ready.choices[0].token)).status, 'selected');
+  const block = { denied: true, relayId: firstRoute.relayId, peerProfileId: f.issuer.profileId };
+  assert.deepEqual(await f.setDenied({ ...block, relayId: secondRoute.relayId }), { status: 'unavailable' });
+  assert.deepEqual(await f.setDenied(block), { status: 'updated' });
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [firstRoute.relayId] });
+  const listed = await f.list(null);
+  assert.deepEqual(listed.items, [{ peerProfileId: f.issuer.profileId, alias: 'Paw relay friend', blocked: true, route: firstRoute }]);
+  assert.deepEqual((await f.preview(signed)).choices.map(choice => choice.route), [secondRoute]);
+  const revoke = await f.reviewRevoke(f.issuer.profileId);
+  assert.equal((await f.apply(revoke.choices[0].token)).status, 'revoked');
+  assert.deepEqual(await f.list(null), { status: 'ready', items: [], nextCursor: null });
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [firstRoute.relayId] });
+  assert.deepEqual(await f.setDenied({ relayId: firstRoute.relayId, denied: false }), { status: 'updated' });
+  assert.deepEqual((await f.preview(signed)).choices.map(choice => choice.route), [firstRoute, secondRoute]);
+  assert.equal((await f.choices.read(f.scope)).route, null);
+});
 
 test('Relay list returns only protected selections for confirmed contacts and fences continuation', async t => {
   const f = fixture(t);

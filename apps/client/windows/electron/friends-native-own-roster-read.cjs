@@ -24,6 +24,7 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
     profileId, deviceId: localDeviceId });
   const admission = await admissions.acquire({ scope: grant, requireCurrent: live, signal });
   if (!admission || !live()) return null;
+  const relaySignal = admission.policySignal ? (signal ? AbortSignal.any([signal, admission.policySignal]) : admission.policySignal) : signal;
 
   const scope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId: localDeviceId };
   const startedAt = clock();
@@ -33,7 +34,7 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
   const expected = Object.freeze({ ...grant, knownHead: anchor.rosterHead, knownRevision: anchor.revision });
   let reply;
   try {
-    reply = await read({ origin, expected, signal, openTLS,
+    reply = await read({ origin, expected, signal: relaySignal, openTLS,
       signRead: input => devices.signOwnRosterRead({ ...input, proof, rosters, requireCurrent: live, clock }),
       withSend: send => withCurrentRoute(() => admission.withCurrentGrant(grant, requireGrant => {
         const nowMs = clock();
@@ -44,7 +45,7 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
       })),
     });
   } catch (error) {
-    if (!live() || error?.code?.startsWith('DM_RELAY_MAILBOX_')) return null;
+    if (!live() || relaySignal?.aborted || error?.code?.startsWith('DM_RELAY_MAILBOX_')) return null;
     throw error;
   }
   if (!reply || !live()) return null;

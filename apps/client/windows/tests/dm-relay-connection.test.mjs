@@ -6,7 +6,9 @@ import { createRequire } from 'node:module';
 import tls from 'node:tls';
 import test from 'node:test';
 
-const { openAutomaticRelayTLS } = createRequire(import.meta.url)('../electron/dm-relay-connection.cjs');
+const require = createRequire(import.meta.url);
+const { openAutomaticRelayTLS } = require('../electron/dm-relay-connection.cjs');
+const { fetchCheckedFriendsRelayEnrollment } = require('../electron/friends-relay-enrollment-fetch.cjs');
 const origin = 'https://relay.pawtalk.dev:18443';
 const certificate = new X509Certificate(tls.rootCertificates[0]);
 const pin = certificate.fingerprint256.replaceAll(':', '').toLowerCase();
@@ -16,7 +18,9 @@ function fakeHandshake(t, rawCertificate, start = socket => queueMicrotask(() =>
   const socket = new EventEmitter();
   socket.destroy = t.mock.fn();
   socket.getPeerCertificate = () => ({ raw: rawCertificate });
-  const dial = t.mock.method(tls, 'connect', () => {
+  const dial = t.mock.method(tls, 'connect', options => {
+    socket.remoteAddress = answer.address;
+    socket.remotePort = options.port;
     start(socket);
     return socket;
   });
@@ -60,6 +64,29 @@ test('aborts before any dial on missing identity or a changed DNS answer set', a
   assert.equal(dial.mock.callCount(), 0);
 });
 
+test('enrollment starts no credential-bearing handoff for a private DNS answer or a revoked lease after TLS', async t => {
+  const lookup = t.mock.method(dns, 'lookup', async () => [{ address: '127.0.0.1', family: 4 }]);
+  const { dial, socket } = fakeHandshake(t, certificate.raw);
+  const withSend = t.mock.fn();
+  const url = origin + '/api/v3/session/open';
+  const options = { method: 'POST', pawtalkTLSFingerprint: pin, body: '{"proof":"fixture"}' };
+  await assert.rejects(fetchCheckedFriendsRelayEnrollment(url, options, { requireCurrent: () => true, withSend }),
+    { code: 'DM_RELAY_NON_PUBLIC' });
+  assert.equal(dial.mock.callCount(), 0);
+  assert.equal(withSend.mock.callCount(), 0);
+  lookup.mock.mockImplementation(async () => [answer]);
+  let current = true;
+  await assert.rejects(fetchCheckedFriendsRelayEnrollment(url, options, { requireCurrent: () => current, withSend },
+    async (...args) => {
+      const peer = await openAutomaticRelayTLS(...args);
+      current = false;
+      return peer;
+    }), { code: 'FRIENDS_RELAY_ENROLLMENT_UNAVAILABLE' });
+  assert.equal(dial.mock.callCount(), 1);
+  assert.equal(socket.destroy.mock.callCount(), 1);
+  assert.equal(withSend.mock.callCount(), 0);
+});
+
 test('redoes lookup for each connection and never hands over a socket with a changed pin', async t => {
   const lookup = t.mock.method(dns, 'lookup', async () => [answer]);
   const { socket, dial } = fakeHandshake(t, certificate.raw);
@@ -69,6 +96,25 @@ test('redoes lookup for each connection and never hands over a socket with a cha
   await assert.rejects(openAutomaticRelayTLS(origin, pin), { code: 'DM_RELAY_NON_PUBLIC' });
   assert.equal(lookup.mock.callCount(), 2);
   assert.equal(dial.mock.callCount(), 1);
+});
+
+test('requires the connected endpoint itself to match a checked result before releasing a pinned socket', async t => {
+  t.mock.method(dns, 'lookup', async () => [answer]);
+  const { socket } = fakeHandshake(t, certificate.raw, peer => queueMicrotask(() => {
+    peer.remoteAddress = '8.8.8.8';
+    peer.emit('secureConnect');
+  }));
+  await assert.rejects(openAutomaticRelayTLS(origin, pin), { code: 'DM_RELAY_REMOTE_CHANGED' });
+  assert.equal(socket.destroy.mock.callCount(), 1);
+});
+
+test('recognizes the mapped representation only of an already checked public IPv4 peer', async t => {
+  t.mock.method(dns, 'lookup', async () => [answer]);
+  const { socket } = fakeHandshake(t, certificate.raw, peer => queueMicrotask(() => {
+    peer.remoteAddress = '::ffff:8.8.4.4';
+    peer.emit('secureConnect');
+  }));
+  assert.deepEqual(await openAutomaticRelayTLS(origin, pin), { socket, origin });
 });
 
 test('canceling a handshake destroys the socket', async t => {

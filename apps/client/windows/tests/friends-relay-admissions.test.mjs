@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 import admissions from '../electron/friends-relay-admissions.cjs';
+import routing from '../electron/friends-relay-selections.cjs';
+import relayPolicy from '../electron/friends-relay-policy.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { FriendsRelayAdmissions } = admissions;
@@ -77,6 +79,57 @@ test('admission persists the exact authenticated result across SQLite reopen', a
   } finally {
     await storage.close();
     await reopened?.close();
+    rmSync(directory, { recursive: true });
+  }
+});
+
+test('locally denying a Relay tears down outstanding authority and never substitutes another admitted route', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-relay-denylist-'));
+  const path = join(directory, 'protected-fixture.sqlite');
+  let storage = openStorage(path);
+  try {
+    const make = () => ({ admissions: new FriendsRelayAdmissions({ storage, profileId, clock: () => at }),
+      selections: new routing.FriendsRelaySelections({ storage, localProfileId: profileId, clock: () => at }) });
+    const otherResult = { ...result, relayId: id('d'), origin: 'https://other.pawtalk.net', grantId: 'member-enrollment-' + id('9') };
+    const selection = { localDeviceId: deviceId, peerProfileId: id('8'), route: publicRoute(result), requireCurrent };
+    const set = denied => relayPolicy.changeFriendsRelayDenylist({ storage, profileId, relayId, denied, requireCurrent });
+    let active = make();
+    assert.equal((await active.admissions.save({ result, expectedRevision: 0, requireCurrent })).status, 'saved');
+    assert.equal((await active.admissions.save({ result: otherResult, expectedRevision: 0, requireCurrent })).status, 'saved');
+    const selected = (await active.selections.select({ ...selection, expectedRevision: 0 })).selection;
+    const open = await active.admissions.acquire({ scope, requireCurrent });
+    const chosen = await active.selections.acquire(selection);
+    assert.ok(open && chosen);
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const inflight = open.withCurrentGrant(scope, async live => {
+      entered.resolve();
+      await resume.promise;
+      return live();
+    });
+    await entered.promise;
+    assert.equal(await set(true), 'updated');
+    assert.equal(open.policySignal.aborted, true);
+    assert.equal(chosen.policySignal.aborted, true);
+    resume.resolve();
+    assert.equal(await inflight, false);
+    await storage.close();
+    storage = openStorage(path);
+    active = make();
+    assert.deepEqual(await active.admissions.listCurrentRoutes({ deviceId, requireCurrent }), { routes: [publicRoute(otherResult)], nextCursor: null });
+    assert.deepEqual(await active.selections.read(selection), selected);
+    assert.equal(await active.selections.acquire(selection), null);
+    assert.equal(await active.selections.acquire({ ...selection, route: publicRoute(otherResult) }), null);
+    assert.equal(await active.admissions.acquire({ scope, requireCurrent }), null);
+    assert.equal((await active.admissions.save({ result: { ...result, generationId: id('0'), grantId: 'member-enrollment-' + id('7') },
+      expectedRevision: 1, requireCurrent })).status, 'unavailable');
+    assert.equal(await set(false), 'updated');
+    assert.equal(await open.withCurrentGrant(scope, () => assert.fail('denied old grant lease revived')), null);
+    assert.equal(await chosen.withCurrent(() => assert.fail('denied old selection lease revived')), null);
+    assert.deepEqual((await active.selections.acquire(selection)).selection, selected);
+    assert.equal((await active.admissions.acquire({ scope, requireCurrent })).admission.revision, 1);
+  } finally {
+    await storage.close();
     rmSync(directory, { recursive: true });
   }
 });
