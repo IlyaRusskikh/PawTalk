@@ -720,13 +720,19 @@ func main() {
 		}
 	} else if len(args) == 3 && args[0] == "checkpoint-relay-room" && args[2] == "--yes" {
 		var operation string
-		operation, err = requestWindowsRelayRecoveryAction(args[1], "")
+		operation, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayCaptureRoom, "")
 		if operation != "" {
 			status := "published"
 			if err != nil {
 				status = "retired"
 			}
 			err = errors.Join(err, json.NewEncoder(os.Stdout).Encode(map[string]string{"status": status, "checkpointOperation": operation}))
+		}
+	} else if len(args) == 4 && args[0] == "publish-relay-room-checkpoint" && args[3] == "--yes" {
+		var operation string
+		operation, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayPublishRoom, args[2])
+		if err == nil {
+			err = json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "published", "checkpointOperation": operation})
 		}
 	} else if len(args) == 3 && args[0] == "--console-service" && (args[1] == "server" || args[1] == "manager") {
 		requests := make(chan svc.ChangeRequest, 1)

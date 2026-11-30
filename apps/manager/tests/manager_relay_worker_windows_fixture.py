@@ -74,8 +74,12 @@ def publish_retired_fixture(root, operation):
     limits = dict(deadline=time.monotonic() + 15, attachment_limit=2, byte_limit=16 << 20, room_byte_limit=16 << 20)
     fence = lambda: config.lock(instance.directory / 'relay-supervisor.lock', timeout=0)
     receipt = publish_windows_relay_recovery_pair(instance, operation, stopped_window=fence, **limits)
+    published = receipt.read_bytes()
+    if (publish_windows_relay_recovery_pair(instance, operation, stopped_window=fence, **limits) != receipt
+            or receipt.read_bytes() != published):
+        raise ValueError('Retry replaced the published Relay recovery pair')
     with verify_windows_relay_recovery_pair(instance, operation, **limits):
-        if json.loads(receipt.read_text(encoding='utf-8'))['checkpointOperation'] != operation:
+        if json.loads(published)['checkpointOperation'] != operation:
             raise ValueError('Published pair does not name the captured checkpoint')
     imported = import_windows_relay_recovery_candidate(instance, operation, **limits)
     if imported['volume'] == _PROJECT or instance.state_file.read_bytes() != original:

@@ -17,7 +17,15 @@ import (
 
 const windowsRelayRecoveryOperatorAccess = 0x00120183
 
-var errWindowsRelayRecoveryOperator = errors.New("Windows Manager could not confirm Relay recovery selection")
+type windowsRelayRecoveryAction byte
+
+const (
+	windowsRelaySelectRoom windowsRelayRecoveryAction = iota + 1
+	windowsRelayCaptureRoom
+	windowsRelayPublishRoom
+)
+
+var errWindowsRelayRecoveryOperator = errors.New("Windows Manager could not confirm the Relay recovery operation")
 var errWindowsRelayCheckpointPair = errors.New("Windows Relay checkpoint retired, but recovery pair publication was not confirmed")
 
 func windowsRelayRecoveryPipeName(root string) string {
@@ -53,7 +61,7 @@ func (owner *windowsRelayResidentOwner) openRecoveryPipe(ctx context.Context, sy
 					return err
 				}
 				return selectWindowsRelayRecoveredCommunity(ctx, owner.root, operation)
-			}, owner.captureRecoveryPair)
+			}, owner.captureRecoveryPair, owner.publishRecoveryPair)
 		})
 	}()
 	return done
@@ -71,7 +79,14 @@ func (owner *windowsRelayResidentOwner) captureRecoveryPair(ctx context.Context)
 	if err != nil {
 		return operation, err
 	}
-	return operation, publishWindowsRetiredRelayRoom(ctx, owner.root, operation)
+	return operation, owner.publishRecoveryPair(ctx, operation)
+}
+
+func (owner *windowsRelayResidentOwner) publishRecoveryPair(ctx context.Context, operation string) error {
+	if err := owner.requireInstalledStartAvailable(ctx); err != nil {
+		return err
+	}
+	return publishWindowsRetiredRelayRoom(ctx, owner.root, operation)
 }
 
 func createWindowsRelayRecoveryPipe(name string, descriptor *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
@@ -103,26 +118,31 @@ func windowsRelayRecoveryOperatorToken(token windows.Token) bool {
 }
 
 func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windowsRelayHostPipe, root string, authorize func() bool,
-	selectRoom func(context.Context, string) error, capture func(context.Context) (string, error)) {
+	selectRoom func(context.Context, string) error, capture func(context.Context) (string, error),
+	publish func(context.Context, string) error) {
 	readContext, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
 	var request [windowsRelayResidentFrame + 1]byte
 	count, err := transport.overlapped(readContext, func(io *windows.Overlapped, count *uint32) error {
 		return windows.ReadFile(transport.pipe, request[:], count, io)
 	})
 	cancel()
-	if err != nil || count != windowsRelayResidentFrame || (request[0] != 1 && request[0] != 2) ||
+	action := windowsRelayRecoveryAction(request[0])
+	if err != nil || count != windowsRelayResidentFrame || action < windowsRelaySelectRoom || action > windowsRelayPublishRoom ||
 		[windowsRelayResidentNonce]byte(request[1:windowsRelayResidentRoot]) == ([windowsRelayResidentNonce]byte{}) ||
 		[32]byte(request[windowsRelayResidentRoot:windowsRelayResidentRunID]) != windowsRelayResidentRootDigest(root) || !authorize() || ctx.Err() != nil {
 		return
 	}
-	action := request[0]
 	end := request[windowsRelayResidentRunID:windowsRelayResidentFrame]
 	request[0] = 0
-	if action == 1 {
+	switch action {
+	case windowsRelaySelectRoom:
 		if err := selectRoom(ctx, hex.EncodeToString(end)); err == nil {
-			request[0] = 1
+			request[0] = byte(action)
 		}
-	} else if capture != nil && [windowsRelayResidentID]byte(end) == ([windowsRelayResidentID]byte{}) {
+	case windowsRelayCaptureRoom:
+		if [windowsRelayResidentID]byte(end) != ([windowsRelayResidentID]byte{}) {
+			break
+		}
 		operation, err := capture(ctx)
 		if windowsRelayLaunchHex(operation, 32) && operation != strings.Repeat("0", 32) {
 			_, _ = hex.Decode(end, []byte(operation))
@@ -130,6 +150,10 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 			if err == nil {
 				request[0] = 1
 			}
+		}
+	case windowsRelayPublishRoom:
+		if [windowsRelayResidentID]byte(end) != ([windowsRelayResidentID]byte{}) && publish(ctx, hex.EncodeToString(end)) == nil {
+			request[0] = byte(action)
 		}
 	}
 	writeContext, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
@@ -149,11 +173,11 @@ func requestWindowsRelayRecovery(root, operation string) error {
 	if !windowsRelayLaunchHex(operation, 32) {
 		return errWindowsRelayRecoveryOperator
 	}
-	_, err := requestWindowsRelayRecoveryAction(root, operation)
+	_, err := requestWindowsRelayRecoveryAction(root, windowsRelaySelectRoom, operation)
 	return err
 }
 
-func requestWindowsRelayRecoveryAction(root, operation string) (string, error) {
+func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryAction, operation string) (string, error) {
 	root, local := windowsRelayLocalLaunchPath(root)
 	if !local || !windowsRelayRecoveryOperatorToken(windows.GetCurrentProcessToken()) ||
 		!windowsRelayExistingParkRoot(root) {
@@ -185,7 +209,7 @@ func requestWindowsRelayRecoveryAction(root, operation string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Second)
 	defer cancel()
-	return callWindowsRelayRecoveryAction(ctx, windowsRelayRecoveryPipeName(root), process, root, operation, func(pipe windows.Handle) bool {
+	return callWindowsRelayRecoveryAction(ctx, windowsRelayRecoveryPipeName(root), process, root, action, operation, func(pipe windows.Handle) bool {
 		return windowsRelayRecoveryPipeSecurity(pipe, status.ProcessId)
 	})
 }
@@ -219,10 +243,12 @@ func windowsRelayRecoveryPipeSecurity(pipe windows.Handle, pid uint32) bool {
 	return system && admin
 }
 
-func callWindowsRelayRecoveryAction(ctx context.Context, name string, process windows.Handle, root, operation string,
+func callWindowsRelayRecoveryAction(ctx context.Context, name string, process windows.Handle, root string,
+	action windowsRelayRecoveryAction, operation string,
 	qualify func(windows.Handle) bool) (string, error) {
-	pipe, err := windows.CreateFile(wide(name), windowsRelayRecoveryOperatorAccess, 0, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+	open, cancel := context.WithTimeout(ctx, windowsRelayCallLimit)
+	pipe, err := openWindowsRelayRecoveryClient(open, name, process)
+	cancel()
 	if err != nil {
 		return "", errors.Join(errWindowsRelayRecoveryOperator, err)
 	}
@@ -232,21 +258,26 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 		return "", errWindowsRelayRecoveryOperator
 	}
 	var request [windowsRelayResidentFrame]byte
-	request[0] = 1
+	request[0] = byte(action)
 	if _, err := rand.Read(request[1:windowsRelayResidentRoot]); err != nil {
 		return "", err
 	}
 	digest := windowsRelayResidentRootDigest(root)
 	copy(request[windowsRelayResidentRoot:windowsRelayResidentRunID], digest[:])
-	if operation == "" {
-		request[0] = 2
-	} else {
-		if !windowsRelayLaunchHex(operation, 32) {
+	switch action {
+	case windowsRelayCaptureRoom:
+		if operation != "" {
+			return "", errWindowsRelayRecoveryOperator
+		}
+	case windowsRelaySelectRoom, windowsRelayPublishRoom:
+		if !windowsRelayLaunchHex(operation, 32) || (action == windowsRelayPublishRoom && operation == strings.Repeat("0", 32)) {
 			return "", errWindowsRelayRecoveryOperator
 		}
 		if _, err := hex.Decode(request[windowsRelayResidentRunID:], []byte(operation)); err != nil {
 			return "", err
 		}
+	default:
+		return "", errWindowsRelayRecoveryOperator
 	}
 	transport := &windowsRelayHostPipe{pipe: pipe, process: process}
 	count, err := transport.overlapped(ctx, func(io *windows.Overlapped, count *uint32) error {
@@ -262,7 +293,7 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	if err != nil || count != windowsRelayResidentFrame {
 		return "", errors.Join(errWindowsRelayRecoveryOperator, err)
 	}
-	if operation != "" {
+	if action != windowsRelayCaptureRoom {
 		if [windowsRelayResidentFrame]byte(reply[:windowsRelayResidentFrame]) != request {
 			return "", errWindowsRelayRecoveryOperator
 		}
@@ -281,4 +312,24 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	default:
 		return "", errWindowsRelayRecoveryOperator
 	}
+}
+
+func openWindowsRelayRecoveryClient(ctx context.Context, name string, process windows.Handle) (windows.Handle, error) {
+	retry := time.NewTicker(25 * time.Millisecond)
+	defer retry.Stop()
+	for ctx.Err() == nil && windowsRelayProcessAlive(process) {
+		pipe, err := windows.CreateFile(wide(name), windowsRelayRecoveryOperatorAccess, 0, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) {
+			return pipe, err
+		}
+		// The old connection can still be disconnecting. Retry opening only,
+		// before a new operation has been submitted.
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-retry.C:
+		}
+	}
+	return 0, errors.Join(errWindowsRelayRecoveryOperator, ctx.Err())
 }

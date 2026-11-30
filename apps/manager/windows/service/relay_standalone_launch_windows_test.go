@@ -346,17 +346,13 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 			time.Sleep(30 * time.Millisecond)
 		}
 		client.CloseIdleConnections()
-		operation, err := launch.captureAndStop(ctx)
-		if err != nil || !windowsRelayLaunchHex(operation, 32) {
-			t.Fatalf("capture and retire: %q, %v", operation, err)
-		}
-		if drained, err := observeWindowsRelayChildDrained(child.process.Process, child.job); !drained || err != nil {
-			t.Fatalf("retirement completed without a drained Job: %v", err)
-		}
-		cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("publish, verify and import captured room pair: %v\n%s", err, output)
-		}
+		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, func(ctx context.Context, operation string) error {
+			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("publish, verify and import captured room pair: %w\n%s", err, output)
+			}
+			return nil
+		})
 		return
 	}
 	const mailbox = "/api/dm/v1/mailbox"
@@ -477,6 +473,86 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		t.Fatalf("stopped child did not release the generation directory: %v", err)
 	}
 	windows.CloseHandle(reopened)
+}
+
+func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user string, launch *windowsRelayManagedLaunch,
+	child *windowsRelaySuspendedChild, publish func(context.Context, string) error) {
+	t.Helper()
+	sid, err := windows.StringToSid(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString("O:" + user + "D:P(A;;0x00120183;;;" + user + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := windowsRelayRecoveryPipeName(root)
+	pipe, err := createWindowsRelayRecoveryPipe(name, descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := windows.OpenProcess(windows.SYNCHRONIZE, false, windows.GetCurrentProcessId())
+	if err != nil {
+		windows.CloseHandle(pipe)
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(parent)
+	service, cancel := context.WithCancel(ctx)
+	finished := make(chan struct{})
+	transport := &windowsRelayHostPipe{pipe: pipe, process: parent}
+	callbackErrors := make(chan error, 2)
+	go func() {
+		defer close(finished)
+		defer windows.CloseHandle(pipe)
+		serveWindowsRelayLocalPipe(service, transport, func() {
+			exchangeWindowsRelayRecoveryActions(service, transport, root, func() bool {
+				return windowsRelayPipeClientIs(pipe, sid)
+			}, func(context.Context, string) error {
+				return errors.New("room selection was not requested")
+			}, func(ctx context.Context) (string, error) {
+				operation, err := launch.captureAndStop(ctx)
+				callbackErrors <- err
+				if err != nil {
+					return "", err
+				}
+				// Exercise a publication interruption after the writer has retired.
+				return operation, errors.New("interrupted before publishing the archive")
+			}, func(ctx context.Context, operation string) error {
+				err := publish(ctx, operation)
+				callbackErrors <- err
+				return err
+			})
+		})
+	}()
+	defer func() { cancel(); <-finished }()
+	call := func(action windowsRelayRecoveryAction, operation string) (string, error) {
+		return callWindowsRelayRecoveryAction(ctx, name, parent, root, action, operation, func(pipe windows.Handle) bool {
+			var pid uint32
+			return windows.GetNamedPipeServerProcessId(pipe, &pid) == nil && pid == windows.GetCurrentProcessId()
+		})
+	}
+	operation, err := call(windowsRelayCaptureRoom, "")
+	if !errors.Is(err, errWindowsRelayCheckpointPair) || !windowsRelayLaunchHex(operation, 32) {
+		select {
+		case cause := <-callbackErrors:
+			t.Fatalf("capture and retire: %q, %v (worker: %v)", operation, err, cause)
+		default:
+			t.Fatalf("capture and retire: %q, %v", operation, err)
+		}
+	}
+	<-callbackErrors // The completed capture sent a result before returning its operation.
+	if drained, err := observeWindowsRelayChildDrained(child.process.Process, child.job); !drained || err != nil {
+		t.Fatalf("retirement completed without a drained Job: %v", err)
+	}
+	retry, err := call(windowsRelayPublishRoom, operation)
+	if err != nil || retry != operation {
+		select {
+		case cause := <-callbackErrors:
+			t.Fatalf("publish retired checkpoint: %q, %v (worker: %v)", retry, err, cause)
+		default:
+			t.Fatalf("publish retired checkpoint: %q, %v", retry, err)
+		}
+	}
 }
 
 func copyWindowsRelayFixtureExecutable(t *testing.T, source, destination string) {
