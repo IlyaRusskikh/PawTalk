@@ -510,6 +510,7 @@ const firstDeviceMessages = {
   ready: 'Устройство Friends подготовлено.',
   'roster-expired': 'Срок действия реестра устройств истёк.',
   'recovery-required': 'Для этого профиля требуется восстановление устройства.',
+  'policy-required': 'Подготовка устройства Friends пока недоступна. Ваши серверы можно открыть из списка серверов.',
 } as const;
 
 function FriendsFirstDeviceControl({ profileId, preview, apply, onClear }: NonNullable<FriendsProfileAccess['firstDevice']> & {
@@ -555,7 +556,7 @@ function FriendsFirstDeviceControl({ profileId, preview, apply, onClear }: NonNu
       if (revision.current !== current || !foreground()) return;
       setState(result.status === 'setup-required' ? { status: result.status, token: result.token } : { status: result.status });
     }, () => {
-      if (revision.current === current && foreground()) setState(undefined);
+      if (revision.current === current && foreground()) setState({ status: 'unavailable' });
     });
     return () => { if (revision.current === current) revision.current++; };
   }, [attempt, preview, profileId]);
@@ -577,7 +578,8 @@ function FriendsFirstDeviceControl({ profileId, preview, apply, onClear }: NonNu
       if (status === 'cancelled') {
         setState(undefined);
         setAttempt(value => value + 1);
-      } else if (status === 'ready' || status === 'roster-expired' || status === 'recovery-required' || status === 'locked') {
+      } else if (status === 'ready' || status === 'roster-expired' || status === 'recovery-required' ||
+          status === 'policy-required' || status === 'locked') {
         setState({ status });
       } else {
         setState({ status: 'apply-error' });
@@ -594,9 +596,17 @@ function FriendsFirstDeviceControl({ profileId, preview, apply, onClear }: NonNu
 
   if (state?.status === 'setup-required') return <Button type="button" disabled={busy}
     onClick={() => void prepareDevice()}>{t(busy ? 'Подготавливаем устройство…' : 'Подготовить это устройство')}</Button>;
-  if (state?.status === 'ready' || state?.status === 'roster-expired' || state?.status === 'recovery-required') {
+  if (state?.status === 'ready' || state?.status === 'roster-expired' || state?.status === 'recovery-required' ||
+      state?.status === 'policy-required') {
     return <p role="status">{t(firstDeviceMessages[state.status])}</p>;
   }
+  if (state?.status === 'unavailable') return <>
+    <p role="status">{t('Не удалось проверить готовность устройства Friends.')}</p>
+    <Button type="button" onClick={() => {
+      setState(undefined);
+      setAttempt(value => value + 1);
+    }}>{t('Повторить')}</Button>
+  </>;
   if (state?.status === 'apply-error') return <p role="alert" className="text-error">{t('Не удалось подготовить устройство Friends.')}</p>;
   return null;
 }

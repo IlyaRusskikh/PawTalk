@@ -1082,6 +1082,8 @@
   "Устройство Friends подготовлено.": "This Friends device is ready.",
   "Срок действия реестра устройств истёк.": "The device roster has expired.",
   "Для этого профиля требуется восстановление устройства.": "This profile requires device recovery.",
+  "Подготовка устройства Friends пока недоступна. Ваши серверы можно открыть из списка серверов.": "Friends device setup is currently unavailable. You can open your servers from the server list.",
+  "Не удалось проверить готовность устройства Friends.": "Could not check whether this Friends device is ready.",
   "Не удалось подготовить устройство Friends.": "Could not set up this Friends device.",
   "Загружаем личный профиль…": "Loading your personal profile…",
   "Создаём личный профиль…": "Creating your personal profile…",

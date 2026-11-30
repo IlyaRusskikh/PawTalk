@@ -4386,6 +4386,60 @@ async function runPeerProfileActions() {
   check(clears.size === 0, 'Peer profile leaked its privacy subscription');
 }
 
+async function runFirstDeviceUnavailable() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const previousDesktop = window.desktop;
+  const previousHasFocus = document.hasFocus;
+  const previews = [];
+  let applied = 0;
+  let response = { status:'policy-required' };
+  document.hasFocus = () => true;
+  window.desktop = {
+    ...previousDesktop,
+    async friendsFirstDeviceSetupPreview(id) {
+      previews.push(id);
+      if (response instanceof Error) throw response;
+      return response;
+    },
+    async friendsFirstDeviceSetupApply() {
+      applied++;
+      return { status:'ready' };
+    },
+  };
+  function render(key) {
+    renderer.render(createElement(FriendsProfile, { ...getFriendsProfileAccess(), key, page:'profile', onCreated() {} }));
+  }
+  const prepareLabel = 'Подготовить это устройство';
+  const policyNotice = 'Подготовка устройства Friends пока недоступна.';
+  const unavailableNotice = 'Не удалось проверить готовность устройства Friends.';
+  try {
+    render('stock');
+    await until(() => shown(policyNotice), 'Unavailable stock preparation was silent');
+    check(host.querySelector('input[readonly]')?.value === profileId && !button(prepareLabel) && !button(labels.retry),
+      'Stock preparation removed the profile or exposed an unsupported action');
+    response = { status:'unavailable' };
+    render('unavailable');
+    await until(() => shown(unavailableNotice), 'Missing storage/provider did not show a status');
+    check(!button(prepareLabel), 'Missing storage/provider exposed setup');
+    response = new Error('private fixture diagnostic');
+    await click(labels.retry);
+    await until(() => previews.length === 3 && shown(unavailableNotice), 'IPC rejection lost the retry status');
+    check(!shown('private fixture diagnostic'), 'An internal error appeared in the renderer');
+    response = { status:'setup-required', token:'explicit-fixture-token' };
+    await click(labels.retry);
+    await until(() => button(prepareLabel), 'A successful retry did not reveal the explicit setup action');
+    check(!shown(unavailableNotice) && !shown(policyNotice) && applied === 0 && previews.every(id => id === profileId),
+      'Retry changed the profile, retained stale state or attempted setup without user consent');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+    window.desktop = previousDesktop;
+    document.hasFocus = previousHasFocus;
+  }
+}
+
 async function runIdentityRecovery() {
   const host = document.createElement('div');
   document.body.append(host);
@@ -4665,7 +4719,7 @@ async function runFriendsTypingLifecycle() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
