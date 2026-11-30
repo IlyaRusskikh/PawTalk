@@ -232,6 +232,8 @@ The private Electron signer checks the expected relay generation, device, roster
 
 ### Signed device roster for Relay sessions
 
+Paw shows the verified local roster and identifies the current device. The current roster writer can add a device by exchanging an invitation, reply and confirmation code. Both sides confirm the same fingerprint. The joining installation creates its own device key and preserves the signed successor roster before activating the public profile on that device. An interrupted activation can resume with the exact confirmation code while it remains valid. The link grants no Relay access. Community credentials, private keys from the writer and live sessions stay on their existing installations.
+
 The private roster v2 signs ordered device ID/key pairs. Each 64-character device ID is derived from the exact Ed25519 public key. The roster writer remains separately root-authorized, with a transfer signed against the current checkpoint. Go and Electron use the same framed fields. Electron retains v1 inspection and refuses to downgrade a v2 checkpoint to a roster that carries only IDs.
 
 The internal Client enrollment operation can sign the first v2 roster for an explicitly created Friends root and its first protected device. The policy supplies both deadlines. The Client saves the exact proof with the protected root before committing its local checkpoint, so an interrupted write can resume with the same proof. Older root-only credentials require a separate enrollment or recovery decision. The installed enrollment flow and lifetime policy remain open.

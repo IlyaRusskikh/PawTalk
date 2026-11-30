@@ -23,11 +23,20 @@ class CredentialStore {
     this.queue = operation.catch(() => {});
     return operation;
   }
-  save(origin, password) {
-    return this.saveMany([[origin,password]]);
+  save(origin, password, { requireCurrent } = {}) {
+    return this.#save([[origin,password]], requireCurrent);
   }
   saveMany(entries) {
+    return this.#save(entries);
+  }
+  #save(entries, requireCurrent) {
+    function requireScope() {
+      if (requireCurrent !== undefined && requireCurrent() !== true) {
+        throw Object.assign(new Error('Secure storage publication retired'), { code: 'SECURE_STORAGE_SCOPE_RETIRED' });
+      }
+    }
     const operation = this.queue.catch(() => {}).then(async () => {
+      requireScope();
       const prepared = [];
       // Encrypt the whole pair before publishing either member. Reads share
       // this queue, so preview/login cannot observe a password without its key.
@@ -36,11 +45,18 @@ class CredentialStore {
         prepared.push([this.file(origin), password === null ? null : await this.encryption.encryptString(password)]);
       }
       for (const [target,encrypted] of prepared) {
+        requireScope();
         if (encrypted === null) { await fs.rm(target,{force:true}); continue; }
         await fs.mkdir(this.directory,{recursive:true});
         const temporary=target+'.tmp';
-        await fs.writeFile(temporary,encrypted,{mode:0o600,flush:true});
-        await fs.rename(temporary,target);
+        try {
+          await fs.writeFile(temporary,encrypted,{mode:0o600,flush:true});
+          requireScope();
+          await fs.rename(temporary,target);
+        } catch (error) {
+          if (requireCurrent !== undefined) await fs.rm(temporary,{force:true});
+          throw error;
+        }
       }
     });
     this.queue = operation.catch(() => {});

@@ -7,6 +7,7 @@ import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsProfileDetails, type FriendsProfileDetailsAccess } from './FriendsProfileDetails';
 import { FriendsDeviceRoster, type FriendsDeviceRosterAccess } from './FriendsDeviceRoster';
+import { FriendsDeviceLinkDialog, type FriendsDeviceLinkAccess } from './FriendsDeviceLinkDialog';
 import { FriendsRelayNodes } from './FriendsRelayNodes';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -25,6 +26,7 @@ type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
   details?: FriendsProfileDetailsAccess;
   deviceRoster?: FriendsDeviceRosterAccess;
+  linkDevice?: FriendsDeviceLinkAccess;
   firstDevice?: {
     preview(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     apply(token: string): Promise<FriendsFirstDeviceSetupResult>;
@@ -58,7 +60,7 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
-    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices,
+    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
@@ -90,6 +92,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       deviceRoster: listFriendsOwnDevices && onFriendsHistoryCleared
         ? { list: listFriendsOwnDevices, onClear: onFriendsHistoryCleared } : undefined,
+      linkDevice: linkFriendsDevice,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
@@ -148,7 +151,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, details, deviceRoster, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
+  probeRelayNode, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
@@ -162,6 +165,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const [copyStatus, setCopyStatus] = useState<CopyStatus>({ status: 'idle' });
   const [inspectingContactCard, setInspectingContactCard] = useState(false);
   const [showingOwnCard, setShowingOwnCard] = useState(false);
+  const [linkingDevice, setLinkingDevice] = useState(false);
   const [acceptedPeer, setAcceptedPeer] = useState<string>();
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [conversationOperation, setConversationOperation] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
@@ -174,6 +178,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const restoreOwnCardFocus = useRef(false);
   const notificationsTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreNotificationsFocus = useRef(false);
+  const deviceLinkTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreDeviceLinkFocus = useRef(false);
   const persistReadMark = history?.markRead;
   const persistFavorite = history?.setFavorite;
   const persistHidden = history?.setHidden;
@@ -211,15 +217,21 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     ownCardTrigger.current = null;
     setShowingOwnCard(false);
   }, []);
+  const dismissDeviceLink = useCallback(() => {
+    restoreDeviceLinkFocus.current = false;
+    deviceLinkTrigger.current = null;
+    setLinkingDevice(false);
+  }, []);
 
   useLayoutEffect(() => {
     if (page !== 'profile') {
       dismissNotifications();
       dismissOwnCard();
+      dismissDeviceLink();
       restoreInspectFocus.current = false;
       setInspectingContactCard(false);
     }
-  }, [dismissNotifications, dismissOwnCard, page]);
+  }, [dismissDeviceLink, dismissNotifications, dismissOwnCard, page]);
   useLayoutEffect(() => {
     if (showingOwnCard) return;
     if (restoreOwnCardFocus.current) ownCardTrigger.current?.focus();
@@ -232,6 +244,17 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     restoreNotificationsFocus.current = false;
     notificationsTrigger.current = null;
   }, [notificationsOpen]);
+  useEffect(() => {
+    if (linkingDevice) return;
+    if (restoreDeviceLinkFocus.current) deviceLinkTrigger.current?.focus();
+    restoreDeviceLinkFocus.current = false;
+    deviceLinkTrigger.current = null;
+  }, [linkingDevice]);
+
+  function openDeviceLink(trigger: HTMLButtonElement) {
+    deviceLinkTrigger.current = trigger;
+    setLinkingDevice(true);
+  }
 
   useLayoutEffect(() => {
     if (page !== 'friends' && conversationOperation === 'in-conversation') setConversationOperation('awaiting-navigation');
@@ -319,6 +342,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
           onClick={event => void createProfile(event.currentTarget)}>
           {t(state.status === 'creating' ? 'Создаём личный профиль…' : 'Создать личный профиль')}
         </Button>}
+      {state.status === 'missing' && linkDevice && <Button type="button" aria-haspopup="dialog" onClick={event => openDeviceLink(event.currentTarget)}>
+        {t('Подключить профиль Paw')}
+      </Button>}
       {state.status === 'ready' && page === 'profile' && <>
         <label>
           {t('ID профиля')}
@@ -328,6 +354,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         {firstDevice && <FriendsFirstDeviceControl key={state.profileId} profileId={state.profileId}
           {...firstDevice} onClear={onPrivacyClear}/>}
         {deviceRoster && <FriendsDeviceRoster key={state.profileId} profileId={state.profileId} {...deviceRoster}/>}
+        {linkDevice && <Button type="button" aria-haspopup="dialog" onClick={event => openDeviceLink(event.currentTarget)}>
+          {t('Добавить устройство Paw')}
+        </Button>}
         {copy && <Button type="button" aria-disabled={copyStatus.status === 'copying' || undefined}
           onClick={() => void copyProfile(state.profileId, 'id')}>
           {t('Скопировать ID профиля')}
@@ -386,6 +415,16 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         {details && <FriendsProfileDetails key={state.profileId} profileId={state.profileId} {...details}/>}
       </>}
     </div>
+    {linkingDevice && linkDevice && (state.status === 'missing' || (state.status === 'ready' && page === 'profile')) &&
+      <FriendsDeviceLinkDialog profileId={state.status === 'ready' ? state.profileId : undefined} link={linkDevice}
+        onClear={onPrivacyClear} onPrivacyDismiss={dismissDeviceLink} onClose={() => {
+          restoreDeviceLinkFocus.current = true;
+          setLinkingDevice(false);
+        }} onLinked={profileId => {
+          dismissDeviceLink();
+          setState({ status: 'ready', profileId, focusId: true });
+          onCreated();
+        }}/>}
     {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&
       <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} relayChoices={relayChoices} firstContact={firstContact} onClear={onPrivacyClear}/>}
     {state.status === 'ready' && page === 'relay-nodes' && relayNodes && onPrivacyClear &&

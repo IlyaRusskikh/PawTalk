@@ -25,6 +25,7 @@ const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollmen
 const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
+const { registerFriendsDeviceLinkIPC } = require('./friends-device-link-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
@@ -295,6 +296,22 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     captureForeground, identity, credentials });
   registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, devices: relayDevice, rosters: rosterReader });
+  registerFriendsDeviceLinkIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, identity, devices: relayDevice, rosters: rosterReader,
+    async confirmPair({ role, profileId, fingerprint }) {
+      const action = t(role === 'writer' ? 'Добавить устройство Paw' : 'Подключить профиль Paw');
+      const compare = fingerprint.match(/.{8}/g).join(' ');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
+        detail: [t('Сравните код сверки на обоих устройствах.'), compare, '', t('ID профиля'), profileId].join('\n'),
+        buttons: [t('Отмена'), t('Код совпадает')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onLinked() {
+      void history.resumeOutbox();
+      publishFriendsActivity();
+    },
+  });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   let relayPromptForeground;
   function captureCurrentDocument(event) {

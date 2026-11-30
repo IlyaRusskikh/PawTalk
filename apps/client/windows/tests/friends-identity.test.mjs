@@ -5,6 +5,7 @@ import test from 'node:test';
 
 const { FriendsIdentity } = createRequire(import.meta.url)('../electron/friends-identity.cjs');
 const slot = 'pawtalk:friends:root:v1';
+const pendingLink = 'pawtalk:friends:link-device:v1';
 const community = 'pawtalk:identity:v2';
 
 function credentialFixture(records = new Map()) {
@@ -16,7 +17,7 @@ function credentialFixture(records = new Map()) {
     setAvailable(value) { available = value; },
     async load(key, { required } = {}) {
       assert.equal(required, true);
-      assert.equal(key, slot);
+      assert.ok(key === slot || key === pendingLink);
       if (!available) throw Object.assign(new Error('Storage unavailable'), { code: 'SECURE_STORAGE_UNAVAILABLE' });
       return records.get(key) ?? null;
     },

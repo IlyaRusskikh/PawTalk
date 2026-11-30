@@ -40,3 +40,20 @@ test('password/key snapshots cannot interleave with a bookmark credential replac
   await store.saveMany([['room',null],['e2ee:room',null]]);assert.deepEqual(await store.loadMany(['room','e2ee:room']),[null,null]);
  }finally{release();await rm(directory,{recursive:true,force:true});}
 });
+
+test('single guarded publication preserves existing encrypted bytes when retired before rename', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-credential-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const encryption = { isEncryptionAvailable: () => true, encryptString: value => Buffer.from('encrypted:' + value),
+    decryptString: bytes => bytes.toString().slice(10) };
+  const store = new CredentialStore(directory, encryption);
+  await store.save('record', 'initial');
+  const before = await readFile(store.file('record'));
+  let checks = 0;
+  await assert.rejects(store.save('record', 'abandoned', { requireCurrent: () => ++checks < 3 }),
+    { code: 'SECURE_STORAGE_SCOPE_RETIRED' });
+  assert.deepEqual(await readFile(store.file('record')), before);
+  assert.deepEqual(await readdir(directory), [path.basename(store.file('record'))]);
+  await store.save('record', 'authorized');
+  assert.equal(await store.load('record'), 'authorized');
+});

@@ -1,7 +1,9 @@
 'use strict';
 
-const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto');
+const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } = require('node:crypto');
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
+const { friendsDeviceLinkLifetimeMs, prepareFriendsDeviceLinkInvitation, readFriendsDeviceLinkPair,
+  prepareFriendsDeviceLinkResult } = require('./friends-device-link-proof.cjs');
 const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
@@ -12,6 +14,7 @@ const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 
 const runningByCredentials = new WeakMap();
 const slotPrefix = 'pawtalk:friends:device:v1:';
+const friendsDeviceCredentialSlot = profileId => slotPrefix + profileId;
 
 function failure(code, message) {
   return Object.assign(new Error(message), { code });
@@ -75,8 +78,9 @@ class FriendsDeviceIdentity {
   }
 
   async create(profileId) {
-    return this.#use(profileId, async (slot, saved) => {
+    return this.#use(profileId, async (slot, saved, anchor) => {
       if (saved !== null) return publicIdentity(profileId, saved);
+      if (anchor) throw failure('FRIENDS_DEVICE_REQUIRED', 'Linked Friends device key is missing');
       const { privateKey } = generateKeyPairSync('ed25519');
       const der = privateKey.export({ format: 'der', type: 'pkcs8' });
       try {
@@ -136,6 +140,85 @@ class FriendsDeviceIdentity {
       const record = { revision: 1, predecessor: null, expiresAtMs, devices: [{ deviceId: writerDevice, deviceKey: writerKey }] };
       record.signature = sign(null, friendsRosterRecordFrame(root.profileKey, authorityId, record), key).toString('base64url');
       return { version: 2, root: root.profileKey, approval, record };
+    });
+  }
+
+  // Only the installed, currently authorized roster writer may open this
+  // opt-in public exchange. The coordinator keeps the invite off ambient IPC.
+  async issueDeviceLinkInvitation({ profileId, rosters, requireCurrent, clock = Date.now }) {
+    if (typeof requireCurrent !== 'function' || typeof clock !== 'function' || requireCurrent() !== true) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || requireCurrent() !== true) return null;
+      const root = await this.#friendsIdentity.get();
+      if (root?.profileId !== profileId) return null;
+      const scope = { localProfileId: profileId, pinnedRoot: root.profileKey };
+      const stored = await rosters.readStoredProof({ ...scope, nowMs: clock() });
+      const device = publicIdentity(profileId, key);
+      if (!stored || stored.approval.writerDevice !== device.deviceId || stored.approval.writerKey !== device.deviceKey ||
+          requireCurrent() !== true) return null;
+      const issuedAtMs = clock();
+      const prepared = prepareFriendsDeviceLinkInvitation({ headProof: stored, nonce: randomBytes(32).toString('hex'), issuedAtMs,
+        expiresAtMs: Math.min(stored.record.expiresAtMs, issuedAtMs + friendsDeviceLinkLifetimeMs) });
+      if (!prepared) return null;
+      return rosters.useCurrentDevice({ ...scope, proof: stored, deviceId: device.deviceId, nowMs: issuedAtMs }, current => {
+        const now = clock();
+        if (requireCurrent() !== true || current.rosterHead !== prepared.writer.rosterHead || !Number.isSafeInteger(now) ||
+            now < issuedAtMs || now >= prepared.invitation.expiresAtMs) return null;
+        return Object.freeze({ ...prepared.invitation, signature: sign(null, prepared.frame, key).toString('base64url') });
+      });
+    });
+  }
+
+  // requireCurrent must represent this exact fingerprint's trusted local
+  // confirmation, including during the atomic checkpoint write.
+  async confirmDeviceLink({ profileId, invitation, response, confirmedFingerprint, rosters, requireCurrent, clock = Date.now }) {
+    if (typeof requireCurrent !== 'function' || typeof clock !== 'function') return null;
+    const at = clock();
+    const pair = readFriendsDeviceLinkPair({ invite: invitation, response, nowMs: at });
+    if (!pair || pair.profileId !== profileId || pair.pairingFingerprint !== confirmedFingerprint) return null;
+    const live = () => {
+      const now = clock();
+      return requireCurrent(confirmedFingerprint) === true && Number.isSafeInteger(now) &&
+        now >= at && now < pair.invitation.expiresAtMs;
+    };
+    if (!live()) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || !live()) return null;
+      const device = publicIdentity(profileId, key);
+      if (device.deviceId !== pair.writer.deviceId || device.deviceKey !== pair.writer.deviceKey) return null;
+      const scope = { localProfileId: profileId, pinnedRoot: pair.profileKey };
+      const proof = await rosters.readStoredProof({ ...scope, nowMs: clock() });
+      if (!proof || !live()) return null;
+      let prepared = prepareFriendsDeviceLinkResult({ pair, proof, nowMs: clock() });
+      // A lost reply can safely be retried while the exact one-device advance
+      // is still current and both confirmations remain within the invite.
+      if (!prepared) {
+        prepared = await rosters.useCurrentDevice({ ...scope, proof: pair.headProof, deviceId: device.deviceId,
+          nowMs: clock() }, current => {
+          if (!live() || current.rosterHead !== pair.writer.rosterHead || current.deviceKey !== device.deviceKey) return null;
+          const record = {
+            revision: pair.headProof.record.revision + 1, predecessor: pair.writer.rosterHead,
+            expiresAtMs: pair.headProof.record.expiresAtMs,
+            devices: [...pair.headProof.record.devices, { deviceId: pair.deviceId, deviceKey: pair.deviceKey }]
+              .sort((left, right) => left.deviceId < right.deviceId ? -1 : Number(left.deviceId !== right.deviceId)),
+          };
+          const approval = pair.headProof.approval;
+          const authority = createHash('sha256').update(friendsRosterWriterFrame(pair.profileKey, approval))
+            .update(Buffer.from(approval.signature, 'base64url')).digest('hex');
+          record.signature = sign(null, friendsRosterRecordFrame(pair.profileKey, authority, record), key).toString('base64url');
+          return prepareFriendsDeviceLinkResult({ pair, proof: { ...pair.headProof, record }, nowMs: clock() });
+        });
+        if (!prepared || !live()) return null;
+        const saved = await rosters.observeChain({ ...scope, proof: prepared.result.proof, chain: [pair.headProof],
+          nowMs: clock(), withCommit: persist => live() ? persist() : false });
+        if (saved.decision !== 'accepted' || saved.head.digest !== prepared.verified.rosterHead) return null;
+      }
+      if (!live()) return null;
+      return rosters.useCurrentDevice({ ...scope, proof: prepared.result.proof, deviceId: device.deviceId,
+        nowMs: clock() }, current => {
+        if (!live() || current.rosterHead !== prepared.verified.rosterHead || current.deviceKey !== device.deviceKey) return null;
+        return Object.freeze({ ...prepared.result, signature: sign(null, prepared.frame, key).toString('base64url') });
+      });
     });
   }
 
@@ -254,19 +337,26 @@ class FriendsDeviceIdentity {
   }
 
   async #requireCurrentProfile(profileId) {
-    const current = await this.#friendsIdentity.get();
+    const current = this.#friendsIdentity.readLocalDeviceIdentity
+      ? await this.#friendsIdentity.readLocalDeviceIdentity() : await this.#friendsIdentity.get();
     if (current?.profileId !== profileId) throw profileMismatch();
+    return current.deviceId === undefined ? null : current;
   }
 
   async #use(profileId, action) {
     if (typeof profileId !== 'string' || profileId.length !== 64 || /[^0-9a-f]/.test(profileId)) throw profileMismatch();
-    const slot = slotPrefix + profileId;
+    const slot = friendsDeviceCredentialSlot(profileId);
     const previous = this.#running.get(slot) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
       await this.#requireCurrentProfile(profileId);
       const raw = await this.#credentials.load(slot, { required: true });
-      await this.#requireCurrentProfile(profileId);
-      return action(slot, raw === null ? null : storedKey(profileId, raw));
+      const anchor = await this.#requireCurrentProfile(profileId);
+      const key = raw === null ? null : storedKey(profileId, raw);
+      if (key && anchor) {
+        const { deviceId, deviceKey } = publicIdentity(profileId, key);
+        if (deviceId !== anchor.deviceId || deviceKey !== anchor.deviceKey) throw failure('FRIENDS_DEVICE_INVALID', 'Linked Friends device key changed');
+      }
+      return action(slot, key, anchor);
     });
     this.#running.set(slot, next);
     try {
@@ -277,4 +367,5 @@ class FriendsDeviceIdentity {
   }
 }
 
-module.exports = { FriendsDeviceIdentity };
+module.exports = { FriendsDeviceIdentity, friendsDeviceCredentialSlot, encodeFriendsDeviceCredential: encode,
+  readFriendsDevicePublicIdentity: (profileId, raw) => publicIdentity(profileId, storedKey(profileId, raw)) };

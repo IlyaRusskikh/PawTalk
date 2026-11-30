@@ -296,6 +296,29 @@ async function run() {
   lateRoster.resolve(deviceRoster);
   await until(() => !document.querySelector('dialog.friends-device-roster') && !shown(linkedDevice), 'Privacy loss left the device roster visible');
   delete window.desktop.listFriendsOwnDevices;
+  const deviceLinks = [];
+  window.desktop.linkFriendsDevice = (...args) => deferred(deviceLinks, args);
+  showPage('profile');
+  await click('Добавить устройство Paw');
+  await click('Создать приглашение на устройство');
+  const codeExpiry = Date.now() + 60_000;
+  (await request(deviceLinks, 0, ['issue', profileId])).resolve({
+    status:'invitation', code:'signed-device-invitation', expiresAtMs:codeExpiry,
+  });
+  const linkDialog = () => document.querySelector('dialog.friends-device-link');
+  const responseCode = await until(() => linkDialog()?.querySelector('textarea:not([readonly])'), 'Device response field did not open');
+  check(linkDialog().querySelector('textarea[readonly]').value === 'signed-device-invitation', 'Signed invitation was missing');
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(responseCode, 'signed-device-response');
+  responseCode.dispatchEvent(new Event('input', { bubbles:true }));
+  await click('Проверить код ответа');
+  const approvingDevice = await request(deviceLinks, 1, ['approve', profileId, 'signed-device-invitation', 'signed-device-response']);
+  for (const listener of listeners) listener();
+  approvingDevice.resolve({ status:'approved', code:'signed-device-result', expiresAtMs:codeExpiry });
+  await until(() => linkDialog()?.querySelector('textarea[readonly]')?.value === 'signed-device-result', 'Device confirmation did not survive the native prompt');
+  const openLink = button('Добавить устройство Paw');
+  linkDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !linkDialog() && document.activeElement === openLink, 'Closing device linking did not restore focus');
+  delete window.desktop.linkFriendsDevice;
   const detailReads = [], detailWrites = [];
   const defaultDetails = { nickname:'', avatar:null, bio:'', customStatus:'', presence:'available',
     shareLastActivity:true, showSharedCommunity:true };
