@@ -15,9 +15,10 @@ import time
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pawtalk_manager.config import lock
+from pawtalk_manager.config import lock, remove, save
 from pawtalk_manager.controller import (
-    Controller, _RELAY_HOST_SOCKET_LIMIT, _relay_authority_head, _relay_host_binding_scope, _remaining_relay_host_window,
+    Controller, RelayResetProposalChanged, _RELAY_HOST_SOCKET_LIMIT, _relay_authority_head, _relay_host_binding_scope,
+    _relay_observation_matches, _relay_reset_head, _remaining_relay_host_window, record_relay_reset_result,
     _require_relay_host_secret, _reject_relay_socket_json_constant, _unique_relay_socket_json_object,
 )
 from pawtalk_manager.platforms import secure
@@ -99,6 +100,34 @@ def _process_liveness(kernel, manager, server):
         for handle in (manager, server):
             if kernel.WaitForSingleObject(handle, 0) != 258:  # WAIT_TIMEOUT
                 raise ValueError('Relay worker launch has exited')
+
+    require_live()
+    return require_live
+
+
+def _reset_supervisor_liveness(kernel, handle_arg, expected_image):
+    if not isinstance(handle_arg, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', handle_arg):
+        raise ValueError('Invalid inherited Windows reset supervisor handle')
+    handle = int(handle_arg)
+    if handle > sys.maxsize or not isinstance(expected_image, str) or not Path(expected_image).is_absolute():
+        raise ValueError('Invalid Windows reset supervisor')
+    kernel.GetHandleInformation.argtypes = (wintypes.HANDLE, wintypes.LPDWORD)
+    kernel.GetHandleInformation.restype = wintypes.BOOL
+    kernel.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, wintypes.LPDWORD)
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    attributes = wintypes.DWORD()
+    image = ctypes.create_unicode_buffer(32768)
+    length = wintypes.DWORD(len(image))
+    if (not kernel.GetHandleInformation(handle, ctypes.byref(attributes)) or not attributes.value & 1
+            or kernel.GetProcessId(handle) != os.getppid()
+            or not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length))
+            or os.path.normcase(image.value) != os.path.normcase(expected_image)
+            or not kernel.SetHandleInformation(handle, 1, 0)):
+        raise ValueError('Unexpected Windows reset supervisor process')
+
+    def require_live():
+        if kernel.WaitForSingleObject(handle, 0) != 258:  # WAIT_TIMEOUT
+            raise ValueError('Windows reset supervisor has exited')
 
     require_live()
     return require_live
@@ -232,13 +261,107 @@ def _windows_reset_offer_locked(controller, stopped, request):
         yield {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore}, witness
 
 
+def _drive_reset_worker(root_arg, fence, incoming, outgoing, require_supervisor):
+    from pawtalk_manager.native import _inherited_recovery_fence
+
+    root, request = _read_windows_plan_request(incoming)
+    if str(root) != root_arg or request['root'] != str(root):
+        raise ValueError('Windows Relay reset does not match the installation root')
+    instance = Controller(root)
+    recovery = instance.relay_recovery
+    recovery._require_admin()
+    require_supervisor()
+
+    def read():
+        data = _read_frame(incoming)
+        if data is None:
+            raise ValueError('Unexpected reset coordinator EOF')
+        value = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                           parse_constant=_reject_relay_socket_json_constant)
+        return None if value == {'operation': 'server-eof'} else value
+
+    def write(value):
+        _write_frame(outgoing, json.dumps(value, separators=(',', ':')).encode())
+
+    with _inherited_recovery_fence(instance.directory, fence) as stopped, recovery.reset_runtime_lease():
+        if not _windows_kernel().SetHandleInformation(stopped, 1, 0):  # HANDLE_FLAG_INHERIT
+            raise ValueError('Unable to protect the stopped Windows Relay reset fence')
+        with (lock(recovery.lock_file, timeout=0),
+              _windows_reset_offer_locked(instance, stopped, request) as (offer, witness)):
+            write(offer)
+            decision = read()
+            require_supervisor()
+            try:
+                operation = instance._confirm_windows_relay_reset_locked(offer, witness, decision)
+            except RelayResetProposalChanged:
+                write({'operation': 'denied'})
+                return
+            try:
+                recovery._read(operation['project'], operation['previousGeneration'], require_artifact=True,
+                               relay_id=operation['previousRelayId'])
+            except ValueError:
+                pass
+            else:
+                raise ValueError('Previous authority remained available during the reset')
+            write(operation)
+        bootstrap = read()
+        with lock(recovery.lock_file, timeout=5):
+            fields = {'binding', 'head', 'key', 'nonce', 'previousGeneration', 'previousRelayId', 'retirementDigest'}
+            if operation.get('restoreOperation') is not None:
+                fields.add('restoreOperation')
+            if (type(bootstrap) is not dict or bootstrap.keys() != fields
+                    or not _relay_observation_matches(bootstrap['key'], r'[a-f0-9]{64}')):
+                raise ValueError('Invalid stopped Windows reset bootstrap')
+            binding = bootstrap['binding']
+            _relay_host_binding_scope(binding, 'Windows reset')
+            prior = (bootstrap['previousRelayId'], bootstrap['previousGeneration'])
+            target = (binding['relayId'], binding['generation'])
+            head = _relay_reset_head(bootstrap['head'])
+            retirement = bootstrap['retirementDigest']
+            if (operation != instance._read_relay_reset_operation()
+                    or not _relay_observation_matches(retirement, r'[a-f0-9]{64}')
+                    or binding['project'] != operation['project']
+                    or binding['runtimeId'] != offer['plan']['runtimeId']
+                    or prior != (operation['previousRelayId'], operation['previousGeneration'])
+                    or target != (operation['relayId'], operation['generation'])
+                    or head != operation['head']
+                    or bootstrap.get('restoreOperation') != operation.get('restoreOperation')):
+                raise ValueError('Windows reset approval no longer matches the stopped room')
+            instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
+
+            def verify_retirement():
+                require_supervisor()
+                write({'operation': 'verify-retirement'})
+                if read() != {'retirementDigest': retirement}:
+                    raise ValueError('Exact Windows payload retirement was not verified')
+                require_supervisor()
+
+            verify_retirement()
+        write({'operation': 'prepared'})
+        recovery.drive_reset_worker(binding, *prior, head, bytes.fromhex(bootstrap['key']), bootstrap['nonce'], read, write,
+                                    restore_operation=bootstrap.get('restoreOperation'),
+                                    retirement_digest=retirement, verify_retirement=verify_retirement)
+        with lock(recovery.lock_file, timeout=5):
+            require_supervisor()
+            recovery._require_reset_worker_head_locked(binding['project'], *target, head)
+            if operation != instance._read_relay_reset_operation():
+                raise ValueError('Windows Relay reset operation changed before completion')
+            _, _, receipt = instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
+            if receipt is not None and receipt['phase'] == 'complete':
+                save(instance.relay_restore_receipt, dict(receipt, phase='consumed'))
+            record_relay_reset_result(instance.directory, binding['project'], *target, head['operation'])
+            remove(instance.relay_reset_journal)
+        write({'operation': 'completed'})
+
+
 def main(args):
     inspect_plan = args == ['--inspect-plan']
     inspect_reset = len(args) == 3 and args[0] == '--inspect-reset-plan'
+    drive_reset = len(args) == 4 and args[0] == '--drive-reset'
     select_room = len(args) == 4 and args[0] == '--select-recovered-room'
     publish_room = len(args) == 4 and args[0] == '--publish-retired-room'
     capture_room = len(args) == 5 and args[0] == '--capture-retire-room'
-    if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or select_room or publish_room or capture_room) and len(args) != 3):
+    if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or drive_reset or select_room or publish_room or capture_room) and len(args) != 3):
         return 1
     try:
         kernel = _windows_kernel()
@@ -249,6 +372,11 @@ def main(args):
             return 0
         if inspect_reset:
             _inspect_reset_plan(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
+            return 0
+        if drive_reset:
+            root, fence, supervisor = args[1:]
+            live = _reset_supervisor_liveness(kernel, supervisor, os.environ.get('PAWTALK_MANAGER_HOST'))
+            _drive_reset_worker(root, fence, sys.stdin.buffer, sys.stdout.buffer, live)
             return 0
         if select_room:
             _select_recovered_room(*args[1:], sys.stdin.buffer, sys.stdout.buffer)

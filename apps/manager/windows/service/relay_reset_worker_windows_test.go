@@ -62,6 +62,84 @@ type windowsResetFixtureConsent struct {
 	} `json:"windowsConsent"`
 }
 
+func TestWindowsRelayResetWorkerInstalledEntryRejectsInteractiveCaller(t *testing.T) {
+	python := os.Getenv("PAWTALK_TEST_RELAY_AUTHORITY_PYTHON")
+	if !filepath.IsAbs(python) {
+		t.Skip("requires native Windows Python")
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		t.Skip("requires an interactive non-System token for the negative entry check")
+	}
+	root := windowsRelayQualifiedTestDirectory(t)
+	control, _, _, _ := fixtureWindowsRelayResetPlan(t, root, false)
+	fence, err := windows.CreateFile(wide(windowsRelayParkFencePath(root)), windows.GENERIC_READ|windows.GENERIC_WRITE, 0,
+		nil, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(fence)
+	fixtureWindowsRelayPlanWrite(t, filepath.Join(root, "windows-reset-worker-fixture-only"), []byte("disposable"))
+	installed, err := filepath.Abs("../../linux/pawtalk_manager/relay_host_worker.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := filepath.Abs("../../tests/manager_relay_worker_windows_fixture.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []struct {
+		name        string
+		script      string
+		mode        string
+		image       string
+		fixtureMode bool
+	}{
+		{"shipped entry", installed, "--drive-reset", image, false},
+		{"wrong supervisor image", fixture, "reset-generation-fixture", filepath.Join(root, "other.exe"), true},
+	} {
+		t.Run(peer.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err := withWindowsRelayResetChildHandles(fence, true, func(inherited, supervisor windows.Handle) error {
+				args := []string{"-B", "-I", peer.script, peer.mode, root,
+					strconv.FormatUint(uint64(inherited), 10), strconv.FormatUint(uint64(supervisor), 10)}
+				if peer.fixtureMode {
+					args = append(args, peer.image)
+				}
+				command := exec.CommandContext(ctx, python, args...)
+				command.Env = append(os.Environ(), "PAWTALK_MANAGER_HOST="+peer.image, "PYTHONUTF8=1")
+				command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true,
+					AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(inherited), syscall.Handle(supervisor)}}
+				// Leave input open and empty. A peer that reached the first
+				// request would block, so an immediate refusal is observable.
+				input, err := command.StdinPipe()
+				if err != nil {
+					return err
+				}
+				defer input.Close()
+				out, err := command.Output()
+				var exit *exec.ExitError
+				if ctx.Err() != nil || len(out) != 0 || !errors.As(err, &exit) || exit.ExitCode() != 1 {
+					return fmt.Errorf("private worker did not refuse before reading: %q, %v", out, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertWindowsRelayRetirementPath(t, filepath.Join(control, "relay-reset-operation.json"), false)
+		})
+	}
+}
+
 func TestWindowsRelayResetWorkerRunsStoppedTransactionAndExactRetry(t *testing.T) {
 	python, manager := os.Getenv("PAWTALK_TEST_RELAY_AUTHORITY_PYTHON"), os.Getenv("PAWTALK_TEST_RELAY_PLAN_MANAGER_EXE")
 	server := os.Getenv("PAWTALK_TEST_RELAY_RESET_SERVER_EXE")
@@ -332,37 +410,37 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		return nil, err
 	}
-	inherited, err := duplicateWindowsRelayRecoveryFence(fence)
-	if err != nil {
-		return nil, err
-	}
-	defer windows.CloseHandle(inherited)
 	request, err := newWindowsRelayInstalledPlanRequest(root)
 	if err != nil {
 		return nil, err
 	}
-	host := exec.CommandContext(ctx, python, "-B", "-I", script, "reset-generation-fixture", root, strconv.FormatUint(uint64(inherited), 10))
-	host.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(inherited)}}
-	host.Env = append(os.Environ(), "PAWTALK_MANAGER_HOST="+manager, "PYTHONUTF8=1")
-	host.Stderr = os.Stderr
-	hostIn, hostOut, err := startWindowsResetFixtureChild(host, job)
+	supervisorImage, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	var host *exec.Cmd
+	var hostIn io.WriteCloser
+	var hostOut io.ReadCloser
+	err = withWindowsRelayResetChildHandles(fence, true, func(inherited, supervisor windows.Handle) error {
+		host = exec.CommandContext(ctx, python, "-B", "-I", script, "reset-generation-fixture", root,
+			strconv.FormatUint(uint64(inherited), 10), strconv.FormatUint(uint64(supervisor), 10), supervisorImage)
+		host.SysProcAttr = &syscall.SysProcAttr{HideWindow: true,
+			AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(inherited), syscall.Handle(supervisor)}}
+		host.Env = append(os.Environ(), "PAWTALK_MANAGER_HOST="+manager, "PYTHONUTF8=1")
+		host.Stderr = os.Stderr
+		var startErr error
+		hostIn, hostOut, startErr = startWindowsResetFixtureChild(host, job)
+		return startErr
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer stopWindowsResetFixtureChild(host, hostIn)
-	if err := writeWindowsResetFixtureFrame(hostIn, request); err != nil {
-		return nil, err
-	}
-	offerBody, err := readWindowsRelayWorkerFrame(hostOut)
-	if err != nil {
-		return nil, err
-	}
-	var offer windowsRelayResetOffer
-	if err := json.Unmarshal(offerBody, &offer); err != nil {
-		return nil, err
-	}
 	acl := func(windows.Handle) bool { return true }
-	if err := qualifyWindowsRelayResetOffer(request, offer, acl, acl); err != nil {
+	offer, err := readWindowsRelayResetOffer(hostIn, hostOut, request, func(offer windowsRelayResetOffer) error {
+		return qualifyWindowsRelayResetOffer(request, offer, acl, acl)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if err := writeWindowsRelayWorkerFrame(hostIn, decision); err != nil {

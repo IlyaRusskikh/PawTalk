@@ -39,34 +39,16 @@ func (owner *windowsRelayResidentOwner) inspectResetProposal(ctx context.Context
 	if owner.requireInstalledStartAvailable(ctx) != nil {
 		return nil
 	}
-	root, local := windowsRelayLocalLaunchPath(owner.root)
-	if !local || !windowsRelayExistingParkRoot(root) {
-		return nil
-	}
-	system, err := localWindowsRelaySystem()
-	if err != nil {
-		return nil
-	}
-	request, err := newWindowsRelayInstalledPlanRequest(root)
-	if err != nil {
-		return nil
-	}
 	var proposal windowsRelayResetProposal
-	err = withStoppedWindowsRelayRecovery(ctx, root, system, func(fence windows.Handle) error {
-		return withShippedWindowsRelayWorker(base(), func(script string, env []string) error {
-			inherited, err := duplicateWindowsRelayRecoveryFence(fence)
-			if err != nil {
-				return err
-			}
-			defer windows.CloseHandle(inherited)
-			command := python(ctx, script, "--inspect-reset-plan", root, strconv.FormatUint(uint64(inherited), 10))
-			command.Dir, command.Env = base(), env
-			command.SysProcAttr.AdditionalInheritedHandles = []syscall.Handle{syscall.Handle(inherited)}
-			proposal, err = exchangeWindowsRelayResetProposal(command, request, func(offer windowsRelayResetOffer) error {
-				return qualifyWindowsRelayResetOffer(request, offer, windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
-			})
+	err := withInstalledWindowsRelayResetChild(ctx, owner.root, false, func(root string, _ windows.Handle, command *exec.Cmd) error {
+		request, err := newWindowsRelayInstalledPlanRequest(root)
+		if err != nil {
 			return err
+		}
+		proposal, err = exchangeWindowsRelayResetProposal(command, request, func(offer windowsRelayResetOffer) error {
+			return qualifyWindowsRelayResetOffer(request, offer, windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
 		})
+		return err
 	})
 	if err != nil || ctx.Err() != nil || owner.requireInstalledStartAvailable(ctx) != nil {
 		return nil
@@ -76,6 +58,60 @@ func (owner *windowsRelayResidentOwner) inspectResetProposal(ctx context.Context
 		return nil
 	}
 	return encoded
+}
+
+// Mutating mode is reserved for an installed supervisor that can also start
+// the qualified stopped Server reset peer. It has no operator RPC or UI.
+func withInstalledWindowsRelayResetChild(ctx context.Context, root string, drive bool,
+	run func(string, windows.Handle, *exec.Cmd) error) error {
+	root, local := windowsRelayLocalLaunchPath(root)
+	if !local || !windowsRelayExistingParkRoot(root) {
+		return errWindowsRelayResetPlan
+	}
+	system, err := localWindowsRelaySystem()
+	if err != nil {
+		return err
+	}
+	return withStoppedWindowsRelayRecovery(ctx, root, system, func(fence windows.Handle) error {
+		return withShippedWindowsRelayWorker(base(), func(script string, env []string) error {
+			return withWindowsRelayResetChildHandles(fence, drive, func(inherited, supervisor windows.Handle) error {
+				args := []string{"--inspect-reset-plan", root, strconv.FormatUint(uint64(inherited), 10)}
+				handles := []syscall.Handle{syscall.Handle(inherited)}
+				if drive {
+					args[0] = "--drive-reset"
+					args = append(args, strconv.FormatUint(uint64(supervisor), 10))
+					handles = append(handles, syscall.Handle(supervisor))
+				}
+				command := python(ctx, script, args...)
+				command.Dir, command.Env = base(), env
+				command.SysProcAttr.AdditionalInheritedHandles = handles
+				defer func() {
+					if command.Process != nil && command.ProcessState == nil {
+						_ = command.Process.Kill()
+						_ = command.Wait()
+					}
+				}()
+				return run(root, fence, command)
+			})
+		})
+	})
+}
+
+func withWindowsRelayResetChildHandles(fence windows.Handle, drive bool, use func(windows.Handle, windows.Handle) error) error {
+	inherited, err := duplicateWindowsRelayRecoveryFence(fence)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(inherited)
+	var supervisor windows.Handle
+	if drive {
+		supervisor, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, true, windows.GetCurrentProcessId())
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(supervisor)
+	}
+	return use(inherited, supervisor)
 }
 
 func exchangeWindowsRelayResetProposal(command *exec.Cmd, request windowsRelayInstalledPlanRequest,
@@ -101,13 +137,34 @@ func exchangeWindowsRelayResetProposal(command *exec.Cmd, request windowsRelayIn
 			_ = command.Wait()
 		}
 	}()
+	offer, err := readWindowsRelayResetOffer(input, output, request, qualify)
+	if err != nil {
+		return denied, errors.Join(errWindowsRelayResetPlan, err)
+	}
+	if err := writeWindowsRelayWorkerFrame(input, []byte("qualified")); err != nil {
+		return denied, errors.Join(errWindowsRelayResetPlan, err)
+	}
+	_ = input.Close()
+	var trailing [1]byte
+	if count, err := output.Read(trailing[:]); count != 0 || err != io.EOF {
+		return denied, errWindowsRelayResetPlan
+	}
+	if err := command.Wait(); err != nil {
+		return denied, errors.Join(errWindowsRelayResetPlan, err)
+	}
+	return offer.windowsRelayResetProposal, nil
+}
+
+func readWindowsRelayResetOffer(input io.Writer, output io.Reader, request windowsRelayInstalledPlanRequest,
+	qualify func(windowsRelayResetOffer) error) (windowsRelayResetOffer, error) {
+	var denied windowsRelayResetOffer
 	raw, err := json.Marshal(request)
 	if err != nil || writeWindowsRelayWorkerFrame(input, raw) != nil {
 		return denied, errWindowsRelayResetPlan
 	}
 	enc, err := readWindowsRelayWorkerFrame(output)
 	if err != nil {
-		return denied, errors.Join(errWindowsRelayResetPlan, err)
+		return denied, err
 	}
 	fields, err := windowsRelayPlanJSONObject(enc)
 	if err != nil || len(fields) != 6 {
@@ -130,18 +187,7 @@ func exchangeWindowsRelayResetProposal(command *exec.Cmd, request windowsRelayIn
 	if err := qualify(offer); err != nil {
 		return denied, errors.Join(errWindowsRelayResetPlan, err)
 	}
-	if err := writeWindowsRelayWorkerFrame(input, []byte("qualified")); err != nil {
-		return denied, errors.Join(errWindowsRelayResetPlan, err)
-	}
-	_ = input.Close()
-	var trailing [1]byte
-	if count, err := output.Read(trailing[:]); count != 0 || err != io.EOF {
-		return denied, errWindowsRelayResetPlan
-	}
-	if err := command.Wait(); err != nil {
-		return denied, errors.Join(errWindowsRelayResetPlan, err)
-	}
-	return offer.windowsRelayResetProposal, nil
+	return offer, nil
 }
 
 func qualifyWindowsRelayResetOffer(request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer,

@@ -100,81 +100,13 @@ def project_runtime_status_fixture(root):
         raise ValueError('Unable to project the exact runtime attestation')
 
 
-def reset_generation_fixture(root_arg, fence):
-    from pawtalk_manager.native import _inherited_recovery_fence
-
+def reset_generation_fixture(root_arg, fence, supervisor, supervisor_image):
     checkpoint_fixture_setup()
-    incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
-    root, request = relay_host_worker._read_windows_plan_request(incoming)
-    if str(root) != root_arg or not (root / 'windows-reset-worker-fixture-only').is_file():
+    if not (Path(root_arg) / 'windows-reset-worker-fixture-only').is_file():
         raise ValueError('Windows reset generation requires a disposable fixture')
-    instance = controller.Controller(root)
-    recovery = instance.relay_recovery
-
-    def read():
-        data = relay_host_worker._read_frame(incoming)
-        if data is None:
-            raise ValueError('Unexpected reset coordinator EOF')
-        value = json.loads(data, object_pairs_hook=controller._unique_relay_socket_json_object)
-        return None if value == {'operation': 'server-eof'} else value
-
-    def write(value):
-        relay_host_worker._write_frame(outgoing, json.dumps(value, separators=(',', ':')).encode())
-
-    with _inherited_recovery_fence(instance.directory, fence) as stopped, recovery.reset_runtime_lease():
-        with (config.lock(recovery.lock_file, timeout=0),
-              relay_host_worker._windows_reset_offer_locked(instance, stopped, request) as (offer, witness)):
-            write(offer)
-            try:
-                operation = instance._confirm_windows_relay_reset_locked(offer, witness, read())
-            except controller.RelayResetProposalChanged:
-                write({'operation': 'denied'})
-                return
-            try:
-                recovery._read(operation['project'], operation['previousGeneration'], require_artifact=True,
-                               relay_id=operation['previousRelayId'])
-            except ValueError:
-                pass
-            else:
-                raise ValueError('Previous authority remained available during the reset')
-            write(operation)
-        with config.lock(recovery.lock_file, timeout=5):
-            bootstrap = read()
-            binding = bootstrap['binding']
-            prior = (bootstrap['previousRelayId'], bootstrap['previousGeneration'])
-            target = (binding['relayId'], binding['generation'])
-            head = controller._relay_reset_head(bootstrap['head'])
-            retirement = bootstrap['retirementDigest']
-            if (operation != instance._read_relay_reset_operation()
-                    or not controller._relay_observation_matches(retirement, r'[a-f0-9]{64}')
-                    or binding['project'] != operation['project']
-                    or binding['runtimeId'] != offer['plan']['runtimeId']
-                    or prior != (operation['previousRelayId'], operation['previousGeneration'])
-                    or target != (operation['relayId'], operation['generation'])
-                    or head != operation['head']
-                    or bootstrap.get('restoreOperation') != operation.get('restoreOperation')):
-                raise ValueError('Windows reset approval no longer matches the stopped room')
-            instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
-
-            def verify_retirement():
-                write({'operation': 'verify-retirement'})
-                if read() != {'retirementDigest': retirement}:
-                    raise ValueError('Exact Windows payload retirement was not verified')
-
-            verify_retirement()
-        write({'operation': 'prepared'})
-        recovery.drive_reset_worker(binding, *prior, head, bytes.fromhex(bootstrap['key']), bootstrap['nonce'], read, write,
-                                    restore_operation=bootstrap.get('restoreOperation'),
-                                    retirement_digest=retirement, verify_retirement=verify_retirement)
-        with config.lock(recovery.lock_file, timeout=5):
-            recovery._require_reset_worker_head_locked(binding['project'], *target, head)
-            operation = instance._read_relay_reset_operation()
-            _, _, receipt = instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
-            if receipt is not None and receipt['phase'] == 'complete':
-                config.save(instance.relay_restore_receipt, dict(receipt, phase='consumed'))
-            controller.record_relay_reset_result(instance.directory, binding['project'], *target, head['operation'])
-            instance.relay_reset_journal.unlink()
-        write({'operation': 'completed'})
+    kernel = relay_host_worker._windows_kernel()
+    live = relay_host_worker._reset_supervisor_liveness(kernel, supervisor, supervisor_image)
+    relay_host_worker._drive_reset_worker(root_arg, fence, sys.stdin.buffer, sys.stdout.buffer, live)
 
 
 def _open_peer(name):
