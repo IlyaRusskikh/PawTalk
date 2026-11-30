@@ -15,7 +15,7 @@ const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs'
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
 const { readStoredDMIncomingFile, readPendingDMIncomingFileTransfer } = require('./dm-incoming-file.cjs');
-const { readStoredDMOutgoingFile, retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
+const { readStoredDMOutgoingFile, retryFriendsFileIntent, queueFriendsFileRecovery } = require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs');
@@ -827,10 +827,27 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             retry: events.retry.bind(events),
             ...(events.receipts === true && { receipts: true }),
           }) : undefined;
+          const recoveryAuthorization = file?.recoveryOriginAuthorization;
+          const fileRecovery = attachment && profilePattern.test(recoveryAuthorization ?? '') && attachmentWorkerEnabled() ? {
+            async apply(request, verifyPacket) {
+              const original = request?.address;
+              if (original?.senderProfileId !== profileId || original.senderDeviceId !== deviceId ||
+                  original.recipientProfileId !== peerId || original.recipientDeviceId !== address.senderDeviceId ||
+                  typeof verifyPacket !== 'function') throw new Error('Friends file recovery peer mismatch');
+              const requireRecovery = () => { verifyPacket(); return attachment.mayReceive(); };
+              const result = await queueFriendsFileRecovery({ storage: peer.storage, directory: attachment.directory,
+                address: original, messageId: request.messageId, manifestDigest: request.manifestDigest,
+                originAuthorization: recoveryAuthorization, expectedPairRevision: pair.revision,
+                requireCurrent: requireRecovery, signal: operationSignal, now });
+              if (requireRecovery() && (result.status === 'queued' || result.status === 'already-queued')) lease.fileOutbox?.worker?.wake();
+              return result;
+            },
+          } : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
             ...(interactive && { interactive }),
+            ...(fileRecovery && { fileRecovery }),
             withCurrent: work => withPeer(() => lookup.transaction(async () => {
               await checkPeer();
               work();

@@ -205,7 +205,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, signal, requireExistingAttachment = false,
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
   const original = reverseAddress(target);
@@ -218,11 +218,21 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     const pending = await tx.getOutgoing(original);
     let file;
     let interactiveRecord;
+    let recoveryRecord;
     try {
       file = await tx.getIncomingFile?.(target) ?? null;
       interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
-      if (requireExistingAttachment && (file === null || interactiveRecord !== null)) {
+      // Even a disabled receiver must recognize a previously reserved recovery
+      // address. Its packet may never be reclassified under another lane.
+      recoveryRecord = await require('./dm-file-recovery-control.cjs').readDMFileRecoveryRecord(tx, target);
+      if (requireExistingAttachment && (file === null || interactiveRecord !== null || recoveryRecord !== null)) {
         throw new Error('No matching incoming DM file reservation');
+      }
+      if (recoveryRecord !== null) {
+        if (previous || pending || file || interactiveRecord || !recovery) throw new Error('Conflicting or unavailable incoming DM file recovery');
+        const result = await recovery.retry(tx, target, recoveryRecord, packetDigest);
+        requireCurrent();
+        return result;
       }
       if (interactiveRecord !== null) {
         if (previous || pending || file || !interactive) throw new Error('Conflicting or unavailable incoming DM interactive envelope');
@@ -238,6 +248,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     } finally {
       file?.fill(0);
       interactiveRecord?.fill(0);
+      recoveryRecord?.fill(0);
     }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
@@ -273,6 +284,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       if (kind === 'friends-interactive' && pending === null && interactive) {
         const result = await interactive.stage(tx, target, plaintext, packetDigest);
         return await finishInteractiveEnvelope(tx, target, packetDigest, result, interactiveReceipts, false, requireCurrent);
+      }
+      if (kind === 'friends-file-recovery' && pending === null && recovery) {
+        const result = await recovery.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
       }
       throw new Error('DM envelope has no matching message or outgoing receipt');
     } finally {

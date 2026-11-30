@@ -31,6 +31,7 @@ const { queueFriendsFileIntent, listFriendsFileIntents } = require('../electron/
 const { processFriendsFileOutboxPage } = require('../electron/dm-relay-file-intent-worker.cjs');
 const { processFriendsMediaDeletions } = require('../electron/friends-media-cleanup.cjs');
 const { decodeDMFileEnvelope, encodeDMFileEnvelope } = require('../electron/dm-file-envelope.cjs');
+const { encodeDMFileRecoveryRequest, readDMFileRecoveryRecord } = require('../electron/dm-file-recovery-control.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { listPendingAcceptedConsentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
@@ -3582,6 +3583,135 @@ function reverseSubmission(expiresAtMs) {
     envelopeId: transfer.envelopeId, expiresAtMs, ciphertext: receiptPacket.toString('base64'),
   };
 }
+
+async function proveFileRecoveryInbox(t, native) {
+  const expiresAtMs = Date.now() + 60_000;
+  const originalEnvelopeId = hexId('1');
+  const request = { originalEnvelopeId, messageId: hexId('2'), manifestDigest: hexId('3'), expiresAtMs };
+  const original = {
+    senderProfileId: transfer.recipientProfileId, senderDeviceId: transfer.recipientDeviceId,
+    recipientProfileId: transfer.senderProfileId, recipientDeviceId: transfer.senderDeviceId,
+    envelopeId: originalEnvelopeId,
+  };
+  let rows = new Map();
+  let pending;
+  const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-recovery-inbox-'));
+  const file = directory && path.join(directory, 'recovery.db');
+  const open = (mode = 'open') => new DMTransactionalState(native ? native.open(file, Buffer.alloc(32, 23), mode) : {
+    begin() { pending = new Map(rows); },
+    commit() { rows = pending; pending = undefined; },
+    rollback() { pending = undefined; },
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, value, insertOnly) {
+      if (insertOnly && pending.has(key)) throw new Error('duplicate fixture state');
+      pending.set(key, Buffer.from(value));
+    },
+    remove(key) { pending.delete(key); },
+    close() {},
+  }, transfer.recipientProfileId);
+  let raw = open('initialize');
+  t.after(async () => {
+    await raw.close();
+    if (native) {
+      await fs.unlink(file);
+      await fs.rmdir(directory);
+    }
+  });
+
+  let decryptions = 0;
+  let encryptions = 0;
+  let suppliedPacket = bytes;
+  let pendingRequest = true;
+  let enabled = false;
+  let refuseAck = true;
+  const published = [];
+  const storage = { transaction: (work, beforeCommit) => raw.transaction(tx => work({ ...tx,
+    async decryptMessage(target, ciphertext) {
+      decryptions++;
+      assert.deepEqual(target, transfer);
+      assert.deepEqual(ciphertext, bytes);
+      await tx.insertState('fixture-ratchet', 'recovery-message', Buffer.of(1));
+      return encodeDMFileRecoveryRequest(target, request);
+    },
+    async encryptReceipt(target, plaintext) {
+      encryptions++;
+      assert.equal(pendingRequest, false);
+      assert.deepEqual(plaintext, encodeDMReceipt(target, digest));
+      await tx.insertState('fixture-ratchet', 'recovery-receipt', Buffer.of(1));
+      return Buffer.from(receiptPacket);
+    },
+  }), beforeCommit) };
+  const apply = t.mock.fn(async (received, verifyPacket) => {
+    verifyPacket();
+    assert.deepEqual(received, { address: original, messageId: request.messageId, manifestDigest: request.manifestDigest });
+    assert.ok(await raw.transaction(tx => readDMFileRecoveryRecord(tx, transfer)), 'the original request is durable before queueing');
+    return { status: pendingRequest ? 'busy' : 'queued' };
+  });
+  const inbox = await deliveryMailbox(t, { ...recipientClaims, scopes: 8 }, (input, response, reply) => {
+    if (input.op === 'pending') {
+      reply(response, 200, { items: [{ ...address, expiresAtMs }], nextCursor: null });
+      return true;
+    }
+    if (input.op === 'fetch') {
+      reply(response, 200, { ciphertext: suppliedPacket.toString('base64'), expiresAtMs });
+      return true;
+    }
+    if (input.op === 'acknowledge') {
+      assert.equal(encryptions, 1);
+      assert.ok(published.length, 'receipt publication precedes settlement');
+      if (refuseAck) {
+        reply(response, 403, { error: 'denied' });
+        return true;
+      }
+    }
+    return false;
+  });
+  const route = await deliveryMailbox(t, { ...recipientClaims, scopes: 4, relayId: hexId('9') }, input => {
+    assert.deepEqual(input, reverseSubmission(expiresAtMs));
+    published.push(input.ciphertext);
+    return false;
+  });
+  const sweep = () => processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims,
+    onTextCommitted: () => assert.fail('file recovery is not a timeline message'),
+    resolvePeer: () => ({ storage, receiptRoute: route.mailbox, ...(enabled && { fileRecovery: { apply } }) }),
+  });
+
+  assert.equal((await sweep()).failed, 1);
+  assert.equal(await raw.transaction(tx => tx.getState('fixture-ratchet', 'recovery-message')), null);
+  enabled = true;
+  assert.equal((await sweep()).deferred, 1);
+  assert.equal(apply.mock.callCount(), 1);
+  assert.equal(encryptions, 0);
+  assert.equal(published.length, 0);
+  assert.equal(inbox.requests().some(input => input.op === 'acknowledge'), false);
+
+  enabled = false;
+  assert.equal((await sweep()).failed, 1);
+  enabled = true;
+  suppliedPacket = Buffer.of(5);
+  assert.equal((await sweep()).failed, 1);
+  assert.equal(decryptions, 2, 'reserved address cannot reach the inbound ratchet again');
+  assert.equal(apply.mock.callCount(), 1);
+
+  suppliedPacket = bytes;
+  pendingRequest = false;
+  assert.equal((await sweep()).deferred, 1);
+  assert.equal(apply.mock.callCount(), 2);
+  refuseAck = false;
+  await raw.close();
+  raw = open();
+  assert.equal((await sweep()).processed, 1);
+  assert.equal(decryptions, 2);
+  assert.equal(encryptions, 1);
+  assert.equal(apply.mock.callCount(), 2);
+  assert.deepEqual(published, [receiptPacket.toString('base64'), receiptPacket.toString('base64')]);
+  assert.deepEqual(inbox.requests().at(-1), { op: 'acknowledge', ...address, digest });
+}
+
+test('protected inbox opts into file recovery, defers ACK while busy, and reuses a committed receipt', t => proveFileRecoveryInbox(t));
+const recoveryStorageAddon = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('native SQLCipher reopens a file recovery receipt and settles the exact envelope over TLS', { skip: !recoveryStorageAddon }, t =>
+  proveFileRecoveryInbox(t, require(path.resolve(recoveryStorageAddon))));
 
 test('protected direct delivery commits before reverse submission and settles both directions over loopback TLS', async t => {
   const expiresAtMs = Date.now() + 60_000;

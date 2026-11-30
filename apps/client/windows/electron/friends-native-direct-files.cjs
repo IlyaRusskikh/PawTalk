@@ -12,6 +12,11 @@ function supportsFiles(mailbox) {
   return mailbox?.supportsAttachmentReferences === true && mailbox.supportsAttachmentResume === true;
 }
 
+function fileOriginAuthorization(originProfileId, originDeviceId, recipientProfileId) {
+  return createHash('sha256').update(signatureFrame('pawtalk-friends-file-origin-v1',
+    originProfileId, originDeviceId, recipientProfileId)).digest('hex');
+}
+
 function authorizationFor({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, consentDigest }, revision, sending) {
   const address = sending ? [localProfileId, localDeviceId, peerProfileId, peerDeviceId]
     : [peerProfileId, peerDeviceId, localProfileId, localDeviceId];
@@ -19,8 +24,7 @@ function authorizationFor({ localProfileId, localDeviceId, peerProfileId, peerDe
   return {
     // The encrypted file is reusable on another verified route for the same
     // sender device and peer. Only its addressed transport authorization changes.
-    originAuthorization: createHash('sha256').update(signatureFrame('pawtalk-friends-file-origin-v1',
-      originProfileId, originDeviceId, recipientProfileId)).digest('hex'),
+    originAuthorization: fileOriginAuthorization(originProfileId, originDeviceId, recipientProfileId),
     recipientAuthorization: createHash('sha256').update(signatureFrame('pawtalk-friends-file-recipient-v1',
       consentDigest, ...address, String(revision))).digest('hex'),
   };
@@ -41,10 +45,10 @@ function peerSignalKey(api, encoded) {
 // The file policy is supplied only by trusted main. A Relay capability
 // attests its own transport, so it cannot substitute for exact peer support.
 function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock = Date.now }) {
-  const { fileTTL, directory, supportsPeer, shouldDownload, deferOriginals = false } = attachments ?? {};
+  const { fileTTL, directory, supportsPeer, shouldDownload, deferOriginals = false, acceptRecoveryRequests = false } = attachments ?? {};
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(fileTTL) || typeof directory !== 'function' ||
-      typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' ||
+      typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' || typeof acceptRecoveryRequests !== 'boolean' ||
       (shouldDownload !== undefined && (typeof shouldDownload !== 'function' || deferOriginals)) ||
       typeof clock !== 'function') {
     throw new TypeError('Trusted Friends file support is required');
@@ -143,6 +147,9 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
     if (typeof media !== 'string' || !path.isAbsolute(media) || !scope.requireCurrent()) return null;
     return Object.freeze({ directory: media, originAuthorization: scope.originAuthorization,
       recipientAuthorization: scope.recipientAuthorization, routeRevision: scope.routeRevision, mayReceive: scope.requireCurrent,
+      ...(acceptRecoveryRequests && isTime(lease.routeBinding?.sendRevision) && {
+        recoveryOriginAuthorization: fileOriginAuthorization(input.profileId, scope.localDeviceId, input.peerId),
+      }),
       ...(shouldDownload && { shouldDownload }), ...(deferOriginals && { deferOriginals }) });
   }
 

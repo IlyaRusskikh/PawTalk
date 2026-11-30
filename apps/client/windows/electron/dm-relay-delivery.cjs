@@ -6,6 +6,7 @@ const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDis
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
 const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
+const { createDMFileRecoveryReceiver } = require('./dm-file-recovery-control.cjs');
 const { persistReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 
 const activeInboxPages = new WeakSet();
@@ -270,6 +271,10 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       }
       const { storage, receiptRoute, receiptRouteRevision, requireCurrent: requirePeerCurrent, withCurrent: withPeerCurrent } = peer;
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
+      function verifyPacket() {
+        requireCurrent();
+        requireLiveExpiry(reference.expiresAtMs);
+      }
       const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent);
       const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs, guard);
       requireCurrent();
@@ -301,11 +306,16 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       }
       // The protected peer resolver can opt in with verified roster and
       // object authority. Relay discovery itself grants no interactive access.
+      const recovery = !exact && typeof peer.fileRecovery?.apply === 'function' ? createDMFileRecoveryReceiver({
+        storage, address: target, expiresAtMs: reference.expiresAtMs, signal,
+        requireCurrent() {
+          verifyPacket();
+          return true;
+        },
+        apply: request => peer.fileRecovery.apply(request, verifyPacket),
+      }) : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
-        interactive: peer.interactive, signal, requireCurrent() {
-          requireCurrent();
-          requireLiveExpiry(reference.expiresAtMs);
-        } });
+        interactive: peer.interactive, recovery, signal, requireCurrent: verifyPacket });
       committed = true;
       requireCurrent();
 
@@ -334,6 +344,20 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
           if (!Buffer.isBuffer(result.receipt)) throw new Error('Committed interactive event requires a device receipt');
           const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
           await publish(target, result.receipt);
+        }
+      }
+      if (result.kind === 'friends-file-recovery') {
+        const { receipt, pending } = await recovery.finish(packetDigest);
+        if (pending) {
+          summary.deferred++;
+          continue;
+        }
+        if (!Buffer.isBuffer(receipt) || !receipt.length) throw new Error('Handled DM file recovery requires a device receipt');
+        try {
+          const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
+          await publish(target, receipt);
+        } finally {
+          receipt.fill(0);
         }
       }
       await inbox.acknowledge(referenceAddress, packetDigest, result.kind === 'attachment' ? attachmentGuard : guard);

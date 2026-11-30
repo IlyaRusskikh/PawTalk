@@ -17,7 +17,7 @@ class PublicKey {
   static deserialize(bytes) { return new this(bytes); }
 }
 
-function fixture(t, local = sender, peer = recipient, sendRevision = 17, receiveRevision = 21) {
+function fixture(t, local = sender, peer = recipient, sendRevision = 17, receiveRevision = 21, acceptRecoveryRequests = false) {
   const control = new AbortController();
   const state = { time: at, allowed: true, authorized: true, current: true, digest, route, sendRevision, receiveRevision, pairRevision: 2 };
   const calls = [];
@@ -46,7 +46,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
     async acquireRoute(input) {
       calls.push(input);
       return { ...lease(), ...(input.localOnly && { mailbox: undefined, transferOptions: undefined }) };
-    }, attachments: { fileTTL: 30_000, directory: profileId => profileId === local.profileId ? media : null,
+    }, attachments: { fileTTL: 30_000, acceptRecoveryRequests, directory: profileId => profileId === local.profileId ? media : null,
       supportsPeer(scope) {
         assert.deepEqual(scope, { localProfileId: local.profileId, localDeviceId: local.deviceId,
           peerProfileId: peer.profileId, peerDeviceId: peer.deviceId, route: state.route, consentDigest: state.digest });
@@ -131,6 +131,20 @@ test('a recovery route must authorize the exact requesting device', async t => {
   assert.equal(f.calls.at(-1).peerDeviceId, recipient.deviceId);
   assert.equal(target.deviceId, recipient.deviceId);
   await target.release();
+});
+
+test('the receive adapter supplies its own sealed-file authority only for enabled recovery', async t => {
+  const disabled = fixture(t);
+  assert.equal(disabled.receive().recoveryOriginAuthorization, undefined);
+  const enabled = fixture(t, sender, recipient, 17, 21, true);
+  const local = await enabled.enqueue();
+  const incoming = enabled.receive();
+  assert.equal(incoming.recoveryOriginAuthorization, local.originAuthorization);
+  assert.notEqual(incoming.recoveryOriginAuthorization, incoming.originAuthorization);
+  enabled.state.current = false;
+  assert.equal(incoming.mayReceive(), false);
+  assert.equal(enabled.receive(), null);
+  await local.release();
 });
 
 test('a newly authorized Relay creates a fresh transport binding for the same sealed file and friendship', async t => {
