@@ -328,6 +328,9 @@ interface Window {
     readFriendsSharedPins?(input: { peerId: string; token: string; messages: { messageId: string; direction: 'incoming' | 'outgoing' }[] }): Promise<
       { status: 'ready'; items: { messageId: string; direction: 'incoming' | 'outgoing'; pinned: boolean }[] } |
       { status: 'unavailable' | 'locked' | 'invalid-request' }>;
+    listFriendsSharedPins?(input: { peerId: string; token: string; cursor: string | null }): Promise<
+      { status: 'ready'; items: { messageId: string; direction: 'incoming' | 'outgoing'; text: string }[]; nextCursor: string | null } |
+      { status: 'unavailable' | 'locked' | 'invalid-request' }>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;

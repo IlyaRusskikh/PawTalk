@@ -1,8 +1,83 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { messagePreview } from '../../../../shared/chat-format.mjs';
+import { Modal } from './Modal';
+import { Button } from './ui/Button';
+import { t } from './i18n';
 
 type Desktop = NonNullable<Window['desktop']>;
 type Message = { messageId: string; direction?: 'incoming' | 'outgoing'; historyImported?: boolean;
   attachment?: unknown; interactive?: unknown };
+
+type PinPage = Extract<Awaited<ReturnType<NonNullable<Desktop['listFriendsSharedPins']>>>, { status: 'ready' }>;
+
+export function FriendsSharedPinList({ list, onClear, onClose }: {
+  list(cursor: string | null): Promise<Awaited<ReturnType<NonNullable<Desktop['listFriendsSharedPins']>>>>;
+  onClear(callback: () => void): () => void;
+  onClose(): void;
+}) {
+  const [page, setPage] = useState<PinPage>();
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const live = useRef<AbortController | undefined>(undefined);
+  const reading = useRef(false);
+
+  async function load(previous?: PinPage) {
+    const lease = live.current;
+    const foreground = () => lease && !lease.signal.aborted && !document.hidden && document.hasFocus();
+    if (!foreground() || reading.current) return;
+    reading.current = true;
+    setLoading(true);
+    setFailed(false);
+    try {
+      const selectedCursor = previous?.nextCursor ?? null;
+      const result = await list(selectedCursor);
+      if (!foreground()) return;
+      if (result.status === 'locked') { onClose(); return; }
+      if (result.status !== 'ready' || (selectedCursor !== null && result.nextCursor === selectedCursor)) {
+        setFailed(true);
+        return;
+      }
+      const items = new Map((previous?.items ?? []).map(item => [item.direction + ':' + item.messageId, item]));
+      for (const item of result.items) items.set(item.direction + ':' + item.messageId, item);
+      setPage({ ...result, items: [...items.values()] });
+    } catch { if (foreground()) setFailed(true); }
+    finally {
+      if (live.current === lease) reading.current = false;
+      if (foreground()) setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    const lease = new AbortController();
+    live.current = lease;
+    reading.current = false;
+    function clear() { lease.abort(); setPage(undefined); }
+    function visibility() { if (document.hidden) clear(); }
+    const unsubscribe = onClear(clear);
+    window.addEventListener('blur', clear);
+    document.addEventListener('visibilitychange', visibility);
+    queueMicrotask(() => { if (!lease.signal.aborted) void load(); });
+    return () => {
+      lease.abort();
+      unsubscribe();
+      window.removeEventListener('blur', clear);
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [onClear]);
+
+  return <Modal title={t('Закреплённые сообщения')} className="friends-bookmarks-dialog" onClose={onClose}
+    error={failed ? t('Не удалось загрузить закреплённые сообщения.') : undefined}>
+    {loading && <p role="status">{t('Загружаем закреплённые сообщения…')}</p>}
+    {page?.items.length ? <ol className="friends-bookmark-items">{page.items.map(item =>
+      <li key={item.direction + ':' + item.messageId}><p dir="auto">{messagePreview(item.text, t('Спойлер'))}</p></li>,
+    )}</ol> : null}
+    {page?.nextCursor === null && !page.items.length && !loading && !failed &&
+      <p role="status">{t('В этом диалоге пока нет закреплённых сообщений.')}</p>}
+    {failed ? <Button type="button" onClick={() => void load(page)}>{t('Повторить')}</Button> :
+      page?.nextCursor && <Button type="button" disabled={loading} onClick={() => void load(page)}>{t('Показать ещё')}</Button>}
+    <div className="modal-actions"><Button type="button" autoFocus onClick={onClose}>{t('Закрыть')}</Button></div>
+  </Modal>;
+}
 
 export function useFriendsSharedPins(reader: Desktop['readFriendsSharedPins'], peerId: string | undefined, token: string | undefined,
   messages: readonly Message[] | undefined, onClear: (callback: () => void) => () => void, onActivity?: (callback: () => void) => () => void) {

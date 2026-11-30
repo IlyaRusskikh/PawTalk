@@ -1403,6 +1403,54 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       !Object.hasOwn(message, 'messageId') || !['incoming', 'outgoing'].includes(message.direction) ||
       typeof message.messageId !== 'string' || !profilePattern.test(message.messageId))) return { status: 'invalid-request' };
     if (new Set(messages.map(message => message.direction + '.' + message.messageId)).size !== messages.length) return { status: 'invalid-request' };
+    return withSharedPinRead(selection, confirmDocument, async ({ tx, room, live, readPinned }) => {
+      const items = [];
+      for (const { messageId, direction } of messages) {
+        const pinned = await readPinned(tx, room, messageId, direction);
+        if (!live()) return { status: 'locked' };
+        if (pinned !== undefined) items.push({ messageId, direction, pinned });
+      }
+      return { status: 'ready', items };
+    });
+  }
+
+  async function listSharedPins(input, confirmDocument) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Reflect.ownKeys(input).length !== 3 ||
+        !['peerId', 'token', 'cursor'].every(key => Object.hasOwn(input, key)) ||
+        (input.cursor !== null && (typeof input.cursor !== 'string' || !/^[0-9a-f]{32}$/.test(input.cursor)))) return { status: 'invalid-request' };
+    const selection = readAttachmentSelection({ peerId: input.peerId, token: input.token }, ['token']);
+    if (!selection) return { status: 'invalid-request' };
+    return withSharedPinRead(selection, confirmDocument, async ({ tx, room, live, scope, readPinned }) => {
+      if (typeof tx.readConversationTimeline !== 'function') return { status: 'unavailable' };
+      const cursors = (scope.pinCursors ??= new Map());
+      let cursor = input.cursor === null ? null : cursors.get(input.cursor);
+      if (cursor === undefined) return { status: 'invalid-request' };
+      const items = [];
+      for (let scanned = 0; scanned < 4 && items.length < 25; scanned++) {
+        const page = await tx.readConversationTimeline({ ...room, cursor, nowMs: now(), localOnly: true, mayRead: live });
+        if (!live()) return { status: 'locked' };
+        if (page === null) { cursor = null; break; }
+        for (const { messageId, direction = 'incoming', text } of page.items) {
+          const pinned = await readPinned(tx, room, messageId, direction);
+          if (!live()) return { status: 'locked' };
+          if (pinned === true) items.push({ messageId, direction, text });
+        }
+        // A pin reference is admitted only by the mixed timeline writer.
+        // The older incoming-only history phases predate shared-pin anchors.
+        const nextPhase = page.nextCursor?.phase;
+        cursor = nextPhase === 'timeline' || nextPhase === 'chronological' ? page.nextCursor : null;
+        if (cursor === null) break;
+      }
+      const nextCursor = cursor === null ? null : randomBytes(16).toString('hex');
+      if (nextCursor !== null) {
+        cursors.set(nextCursor, cursor);
+        if (cursors.size > maxCursors) cursors.delete(cursors.keys().next().value);
+      }
+      return { status: 'ready', items, nextCursor };
+    });
+  }
+
+  async function withSharedPinRead(selection, confirmDocument, work) {
     const scope = deliverySlot;
     if (!scope || scope.peerId !== selection.peerId || scope.token !== selection.token ||
         typeof confirmDocument !== 'function' || typeof messaging?.stageSharedPin !== 'function') return { status: 'unavailable' };
@@ -1411,6 +1459,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!currentScope()) return { status: 'locked' };
     try {
       const { readSharedPinWinner } = require('./dm-shared-pin-state.cjs');
+      async function readPinned(tx, room, messageId, direction) {
+        const reference = { messageId, authorProfileId: direction === 'outgoing' ? room.profileId : room.peerId };
+        if (await tx.readSharedPinTextReference?.({ ...room, ...reference }) !== 'ready') return undefined;
+        const winner = await readSharedPinWinner(tx, room, reference);
+        return winner?.pinned === true;
+      }
       const lease = await acquireAttachmentStore(epoch, scope.profileId);
       return await runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
         const live = () => profileId === scope.profileId && requireCurrent() && currentScope();
@@ -1425,15 +1479,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
           if (!live()) return { status: 'locked' };
           if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision) return { status: 'unavailable' };
-          const items = [];
-          for (const { messageId, direction } of messages) {
-            const reference = { messageId, authorProfileId: direction === 'outgoing' ? profileId : peerId };
-            if (await tx.readSharedPinTextReference?.({ ...room, ...reference }) !== 'ready') continue;
-            const winner = await readSharedPinWinner(tx, room, reference);
-            if (!live()) return { status: 'locked' };
-            items.push({ messageId, direction, pinned: winner?.pinned === true });
-          }
-          return live() ? { status: 'ready', items } : { status: 'locked' };
+          const page = await work({ tx, room, live, scope, readPinned });
+          return live() ? page : { status: 'locked' };
         });
       }, true);
     } catch (error) {
@@ -3669,6 +3716,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     mutateText,
     setSharedPin,
     readSharedPins,
+    listSharedPins,
     resumeOutbox,
     withRelaySelectionAccess,
     inspectSignalSetup,
@@ -3765,6 +3813,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
   });
   for (const [channel, method] of [
     ['friends-conversation-set-pin', 'setSharedPin'], ['friends-conversation-read-pins', 'readSharedPins'],
+    ['friends-conversation-list-pins', 'listSharedPins'],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);

@@ -75,7 +75,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses, retryFriendsText, mutateFriendsText,
-    setFriendsSharedPin, readFriendsSharedPins,
+    setFriendsSharedPin, readFriendsSharedPins, listFriendsSharedPins,
     listFriendsAlternateDevices, requestFriendsAlternateDevice, listFriendsAlternateInvitations, acceptFriendsAlternateInvitation,
     listFriendsAlternateSendTarget, sendFriendsAlternateText, readFriendsRelayDiagnostics,
     readFriendsConversationUpdates, searchFriendsHistory, removeFriendsHistoryMessage,
@@ -128,7 +128,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite, setHidden: setFriendsContactHidden,
           saveDraft: saveFriendsDraft, send: sendFriendsConversation, readDelivery: readFriendsDeliveryStatuses,
           retryText: retryFriendsText, mutateText: mutateFriendsText,
-          setSharedPin: setFriendsSharedPin, readSharedPins: readFriendsSharedPins,
+          setSharedPin: setFriendsSharedPin, readSharedPins: readFriendsSharedPins, listSharedPins: listFriendsSharedPins,
           alternateDevices: listFriendsAlternateDevices && requestFriendsAlternateDevice
             ? { list: listFriendsAlternateDevices, request: requestFriendsAlternateDevice } : undefined,
           alternateInvitations: listFriendsAlternateInvitations && acceptFriendsAlternateInvitation

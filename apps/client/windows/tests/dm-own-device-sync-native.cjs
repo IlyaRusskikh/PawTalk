@@ -22,6 +22,9 @@ const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createFriendsOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { newSharedPinChange } = require('../electron/dm-shared-pin.cjs');
+const { readSharedPinWinner, settleSharedPin, stageOwnSharedPin } = require('../electron/dm-shared-pin-state.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/friends-native-own-device-permission.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
@@ -191,7 +194,19 @@ async function httpsMailbox(input, context, connect) {
         loseSubmit = true;
         loseAck = true;
       },
-      async reference() {
+      async reference(expectedEnvelopeId) {
+        if (expectedEnvelopeId) {
+          const recipient = await session('recipient');
+          let cursor = null;
+          for (let scanned = 0; scanned < 48; scanned++) {
+            const page = await recipient.pending(cursor);
+            const found = page.items.find(item => item.address.envelopeId === expectedEnvelopeId);
+            if (found) return found;
+            assert.ok(page.nextCursor && page.nextCursor !== cursor, 'own-device reference did not appear in the exact scoped queue');
+            cursor = page.nextCursor;
+          }
+          assert.fail('own-device fixture queue did not converge');
+        }
         const { items, nextCursor } = await (await session('recipient')).pending();
         assert.equal(items.length, 1);
         assert.equal(nextCursor, null);
@@ -702,6 +717,83 @@ async function exercise() {
       { status: 'duplicate', acknowledged: true });
     assert.deepEqual(mailbox.counts(), [2, 2], 'the older acknowledged version cannot fetch or advance the ratchet again');
     assert.deepEqual(await receiver.readNickname(), { status: 'ready', revision: 2, nickname: second.nickname });
+    if (input && process.env.PAWTALK_QUALIFY_OWN_SHARED_PIN === '1') {
+      const peer = identity();
+      const peerId = friendsProfileIdForRoot(peer.deviceKey);
+      const { profileId } = profile;
+      const friendSinceMs = clock() - 3;
+      const room = party => ({ profileId, peerId, deviceId: party.local.deviceId, friendSinceMs });
+      const reference = { authorProfileId: peerId, messageId: id() };
+      const referenceEvent = newSharedPinChange({ ...reference, actorProfileId: peerId, actorDeviceId: peer.deviceId, pinned: true }, [profileId, peerId]);
+      const episodeId = id();
+      for (const party of [writer, replica]) {
+        const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
+          revision: 1, changedAtMs: friendSinceMs, friendSinceMs, requests: [{ requestId: id(), requestDigest: id(),
+            senderProfileId: peerId, recipientProfileId: profileId, issuedAtMs: friendSinceMs - 1,
+            expiresAtMs: clock() + 50000, status: 'accepted' }] };
+        const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: profileId });
+        assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot: peer.deviceKey, peerTrust: 'tofu', pair }), true);
+        await party.storage.transaction(async tx => {
+          await tx.saveIncoming({ senderProfileId: peerId, senderDeviceId: peer.deviceId, recipientProfileId: profileId,
+            recipientDeviceId: party.local.deviceId, envelopeId: id() }, { messageId: reference.messageId,
+            text: 'Independently received exact Friends text', digest: id(), receipt: Buffer.of(1) });
+          await tx.allowSharedPinTextReference({ ...room(party), ...reference });
+          assert.deepEqual(await settleSharedPin(tx, room(party), reference, { incoming: referenceEvent, referenceAvailable: true,
+            authorization: id(), actorDeviceId: peer.deviceId, nowMs: clock(), expiresAtMs: clock() + 10000 }), { changed: true });
+        });
+      }
+      const change = await writer.storage.transaction(tx => stageOwnSharedPin(tx, room(writer), reference, false));
+      const winner = party => party.storage.transaction(tx => readSharedPinWinner(tx, room(party), reference));
+      assert.equal((await winner(replica)).pinned, true);
+      const limit = { allowSender: true, allowRecipient: true };
+      async function openPin(party, authority, role, confirmedEpisode = episodeId, pairRevision = 1) {
+        assert.equal(typeof party.storage.delivery, 'function', 'protected database reopen did not expose native delivery');
+        const capability = await acquire(authority, role);
+        assert.ok(capability, `protected ${role} permission unavailable after ${openedPermissions} permissions and ${openedMailboxes} mailbox opens`);
+        return createDMOwnDeviceSync({ api, storage: party.storage, capability, clock,
+          sharedPin: { peerId, friendSinceMs, pairRevision, eventId: change.eventId, ...reference, episodeId: confirmedEpisode,
+            requireCurrent: scope => active && scope.peerId === peerId && scope.eventId === change.eventId &&
+              scope.episodeId === confirmedEpisode && scope.context.senderDeviceId === writer.local.deviceId &&
+              scope.context.recipientDeviceId === replica.local.deviceId && scope.role === role &&
+              (role === 'sender' ? limit.allowSender : limit.allowRecipient) } });
+      }
+      let pinWriter = await openPin(writer, mainAuthority, 'sender');
+      let pinReader = await openPin(replica, replicaAuthority, 'recipient');
+      const request = { operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 15000 };
+      assert.deepEqual(await pinWriter.stageSharedPin(request), { status: 'staged', revision: 1 });
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      pinWriter = await openPin(writer, mainAuthority, 'sender');
+      assert.deepEqual(await pinWriter.stageSharedPin(request), { status: 'already-staged', revision: 1 });
+      limit.allowSender = false;
+      assert.deepEqual(await pinWriter.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
+      limit.allowSender = true;
+      let submittedPin;
+      const selectedSender = await transport('sender');
+      const measure = { ...selectedSender, async submit(packet, guard) {
+        submittedPin = packet.address.envelopeId;
+        return selectedSender.submit(packet, guard);
+      } };
+      assert.deepEqual(await pinWriter.sendPending({ transport: measure, signal }), { status: 'relay-accepted', revision: 1 });
+      assert.match(submittedPin, /^[a-f0-9]{64}$/);
+      const pinReference = await mailbox.reference(submittedPin);
+      const badPair = await openPin(replica, replicaAuthority, 'recipient', episodeId, 2);
+      assert.deepEqual(await badPair.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
+      const badEpisode = await openPin(replica, replicaAuthority, 'recipient', id());
+      assert.deepEqual(await badEpisode.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'retry' });
+      assert.equal((await winner(replica)).pinned, true);
+      limit.allowRecipient = false;
+      assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
+      limit.allowRecipient = true;
+      assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'applied', acknowledged: true });
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      pinReader = await openPin(replica, replicaAuthority, 'recipient');
+      assert.deepEqual(await pinReader.receive({ reference: pinReference, transport: await transport('recipient'), signal }), { status: 'duplicate', acknowledged: true });
+      assert.deepEqual(await winner(replica), change);
+      console.log('PASS authorized own-device shared unpin arrived over HTTPS and survived recipient and sender SQLCipher reopen');
+      return;
+    }
     const peerId = id();
     const oldIncoming = { senderProfileId: peerId, senderDeviceId: id(), recipientProfileId: profile.profileId,
       recipientDeviceId: writer.local.deviceId, envelopeId: id() };

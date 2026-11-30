@@ -4722,7 +4722,7 @@ async function runSharedPinsActions() {
   const host = document.createElement('div');
   document.body.append(host);
   const renderer = createRoot(host);
-  const opens = [], reads = [], changes = [];
+  const opens = [], reads = [], changes = [], listing = [];
   const clears = new Set();
   const token = '4'.repeat(32);
   const messageId = 'c'.repeat(64);
@@ -4736,6 +4736,7 @@ async function runSharedPinsActions() {
     onClear(callback) { clears.add(callback); return () => clears.delete(callback); },
     readSharedPins: (...args) => deferred(reads, args),
     setSharedPin: (...args) => deferred(changes, args),
+    listSharedPins: (...args) => deferred(listing, args),
     setBookmark: () => { throw new Error('Shared pin used private bookmarks'); },
   };
   function render(notificationTarget) {
@@ -4762,6 +4763,22 @@ async function runSharedPinsActions() {
     (await request(changes, 0, [{ peerId, token, ...reference, pinned:true }])).resolve({ status:'queued' });
     (await request(reads, 1, [selection])).resolve({ status:'ready', items:[{ ...reference, pinned:true }] });
     await until(pinned, 'Local durable shared pin was not shown');
+    const pinsButton = [...host.querySelectorAll('button')].find(button => button.textContent.trim() === 'Закреплённые сообщения');
+    pinsButton.click();
+    const listSelection = { peerId, token, cursor:null };
+    const pinList = await request(listing, 0, [listSelection]);
+    const opaque = 'd'.repeat(32);
+    pinList.resolve({ status:'ready', items:[], nextCursor:opaque });
+    const dialog = await until(() => host.querySelector('dialog[open][aria-label="Закреплённые сообщения"]'), 'Shared-pin list did not open');
+    const more = await until(() => [...dialog.querySelectorAll('button')].find(button => button.textContent.trim() === 'Показать ещё'),
+      'A sparse pin page omitted its exact next page');
+    check(!dialog.textContent.includes('В этом диалоге пока нет закреплённых сообщений.'), 'The sparse scan produced a false empty state');
+    more.click();
+    (await request(listing, 1, [{ ...listSelection, cursor:opaque }])).resolve({ status:'ready', nextCursor:null,
+      items:[{ ...reference, text:'Older shared pin outside loaded history' }] });
+    await until(() => dialog.textContent.includes('Older shared pin outside loaded history'), 'The shared list lost an older pinned text');
+    [...dialog.querySelectorAll('button')].find(button => button.textContent.trim() === 'Закрыть').click();
+    await until(() => !dialog.isConnected && document.activeElement === pinsButton, 'Closing shared pins did not return focus');
     rowMenu();
     (await until(() => menuItem('Открепить для обоих'), 'The shared unpin action was unavailable')).click();
     const pending = await request(changes, 1, [{ peerId, token, ...reference, pinned:false }]);

@@ -906,7 +906,26 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       const ownerRequest = await expectPin(history, peerId, 'outgoing', false);
       const sharedPinReceipts = await publish(sender, history, recipients, ownerRequest, true);
       const peerRequest = await expectPin(firstHistory, sender.local.profileId, 'incoming', true);
-      await expectPin(secondHistory, sender.local.profileId, 'incoming', true);
+      const siblingRequest = await expectPin(secondHistory, sender.local.profileId, 'incoming', true);
+      await first.storage.transaction(async tx => {
+        // Fill later local history without creating Relay packets. The actual
+        // earlier pinned text arrived through the authenticated fanout above.
+        for (let index = 0; index < 101; index++) {
+          await tx.saveIncoming(addressOf(sender, first), { messageId: newId(), text: 'Later timeline fixture row ' + index,
+            digest: newId(), receipt: Buffer.of(1) });
+        }
+      });
+      const selection = { peerId: peerRequest.peerId, token: peerRequest.token, cursor: null };
+      const sparse = await firstHistory.listSharedPins(selection, requireCurrent);
+      assert.equal(sparse.status, 'ready');
+      assert.deepEqual(sparse.items, []);
+      assert.match(sparse.nextCursor, /^[a-f0-9]{32}$/);
+      assert.deepEqual(await secondHistory.listSharedPins({ peerId: siblingRequest.peerId, token: siblingRequest.token,
+        cursor: sparse.nextCursor }, requireCurrent), { status: 'invalid-request' });
+      const older = { ...selection, cursor: sparse.nextCursor };
+      assert.deepEqual(await firstHistory.listSharedPins(older, () => false), { status: 'locked' });
+      assert.deepEqual(await firstHistory.listSharedPins(older, requireCurrent), { status: 'ready',
+        items: [{ messageId, direction: 'incoming', text }], nextCursor: null });
       const [sharedUnpinReceipt] = await publish(first, firstHistory, [sender], peerRequest, false);
       await expectPin(history, peerId, 'outgoing', false);
       await expectPin(firstHistory, sender.local.profileId, 'incoming', false);

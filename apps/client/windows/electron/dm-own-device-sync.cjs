@@ -7,6 +7,7 @@ const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-s
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
 const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
+const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
 const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
   require('./friends-history-attachment-transfer.cjs');
 
@@ -81,11 +82,12 @@ function readSent(row) {
   return row;
 }
 
-function readReceived(row, history) {
-  const field = history ? 'historyDigest' : 'nickname';
+function readReceived(row, history, sharedPin) {
+  const field = sharedPin ? 'sharedPinDigest' : history ? 'historyDigest' : 'nickname';
   if (!exact(row, ['version', 'revision', 'binding', field, 'seen', ...(history ? ['pageCount', 'historyExpiresAtMs'] : [])]) ||
-      row.version !== (history ? 2 : 1) || !positive(row.revision) ||
-      !isId(row.binding) || (history ? !isId(row.historyDigest) : normalizeNickname(row.nickname) !== row.nickname) ||
+      row.version !== (sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
+      !isId(row.binding) || (sharedPin ? row.revision !== 1 || !isId(row.sharedPinDigest) :
+        history ? !isId(row.historyDigest) : normalizeNickname(row.nickname) !== row.nickname) ||
       (history && (!positive(row.pageCount) || row.pageCount > maxHistoryPages || row.revision > row.pageCount ||
         !positive(row.historyExpiresAtMs))) ||
       !Array.isArray(row.seen) || row.seen.length < 1 || row.seen.length > maxSeen) throw invalid();
@@ -131,12 +133,13 @@ async function writeState(tx, namespace, key, value) {
 // transport belongs to the trusted owner and has already authenticated this
 // role, exact device, pinned route and scope revision. It must only start a
 // network request inside the provided synchronous handoff callback.
-function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history }) {
+function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin }) {
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
-      !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function') throw invalid();
+      !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function' || (history !== undefined && sharedPin !== undefined)) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
+  const pin = sharedPin !== undefined && createOwnSharedPinTransfer({ storage, context, role, deviceId, options: sharedPin });
   if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : [])]) ||
       !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
       typeof history.requireCurrent !== 'function')) throw invalid();
@@ -151,18 +154,18 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     role, peerId: history.peerId, transferId: history.transferId, ...(attachmentScope && { attachment: attachmentScope }) });
   const verifyHistory = history?.requireCurrent;
   const local = { profileId, deviceId };
-  const key = [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
+  const key = pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
     ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : [])].join('.');
-  const outbox = attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
-  const inbox = attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
-  const receivedRow = row => readReceived(row, historyScope);
+  const outbox = pin ? 'own-device-pin-outbox' : attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
+  const inbox = pin ? 'own-device-pin-inbox' : attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
+  const receivedRow = row => readReceived(row, historyScope, pin);
   const binding = contextDigest(context);
   let last = 0;
 
   function current(deadline = context.expiresAtMs) {
     const time = clock();
     if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
-        (historyScope && verifyHistory(historyScope) !== true)) throw new ScopeLost();
+        (historyScope && verifyHistory(historyScope) !== true) || (pin && !pin.current())) throw new ScopeLost();
     last = time;
     return time;
   }
@@ -186,8 +189,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   function writer(source, deadline, work) {
     return authority.withCurrent(() => source.transaction(async tx => {
-      current(deadline);
+      const observedAt = current(deadline);
       if (!await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey)) throw new ScopeLost();
+      if (pin && !await pin.permits(tx, observedAt)) throw new ScopeLost();
       return work(tx);
     }, () => current(deadline)));
   }
@@ -331,7 +335,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         const previous = await readState(tx, outbox, key, readSent);
         const snap = await prepare(tx);
         if (snap === null) return unavailable;
-        const bodyDigest = historyScope ? snap.snapshotDigest : digest(snap);
+        const bodyDigest = pin ? snap.eventId : historyScope ? snap.snapshotDigest : digest(snap);
         if (previous?.operationId === operationId) {
           return previous.revision === expectedRevision + 1 && previous.binding === binding && previous.expiresAtMs === expiresAtMs &&
             previous.bodyDigest === bodyDigest ? { status: 'already-staged', revision: previous.revision } : unavailable;
@@ -343,7 +347,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         if (historyScope && expectedRevision === snap.pages.length) return { status: 'complete', revision: expectedRevision };
         const envelopeId = randomBytes(32).toString('hex');
         const revision = expectedRevision + 1;
-        const plaintext = Buffer.from(JSON.stringify(historyScope ? historyPacket(envelopeId, expiresAtMs, revision, snap.pages.length,
+        const plaintext = Buffer.from(JSON.stringify(pin ? pin.body(binding, envelopeId, expiresAtMs, snap)
+          : historyScope ? historyPacket(envelopeId, expiresAtMs, revision, snap.pages.length,
           bodyDigest, snap.pages[revision - 1])
           : packetBody(binding, envelopeId, expiresAtMs, revision, snap)));
         try {
@@ -374,6 +379,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function stageHistory({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
     return stage(operationId, expectedRevision, expiresAtMs, tx => captureHistory(tx, expiresAtMs));
+  }
+
+  async function stageSharedPin({ operationId, expiresAtMs } = {}) {
+    return stage(operationId, 0, expiresAtMs, tx => pin.capture(tx));
   }
 
   function transportCurrent(transport, method) {
@@ -423,6 +432,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       }
       const accepted = await transfer(transport, 'submit', { ...reference, ciphertext }, signal, row.expiresAtMs, async tx => {
         if (!await exactQueued(tx)) return false;
+        if (pin) return (await pin.capture(tx))?.eventId === row.bodyDigest;
         if (!historyScope) return true;
         const snapshot = await captureHistory(tx, row.expiresAtMs);
         return snapshot !== null && snapshot.snapshotDigest === row.bodyDigest && snapshot.pages.length >= row.revision;
@@ -473,19 +483,25 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           if (recent.length === maxSeen) return null;
           const plaintext = await tx.decryptMessage(reference.address, packet.ciphertext);
           try {
-            const body = historyScope ? readHistoryBody(plaintext, envelopeId, expiresAtMs) : readBody(plaintext, binding, { envelopeId, expiresAtMs });
-            const valueField = historyScope ? 'historyDigest' : 'nickname';
-            const bodyValue = historyScope ? body.snapshotDigest : body.nickname;
+            if (pin && (!Buffer.isBuffer(plaintext) || !plaintext.length || plaintext.length > maxPacketBytes)) throw invalid();
+            const body = pin ? pin.decode(plaintext, binding, envelopeId, expiresAtMs)
+              : historyScope ? readHistoryBody(plaintext, envelopeId, expiresAtMs) : readBody(plaintext, binding, { envelopeId, expiresAtMs });
+            const valueField = pin ? 'sharedPinDigest' : historyScope ? 'historyDigest' : 'nickname';
+            const bodyValue = pin ? body.event.eventId : historyScope ? body.snapshotDigest : body.nickname;
             if (previous?.revision === body.revision && (previous[valueField] !== bodyValue || previous.binding !== binding)) throw invalid();
             const item = { binding, envelopeId, expiresAtMs, digest: packetDigest };
             const changed = !previous || body.revision > previous.revision;
             const historyStatus = historyScope ? await saveHistoryPage(tx, previous, body) : undefined;
-            const head = changed ? { version: historyScope ? 2 : 1, revision: body.revision, binding, [valueField]: bodyValue,
+            const pinStatus = pin ? await pin.apply(tx, body.event) : undefined;
+            // A missing predecessor must roll back this decrypt and leave the
+            // Relay copy available under the same approved operation.
+            if (pinStatus === 'waiting-for-predecessor') throw invalid();
+            const head = changed ? { version: pin ? 3 : historyScope ? 2 : 1, revision: body.revision, binding, [valueField]: bodyValue,
               ...(historyScope && { pageCount: body.pageCount, historyExpiresAtMs: body.expiresAtMs }) }
-              : { version: 1, revision: previous.revision, binding: previous.binding, [valueField]: previous[valueField] };
+              : { version: pin ? 3 : 1, revision: previous.revision, binding: previous.binding, [valueField]: previous[valueField] };
             await writeState(tx, inbox, key, { ...head, seen: [...recent, item] });
             signal?.throwIfAborted();
-            return { saved: item, status: historyStatus ?? (changed ? 'applied' : body.revision < previous.revision ? 'stale' : 'duplicate') };
+            return { saved: item, status: pinStatus ?? historyStatus ?? (changed ? 'applied' : body.revision < previous.revision ? 'stale' : 'duplicate') };
           } finally {
             if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
           }
@@ -536,6 +552,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     }
   }
 
+  if (pin) return Object.freeze({ stageSharedPin, sendPending, receive });
   return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
     sendPending, receive, readHistoryProgress })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });

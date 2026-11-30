@@ -82,6 +82,26 @@ async function readSharedPinWinner(tx, scope, reference) {
   return projectSharedPinHistory(await readJournal(tx, room, reference)).winner;
 }
 
+async function readSharedPinChange(tx, scope, reference, eventId) {
+  if (!id(eventId)) throw invalid();
+  const room = readRoom(scope);
+  return (await readJournal(tx, room, reference)).find(event => event.eventId === eventId) ?? null;
+}
+
+async function applyOwnDeviceSharedPin(tx, scope, reference, raw, sourceDeviceId) {
+  const room = readRoom(scope);
+  const event = normalizeEvent(raw, findParticipants(room));
+  if (!id(sourceDeviceId) || sourceDeviceId === room.deviceId || event.actorProfileId !== room.profileId ||
+      event.actorDeviceId !== sourceDeviceId || !sameReference(event, reference)) throw invalid();
+  const history = await readJournal(tx, room, reference);
+  if (history.some(previous => previous.eventId === event.eventId)) return 'duplicate';
+  const { pending } = projectSharedPinHistory([...history, event]);
+  if (pending.length) return 'waiting-for-predecessor';
+  if (history.length >= maxJournal) throw unavailable();
+  await save(tx, journalNamespace, journalKey(room, reference), [...history, event]);
+  return 'applied';
+}
+
 async function stageOwnSharedPin(tx, scope, reference, pinned) {
   const room = readRoom(scope);
   const key = journalKey(room, readSharedPinReference(reference, findParticipants(room)));
@@ -127,4 +147,4 @@ async function settleSharedPin(tx, scope, reference, { incoming, authorization, 
   return { changed: (previous?.pinned ?? false) !== (winner?.pinned ?? false) };
 }
 
-module.exports = { readSharedPinWinner, settleSharedPin, stageOwnSharedPin };
+module.exports = { applyOwnDeviceSharedPin, readSharedPinChange, readSharedPinWinner, settleSharedPin, stageOwnSharedPin };

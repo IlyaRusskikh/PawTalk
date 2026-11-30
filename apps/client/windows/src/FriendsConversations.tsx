@@ -16,7 +16,7 @@ import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './Fr
 import { FriendsPeerProfileDialog, type FriendsPeerProfileAccess } from './FriendsPeerProfileDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { FriendsTypingIndicator, useFriendsTyping, type FriendsTypingAccess } from './FriendsTyping';
-import { useFriendsSharedPins } from './FriendsSharedPins';
+import { FriendsSharedPinList, useFriendsSharedPins } from './FriendsSharedPins';
 import { t } from './i18n';
 import { MessageText } from './MessageText';
 import { Modal } from './Modal';
@@ -61,6 +61,7 @@ export type FriendsHistoryAccess = {
   mutateText?: NonNullable<Window['desktop']>['mutateFriendsText'];
   setSharedPin?: NonNullable<Window['desktop']>['setFriendsSharedPin'];
   readSharedPins?: NonNullable<Window['desktop']>['readFriendsSharedPins'];
+  listSharedPins?: NonNullable<Window['desktop']>['listFriendsSharedPins'];
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
@@ -232,7 +233,7 @@ type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElem
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText, mutateText,
-  setBookmark, listBookmarks, setSharedPin, readSharedPins,
+  setBookmark, listBookmarks, setSharedPin, readSharedPins, listSharedPins,
   notifications, typing, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
@@ -249,6 +250,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const pinScope = view?.kind === 'conversation' && view.status === 'ready' && view.canSharePins ? view : undefined;
   const sharedPins = useFriendsSharedPins(readSharedPins, pinScope?.peerId, pinScope?.deliveryToken, pinScope?.items, onClear, onActivity);
   const [pinError, setPinError] = useState<string>();
+  const [pinList, setPinList] = useState<{ peerId: string; token: string; trigger: HTMLButtonElement }>();
+  const pinListOpen = pinList?.peerId === pinScope?.peerId && pinList?.token === pinScope?.deliveryToken ? pinList : undefined;
+  const restorePinListFocus = useRef<HTMLButtonElement | null>(null);
   const [checkingResume, setCheckingResume] = useState(Boolean(open && (resume || acceptedPeer)));
   const openingAcceptedPeer = useRef(acceptedPeer);
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -457,6 +461,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setSearchDialog(null);
       setRemoval(null);
       setTextMutation(undefined);
+      setPinList(undefined);
+      restorePinListFocus.current = null;
       textMutationAnchor.current = null;
       setImmediateRemovalError(false);
       setReplyDraft(null);
@@ -581,6 +587,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreBookmarksFocus.current = false;
     bookmarksTrigger.current = null;
   }, [bookmarksOpen]);
+
+  useEffect(() => {
+    if (pinListOpen) return;
+    const trigger = restorePinListFocus.current;
+    restorePinListFocus.current = null;
+    if (trigger?.isConnected && !document.hidden && document.hasFocus()) trigger.focus();
+  }, [pinListOpen]);
 
   useEffect(() => {
     if (notificationsOpen) return;
@@ -883,7 +896,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [close, onActivity, readUpdates, updatePeer, updateToken]);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || notificationsOpen || deliveryId || relationshipAction ||
+    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || pinListOpen || notificationsOpen || deliveryId || relationshipAction ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const currentView = view;
@@ -925,7 +938,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       if (frame !== undefined) cancelAnimationFrame(frame);
       scroller?.removeEventListener('scroll', scheduleRead);
     };
-  }, [bookmarksOpen, close, deliveryId, editingAlias, markRead, notificationsOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
+  }, [bookmarksOpen, close, deliveryId, editingAlias, markRead, notificationsOpen, pinListOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -1996,6 +2009,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             <Button type="button" className="friends-bookmarks-open" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openBookmarks(event.currentTarget)}>{t('Закладки сообщений')}</Button>}
+          {listSharedPins && pinScope?.deliveryToken &&
+            <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+              onClick={event => {
+                if (!pinScope.deliveryToken || pending.current || writeInFlight.current || searchInFlight.current ||
+                    document.hidden || !document.hasFocus()) return;
+                setPinList({ peerId: pinScope.peerId, token: pinScope.deliveryToken, trigger: event.currentTarget });
+              }}>{t('Закреплённые сообщения')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && view.draftToken && readRelayDiagnostics &&
             !(view.deliveryRouteMissing === true && saveDraft) &&
             <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
@@ -2315,6 +2335,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
         remove={setBookmark && (messageId => changeBookmark(messageId, false, true))}
         onOpen={openBookmarkedMessage} onClear={onClear} onClose={closeBookmarks}/>}
+      {listSharedPins && pinListOpen && <FriendsSharedPinList key={pinListOpen.token} onClear={onClear}
+        list={cursor => listSharedPins({ peerId: pinListOpen.peerId, token: pinListOpen.token, cursor })}
+        onClose={() => {
+          restorePinListFocus.current = pinListOpen.trigger;
+          setPinList(undefined);
+        }}/>}
       {relationshipAction && relationship && view?.kind === 'conversation' && <FriendsRelationshipDialog
         key={view.peerId + ':' + relationshipAction} peerId={view.peerId} action={relationshipAction} onClear={onClear}
         get={peerId => runHistoryOperation(() => relationship.get(peerId))}

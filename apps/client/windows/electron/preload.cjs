@@ -104,6 +104,7 @@ contextBridge.exposeInMainWorld('desktop', {
   mutateFriendsText: input => ipcRenderer.invoke('friends-conversation-mutate-text', input),
   setFriendsSharedPin: input => ipcRenderer.invoke('friends-conversation-set-pin', input),
   readFriendsSharedPins: input => ipcRenderer.invoke('friends-conversation-read-pins', input),
+  listFriendsSharedPins: input => ipcRenderer.invoke('friends-conversation-list-pins', input),
   listFriendsConversations: (cursor = null) => ipcRenderer.invoke('friends-conversations-list', { cursor }),
   listFriendsContacts: (cursor = null, hiddenOnly, query) => ipcRenderer.invoke('friends-contacts-list',
     { cursor, ...(hiddenOnly === undefined ? {} : { hiddenOnly }), ...(query === undefined ? {} : { query }) }),
