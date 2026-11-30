@@ -77,7 +77,6 @@ func fixtureWindowsRelayInstalledStart(t *testing.T, complete, marker bool, serv
 		}
 		return qualifyWindowsRelayInstalledPlan(root, reply, fixtureACL, fixtureACL)
 	}
-	publisher.directories.close()
 	return &windowsRelayResidentOwner{root: root, life: t.Context()}, windowsRelayInstalledStartAccess{
 		inspect: inspect, registration: lockFixtureWindowsRelayRegistration,
 		journal: func(root string) (*windowsRelayEnrollmentJournal, error) {

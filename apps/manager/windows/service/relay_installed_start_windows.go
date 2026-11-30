@@ -69,13 +69,7 @@ func (owner *windowsRelayResidentOwner) startInstalledWith(ctx context.Context, 
 	}
 	var enrollment windows.Handle
 	var pins *windowsRelayInstalledStartPins
-	var liveKit *windowsRelayVerifiedImage
 	releaseStartup := sync.OnceValue(func() error {
-		if liveKit != nil {
-			// These read-only directories would block durable Host Anchor
-			// writes. The file itself stays pinned until the child stops.
-			liveKit.directories.close()
-		}
 		if pins != nil {
 			pins.close()
 		}
@@ -132,7 +126,7 @@ func (owner *windowsRelayResidentOwner) startInstalledWith(ctx context.Context, 
 	}
 	// The application maps LiveKit after its own startup. Keep that image
 	// pinned after the registration and installation leases are released.
-	liveKit = pins.liveKit
+	liveKit := pins.liveKit
 	pins.liveKit = nil
 	verified.releaseCapabilities = sync.OnceFunc(func() {
 		_ = liveKit.Close()
