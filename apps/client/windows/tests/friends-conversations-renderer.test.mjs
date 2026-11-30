@@ -512,8 +512,22 @@ async function run() {
   fileInput.dispatchEvent(new Event('change', { bubbles:true }));
   (await request(detailReads, 3, [profileId])).resolve({ status:'ready', details:defaultDetails });
   const avatarDialog = await until(() => document.querySelector('dialog.avatar-editor'), 'Selected file did not open the protected crop editor');
-  const cropSave = await until(() => [...avatarDialog.querySelectorAll('button')].find(item =>
-    item.textContent === 'Сохранить' && !item.disabled), 'Avatar decode did not complete');
+  // ImageBitmap decodes on an actual Chrome worker. Virtual timers can
+  // advance before it runs when the full test suite is using the host.
+  const cropSave = await new Promise((resolve, reject) => {
+    const changed = () => {
+      const save = [...avatarDialog.querySelectorAll('button')].find(item =>
+        item.textContent === 'Сохранить' && !item.disabled);
+      const failure = avatarDialog.querySelector('[role=alert]');
+      if (!save && !failure) return;
+      observer.disconnect();
+      if (failure) reject(new Error(failure.textContent || 'Avatar decode failed'));
+      else resolve(save);
+    };
+    const observer = new MutationObserver(changed);
+    observer.observe(avatarDialog, { attributes:true, childList:true, subtree:true });
+    changed();
+  });
   cropSave.click();
   await until(() => detailsPanel().querySelector('.avatar img')?.src.startsWith('data:image/webp;base64,'), 'Edited avatar was not previewed locally');
   const avatar = detailsPanel().querySelector('.avatar img').src;

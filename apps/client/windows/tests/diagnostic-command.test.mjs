@@ -38,11 +38,35 @@ func main(){k,_:=rsa.GenerateKey(rand.Reader,2048);c:=&x509.Certificate{SerialNu
   const actualPin = new X509Certificate(cert.cert).fingerprint256.replaceAll(':', '').toLowerCase();
   const requests = [];
   web = https.createServer(cert, (req, res) => { requests.push(req.url); res.end('ok'); });
-  await new Promise(r => web.listen(0, '127.0.0.1', r));
-  const port = web.address().port;
-  if (port > 65532) { t.skip('Port too high'); return; }
   tcp = net.createServer(socket => socket.end());
-  await new Promise((resolve, reject) => { tcp.once('error', reject); tcp.listen(port + 1, '127.0.0.1', resolve); });
+  const listen = (server, port) => new Promise((resolve, reject) => {
+    const failed = error => {
+      server.removeListener('listening', ready);
+      reject(error);
+    };
+    const ready = () => {
+      server.removeListener('error', failed);
+      resolve();
+    };
+    server.once('error', failed);
+    server.once('listening', ready);
+    server.listen(port, '127.0.0.1');
+  });
+  let port;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    await listen(web, 0);
+    port = web.address().port;
+    if (port <= 65532) {
+      try {
+        await listen(tcp, port + 1);
+        break;
+      } catch (error) {
+        if (error?.code !== 'EADDRINUSE') throw error;
+      }
+    }
+    await new Promise(resolve => web.close(resolve));
+  }
+  assert.ok(tcp.listening, 'Could not reserve adjacent loopback ports for the diagnostic fixture');
   const run = async fingerprint => {
    const command = diagnosticCommand(`pawtalk://127.0.0.1:${port}/${fingerprint}`);
    return await new Promise((resolve, reject) => {
