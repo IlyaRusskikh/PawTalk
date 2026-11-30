@@ -23,6 +23,7 @@ const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs'
 const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive-history.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
+const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
@@ -558,6 +559,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   const sendIntents = new Map();
   const alternateDeviceTokens = new Map();
   let relayDiagnosticsSlot;
+  let relaySelectionProbe;
   let revision = 0;
   let current;
   let active;
@@ -3193,6 +3195,38 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  async function probeRelaySelection({ peerId, route }, documentCurrent) {
+    const epoch = revision;
+    if (typeof readRelayDiagnostics !== 'function' || relaySelectionProbe === epoch) return { status: 'unavailable' };
+    const live = () => allowed(epoch) && documentCurrent();
+    if (!live()) return { status: 'locked' };
+    relaySelectionProbe = epoch;
+    try {
+      const lease = await acquireAttachmentStore(epoch);
+      return await runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
+        const usable = () => requireCurrent() && live();
+        if (!usable()) return { status: 'locked' };
+        const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+        const pair = await store.transaction(tx => readCurrentFriend(tx, pairs, profileId, peerId));
+        if (!usable()) return { status: 'locked' };
+        if (!pair) return { status: 'unavailable' };
+        const result = await readRelayDiagnostics({ storage: store, profileId, peerId,
+          friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision, expectedRoute: route, signal, requireCurrent: usable });
+        if (!usable()) return { status: 'locked' };
+        if (!result || !['reachable', 'unavailable', 'unverified'].includes(result.availability)) return { status: 'unavailable' };
+        const issue = ['consent-missing', 'route-inactive', 'relay-denied', 'relay-unavailable'].includes(result.issue)
+          ? result.issue : undefined;
+        const roundTripMs = Number.isSafeInteger(result.roundTripMs) && result.roundTripMs >= 0
+          ? result.roundTripMs : null;
+        return { status: 'ready', availability: result.availability, roundTripMs, ...(issue && { issue }) };
+      }));
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    } finally {
+      if (relaySelectionProbe === epoch) relaySelectionProbe = undefined;
+    }
+  }
+
   async function alternateInvitationAction(request, documentCurrent, accept = false) {
     const slot = sendSlot;
     const lease = current;
@@ -3387,6 +3421,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     sendAlternateText: (input, confirm) => typeof confirm === 'function' && confirm()
       ? read(input, 'send', confirm) : Promise.resolve({ status: 'locked' }),
     relayDiagnostics,
+    probeRelaySelection,
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -3467,6 +3502,23 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return scope.confirm() ? result : { status: 'locked' };
     });
   }
+  ipcMain.handle('friends-relay-selection-probe', async (event, ...args) => {
+    authorized(event);
+    const [input] = args;
+    if (args.length !== 1 || !input || typeof input !== 'object' || Reflect.ownKeys(input).length !== 2 ||
+        !Object.hasOwn(input, 'peerId') || !Object.hasOwn(input, 'route') || typeof input.peerId !== 'string' ||
+        !profilePattern.test(input.peerId) || !captureAttachmentDocument ||
+        typeof history.probeRelaySelection !== 'function') return { status: 'unavailable' };
+    const route = readPrivateContactCardRoutes([input.route])?.[0];
+    if (!route || !profilePattern.test(route.generationId)) return { status: 'unavailable' };
+    let scope;
+    try { scope = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+    const mayReply = history.guardReply();
+    if (!scope.confirm() || !mayReply()) return { status: 'locked' };
+    const result = await history.probeRelaySelection({ peerId: input.peerId, route }, scope.confirm);
+    authorized(event);
+    return scope.confirm() && mayReply() ? result : { status: 'locked' };
+  });
   ipcMain.handle('friends-message-text-copy', (event, ...args) => {
     authorized(event);
     const [text] = args;

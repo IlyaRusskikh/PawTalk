@@ -2201,12 +2201,13 @@ async function run() {
     draftSaves.length === diagnosticDraftSaves, 'Late diagnostics response leaked after the protected conversation locked');
   delete window.desktop.readFriendsRelayDiagnostics;
 
-  const relayLists = [], relayPreviews = [], relayChanges = [];
+  const relayLists = [], relayPreviews = [], relayChanges = [], relayProbes = [];
   const route = { origin:'https://selected.example', relayId:'a'.repeat(64), generationId:'b'.repeat(64), tlsFingerprint:'c'.repeat(64) };
   const node = { peerProfileId:peerId, alias:'Confirmed contact', route };
-  const relayMethods = Object.fromEntries(['listFriendsRelaySelections','inspectFriendsContactCard','previewFriendsRelayChoices',
+  const relayMethods = Object.fromEntries(['listFriendsRelaySelections','probeFriendsRelaySelection','inspectFriendsContactCard','previewFriendsRelayChoices',
     'previewFriendsRelayRevocation','applyFriendsRelayChoice'].map(key => [key, window.desktop[key]]));
   window.desktop.listFriendsRelaySelections = (...args) => deferred(relayLists, args);
+  window.desktop.probeFriendsRelaySelection = (...args) => deferred(relayProbes, args);
   window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
   window.desktop.previewFriendsRelayChoices = () => Promise.resolve({ status:'none' });
   window.desktop.previewFriendsRelayRevocation = (...args) => deferred(relayPreviews, args);
@@ -2220,10 +2221,24 @@ async function run() {
   await click('Открыть узлы');
   (await request(relayLists, 0, [null])).resolve({ status:'ready', items:[], nextCursor:'bounded-choices-page' });
   await click('Показать ещё');
-  (await request(relayLists, 1, ['bounded-choices-page'])).resolve({ status:'ready', items:[node], nextCursor:null });
+  const otherNode = { peerProfileId:secondPeer, alias:'Another confirmed contact', route };
+  (await request(relayLists, 1, ['bounded-choices-page'])).resolve({ status:'ready', items:[node, otherNode], nextCursor:null });
   await until(() => profile()?.querySelector('.friends-relay-nodes tbody')?.textContent.includes(node.route.origin), 'Selected node did not appear after an empty page');
   check(shown(node.alias) && !profile().querySelector('.friends-relay-nodes a') && !draftEditor(),
     'Node list opened remote content or kept the conversation mounted');
+  const nodeRow = alias => [...profile().querySelectorAll('.friends-relay-nodes tbody tr')]
+    .find(row => [...row.cells].some(cell => cell.textContent === alias));
+  const checkConnection = alias => [...nodeRow(alias).querySelectorAll('button')].find(control => control.textContent.trim() === 'Проверить связь');
+  check(relayProbes.length === 0 && nodeRow(node.alias).textContent.includes('Не проверен'), 'Listing Relay selections probed the network');
+  const nodeCheck = checkConnection(node.alias);
+  nodeCheck.focus();
+  nodeCheck.click();
+  const probeResult = await request(relayProbes, 0, [peerId, route]);
+  checkConnection(otherNode.alias).click();
+  check(relayProbes.length === 1 && document.activeElement === nodeCheck, 'Node probe overlapped or lost its initiating focus');
+  probeResult.resolve({ status:'ready', availability:'reachable', roundTripMs:18 });
+  await until(() => nodeRow(node.alias)?.textContent.includes('Доступен · 18 мс'), 'Node did not show measured reachability');
+  check(nodeRow(otherNode.alias).textContent.includes('Не проверен'), 'Reachability leaked to a different contact on the same Relay');
   await click('Добавить узел из карточки');
   await until(() => document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]'), 'Node add bypassed the signed-card form');
   const cardDialog = document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]');
@@ -2247,11 +2262,13 @@ async function run() {
   (await request(resumes, relayResume, [])).resolve(relayConversation);
   await until(() => exactDraft(preservedRelayDraft), 'Returning from Relays did not restore the saved draft');
   await click('Открыть узлы');
-  const lateRelayList = await request(relayLists, 5, [null]);
+  (await request(relayLists, 5, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  await click('Проверить связь');
+  const lateRelayProbe = await request(relayProbes, 1, [peerId, route]);
   for (const listener of listeners) listener();
-  lateRelayList.resolve({ status:'ready', items:[node], nextCursor:null });
+  lateRelayProbe.resolve({ status:'ready', availability:'reachable', roundTripMs:971 });
   await delay(30);
-  check(!shown(node.route.origin) && !shown(node.alias), 'Node list exposed a result after privacy clear');
+  check(!shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс'), 'Node list exposed a late result after privacy clear');
   for (const [key, previous] of Object.entries(relayMethods)) {
     if (previous === undefined) delete window.desktop[key];
     else window.desktop[key] = previous;
@@ -3356,6 +3373,7 @@ async function runNavigationBadges() {
       nextCursor:null };
     (await request(settingsNodesReads, 0, [null])).resolve(relayRows);
     await until(() => nodesDialog()?.textContent.includes('Settings Relay contact'), 'Settings did not show authorized Relay data');
+    check(nodesDialog().textContent.includes('Проверка недоступна'), 'Nodes claimed availability without an installed probe bridge');
     outerSettings.querySelector('#settings-tab-general').focus();
     check(nodesDialog().contains(document.activeElement), 'The outer Settings dialog could take focus while Relay was open');
     [...nodesDialog().querySelectorAll('button')].find(button => button.textContent.trim() === 'Назад').click();

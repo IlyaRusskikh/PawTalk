@@ -150,6 +150,9 @@ type FriendsRelayDiagnostics = {
   issue?: 'consent-missing' | 'route-inactive' | 'relay-denied' | 'relay-unavailable';
 };
 type FriendsRelayDiagnosticsResult = FriendsRelayDiagnostics | { status: 'unavailable' | 'locked' };
+type FriendsRelaySelectionProbeResult = (Pick<FriendsRelayDiagnostics, 'status' | 'roundTripMs' | 'issue'> & {
+  availability: Exclude<FriendsRelayDiagnostics['availability'], 'not-configured'>;
+}) | { status: 'unavailable' | 'locked' };
 type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
@@ -212,6 +215,7 @@ interface Window {
     queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
+    probeFriendsRelaySelection?(peerId: string, route: FriendsRelaySelectionRow['route']): Promise<FriendsRelaySelectionProbeResult>;
     previewFriendsRelayRevocation?(peerId: string): Promise<FriendsRelayChoicePreview>;
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;
     friendsRelayEnrollmentPreview?(peerProfileId: string): Promise<FriendsRelayEnrollmentPreview>;

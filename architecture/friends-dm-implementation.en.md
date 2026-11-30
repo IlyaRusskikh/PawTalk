@@ -450,6 +450,8 @@ Delivery diagnostics in the Windows conversation show the selected Relay and sep
 
 Paw's Nodes page shows the saved Relay choices for confirmed contacts on the current device. The same page opens from Windows Settings under System, then General. It uses the existing signed card verification and exact choice confirmation. Closing the page restores the previous Settings focus and leaves the active conversation and its draft in place. Locking Windows closes the protected list and discards late results.
 
+Each saved choice can be checked manually from the Nodes page. The Client uses the current authorized route for that contact and reports availability and response time when the Relay responds. Results apply to the exact saved choice and are cleared on refresh or Windows lock. Opening the list does not start network checks.
+
 ### Private Relay checkpoint exchange
 
 Server and Manager can exchange an aggregate checkpoint receipt over a supplied, deadline-bound local channel. Both verify a fresh challenge bound to the installed Server, runtime, authority head and operation. Manager authenticates the exact response, checks the staged bytes against the receipt and records the final checkpoint while the independent supervisor pause is still held. The exchange closes its own capture once the reply is sent. The supervisor retains responsibility for the pause and for invalidating the final checkpoint before writes resume.

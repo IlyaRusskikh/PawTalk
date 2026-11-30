@@ -4600,3 +4600,31 @@ test('Relay diagnostics use the current draft capability without starting an ord
   assert.deepEqual(await reading, { status: 'locked' });
   assert.deepEqual(await service.relayDiagnostics(request, () => true), { status: 'unavailable' });
 });
+
+test('Relay selection probe needs a current friendship, strips diagnostics details, and rejects a late response', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  const stranger = setup.peer();
+  await setup.setFriend(friend, 40);
+  const route = { origin: 'https://relay.pawtalk.net', relayId: 'b'.repeat(64),
+    generationId: 'c'.repeat(64), tlsFingerprint: 'd'.repeat(64) };
+  let current = true;
+  let revoke = false;
+  const inspect = t.mock.fn(async scope => {
+    assert.equal(scope.peerId, friend.id);
+    assert.equal(scope.friendSinceMs, 40);
+    assert.deepEqual(scope.expectedRoute, route);
+    assert.equal(scope.requireCurrent(), true);
+    if (revoke) current = false;
+    return { status: 'ready', currentRoute: route.origin, pendingTexts: 2, preparedPackets: 1,
+      availability: 'reachable', roundTripMs: 18 };
+  });
+  const service = setup.start(undefined, undefined, undefined, inspect);
+  const probe = peerId => service.probeRelaySelection({ peerId, route }, () => current);
+  assert.deepEqual(await probe(stranger.id), { status: 'unavailable' });
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.deepEqual(await probe(friend.id), { status: 'ready', availability: 'reachable', roundTripMs: 18 });
+  revoke = true;
+  assert.deepEqual(await probe(friend.id), { status: 'locked' });
+  assert.equal(inspect.mock.callCount(), 2);
+});

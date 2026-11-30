@@ -175,6 +175,7 @@
 .friends-relay-nodes table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .friends-relay-nodes th, .friends-relay-nodes td { padding: 8px; text-align: start; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .friends-relay-nodes td button { max-width: 100%; white-space: normal; }
+.friends-relay-node-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .friends-draft-field { display: grid; gap: 6px; }
 .friends-draft-input { position: relative; isolation: isolate; }
 .friends-draft-editor textarea {

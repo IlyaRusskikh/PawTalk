@@ -26,9 +26,9 @@ async function isFriendsRelaySelectionMissing(tx, { devices, profileId, peerId, 
 }
 
 function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, elapsedTime = () => performance.now() }) {
-  return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, signal, requireCurrent }) => {
+  return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, expectedRoute, signal, requireCurrent }) => {
     const live = () => !signal.aborted && requireCurrent() === true;
-    if (!live()) return null;
+    if (!live() || (expectedRoute && typeof consent?.authorize !== 'function')) return null;
     const device = await devices.get(profileId);
     if (device?.profileId !== profileId || !isId(device.deviceId) || !live()) return null;
     const localDeviceId = device.deviceId;
@@ -43,13 +43,17 @@ function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, ela
     const snapshot = await storage.transaction(async tx => {
       if (!await readPair(tx)) return null;
       const selected = await readSelection(tx);
+      if (expectedRoute && !sameRoute(expectedRoute, selected.route)) return null;
       const nowMs = clock();
-      const waiting = await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId });
-      const pendingTexts = waiting.filter(item => item.peerProfileId === peerId && item.friendSinceMs === friendSinceMs &&
-        item.pairRevision === pairRevision && item.expiresAtMs > nowMs).length;
-      const preparedPackets = await countPendingOutgoingDMTextFromTransaction(tx, {
-        storage, senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId, nowMs,
-      });
+      let pendingTexts = 0, preparedPackets = 0;
+      if (!expectedRoute) {
+        const waiting = await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId });
+        pendingTexts = waiting.filter(item => item.peerProfileId === peerId && item.friendSinceMs === friendSinceMs &&
+          item.pairRevision === pairRevision && item.expiresAtMs > nowMs).length;
+        preparedPackets = await countPendingOutgoingDMTextFromTransaction(tx, {
+          storage, senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId, nowMs,
+        });
+      }
       const records = selected.route ? await listFriendsDirectRoutesFromTransaction(tx, { localProfileId: profileId, nowMs }) : [];
       const candidates = records.filter(item => item.active && item.localDeviceId === localDeviceId && item.peerProfileId === peerId &&
         sameRoute(item.route, selected.route) && item.direct.context.selectionRevision === selected.revision &&

@@ -126,7 +126,11 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options, consent, elapsedTime: () => elapsed });
   const online = { status: 'ready', currentRoute: route.origin, backupRoute: null, availability: 'reachable',
     roundTripMs: 37, pendingTexts: 0, preparedPackets: 0 };
-  assert.deepEqual(await inspect(setup.input), online);
+  const blockedElapsed = elapsed;
+  assert.equal(await inspect({ ...setup.input, expectedRoute: { ...route, tlsFingerprint: id('0') } }), null);
+  assert.equal(elapsed, blockedElapsed, 'a different pin on the same origin must not call transport authorization');
+  const exactInput = { ...setup.input, expectedRoute: { ...route } };
+  assert.deepEqual(await inspect(exactInput), online);
   currentReply = { active: false };
   assert.deepEqual(await inspect(setup.input), { ...online, issue: 'route-inactive' });
   denied = true;
@@ -136,5 +140,5 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   localAuthorityGone = false;
   denied = false;
   invalidateSelection = true;
-  assert.equal(await inspect(setup.input), null);
+  assert.equal(await inspect(exactInput), null);
 });
