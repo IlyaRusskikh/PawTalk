@@ -15,10 +15,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"selected", "refused", "foreign-root", "foreign-token", "service-stopped"} {
+	for _, mode := range []string{"selected", "refused", "foreign-root", "foreign-token", "service-stopped",
+		"capture-published", "capture-retired", "capture-refused", "capture-foreign-token"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			operation := strings.Repeat("af", 16)
+			capture := strings.HasPrefix(mode, "capture-")
 			name := windowsRelayRecoveryPipeName(root)
 			descriptor, err := windows.SecurityDescriptorFromString("O:" + user.User.Sid.String() + "D:P(A;;0x00120183;;;" + user.User.Sid.String() + ")")
 			if err != nil {
@@ -43,8 +45,8 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 				defer close(done)
 				defer windows.CloseHandle(pipe)
 				serveWindowsRelayLocalPipe(serverContext, transport, func() {
-					exchangeWindowsRelayRecoveryOperator(serverContext, transport, root, func() bool {
-						return mode != "foreign-token" && windowsRelayPipeClientIs(pipe, user.User.Sid)
+					exchangeWindowsRelayRecoveryActions(serverContext, transport, root, func() bool {
+						return !strings.HasSuffix(mode, "foreign-token") && windowsRelayPipeClientIs(pipe, user.User.Sid)
 					}, func(ctx context.Context, checkpoint string) error {
 						entered <- checkpoint
 						if mode == "service-stopped" {
@@ -55,6 +57,16 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 							return errors.New("fixture rejected the archive")
 						}
 						return nil
+					}, func(ctx context.Context) (string, error) {
+						entered <- operation
+						switch mode {
+						case "capture-published":
+							return operation, nil
+						case "capture-retired":
+							return operation, errors.New("fixture failed publication")
+						default:
+							return "", errors.New("fixture refused retirement")
+						}
 					})
 				})
 			}()
@@ -65,14 +77,23 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
-			result := make(chan error, 1)
+			type response struct {
+				operation string
+				err       error
+			}
+			result := make(chan response, 1)
 			go func() {
-				result <- callWindowsRelayRecoveryOperator(ctx, name, process, clientRoot, operation, func(pipe windows.Handle) bool {
+				request := operation
+				if capture {
+					request = ""
+				}
+				confirmed, err := callWindowsRelayRecoveryAction(ctx, name, process, clientRoot, request, func(pipe windows.Handle) bool {
 					var pid uint32
 					return windows.GetNamedPipeServerProcessId(pipe, &pid) == nil && pid == windows.GetCurrentProcessId()
 				})
+				result <- response{confirmed, err}
 			}()
-			expectSelection := mode != "foreign-root" && mode != "foreign-token"
+			expectSelection := mode != "foreign-root" && !strings.HasSuffix(mode, "foreign-token")
 			if expectSelection {
 				select {
 				case checkpoint := <-entered:
@@ -86,8 +107,15 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			if mode == "service-stopped" {
 				stopServer()
 			}
-			if err := <-result; (err == nil) != (mode == "selected") {
-				t.Fatalf("%s: %v", mode, err)
+			reply := <-result
+			if (reply.err == nil) != (mode == "selected" || mode == "capture-published") {
+				t.Fatalf("%s: %v", mode, reply.err)
+			}
+			if capture && (reply.operation == operation) != (mode == "capture-published" || mode == "capture-retired") {
+				t.Fatalf("capture operation mismatch: %q, %v", reply.operation, reply.err)
+			}
+			if mode == "capture-retired" && !errors.Is(reply.err, errWindowsRelayCheckpointPair) {
+				t.Fatalf("retirement status lost: %v", reply.err)
 			}
 			if !expectSelection && len(entered) != 0 {
 				t.Fatal("unqualified request reached selection")

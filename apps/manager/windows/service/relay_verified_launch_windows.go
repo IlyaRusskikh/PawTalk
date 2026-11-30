@@ -37,6 +37,8 @@ type windowsRelayVerifiedLaunchPlan struct {
 	genesis, stateBinding      string
 	payload                    windows.Handle
 	checkpoint                 *windowsRelayCheckpointLaunch
+	checkpointLimits           windowsRelayCheckpointLimits
+	terminal                   *windowsRelayTerminalCapture
 }
 
 func windowsRelayLaunchHex(value string, size int) bool {
@@ -145,7 +147,8 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 		!windowsRelayLaunchPayloadMatches(plan.payload, descriptor, account)) {
 		return errWindowsRelayLaunchPlan
 	}
-	if plan.checkpoint != nil && !plan.checkpoint.matches(root, plan.binding, descriptor, account) {
+	if plan.checkpoint != nil && (plan.terminal == nil || !plan.checkpointLimits.valid() ||
+		!plan.checkpoint.matches(root, plan.binding, descriptor, account)) {
 		return errWindowsRelayCheckpointLaunch
 	}
 	if err := ctx.Err(); err != nil {
@@ -225,11 +228,11 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	if err := duplicateWindowsRelayParkFence(plan.parked.fence, child.process.Process); err != nil {
 		return err
 	}
-	return serveWindowsRelayChild(ctx, child, plan.binding, scope, live, func() (*windowsRelayHostPipe, error) {
+	return serveWindowsRelayChildWithTerminal(ctx, child, plan.binding, scope, live, func() (*windowsRelayHostPipe, error) {
 		return newWindowsRelayHostPipe(root, child.process.Process)
 	}, func(ctx context.Context, handles []string) *exec.Cmd {
 		return python(ctx, script, append([]string{root}, handles...)...)
-	})
+	}, root, plan.terminal)
 }
 
 func closeWindowsRelayVerifiedChild(child *windowsRelaySuspendedChild) error {
@@ -405,6 +408,12 @@ func runWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild
 
 func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding, scope []byte,
 	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd) error {
+	return serveWindowsRelayChildWithTerminal(ctx, child, binding, scope, sourceLive, bind, command, "", nil)
+}
+
+func serveWindowsRelayChildWithTerminal(ctx context.Context, child *windowsRelaySuspendedChild, binding windowsRelayWorkerBinding, scope []byte,
+	sourceLive func() bool, bind func() (*windowsRelayHostPipe, error), command func(context.Context, []string) *exec.Cmd,
+	root string, terminal *windowsRelayTerminalCapture) error {
 	startupCancellation := func() error {
 		cause := context.Cause(ctx)
 		if child.stopInput != 0 && cause == errWindowsRelayManagedStopRequested {
@@ -483,21 +492,40 @@ func serveWindowsRelayChild(ctx context.Context, child *windowsRelaySuspendedChi
 	if err := child.resumeWithScope(host.name, secret, scope); err != nil {
 		return err
 	}
-	clear(secret[:])
+	var requests <-chan windowsRelayCheckpointRequest
+	if terminal == nil {
+		clear(secret[:])
+	} else {
+		requests = terminal.requests
+	}
+	gracefulStop := func(ctx context.Context) error {
+		grace, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		return stopWindowsRelayChildGracefully(grace, child, sourceLive, func() bool {
+			authorityMu.Lock()
+			defer authorityMu.Unlock()
+			return !authorityLost && (worker.context.Err() == nil || !windowsRelayProcessAlive(child.process.Process))
+		})
+	}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
+		case request := <-requests:
+			capture, cancel := context.WithTimeout(ctx, 30*time.Second)
+			stopWithCaller := context.AfterFunc(request.ctx, cancel)
+			operation, err := runWindowsRelayCheckpointWorker(capture, root, terminal, child.process.Process, binding, secret,
+				func() error { return gracefulStop(capture) })
+			stopWithCaller()
+			cancel()
+			request.reply <- windowsRelayCheckpointResult{operation: operation, err: err}
+			if err != nil {
+				return errors.Join(errWindowsRelayCheckpointWorker, err)
+			}
+			return errWindowsRelayManagedStopRequested
 		case <-ctx.Done():
 			if child.stopInput != 0 && context.Cause(ctx) == errWindowsRelayManagedStopRequested {
-				grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-				err := stopWindowsRelayChildGracefully(grace, child, sourceLive, func() bool {
-					authorityMu.Lock()
-					defer authorityMu.Unlock()
-					return !authorityLost && (worker.context.Err() == nil || !windowsRelayProcessAlive(child.process.Process))
-				})
-				cancel()
-				if err != nil {
+				if err := gracefulStop(context.WithoutCancel(ctx)); err != nil {
 					return errors.Join(errWindowsRelayManagedStopRequested, err)
 				}
 			}

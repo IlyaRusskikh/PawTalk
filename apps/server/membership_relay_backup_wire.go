@@ -22,7 +22,9 @@ const (
 	relayCheckpointReplyMACSize   = sha256.Size
 	relayCheckpointWireFrameLimit = 1 << 20
 	// Go and Python can sample adjacent Windows clock ticks on the same host.
-	relayCheckpointClockLeadMS = 5
+	relayCheckpointClockLeadMS          = 5
+	relayCheckpointTerminalRequest byte = 2
+	relayCheckpointTerminalAck     byte = 3
 )
 
 var errRelayCheckpointWireDenied = errors.New("private Relay checkpoint capture denied")
@@ -58,6 +60,8 @@ type relayCheckpointWirePolicy struct {
 	// A qualified supervisor enables this mode on its pinned private channel.
 	// The exchange keeps all writers fenced until the authenticated release.
 	retainUntilRelease bool
+	// Only the Windows native bootstrap's inherited channel can opt in.
+	terminalOnly bool
 }
 
 type relayCheckpointRelease struct {
@@ -187,7 +191,7 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if stream == nil || gate == nil || gate.runtime == nil || gate.secret == [32]byte{} || mailbox.attachments == nil ||
 		staging == nil || !validHexID(policy.stateBinding, 64) || policy.requirePaused == nil || !bounded ||
 		policy.maxAttachments < mailbox.attachments.limits.MaxReservations ||
-		policy.maxBrokerBytes <= 0 || policy.maxBrokerBytes > relayHostSafeInteger {
+		policy.maxBrokerBytes <= 0 || policy.maxBrokerBytes > relayHostSafeInteger || (policy.terminalOnly && !policy.retainUntilRelease) {
 		return errRelayCheckpointWireDenied
 	}
 	if _, capable := mailbox.broker.(relayBrokerCheckpointProvider); !capable {
@@ -288,6 +292,16 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 				if err := requirePause(); err != nil {
 					return err
 				}
+				if policy.terminalOnly {
+					var command [1]byte
+					if _, err := io.ReadFull(stream, command[:]); err != nil {
+						return err
+					}
+					if command[0] != relayCheckpointTerminalRequest || requirePause() != nil {
+						return errRelayCheckpointWireDenied
+					}
+					return errRelayCheckpointTerminalRequested
+				}
 				revision, err := readRelayCheckpointRelease(stream, gate.secret, nonce, request.MAC, sentMAC)
 				if err != nil {
 					return err
@@ -295,6 +309,17 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 				replyMAC, releaseRevision = sentMAC, revision
 				return requirePause()
 			})
+		if policy.terminalOnly && err == errRelayCheckpointTerminalRetired {
+			if held.Err() != nil || policy.requirePaused(binding) != nil {
+				return errRelayCheckpointWireDenied
+			}
+			if n, err := stream.Write([]byte{relayCheckpointTerminalAck}); err != nil {
+				return err
+			} else if n != 1 {
+				return io.ErrShortWrite
+			}
+			return nil
+		}
 		if err != nil {
 			return err
 		}

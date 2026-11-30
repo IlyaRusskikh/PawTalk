@@ -345,14 +345,14 @@ func testRelayCheckpointWireManagerPythonInterop(t *testing.T, retained, manager
 	}
 	policy := relayCheckpointWirePolicy{
 		stateBinding: expected.StateBinding, maxBrokerBytes: 1024, maxAttachments: 2, requirePaused: func(relayHostBinding) error { return nil },
-		retainUntilRelease: retained,
+		retainUntilRelease: retained, terminalOnly: windowsTerminal,
 	}
 	err = serveRelayCheckpointCapture(wireCtx, connection, mailbox, staging, policy)
 	shutdownErr := wireCtx.Err()
 	_ = connection.Close()
 	waitErr := command.Wait()
 	if terminal {
-		if waitErr != nil || err == nil || (!windowsTerminal && shutdownErr != context.Canceled) || !fixture.gate.runtime.closed ||
+		if waitErr != nil || (err == nil) != windowsTerminal || (!windowsTerminal && shutdownErr != context.Canceled) || !fixture.gate.runtime.closed ||
 			len(broker.trace) == 0 || broker.trace[len(broker.trace)-1] != "retire" {
 			t.Fatalf("terminal exchange did not retire the writer: Server %v, Manager %v, broker %v, %s", err, waitErr, broker.trace, diagnostic.String())
 		}

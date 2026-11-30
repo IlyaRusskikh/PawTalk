@@ -137,6 +137,23 @@ class _WindowsTerminalCheckpoint:
     def protect_publication(self, request):
         self.retention.protect_publication(request)
 
+    def commit_terminal(self, request, deadline):
+        if request is not self.request:
+            raise ValueError('Windows Relay checkpoint lost its original paused writer')
+        deadline = min(deadline, self.deadline)
+
+        def require():
+            return self.require_paused(request)
+
+        _check_owner(require, deadline)
+        self.channel.settimeout(_remaining_relay_host_window(deadline, 'Windows checkpoint commit'))
+        self.channel.sendall(b'\x02')
+        _check_owner(require, deadline)
+        self.channel.settimeout(_remaining_relay_host_window(deadline, 'Windows checkpoint commit'))
+        if self.channel.recv(1) != b'\x03':
+            raise ValueError('Windows Relay checkpoint terminal commit was not acknowledged')
+        _check_owner(require, deadline)
+
 
 def retire_windows_relay_checkpoint(controller, channel, staging, identity, *, binding, head, state_binding, secret,
                                    attachment_limit, total_limit, broker_limit, deadline, require_paused, stop_writer):
@@ -145,7 +162,8 @@ def retire_windows_relay_checkpoint(controller, channel, staging, identity, *, b
     The trusted native owner pins the staging object and channel before this
     call. Its pause check must attest to the same live Server, launch lease
     and capture. Its stop callback initiates and verifies application shutdown
-    and empty Job while retaining the launch lease. EOF and forced Job stop
+    and empty Job while retaining the launch lease. It is called only after
+    the private channel acknowledges terminal commit. EOF and forced Job stop
     are insufficient. This terminal path sends no release frame.
     """
     if sys.platform != 'win32':
@@ -161,9 +179,7 @@ def retire_windows_relay_checkpoint(controller, channel, staging, identity, *, b
                                          attachment_limit, broker_limit)
     publisher = _RelayFinalCheckpointPublisher(controller, capture)
     def retire(request, stop_deadline):
-        # Publication ended the capture scope. The native owner must still
-        # prove the pause immediately before requesting the terminal stop.
-        _check_owner(lambda: require_paused(request), min(stop_deadline, capture.deadline))
+        capture.commit_terminal(request, stop_deadline)
         return stop_writer(request, stop_deadline)
 
     with _pin_candidate_directory(staging) as actual:

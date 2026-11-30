@@ -97,6 +97,13 @@ func (mailbox relayDeviceMailbox) produceAggregateRelayCheckpoint(ctx context.Co
 // The callback must honor its context and must not reenter the fenced writer.
 type confirmRelayCheckpointRelease func(context.Context, relayAggregateCheckpoint, func() error) error
 
+// These results are internal to the qualified native checkpoint exchange.
+// Ambiguous errors still retire the broker, without producing a witness.
+var (
+	errRelayCheckpointTerminalRequested = errors.New("native Relay checkpoint requested terminal retirement")
+	errRelayCheckpointTerminalRetired   = errors.New("native Relay checkpoint broker retirement confirmed")
+)
+
 func (mailbox relayDeviceMailbox) captureAggregateRelayCheckpoint(ctx context.Context, staging *os.Root,
 	request relaySQLiteCheckpointRequest, maxBrokerBytes int64, confirmRelease confirmRelayCheckpointRelease,
 ) (result relayAggregateCheckpoint, resultErr error) {
@@ -226,7 +233,20 @@ func (mailbox relayDeviceMailbox) captureAggregateRelayCheckpoint(ctx context.Co
 		if err := requireCurrent(); err != nil {
 			return zero, err
 		}
-		if err := confirmRelease(held, checkpoint, requireCurrent); err != nil {
+		if err := confirmRelease(held, checkpoint, requireCurrent); err == errRelayCheckpointTerminalRequested {
+			if err := requireCurrent(); err != nil {
+				return zero, err
+			}
+			gate.runtime.stopFenced()
+			closed = true
+			if err := final.retire(); err != nil {
+				return zero, err
+			}
+			if err := held.Err(); err != nil {
+				return zero, err
+			}
+			return zero, errRelayCheckpointTerminalRetired
+		} else if err != nil {
 			return zero, err
 		}
 		if err := requireCurrent(); err != nil {

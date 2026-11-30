@@ -171,6 +171,18 @@ class WindowsTerminalCheckpointTests(unittest.TestCase):
         self.wire.incoming = bytearray(struct.pack('>I', len(challenge)) + challenge)
         self.enterContext(patch('pawtalk_manager.windows_relay_archive_handles._protected_manager_acl', return_value=True))
         self.enterContext(patch('pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.scope.operation))
+        self.terminal_ack = b'\x03'
+        self.terminal_commits = []
+        send_frame = self.wire.sendall
+
+        def send(data):
+            if data != b'\x02':
+                return send_frame(data)
+            self.assert_final_checkpoint()
+            self.terminal_commits.append(data)
+            self.wire.incoming.extend(self.terminal_ack)
+
+        self.enterContext(patch.object(self.wire, 'sendall', side_effect=send))
 
     def capture(self, stop_writer, *, different_identity=False):
         from pawtalk_manager.native import _pin_candidate_directory
@@ -183,16 +195,52 @@ class WindowsTerminalCheckpointTests(unittest.TestCase):
                 attachment_limit=2, total_limit=2**24, broker_limit=1024, deadline=time.monotonic()+5,
                 require_paused=lambda _request: self.wire.require_paused(), stop_writer=stop_writer)
 
-    def test_declined_terminal_stop_keeps_checkpoint_ineligible(self):
-        with self.assertRaisesRegex(ValueError, 'retirement was not confirmed'):
-            self.capture(lambda _request, _deadline: False)
-        self.assertEqual(len(self.wire.sent), 1)
+    def assert_final_checkpoint(self):
         path = self.scope.manager.directory / _STATE_FILE
         with _checkpoint_transaction(path, time.monotonic()+5) as (database, _):
             record = _read_record(database)
             self.assertEqual(record.phase, 'final')
+
+    def test_declined_terminal_stop_keeps_checkpoint_ineligible(self):
+        def stop(_request, _deadline):
+            self.assertEqual(self.terminal_commits, [b'\x02'])
+            self.assertFalse(self.wire.incoming)
+            return False
+
+        with self.assertRaisesRegex(ValueError, 'retirement was not confirmed'):
+            self.capture(stop)
+        self.assertEqual(len(self.wire.sent), 1)
+        self.assert_final_checkpoint()
         retained = self.scope.manager.directory / 'relay-checkpoints' / self.scope.stage
         self.assertEqual((retained/'broker.snapshot').read_bytes(), self.scope.files[self.scope.broker])
+
+    def assert_terminal_commit_denied(self, response):
+        self.terminal_ack = response
+        with self.assertRaisesRegex(ValueError, 'terminal commit was not acknowledged'):
+            self.capture(lambda *_args: self.fail('must not request a stop'))
+        self.assertEqual(self.terminal_commits, [b'\x02'])
+        self.assert_final_checkpoint()
+
+    def test_terminal_commit_with_wrong_ack_does_not_stop_writer(self):
+        self.assert_terminal_commit_denied(b'\x04')
+
+    def test_terminal_commit_without_ack_does_not_stop_writer(self):
+        self.assert_terminal_commit_denied(b'')
+
+    def test_terminal_ack_after_pause_loss_does_not_stop_writer(self):
+        receive_frame = self.wire.recv
+
+        def receive(size):
+            received = receive_frame(size)
+            if self.terminal_commits:
+                self.wire.frozen = False
+            return received
+
+        self.enterContext(patch.object(self.wire, 'recv', side_effect=receive))
+        with self.assertRaisesRegex(ValueError, 'pause lost'):
+            self.capture(lambda *_args: self.fail('must not request a stop'))
+        self.assertEqual(self.terminal_commits, [b'\x02'])
+        self.assert_final_checkpoint()
 
     def test_other_staging_identity_is_rejected_before_wire_request(self):
         with self.assertRaisesRegex(ValueError, 'staging directory was replaced'):
@@ -989,12 +1037,9 @@ def interop(address, raw_expected, root, *, retained=False, terminal_pid=None, w
 
                 def stop_fixture(request, deadline):
                     require_paused(request)
-                    if select.select([channel], [], [], 0)[0]:
-                        raise ValueError('Windows terminal fixture channel closed before retirement')
                     channel.settimeout(deadline - time.monotonic())
-                    channel.shutdown(socket.SHUT_WR)
                     if channel.recv(1) != b'':
-                        raise ValueError('Windows terminal fixture unexpectedly released the writer')
+                        raise ValueError('Windows terminal fixture sent data after retirement acknowledgment')
 
                 with _pin_candidate_directory(staging) as identity, patch('pawtalk_manager.windows_relay_archive_handles._protected_manager_acl', return_value=True):
                     record = retire_windows_relay_checkpoint(manager, channel, staging, identity, binding=binding, head=head,

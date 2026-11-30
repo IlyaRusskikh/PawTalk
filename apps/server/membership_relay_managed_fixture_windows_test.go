@@ -37,12 +37,13 @@ func TestWindowsRelayManagedStartupFixture(t *testing.T) {
 	case len(args) == 5 && args[0] == "verify":
 		runWindowsRelayStartupFixture(t, args[1], args[2], args[3], args[4])
 	case len(args) == 7 && args[0] == "serve":
-		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6], "", false)
-	case len(args) == 8 && (args[0] == "serve-scoped" || args[0] == "serve-scoped-managed-input"):
+		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6], "", false, false)
+	case len(args) == 8 && (args[0] == "serve-scoped" || args[0] == "serve-scoped-managed-input" || args[0] == "serve-scoped-terminal-checkpoint"):
 		if !filepath.IsAbs(args[7]) {
 			t.Fatal("invalid fixture installation root")
 		}
-		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[0] == "serve-scoped-managed-input")
+		runWindowsRelayStandaloneFixture(t, args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+			args[0] != "serve-scoped", args[0] == "serve-scoped-terminal-checkpoint")
 	default:
 		t.Fatal("invalid isolated Windows launch arguments")
 	}

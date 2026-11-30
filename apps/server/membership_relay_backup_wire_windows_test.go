@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,15 +17,18 @@ import (
 )
 
 func TestWindowsRelayCheckpointAdapterPinsStageAndWaitsForTrigger(t *testing.T) {
-	testWindowsRelayCheckpointAdapter(t, false)
+	testWindowsRelayCheckpointAdapter(t, "challenge")
 }
 
 func TestWindowsRelayCheckpointAdapterTransfersAuthenticatedSnapshot(t *testing.T) {
-	testWindowsRelayCheckpointAdapter(t, true)
+	for _, mode := range []string{"cancelled", "retired", "broker failure", "unexpected command"} {
+		t.Run(mode, func(t *testing.T) { testWindowsRelayCheckpointAdapter(t, mode) })
+	}
 }
 
-func testWindowsRelayCheckpointAdapter(t *testing.T, transfer bool) {
+func testWindowsRelayCheckpointAdapter(t *testing.T, mode string) {
 	t.Helper()
+	transfer := mode != "challenge"
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +38,7 @@ func testWindowsRelayCheckpointAdapter(t *testing.T, transfer bool) {
 		t.Skip("same-user fixture requires a non-SYSTEM owner")
 	}
 	fixture, mailbox, broker, expected, _ := testRelayAggregateCheckpoint(t)
-	mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker}
+	mailbox.broker = &testFinalAggregateRelayBroker{testAggregateRelayBroker: broker, failRetire: mode == "broker failure"}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +167,24 @@ func testWindowsRelayCheckpointAdapter(t *testing.T, transfer bool) {
 		defer staged.Close()
 		if err := verifyAggregateRelayCheckpoint(t.Context(), staged, expected, receipt, fixture.gate.secret, 1024); err != nil {
 			t.Fatal(err)
+		}
+		if mode != "cancelled" {
+			command := relayCheckpointTerminalRequest
+			if mode == "unexpected command" {
+				command = 0
+			}
+			if _, err := stream.Write([]byte{command}); err != nil {
+				t.Fatal(err)
+			}
+			var witness [1]byte
+			_, err := io.ReadFull(stream, witness[:])
+			if mode == "retired" {
+				if err != nil || witness[0] != relayCheckpointTerminalAck {
+					t.Fatalf("broker did not confirm terminal retirement: %x, %v", witness, err)
+				}
+			} else if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("failed retirement supplied a witness or left the pipe open: %x, %v", witness, err)
+			}
 		}
 	}
 	stop()

@@ -33,12 +33,17 @@ func TestWindowsRelayManagedStandaloneServesCommunityAndProtectsMailbox(t *testi
 	t.Run("legacy", func(t *testing.T) { testWindowsRelayManagedStandalone(t, false, "", false) })
 	t.Run("scoped", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "", false) })
 	t.Run("scoped managed input", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "", true) })
+	t.Run("scoped terminal checkpoint", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "terminal", true) })
 	t.Run("changed installed bytes", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "installed bytes", false) })
 	t.Run("wrong volume owner", func(t *testing.T) { testWindowsRelayManagedStandalone(t, true, "volume owner", false) })
 }
 
 func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState string, managedInput bool) {
 	t.Helper()
+	terminalMode := changedState == "terminal"
+	if terminalMode {
+		changedState = ""
+	}
 	python := os.Getenv("PAWTALK_TEST_RELAY_AUTHORITY_PYTHON")
 	exe := os.Getenv("PAWTALK_TEST_RELAY_SERVER_BOOTSTRAP_EXE")
 	if python == "" || exe == "" {
@@ -96,6 +101,7 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		t.Fatal(err)
 	}
 	var scope []byte
+	var stateBinding string
 	if scoped {
 		dir = filepath.Join(root, "var", "lib", "pawtalk-data", binding.Project)
 		control := filepath.Join(root, "var", "lib", "pawtalk-manager")
@@ -111,8 +117,16 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		if err := os.WriteFile(dir+".owner", []byte(ownerProject), 0600); err != nil {
 			t.Fatal(err)
 		}
-		installed, err := json.Marshal(map[string]any{"project": binding.Project, "volume": binding.Project,
-			"windows": map[string]string{"sha256": strings.Repeat("c", 64)}})
+		state := map[string]any{"project": binding.Project, "volume": binding.Project,
+			"windows": map[string]string{"sha256": strings.Repeat("c", 64)}}
+		if terminalMode {
+			state["version"] = "0.1.0"
+			state["image"] = "ghcr.io/ilyarusskikh/pawtalk-server@sha256:" + strings.Repeat("1", 64)
+			installedExe := filepath.Join(root, "opt", "pawtalk-server", "0.1.0", "pawtalk-server.exe")
+			copyWindowsRelayFixtureExecutable(t, exe, installedExe)
+			exe = installedExe
+		}
+		installed, err := json.Marshal(state)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +137,8 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		if err := os.WriteFile(filepath.Join(control, "installed.json"), installed, 0600); err != nil {
 			t.Fatal(err)
 		}
-		plan := windowsRelayVerifiedLaunchPlan{binding: binding, genesis: genesis, stateBinding: hex.EncodeToString(stateDigest[:])}
+		stateBinding = hex.EncodeToString(stateDigest[:])
+		plan := windowsRelayVerifiedLaunchPlan{binding: binding, genesis: genesis, stateBinding: stateBinding}
 		scope, err = plan.scopedBootstrap()
 		if err != nil {
 			t.Fatal(err)
@@ -165,7 +180,25 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		environment = &block[0]
 	}
 
-	child, err := createWindowsRelaySuspendedChildWithInput(exe, func(inherited windows.Handle) []string {
+	var capability *windowsRelayCheckpointLaunch
+	var terminal *windowsRelayTerminalCapture
+	if terminalMode {
+		capability, err = openWindowsRelayCheckpointLaunch(root, binding, descriptor, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer capability.close()
+		terminal = &windowsRelayTerminalCapture{launch: capability, stateBinding: stateBinding,
+			limits:   windowsRelayCheckpointLimits{AttachmentLimit: 2, TotalLimit: 16 << 20, BrokerLimit: 1024},
+			requests: make(chan windowsRelayCheckpointRequest),
+			command: func(ctx context.Context, args []string) *exec.Cmd {
+				cmd := exec.CommandContext(ctx, python, append([]string{"-B", "-I", fixture}, args...)...)
+				cmd.Stderr = os.Stderr
+				return cmd
+			},
+		}
+	}
+	child, err := createWindowsRelaySuspendedChildWithCheckpoint(exe, func(inherited windows.Handle) []string {
 		args := []string{helper, "--", "serve", strconv.FormatUint(uint64(inherited), 10), string(raw),
 			genesis, dir, strconv.Itoa(port), livekit}
 		if scoped {
@@ -175,8 +208,11 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		if managedInput {
 			args[2] = "serve-scoped-managed-input"
 		}
+		if terminalMode {
+			args[2] = "serve-scoped-terminal-checkpoint"
+		}
 		return args
-	}, dir, environment, 0, descriptor, payload, nil, managedInput)
+	}, dir, environment, 0, descriptor, payload, nil, managedInput, capability)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +230,9 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		if scoped {
 			workerMode = "worker-installed"
 		}
+		if terminalMode {
+			workerMode = "worker-installed-terminal"
+		}
 		args := []string{"-B", "-I", fixture, workerMode, root}
 		cmd := exec.CommandContext(lifetime, python, append(append(args, handles...), string(checkpoint))...)
 		cmd.Stderr = os.Stderr
@@ -204,9 +243,20 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 	var hostDone chan error
 	if managedInput {
 		launch = superviseWindowsRelayManagedLaunch(ctx, func(run context.Context) error {
+			if terminal != nil {
+				result := serveWindowsRelayChildWithTerminal(run, child, binding, scope, func() bool { return true },
+					func() (*windowsRelayHostPipe, error) { return host, nil }, command, root, terminal)
+				if err := drainWindowsRelayVerifiedChild(child, 9*time.Second); err != nil {
+					return errors.Join(result, err)
+				}
+				return result
+			}
 			return runWindowsRelayChild(run, child, binding, scope, func() bool { return true },
 				func() (*windowsRelayHostPipe, error) { return host, nil }, command)
 		})
+		if terminal != nil {
+			launch.terminal = terminal.requests
+		}
 		defer func() {
 			launch.cancel(errWindowsRelayManagedStopRequested)
 			<-launch.done
@@ -284,6 +334,30 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 	request(http.MethodGet, "/api/v3/session/challenge", "", http.StatusOK, &community)
 	if community.Protocol != 3 {
 		t.Fatalf("expected standalone Community API 3, got %d", community.Protocol)
+	}
+	if terminalMode {
+		const ready = "fixture-checkpoint-ready"
+		for {
+			if _, err := os.Stat(filepath.Join(dir, ready)); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) || ctx.Err() != nil || !windowsRelayProcessAlive(child.process.Process) {
+				t.Fatalf("managed Relay did not become ready to checkpoint: %v", err)
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		client.CloseIdleConnections()
+		operation, err := launch.captureAndStop(ctx)
+		if err != nil || !windowsRelayLaunchHex(operation, 32) {
+			t.Fatalf("capture and retire: %q, %v", operation, err)
+		}
+		if drained, err := observeWindowsRelayChildDrained(child.process.Process, child.job); !drained || err != nil {
+			t.Fatalf("retirement completed without a drained Job: %v", err)
+		}
+		cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("publish, verify and import captured room pair: %v\n%s", err, output)
+		}
+		return
 	}
 	const mailbox = "/api/dm/v1/mailbox"
 	if changedState != "" {
@@ -403,6 +477,26 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 		t.Fatalf("stopped child did not release the generation directory: %v", err)
 	}
 	windows.CloseHandle(reopened)
+}
+
+func copyWindowsRelayFixtureExecutable(t *testing.T, source, destination string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+		t.Fatal(err)
+	}
+	from, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer from.Close()
+	to, err := os.Create(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(to, from)
+	if err = errors.Join(err, to.Close()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func windowsRelayFixtureClient(t *testing.T, ctx context.Context, process windows.Handle, dir string) *http.Client {

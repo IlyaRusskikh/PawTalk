@@ -159,6 +159,7 @@ func (checkpoint *windowsRelayCheckpoint) close() {
 }
 
 func (checkpoint *windowsRelayCheckpoint) start(ctx context.Context, mailbox relayDeviceMailbox, policy relayCheckpointWirePolicy) func() {
+	policy.terminalOnly = true
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {

@@ -16,8 +16,8 @@ if not __package__:
 
 from pawtalk_manager.config import lock
 from pawtalk_manager.controller import (
-    Controller, _RELAY_HOST_SOCKET_LIMIT, _relay_host_binding_scope, _require_relay_host_secret,
-    _reject_relay_socket_json_constant, _unique_relay_socket_json_object,
+    Controller, _RELAY_HOST_SOCKET_LIMIT, _relay_authority_head, _relay_host_binding_scope, _remaining_relay_host_window,
+    _require_relay_host_secret, _reject_relay_socket_json_constant, _unique_relay_socket_json_object,
 )
 from pawtalk_manager.platforms import secure
 
@@ -185,7 +185,8 @@ def main(args):
     inspect_plan = args == ['--inspect-plan']
     select_room = len(args) == 4 and args[0] == '--select-recovered-room'
     publish_room = len(args) == 4 and args[0] == '--publish-retired-room'
-    if sys.platform != 'win32' or (not inspect_plan and not select_room and not publish_room and len(args) != 3):
+    capture_room = len(args) == 5 and args[0] == '--capture-retire-room'
+    if sys.platform != 'win32' or (not inspect_plan and not select_room and not publish_room and not capture_room and len(args) != 3):
         return 1
     try:
         kernel = _windows_kernel()
@@ -200,6 +201,9 @@ def main(args):
         if publish_room:
             _publish_retired_room(*args[1:])
             sys.stdout.buffer.write(b'pawtalk-windows-recovery-pair-v1\n')
+            return 0
+        if capture_room:
+            _capture_retired_room(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
             return 0
         root = Path(args[0])
         if not root.is_absolute():
@@ -235,6 +239,128 @@ def _publish_retired_room(root_arg, operation, fence):
     publish_windows_relay_recovery_pair(controller, operation,
         stopped_window=lambda: _inherited_recovery_fence(controller.directory, fence),
         deadline=time.monotonic() + 300, **_WINDOWS_RECOVERY_LIMITS)
+
+
+def _checkpoint_capture_scope(raw):
+    if raw is None or len(raw) > _PLAN_LIMIT:
+        raise ValueError('Invalid Windows Relay capture scope frame')
+    scope = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
+                       parse_constant=_reject_relay_socket_json_constant)
+    fields = {'binding', 'stateBinding', 'secret', 'attachmentLimit', 'totalLimit', 'brokerLimit'}
+    if type(scope) is not dict or scope.keys() != fields:
+        raise ValueError('Invalid Windows Relay capture scope')
+    _relay_host_binding_scope(scope['binding'], 'capture')
+    for field in ('secret', 'stateBinding'):
+        if not isinstance(scope[field], str) or not re.fullmatch(r'[a-f0-9]{64}', scope[field]):
+            raise ValueError('Invalid Windows Relay capture scope digest')
+    secret = bytes.fromhex(scope.pop('secret'))
+    _require_relay_host_secret(secret, 'capture')
+    for field, maximum in (('attachmentLimit', _WINDOWS_RECOVERY_LIMITS['attachment_limit']),
+                           ('totalLimit', _WINDOWS_RECOVERY_LIMITS['byte_limit']),
+                           ('brokerLimit', _WINDOWS_RECOVERY_LIMITS['byte_limit'])):
+        if type(scope[field]) is not int or not 0 < scope[field] <= maximum:
+            raise ValueError('Invalid Windows Relay capture size limit')
+    if scope['brokerLimit'] > scope['totalLimit']:
+        raise ValueError('Invalid Windows Relay checkpoint broker size limit')
+    return scope, secret
+
+
+def _capture_retired_room(root_arg, pipe_arg, stage_arg, process_arg, incoming, outgoing):
+    from contextlib import ExitStack
+    from pawtalk_manager.windows_relay_archive_handles import _kernel
+    from pawtalk_manager.windows_relay_checkpoint import retire_windows_relay_checkpoint
+    from pawtalk_manager.windows_relay_checkpoint_channel import WindowsRelayCheckpointChannel, pin_windows_checkpoint_stage
+
+    root = Path(root_arg)
+    arguments = (pipe_arg, stage_arg, process_arg)
+    if (not root.is_absolute() or root.resolve() != root
+            or any(not re.fullmatch(r'[1-9][0-9]{0,19}', value) or int(value) > sys.maxsize for value in arguments)):
+        raise ValueError('Invalid inherited Windows Relay capture handles')
+    pipe, stage, process = map(int, arguments)
+    if len({pipe, stage, process}) != 3:
+        raise ValueError('Windows Relay capture handles must be distinct')
+    kernel = _windows_kernel()
+    kernel.GetHandleInformation.argtypes = (wintypes.HANDLE, wintypes.LPDWORD)
+    kernel.GetHandleInformation.restype = wintypes.BOOL
+    kernel.GetStdHandle.argtypes = (wintypes.DWORD,)
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, wintypes.LPDWORD)
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    stdio = {kernel.GetStdHandle(kind) for kind in (-10, -11, -12)}
+    with ExitStack() as handles:
+        for handle in (pipe, stage, process):
+            flags = wintypes.DWORD()
+            if (handle in stdio or not kernel.GetHandleInformation(handle, ctypes.byref(flags))
+                    or not flags.value & 1 or not kernel.SetHandleInformation(handle, 1, 0)):
+                raise ValueError('Invalid unprotected Windows Relay capture handle')
+            handles.callback(kernel.CloseHandle, handle)
+
+        server_pid = kernel.GetProcessId(process)
+        if not server_pid or server_pid == os.getpid():
+            raise ValueError('Invalid pinned Windows Relay Server process')
+
+        def require_live():
+            if kernel.WaitForSingleObject(process, 0) != 258:  # WAIT_TIMEOUT
+                raise ValueError('Pinned Windows Relay Server exited before terminal commit')
+
+        require_live()
+        scope, secret = _checkpoint_capture_scope(_read_frame(incoming))
+        binding, state_binding = scope['binding'], scope['stateBinding']
+        deadline = time.monotonic() + 30
+        controller = Controller(root)
+        controller.relay_recovery._require_admin()
+        channel = WindowsRelayCheckpointChannel(_kernel(), pipe)
+        with pin_windows_checkpoint_stage(controller.directory, binding['runtimeId'], stage) as (staging, identity):
+            with lock(controller.relay_recovery.lock_file, timeout=5):
+                require_live()
+                head = _qualify_windows_checkpoint_host(controller, binding, state_binding, process, kernel)
+
+            def require_paused(request):
+                require_live()
+                if request.wire()['Binding'] != binding or request.state_binding != state_binding:
+                    raise ValueError('Windows Relay checkpoint lost its exact paused launch')
+
+            def stop_writer(request, stop_deadline):
+                require_paused(request)
+                _remaining_relay_host_window(stop_deadline, 'Windows Relay graceful stop')
+                _write_frame(outgoing, b'stop:' + request.operation_id.encode('ascii'))
+                if _read_frame(incoming) != b'drained':
+                    raise ValueError('Native Windows Relay writer drain was not confirmed')
+                code = wintypes.DWORD()
+                if (kernel.WaitForSingleObject(process, 0) != 0 or not kernel.GetExitCodeProcess(process, ctypes.byref(code))
+                        or code.value != 0):
+                    raise ValueError('Pinned Windows Relay Server did not exit cleanly')
+                _remaining_relay_host_window(stop_deadline, 'Windows Relay graceful stop')
+
+            require_live()
+            channel.settimeout(min(5, _remaining_relay_host_window(deadline, 'Windows Relay capture trigger')))
+            channel.sendall(b'\x01')
+            record = retire_windows_relay_checkpoint(controller, channel, staging, identity, binding=binding, head=head,
+                state_binding=state_binding, secret=secret, attachment_limit=scope['attachmentLimit'],
+                total_limit=scope['totalLimit'], broker_limit=scope['brokerLimit'], deadline=deadline,
+                require_paused=require_paused, stop_writer=stop_writer)
+            _write_frame(outgoing, b'retired:' + record.request.operation_id.encode('ascii'))
+
+
+def _qualify_windows_checkpoint_host(controller, binding, state_binding, process, kernel):
+    if _read_relay_record(controller.journal, 256 * 1024, 'Windows Manager transaction') is not None:
+        raise ValueError('Complete the Windows Manager transaction before capturing Relay')
+    state, authority = controller._qualified_relay_authority_locked(relay_id=binding['relayId'])
+    head = _relay_authority_head(authority['committed'])
+    installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
+    if (state['project'] != binding['project'] or authority['generation'] != binding['generation']
+            or authority['relayId'] != binding['relayId'] or authority.get('genesisAvailable') is True
+            or installed is None or loads(installed.decode('utf-8')) != state
+            or hashlib.sha256(installed).hexdigest() != state_binding):
+        raise ValueError('Windows Relay capture does not match current installed authority')
+    kernel.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, wintypes.LPDWORD)
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    image = ctypes.create_unicode_buffer(32768)
+    size = wintypes.DWORD(len(image))
+    if (not kernel.QueryFullProcessImageNameW(process, 0, image, ctypes.byref(size))
+            or Path(image.value) != controller.runtime.binary(state)):
+        raise ValueError('Pinned Windows Relay Server process is outside the installed selection')
+    return head
 
 
 def _select_recovered_room(root_arg, operation, fence, incoming, outgoing):

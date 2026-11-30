@@ -18,7 +18,7 @@ _FIRST = dict(revision=1, operation='d' * 64, digest='e' * 64)
 _NEXT = dict(revision=2, operation='f' * 64, digest='0' * 64)
 
 
-def worker(root, manager, server, genesis=None, *, installed_snapshot=False):
+def worker(root, manager, server, genesis=None, *, installed_snapshot=False, terminal=False):
     # Only this fixture trusts its synthetic installed package and temp root.
     config.secure = lambda _path: None
     controller.admin = lambda: True
@@ -27,7 +27,11 @@ def worker(root, manager, server, genesis=None, *, installed_snapshot=False):
     if installed_snapshot or not instance.state_file.exists():
         if installed_snapshot:
             installed = json.loads(instance.state_file.read_text(encoding='utf-8'))
-            if installed != dict(project=_PROJECT, volume=_PROJECT, windows={'sha256': _ARTIFACT}):
+            expected = dict(project=_PROJECT, volume=_PROJECT, windows={'sha256': _ARTIFACT})
+            if terminal:
+                expected['version'] = '0.1.0'
+                expected['image'] = release.IMAGE + '@sha256:' + '1' * 64
+            if installed != expected:
                 raise ValueError('Invalid scoped fixture installation snapshot')
         else:
             instance.directory.mkdir(parents=True, exist_ok=True)
@@ -42,6 +46,43 @@ def worker(root, manager, server, genesis=None, *, installed_snapshot=False):
         relay_host_worker._serve(instance, sys.stdin.buffer, sys.stdout.buffer, live)
     except (OSError, ValueError):
         return 1
+    return 0
+
+
+def checkpoint_fixture_setup():
+    from pawtalk_manager import native, windows_relay_archive_handles, windows_relay_pair_export
+
+    config.secure = lambda _path: None
+    controller.admin = lambda: True
+    native.admin = lambda: True
+    native.secure = lambda _path: None
+    release.RELAY_RECOVERY_ARTIFACTS = {'compose': {}, 'windows': {_ARTIFACT: 2}}
+    # The integration fixture is owned by the running test account.
+    windows_relay_archive_handles._protected_manager_acl = lambda *_args, **_kwargs: True
+    windows_relay_pair_export.secure = lambda _path: None
+
+
+def publish_retired_fixture(root, operation):
+    from pawtalk_manager.windows_relay_pair_export import (
+        publish_windows_relay_recovery_pair, verify_windows_relay_recovery_pair,
+    )
+    from pawtalk_manager.windows_relay_recovery import import_windows_relay_recovery_candidate
+
+    checkpoint_fixture_setup()
+    instance = controller.Controller(Path(root))
+    original = instance.state_file.read_bytes()
+    limits = dict(deadline=time.monotonic() + 15, attachment_limit=2, byte_limit=16 << 20, room_byte_limit=16 << 20)
+    fence = lambda: config.lock(instance.directory / 'relay-supervisor.lock', timeout=0)
+    receipt = publish_windows_relay_recovery_pair(instance, operation, stopped_window=fence, **limits)
+    with verify_windows_relay_recovery_pair(instance, operation, **limits):
+        if json.loads(receipt.read_text(encoding='utf-8'))['checkpointOperation'] != operation:
+            raise ValueError('Published pair does not name the captured checkpoint')
+    imported = import_windows_relay_recovery_candidate(instance, operation, **limits)
+    if imported['volume'] == _PROJECT or instance.state_file.read_bytes() != original:
+        raise ValueError('Detached Relay recovery unexpectedly changed the installed volume')
+    candidate = instance.runtime.data({'project': _PROJECT, 'volume': imported['volume']})
+    if not (candidate / 'membership-v2.sqlite').is_file():
+        raise ValueError('Detached room is missing captured Community data')
     return 0
 
 
@@ -112,6 +153,14 @@ if __name__ == '__main__':
         raise SystemExit(worker(*sys.argv[2:]))
     if sys.argv[1] == 'worker-installed':
         raise SystemExit(worker(*sys.argv[2:], installed_snapshot=True))
+    if sys.argv[1] == 'worker-installed-terminal':
+        raise SystemExit(worker(*sys.argv[2:], installed_snapshot=True, terminal=True))
+    if sys.argv[1] == '--capture-retire-room':
+        checkpoint_fixture_setup()
+        relay_host_worker._capture_retired_room(*sys.argv[2:], sys.stdin.buffer, sys.stdout.buffer)
+        raise SystemExit(0)
+    if sys.argv[1] == 'publish-retired-fixture':
+        raise SystemExit(publish_retired_fixture(*sys.argv[2:]))
     if sys.argv[1:] == ['server']:
         raise SystemExit(server())
     if len(sys.argv) == 3 and sys.argv[1] == 'lease':

@@ -24,20 +24,60 @@ var (
 )
 
 type windowsRelayManagedLaunch struct {
-	cancel context.CancelCauseFunc
-	done   chan struct{}
-	err    error
+	cancel   context.CancelCauseFunc
+	done     chan struct{}
+	err      error
+	terminal chan windowsRelayCheckpointRequest
 }
 
 // The resident owner must keep this lease for the exact run until its outcome
 // is reconciled. There is no installed start or broker activation here.
 func startWindowsRelayManagedLaunch(ctx context.Context, plan windowsRelayVerifiedLaunchPlan) (*windowsRelayManagedLaunch, error) {
-	if !plan.validInputs() || plan.parked != nil || ctx.Err() != nil {
+	if !plan.validInputs() || plan.parked != nil || ctx.Err() != nil ||
+		(plan.checkpoint != nil && !plan.checkpointLimits.valid()) {
 		return nil, errWindowsRelayLaunchPlan
 	}
-	return superviseWindowsRelayManagedLaunch(ctx, func(ctx context.Context) error {
+	if plan.checkpoint != nil {
+		plan.terminal = &windowsRelayTerminalCapture{launch: plan.checkpoint, stateBinding: plan.stateBinding,
+			limits: plan.checkpointLimits, requests: make(chan windowsRelayCheckpointRequest)}
+	}
+	launch := superviseWindowsRelayManagedLaunch(ctx, func(ctx context.Context) error {
+		if plan.checkpoint != nil {
+			defer plan.checkpoint.close()
+		}
 		return runWindowsRelayVerifiedLaunch(ctx, plan)
-	}), nil
+	})
+	if plan.terminal != nil {
+		launch.terminal = plan.terminal.requests
+	}
+	return launch, nil
+}
+
+func (launch *windowsRelayManagedLaunch) captureAndStop(ctx context.Context) (string, error) {
+	if launch.terminal == nil || ctx.Err() != nil {
+		return "", errWindowsRelayCheckpointWorker
+	}
+	request := windowsRelayCheckpointRequest{ctx: ctx, reply: make(chan windowsRelayCheckpointResult, 1)}
+	select {
+	case launch.terminal <- request:
+	case <-launch.done:
+		return "", errWindowsRelayCheckpointWorker
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	var result windowsRelayCheckpointResult
+	select {
+	case result = <-request.reply:
+	case <-ctx.Done():
+		return "", errors.Join(errWindowsRelayCheckpointWorker, ctx.Err())
+	}
+	if result.err != nil {
+		return "", result.err
+	}
+	if state, err := launch.wait(ctx); err != nil || state != windowsRelayManagedStopDrained {
+		return result.operation, errors.Join(errWindowsRelayCheckpointWorker, err)
+	}
+	return result.operation, nil
 }
 
 func superviseWindowsRelayManagedLaunch(ctx context.Context, run func(context.Context) error) *windowsRelayManagedLaunch {

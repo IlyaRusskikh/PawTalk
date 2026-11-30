@@ -133,7 +133,7 @@ func (broker *testAggregateRelayBroker) close() error {
 
 type testFinalAggregateRelayBroker struct {
 	*testAggregateRelayBroker
-	failClose bool
+	failClose, failRetire bool
 }
 
 func (broker *testFinalAggregateRelayBroker) freezeFinalRelayBrokerCheckpoint(ctx context.Context,
@@ -156,6 +156,9 @@ func (broker *testFinalAggregateRelayBroker) close() error {
 func (broker *testFinalAggregateRelayBroker) retire() error {
 	broker.trace = append(broker.trace, "retire")
 	broker.mutation.Unlock()
+	if broker.failRetire {
+		return errRelayAggregateCheckpointInvalid
+	}
 	return nil
 }
 

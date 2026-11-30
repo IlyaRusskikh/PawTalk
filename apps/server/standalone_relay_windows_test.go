@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,7 +21,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit, installedRoot string, managedInput bool) {
+func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genesis, directory, port, livekit, installedRoot string,
+	managedInput, terminalCheckpoint bool) {
 	t.Helper()
 	if !filepath.IsAbs(directory) || (installedRoot == "" && filepath.Base(directory) != "fixture-server") || !filepath.IsAbs(livekit) {
 		t.Fatal("invalid standalone fixture paths")
@@ -45,11 +49,18 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	if err != nil {
 		t.Fatal(err)
 	}
+	databaseName, processLimit := "membership.db", 25*time.Second
+	if terminalCheckpoint {
+		databaseName, processLimit = membershipDatabaseFile, time.Minute
+		if err := saveState(directory, state); err != nil {
+			t.Fatal(err)
+		}
+	}
 	certificate, fingerprint, err := stateCertificate(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), processLimit)
 	defer cancel()
 	if managedInput {
 		if os.Getenv("PAWTALK_MANAGED_STDIN") != "true" {
@@ -59,7 +70,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 		defer stop()
 		defer context.AfterFunc(shutdown, cancel)()
 	}
-	store, err := openMembershipStore(filepath.Join(directory, "membership.db"))
+	store, err := openMembershipStore(filepath.Join(directory, databaseName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +127,28 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	if err := os.WriteFile(filepath.Join(directory, "fixture-tls.pem"), []byte(state.Certificate), 0600); err != nil {
 		t.Fatal(err)
 	}
+
+	ownerWithPolicy := func(policy standaloneRelayPolicy) standaloneRelayOwner {
+		return func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+			if installedRoot != "" {
+				return prepareStandaloneWindowsInstalledRelay(ctx, store, installedRoot, directory, windows.Handle(handle), user.User.Sid,
+					binding, genesis, policy, func(file windows.Handle, _ bool) bool {
+						descriptor, err := windows.GetSecurityInfo(file, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+						if err != nil {
+							return false
+						}
+						owner, _, err := descriptor.Owner()
+						return err == nil && owner != nil && owner.Equals(user.User.Sid)
+					})
+			}
+			return prepareStandaloneWindowsRelay(ctx, store, windows.Handle(handle), user.User.Sid, binding, genesis, policy)
+		}
+	}
+	if terminalCheckpoint {
+		serveWindowsRelayTerminalFixture(t, ctx, runtime, state, certificate, directory, binding, policy, ownerWithPolicy, listener)
+		return
+	}
+
 	go func() {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
@@ -133,20 +166,7 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	}()
 	policy, exchangeDevices := enhancedManagedRelayExchangePolicy(t, policy, scope)
 	ready := make(chan relayDeviceMailbox, 1)
-	relayOwner := provisionedManagedRelayExchangeOwner(func(ctx context.Context, store *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
-		if installedRoot != "" {
-			return prepareStandaloneWindowsInstalledRelay(ctx, store, installedRoot, directory, windows.Handle(handle), user.User.Sid,
-				binding, genesis, policy, func(file windows.Handle, _ bool) bool {
-					descriptor, err := windows.GetSecurityInfo(file, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-					if err != nil {
-						return false
-					}
-					owner, _, err := descriptor.Owner()
-					return err == nil && owner != nil && owner.Equals(user.User.Sid)
-				})
-		}
-		return prepareStandaloneWindowsRelay(ctx, store, windows.Handle(handle), user.User.Sid, binding, genesis, policy)
-	}, exchangeDevices, ready)
+	relayOwner := provisionedManagedRelayExchangeOwner(ownerWithPolicy(policy), exchangeDevices, ready)
 	ended := make(chan error, 1)
 	go func() {
 		ended <- serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, directory, relayOwner, listener)
@@ -165,5 +185,101 @@ func runWindowsRelayStandaloneFixture(t *testing.T, inherited, rawBinding, genes
 	<-ctx.Done()
 	if managedInput && ctx.Err() != context.Canceled {
 		t.Fatal("managed stop did not cancel the Server before its deadline")
+	}
+}
+
+type windowsTerminalFixtureBroker struct {
+	*testFinalAggregateRelayBroker
+	binding relayHostBinding
+	ready   chan struct{}
+}
+
+func (broker *windowsTerminalFixtureBroker) freezeFinalRelayBrokerCheckpoint(ctx context.Context,
+	request relaySQLiteCheckpointRequest) (relayFinalFrozenBrokerCheckpoint, error) {
+	if request.Binding != broker.binding {
+		return nil, errRelayAggregateCheckpointInvalid
+	}
+	select {
+	case <-broker.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	broker.request = request
+	return broker.testFinalAggregateRelayBroker.freezeFinalRelayBrokerCheckpoint(ctx, request)
+}
+
+func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime *protectedRuntime, state serverState,
+	certificate tls.Certificate, directory string, binding relayHostBinding, policy standaloneRelayPolicy,
+	ownerWithPolicy func(standaloneRelayPolicy) standaloneRelayOwner, listener net.Listener) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	broker := &windowsTerminalFixtureBroker{
+		testFinalAggregateRelayBroker: &testFinalAggregateRelayBroker{
+			testAggregateRelayBroker: &testAggregateRelayBroker{relayFriendRequestTestBroker: &relayFriendRequestTestBroker{}},
+		},
+		binding: binding,
+		ready:   make(chan struct{}),
+	}
+	policy.broker = broker
+	policy.checkpoint = &relayCheckpointWirePolicy{
+		maxAttachments:     2,
+		maxBrokerBytes:     1024,
+		retainUntilRelease: true,
+		requirePaused: func(observed relayHostBinding) error {
+			if observed != binding {
+				return errRelayCheckpointWireDenied
+			}
+			return ctx.Err()
+		},
+	}
+	base := ownerWithPolicy(policy)
+	ready := make(chan relayDeviceMailbox, 1)
+	relayOwner := func(ctx context.Context, store *membershipStore, room string) (*relayMailboxHTTPHandler, func(), error) {
+		handler, release, err := base(ctx, store, room)
+		if err != nil {
+			return nil, nil, err
+		}
+		broker.gate = handler.mailbox.gate
+		close(broker.ready)
+		ready <- handler.mailbox
+		return handler, release, nil
+	}
+	ended := make(chan struct{})
+	var serverError error
+	go func() {
+		serverError = serveStandaloneRuntimeForOwner(ctx, runtime, state, certificate, directory, relayOwner, listener)
+		close(ended)
+	}()
+	defer func() {
+		cancel()
+		<-ended
+		if serverError != nil {
+			t.Error(serverError)
+		}
+	}()
+	mailbox := waitManagedRelayExchangeMailbox(t, ctx, ready)
+	peer := managedRelayExchangePeer(t, ctx, listener.Addr().String(), certificate)
+	if err := peer.connection.Close(); err != nil {
+		t.Fatal(err)
+	}
+	head, err := mailbox.gate.authority.readStartupHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "fixture-checkpoint-ready"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	<-ctx.Done()
+	if ctx.Err() != context.Canceled {
+		t.Fatal("checkpoint Manager did not stop the Server through managed stdin", ctx.Err())
+	}
+	<-ended
+	if !slices.Contains(broker.trace, "verify") || !slices.Contains(broker.trace, "retire") || slices.Contains(broker.trace, "close") {
+		t.Fatalf("checkpoint broker was not verified and retired: %v", broker.trace)
 	}
 }
