@@ -88,7 +88,7 @@ func TestWindowsRelayRecoveryVerificationTransfersExactDirectory(t *testing.T) {
 	checkpoint := windowsRelayRecoveryVerification{
 		archiveSQLite: filepath.Join(candidate, "retired.sqlite"), revision: 4,
 		operation: strings.Repeat("c", 64), authorityDigest: strings.Repeat("d", 64), sqliteDigest: strings.Repeat("e", 64),
-		manifest: []byte("[]"),
+		restoreOperation: strings.Repeat("f", 64), manifest: []byte("[]"),
 	}
 	for _, behavior := range []string{"exact", "extra", "failed"} {
 		t.Run(behavior, func(t *testing.T) {
@@ -101,6 +101,122 @@ func TestWindowsRelayRecoveryVerificationTransfersExactDirectory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowsRelayRestoreMarkerPinsExactCreatedCandidate(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := "pawtalk-012345abcdef"
+	volume := project + "-restore-abcdef012345"
+	control := filepath.Join(root, "control")
+	candidate := filepath.Join(root, "data", volume)
+	foreign := filepath.Join(root, "foreign", volume)
+	for _, directory := range []string{control, candidate, foreign} {
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directories, err := pinWindowsRelayLaunchDirectories(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directories.close()
+	room := directories[len(directories)-1]
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(room, &info); err != nil {
+		t.Fatal(err)
+	}
+	operation := strings.Repeat("a", 64)
+	index := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	body := fmt.Sprintf(`{"schema":1,"project":%q,"volume":%q,"restoreOperation":%q,"volumeSerial":"%08x","fileIndex":"%016x"}`,
+		project, volume, operation, info.VolumeSerialNumber, index)
+	path := filepath.Join(control, volume+".relay-restore.json")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The real native transaction pins are used here. ACL qualification for a
+	// disposable elevated Windows installation is exercised separately.
+	authorize := func(windows.Handle) bool { return true }
+	marker, parents, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, operation, authorize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("marker cannot change while pinned", func(t *testing.T) {
+		if err := os.WriteFile(path, []byte(body), 0600); err == nil {
+			t.Fatal("pinned marker accepted a write")
+		}
+		if err := os.Rename(path, path+".retired"); err == nil {
+			t.Fatal("pinned marker accepted a rename")
+		}
+	})
+	if err := marker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	parents.close()
+	t.Run("pinned control ACLs are required", func(t *testing.T) {
+		checks := 0
+		denyControl := func(handle windows.Handle) bool {
+			checks++
+			_, isMarker := windowsRelayFinalLaunchPath(handle, path, false)
+			return isMarker
+		}
+		if _, _, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, operation, denyControl); err == nil || checks != 2 {
+			t.Fatalf("marker under unqualified control was accepted: %v (checks %d)", err, checks)
+		}
+	})
+	t.Run("same-name replacement", func(t *testing.T) {
+		replacement, err := pinWindowsRelayLaunchDirectories(foreign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer replacement.close()
+		if _, _, err := pinWindowsRelayRestoreMarker(control, foreign, replacement[len(replacement)-1], project, operation, authorize); err == nil {
+			t.Fatal("marker accepted a different directory with the same volume name")
+		}
+	})
+	for _, variant := range []struct{ name, body, operation string }{
+		{"foreign operation", body, strings.Repeat("b", 64)},
+		{"unknown field", body[:len(body)-1] + `,"extra":true}`, operation},
+		{"duplicate field", body[:len(body)-1] + `,"schema":1}`, operation},
+		{"oversized marker", body + strings.Repeat(" ", windowsRelayRestoreMarkerLimit), operation},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(variant.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, variant.operation, authorize); err == nil {
+				t.Fatal("invalid restore marker was accepted")
+			}
+		})
+	}
+	t.Run("managed control marker and parent DACL", func(t *testing.T) {
+		if !windows.GetCurrentProcessToken().IsElevated() {
+			t.Skip("requires elevated changes to disposable control ACLs")
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := applySecurity(control, "GRGX"); err != nil {
+			t.Fatal(err)
+		}
+		if err := applySecurity(path, "GRGX"); err != nil {
+			t.Fatal(err)
+		}
+		marker, parents, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, operation, windowsRelayRegistrationAnchorSecurity)
+		if err != nil {
+			t.Fatalf("Manager-control marker should be readable by LocalService: %v", err)
+		}
+		marker.Close()
+		parents.close()
+		if err := applySecurity(path, "0x1301bf"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, operation, windowsRelayRegistrationAnchorSecurity); err == nil {
+			t.Fatal("marker writeable by LocalService accepted")
+		}
+	})
 }
 
 func TestWindowsRelayRecoveryVerifiesPrivateImportWithCompiledServer(t *testing.T) {
@@ -175,14 +291,16 @@ func TestWindowsRelayRecoveryVerifiesPrivateImportWithCompiledServer(t *testing.
 	checkpoint := windowsRelayRecoveryVerification{
 		archiveSQLite: filepath.Join(source, "retired.sqlite"), revision: int64(expected.Head.Revision),
 		operation: expected.Head.Operation, authorityDigest: expected.Head.Digest, sqliteDigest: expected.SQLiteSHA256,
-		manifest: manifest.Attachments,
+		restoreOperation: strings.Repeat("a", 64), manifest: manifest.Attachments,
 	}
-	selection := filepath.Join(install, "var", "lib", "pawtalk-manager", "runtime.json")
+	control := filepath.Join(install, "var", "lib", "pawtalk-manager")
+	selection := filepath.Join(control, "runtime.json")
 	currentRoom := filepath.Join(data, project, "state.json")
 	candidateDB := filepath.Join(candidate, "membership-v2.sqlite")
 	original := map[string][]byte{
 		selection: read(selection), currentRoom: read(currentRoom), candidateDB: read(candidateDB),
-		checkpoint.archiveSQLite: read(checkpoint.archiveSQLite),
+		checkpoint.archiveSQLite:                             read(checkpoint.archiveSQLite),
+		filepath.Join(control, volume+".relay-restore.json"): read(filepath.Join(control, volume+".relay-restore.json")),
 	}
 	if string(read(candidate+".owner")) != project {
 		t.Fatal("private import did not publish its volume owner")
@@ -194,6 +312,27 @@ func TestWindowsRelayRecoveryVerifiesPrivateImportWithCompiledServer(t *testing.
 			t.Fatal(err)
 		}
 		defer directories.close()
+		// The Python fixture is intentionally current-user/no SCM, so use
+		// real file pins with ACL admission confined to the elevated test.
+		owner, ownerParents, err := pinWindowsRelayRestoreOwner(candidate, project, func(windows.Handle) bool { return true })
+		if err != nil {
+			if want {
+				t.Fatalf("compiled recovery owner: %v", err)
+			}
+			return
+		}
+		defer ownerParents.close()
+		defer owner.Close()
+		marker, parents, err := pinWindowsRelayRestoreMarker(control, candidate, directories[len(directories)-2],
+			project, details.restoreOperation, func(windows.Handle) bool { return true })
+		if err != nil {
+			if want {
+				t.Fatalf("compiled recovery marker: %v", err)
+			}
+			return
+		}
+		defer parents.close()
+		defer marker.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		command := exec.CommandContext(ctx, serverExe, "relay-recovery-verify-windows")
@@ -205,6 +344,23 @@ func TestWindowsRelayRecoveryVerifiesPrivateImportWithCompiledServer(t *testing.
 		}
 	}
 	t.Run("exact checkpoint and imported payload", func(t *testing.T) { verify(t, checkpoint, true) })
+	t.Run("incomplete owner publication", func(t *testing.T) {
+		path := candidate + ".owner"
+		if err := os.Rename(path, path+".fixture"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Rename(path+".fixture", path); err != nil {
+				t.Error(err)
+			}
+		})
+		verify(t, checkpoint, false)
+	})
+	t.Run("different restore operation", func(t *testing.T) {
+		other := checkpoint
+		other.restoreOperation = strings.Repeat("b", 64)
+		verify(t, other, false)
+	})
 	t.Run("different local authority revision", func(t *testing.T) {
 		other := checkpoint
 		other.revision++

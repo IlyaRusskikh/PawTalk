@@ -1,4 +1,5 @@
 """Restore a verified Windows Relay candidate without selecting or starting it."""
+from contextlib import contextmanager
 import io
 import json
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
+from pawtalk_manager import native
 from pawtalk_manager.native import NativeRuntime
 
 
@@ -27,6 +29,7 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.candidate = {'project': self.project, 'volume': self.project + '-restore-abcdef012345'}
         self.data = self.runtime.data(self.candidate)
         self.owner = self.data.with_name(self.data.name + '.owner')
+        self.creation = native._candidate_record_path(self.runtime.control, self.data)
         self.current = self.data.with_name(self.project)
         self.current.mkdir(parents=True)
         (self.current / 'state.json').write_bytes(b'current room data')
@@ -38,6 +41,13 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         for module in ('native', 'config'):
             self.enterContext(patch(f'pawtalk_manager.{module}.secure'))
         self.host = self.enterContext(patch('pawtalk_manager.native.host', side_effect=AssertionError('unexpected SCM request')))
+        if sys.platform != 'win32':
+            @contextmanager
+            def fixture_directory_pin(directory):
+                info = directory.stat()
+                yield {'volumeSerial': f'{info.st_dev:08x}', 'fileIndex': f'{info.st_ino:016x}'}
+
+            self.enterContext(patch.object(native, '_pin_candidate_directory', fixture_directory_pin))
 
     def archive(self, *, files=None, members=(), mode='w', archive_format=tarfile.USTAR_FORMAT):
         stream = io.BytesIO()
@@ -73,7 +83,48 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.assertEqual((self.data / cipher.name).read_bytes(), payload)
         for name, body in self.room_files.items():
             self.assertEqual((self.data / name).read_bytes(), body)
+        self.assertEqual(json.loads(self.creation.read_text())['restoreOperation'], self.operation)
         self.assert_room_unchanged()
+
+    def test_selection_requires_exact_restore_operation_and_created_directory(self):
+        with self.archive() as source:
+            self.stage(source)
+        selected = {**self.candidate, 'relayRoomRestoreOperation': self.operation}
+        with self.assertRaisesRegex(ValueError, 'must be selected with its creation record'):
+            self.runtime.check_volume(self.candidate)
+        self.runtime.check_volume(selected)
+        with self.assertRaisesRegex(ValueError, 'does not match the selected volume'):
+            self.runtime.check_volume({**selected, 'relayRoomRestoreOperation': 'b' * 64})
+
+        # A same-name directory and unchanged owner witness cannot replace
+        # the directory object whose creation was recorded by Manager.
+        self.data.rename(self.data.with_name(self.data.name + '-original'))
+        self.data.mkdir()
+        with self.assertRaisesRegex(ValueError, 'does not match the selected volume'):
+            self.runtime.check_volume(selected)
+        self.assert_room_unchanged()
+
+    def test_incomplete_creation_records_cannot_be_reused_or_selected(self):
+        self.creation.write_text('{}')
+        with self.archive() as source, self.assertRaisesRegex(ValueError, 'creation record already exists'):
+            self.stage(source)
+        self.assertFalse(self.data.exists())
+        self.assertFalse(self.owner.exists())
+        self.assert_room_unchanged()
+
+    def test_service_child_does_not_launch_a_candidate_with_a_different_operation(self):
+        with self.archive() as source:
+            self.stage(source)
+        selected = {**self.candidate, 'relayRoomRestoreOperation': 'b' * 64}
+        data = json.dumps({'state': selected, 'config': {}})
+        self.selection.write_text(data)
+        with (patch.object(native, 'require_compatible_relay_server'),
+              patch.object(native.subprocess, 'Popen') as spawn,
+              self.assertRaisesRegex(ValueError, 'does not match the selected volume')):
+            native.serve(self.root)
+        self.assertEqual(self.selection.read_text(), data)
+        spawn.assert_not_called()
+        self.host.assert_not_called()
 
     def candidate_write_root(self):
         return Path('\\\\?\\' + str(self.data)) if sys.platform == 'win32' else self.data
@@ -114,6 +165,7 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.assertEqual(protect.call_args_list, [call(self.data), call(protected_generation)])
         self.assertEqual(list(protected_generation.iterdir()), [])
         self.assertFalse(self.owner.exists())
+        self.assertFalse(self.creation.exists())
         self.assert_room_unchanged()
 
     def test_rejects_case_conflicts_and_noncanonical_windows_member_names(self):
@@ -243,6 +295,8 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.runtime.import_backup(self.candidate, path)
         self.assertEqual(self.owner.read_text(), self.project)
         self.assertEqual((self.data / 'state.json').read_bytes(), b'legacy room data')
+        self.assertFalse(self.creation.exists())
+        self.runtime.check_volume(self.candidate)
         self.assert_room_unchanged()
 
 

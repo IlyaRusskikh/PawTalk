@@ -11,6 +11,7 @@ import tarfile
 import time
 import zipfile
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from pathlib import Path
 from .config import atomic, save, source_file
 from .platforms import host, admin, protect, secure
@@ -180,6 +181,63 @@ def schedule_manager_installer(controller,installer):
         xml.unlink(missing_ok=True)
 
 
+def _candidate_record_path(control, directory):
+    return control / (directory.name + '.relay-restore.json')
+
+
+@contextmanager
+def _pin_candidate_directory(directory):
+    from ctypes import Structure, WinDLL, WinError, byref, get_last_error
+    from ctypes import wintypes as w
+
+    class FileInformation(Structure):
+        _fields_ = [('attributes', w.DWORD), ('created', w.FILETIME), ('accessed', w.FILETIME),
+                    ('modified', w.FILETIME), ('serial', w.DWORD), ('sizeHigh', w.DWORD),
+                    ('sizeLow', w.DWORD), ('links', w.DWORD), ('indexHigh', w.DWORD), ('indexLow', w.DWORD)]
+
+    api = WinDLL('kernel32', use_last_error=True)
+    api.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    api.CreateFileW.restype = w.HANDLE
+    api.GetFileInformationByHandle.argtypes = (w.HANDLE, w.LPVOID)
+    api.GetFileInformationByHandle.restype = w.BOOL
+    api.CloseHandle.argtypes = (w.HANDLE,)
+    api.CloseHandle.restype = w.BOOL
+
+    read_attributes, share_read_write, open_existing = 0x80, 3, 3
+    open_directory, open_reparse_point = 0x02000000, 0x00200000
+    handle = api.CreateFileW(str(directory), read_attributes, share_read_write, None, open_existing,
+                             open_directory | open_reparse_point, None)
+    if handle == w.HANDLE(-1).value:
+        raise WinError(get_last_error())
+    try:
+        info = FileInformation()
+        if not api.GetFileInformationByHandle(handle, byref(info)):
+            raise WinError(get_last_error())
+        if not info.attributes & 0x10 or info.attributes & 0x400 or not (info.indexHigh or info.indexLow):
+            raise ValueError('Unsafe Windows Relay restore directory')
+        yield {'volumeSerial': f'{info.serial:08x}', 'fileIndex': f'{info.indexHigh:08x}{info.indexLow:08x}'}
+    finally:
+        api.CloseHandle(handle)
+
+
+def _candidate_creation_record(directory, state, operation, identity):
+    if (not isinstance(operation, str) or not re.fullmatch(r'[a-f0-9]{64}', operation)
+            or not re.fullmatch(re.escape(state['project']) + r'-restore-[a-f0-9]{12}', directory.name)):
+        raise ValueError('Invalid Windows Relay restore operation')
+    return {'schema': 1, 'project': state['project'], 'volume': directory.name,
+            'restoreOperation': operation, **identity}
+
+
+def _verify_candidate_creation(control, directory, state, operation):
+    record = _read_relay_record(_candidate_record_path(control, directory), 512, 'Windows Relay restore creation record')
+    if record is not None and type(record.get('schema')) is int:
+        with _pin_candidate_directory(directory) as identity:
+            expected = _candidate_creation_record(directory, state, operation, identity)
+            if record == expected:
+                return
+    raise ValueError('Windows Relay restore creation record does not match the selected volume')
+
+
 class NativeRuntime:
     def __init__(self,root):
         self.root = Path(root)
@@ -245,6 +303,7 @@ class NativeRuntime:
             owner = volume.with_name(volume.name + '.owner')
             if _read_relay_file(owner, 64, 'Windows Relay data owner') != state['project'].encode('ascii'):
                 raise ValueError('Windows Relay data directory ownership mismatch')
+            self.check_relay_candidate_selection(state)
         else:
             self.check_volume(state)
         marker = _read_relay_record(binary.parent/'verified.json', 16 * 1024, 'installed Windows Server marker')
@@ -360,6 +419,25 @@ class NativeRuntime:
         directory = self.data(state)
         if not directory.is_dir() or (directory.parent/(state['volume']+'.owner')).read_text() != state['project']:
             raise ValueError('Data directory ownership mismatch')
+        self.check_relay_candidate_selection(state)
+
+    def check_relay_candidate_selection(self, state):
+        directory = self.data(state)
+        if 'relayRoomRestoreOperation' in state:
+            self.verify_restored_volume(state, state['relayRoomRestoreOperation'])
+        elif directory.name != state['project']:
+            try:
+                _candidate_record_path(self.control, directory).lstat()
+            except FileNotFoundError:
+                return
+            raise ValueError('Windows Relay restore candidate must be selected with its creation record')
+
+    def verify_restored_volume(self, state, restore_operation):
+        directory = self.data(state)
+        owner = directory.with_name(directory.name + '.owner')
+        if _read_relay_file(owner, 64, 'Windows Relay data owner') != state['project'].encode('ascii'):
+            raise ValueError('Windows Relay data directory ownership mismatch')
+        _verify_candidate_creation(self.control, directory, state, restore_operation)
 
     def prepare(self,state,config):
         require_compatible_relay_server(self.control, state, windows=True)
@@ -515,12 +593,13 @@ class NativeRuntime:
         # through validation and extraction, under the Manager operation lock.
         _verify_room_archive_members(source, deadline, windows=True)
         marker = directory.with_name(directory.name + '.owner')
-        try:
-            marker.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise ValueError('Windows Relay restore candidate owner already exists')
+        creation = _candidate_record_path(self.control, directory)
+        for reservation in (marker, creation):
+            try:
+                reservation.lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError('Windows Relay restore candidate owner or creation record already exists')
         _remaining_relay_host_window(deadline, 'Windows Relay candidate import')
         try:
             directory.mkdir()
@@ -556,11 +635,13 @@ class NativeRuntime:
                 destination.flush()
                 os.fsync(destination.fileno())
 
-        _verify_room_archive_members(source, deadline, addfile=add_member, windows=True)
-        _remaining_relay_host_window(deadline, 'Windows Relay candidate import')
-        # The operation lock and exclusive volume creation reserve the marker.
-        # Publication uses the same protected atomic write as other volumes.
-        atomic(marker, state['project'].encode('ascii'))
+        with _pin_candidate_directory(directory) as identity:
+            _verify_room_archive_members(source, deadline, addfile=add_member, windows=True)
+            _remaining_relay_host_window(deadline, 'Windows Relay candidate import')
+            # The restore token stays in private Manager storage, outside the
+            # volume and outside archives created from it.
+            save(creation, _candidate_creation_record(directory, state, operation, identity))
+            atomic(marker, state['project'].encode('ascii'))
 
     def compose(self,state,config,*args):
         if args == ('restart','server'):
@@ -580,6 +661,8 @@ def serve(root):
     selected = json.loads((control/'runtime.json').read_text())
     state,config = selected['state'],selected['config']
     require_compatible_relay_server(control, state, windows=True)
+    if 'relayRoomRestoreOperation' in state or 'volume' in state and state['volume'] != state.get('project'):
+        runtime.check_relay_candidate_selection(state)
     runtime.verify_image(state)
     logs = Path(root)/'var/log/pawtalk'
     logs.mkdir(parents=True,exist_ok=True)

@@ -14,9 +14,13 @@ export const managerSourceFiles = {
   'THIRD_PARTY_NOTICES.md': 'THIRD_PARTY_NOTICES.md',
 };
 
+const windowsRelayModules = [
+  'relay_host_worker', 'relay_checkpoint', 'relay_checkpoint_archive', 'relay_checkpoint_storage',
+  'relay_checkpoint_wire', 'relay_final_checkpoint',
+];
 const windowsBootstrapFiles = {
   ...managerSourceFiles,
-  'manager/pawtalk_manager/relay_host_worker.py': 'apps/manager/linux/pawtalk_manager/relay_host_worker.py',
+  ...Object.fromEntries(windowsRelayModules.map(name => ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
 
 export async function stageManagerSource(root, destination, { windowsBootstrap = false } = {}) {
