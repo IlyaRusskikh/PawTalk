@@ -52,6 +52,10 @@ async function test(window) {
     assert.equal(await run("document.activeElement.id"), 'home-friends-title');
     assert.equal(await run("document.activeElement.textContent"), 'Личный профиль PawTalk');
   }
+  // The smoke app starts hidden. Paw reveals its workspace only in the foreground.
+  window.show();
+  window.focus();
+  window.webContents.focus();
   await until("!!document.querySelector('.friends-nav-friends[aria-current=page]')", 'first Paw visit opens Friends');
   window.hide();
   const secondEnv={...process.env};delete secondEnv.ELECTRON_RUN_AS_NODE;
@@ -369,6 +373,8 @@ async function test(window) {
   powerMonitor.emit('suspend');await wait(1500);
   await until("![...document.querySelectorAll('.member-channel')].find(e=>e.textContent.includes('QA voice')).disabled",'suspended join settles');
   assert.equal(await run("!!document.querySelector('.member-audio-buttons .person-network')"),false,'suspend cancels pending join');
+  // Complete the simulated power cycle before exercising Paw during the call.
+  powerMonitor.emit('resume');
   await run("document.querySelector('.member-audio-buttons [aria-label=\"Включить микрофон\"]')?.click()");
   // A genuine SDK connection, E2EE worker and synthetic microphone, not a UI mock.
   await run("[...document.querySelectorAll('.member-channel')].find(e=>e.textContent.includes('QA voice')).click()");
