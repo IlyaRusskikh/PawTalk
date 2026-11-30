@@ -289,7 +289,7 @@ class _RelayFinalCheckpointPublisher:
                     raise ValueError('Unable to resume the exact Relay writer')
                 return following
 
-    def record_retirement(self, record, stop_writer, deadline):
+    def record_retirement(self, record, stop_writer, deadline, *, before_commit=None):
         """Only the pinned capture can stop the writer with its fence still held."""
         with self._serialized(deadline):
             if record.phase != 'final' or _read_durable_checkpoint_record(self._controller, deadline) != record:
@@ -301,7 +301,9 @@ class _RelayFinalCheckpointPublisher:
             with lock(self._controller.relay_recovery.lock_file,
                       timeout=_remaining_relay_host_window(deadline, 'checkpoint retirement')):
                 _check_host_checkpoint_scope_locked(self._controller, record.request)
+                retired = replace(record, revision=record.revision + 1, phase='retired')
+                if before_commit is not None:
+                    before_commit(retired, deadline)
                 with _checkpoint_transaction(self._path, deadline) as (database, _):
-                    retired = replace(record, revision=record.revision + 1, phase='retired')
                     _write_record(database, record, retired)
                 return retired

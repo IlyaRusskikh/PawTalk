@@ -31,7 +31,8 @@ from pawtalk_manager.relay_checkpoint_archive import (
     RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
     _verify_room_archive_members, _with_current_relay_checkpoint_archive,
     export_relay_process_checkpoint, export_relay_process_recovery_pair,
-    prepare_relay_recovery_room, stage_relay_recovery_room, verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
+    prepare_relay_recovery_room, publish_retired_relay_room, stage_relay_recovery_room,
+    verify_relay_checkpoint_archive, verify_relay_process_recovery_pair,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
     accept_relay_checkpoint_peer, capture_relay_checkpoint_receipt, capture_retained_relay_checkpoint_receipt,
@@ -541,7 +542,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             record = _read_record(database)
             self.assertEqual((record.phase, record.revision), ('retired', 2))
 
-    def terminal_export(self, *, fail_stop=False, pair_room=None):
+    def terminal_export(self, *, fail_stop=False, pair_room=None, fail_room=False):
         expected = self.request.wire()
         with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained') as (listener, process, child), patch(
                 'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID']):
@@ -558,6 +559,8 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 states.append((stopped, deadline))
 
             process._checkpoint_stop_verifier = verify
+            process._checkpoint_stop_epoch = ('c' * 64, process.peer[0], '2026-11-30T00:00:00.123456789Z')
+            process._checkpoint_stop_volume = self.scope.manager.state()['volume']
             options = dict(binding=expected['Binding'], head=expected['Head'], state_binding=expected['StateBinding'],
                            secret=self.scope.secret, attachment_limit=2, byte_limit=2**24, broker_limit=1024,
                            deadline=deadline, staging_fd=staging_fd, retire_writer=True,
@@ -575,16 +578,21 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             else:
                 options.pop('retire_writer')
                 with patch.object(self.scope.manager.runtime, 'export_retired_relay_volume', side_effect=pair_room):
-                    path = export_relay_process_recovery_pair(self.scope.manager, listener, process, room_byte_limit=64*1024, **options)
+                    if fail_room:
+                        with self.assertRaises(RelayCheckpointRoomExportFailed) as raised:
+                            export_relay_process_recovery_pair(self.scope.manager, listener, process, room_byte_limit=64*1024, **options)
+                        path = raised.exception.archive_path
+                    else:
+                        path = export_relay_process_recovery_pair(self.scope.manager, listener, process, room_byte_limit=64*1024, **options)
             self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
             self.assertEqual(child.stdout.read(), b'R')
-            self.assertEqual([stopped for stopped, _ in states], [False, True])
+            self.assertEqual([stopped for stopped, _ in states], [False, True] + ([True] if pair_room is not None else []))
             self.assertLess(states[0][1], deadline)
             self.assertEqual(states[1][1], deadline)
             return path, deadline
 
     def test_terminal_pair_binds_stopped_room_to_the_exact_relay_archive(self):
-        room = b'fixture stopped Community archive'
+        room = self.room_tar()
 
         def export(installed, stream, *, process, deadline, byte_limit):
             self.assertEqual(installed['project'], self.scope.binding['project'])
@@ -601,6 +609,59 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
         archive = path.parent.parent / ('relay-checkpoint-' + record['checkpointOperation'] + '.tar')
         self.assertEqual(record['relaySHA256'], hashlib.sha256(archive.read_bytes()).hexdigest())
         self.assertEqual(record['checkpointRevision'], 2)
+
+    def test_terminal_room_publication_retries_only_the_exact_stopped_epoch(self):
+        manager = self.scope.manager
+        room = self.room_tar()
+        def fail_room(installed, stream, **_options):
+            stream.write(room[:512])
+            raise OSError('fixture interruption during export')
+
+        archive, _ = self.terminal_export(pair_room=fail_room, fail_room=True)
+        operation = self.request.wire()['OperationID']
+        pair = archive.parent / ('relay-room-' + operation)
+        witness = archive.parent / 'relay-retired-writer.json'
+        self.assertFalse(pair.exists())
+        self.assertTrue(witness.is_file())
+        # Leave evidence of an interrupted process after it allocated a private staging directory.
+        pending = archive.parent / ('.relay-room-' + operation + '.pending')
+        pending.mkdir(mode=0o700)
+        partial = pending / 'room.tar'
+        partial.write_bytes(room[:512])
+        partial.chmod(0o600)
+        options = dict(deadline=time.monotonic()+12, attachment_limit=2, byte_limit=2**24, room_byte_limit=64*1024)
+
+        def export(installed, stream, *, process, deadline, **_options):
+            process.require_stopped_checkpoint_writer(installed['volume'], deadline)
+            stream.write(room)
+
+        with patch.object(manager.runtime, 'export_retired_relay_volume', side_effect=export) as exporter:
+            with (patch.object(runtime, '_verify_terminal_relay_epoch', side_effect=ValueError('container epoch changed')),
+                  self.assertRaisesRegex(ValueError, 'epoch changed')):
+                publish_retired_relay_room(manager, operation, **options)
+            self.assertFalse(pair.exists())
+            with patch.object(runtime, '_verify_terminal_relay_epoch') as verifier:
+                fsync = os.fsync
+                def lose_publication_confirmation(fd):
+                    if pair.exists() and Path(os.readlink(f'/proc/self/fd/{fd}')) == pair.parent:
+                        raise OSError('lost parent directory synchronization')
+                    fsync(fd)
+
+                with (patch('pawtalk_manager.relay_checkpoint_archive.os.fsync', side_effect=lose_publication_confirmation),
+                      self.assertRaisesRegex(OSError, 'lost parent directory synchronization')):
+                    publish_retired_relay_room(manager, operation, **options)
+                self.assertFalse(pending.exists())
+                self.assertEqual((pair / 'room.tar').read_bytes(), room)
+                synced = []
+                def confirm(fd):
+                    synced.append(Path(os.readlink(f'/proc/self/fd/{fd}')))
+                    fsync(fd)
+
+                with patch('pawtalk_manager.relay_checkpoint_archive.os.fsync', side_effect=confirm):
+                    self.assertEqual(publish_retired_relay_room(manager, operation, **options), pair / 'pair.json')
+                self.assertEqual(synced[-2:], [pair, pair.parent])
+                self.assertEqual(exporter.call_count, 2)  # Epoch refusal, then one export. The last call only verified the pair.
+                self.assertEqual(verifier.call_count, 2)
 
     def room_tar(self, *, unsafe=False, conflicts=()):
         bytes_out = BytesIO()
@@ -663,9 +724,13 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             self.fail('A retired archive remained eligible after invalidation')
 
     def test_pair_reader_rejects_unconfined_room_members_with_a_matching_digest(self):
+        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(self.room_tar()))
         room = self.room_tar(unsafe=True)
-        path, _ = self.terminal_export(pair_room=lambda _state, stream, **_options: stream.write(room))
-        operation = json.loads(path.read_bytes())['checkpointOperation']
+        receipt = json.loads(path.read_bytes())
+        operation = receipt['checkpointOperation']
+        path.with_name('room.tar').write_bytes(room)
+        receipt.update(roomBytes=len(room), roomSHA256=hashlib.sha256(room).hexdigest())
+        path.write_bytes(json.dumps(receipt, separators=(',', ':'), sort_keys=True).encode())
         with self.assertRaisesRegex(ValueError, 'Unsafe paired Community archive member'), self.verify_pair(operation):
             self.fail('An unsafe Room tar passed structural verification')
 

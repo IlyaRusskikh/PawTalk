@@ -11,6 +11,7 @@ import sys
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from .config import lock
 from .release import (DIGEST, IMAGE, loads, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
@@ -314,6 +315,7 @@ class RelayRuntimeProcess:
         self._checkpoint_staging = None
         self._checkpoint_stop_verifier = None
         self._checkpoint_stop_volume = None
+        self._checkpoint_stop_epoch = None
 
     @property
     def peer(self):
@@ -368,6 +370,12 @@ class RelayRuntimeProcess:
             raise ValueError('Relay checkpoint writer is still running')
         verify(stopped=True, deadline=deadline)
 
+    def stopped_checkpoint_epoch(self, volume, deadline):
+        self.require_stopped_checkpoint_writer(volume, deadline)
+        if self._checkpoint_stop_epoch is None:
+            raise ValueError('Relay Server has no verified stopped container epoch')
+        return self._checkpoint_stop_epoch
+
     def _bind_checkpoint_staging(self, descriptor, require_pinned):
         if self._checkpoint_staging is not None:
             raise ValueError('Relay Server checkpoint staging is already pinned')
@@ -388,6 +396,7 @@ class RelayRuntimeProcess:
         self._checkpoint_staging = None
         self._checkpoint_stop_verifier = None
         self._checkpoint_stop_volume = None
+        self._checkpoint_stop_epoch = None
         fd = self._fd
         if fd is not None:
             self._fd = None
@@ -479,6 +488,17 @@ def _verify_terminal_relay_epoch(epoch, volume, *, stopped, deadline, disable_re
         # Docker can briefly lag the kernel pidfd exit notification.
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     raise ValueError('Terminal Relay verification deadline expired')
+
+
+@dataclass(frozen=True)
+class RetiredRelayWriter:
+    epoch: tuple[str, int, str]
+    volume: str
+
+    def require_stopped_checkpoint_writer(self, volume, deadline):
+        if volume != self.volume:
+            raise ValueError('Retired Relay writer belongs to another room volume')
+        _verify_terminal_relay_epoch(self.epoch, self.volume, stopped=True, deadline=deadline)
 
 
 def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=None, checkpoint_state_binding=None,
@@ -952,6 +972,7 @@ class Runtime:
                 if terminal_checkpoint or terminal_checkpoint_on_request:
                     volume = state['volume']
                     process._checkpoint_stop_volume = volume
+                    process._checkpoint_stop_epoch = epoch
                     process._checkpoint_stop_verifier = lambda **checks: _verify_terminal_relay_epoch(
                         epoch, volume, disable_restart=terminal_checkpoint_on_request, **checks)
                 process.require_live()

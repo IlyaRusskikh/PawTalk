@@ -1300,6 +1300,18 @@ def relay_authority_command(controller, args):
             _ensure_relay_notify_unit(controller, _registered_relay_unit(controller))
             run(['systemctl', args.action, _RELAY_SUPERVISOR_SERVICE])
         return 0
+    if args.action == 'publish-room-checkpoint':
+        from .relay_checkpoint_archive import publish_retired_relay_room
+        if not args.yes:
+            raise ValueError('Relay room checkpoint publication requires confirmation')
+        with lock(controller.directory/'relay-registration.lock', timeout=5):
+            _registered_relay_unit(controller)
+            if _relay_supervisor_state() not in ('inactive', 'failed'):
+                raise ValueError('Relay supervisor must be stopped before retrying publication')
+            publish_retired_relay_room(controller, args.checkpoint, deadline=time.monotonic() + 300,
+                                       attachment_limit=4096, byte_limit=64 * 1024**3, room_byte_limit=64 * 1024**3)
+        print(json.dumps({'status': 'published', 'checkpointOperation': args.checkpoint}))
+        return 0
     _registered_relay_unit(controller)
     if args.action == 'checkpoint-room':
         from .relay_checkpoint_operator import request_relay_checkpoint
@@ -1394,6 +1406,9 @@ def arguments(argv):
     relay_reset.add_argument('--yes', action='store_true', required=True)
     checkpoint = relay_action.add_parser('checkpoint-room', help='Stop the current Server and publish a paired recovery archive')
     checkpoint.add_argument('--yes', action='store_true', required=True, help='confirm stopping Community and Relay')
+    publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')
+    publish_checkpoint.add_argument('--checkpoint', required=True)
+    publish_checkpoint.add_argument('--yes', action='store_true', required=True)
     room_candidate = relay_action.add_parser('room-candidate')
     room_candidate.add_argument('--checkpoint', required=True)
     candidate_action = room_candidate.add_mutually_exclusive_group()

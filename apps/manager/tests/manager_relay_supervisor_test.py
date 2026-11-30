@@ -53,6 +53,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             ['relay-authority', 'register', '--unit', 'other.service'],
             ['relay-authority', 'supervise', '--runtime-root', '/tmp/fake'],
             ['relay-authority', 'checkpoint-room'],
+            ['relay-authority', 'publish-room-checkpoint', '--checkpoint', 'a' * 32],
             ['relay-authority', 'checkpoint-room', '--yes', '--output', '/tmp/foreign'],
         ):
             with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -385,6 +386,27 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'active supervisor'):
                             cli.relay_authority_command(self.controller, self.arguments('checkpoint-room', '--yes'))
                         request.assert_not_called()
+                atomic.assert_not_called()
+
+    def test_publish_room_checkpoint_requires_stopped_registered_supervisor(self):
+        checkpoint = 'c' * 32
+        for state in ('active', 'inactive'):
+            with self.subTest(state=state):
+                stack, atomic, run = self.host_operations()
+                with stack, redirect_stdout(io.StringIO()) as output:
+                    stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat()))
+                    stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
+                    publish = stack.enter_context(patch('pawtalk_manager.relay_checkpoint_archive.publish_retired_relay_room'))
+                    args = self.arguments('publish-room-checkpoint', '--checkpoint', checkpoint, '--yes')
+                    run.return_value = (state + '\n').encode()
+                    if state == 'active':
+                        with self.assertRaisesRegex(ValueError, 'must be stopped'):
+                            cli.relay_authority_command(self.controller, args)
+                        publish.assert_not_called()
+                    else:
+                        self.assertEqual(cli.relay_authority_command(self.controller, args), 0)
+                        self.assertEqual(publish.call_args.args, (self.controller, checkpoint))
+                        self.assertEqual(json.loads(output.getvalue()), {'status': 'published', 'checkpointOperation': checkpoint})
                 atomic.assert_not_called()
 
     def test_supervise_requires_a_notification_address_before_starting(self):

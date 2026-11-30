@@ -8,6 +8,7 @@ import json
 import math
 import ntpath
 import os
+import re
 import secrets
 import stat
 import sys
@@ -28,6 +29,7 @@ from .relay_final_checkpoint import (
     _CheckpointRecord, _LOCK_FILE, _STATE_LIMIT, _manifest_bytes, _parse_checkpoint_record, _read_durable_checkpoint_record,
 )
 from .release import loads
+from .runtime import RetiredRelayWriter
 
 
 _ARCHIVE_FORMAT = 'pawtalk-relay-recovery-evidence-v2'
@@ -37,6 +39,7 @@ _PAIR_LIMIT = 1024
 _ROOM_CANDIDATE_FILE = 'relay-room-candidate.json'
 _ROOM_CANDIDATE_LIMIT = 4096
 _WINDOWS_PAYLOAD_PREFIX = 'relay-payload-'
+_RETIRED_WRITER_FILE = 'relay-retired-writer.json'
 
 
 class RelayCheckpointExportResumeUnknown(RuntimeError):
@@ -257,7 +260,7 @@ def export_relay_checkpoint(controller, checkpoint, require_current, *, deadline
 
 def export_relay_process_checkpoint(controller, listener, process, *, binding, head, state_binding, secret,
                                     attachment_limit, byte_limit, broker_limit, deadline, require_paused,
-                                    staging_fd=None, retire_writer=False):
+                                    staging_fd=None, retire_writer=False, record_stopped_writer=None):
     """Run the archive operation for an explicitly started checkpoint job."""
     archive = None
     try:
@@ -265,7 +268,7 @@ def export_relay_process_checkpoint(controller, listener, process, *, binding, h
                 controller, listener, process, binding=binding, head=head, state_binding=state_binding, secret=secret,
                 attachment_limit=attachment_limit, total_limit=byte_limit, broker_limit=broker_limit,
                 deadline=deadline, require_paused=require_paused, staging_fd=staging_fd,
-                retire_writer=retire_writer) as (checkpoint, require_current):
+                retire_writer=retire_writer, record_stopped_writer=record_stopped_writer) as (checkpoint, require_current):
             archive = export_relay_checkpoint(controller, checkpoint, require_current, deadline=deadline,
                                               attachment_limit=attachment_limit, byte_limit=byte_limit)
     except Exception as error:
@@ -281,15 +284,65 @@ def export_relay_process_recovery_pair(controller, listener, process, *, deadlin
     """Publish a Relay archive and its stopped Community volume as one recovery pair."""
     if not _relay_observation_integer(room_byte_limit):
         raise ValueError('Invalid retired Relay room archive byte limit')
+
+    def record_stopped_writer(retired, stop_deadline):
+        volume = controller.state()['volume']
+        container, pid, started_at = process.stopped_checkpoint_epoch(volume, stop_deadline)
+        save(controller.directory / 'relay-exports' / _RETIRED_WRITER_FILE,
+             {**_retired_writer_scope(retired, volume), 'containerId': container, 'writerPid': pid, 'startedAt': started_at})
+
     archive = export_relay_process_checkpoint(controller, listener, process, deadline=deadline,
                                               attachment_limit=attachment_limit, byte_limit=byte_limit,
-                                              retire_writer=True, **capture)
+                                              retire_writer=True, record_stopped_writer=record_stopped_writer, **capture)
     try:
         return _export_retired_relay_room_pair(controller, archive, process, deadline=deadline,
                                               attachment_limit=attachment_limit, byte_limit=byte_limit,
                                               room_byte_limit=room_byte_limit)
     except Exception as error:
         raise RelayCheckpointRoomExportFailed(archive) from error
+
+
+def _retired_writer_scope(retired, volume):
+    return {'schema': 1, 'checkpointOperation': retired.request.operation_id, 'checkpointRevision': retired.revision,
+            'checkpointRecordSHA256': hashlib.sha256(retired.encode().encode('utf-8')).hexdigest(), 'volume': volume}
+
+
+def _retired_relay_writer(verified, installed, exports, mount):
+    retired = replace(verified.checkpoint, phase='retired', revision=verified.checkpoint.revision + 1)
+    record = _retired_writer_scope(retired, installed['volume'])
+    with _open_retained_file(exports, _RETIRED_WRITER_FILE, mount) as source:
+        raw = source.read(_PAIR_LIMIT + 1)
+    if len(raw) > _PAIR_LIMIT:
+        raise ValueError('Oversized stopped Relay writer witness')
+    witness = loads(raw)
+    if (type(witness) is not dict or set(witness) != record.keys() | {'containerId', 'writerPid', 'startedAt'}
+            or type(witness['schema']) is not int or type(witness['checkpointRevision']) is not int
+            or any(witness[field] != value for field, value in record.items())
+            or not _hex(witness['containerId'], 64)
+            or type(witness['writerPid']) is not int or not 1 < witness['writerPid'] < 2**31
+            or not isinstance(witness['startedAt'], str)
+            or not re.fullmatch(r'[0-9][0-9TZ:+.\-]{1,79}', witness['startedAt'])):
+        raise ValueError('No exact stopped Relay writer witness for this archive')
+    epoch = witness['containerId'], witness['writerPid'], witness['startedAt']
+    return RetiredRelayWriter(epoch, installed['volume'])
+
+
+def _remove_pending_relay_room(exports, pending, mount):
+    try:
+        directory = _open_directory(pending, exports, 0, mount)
+    except FileNotFoundError:
+        return
+    try:
+        for name in os.listdir(directory):
+            if name not in ('pair.json', 'room.tar'):
+                raise ValueError('Unexpected file in incomplete Relay room publication')
+            with _open_retained_file(directory, name, mount):
+                pass
+            os.unlink(name, dir_fd=directory)
+    finally:
+        os.close(directory)
+    os.rmdir(pending, dir_fd=exports)
+    os.fsync(exports)
 
 
 def _export_retired_relay_room_pair(controller, archive, process, *, deadline, attachment_limit, byte_limit, room_byte_limit):
@@ -302,11 +355,22 @@ def _export_retired_relay_room_pair(controller, archive, process, *, deadline, a
         mount = _mount_identity(manager)
         exports = _open_directory('relay-exports', manager, 0, mount)
         resources.callback(os.close, exports)
+        if process is None:
+            process = _retired_relay_writer(verified, installed, exports, mount)
         leaf = 'relay-room-' + verified.checkpoint.request.operation_id
-        os.mkdir(leaf, 0o700, dir_fd=exports)
-        pair = None
         try:
-            pair = _open_directory(leaf, exports, 0, mount)
+            os.stat(leaf, dir_fd=exports, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError('Relay recovery pair was already published')
+        pending = '.' + leaf + '.pending'
+        _remove_pending_relay_room(exports, pending, mount)
+        os.mkdir(pending, 0o700, dir_fd=exports)
+        pair = None
+        published = False
+        try:
+            pair = _open_directory(pending, exports, 0, mount)
             flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR
             with os.fdopen(os.open('room.tar', flags, 0o600, dir_fd=pair), 'w+b') as room:
                 controller.runtime.export_retired_relay_volume(installed, room, process=process, deadline=deadline,
@@ -320,33 +384,62 @@ def _export_retired_relay_room_pair(controller, archive, process, *, deadline, a
                 remaining = size
                 while remaining:
                     remaining -= len(digest.read(min(64 * 1024, remaining)))
+                _verify_room_archive_members(room, deadline)
                 os.fsync(room.fileno())
             receipt = {'format': _PAIR_FORMAT, 'roomSHA256': digest.digest.hexdigest(),
                        'relaySHA256': verified.archive_sha256, 'roomBytes': size,
                        'checkpointRevision': verified.checkpoint.revision + 1,
                        'checkpointOperation': verified.checkpoint.request.operation_id}
-            with os.fdopen(os.open('.pair.json', flags, 0o600, dir_fd=pair), 'wb') as stream:
+            with os.fdopen(os.open('pair.json', flags, 0o600, dir_fd=pair), 'wb') as stream:
                 stream.write(_encode_recovery_pair(receipt))
                 stream.flush()
                 os.fsync(stream.fileno())
             _remaining_relay_host_window(deadline, 'retired Relay room export')
-            os.rename('.pair.json', 'pair.json', src_dir_fd=pair, dst_dir_fd=pair)
             os.fsync(pair)
+            os.rename(pending, leaf, src_dir_fd=exports, dst_dir_fd=exports)
+            published = True
             os.fsync(exports)
         except BaseException:
-            if pair is not None:
-                for name in ('.pair.json', 'pair.json', 'room.tar'):
-                    try:
-                        os.unlink(name, dir_fd=pair)
-                    except FileNotFoundError:
-                        pass
-            os.rmdir(leaf, dir_fd=exports)
-            os.fsync(exports)
+            if not published:
+                _remove_pending_relay_room(exports, pending, mount)
             raise
         finally:
             if pair is not None:
                 os.close(pair)
         return controller.directory / 'relay-exports' / leaf / 'pair.json'
+
+
+def publish_retired_relay_room(controller, operation_id, *, deadline, attachment_limit, byte_limit, room_byte_limit):
+    """Resume publication for the exact retired operation while the supervisor is stopped."""
+    if (sys.platform != 'linux' or os.geteuid() != 0 or not _hex(operation_id, 32)
+            or not _relay_observation_integer(room_byte_limit)):
+        raise ValueError('Invalid retired Relay room publication scope')
+    controller.relay_recovery._require_admin()
+    exports = controller.directory / 'relay-exports'
+    leaf = exports / ('relay-room-' + operation_id)
+    options = dict(deadline=deadline, attachment_limit=attachment_limit, byte_limit=byte_limit,
+                   room_byte_limit=room_byte_limit)
+    with lock(controller.directory / 'relay-supervisor.lock', timeout=0):
+        try:
+            leaf.lstat()
+        except FileNotFoundError:
+            archive = exports / ('relay-checkpoint-' + operation_id + '.tar')
+            return _export_retired_relay_room_pair(controller, archive, None, **options)
+        with verify_relay_process_recovery_pair(controller, operation_id, **options) as (verified, _):
+            installed = controller.state()
+            with ExitStack() as resources:
+                manager = os.open(controller.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                resources.callback(os.close, manager)
+                mount = _mount_identity(manager)
+                directory = _open_directory('relay-exports', manager, 0, mount)
+                resources.callback(os.close, directory)
+                writer = _retired_relay_writer(verified, installed, directory, mount)
+                writer.require_stopped_checkpoint_writer(installed['volume'], deadline)
+                pair = _open_directory(leaf.name, directory, 0, mount)
+                resources.callback(os.close, pair)
+                os.fsync(pair)
+                os.fsync(directory)
+        return leaf / 'pair.json'
 
 
 class _ArchiveReader:

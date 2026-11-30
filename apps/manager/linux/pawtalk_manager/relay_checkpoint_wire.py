@@ -130,7 +130,7 @@ def relay_process_checkpoint_capture(listener, process, request, *, secret, max_
 def with_relay_process_checkpoint(controller, listener, process, *, binding, head, state_binding, secret,
                                   attachment_limit, total_limit, broker_limit, deadline, require_paused,
                                   open_component=None, require_durable_components=None, staging_fd=None,
-                                  retire_writer=False):
+                                  retire_writer=False, record_stopped_writer=None):
     """Publish, use and release one exact checkpoint on a pinned Linux stream.
 
     The caller supplies its already-held pause and keeps the host authority
@@ -180,7 +180,7 @@ def with_relay_process_checkpoint(controller, listener, process, *, binding, hea
                                    deadline=deadline)
         yield record, lambda: capture.require_current(record.request)
         if retire_writer:
-            publisher.record_retirement(record, capture.stop_writer, deadline)
+            publisher.record_retirement(record, capture.stop_writer, deadline, before_commit=record_stopped_writer)
         else:
             publisher.resume(binding=binding, revision=record.revision, operation_id=record.request.operation_id,
                              deadline=deadline)
