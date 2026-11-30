@@ -4204,3 +4204,59 @@ test('alternate device actions use the current conversation, exact recovery anch
   assert.equal(request.mock.callCount(), 1);
   assert.equal((await service.conversation({ peerId })).draft, 'draft kept');
 });
+
+test('alternate invitation acceptance stays in the selected friend and document, with one in-flight action', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(friend, 40);
+  await setup.setFriend(other, 41);
+  const peerId = friend.id;
+  const recipientToken = Object.freeze({});
+  const expiresAtMs = 101000;
+  let documentCurrent = true;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const accept = t.mock.fn(async input => {
+    assert.strictEqual(input.token, recipientToken);
+    assert.equal(input.peerId, peerId);
+    assert.equal(input.requireCurrent(), true);
+    entered.resolve();
+    await release.promise;
+    return { status: 'ready', digest: id('9') };
+  });
+  const invalidate = t.mock.fn();
+  const list = t.mock.fn(async input => {
+    assert.equal(input.peerId, peerId);
+    assert.ok(Number.isSafeInteger(input.expectedPairRevision));
+    assert.equal(input.requireCurrent(), true);
+    return { status: 'ready', items: [
+      { token: recipientToken, peerDeviceId: id('a'), expiresAtMs, ticket: id('b'), authorized: true },
+      { token: Object.freeze({}), peerDeviceId: id('c'), expiresAtMs: 1 },
+    ] };
+  });
+  const factory = t.mock.fn(() => ({ invalidate, list, accept }));
+  const service = setup.start({ stage: async () => ({ status: 'unavailable' }), openAlternateConsentReceiver: factory });
+  const opened = await service.conversation({ peerId });
+  const conversation = { peerId, token: opened.sendToken };
+  const invite = result => ({ peerId, token: result.items[0].token });
+  const first = await service.listAlternateInvitations(conversation, () => documentCurrent);
+  assert.deepEqual(first, { status: 'ready', items: [{ label: '••• AAAAAAAA', token: first.items[0].token, authorized: true }] });
+  assert.match(first.items[0].token, /^[a-f0-9]{32}$/);
+  assert.equal(accept.mock.callCount(), 0);
+  assert.deepEqual(await service.acceptAlternateInvitation({ ...invite(first), peerId: other.id }, () => true), { status: 'unavailable' });
+  documentCurrent = false;
+  assert.deepEqual(await service.acceptAlternateInvitation(invite(first), () => true), { status: 'locked' });
+  const current = await service.listAlternateInvitations(conversation, () => true);
+  const accepted = service.acceptAlternateInvitation(invite(current), () => true);
+  await entered.promise;
+  assert.deepEqual(await service.acceptAlternateInvitation(invite(current), () => true), { status: 'unavailable' });
+  release.resolve();
+  assert.deepEqual(await accepted, { status: 'accepted' });
+  assert.deepEqual(await service.acceptAlternateInvitation(invite(current), () => true), { status: 'unavailable' });
+  await service.conversation({ peerId: other.id });
+  assert.equal(invalidate.mock.callCount(), 1);
+  assert.equal(factory.mock.callCount(), 1);
+  assert.equal(list.mock.callCount(), 2);
+  assert.equal(accept.mock.callCount(), 1);
+});

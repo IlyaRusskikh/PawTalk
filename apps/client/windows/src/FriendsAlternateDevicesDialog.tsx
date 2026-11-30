@@ -8,19 +8,31 @@ export type FriendsAlternateDeviceAccess = {
   request: NonNullable<NonNullable<Window['desktop']>['requestFriendsAlternateDevice']>;
 };
 
-export function FriendsAlternateDevicesDialog({ peerId, sendToken, list, request, isCurrent, onClose, onLocked }: FriendsAlternateDeviceAccess & {
+export type FriendsAlternateInvitationAccess = {
+  list: NonNullable<NonNullable<Window['desktop']>['listFriendsAlternateInvitations']>;
+  accept: NonNullable<NonNullable<Window['desktop']>['acceptFriendsAlternateInvitation']>;
+};
+
+type AlternateMode = ({ mode: 'outgoing' } & FriendsAlternateDeviceAccess) |
+  ({ mode: 'incoming' } & FriendsAlternateInvitationAccess);
+
+export function FriendsAlternateDevicesDialog(props: AlternateMode & {
   peerId: string;
   sendToken: string;
   isCurrent(): boolean;
   onClose(): void;
   onLocked(): void;
+  onAccepted?(): void;
 }) {
+  const { peerId, sendToken, list, isCurrent, onClose, onLocked } = props;
+  const incoming = props.mode === 'incoming';
   const id = useId();
   const active = useRef(false);
   const requesting = useRef(false);
-  const [devices, setDevices] = useState<FriendsAlternateDevice[]>();
+  const [choices, setChoices] = useState<FriendsAlternateInvitation[]>();
   const [selected, setSelected] = useState<string>();
-  const [status, setStatus] = useState<'loading' | 'ready' | 'unavailable' | 'requesting' | 'error' | 'requested'>('loading');
+  const choice = choices?.find(item => item.token === selected);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'unavailable' | 'submitting' | 'error' | 'done'>('loading');
 
   useLayoutEffect(() => {
     active.current = true;
@@ -40,7 +52,7 @@ export function FriendsAlternateDevicesDialog({ peerId, sendToken, list, request
         if (result.status === 'locked') onLocked();
         else if (result.status !== 'ready') setStatus('unavailable');
         else {
-          setDevices(result.devices);
+          setChoices('items' in result ? result.items : result.devices);
           setStatus('ready');
         }
       } catch {
@@ -51,19 +63,20 @@ export function FriendsAlternateDevicesDialog({ peerId, sendToken, list, request
     return () => { cancelled = true; };
   }, [isCurrent, list, onLocked, peerId, sendToken]);
 
-  async function requestSelected() {
+  async function submitChoice() {
     if (!active.current || !isCurrent() || requesting.current ||
-        (status !== 'ready' && status !== 'error') || !selected || !devices?.some(device => device.token === selected)) return;
+        (status !== 'ready' && status !== 'error') || !choice) return;
     requesting.current = true;
-    setStatus('requesting');
+    setStatus('submitting');
     try {
-      const result = await request(peerId, selected);
+      const result = await (props.mode === 'incoming' ? props.accept(peerId, choice.token) : props.request(peerId, choice.token));
       if (!active.current || !isCurrent()) return;
       if (result.status === 'locked') onLocked();
-      else if (result.status === 'requested') {
-        setDevices(undefined);
+      else if (result.status === (incoming ? 'accepted' : 'requested')) {
+        setChoices(undefined);
         setSelected(undefined);
-        setStatus('requested');
+        setStatus('done');
+        if (incoming) props.onAccepted?.();
       } else setStatus('error');
     } catch {
       if (active.current && isCurrent()) setStatus('error');
@@ -72,33 +85,41 @@ export function FriendsAlternateDevicesDialog({ peerId, sendToken, list, request
     }
   }
 
-  return <Modal title={t('Подключить другое устройство')} onClose={onClose}>
-    <form aria-busy={status === 'loading' || status === 'requesting' || undefined} onSubmit={event => {
+  return <Modal title={t(incoming ? 'Запросы на подключение' : 'Подключить другое устройство')} onClose={onClose}>
+    <form aria-busy={status === 'loading' || status === 'submitting' || undefined} onSubmit={event => {
       event.preventDefault();
-      void requestSelected();
+      void submitChoice();
     }}>
-      {status === 'loading' && <p role="status">{t('Проверяем устройства…')}</p>}
-      {(status === 'unavailable' || (status === 'ready' && !devices?.length)) &&
-        <p role="status">{t('Сейчас нет доступных устройств для подключения.')}</p>}
-      {!!devices?.length && <div className="form-fields">
-        <label htmlFor={id}>{t('Устройство собеседника')}
-          <select id={id} dir="auto" disabled={status === 'requesting'}
-            value={selected ? String(devices.findIndex(device => device.token === selected)) : ''}
+      {status === 'loading' && <p role="status">{t(incoming ? 'Проверяем запросы…' : 'Проверяем устройства…')}</p>}
+      {status === 'unavailable' && incoming && <p role="status">{t('Не удалось загрузить запросы на подключение.')}</p>}
+      {((status === 'unavailable' && !incoming) || (status === 'ready' && !choices?.length)) &&
+        <p role="status">{t(incoming ? 'Нет запросов на подключение.' : 'Сейчас нет доступных устройств для подключения.')}</p>}
+      {!!choices?.length && <div className="form-fields">
+        <label htmlFor={id}>{t(incoming ? 'Запрос от собеседника' : 'Устройство собеседника')}
+          <select id={id} dir="auto" disabled={status === 'submitting'}
+            value={choice ? String(choices.indexOf(choice)) : ''}
             onChange={event => {
               const index = event.target.value === '' ? -1 : Number(event.target.value);
-              setSelected(devices[index]?.token);
+              setSelected(choices[index]?.token);
             }}>
-            <option value="">{t('Выберите устройство')}</option>
-            {devices.map((device, index) => <option key={device.token} value={index}>{device.label}</option>)}
+            <option value="">{t(incoming ? 'Выберите запрос' : 'Выберите устройство')}</option>
+            {choices.map((item, index) => <option key={item.token} value={index}>{item.label}</option>)}
           </select>
         </label>
       </div>}
-      {status === 'error' && <p className="text-error" role="alert">{t('Не удалось запросить подключение.')}</p>}
-      {status === 'requested' && <p role="status">{t('Запрос добавлен. Нужно подтверждение собеседника.')}</p>}
+      {incoming && choice?.authorized && <p role="status">{t('Вы уже подтвердили этот запрос.')}</p>}
+      {status === 'error' && <p className="text-error" role="alert">
+        {t(incoming ? 'Не удалось подтвердить подключение.' : 'Не удалось запросить подключение.')}
+      </p>}
+      {status === 'done' && <p role="status">
+        {t(incoming ? 'Запрос принят. Ожидаем подтверждения подключения.' : 'Запрос добавлен. Нужно подтверждение собеседника.')}
+      </p>}
       <div className="modal-actions">
-        <Button type="button" onClick={onClose} autoFocus>{t(status === 'requested' || status === 'requesting' ? 'Закрыть' : 'Подождать')}</Button>
-        {!!devices?.length && <Button type="submit" variant="primary" disabled={!selected || status === 'requesting'}>
-          {t(status === 'requesting' ? 'Запрашиваем подключение…' : 'Запросить подключение')}
+        <Button type="button" onClick={onClose} autoFocus>{t(incoming || status === 'done' || status === 'submitting' ? 'Закрыть' : 'Подождать')}</Button>
+        {!!choices?.length && <Button type="submit" variant="primary" disabled={!choice || status === 'submitting'}>
+          {t(incoming
+            ? status === 'submitting' ? 'Подтверждаем подключение…' : choice?.authorized ? 'Повторить подключение' : 'Подтвердить подключение'
+            : status === 'submitting' ? 'Запрашиваем подключение…' : 'Запросить подключение')}
         </Button>}
       </div>
     </form>

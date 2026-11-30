@@ -51,6 +51,7 @@ const { nativeInteractiveScope } = require('../electron/friends-native-interacti
 const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electron/dm-signal-binding.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { DMRosterReader, rosterPublicationWire } = require('../electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
@@ -4640,6 +4641,168 @@ test('sibling mailbox refuses missing or duplicate capability and mismatched rea
   const mailbox = await relay.open();
   await assert.rejects(mailbox.requestSiblingConsent(input, guard), protocol);
   await assert.rejects(mailbox.requestSiblingConsent(input, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+});
+
+async function alternateReceiverFixture(t, serve, native) {
+  const profileId = hexId('3');
+  const peerId = hexId('c');
+  const peerDeviceId = hexId('d');
+  const now = 1_800_000_000_000;
+  const notice = { attemptId: hexId('a'), ticket: hexId('b'), peerProfileId: peerId, peerDeviceId, expiresAtMs: now + 1000 };
+  const offer = { state: 'ready', digest: hexId('e'), peerProfileId: peerId, peerDeviceId,
+    challengeExpiresAtMs: now + 4000, routeExpiresAtMs: now + 5000, localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
+  const relay = await fixture(t, (input, response, reply) => serve({ input, response, reply, notice, offer }), undefined,
+    { alternateConsentHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1');
+  const { deviceId: localDeviceId, rosterHead, relayId, generationId, fingerprint: tlsFingerprint } = relay.expected;
+  const route = { relayId, generationId, origin: 'https://relay.pawtalk.net', tlsFingerprint };
+  const persisted = new Map();
+  const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-alt-consent-'));
+  const open = mode => native
+    ? new DMTransactionalState(native.open(path.join(directory, 'friends.db'), Buffer.alloc(32, 17), mode), profileId)
+    : resolutionStorage(t, profileId, false, persisted);
+  let storage = open('initialize');
+  if (directory) t.after(async () => {
+    await storage.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  async function reopen() {
+    await storage.close();
+    storage = open('open');
+    return storage;
+  }
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const requireCurrent = () => !controller.signal.aborted;
+  const rosterExpiresAtMs = now + 9000;
+  const authorities = { grantId: 'test-grant', grantRevision: 1, localRosterHead: rosterHead, peerRosterHead: offer.peerRosterHead };
+  const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
+  await selections.select({ localDeviceId, peerProfileId: peerId, route, expectedRevision: 0, requireCurrent });
+  const admissions = new FriendsRelayAdmissions({ storage, profileId, clock: () => now });
+  const admission = await admissions.save({ result: { origin: route.origin, fingerprint: tlsFingerprint, relayId, generationId,
+    grantId: authorities.grantId, profileId, deviceId: localDeviceId, expiresAtMs: rosterExpiresAtMs }, expectedRevision: 0, requireCurrent });
+  assert.equal(admission.status, 'saved');
+  let friendship = true;
+  const identity = { async get() { return { profileId, profileKey: hexId('1') }; } };
+  const deviceKey = 'fixture-local-device-key';
+  const devices = { async get() { return { profileId, deviceId: localDeviceId, deviceKey }; },
+    signRelayChallenge({ challenge, withCurrent }) { return withCurrent(() => ({ nonce: challenge.nonce, signature })); } };
+  const localRoster = { deviceKey, rosterHead, expiresAtMs: rosterExpiresAtMs };
+  const rosters = { async readStoredProof() { return {}; }, async readCurrentDevice() { return localRoster; },
+    useCurrentDevice(_input, work) { return work(localRoster); } };
+  const consent = { withTextRoster(input, work) {
+    if (input.profileId !== profileId || input.peerId !== peerId || !friendship || !input.requireCurrent()) return null;
+    return work({ localDeviceId, route, deviceIds: [peerDeviceId], authority: { ...authorities },
+      selectionRevision: 1, pairRevision: 1, friendSinceMs: now - 100, expiresAtMs: rosterExpiresAtMs,
+      requireCurrent: () => friendship && input.requireCurrent(), verifyPair: () => friendship && input.requireCurrent() });
+  } };
+  const options = { identity, devices, rosters, consent, clock: () => now, openTLS: relay.options({ origin: route.origin }).openTLS };
+  const create = () => createFriendsAlternateConsentReceiver(options);
+  const read = (store, namespace) => store.transaction(tx => tx.getState(namespace, [profileId, localDeviceId, peerId].join('.')));
+  return { relay, create, sibling: () => createFriendsSiblingConsentReceiver(options), reopen, read, offer, notice, authorities,
+    setFriendship(current) { friendship = current; }, input: { storage, profileId, peerId, signal: controller.signal, requireCurrent } };
+}
+
+test('explicit alternate reception persists only a selected ticket and recovers exactly after a lost response', async t => {
+  let attempts = 0;
+  let relayNotice = true;
+  const f = await alternateReceiverFixture(t, ({ input, response, reply, notice, offer }) => {
+    switch (input.op) {
+      case 'listSiblingConsentRequests':
+        reply(response, 200, { items: [] });
+        break;
+      case 'listAlternateConsentRequests':
+        reply(response, 200, { items: relayNotice ? [notice] : [] });
+        break;
+      case 'acceptAlternateConsent':
+        assert.deepEqual(input, { op: input.op, attemptId: notice.attemptId, ticket: notice.ticket });
+        if (attempts++ === 0) {
+          relayNotice = false;
+          response.destroy();
+        } else reply(response, 200, offer);
+        break;
+      default:
+        assert.fail('alternate recipient must not confirm or install a route');
+    }
+    return true;
+  }, recoveryStorageAddon && require(path.resolve(recoveryStorageAddon)));
+  const namespace = 'friends-alt-consent-receive';
+  const receiver = f.create();
+  const sibling = f.sibling();
+  assert.deepEqual(Object.keys(receiver), ['list', 'accept', 'readAccepted', 'invalidate']);
+  const { items: [first] } = await receiver.list(f.input);
+  assert.deepEqual(Object.keys(first), ['token', 'peerDeviceId', 'expiresAtMs']);
+  assert.equal(first.peerDeviceId, f.notice.peerDeviceId);
+  assert.equal(attempts, 0, 'listing cannot authorize or send acceptance');
+  assert.equal(await f.read(f.input.storage, namespace), null);
+  assert.deepEqual(await sibling.list(f.input), { status: 'ready', items: [] });
+  assert.deepEqual(await sibling.accept({ ...f.input, token: first.token }), { status: 'unavailable' });
+  assert.deepEqual(await receiver.accept({ ...f.input, token: first.token }), { status: 'retry' });
+  const beforeRecovery = JSON.parse((await f.read(f.input.storage, namespace)).toString());
+  assert.equal(beforeRecovery.items.length, 1);
+  assert.equal(beforeRecovery.items[0].offer, undefined);
+  assert.equal(beforeRecovery.items[0].ticket, f.notice.ticket);
+  assert.equal(await f.read(f.input.storage, 'friends-sibling-consent-receive'), null);
+  receiver.invalidate();
+  assert.deepEqual(await receiver.accept({ ...f.input, token: first.token }), { status: 'unavailable' });
+
+  const reopenedInput = { ...f.input, storage: await f.reopen() };
+  const reopened = f.create();
+  const { items: [recovery] } = await reopened.list(reopenedInput);
+  assert.equal(recovery.authorized, true);
+  assert.deepEqual(await reopened.accept({ ...reopenedInput, peerId: hexId('1'), token: recovery.token }), { status: 'unavailable' });
+  const accepted = await reopened.accept({ ...reopenedInput, token: recovery.token });
+  assert.equal(accepted.status, 'ready');
+  assert.equal(accepted.digest, f.offer.digest);
+  assert.equal(accepted.localRosterHead, f.offer.localRosterHead);
+  assert.equal(accepted.peerRosterHead, f.offer.peerRosterHead);
+  assert.equal(accepted.scope.authority.peerRosterHead, f.offer.peerRosterHead);
+  assert.equal(attempts, 2);
+
+  relayNotice = true;
+  assert.deepEqual(await reopened.list(reopenedInput), { status: 'ready', items: [] });
+  const requests = f.relay.seen.length;
+  const { items: [saved] } = await reopened.readAccepted(reopenedInput);
+  assert.deepEqual(saved, accepted);
+  assert.equal(f.relay.seen.length, requests, 'protected lookup must not contact Relay');
+  f.setFriendship(false);
+  assert.deepEqual(await reopened.readAccepted(reopenedInput), { status: 'unavailable' });
+  sibling.invalidate();
+  reopened.invalidate();
+});
+
+test('alternate acceptance rejects changed heads and revocation during a response', async t => {
+  let mode = 'other-head';
+  let sent = 0;
+  const f = await alternateReceiverFixture(t, ({ input, response, reply, notice, offer }) => {
+    if (input.op === 'listAlternateConsentRequests') {
+      reply(response, 200, { items: [notice] });
+    } else {
+      assert.deepEqual(input, { op: 'acceptAlternateConsent', attemptId: notice.attemptId, ticket: notice.ticket });
+      sent++;
+      if (mode === 'revoked') f.setFriendship(false);
+      reply(response, 200, { ...offer, peerRosterHead: mode === 'other-head' ? hexId('9') : f.authorities.peerRosterHead });
+    }
+    return true;
+  });
+  const receiver = f.create();
+  const { items: [first] } = await receiver.list(f.input);
+  assert.deepEqual(await receiver.accept({ ...f.input, token: first.token }), { status: 'unavailable' });
+  assert.equal(sent, 1);
+  assert.deepEqual(await receiver.readAccepted(f.input), { status: 'ready', items: [] });
+
+  const { items: [previous] } = await receiver.list(f.input);
+  assert.equal(previous.authorized, true);
+  f.authorities.peerRosterHead = hexId('7');
+  assert.deepEqual(await receiver.accept({ ...f.input, token: previous.token }), { status: 'unavailable' });
+  assert.equal(sent, 1);
+  const { items: [fresh] } = await receiver.list(f.input);
+  assert.equal(fresh.authorized, undefined);
+  mode = 'revoked';
+  assert.deepEqual(await receiver.accept({ ...f.input, token: fresh.token }), { status: 'unavailable' });
+  assert.equal(sent, 2);
+  const record = JSON.parse((await f.read(f.input.storage, 'friends-alt-consent-receive')).toString());
+  assert.equal(record.items[0].offer, undefined);
+  receiver.invalidate();
 });
 
 test('alternate roster lookup returns the bounded signed path through its own guarded operation', async t => {

@@ -4,7 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentRefreshAnchorFromTransaction } =
   require('./friends-consent-revocations.cjs');
 
-const namespace = 'friends-alternate-device-requests';
+const namespace = 'friends-alt-device-requests';
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 class AlternateAuthorityLost extends Error {}
 

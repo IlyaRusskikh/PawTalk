@@ -62,7 +62,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses,
-    listFriendsAlternateDevices, requestFriendsAlternateDevice,
+    listFriendsAlternateDevices, requestFriendsAlternateDevice, listFriendsAlternateInvitations, acceptFriendsAlternateInvitation,
     readFriendsConversationUpdates, searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
@@ -101,6 +101,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           saveDraft: saveFriendsDraft, send: sendFriendsConversation, readDelivery: readFriendsDeliveryStatuses,
           alternateDevices: listFriendsAlternateDevices && requestFriendsAlternateDevice
             ? { list: listFriendsAlternateDevices, request: requestFriendsAlternateDevice } : undefined,
+          alternateInvitations: listFriendsAlternateInvitations && acceptFriendsAlternateInvitation
+            ? { list: listFriendsAlternateInvitations, accept: acceptFriendsAlternateInvitation } : undefined,
           readUpdates: readFriendsConversationUpdates, onActivity: onFriendsDirectoryChanged,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           copyText: copyFriendsMessageText, saveAttachment: saveFriendsAttachment, queueAttachment: queueFriendsAttachment,

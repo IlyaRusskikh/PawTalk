@@ -1636,10 +1636,14 @@ async function run() {
   const conversationSends = [];
   const alternateLists = [];
   const alternateRequests = [];
+  const invitationLists = [];
+  const invitationAccepts = [];
   const deliveryReads = [];
   window.desktop.sendFriendsConversation = (...args) => deferred(conversationSends, args);
   window.desktop.listFriendsAlternateDevices = (...args) => deferred(alternateLists, args);
   window.desktop.requestFriendsAlternateDevice = (...args) => deferred(alternateRequests, args);
+  window.desktop.listFriendsAlternateInvitations = (...args) => deferred(invitationLists, args);
+  window.desktop.acceptFriendsAlternateInvitation = (...args) => deferred(invitationAccepts, args);
   window.desktop.readFriendsDeliveryStatuses = (...args) => deferred(deliveryReads, args);
   const originalTimeout = window.setTimeout;
   window.setTimeout = (callback, ms, ...args) => originalTimeout(callback, ms === 3000 ? 35 : ms, ...args);
@@ -1812,6 +1816,54 @@ async function run() {
   await delay(45);
   check(!alternateDialog() && !shown('Late device choice') && alternateRequests.length === 1, 'Closed dialog exposed a late choice');
 
+  const invitationEntry = () => profile()?.querySelector('.friends-alternate-invitations');
+  const invitationDialog = () => document.querySelector('dialog[open][aria-label="Запросы на подключение"]');
+  const invitationButton = label => [...(invitationDialog()?.querySelectorAll('button') ?? [])]
+    .find(element => element.textContent.trim() === label && !element.disabled);
+  async function chooseInvitation(index) {
+    const select = await until(() => invitationDialog()?.querySelector('select'), 'Missing incoming connection requests');
+    select.value = String(index);
+    select.dispatchEvent(new Event('change', { bubbles:true }));
+  }
+  const incomingProbe = await request(invitationLists, 0, [peerId, c2SendToken]);
+  check(invitationAccepts.length === 0 && !invitationDialog(), 'Opening conversation implicitly acted on an invitation');
+  invitationEntry().focus();
+  invitationEntry().click();
+  await until(invitationDialog, 'Incoming action did not open its own dialog');
+  await delay(25);
+  check(invitationLists.length === 1, 'Manual open raced the conversation invitation probe');
+  const incomingChoices = [{ token:'private-invite', label:'••• <img src=x>' },
+    { token:'private-retry', label:'••• CAFE0123', authorized:true }];
+  incomingProbe.resolve({ status:'ready', items:incomingChoices });
+  await until(() => invitationEntry()?.textContent.includes('(2)') && invitationDialog()?.querySelector('select'),
+    'Read-only probe did not show the incoming count');
+  check(!invitationDialog().querySelector('img') && !invitationDialog().outerHTML.includes('private-invite') &&
+    !invitationDialog().outerHTML.includes('private-retry') && invitationDialog().textContent.includes(incomingChoices[0].label) &&
+    !invitationButton('Подтвердить подключение') && invitationAccepts.length === 0,
+    'Incoming list exposed a capability, interpreted a label, or enabled automatic acceptance');
+  await chooseInvitation(0);
+  check(invitationAccepts.length === 0, 'Selecting an invitation accepted it');
+  (await until(() => invitationButton('Подтвердить подключение'), 'Missing explicit incoming approval action')).click();
+  (await request(invitationAccepts, 0, [peerId, incomingChoices[0].token])).resolve({ status:'accepted' });
+  await until(() => invitationDialog()?.textContent.includes('Запрос принят. Ожидаем подтверждения подключения.') &&
+    invitationEntry()?.textContent.includes('(1)'), 'Approved invitation did not settle its count');
+  invitationDialog().querySelector('button[aria-label="Закрыть"]').click();
+  await until(() => !invitationDialog() && document.activeElement === invitationEntry(), 'Incoming dialog lost toolbar focus');
+
+  invitationEntry().click();
+  (await request(invitationLists, 1, [peerId, c2SendToken])).resolve({ status:'ready', items:[incomingChoices[1]] });
+  await chooseInvitation(0);
+  await until(() => invitationDialog()?.textContent.includes('Вы уже подтвердили этот запрос.'),
+    'Previously approved invitation did not disclose its status');
+  check(invitationAccepts.length === 1, 'Previously approved invitation retried without action');
+  (await until(() => invitationButton('Повторить подключение'), 'Missing explicit retry for previous approval')).click();
+  (await request(invitationAccepts, 1, [peerId, incomingChoices[1].token])).resolve({ status:'accepted' });
+  await until(() => invitationDialog()?.textContent.includes('Запрос принят. Ожидаем подтверждения подключения.'), 'Explicit retry was not acknowledged');
+  invitationDialog().querySelector('button[aria-label="Закрыть"]').click();
+  await until(() => !invitationDialog(), 'Retry result could not be dismissed');
+  check(exactDraft(c2Original) && conversationSends.length === 2 && draftSaves.length === draftCountBeforeSend &&
+    alternateRequests.length === 1, 'Incoming approval changed draft or invoked the outgoing action');
+
   await click('Отправить');
   const firstQueued = await request(conversationSends, 2, [peerId, c2Original, c2SendToken]);
   (await saveDraft(c2Replacement, c2DraftToken)).resolve({ status:'saved' });
@@ -1843,6 +1895,27 @@ async function run() {
   await delay(70);
   check(!draftEditor() && !shown(queuedNotice) && !shown(hiddenText) && draftSaves.length === draftCountBeforeSend + 3 && deliveryReads.length === 5,
     'A stale queue result after revocation exposed data or mutated a later draft');
+
+  await enterFriends([{ peerId }]);
+  const lockConversation = opens.length;
+  const lockInvitations = invitationLists.length;
+  await click(peerId);
+  const lockToken = 'incoming-lock-send-token';
+  (await request(opens, lockConversation, [peerId, null])).resolve({
+    ...firstMessage, peerId, draft:'Incoming lock fixture draft', draftToken:'incoming-lock-draft', sendToken:lockToken,
+  });
+  const lockList = await request(invitationLists, lockInvitations, [peerId, lockToken]);
+  invitationEntry().click();
+  lockList.resolve({ status:'ready', items:[{ token:'private-lock-invite', label:'Late approval fixture' }] });
+  await chooseInvitation(0);
+  (await until(() => invitationButton('Подтвердить подключение'), 'Missing approval before lock')).click();
+  const lateApproval = await request(invitationAccepts, 2, [peerId, 'private-lock-invite']);
+  for (const listener of listeners) listener();
+  await until(() => !invitationDialog() && !draftEditor(), 'Privacy clear left invitation or draft visible');
+  lateApproval.resolve({ status:'accepted' });
+  await delay(40);
+  check(!invitationDialog() && !shown('Запрос принят. Ожидаем подтверждения подключения.') && !shown('Late approval fixture'),
+    'Late alternate approval leaked through the lock');
 
   await enterFriends([{ peerId }]);
   const mixedOpen = opens.length;

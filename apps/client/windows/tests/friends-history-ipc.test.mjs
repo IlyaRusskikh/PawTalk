@@ -33,6 +33,8 @@ const relationshipChangeChannel = 'friends-relationship-change';
 const initializeChannel = 'friends-storage-initialize';
 const alternateDevicesChannel = 'friends-alternate-devices';
 const alternateRequestChannel = 'friends-alternate-request';
+const alternateInvitationsChannel = 'friends-alternate-invitations';
+const alternateAcceptChannel = 'friends-alternate-accept';
 const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
@@ -85,6 +87,8 @@ function fixture(read = async () => page, mayReply = () => true,
       guardReply: () => mayReply,
       listAlternateDevices: attachment.alternateList,
       requestAlternateDevice: attachment.alternateRequest,
+      listAlternateInvitations: attachment.alternateInvitations,
+      acceptAlternateInvitation: attachment.alternateAccept,
       saveAttachment: attachment.save,
       requestAttachmentDownload: attachment.requestDownload,
       queueAttachment: attachment.queue,
@@ -209,7 +213,8 @@ function fixture(read = async () => page, mayReply = () => true,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, alternateDevicesChannel, alternateRequestChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
+    initializeChannel, alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
+    copyTextChannel, saveAttachmentChannel, requestDownloadChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -218,6 +223,8 @@ function fixture(read = async () => page, mayReply = () => true,
     createInteractive: (...args) => handlers.get(createInteractiveChannel)(event, ...args),
     alternateList: (...args) => handlers.get(alternateDevicesChannel)(event, ...args),
     alternateRequest: (...args) => handlers.get(alternateRequestChannel)(event, ...args),
+    alternateInvitations: (...args) => handlers.get(alternateInvitationsChannel)(event, ...args),
+    alternateAccept: (...args) => handlers.get(alternateAcceptChannel)(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
@@ -804,4 +811,31 @@ test('alternate device IPC validates exact tokens and withholds replies from a r
   assert.deepEqual(await api.alternateRequest({ peerId: request.peerId, token: candidate }), { status: 'locked' });
   assert.deepEqual(await api.alternateList({ peerId: request.peerId, token }), { status: 'locked' });
   assert.equal(alternateRequest.mock.callCount(), 1);
+});
+
+test('alternate invitations IPC keeps acceptance separate and does not reply after document replacement', async t => {
+  let current = true;
+  const token = 'e'.repeat(32);
+  const invitation = 'f'.repeat(32);
+  const alternateInvitations = t.mock.fn(async (input, confirm) => {
+    assert.deepEqual(input, { peerId: request.peerId, token });
+    assert.equal(confirm(), true);
+    return { status: 'ready', items: [{ label: '••• 12345678', token: invitation }] };
+  });
+  const alternateAccept = t.mock.fn(async (input, confirm) => {
+    assert.deepEqual(input, { peerId: request.peerId, token: invitation });
+    assert.equal(confirm(), true);
+    current = false;
+    return { status: 'accepted' };
+  });
+  const api = fixture(undefined, undefined, undefined,
+    { capture: () => ({ confirm: () => current }), alternateInvitations, alternateAccept });
+  assert.deepEqual(await api.alternateAccept({ peerId: request.peerId, token: invitation, ticket: 'internal' }),
+    { status: 'unavailable' });
+  assert.deepEqual(await api.alternateInvitations({ peerId: request.peerId, token }),
+    { status: 'ready', items: [{ label: '••• 12345678', token: invitation }] });
+  assert.equal(alternateAccept.mock.callCount(), 0);
+  assert.deepEqual(await api.alternateAccept({ peerId: request.peerId, token: invitation }), { status: 'locked' });
+  assert.deepEqual(await api.alternateInvitations({ peerId: request.peerId, token }), { status: 'locked' });
+  assert.equal(alternateAccept.mock.callCount(), 1);
 });

@@ -882,6 +882,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function revokeSend() {
+    sendSlot?.alternateInvitations?.receiver.invalidate();
     sendSlot = undefined;
     alternateDeviceTokens.clear();
     const controller = sending;
@@ -1925,6 +1926,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const retained = fresh ? undefined : sendIntents.get(key);
     const intent = retained?.friendSinceMs === friendSinceMs && retained.pairRevision === pairRevision
       ? retained : newSendIntent(peerId, friendSinceMs, pairRevision);
+    sendSlot?.alternateInvitations?.receiver.invalidate();
     sendSlot = { token, key, profileId, peerId, friendSinceMs, pairRevision, intent };
     return token;
   }
@@ -2873,6 +2875,55 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  async function alternateInvitationAction(request, documentCurrent, accept = false) {
+    const slot = sendSlot;
+    const lease = current;
+    const epoch = revision;
+    if (typeof messaging?.openAlternateConsentReceiver !== 'function' || !slot || !lease ||
+        lease.profileId !== slot.profileId || request.peerId !== slot.peerId) return { status: 'unavailable' };
+    const selected = accept ? slot.alternateInvitations?.tokens.get(request.token) : null;
+    if (accept ? !selected : request.token !== slot.token) return { status: 'unavailable' };
+    const live = () => sendSlot === slot && current === lease && allowed(epoch) && documentCurrent() &&
+      (!selected || (selected.documentCurrent() && now() < selected.expiresAtMs));
+    if (!live()) return { status: 'locked' };
+    const state = slot.alternateInvitations ??= { receiver: messaging.openAlternateConsentReceiver(), tokens: new Map() };
+    if (state.busy) return { status: 'unavailable' };
+    state.busy = true;
+    try {
+      return await runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+        const input = { storage: store, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
+          expectedPairRevision: slot.pairRevision, signal, requireCurrent: () => requireCurrent() && live() };
+        if (!input.requireCurrent()) return { status: 'locked' };
+        if (selected) {
+          const result = await state.receiver.accept({ ...input, token: selected.token });
+          if (!input.requireCurrent()) return { status: 'locked' };
+          if (result?.status !== 'ready') return { status: 'unavailable' };
+          state.tokens.delete(request.token);
+          return { status: 'accepted' };
+        }
+        const result = await state.receiver.list(input);
+        if (!input.requireCurrent()) return { status: 'locked' };
+        if (result?.status !== 'ready' || !Array.isArray(result.items) || result.items.length > 32) return { status: 'unavailable' };
+        state.tokens.clear();
+        const items = [];
+        for (const invitation of result.items) {
+          if (!invitation?.token || typeof invitation.peerDeviceId !== 'string' || !profilePattern.test(invitation.peerDeviceId) ||
+              !Number.isSafeInteger(invitation.expiresAtMs) ||
+              now() >= invitation.expiresAtMs) continue;
+          const token = randomBytes(16).toString('hex');
+          state.tokens.set(token, { documentCurrent, token: invitation.token, expiresAtMs: invitation.expiresAtMs });
+          items.push({ token, label: '••• ' + invitation.peerDeviceId.slice(0, 8).toUpperCase(),
+            ...(invitation.authorized === true && { authorized: true }) });
+        }
+        return { status: 'ready', items };
+      }));
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    } finally {
+      state.busy = false;
+    }
+  }
+
   async function inspectSignalSetup(profileId, inspect) {
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
@@ -3009,6 +3060,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     inspectSignalSetup,
     listAlternateDevices: (input, confirm) => alternateDeviceAction(input, confirm),
     requestAlternateDevice: (input, confirm) => alternateDeviceAction(input, confirm, true),
+    listAlternateInvitations: (input, confirm) => alternateInvitationAction(input, confirm),
+    acceptAlternateInvitation: (input, confirm) => alternateInvitationAction(input, confirm, true),
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -3069,6 +3122,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
   for (const [channel, method] of [
     ['friends-alternate-devices', 'listAlternateDevices'],
     ['friends-alternate-request', 'requestAlternateDevice'],
+    ['friends-alternate-invitations', 'listAlternateInvitations'],
+    ['friends-alternate-accept', 'acceptAlternateInvitation'],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);
