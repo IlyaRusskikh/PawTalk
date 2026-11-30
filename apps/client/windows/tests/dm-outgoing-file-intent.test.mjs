@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -7,7 +8,8 @@ import test from 'node:test';
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
-import { queueFriendsFileIntent, retryFriendsFileIntent, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
+import { queueFriendsFileIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
+import { stageOutgoingDMFile } from '../electron/dm-outgoing-file.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
 import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
 import { beginFriendsMediaPublication, readFriendsMediaPublication } from '../electron/friends-media-publication.cjs';
@@ -73,6 +75,8 @@ async function fixture(t, native) {
     queue: opts => queueFriendsFileIntent({ storage, directory, sourcePath, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     retry: opts => retryFriendsFileIntent({ storage, directory, ...local, peerId, now,
+      originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
+    recover: opts => queueFriendsFileRecovery({ storage, directory, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     dispatch: opts => processFriendsFileOutboxPage({ storage, local, directory, now, mayProceed: () => true, ...opts }),
     async reopen() { await storage.close(); storage = open(); },
@@ -372,6 +376,65 @@ async function retryExpired(t, native, lateReceipt) {
 test('manual retry retains the authenticated file and uses only newly verified devices', t => retryExpired(t));
 test('native retry recovers a retired legacy locator and suppresses a send after a late receipt', { skip: !nativePath }, t =>
   retryExpired(t, createRequire(import.meta.url)(path.resolve(nativePath)), true));
+
+async function recoverExpiredRecipient(t, native) {
+  const f = await fixture(t, native);
+  const { messageId } = await f.queue();
+  const { items: [initial] } = await f.getPage();
+  const logical = { profileId, peerId, messageId };
+  const { manifest } = await f.tx(tx => readStoredDMOutgoingFile(tx, { ...logical, nowMs: 100 }));
+  const manifestDigest = createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+  const sealedPath = path.join(f.directory, `${initial.fileId}.sealed`);
+  const original = await fs.readFile(sealedPath);
+  await fs.unlink(f.sourcePath);
+  let at = 100;
+  const targets = peerDevices.map(deviceId => ({ deviceId, recipientAuthorization: id('6'), expiresAtMs: 300,
+    relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } },
+    bindCrypto: () => ({ encryptMessage: () => Buffer.from(`opaque packet ${deviceId}`) }),
+    withCurrent: work => work(), requireCurrent: () => true, supportsRecipient: () => true }));
+  let available = targets;
+  let requestedDevice;
+  const sent = [];
+  const options = { now: () => at, resolveTargets(request) { requestedDevice = request.peerDeviceId; return available; },
+    async deliver({ storage, address, fileId, expiresAtMs }) {
+      assert.equal(fileId, initial.fileId);
+      assert.deepEqual(await fs.readFile(sealedPath), original);
+      const binding = { recipientAuthorization: id('6'), reference: { relayId: id('7'), generationId: id('8'),
+        objectId: id('e'), routeRevision: 1, expiresAtMs } };
+      assert.deepEqual(await stageOutgoingDMFile({ storage, address, manifest, binding, trackHistory: true, now: () => at,
+        requireCurrent: () => true, supportsRecipient: () => true, verifySealed: () => true }), { status: 'staged' });
+      sent.push(address);
+      return { status: 'relay-accepted' };
+    } };
+  assert.equal((await f.dispatch(options)).accepted, 2);
+  const [received, expired] = sent;
+  await f.tx(tx => tx.markDelivered(received, id('9')));
+  const request = { address: expired, messageId, manifestDigest, now: () => at };
+  assert.deepEqual(await f.recover(request), { status: 'none' });
+  at = 300;
+  assert.deepEqual(await f.recover(request), { status: 'busy' });
+  assert.equal((await f.dispatch(options)).deferred, 0);
+  assert.equal((await f.getPage()).items.length, 0);
+  assert.deepEqual(await f.recover({ ...request, address: received }), { status: 'none' });
+  assert.deepEqual(await f.recover({ ...request, manifestDigest: id('a') }), { status: 'none' });
+  assert.deepEqual(await f.recover(request), { status: 'queued' });
+  await f.reopen();
+  assert.deepEqual(await f.recover(request), { status: 'already-queued' });
+  assert.equal((await f.tx(tx => tx.readOutgoingHistory({ ...logical, nowMs: at }))).deliveryStatus, 'device-delivered');
+  available = [{ ...targets[0], expiresAtMs: 600 }];
+  assert.equal((await f.dispatch(options)).deferred, 1);
+  assert.equal(requestedDevice, expired.recipientDeviceId);
+  assert.equal(sent.length, 2);
+  available = targets.map(target => ({ ...target, expiresAtMs: 600 }));
+  assert.equal((await f.dispatch(options)).accepted, 1);
+  assert.equal(sent[2].recipientDeviceId, expired.recipientDeviceId);
+  assert.notEqual(sent[2].envelopeId, expired.envelopeId);
+  assert.equal((await f.tx(tx => tx.getOutgoing(received))).receiptDigest, id('9'));
+}
+
+test('verified file recovery renews only the expired recipient despite a sibling receipt', t => recoverExpiredRecipient(t));
+test('native SQLCipher persists exact one-device file recovery and suppresses replay', { skip: !nativePath }, t =>
+  recoverExpiredRecipient(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
 test('native outgoing history removal journals exact media deletion across reopen', { skip: !nativePath }, async t => {
   const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));

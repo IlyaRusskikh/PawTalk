@@ -130,7 +130,10 @@ function addOutgoingFileHistoryTransfer(current, address, expiresAtMs, retryFloo
   return transfers && writeRecord(attachmentVersion, current.sentAtMs, transfers, attachmentBody(current.attachment));
 }
 
-function outgoingFileHistoryHasRetryCapacity(transfers) {
+function outgoingFileHistoryHasRetryCapacity(transfers, recoveryAtMs) {
+  if (recoveryAtMs !== undefined) {
+    return transfers.length < maxFileTransfers && transfers.filter(item => item.expiresAtMs > recoveryAtMs).length < maxTransfers;
+  }
   return transfers.length <= maxFileTransfers - maxTransfers;
 }
 

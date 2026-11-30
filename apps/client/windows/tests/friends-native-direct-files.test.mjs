@@ -62,8 +62,8 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
   const common = { profileId: local.profileId, peerId: peer.profileId, signal: control.signal, requireCurrent: () => !control.signal.aborted };
   return { native, calls, state, control, release, routeWithPin, mailbox, media,
     enqueue: () => native.fileOutbox.authorizeLocal({ ...common, expectedPairRevision: 2, friendSinceMs: at - 100 }),
-    targets: originAuthorization => native.fileOutbox.resolveTargets({ ...common, storage,
-      deviceId: local.deviceId, pairRevision: 2, originAuthorization }),
+    targets: (originAuthorization, peerDeviceId) => native.fileOutbox.resolveTargets({ ...common, storage,
+      deviceId: local.deviceId, pairRevision: 2, originAuthorization, peerDeviceId }),
     receive: () => native.incoming({ ...common, lease: lease(), deviceId: local.deviceId, peerDeviceId: peer.deviceId }) };
 }
 
@@ -119,6 +119,18 @@ test('native file sender and receiver agree on exact directional authorization a
   a.mailbox.supportsAttachmentResume = true;
   a.routeWithPin.expected.fingerprint = id('e');
   assert.equal(await a.targets(local.originAuthorization), null);
+});
+
+test('a recovery route must authorize the exact requesting device', async t => {
+  const f = fixture(t);
+  const local = await f.enqueue();
+  await local.release();
+  assert.equal(await f.targets(local.originAuthorization, id('f')), null);
+  assert.equal(f.calls.at(-1).peerDeviceId, id('f'));
+  const [target] = await f.targets(local.originAuthorization, recipient.deviceId);
+  assert.equal(f.calls.at(-1).peerDeviceId, recipient.deviceId);
+  assert.equal(target.deviceId, recipient.deviceId);
+  await target.release();
 });
 
 test('a newly authorized Relay creates a fresh transport binding for the same sealed file and friendship', async t => {

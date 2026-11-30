@@ -1389,20 +1389,39 @@ function openTransaction(connection, profileId) {
         await connection.put(timeline.outgoingFileExpired + messageId, bookmarkMarker, false);
       });
     },
-    requeueOutgoingFileHistory({ profileId: owner, peerId, messageId, nowMs }) {
+    requeueOutgoingFileHistory({ profileId: owner, peerId, messageId, nowMs, recoveryAddress }) {
       const timeline = timelineKeys(owner, peerId);
       identifier(messageId);
       if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid DM timeline clock');
+      const recovery = recoveryAddress === undefined ? null : copyDMAddress(recoveryAddress);
+      if (recovery && (recovery.senderProfileId !== owner || recovery.recipientProfileId !== peerId)) {
+        throw new Error('Invalid outgoing DM recovery address');
+      }
+      const recoveryKey = recovery && addressKey(recovery);
       return run(async () => {
         if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return false;
         const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
         if (raw === null) return false;
         const outgoing = readOutgoingHistoryRecord(raw, owner, peerId, false);
-        if (!outgoing.isAttachment || nowMs < outgoing.sentAtMs || !outgoingFileHistoryHasRetryCapacity(outgoing.transfers)) return false;
+        if (!outgoing.isAttachment || nowMs < outgoing.sentAtMs ||
+            !outgoingFileHistoryHasRetryCapacity(outgoing.transfers, recovery ? nowMs : undefined)) return false;
         const { expired, retryFloor } = await readOutgoingFileControl(timeline, messageId);
         if (nowMs < retryFloor) return false;
-        const { delivered, projected, live } = await readOutgoingTransferFacts(outgoing, nowMs, retryFloor, false);
-        if (delivered || live || (!expired && projected !== 'expired')) return false;
+        if (recovery) {
+          // Only the requesting device can gain a new transfer. Advancing
+          // the floor to now preserves still-live sibling transfers.
+          let originalFound = false;
+          for (const { address, expiresAtMs } of outgoing.transfers) {
+            if (address.recipientDeviceId !== recovery.recipientDeviceId) continue;
+            const key = addressKey(address);
+            if (key === recoveryKey) originalFound = true;
+            if (expiresAtMs > nowMs || await read('delivered.' + key, 32, 32) !== null) return false;
+          }
+          if (!originalFound) return false;
+        } else {
+          const { delivered, projected, live } = await readOutgoingTransferFacts(outgoing, nowMs, retryFloor, false);
+          if (delivered || live || (!expired && projected !== 'expired')) return false;
+        }
         const nextFloor = Buffer.alloc(8);
         nextFloor.writeBigUInt64BE(BigInt(nowMs));
         await connection.put(timeline.outgoingFileRetried + messageId, nextFloor, false);

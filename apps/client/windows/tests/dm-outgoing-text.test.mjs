@@ -179,6 +179,38 @@ test('manual file retry starts a new round but keeps exact old packets and delay
   assert.equal((await f.raw.transaction(tx => tx.getOutgoing(old[0]))).receiptDigest, id('9'));
 });
 
+test('attachment recovery requeues an exact expired transfer and preserves a sibling receipt', async t => {
+  const f = await fixture(t, { history: true });
+  const input = { ...historyScope, messageId, sentAtMs: now,
+    metadata: { name: 'recover.bin', bytes: 5, mediaType: 'application/octet-stream', kind: 'file' } };
+  const sibling = { ...address, recipientDeviceId: id('f'), envelopeId: id('8') };
+  const otherExpiry = expiresAtMs + 1;
+  const recover = (recoveryAddress, nowMs) => f.raw.transaction(tx => tx.requeueOutgoingFileHistory({ ...input, recoveryAddress, nowMs }));
+  const link = (target, deadline) => f.raw.transaction(async tx => {
+    await tx.saveOutgoing(target, ciphertext);
+    await tx.linkOutgoingFileHistoryTransfer(target, { messageId, expiresAtMs: deadline });
+  });
+  await f.raw.transaction(tx => tx.saveOutgoingFileHistory(input));
+  await link(address, expiresAtMs);
+  await link(sibling, otherExpiry);
+  await f.raw.transaction(tx => tx.markDelivered(sibling, id('9')));
+  await assert.rejects(recover({ ...address, senderProfileId: id('8') }, otherExpiry), /Invalid outgoing DM recovery address/);
+  assert.equal(await recover({ ...address, senderDeviceId: id('7') }, otherExpiry), false);
+  assert.equal(await recover({ ...address, recipientDeviceId: sibling.recipientDeviceId }, otherExpiry), false);
+  assert.equal(await recover(address, expiresAtMs), true, 'a sibling with a longer deadline does not block recovery');
+  assert.equal(await recover(sibling, otherExpiry), false, 'the requester has already acknowledged the file');
+  const next = { ...address, envelopeId: id('5') };
+  await link(next, otherExpiry + 20);
+  assert.equal(await recover(address, otherExpiry + 1), false, 'active reissue blocks another cycle');
+  const result = await f.raw.transaction(tx => tx.readOutgoingHistoryDelivery({ ...input, nowMs: otherExpiry + 1 }));
+  assert.equal(result.deliveryStatus, 'device-delivered');
+  assert.deepEqual(await f.raw.transaction(tx => tx.getOutgoing(sibling)), { ciphertext, receiptDigest: id('9') });
+  await f.raw.transaction(tx => tx.markDelivered(address, id('4')));
+  assert.equal(await recover(next, otherExpiry + 20), false, 'receipt for any copy to this device prevents recovery');
+  await f.raw.transaction(tx => tx.removeOutgoingHistory(input));
+  assert.equal(await recover(address, otherExpiry + 20), false);
+});
+
 test('an explicit expiry with no physical link can be retried without touching text history', async t => {
   const f = await fixture(t, { history: true });
   const fileId = id('6');

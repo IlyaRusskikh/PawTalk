@@ -206,6 +206,26 @@ async function readStagedOutgoingDMFileFromTransaction(tx, { storage, address: i
   return readPrepared(tx, storage, address, nowMs);
 }
 
+// Recovery uses the archived addressed packet as evidence of the original
+// offer. Current route and friendship checks belong to the recovery caller.
+async function readExpiredOutgoingDMFileFromTransaction(tx, { address: input, nowMs }) {
+  if (!positive(nowMs)) return null;
+  const address = copyDMAddress(input);
+  if (address.senderProfileId === address.recipientProfileId) return null;
+  const marker = await readMarker(tx, address);
+  if (marker === null || marker.descriptor.reference.expiresAtMs > nowMs) return null;
+  const packet = await tx.getOutgoing(address);
+  try {
+    if (!packet || digest(packet.ciphertext) !== marker.packetDigest) throw invalidIndex();
+    if (packet.receiptDigest !== null) return null;
+    const core = await tx.getState(fileNamespace, `${address.senderProfileId}.${marker.descriptor.fileId}`);
+    if (!Buffer.isBuffer(core) || core.length !== 32) throw invalidIndex();
+    return { ...marker.descriptor, manifestDigest: core.toString('hex'), pairRevision: marker.revision };
+  } finally {
+    packet?.ciphertext.fill(0);
+  }
+}
+
 async function listStagedOutgoingDMFiles({ storage, senderProfileId, senderDeviceId, nowMs, limit = maxPage, cursor = null }) {
   const owner = { senderProfileId, senderDeviceId };
   if (![senderProfileId, senderDeviceId].every(isId) || !positive(nowMs) || !Number.isInteger(limit) || limit < 1 || limit > maxPage ||
@@ -222,4 +242,5 @@ async function listStagedOutgoingDMFiles({ storage, senderProfileId, senderDevic
   });
 }
 
-module.exports = { stageOutgoingDMFile, readStagedOutgoingDMFileFromTransaction, listStagedOutgoingDMFiles };
+module.exports = { stageOutgoingDMFile, readStagedOutgoingDMFileFromTransaction, readExpiredOutgoingDMFileFromTransaction,
+  listStagedOutgoingDMFiles };

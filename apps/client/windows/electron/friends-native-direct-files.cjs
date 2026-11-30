@@ -103,15 +103,16 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
     }
   }
 
-  async function resolveTargets({ storage, profileId, peerId, deviceId, originAuthorization, pairRevision, signal, requireCurrent }) {
+  async function resolveTargets({ storage, profileId, peerId, deviceId, peerDeviceId, originAuthorization, pairRevision, signal, requireCurrent }) {
     if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId || !isTime(pairRevision) ||
+        (peerDeviceId !== undefined && !isId(peerDeviceId)) ||
         typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' || !signal || signal.aborted ||
         requireCurrent() !== true) return null;
-    const lease = await acquireRoute({ profileId, peerId, signal, requireCurrent });
+    const lease = await acquireRoute({ profileId, peerId, peerDeviceId, signal, requireCurrent });
     if (!lease) return null;
     let handedOff = false;
     try {
-      const scope = scopeFor(lease, { profileId, peerId, deviceId, pairRevision, signal, requireCurrent }, true);
+      const scope = scopeFor(lease, { profileId, peerId, deviceId, peerDeviceId, pairRevision, signal, requireCurrent }, true);
       const { transferOptions: relay, mailbox, context } = lease;
       if (!scope || scope.originAuthorization !== originAuthorization || !supportsFiles(mailbox) ||
           relay?.origin !== context.route.origin || relay.expected?.profileId !== profileId || relay.expected.deviceId !== deviceId ||

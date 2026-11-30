@@ -9,7 +9,8 @@ import manifests from '../electron/friends-file-manifest.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import identities from '../electron/friends-root-public.cjs';
 
-const { stageOutgoingDMFile, readStagedOutgoingDMFileFromTransaction, listStagedOutgoingDMFiles } = outbox;
+const { stageOutgoingDMFile, readStagedOutgoingDMFileFromTransaction, readExpiredOutgoingDMFileFromTransaction,
+  listStagedOutgoingDMFiles } = outbox;
 const { DMTransactionalState } = storageLayer;
 const { decodeDMFileEnvelope } = envelope;
 const { buildFriendsFileManifest } = manifests;
@@ -164,6 +165,43 @@ test('wrong reference, absent positive device support, mismatched recipient, and
   assert.deepEqual(f.snapshot(), initial);
   assert.equal(f.sealedReads(), 0);
   assert.equal(f.invocations.length, 0);
+});
+
+test('an expired exact outgoing attachment proves its manifest without returning ciphertext', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  const before = f.snapshot();
+  const expiry = binding.reference.expiresAtMs;
+  const proof = (target, nowMs) => f.raw.transaction(tx => readExpiredOutgoingDMFileFromTransaction(tx, { address: target, nowMs }));
+  assert.equal(await proof(address, expiry - 1), null);
+  for (const field of ['senderDeviceId', 'recipientDeviceId', 'envelopeId']) {
+    assert.equal(await proof({ ...address, [field]: id('0') }, expiry), null);
+  }
+  assert.deepEqual(await proof(address, expiry), {
+    fileId: fileContext.fileId, messageId: fileContext.messageId, originAuthorization: fileContext.originAuthorization,
+    ciphertextBytes: manifest.ciphertextBytes, ciphertextDigest: manifest.ciphertextDigest,
+    recipientAuthorization: binding.recipientAuthorization, reference: binding.reference,
+    manifestDigest: createHash('sha256').update(JSON.stringify(manifest)).digest('hex'), pairRevision: 1,
+  });
+  assert.deepEqual(f.snapshot(), before);
+  assert.equal(f.invocations.length, 1);
+  await f.raw.transaction(tx => tx.markDelivered(address, id('a')));
+  assert.equal(await proof(address, expiry), null);
+});
+
+test('an expired attachment rejects a mismatched protected packet digest', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  const physical = [address.senderProfileId, address.senderDeviceId, address.recipientProfileId,
+    address.recipientDeviceId, address.envelopeId].join('.');
+  await f.raw.transaction(async tx => {
+    const marker = JSON.parse(await tx.getState('dm-outgoing-file', physical));
+    marker.packetDigest = id('0');
+    await tx.putState('dm-outgoing-file', physical, Buffer.from(JSON.stringify(marker)));
+  });
+  await assert.rejects(f.raw.transaction(tx => readExpiredOutgoingDMFileFromTransaction(tx, {
+    address, nowMs: binding.reference.expiresAtMs,
+  })), /Invalid outgoing Friends attachment index/);
 });
 
 test('a binding replacement needs a new envelope and the same immutable sealed file', async t => {

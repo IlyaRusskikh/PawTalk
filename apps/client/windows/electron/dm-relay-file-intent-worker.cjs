@@ -24,7 +24,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
   const page = await listFriendsFileIntents({ storage, profileId, deviceId, cursor });
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor: page.nextCursor };
   for (const intent of page.items) {
-    const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization } = intent;
+    const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization, recoveryDeviceId } = intent;
     const logical = { profileId, peerId, messageId };
     const deleted = tx => tx.isOutgoingFileHistoryDeleted(logical);
     const pairState = tx => readFileIntentPairState(tx, storage, profileId, peerId, pairRevision, now());
@@ -57,7 +57,8 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         continue;
       }
       check();
-      targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal });
+      targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal,
+        ...(recoveryDeviceId && { peerDeviceId: recoveryDeviceId }) });
       check();
       if (targets == null || (Array.isArray(targets) && targets.length === 0)) {
         summary.deferred++;
@@ -70,9 +71,14 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
             target.supportsRecipient].some(fn => typeof fn !== 'function')) ||
           new Set(targets.map(target => target.deviceId)).size !== targets.length) throw stale();
 
+      const deliveryTargets = recoveryDeviceId ? targets.filter(target => target.deviceId === recoveryDeviceId) : targets;
+      if (!deliveryTargets.length) {
+        summary.deferred++;
+        continue;
+      }
       const deliveredAddresses = [];
       let expired = 0;
-      for (const target of targets) {
+      for (const target of deliveryTargets) {
         const { relay } = target;
         const isCurrent = () => mayProceed() === true && !signal?.aborted && target.requireCurrent() === true;
         const supportsRecipient = () => target.supportsRecipient() === true;
@@ -126,7 +132,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
           summary.accepted++;
         }
       }
-      if (deliveredAddresses.length + expired === targets.length) {
+      if (deliveredAddresses.length + expired === deliveryTargets.length) {
         await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async tx => {
           await checkPair(tx);
           for (const address of deliveredAddresses) if (!(await tx.getOutgoing(address))?.receiptDigest) throw stale();
