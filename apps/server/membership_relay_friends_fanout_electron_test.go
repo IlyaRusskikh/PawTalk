@@ -450,15 +450,18 @@ func verifyRelayInteractiveFanout(t *testing.T, ctx context.Context, sender, rec
 	}
 	observed.mu.Lock()
 	defer observed.mu.Unlock()
+	seen := make(map[relayNativeHistoryPacket]bool, len(expected))
 	for _, packet := range observed.historyPackets {
 		if !expected[packet] {
 			t.Fatal("interactive fanout altered a packet or used a foreign route")
 		}
-		delete(expected, packet)
+		// HTTP can retry an identical packet before the recipient's receipt settles.
+		seen[packet] = true
 	}
-	if len(expected) != 0 {
+	if len(seen) != len(expected) {
 		t.Fatal("an interactive device receipt was absent from authenticated Relay traffic")
 	}
+	t.Logf("interactive fanout observed %d HTTP submissions for %d exact addressed packets", len(observed.historyPackets), len(seen))
 }
 
 func fanoutPhysicalEnvelopeID(domain, address string) string {
