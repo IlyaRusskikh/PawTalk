@@ -71,6 +71,7 @@ type relayMailboxHTTPRequest struct {
 	knownRevision                        int64
 	knownHead                            string
 	preKeyProof                          json.RawMessage
+	readReceiptCapabilityProof           relayReadReceiptCapabilityProof
 	requestID, friendCode, codeID        string
 	requesterID                          string
 	includeRouteExpiry                   bool
@@ -191,6 +192,13 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"digest"}
 	case "publishPreKey":
 		expected = []string{"proof"}
+	case "publishReadReceiptCapability":
+		proof, err := parseRelayReadReceiptCapabilityProof(request.preKeyProof)
+		if err != nil {
+			return request, errRelaySessionDenied
+		}
+		request.readReceiptCapabilityProof = proof
+		expected = []string{"proof"}
 	case "publishIdentity":
 		expected = []string{"rosterHead", "signalPublicKey", "signature"}
 	case "fetch", "getIdentity":
@@ -198,6 +206,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
 	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "getConsentSignalIdentity":
+		expected = []string{"digest"}
+	case "getReadReceiptCapability":
+		if !validHexID(request.digest, 64) {
+			return request, errRelaySessionDenied
+		}
 		expected = []string{"digest"}
 	case "issueDirectConsentRefresh":
 		if !validHexID(request.digest, 64) {
@@ -371,6 +384,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
 		}
+		if request.op == "finish" && handler.mailbox.readReceiptCapabilityHTTPEnabled() {
+			w.Header().Set("PawTalk-Read-Receipt-Capability", "1")
+		}
 		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-PreKey", "1")
 		}
@@ -490,6 +506,12 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "getConsentSignalIdentity" {
 		return mailbox.consentSignalIdentityHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	if request.op == "publishReadReceiptCapability" {
+		return mailbox.publishReadReceiptCapabilityHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	if request.op == "getReadReceiptCapability" {
+		return mailbox.getReadReceiptCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "claimConsentPreKey" {
 		return mailbox.claimConsentPreKey(ctx, request, binding, credential, func(handoff context.Context, proof *relaySignalPreKeyProof) error {

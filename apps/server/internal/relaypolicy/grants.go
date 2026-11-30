@@ -24,6 +24,8 @@ var (
 // limits how many further hops it can authorize, with zero disabling delegation.
 const MaxGrantDelegationDepth = 16
 
+const ReadReceiptCapabilityTable = "relay_read_receipt_capabilities"
+
 const relaySchemaVersion = 1
 
 type GrantSource int

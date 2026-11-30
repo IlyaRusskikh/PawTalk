@@ -212,6 +212,20 @@ CREATE TABLE IF NOT EXISTS relay_signal_identities (
         REFERENCES relay_session_rosters(relay_id, generation_id, profile_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS relay_read_receipt_capabilities (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL CHECK (length(profile_id) = 64),
+    device_id TEXT NOT NULL CHECK (length(device_id) = 64),
+    roster_head TEXT NOT NULL CHECK (length(roster_head) = 64),
+    issued_at_ms INTEGER NOT NULL CHECK (issued_at_ms > 0),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
+    proof TEXT NOT NULL CHECK (length(CAST(proof AS BLOB)) BETWEEN 2 AND 1024 AND json_valid(proof)),
+    PRIMARY KEY (relay_id, generation_id, profile_id, device_id),
+    FOREIGN KEY (relay_id, generation_id, profile_id)
+        REFERENCES relay_session_rosters(relay_id, generation_id, profile_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_signal_prekey_publications (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

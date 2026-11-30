@@ -98,7 +98,8 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
-    refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader, ...claimFields } = claims;
+    refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
+    readReceiptCapabilityHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -167,6 +168,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(alternateConsentRosterHeader !== undefined && { 'PawTalk-Alternate-Consent-Roster': alternateConsentRosterHeader }),
             ...(alternateConsentLookupHeader !== undefined && { 'PawTalk-Alternate-Consent-Lookup': alternateConsentLookupHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
+            ...(readReceiptCapabilityHeader !== undefined && { 'PawTalk-Read-Receipt-Capability': readReceiptCapabilityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
             ...(consentReceiptHeader !== undefined && { 'PawTalk-Consent-Receipt': consentReceiptHeader }),
             ...(refreshedConsentReceiptHeader !== undefined && { 'PawTalk-Refreshed-Consent-Receipt': refreshedConsentReceiptHeader }),
@@ -5156,6 +5158,48 @@ test('consent Signal identity requests transmit only the digest and require the 
     const connection = await older.open();
     assert.equal(connection.supportsConsentSignalIdentity, false);
     await assert.rejects(connection.fetchConsentSignalIdentity(input, guard), denied);
+    connection.close();
+  }
+});
+
+test('read capability uses an authenticated scoped publication and a digest-only lookup', async t => {
+  const proof = { version: 1, feature: 'friends-read-receipt-v1', relayId: hexId('1'), generationId: hexId('2'),
+    profileId: hexId('3'), deviceId: hexId('4'), rosterHead: hexId('5'), issuedAtMs: 1_800_000_000_000, expiresAtMs: 1_800_000_030_000,
+    signalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]).toString('base64url'),
+    signature: Buffer.alloc(64, 8).toString('base64url') };
+  const peer = { ...proof, profileId: hexId('b'), deviceId: hexId('c'), rosterHead: hexId('d') };
+  const lookup = { digest: hexId('a') };
+  let observed = null;
+  const guard = { withSend: handoff => handoff() };
+  const relay = await fixture(t, (request, response, reply) => {
+    if (request.op === 'publishReadReceiptCapability') {
+      assert.deepEqual(request, { op: 'publishReadReceiptCapability', proof });
+      reply(response, 200, { ok: true });
+    } else {
+      assert.deepEqual(request, { op: 'getReadReceiptCapability', ...lookup });
+      reply(response, 200, { proof: observed });
+    }
+    return true;
+  }, undefined, { readReceiptCapabilityHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsReadReceiptCapability, true);
+  await assert.rejects(mailbox.publishReadReceiptCapability({ proof: peer }, guard), invalid);
+  await assert.rejects(mailbox.getReadReceiptCapability(lookup), invalid);
+  await mailbox.publishReadReceiptCapability({ proof }, guard);
+  assert.equal(await mailbox.getReadReceiptCapability(lookup, guard), null);
+  observed = peer;
+  assert.deepEqual(await mailbox.getReadReceiptCapability(lookup, guard), peer);
+  observed = { ...peer, generationId: hexId('e') };
+  await assert.rejects(mailbox.getReadReceiptCapability(lookup, guard), protocol);
+  mailbox.close();
+
+  for (const header of [undefined, ['1', '1']]) {
+    const older = await fixture(t, () => assert.fail('unsupported Relay received a read capability request'), undefined,
+      { readReceiptCapabilityHeader: header }, true, false, undefined, undefined, undefined, undefined, '1');
+    const connection = await older.open();
+    assert.equal(connection.supportsReadReceiptCapability, false);
+    await assert.rejects(connection.getReadReceiptCapability(lookup, guard), denied);
+    await assert.rejects(connection.publishReadReceiptCapability({ proof }, guard), denied);
     connection.close();
   }
 });

@@ -6,6 +6,7 @@ const { signRelayDeviceChallenge, signRelayRosterPublication } = require('./dm-r
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs } = require('./friends-read-receipt-capability.cjs');
 const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 
@@ -189,8 +190,24 @@ class FriendsDeviceIdentity {
     });
   }
 
-  async issueSignalIdentityProof({ profileId, deviceId, rosterProof, rosters, storage, api,
-    clock = Date.now, signal }) {
+  issueSignalIdentityProof(input) {
+    return this.#issueSignalProof(input, signFriendsSignalIdentityProof);
+  }
+
+  issueReadReceiptCapability(input, { relayId, generationId, rosterHead, authorityExpiresAtMs, requireCurrent }) {
+    if (![relayId, generationId, rosterHead].every(value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value)) ||
+        !Number.isSafeInteger(authorityExpiresAtMs) || authorityExpiresAtMs <= 0 || typeof requireCurrent !== 'function') {
+      throw new Error('Invalid Friends read receipt capability authority');
+    }
+    if (requireCurrent() !== true) return null;
+    return this.#issueSignalProof(input, (fields, issuedAtMs, rosterExpiresAtMs) => {
+      const expiresAtMs = Math.min(authorityExpiresAtMs, rosterExpiresAtMs, issuedAtMs + maxFriendsReadReceiptCapabilityLifetimeMs);
+      if (fields.rosterHead !== rosterHead || expiresAtMs <= issuedAtMs || requireCurrent() !== true) return null;
+      return signFriendsReadReceiptCapability({ ...fields, relayId, generationId, issuedAtMs, expiresAtMs });
+    });
+  }
+
+  async #issueSignalProof({ profileId, deviceId, rosterProof, rosters, storage, api, clock = Date.now, signal }, build) {
     signal?.throwIfAborted();
     return this.#use(profileId, async (_slot, key) => {
       signal?.throwIfAborted();
@@ -222,9 +239,9 @@ class FriendsDeviceIdentity {
           issuedAt < confirmedAt || issuedAt >= confirmed.expiresAtMs) {
         throw failure('FRIENDS_DEVICE_ROSTER_REQUIRED', 'Current Friends device roster is required');
       }
-      return signFriendsSignalIdentityProof({
+      return build({
         profileId, deviceId, rosterHead: confirmed.rosterHead, signalPublicKey, devicePrivateKey: key,
-      });
+      }, issuedAt, confirmed.expiresAtMs);
     });
   }
 

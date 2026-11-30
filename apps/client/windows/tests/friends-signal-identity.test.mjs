@@ -4,6 +4,7 @@ import test from 'node:test';
 import deviceIdentity from '../electron/friends-device-identity.cjs';
 import rootIdentity from '../electron/friends-root-public.cjs';
 import signalIdentity from '../electron/friends-signal-identity.cjs';
+import readCapability from '../electron/friends-read-receipt-capability.cjs';
 import signalBinding from '../electron/dm-signal-binding.cjs';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 
@@ -159,8 +160,26 @@ function issuerFixture() {
     issue: changes => issuer.issueSignalIdentityProof({
       profileId: issuerProfileId, deviceId: device.deviceId, rosterProof, rosters, storage, api, clock: () => nowMs, ...changes,
     }),
+    issueCapability: (authority, changes) => issuer.issueReadReceiptCapability({
+      profileId: issuerProfileId, deviceId: device.deviceId, rosterProof, rosters, storage, api, clock: () => nowMs, ...changes,
+    }, authority),
   };
 }
+
+test('native device capability issuer derives its Signal key and stops on route or roster changes', async () => {
+  const fixture = issuerFixture();
+  let current = true;
+  const authority = { relayId: '1'.repeat(64), generationId: '2'.repeat(64), rosterHead,
+    authorityExpiresAtMs: nowMs + 100, requireCurrent: () => current };
+  const proof = await fixture.issueCapability(authority, { signalPublicKey: 'ignored caller key' });
+  assert.equal(proof.expiresAtMs, authority.authorityExpiresAtMs);
+  assert.equal(proof.signalPublicKey, signalPublicKey);
+  assert.ok(readCapability.verifyFriendsReadReceiptCapability({ proof, device: { ...fixture.device, peerProfileId: fixture.profileId },
+    peerProfileId: fixture.profileId, signalPublicKey, relayId: authority.relayId, generationId: authority.generationId, nowMs }));
+  assert.equal(await fixture.issueCapability({ ...authority, rosterHead: 'f'.repeat(64) }), null);
+  fixture.options.afterRead = () => { current = false; };
+  assert.equal(await fixture.issueCapability(authority), null);
+});
 
 test('device issuance reads protected Signal state and signs only its derived public key', async () => {
   const fixture = issuerFixture();
