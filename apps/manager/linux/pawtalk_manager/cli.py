@@ -1316,6 +1316,8 @@ def arguments(argv):
     invitation.add_argument('--url',action='store_true')
     for name in ['status','doctor','logs','periodic','health','run-server','setup','tui','start']:
         sub.add_parser(name)
+    recovered = sub.add_parser('run-recovered-community')
+    recovered.add_argument('operation')
     stop = sub.add_parser('stop')
     stop.add_argument('--yes',action='store_true')
     settings = sub.add_parser('settings')
@@ -1589,10 +1591,12 @@ def main(argv=None):
         print('PawTalk manager protocol 1 OK')
         return 0
     try:
-        if args.command == 'run-server':
+        if args.command in ('run-server', 'run-recovered-community'):
             if not WINDOWS:
                 raise ValueError('Windows service operation')
-            from .native import serve
+            from .native import serve, serve_recovered_community
+            if args.command == 'run-recovered-community':
+                return serve_recovered_community(args.root, args.operation)
             return serve(args.root)
         if not admin():
             raise ValueError(text('tui_admin_windows',lang) if WINDOWS and args.command == 'tui' else 'Run with sudo/root')

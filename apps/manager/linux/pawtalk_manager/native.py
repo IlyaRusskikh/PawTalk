@@ -11,12 +11,12 @@ import tarfile
 import time
 import zipfile
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from .config import atomic, save, source_file
+from .config import atomic, save, source_file, validate
 from .platforms import host, admin, protect, secure
 from .release import (
-    REPO, _read_relay_file, _read_relay_record, fetch, read_relay_installation,
+    REPO, _read_relay_file, _read_relay_record, fetch, read_relay_installation, read_relay_recovery_floor,
     require_compatible_relay_server, require_relay_recovery_artifact,
 )
 
@@ -228,13 +228,11 @@ def _candidate_creation_record(directory, state, operation, identity):
             'restoreOperation': operation, **identity}
 
 
-def _verify_candidate_creation(control, directory, state, operation):
+def _verify_candidate_creation(control, directory, state, operation, identity):
     record = _read_relay_record(_candidate_record_path(control, directory), 512, 'Windows Relay restore creation record')
-    if record is not None and type(record.get('schema')) is int:
-        with _pin_candidate_directory(directory) as identity:
-            expected = _candidate_creation_record(directory, state, operation, identity)
-            if record == expected:
-                return
+    expected = _candidate_creation_record(directory, state, operation, identity)
+    if record is not None and type(record.get('schema')) is int and record == expected:
+        return
     raise ValueError('Windows Relay restore creation record does not match the selected volume')
 
 
@@ -437,7 +435,8 @@ class NativeRuntime:
         owner = directory.with_name(directory.name + '.owner')
         if _read_relay_file(owner, 64, 'Windows Relay data owner') != state['project'].encode('ascii'):
             raise ValueError('Windows Relay data directory ownership mismatch')
-        _verify_candidate_creation(self.control, directory, state, restore_operation)
+        with _pin_candidate_directory(directory) as identity:
+            _verify_candidate_creation(self.control, directory, state, restore_operation, identity)
 
     def prepare(self,state,config):
         require_compatible_relay_server(self.control, state, windows=True)
@@ -664,13 +663,74 @@ def serve(root):
     if 'relayRoomRestoreOperation' in state or 'volume' in state and state['volume'] != state.get('project'):
         runtime.check_relay_candidate_selection(state)
     runtime.verify_image(state)
-    logs = Path(root)/'var/log/pawtalk'
-    logs.mkdir(parents=True,exist_ok=True)
-    log = logs/'server.log'
-    if log.exists() and log.stat().st_size>8*1024*1024:
-        os.replace(log,logs/'server.previous.log')
-    with open(log,'ab',buffering=0) as output:
-        child = subprocess.Popen([str(runtime.binary(state)),'serve'],env=runtime.env(state,config),stdin=subprocess.PIPE,stdout=output,stderr=output)
+    return _serve_native(runtime, nullcontext((state, runtime.env(state, config))))
+
+
+@contextmanager
+def _qualified_recovered_community(runtime, expected_operation):
+    from .controller import Controller, _relay_authority_head, _relay_observation_matches
+
+    control = runtime.control
+    for directory in (runtime.root, runtime.root/'var', control.parent, control):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('Unsafe Windows recovered Community control directory')
+    controller = Controller(runtime.root, runtime=runtime)
+    for journal in (controller.journal, controller.relay_reset_journal):
+        try:
+            journal.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError('A Manager transaction or Relay reset is pending')
+    selected = _read_relay_record(control/'runtime.json', 4 * 1024 * 1024 + 65536, 'Windows Community runtime')
+    installed = read_relay_installation(control)
+    if (selected is None or selected.keys() != {'state', 'config'} or installed is None
+            or not isinstance(selected['state'], dict)
+            or json.dumps(selected['state'], sort_keys=True, allow_nan=False) != json.dumps(installed, sort_keys=True, allow_nan=False)
+            or not isinstance(selected['config'], dict) or any(not isinstance(value, str) for value in selected['config'].values())):
+        raise ValueError('Windows recovered Community runtime does not match installed selection')
+    operation = installed.get('relayRoomRestoreOperation')
+    if not _relay_observation_matches(expected_operation, r'[a-f0-9]{64}') or operation != expected_operation:
+        raise ValueError('Windows recovered Community operation does not match the admitted selection')
+    floor = read_relay_recovery_floor(control)
+    if floor is None or floor['schema'] != 2 or floor['project'] != installed.get('project'):
+        raise ValueError('Missing matching Windows recovered Community Host Anchor')
+    authority = floor['authority']
+    if (authority.keys() != {'relayId', 'generation', 'committed', 'pending', 'quarantined'}
+            or authority['pending'] is not None or authority['quarantined'] is not True
+            or any(not _relay_observation_matches(authority[key], r'[a-f0-9]{64}') for key in ('relayId', 'generation'))):
+        raise ValueError('Windows recovered Community requires a quarantined Relay authority')
+    _relay_authority_head(authority['committed'])
+    require_relay_recovery_artifact(floor, installed, windows=True)
+    receipt = controller._relay_restore_for_reset(installed, authority['relayId'], authority['generation'], None)
+    if receipt is None or receipt['image'] != installed['image']:
+        raise ValueError('Missing exact completed Windows recovered Community receipt')
+    config = validate(selected['config'])
+    directory = runtime.data(installed)
+    with _pin_candidate_directory(directory) as identity:
+        runtime.relay_launch_files(installed)
+        _verify_candidate_creation(control, directory, installed, operation, identity)
+        environment = {key: value for key, value in runtime.env(installed, config).items()
+                       if not key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_'))}
+        yield installed, environment
+
+
+def serve_recovered_community(root, expected_operation):
+    """Windows service child for a selected Community volume with Relay fenced."""
+    runtime = NativeRuntime(root)
+    return _serve_native(runtime, _qualified_recovered_community(runtime, expected_operation))
+
+
+def _serve_native(runtime, launch):
+    with ExitStack() as outputs:
+        with launch as (state, environment):
+            logs = Path(runtime.root)/'var/log/pawtalk'
+            logs.mkdir(parents=True,exist_ok=True)
+            log = logs/'server.log'
+            if log.exists() and log.stat().st_size>8*1024*1024:
+                os.replace(log,logs/'server.previous.log')
+            output = outputs.enter_context(open(log,'ab',buffering=0))
+            child = subprocess.Popen([str(runtime.binary(state)),'serve'],env=environment,stdin=subprocess.PIPE,stdout=output,stderr=output)
         while child.poll() is None:
             if (logs/'stop-server').exists():
                 child.stdin.close()

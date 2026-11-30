@@ -1,5 +1,6 @@
 """Restore a verified Windows Relay candidate without selecting or starting it."""
 from contextlib import contextmanager
+import hashlib
 import io
 import json
 import sys
@@ -8,11 +9,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
-from pawtalk_manager import native
+from pawtalk_manager import cli, native, release
 from pawtalk_manager.native import NativeRuntime
 
 
@@ -125,6 +126,135 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.assertEqual(self.selection.read_text(), data)
         spawn.assert_not_called()
         self.host.assert_not_called()
+
+    def prepare_recovered_service(self):
+        with self.archive() as source:
+            self.stage(source)
+        state = {**self.candidate, 'relayRoomRestoreOperation': self.operation,
+                 'image': release.IMAGE + '@sha256:' + '5' * 64, 'version': '0.1.0', 'windows': {'sha256': '6' * 64}}
+        runtime = {'state': state, 'config': {'PAWTALK_PUBLIC_IP': '127.0.0.1', 'PAWTALK_PORT': '19999'}}
+        authority = {'relayId': '1' * 64, 'generation': '2' * 64, 'pending': None, 'quarantined': True,
+                     'committed': {'revision': 2, 'operation': '3' * 64, 'digest': '4' * 64}}
+        floor = {'schema': 2, 'project': self.project, 'minimumProtocol': 2, 'authority': authority}
+        receipt = {'schema': 1, 'phase': 'complete', 'project': self.project, 'image': state['image'],
+                   'volume': self.candidate['volume'], 'previousRelayId': authority['relayId'],
+                   'previousGeneration': authority['generation'], 'archiveSha256': '7' * 64, 'restoreOperation': self.operation}
+        self.selection.write_text(json.dumps(runtime))
+        (self.runtime.control/'installed.json').write_text(json.dumps(state))
+        (self.runtime.control/'relay-recovery-floor.json').write_text(json.dumps(floor))
+        (self.runtime.control/'relay-recovery-provisioned.json').write_text(json.dumps({'schema': 1, 'project': self.project}))
+        (self.runtime.control/'relay-restore-receipt.json').write_text(json.dumps(receipt))
+        executable = self.runtime.binary(state)
+        executable.parent.mkdir(parents=True)
+        files = {}
+        for name in native.SERVER_FILES:
+            body = name.encode()
+            executable.with_name(name).write_bytes(body)
+            files[name] = hashlib.sha256(body).hexdigest()
+        executable.with_name('verified.json').write_text(json.dumps({'sha256': state['windows']['sha256'], 'files': files}))
+        self.enterContext(patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {state['windows']['sha256']: 2}))
+        return state, executable
+
+    def test_recovered_community_starts_exact_pinned_candidate_without_relay_activation(self):
+        state, executable = self.prepare_recovered_service()
+        candidate_pins = []
+        pin = native._pin_candidate_directory
+
+        @contextmanager
+        def track_pin(directory):
+            with pin(directory) as identity:
+                candidate_pins.append(directory)
+                try:
+                    yield identity
+                finally:
+                    candidate_pins.pop()
+
+        def spawn(command, **options):
+            self.assertEqual(candidate_pins, [self.data])
+            self.assertEqual(command, [str(executable), 'serve'])
+            self.assertEqual(options['stdin'], native.subprocess.PIPE)
+            self.assertEqual(options['stdout'], options['stderr'])
+            environment = options['env']
+            self.assertFalse(any(key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_')) for key in environment))
+            self.assertEqual(environment['PAWTALK_MANAGED_STDIN'], 'true')
+            self.assertEqual(environment['PAWTALK_DATA_DIR'], str(self.runtime.data(state)))
+            self.assertEqual(environment['PAWTALK_LIVEKIT_EXECUTABLE'], str(executable.with_name('livekit-server.exe')))
+            self.assertEqual(environment['PAWTALK_PORT'], '19999')
+            child = Mock()
+            child.poll.return_value = 19
+            child.wait.return_value = 19
+            return child
+
+        with (patch.dict(native.os.environ, {'PAWTALK_RELAY_HOST_BINDING': 'stale', 'PAWTALK_RELAY_GENESIS_OPERATION': 'stale',
+                                              'pawtalk_relay_future_activation': 'stale', 'PAWTALK_TEST_RELAY_HOST': 'stale'}),
+              patch.object(native, '_pin_candidate_directory', track_pin),
+              patch.object(native.subprocess, 'Popen', side_effect=spawn) as start):
+            self.assertEqual(native.serve_recovered_community(self.root, self.operation), 19)
+        self.assertEqual(candidate_pins, [])
+        start.assert_called_once()
+        self.host.assert_not_called()
+
+    def test_recovered_community_refuses_unproved_selection_before_launch(self):
+        state, executable = self.prepare_recovered_service()
+        control = self.runtime.control
+        runtime = json.loads(self.selection.read_text())
+        floor = json.loads((control/'relay-recovery-floor.json').read_text())
+        receipt = json.loads((control/'relay-restore-receipt.json').read_text())
+        variants = (
+            ('runtime.json', {**runtime, 'state': {**state, 'identity': 'other'}}, 'does not match installed selection'),
+            ('runtime.json', {**runtime, 'config': {'PAWTALK_RELAY_HOST_BINDING': 'forbidden'}}, 'configuration field'),
+            ('relay-recovery-floor.json', None, 'matching .* Host Anchor'),
+            ('relay-recovery-floor.json', {**floor, 'authority': {**floor['authority'], 'quarantined': False}}, 'quarantined'),
+            ('relay-recovery-floor.json', {**floor, 'authority': {**floor['authority'], 'pending': {}}}, 'quarantined'),
+            ('relay-recovery-floor.json', {**floor, 'authority': {**floor['authority'], 'reset': {}}}, 'quarantined'),
+            ('relay-recovery-floor.json', {**floor, 'authority': {**floor['authority'], 'genesisAvailable': True}}, 'quarantined'),
+            ('relay-restore-receipt.json', None, 'Missing managed Relay restore receipt'),
+            ('relay-restore-receipt.json', {**receipt, 'phase': 'consumed'}, 'exact completed'),
+            ('relay-restore-receipt.json', {**receipt, 'restoreOperation': '8' * 64}, 'does not match a completed import'),
+            ('relay-restore-receipt.json', {**receipt, 'previousGeneration': '8' * 64}, 'does not match a completed import'),
+            ('relay-restore-receipt.json', {**receipt, 'image': release.IMAGE + '@sha256:' + '8' * 64}, 'exact completed'),
+            ('transaction.json', {}, 'transaction or Relay reset is pending'),
+            ('relay-reset-operation.json', {}, 'transaction or Relay reset is pending'),
+        )
+        with patch.object(native.subprocess, 'Popen') as spawn:
+            for name, changed, wanted in variants:
+                with self.subTest(name=name, wanted=wanted):
+                    file = control/name
+                    original = file.read_bytes() if file.exists() else None
+                    if changed is None:
+                        file.unlink(missing_ok=True)
+                    else:
+                        file.write_text(json.dumps(changed))
+                    try:
+                        with self.assertRaisesRegex(ValueError, wanted):
+                            native.serve_recovered_community(self.root, self.operation)
+                    finally:
+                        if original is None:
+                            file.unlink()
+                        else:
+                            file.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, 'operation does not match the admitted selection'):
+                native.serve_recovered_community(self.root, 'b' * 64)
+            with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {state['windows']['sha256']: 0}):
+                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                    native.serve_recovered_community(self.root, self.operation)
+            marker = json.loads(self.creation.read_text())
+            self.creation.write_text(json.dumps({**marker, 'restoreOperation': 'b' * 64}))
+            with self.assertRaisesRegex(ValueError, 'does not match the selected volume'):
+                native.serve_recovered_community(self.root, self.operation)
+            self.creation.write_text(json.dumps(marker))
+            executable.write_bytes(b'changed binary')
+            with self.assertRaisesRegex(ValueError, 'executable changed'):
+                native.serve_recovered_community(self.root, self.operation)
+        spawn.assert_not_called()
+        self.host.assert_not_called()
+
+    def test_cli_dispatches_recovered_bootstrap_without_requesting_admin(self):
+        with (patch.object(cli, 'WINDOWS', True),
+              patch.object(cli, 'admin', side_effect=AssertionError('SCM bootstrap must run as LocalService')),
+              patch.object(native, 'serve_recovered_community', return_value=19) as serve):
+            self.assertEqual(cli.main(['--root', str(self.root), 'run-recovered-community', self.operation]), 19)
+        serve.assert_called_once_with(str(self.root), self.operation)
 
     def candidate_write_root(self):
         return Path('\\\\?\\' + str(self.data)) if sys.platform == 'win32' else self.data
