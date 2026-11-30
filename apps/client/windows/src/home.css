@@ -182,9 +182,17 @@
 .friends-draft-editor { margin-block-start: 20px; }
 .friends-draft-send-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .friends-relay-nodes { display: grid; gap: 12px; }
+.friends-relay-overview { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.friends-relay-overview p { margin: 0; }
+.friends-relay-overview small { color: var(--muted); }
+.friends-relay-count { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .friends-relay-nodes table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .friends-relay-nodes th, .friends-relay-nodes td { padding: 8px; text-align: start; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .friends-relay-nodes td button { max-width: 100%; white-space: normal; }
+.friends-relay-availability::before { content: ''; display: inline-block; width: 0.55em; height: 0.55em; margin-inline-end: 0.4em; border-radius: 50%; background: var(--muted); }
+.friends-relay-availability[data-availability="reachable"]::before { background: var(--success); }
+.friends-relay-availability[data-availability="unavailable"]::before { background: var(--warning); }
+.friends-relay-warning { margin: 0; color: var(--warning); }
 .friends-relay-node-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .friends-draft-field { display: grid; gap: 6px; }
 .friends-draft-input { position: relative; isolation: isolate; }

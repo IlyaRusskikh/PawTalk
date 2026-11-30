@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsContactCardVerifier, sameRelayRoute, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
@@ -6,7 +6,22 @@ import { Button } from './ui/Button';
 type ListRoutes = NonNullable<NonNullable<Window['desktop']>['listFriendsRelaySelections']>;
 type ProbeRoute = NonNullable<NonNullable<Window['desktop']>['probeFriendsRelaySelection']>;
 type Ready = Extract<FriendsRelaySelectionPage, { status: 'ready' }>;
-type Probe = { row: FriendsRelaySelectionRow; result?: FriendsRelaySelectionProbeResult };
+type Probe = { row: FriendsRelaySelectionRow; result: FriendsRelaySelectionProbeResult; expiresAt: number };
+const probeFreshnessMs = 60_000;
+
+function nodeKey({ origin, relayId, generationId, tlsFingerprint }: Ready['items'][number]['route']) {
+  return JSON.stringify([origin, relayId, generationId, tlsFingerprint]);
+}
+
+function retainedProbes(previous: Map<string, Probe>, page: Ready, replace: boolean) {
+  const updated = new Map(replace ? undefined : previous);
+  for (const { peerProfileId, route } of page.items) {
+    const observation = previous.get(peerProfileId);
+    if (observation && sameRelayRoute(observation.row.route, route)) updated.set(peerProfileId, observation);
+    else updated.delete(peerProfileId);
+  }
+  return updated;
+}
 
 export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBack }: {
   list: ListRoutes;
@@ -20,7 +35,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
   const [working, setWorking] = useState(false);
   const [failed, setFailed] = useState(false);
   const [showCard, setShowCard] = useState(false);
-  const [checked, setChecked] = useState<Probe | null>(null);
+  const [observations, setObservations] = useState(() => new Map<string, Probe>());
+  const [checking, setChecking] = useState<string>();
   const access = useRef<symbol | null>(null);
   const active = useRef<symbol | null>(null);
   const add = useRef<HTMLButtonElement>(null);
@@ -40,20 +56,21 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
     } finally {
       if (active.current === request) {
         active.current = null;
+        setChecking(undefined);
         setWorking(false);
       }
     }
   }, []);
 
   const fetchPage = useCallback(async (cursor: string | null, mayDisplay: () => boolean) => {
-    if (cursor === null) setChecked(null);
     const result = await list(cursor).catch(() => ({ status: 'unavailable' as const }));
     if (!mayDisplay()) return;
     if (result.status !== 'ready') {
       setPage(null);
-      setChecked(null);
+      setObservations(new Map());
       throw new Error('Relay selections unavailable');
     }
+    setObservations(previous => retainedProbes(previous, result, cursor === null));
     setPage(previous => {
       if (!previous || cursor === null) return result;
       const combined = new Map(previous.items.map(item => [item.peerProfileId, item]));
@@ -71,7 +88,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
       setWorking(false);
       setFailed(false);
       setShowCard(false);
-      setChecked(null);
+      setObservations(new Map());
+      setChecking(undefined);
       restoreAddFocus.current = false;
     }
     function focus() {
@@ -94,6 +112,16 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [onClear, refresh]);
+
+  useEffect(() => {
+    if (!observations.size) return;
+    const deadline = Math.min(...Array.from(observations.values(), observation => observation.expiresAt));
+    const timer = window.setTimeout(() => setObservations(previous => {
+      const now = performance.now();
+      return new Map([...previous].filter(([, observation]) => observation.expiresAt > now));
+    }), Math.max(0, Math.ceil(deadline - performance.now())));
+    return () => window.clearTimeout(timer);
+  }, [observations]);
 
   useLayoutEffect(() => {
     if (showCard || working || !restoreAddFocus.current) return;
@@ -124,15 +152,39 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
   function checkRoute(row: FriendsRelaySelectionRow) {
     if (!probe) return;
     void operate(async mayDisplay => {
-      setChecked({ row });
+      setChecking(row.peerProfileId);
       const result = await probe(row.peerProfileId, row.route).catch(() => ({ status: 'unavailable' as const }));
-      if (mayDisplay()) setChecked(result.status === 'locked' ? null : { row, result });
+      if (!mayDisplay()) return;
+      setObservations(previous => {
+        const next = new Map(previous);
+        if (result.status === 'locked') next.delete(row.peerProfileId);
+        else next.set(row.peerProfileId, { row, result, expiresAt: performance.now() + probeFreshnessMs });
+        return next;
+      });
     });
   }
 
   const next = page?.nextCursor;
+  const rows = page?.items ?? [];
+  const now = performance.now();
+  const measured = rows.map(row => {
+    const observation = observations.get(row.peerProfileId);
+    const result = observation && observation.expiresAt > now && sameRelayRoute(observation.row.route, row.route)
+      ? observation.result : undefined;
+    return { row, result, availability: routeAvailability(result) };
+  });
+  const selectedNodes = new Set(rows.map(row => nodeKey(row.route))).size;
+  const reachableNodes = new Set(measured.filter(item => item.availability === 'reachable').map(item => nodeKey(item.row.route))).size;
+  const allUnavailable = measured.length > 0 && measured.every(item => item.availability === 'unavailable');
+  const countLabel = t('Подтверждена связь с {0} из {1} выбранных узлов', reachableNodes, selectedNodes);
   return <div className="friends-relay-nodes" aria-busy={working || undefined}>
-    <p>{t('Здесь показаны узлы, выбранные на этом устройстве для подтверждённых контактов.')}</p>
+    <div className="friends-relay-overview">
+      <p>{t('Здесь показаны узлы, выбранные на этом устройстве для подтверждённых контактов.')}</p>
+      {next === null && <output className="friends-relay-count" aria-label={countLabel} title={countLabel}>
+        {reachableNodes}/{selectedNodes}
+      </output>}
+      {next && <small>{t('Показана часть выбранных маршрутов.')}</small>}
+    </div>
     <div className="modal-actions">
       {onBack && <Button type="button" onClick={onBack}>{t('Назад')}</Button>}
       <Button type="button" disabled={working || !access.current} onClick={() => void refresh()}>{t('Обновить')}</Button>
@@ -141,24 +193,26 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
     </div>
     {working && !page && <p role="status">{t('Загружаем список…')}</p>}
     {failed && <p role="alert" className="text-error">{t('Не удалось обновить список узлов. Проверьте его ещё раз.')}</p>}
-    {page?.items.length ? <table>
-      <thead><tr><th scope="col">{t('Узел доставки')}</th><th scope="col">{t('Контакт')}</th>
-        <th scope="col">{t('Доступность Relay')}</th>
+    {next === null && allUnavailable && <p role="status" className="friends-relay-warning">
+      {t('Последние проверки не подтвердили ни одного выбранного маршрута. Проверьте связь ещё раз или добавьте узел из новой карточки.')}
+    </p>}
+    {rows.length ? <table>
+      <thead><tr><th scope="col">{t('Доступность Relay')}</th><th scope="col">{t('Узел доставки')}</th>
+        <th scope="col">{t('Контакт')}</th>
         {(probe || choices) && <th scope="col">{t('Действия')}</th>}</tr></thead>
-      <tbody>{page.items.map(row => {
-        const observation = checked?.row.peerProfileId === row.peerProfileId && sameRelayRoute(checked.row.route, row.route)
-          ? checked : null;
-        return <tr key={row.peerProfileId}>
+      <tbody>{measured.map(({ row, result, availability }) =>
+        <tr key={row.peerProfileId}>
+          <td><span role="status" className="friends-relay-availability" data-availability={availability}>
+            {probe ? probeLabel(result, checking === row.peerProfileId) : t('Проверка недоступна')}
+          </span></td>
           <td><bdi>{row.route.origin}</bdi></td><td><bdi>{row.alias ?? row.peerProfileId}</bdi></td>
-          <td><span role="status">{probe ? probeLabel(observation) : t('Проверка недоступна')}</span></td>
           {(probe || choices) && <td><div className="friends-relay-node-actions">
             {probe && <Button type="button" aria-disabled={working || undefined} onClick={() => checkRoute(row)}>
               {t('Проверить связь')}
             </Button>}
             {choices && <Button type="button" disabled={working} onClick={() => revoke(row)}>{t('Отключить для контакта')}</Button>}
           </div></td>}
-        </tr>;
-      })}</tbody>
+        </tr>)}</tbody>
     </table> : page && next === null && <p role="status">{t('Для подтверждённых контактов пока не выбраны узлы.')}</p>}
     {next && <Button type="button" disabled={working} onClick={() => void operate(mayDisplay => fetchPage(next, mayDisplay))}>
       {t('Показать ещё')}
@@ -168,10 +222,15 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, onClear, onBa
   </div>;
 }
 
-function probeLabel(observation: Probe | null): string {
-  if (!observation) return t('Не проверен');
-  const { result } = observation;
-  if (!result) return t('Проверяем маршрут доставки…');
+function routeAvailability(result?: FriendsRelaySelectionProbeResult) {
+  if (result?.status !== 'ready' || result.issue === 'consent-missing' || result.issue === 'route-inactive' ||
+      result.issue === 'relay-denied') return 'unverified';
+  return result.availability;
+}
+
+function probeLabel(result: FriendsRelaySelectionProbeResult | undefined, checking: boolean): string {
+  if (checking) return t('Проверяем маршрут доставки…');
+  if (!result) return t('Не проверен');
   if (result.status !== 'ready') return t('Проверка недоступна');
   if (result.issue === 'consent-missing') return t('Для доставки нужно согласие устройств.');
   if (result.issue === 'route-inactive') return t('Маршрут доставки сейчас не активен.');

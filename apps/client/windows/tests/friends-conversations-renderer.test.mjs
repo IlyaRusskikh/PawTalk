@@ -2493,6 +2493,8 @@ async function run() {
   (await request(opens, relayOpen, [peerId, null])).resolve(relayConversation);
   await click('Открыть узлы');
   (await request(relayLists, 0, [null])).resolve({ status:'ready', items:[], nextCursor:'bounded-choices-page' });
+  await until(() => shown('Показана часть выбранных маршрутов.'), 'Incomplete Relay pages were not identified');
+  check(!profile().querySelector('.friends-relay-count'), 'An incomplete Relay page claimed a total');
   await click('Показать ещё');
   const otherNode = { peerProfileId:secondPeer, alias:'Another confirmed contact', route };
   (await request(relayLists, 1, ['bounded-choices-page'])).resolve({ status:'ready', items:[node, otherNode], nextCursor:null });
@@ -2502,7 +2504,9 @@ async function run() {
   const nodeRow = alias => [...profile().querySelectorAll('.friends-relay-nodes tbody tr')]
     .find(row => [...row.cells].some(cell => cell.textContent === alias));
   const checkConnection = alias => [...nodeRow(alias).querySelectorAll('button')].find(control => control.textContent.trim() === 'Проверить связь');
+  const nodeCount = () => profile().querySelector('.friends-relay-count');
   check(relayProbes.length === 0 && nodeRow(node.alias).textContent.includes('Не проверен'), 'Listing Relay selections probed the network');
+  check(nodeCount().textContent.trim() === '0/1', 'A shared node was counted twice or credited as reachable before a check');
   const nodeCheck = checkConnection(node.alias);
   nodeCheck.focus();
   nodeCheck.click();
@@ -2512,12 +2516,27 @@ async function run() {
   probeResult.resolve({ status:'ready', availability:'reachable', roundTripMs:18 });
   await until(() => nodeRow(node.alias)?.textContent.includes('Доступен · 18 мс'), 'Node did not show measured reachability');
   check(nodeRow(otherNode.alias).textContent.includes('Не проверен'), 'Reachability leaked to a different contact on the same Relay');
+  check(nodeCount().textContent.trim() === '1/1' && nodeCount().getAttribute('aria-label').includes('1 из 1'), 'Verified Relay count was missing or inaccessible');
+  checkConnection(otherNode.alias).click();
+  (await request(relayProbes, 1, [secondPeer, route])).resolve({ status:'ready', availability:'unavailable', roundTripMs:null });
+  await until(() => nodeRow(otherNode.alias).textContent.includes('Недоступен'), 'The second scoped check lost its result');
+  check(nodeRow(node.alias).textContent.includes('Доступен · 18 мс') && nodeCount().textContent.trim() === '1/1',
+    'Checking another contact discarded or overwrote the first result');
+  checkConnection(node.alias).click();
+  (await request(relayProbes, 2, [peerId, route])).resolve({ status:'ready', availability:'unavailable', roundTripMs:null });
+  await until(() => nodeCount().textContent.trim() === '0/1' && shown('Последние проверки не подтвердили ни одного выбранного маршрута.'),
+    'All-unavailable state did not explain how to recover');
   await click('Добавить узел из карточки');
   await until(() => document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]'), 'Node add bypassed the signed-card form');
   const cardDialog = document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]');
   cardDialog.dispatchEvent(new Event('cancel', { bubbles:true, cancelable:true }));
-  (await request(relayLists, 2, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  const replacementRoute = { ...route, generationId:'e'.repeat(64) };
+  (await request(relayLists, 2, [null])).resolve({ status:'ready', items:[node, { ...otherNode, route:replacementRoute }], nextCursor:null });
   await until(() => document.activeElement === button('Добавить узел из карточки'), 'Closing the card form failed to restore focus');
+  check(nodeRow(node.alias).textContent.includes('Недоступен') && relayProbes.length === 3,
+    'Refreshing the same selected route discarded a fresh observation or started an unsolicited probe');
+  check(nodeRow(otherNode.alias).textContent.includes('Не проверен') && nodeCount().textContent.trim() === '0/2',
+    'A replaced Relay generation inherited a prior observation or was counted as the same node');
   await click('Отключить для контакта');
   (await request(relayPreviews, 0, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
     choices:[{ token:'changed-selection', route:{ ...route, generationId:'d'.repeat(64) } }] });
@@ -2530,6 +2549,7 @@ async function run() {
   (await request(relayChanges, 0, ['exact-selection'])).resolve({ status:'revoked' });
   (await request(relayLists, 4, [null])).resolve({ status:'ready', items:[], nextCursor:null });
   await until(() => shown('Для подтверждённых контактов пока не выбраны узлы.') && !shown(node.route.origin), 'Confirmed revoke did not refresh the list');
+  check(nodeCount().textContent.trim() === '0/0', 'Revoked selection remained in the displayed count');
   const relayResume = resumes.length;
   await click('Назад');
   (await request(resumes, relayResume, [])).resolve(relayConversation);
@@ -2537,7 +2557,7 @@ async function run() {
   await click('Открыть узлы');
   (await request(relayLists, 5, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
   await click('Проверить связь');
-  const lateRelayProbe = await request(relayProbes, 1, [peerId, route]);
+  const lateRelayProbe = await request(relayProbes, 3, [peerId, route]);
   for (const listener of listeners) listener();
   lateRelayProbe.resolve({ status:'ready', availability:'reachable', roundTripMs:971 });
   await delay(30);
