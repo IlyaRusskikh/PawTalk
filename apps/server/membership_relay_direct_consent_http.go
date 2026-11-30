@@ -46,7 +46,8 @@ func (mailbox relayDeviceMailbox) resolveDirectConsentTerms(ctx context.Context,
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return relayDirectConsentTerms{}, err
 		}
-		if err == nil && request.op == "confirmDirectConsent" && strings.HasPrefix(offer.Key.RequestID, relayDirectRefreshOfferPrefix) {
+		if err == nil && request.op == "confirmDirectConsent" && (strings.HasPrefix(offer.Key.RequestID, relayDirectRefreshOfferPrefix) ||
+			strings.HasPrefix(offer.Key.RequestID, relayDirectAlternateOfferPrefix)) {
 			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}
 		resolved, issued = offer.Terms, err == nil

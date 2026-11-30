@@ -74,7 +74,8 @@ func (mailbox relayDeviceMailbox) readRefreshedConsentReceipt(ctx context.Contex
 		return nil, time.Time{}, errRelayDirectRouteDenied
 	}
 	original, err := publisher.readConsentRefreshAncestor(ctx, tx, current, originalDigest)
-	if err != nil || !strings.HasPrefix(original.Key.RequestID, relayDirectSiblingOfferPrefix) {
+	if err != nil || (!strings.HasPrefix(original.Key.RequestID, relayDirectSiblingOfferPrefix) &&
+		!strings.HasPrefix(original.Key.RequestID, relayDirectAlternateOfferPrefix)) {
 		return nil, time.Time{}, errRelayDirectRouteDenied
 	}
 	retained := original.Terms.route.First

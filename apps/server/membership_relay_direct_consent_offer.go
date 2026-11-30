@@ -13,6 +13,7 @@ import (
 const relayDirectConsentOfferTable = "relay_direct_consent_offers"
 const relayDirectSiblingOfferPrefix = "sibling:"
 const relayDirectRefreshOfferPrefix = "refresh:"
+const relayDirectAlternateOfferPrefix = "alternate:"
 
 const relayDirectConsentOfferSchema = `CREATE TABLE IF NOT EXISTS main.relay_direct_consent_offers (
 	relay_id TEXT NOT NULL, generation_id TEXT NOT NULL,
@@ -53,7 +54,8 @@ const relayDirectConsentOfferCurrentScope = `EXISTS (SELECT 1 FROM main.relay_se
 func validRelayStoredConsentOfferID(id string) bool {
 	return validHexID(id, 64) || strings.HasPrefix(id, relayDirectSiblingOfferPrefix) &&
 		validHexID(strings.TrimPrefix(id, relayDirectSiblingOfferPrefix), 64) ||
-		strings.HasPrefix(id, relayDirectRefreshOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectRefreshOfferPrefix), 64)
+		strings.HasPrefix(id, relayDirectRefreshOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectRefreshOfferPrefix), 64) ||
+		strings.HasPrefix(id, relayDirectAlternateOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectAlternateOfferPrefix), 64)
 }
 
 func loadRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,

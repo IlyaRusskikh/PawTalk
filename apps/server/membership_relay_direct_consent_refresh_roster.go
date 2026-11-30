@@ -14,6 +14,14 @@ import (
 func verifyRelayRetainedDevice(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, now time.Time,
 	device relayDirectRoutePairDevice, previousHead, currentHead string,
 ) error {
+	return verifyRelayDeviceRosterHistory(ctx, tx, scope, now, device, previousHead, currentHead, false)
+}
+
+// Removal evidence permits an absent suffix. It still requires the exact
+// device in the anchor and every earlier link before its first removal.
+func verifyRelayDeviceRosterHistory(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, now time.Time,
+	device relayDirectRoutePairDevice, previousHead, currentHead string, removed bool,
+) error {
 	if tx == nil || !validHexID(previousHead, 64) || !validHexID(currentHead, 64) {
 		return errRelayDirectRouteDenied
 	}
@@ -23,10 +31,13 @@ func verifyRelayRetainedDevice(ctx context.Context, tx *sql.Tx, scope relaypolic
 		return errRelayDirectRouteDenied
 	}
 	deviceKey := relayRosterDeviceKey(current.proof.Record, device.DeviceID)
-	if deviceKey == "" {
+	if (deviceKey == "") != removed {
 		return errRelayDirectRouteDenied
 	}
 	if previousHead == currentHead {
+		if removed {
+			return errRelayDirectRouteDenied
+		}
 		return nil
 	}
 	present, err := relayStrictRouteTablePresent(ctx, tx, relayRosterHistoryTable)
@@ -60,10 +71,19 @@ func verifyRelayRetainedDevice(ctx context.Context, tx *sql.Tx, scope relaypolic
 			return errRelayDirectRouteDenied
 		}
 		previous, err := verifyRelayRoster(proof)
-		if err != nil || !relayRosterFollows(previous, next) || relayRosterDeviceKey(proof.Record, device.DeviceID) != deviceKey {
+		if err != nil || !relayRosterFollows(previous, next) {
+			return errRelayDirectRouteDenied
+		}
+		olderKey := relayRosterDeviceKey(proof.Record, device.DeviceID)
+		if deviceKey == "" {
+			deviceKey = olderKey
+		} else if olderKey != deviceKey {
 			return errRelayDirectRouteDenied
 		}
 		if previous.head == previousHead {
+			if deviceKey == "" {
+				return errRelayDirectRouteDenied
+			}
 			return nil
 		}
 		next = previous

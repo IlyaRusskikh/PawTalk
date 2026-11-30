@@ -197,7 +197,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
-	case "confirmDirectConsent", "lookupDirectConsent", "getConsentSignalIdentity":
+	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "getConsentSignalIdentity":
 		expected = []string{"digest"}
 	case "issueDirectConsentRefresh":
 		if !validHexID(request.digest, 64) {
@@ -231,8 +231,14 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"anchorDigest", "attemptId", "siblingDeviceId", "replaceDigest"}
-	case "listSiblingConsentRequests":
-	case "acceptSiblingConsent":
+	case "requestAlternateConsent":
+		if nullTargetField || !validHexID(request.anchorDigest, 64) || !validHexID(request.attemptID, 64) ||
+			!validHexID(request.siblingDeviceID, 64) {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"anchorDigest", "attemptId", "siblingDeviceId"}
+	case "listSiblingConsentRequests", "listAlternateConsentRequests":
+	case "acceptSiblingConsent", "acceptAlternateConsent":
 		if !validHexID(request.attemptID, 64) || !validHexID(request.ticket, 64) {
 			return request, errRelaySessionDenied
 		}
@@ -376,6 +382,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Sibling-Consent", "1")
+			w.Header().Set("PawTalk-Alternate-Consent", "1")
 		}
 		if request.op == "finish" && handler.attachmentHTTPReady() {
 			w.Header().Set("PawTalk-Attachments", "1")
@@ -507,7 +514,10 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.directConsentRefreshRosterHTTP(ctx, controller, request, binding, credential, reply)
 	case "getDirectConsentRefreshCompletion":
 		return mailbox.directConsentRefreshCompletionHTTP(ctx, controller, request, binding, credential, reply)
-	case "requestSiblingConsent", "listSiblingConsentRequests", "acceptSiblingConsent":
+	case "confirmAlternateConsent":
+		return mailbox.confirmAlternateConsentHTTP(ctx, request, binding, credential, reply)
+	case "requestSiblingConsent", "listSiblingConsentRequests", "acceptSiblingConsent",
+		"requestAlternateConsent", "listAlternateConsentRequests", "acceptAlternateConsent":
 		return mailbox.siblingConsentHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "reserveAttachment" || request.op == "reserveAttachmentV2" {

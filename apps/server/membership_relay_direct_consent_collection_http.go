@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,8 @@ type relaySiblingCollectionReply struct {
 	State       string `json:"state"`
 	ExpiresAtMS int64  `json:"expiresAtMs,omitempty"`
 	*relayDirectConsentIssueReply
+	LocalRosterHead string `json:"localRosterHead,omitempty"`
+	PeerRosterHead  string `json:"peerRosterHead,omitempty"`
 }
 
 type relaySiblingInvitation struct {
@@ -47,8 +50,8 @@ func (mailbox relayDeviceMailbox) siblingConsentHTTP(ctx context.Context, contro
 	defer release()
 
 	var result any
-	var deadline time.Time
-	if request.op == "listSiblingConsentRequests" {
+	var deadline, checkedAt time.Time
+	if request.op == "listSiblingConsentRequests" || request.op == "listAlternateConsentRequests" {
 		err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 			if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 				return err
@@ -57,7 +60,8 @@ func (mailbox relayDeviceMailbox) siblingConsentHTTP(ctx context.Context, contro
 			if err != nil {
 				return err
 			}
-			items, expires, err := mailbox.listSiblingInvitations(ctx, tx, gate.clock(), actor)
+			checkedAt = gate.clock()
+			items, expires, err := mailbox.listSiblingInvitations(ctx, tx, checkedAt, actor, request.op == "listAlternateConsentRequests")
 			result = struct {
 				Items []relaySiblingInvitation `json:"items"`
 			}{items}
@@ -86,12 +90,13 @@ func (mailbox relayDeviceMailbox) siblingConsentHTTP(ctx context.Context, contro
 				return err
 			}
 			now := gate.clock()
+			checkedAt = now
 			var response relaySiblingCollectionReply
 			var expires time.Time
 			switch request.op {
-			case "requestSiblingConsent":
+			case "requestSiblingConsent", "requestAlternateConsent":
 				response, expires, err = mailbox.requestSiblingCollection(ctx, tx, now, issued, actor, request, nonce)
-			case "acceptSiblingConsent":
+			case "acceptSiblingConsent", "acceptAlternateConsent":
 				response, expires, err = mailbox.acceptSiblingCollection(ctx, tx, now, issued, actor, request, nonce)
 			default:
 				return errRelayDirectRouteDenied
@@ -101,11 +106,12 @@ func (mailbox relayDeviceMailbox) siblingConsentHTTP(ctx context.Context, contro
 			return err
 		})
 	}
-	if err != nil && !errors.Is(err, errRelayDirectConsentUnchanged) {
+	if err != nil && (!errors.Is(err, errRelayDirectConsentUnchanged) || gate.runtime.authorityUncertain) {
 		return err
 	}
-	remaining := deadline.Sub(gate.clock())
-	if result == nil || remaining <= 0 {
+	handoffAt := gate.clock()
+	remaining := deadline.Sub(handoffAt)
+	if result == nil || remaining <= 0 || handoffAt.UnixMilli() < checkedAt.UnixMilli() {
 		return errRelayDirectRouteDenied
 	}
 	handoff, cancel := context.WithTimeout(held, remaining)
@@ -117,13 +123,20 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 	retained relayDirectRoutePairParticipant, request relayMailboxHTTPRequest, ticket string,
 ) (relaySiblingCollectionReply, time.Time, error) {
 	denied := relaySiblingCollectionReply{}
-	opposite, anchorExpires, err := mailbox.verifySiblingConsentAnchor(ctx, tx, now, request.anchorDigest, retained, request.siblingDeviceID)
+	alternate := request.op == "requestAlternateConsent"
+	if alternate && request.replacesDigest != "" {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	opposite, anchorExpires, err := mailbox.verifyConsentCollectionAnchor(ctx, tx, now, request.anchorDigest, retained, request.siblingDeviceID, alternate)
 	if err != nil {
 		return denied, time.Time{}, err
 	}
 	scope := mailbox.gate.authority.scope
 	sibling := relayDirectRoutePairDevice{ProfileID: opposite.Device.ProfileID, DeviceID: request.siblingDeviceID}
 	stored, err := loadRelaySiblingCollection(ctx, tx, scope, request.attemptID)
+	if err == nil && stored.Alternate != alternate {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
 	if err == nil && (stored.ExpiresAtMS > now.UnixMilli() || stored.OfferDigest != "") {
 		if stored.Retained != retained || stored.Sibling != sibling || stored.SiblingRoster != opposite.RosterHead ||
 			stored.AnchorDigest != request.anchorDigest || stored.ReplacesDigest != request.replacesDigest {
@@ -132,6 +145,9 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 		if stored.OfferDigest != "" {
 			reply, deadline, err := mailbox.siblingCollectionReady(ctx, tx, now, stored, retained)
 			if !errors.Is(err, errRelaySiblingOfferChallengeExpired) {
+				if alternate {
+					deadline = earlierRelayDeadline(deadline, anchorExpires)
+				}
 				return reply, deadline, err
 			}
 			if err := mailbox.retireUnconfirmedSiblingCollection(ctx, tx, now, stored); err != nil {
@@ -151,7 +167,7 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 	deadline := earlierRelayDeadline(anchorExpires, issued.Add(mailbox.directConsent.sibling.collectionTTL))
 	row := relaySiblingCollection{AttemptID: request.attemptID, Ticket: ticket, AnchorDigest: request.anchorDigest,
 		ReplacesDigest: request.replacesDigest, Retained: retained, Sibling: sibling, SiblingRoster: opposite.RosterHead,
-		ExpiresAtMS: deadline.UnixMilli()}
+		ExpiresAtMS: deadline.UnixMilli(), Alternate: alternate}
 	if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
 		return denied, time.Time{}, err
 	}
@@ -167,11 +183,12 @@ func (mailbox relayDeviceMailbox) acceptSiblingCollection(ctx context.Context, t
 	denied := relaySiblingCollectionReply{}
 	scope := mailbox.gate.authority.scope
 	row, err := loadRelaySiblingCollection(ctx, tx, scope, request.attemptID)
-	if err != nil || row.Ticket != request.ticket || row.Sibling != sibling.Device || row.SiblingRoster != sibling.RosterHead ||
+	if err != nil || row.Alternate != (request.op == "acceptAlternateConsent") ||
+		row.Ticket != request.ticket || row.Sibling != sibling.Device || row.SiblingRoster != sibling.RosterHead ||
 		row.ExpiresAtMS <= now.UnixMilli() {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
-	opposite, anchorExpires, err := mailbox.verifySiblingConsentAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID)
+	opposite, anchorExpires, err := mailbox.verifyConsentCollectionAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID, row.Alternate)
 	if err != nil || opposite.Device.ProfileID != row.Sibling.ProfileID || opposite.RosterHead != row.SiblingRoster {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
@@ -180,23 +197,30 @@ func (mailbox relayDeviceMailbox) acceptSiblingCollection(ctx context.Context, t
 		if errors.Is(err, errRelaySiblingOfferChallengeExpired) {
 			err = errRelayDirectRouteDenied
 		}
+		if row.Alternate {
+			deadline = earlierRelayDeadline(deadline, anchorExpires)
+		}
 		return reply, deadline, err
 	}
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
 	window := relayDirectConsentIssueWindow{challenge: challenge, challengeEnds: issued.Add(publisher.limits.challengeTTL),
 		leaseEnds: issued.Add(publisher.limits.maxLease), policyEnds: issued.Add(publisher.limits.maxLease)}
-	// The retained half was already authenticated at invitation creation. The
-	// active anchor revalidates its exact current grant and roster here.
-	offer, err := mailbox.storeFirstSiblingConsent(ctx, tx, now, publisher, row.AttemptID, row.AnchorDigest,
-		row.ReplacesDigest, anchorExpires, row.Retained, sibling, window)
+	// Invitation creation authenticated the initiator. The anchor revalidates
+	// its exact grant and roster here. Neither invitation operation confirms.
+	var offer relayDirectConsentOffer
+	if row.Alternate {
+		offer, err = mailbox.storeAlternateConsentOffer(ctx, tx, now, publisher, row, sibling, anchorExpires, window)
+	} else {
+		offer, err = mailbox.storeFirstSiblingConsent(ctx, tx, now, publisher, row.AttemptID, row.AnchorDigest,
+			row.ReplacesDigest, anchorExpires, row.Retained, sibling, window)
+	}
 	if err != nil {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	if err := settleRelaySiblingCollection(ctx, tx, scope, row, offer); err != nil {
 		return denied, time.Time{}, err
 	}
-	value := directConsentOfferReply(offer.Terms, offer.Digest, sibling)
-	return relaySiblingCollectionReply{State: "ready", relayDirectConsentIssueReply: &value},
+	return consentCollectionOfferReply(offer, sibling, row.Alternate),
 		time.UnixMilli(offer.Terms.challengeExpires), nil
 }
 
@@ -205,7 +229,7 @@ func (mailbox relayDeviceMailbox) siblingCollectionReady(ctx context.Context, tx
 ) (relaySiblingCollectionReply, time.Time, error) {
 	denied := relaySiblingCollectionReply{}
 	offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, mailbox.gate.authority.scope, row.OfferDigest)
-	if err != nil {
+	if err != nil || row.Alternate != strings.HasPrefix(offer.Key.RequestID, relayDirectAlternateOfferPrefix) {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	first, second := offer.Terms.route.First, offer.Terms.route.Second
@@ -222,8 +246,7 @@ func (mailbox relayDeviceMailbox) siblingCollectionReady(ctx context.Context, tx
 	if deadline.IsZero() {
 		return denied, time.Time{}, errRelaySiblingOfferChallengeExpired
 	}
-	value := directConsentOfferReply(offer.Terms, offer.Digest, actor)
-	return relaySiblingCollectionReply{State: "ready", relayDirectConsentIssueReply: &value},
+	return consentCollectionOfferReply(offer, actor, row.Alternate),
 		deadline, errRelayDirectConsentUnchanged
 }
 
@@ -231,11 +254,20 @@ var errRelaySiblingOfferChallengeExpired = errors.New("sibling consent challenge
 
 func (mailbox relayDeviceMailbox) retireUnconfirmedSiblingCollection(ctx context.Context, tx *sql.Tx, now time.Time, row relaySiblingCollection) error {
 	scope := mailbox.gate.authority.scope
-	if row.ReplacesDigest != "" || checkPendingSiblingCollection(ctx, tx, scope, now, row) != nil {
+	if row.ReplacesDigest != "" {
 		return errRelayDirectRouteDenied
 	}
-	// pending validation requires a zero consent record. A confirmed half
-	// must still use the explicit exact-digest replacement path.
+	if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
+		// Ordinary sibling consent still uses its exact replacement digest.
+		// An explicit alternate retry can reset only its own sealed half in
+		// this same mutation, after requestSiblingCollection checked the origin.
+		if !row.Alternate {
+			return errRelayDirectRouteDenied
+		}
+		if err := mailbox.clearExpiredAlternateConsentHalf(ctx, tx, now, row); err != nil {
+			return err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM main.relay_direct_consent_offers
 		WHERE relay_id=? AND generation_id=? AND terms_digest=? AND challenge_expires_at_ms<=?`,
 		scope.RelayID, scope.GenerationID, row.OfferDigest, now.UnixMilli())
@@ -248,7 +280,7 @@ func (mailbox relayDeviceMailbox) retireUnconfirmedSiblingCollection(ctx context
 }
 
 func (mailbox relayDeviceMailbox) listSiblingInvitations(ctx context.Context, tx *sql.Tx, now time.Time,
-	actor relayDirectRoutePairParticipant,
+	actor relayDirectRoutePairParticipant, alternate bool,
 ) ([]relaySiblingInvitation, time.Time, error) {
 	items := []relaySiblingInvitation{}
 	present, err := relayStrictRouteTablePresent(ctx, tx, relaySiblingConsentCollectionTable)
@@ -270,7 +302,7 @@ func (mailbox relayDeviceMailbox) listSiblingInvitations(ctx context.Context, tx
 		if err != nil {
 			return nil, time.Time{}, err
 		}
-		if row.Sibling == actor.Device && row.SiblingRoster == actor.RosterHead && row.OfferDigest == "" {
+		if row.Alternate == alternate && row.Sibling == actor.Device && row.SiblingRoster == actor.RosterHead && row.OfferDigest == "" {
 			stored = append(stored, row)
 		}
 	}
@@ -279,7 +311,7 @@ func (mailbox relayDeviceMailbox) listSiblingInvitations(ctx context.Context, tx
 	}
 	var deadline time.Time
 	for _, row := range stored {
-		opposite, anchorExpires, err := mailbox.verifySiblingConsentAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID)
+		opposite, anchorExpires, err := mailbox.verifyConsentCollectionAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID, row.Alternate)
 		if err != nil || opposite.Device.ProfileID != row.Sibling.ProfileID || opposite.RosterHead != row.SiblingRoster {
 			continue
 		}

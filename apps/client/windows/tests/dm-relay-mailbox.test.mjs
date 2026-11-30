@@ -96,7 +96,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
-    refreshedConsentReceiptHeader, ...claimFields } = claims;
+    refreshedConsentReceiptHeader, alternateConsentHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -161,6 +161,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(directConsentRefreshRosterHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Roster': directConsentRefreshRosterHeader }),
             ...(directConsentRefreshCompletionHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Completion': directConsentRefreshCompletionHeader }),
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
+            ...(alternateConsentHeader !== undefined && { 'PawTalk-Alternate-Consent': alternateConsentHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
             ...(consentReceiptHeader !== undefined && { 'PawTalk-Consent-Receipt': consentReceiptHeader }),
@@ -4638,6 +4639,113 @@ test('sibling mailbox refuses missing or duplicate capability and mismatched rea
   const mailbox = await relay.open();
   await assert.rejects(mailbox.requestSiblingConsent(input, guard), protocol);
   await assert.rejects(mailbox.requestSiblingConsent(input, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+});
+
+test('alternate consent makes four separate guarded calls and returns both exact roster heads', async t => {
+  const attemptId = hexId('a');
+  const siblingDeviceId = hexId('b');
+  const request = { anchorDigest: hexId('c'), attemptId, siblingDeviceId };
+  const accept = { attemptId, ticket: hexId('d') };
+  const expiresAtMs = 1_800_000_001_000;
+  const ready = { state: 'ready', digest: hexId('e'), peerProfileId: hexId('f'), peerDeviceId: siblingDeviceId,
+    challengeExpiresAtMs: expiresAtMs, routeExpiresAtMs: expiresAtMs + 1000, localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
+  const invitation = { ...accept, peerProfileId: ready.peerProfileId, peerDeviceId: siblingDeviceId, expiresAtMs };
+  const confirm = { digest: ready.digest };
+  let accepted = false;
+  let confirmations = 0;
+  const relay = await fixture(t, (input, response, reply) => {
+    switch (input.op) {
+      case 'requestAlternateConsent':
+        assert.deepEqual(input, { op: 'requestAlternateConsent', ...request });
+        reply(response, 200, accepted ? ready : { state: 'pending', expiresAtMs });
+        return true;
+      case 'listAlternateConsentRequests':
+        assert.deepEqual(input, { op: 'listAlternateConsentRequests' });
+        reply(response, 200, { items: [invitation] });
+        return true;
+      case 'acceptAlternateConsent':
+        assert.deepEqual(input, { op: 'acceptAlternateConsent', ...accept });
+        accepted = true;
+        reply(response, 200, ready);
+        return true;
+      case 'confirmAlternateConsent':
+        assert.deepEqual(input, { op: 'confirmAlternateConsent', ...confirm });
+        confirmations++;
+        reply(response, 200, confirmations < 3 ? { committed: confirmations === 2 } : { committed: 'true' });
+        return true;
+      default:
+        assert.fail('unexpected alternate consent operation');
+    }
+  }, undefined, { alternateConsentHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsAlternateConsent, true);
+  const guard = { withSend: handoff => handoff() };
+  const revoked = { withSend() { throw Object.assign(new Error('local fence'), denied); } };
+  await assert.rejects(mailbox.requestAlternateConsent(request), invalid);
+  await assert.rejects(mailbox.requestAlternateConsent({ ...request, replaceDigest: '' }, guard), invalid);
+  await assert.rejects(mailbox.requestAlternateConsent({ ...request, siblingDeviceId: 'bad' }, guard), invalid);
+  await assert.rejects(mailbox.requestAlternateConsent(request, revoked), denied);
+  await assert.rejects(mailbox.listAlternateConsentRequests(), invalid);
+  await assert.rejects(mailbox.acceptAlternateConsent({ attemptId }, guard), invalid);
+  await assert.rejects(mailbox.acceptAlternateConsent(accept, revoked), denied);
+  await assert.rejects(mailbox.confirmAlternateConsent(confirm), invalid);
+  await assert.rejects(mailbox.confirmAlternateConsent({ ...confirm, attemptId }, guard), invalid);
+  await assert.rejects(mailbox.confirmAlternateConsent(confirm, revoked), denied);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+
+  assert.deepEqual(await mailbox.requestAlternateConsent(request, guard), { state: 'pending', expiresAtMs });
+  assert.deepEqual(await mailbox.listAlternateConsentRequests(guard), { items: [invitation] });
+  assert.deepEqual(await mailbox.acceptAlternateConsent(accept, guard), ready);
+  assert.deepEqual(await mailbox.requestAlternateConsent(request, guard), ready);
+  assert.equal(confirmations, 0);
+  assert.deepEqual(await mailbox.confirmAlternateConsent(confirm, guard), { committed: false });
+  assert.deepEqual(await mailbox.confirmAlternateConsent(confirm, guard), { committed: true });
+  await assert.rejects(mailbox.confirmAlternateConsent(confirm, guard), protocol);
+  await assert.rejects(mailbox.confirmAlternateConsent(confirm, guard), closed);
+});
+
+test('alternate consent requires the dedicated capability with sibling issuance and both direct scopes', async t => {
+  const input = { anchorDigest: hexId('a'), attemptId: hexId('b'), siblingDeviceId: hexId('c') };
+  for (const [alternate, sibling, issue, scopes, advertised] of [
+    [undefined, '1', '1', 12, false], [['1', '1'], '1', '1', 12, false], ['2', '1', '1', 12, false],
+    ['1', undefined, '1', 12, false], ['1', '1', undefined, 12, false],
+    ['1', '1', '1', 4, true], ['1', '1', '1', 8, true],
+  ]) {
+    const relay = await fixture(t, () => assert.fail('ineligible alternate operation must not reach Relay'), undefined,
+      { alternateConsentHeader: alternate, scopes }, true, false, undefined, undefined, undefined, undefined, '1', issue, undefined, sibling);
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsAlternateConsent, advertised);
+    const guard = { withSend: handoff => handoff() };
+    await assert.rejects(mailbox.requestAlternateConsent(input, guard), denied);
+    await assert.rejects(mailbox.listAlternateConsentRequests(guard), denied);
+    await assert.rejects(mailbox.acceptAlternateConsent({ attemptId: input.attemptId, ticket: hexId('d') }, guard), denied);
+    await assert.rejects(mailbox.confirmAlternateConsent({ digest: hexId('e') }, guard), denied);
+    assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    mailbox.close();
+  }
+});
+
+test('alternate ready offers reject substituted target, reused consent or missing roster binding', async t => {
+  const request = { anchorDigest: hexId('a'), attemptId: hexId('b'), siblingDeviceId: hexId('c') };
+  const ready = { state: 'ready', digest: hexId('e'), peerProfileId: hexId('f'), peerDeviceId: request.siblingDeviceId,
+    challengeExpiresAtMs: 1_800_000_001_000, routeExpiresAtMs: 1_800_000_002_000,
+    localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
+  const { peerRosterHead: _peer, ...missingPeerHead } = ready;
+  for (const [method, input, body] of [
+    ['requestAlternateConsent', request, { ...ready, digest: request.anchorDigest }],
+    ['requestAlternateConsent', request, { ...ready, peerDeviceId: hexId('d') }],
+    ['requestAlternateConsent', request, { ...ready, localRosterHead: hexId('9') }],
+    ['acceptAlternateConsent', { attemptId: request.attemptId, ticket: hexId('d') }, missingPeerHead],
+  ]) {
+    const relay = await fixture(t, (received, response, reply) => {
+      assert.deepEqual(received, { op: method, ...input });
+      reply(response, 200, body);
+      return true;
+    }, undefined, { alternateConsentHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1');
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox[method](input, { withSend: handoff => handoff() }), protocol);
+    mailbox.close();
+  }
 });
 
 test('consent Signal identity requests transmit only the digest and require the exact roster device', async t => {

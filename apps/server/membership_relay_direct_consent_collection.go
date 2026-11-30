@@ -33,11 +33,13 @@ type relaySiblingCollection struct {
 	Sibling                                         relayDirectRoutePairDevice
 	SiblingRoster, OfferDigest                      string
 	ExpiresAtMS                                     int64
+	Alternate                                       bool `json:",omitempty"`
 }
 
 func (row relaySiblingCollection) valid() bool {
 	return validHexID(row.AttemptID, 64) && validHexID(row.Ticket, 64) && validHexID(row.AnchorDigest, 64) &&
 		(row.ReplacesDigest == "" || validHexID(row.ReplacesDigest, 64)) &&
+		(!row.Alternate || row.ReplacesDigest == "") &&
 		validHexID(row.Retained.Device.ProfileID, 64) && validHexID(row.Retained.Device.DeviceID, 64) &&
 		validHexID(row.Retained.RosterHead, 64) && len(row.Retained.GrantID) > 0 && len(row.Retained.GrantID) <= 128 &&
 		validHexID(row.Sibling.ProfileID, 64) && validHexID(row.Sibling.DeviceID, 64) &&

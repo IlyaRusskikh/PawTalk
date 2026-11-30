@@ -624,6 +624,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsentRefreshRoster = false;
   let supportsDirectConsentRefreshCompletion = false;
   let supportsSiblingConsent = false;
+  let supportsAlternateConsent = false;
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
   let supportsConsentReceiptRecovery = false;
@@ -683,6 +684,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsentRefreshRoster = supportsDirectConsentRefresh && refreshRoster?.length === 1 && refreshRoster[0] === '1';
             const siblingConsent = response.headersDistinct['pawtalk-sibling-consent'];
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
+            const alternateConsent = response.headersDistinct['pawtalk-alternate-consent'];
+            supportsAlternateConsent = supportsSiblingConsent && alternateConsent?.length === 1 && alternateConsent[0] === '1';
             const consentIdentity = response.headersDistinct['pawtalk-consent-signal-identity'];
             supportsConsentSignalIdentity = supportsDirectConsent && consentIdentity?.length === 1 && consentIdentity[0] === '1';
             const consentPreKey = response.headersDistinct['pawtalk-consent-prekey'];
@@ -958,6 +961,15 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       peerDeviceId: reply.peerDeviceId, challengeExpiresAtMs: reply.challengeExpiresAtMs, routeExpiresAtMs: reply.routeExpiresAtMs });
   }
 
+  function alternateOfferFrom(reply, requestedDeviceId) {
+    if (reply?.state === 'pending') return siblingOfferFrom(reply);
+    if (reply?.state !== 'ready') throw mailboxError('PROTOCOL');
+    const { state, ...terms } = reply;
+    const offer = directConsentOfferFrom(terms, true, true);
+    if (requestedDeviceId !== undefined && offer.peerDeviceId !== requestedDeviceId) throw mailboxError('PROTOCOL');
+    return Object.freeze({ state, ...offer });
+  }
+
   function siblingInboxFrom(reply) {
     if (!isShape(reply, ['items']) || !Array.isArray(reply.items) || reply.items.length > maxPendingPageItems) throw mailboxError('PROTOCOL');
     const seen = new Set();
@@ -984,6 +996,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsentRefreshRoster() { return supportsDirectConsentRefreshRoster; },
     get supportsDirectConsentRefreshCompletion() { return supportsDirectConsentRefreshCompletion; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
+    get supportsAlternateConsent() { return supportsAlternateConsent; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
     get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
@@ -1236,6 +1249,31 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!isShape(input, ['attemptId', 'ticket']) || !hex(input.attemptId) || !hex(input.ticket)) throw mailboxError('INVALID');
       const { attemptId, ticket } = input;
       return siblingConsentControl('acceptSiblingConsent', { attemptId, ticket }, guard, siblingOfferFrom);
+    },
+    async requestAlternateConsent(input, guard) {
+      if (!supportsAlternateConsent) throw mailboxError('DENIED');
+      if (!isShape(input, ['anchorDigest', 'attemptId', 'siblingDeviceId']) ||
+          ![input.anchorDigest, input.attemptId, input.siblingDeviceId].every(value => hex(value))) throw mailboxError('INVALID');
+      const { anchorDigest, attemptId, siblingDeviceId } = input;
+      return siblingConsentControl('requestAlternateConsent', { anchorDigest, attemptId, siblingDeviceId }, guard, reply => {
+        const offer = alternateOfferFrom(reply, siblingDeviceId);
+        if (offer.digest === anchorDigest) throw mailboxError('PROTOCOL');
+        return offer;
+      });
+    },
+    async listAlternateConsentRequests(guard) {
+      if (!supportsAlternateConsent) throw mailboxError('DENIED');
+      return siblingConsentControl('listAlternateConsentRequests', {}, guard, siblingInboxFrom);
+    },
+    async acceptAlternateConsent(input, guard) {
+      if (!supportsAlternateConsent) throw mailboxError('DENIED');
+      if (!isShape(input, ['attemptId', 'ticket']) || !hex(input.attemptId) || !hex(input.ticket)) throw mailboxError('INVALID');
+      const { attemptId, ticket } = input;
+      return siblingConsentControl('acceptAlternateConsent', { attemptId, ticket }, guard, alternateOfferFrom);
+    },
+    async confirmAlternateConsent(input, guard) {
+      if (!supportsAlternateConsent) throw mailboxError('DENIED');
+      return directConsentControl('confirmAlternateConsent', input, ['digest'], guard, directConsentResultFrom);
     },
     async confirmDirectConsent(input, guard) {
       return directConsentControl('confirmDirectConsent', input, ['digest'], guard, directConsentResultFrom);
