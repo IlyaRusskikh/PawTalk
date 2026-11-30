@@ -22,7 +22,7 @@ const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs');
 const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive-history.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
-const { FriendsPairStore, normalizeContactAlias, validDraftText } = require('./friends-pair-store.cjs');
+const { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery, validDraftText } = require('./friends-pair-store.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
@@ -156,17 +156,20 @@ function readInteractiveCreation(input) {
 
 function readRequest(request, operation) {
   const addressed = operation === 'read' || operation === 'conversation';
+  const directory = operation === 'friends' || operation === 'requests' || operation === 'blocked';
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
       Reflect.ownKeys(request).some(key => key !== 'cursor' && (!addressed || key !== 'peerId') &&
-        (operation !== 'friends' || key !== 'hiddenOnly'))) return null;
+        (operation !== 'friends' || key !== 'hiddenOnly') && (!directory || key !== 'query'))) return null;
   if (addressed && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
   const hiddenOnly = Object.hasOwn(request, 'hiddenOnly');
   if (hiddenOnly && request.hiddenOnly !== true) return null;
-  if (operation === 'blocked' && (Reflect.ownKeys(request).length !== 1 || !Object.hasOwn(request, 'cursor') ||
-      request.cursor === undefined)) return null;
+  if (operation === 'blocked' && (!Object.hasOwn(request, 'cursor') || request.cursor === undefined)) return null;
+  const hasQuery = Object.hasOwn(request, 'query');
+  const query = hasQuery ? normalizeFriendsDirectoryQuery(request.query) : null;
+  if (hasQuery && query === undefined) return null;
   const cursor = request.cursor === undefined ? null : request.cursor;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
-  return { peerId: addressed ? request.peerId : null, cursor, hiddenOnly };
+  return { peerId: addressed ? request.peerId : null, cursor, hiddenOnly, ...(directory ? { query } : {}) };
 }
 
 function readRelationshipRequest(input, change) {
@@ -2725,7 +2728,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const seek = request.cursor === null ? null : scopedCursors.get(request.cursor);
       if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation ||
           seek.peerId !== request.peerId || (operation === 'search' && seek.searchKey !== request.searchKey) ||
-          (operation === 'friends' && seek.hiddenOnly !== request.hiddenOnly))) {
+          (request.query !== undefined && seek.directoryQuery !== request.query) || (operation === 'friends' && seek.hiddenOnly !== request.hiddenOnly))) {
         return { status: 'invalid-request' };
       }
       const mark = operation === 'mark' ? readTokens.get(request.token) : null;
@@ -2907,7 +2910,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
         page = await pairs.listDirectory({
           ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch), hiddenOnly: request.hiddenOnly,
-          includeRequestScope: operation === 'requests' && Boolean(messaging?.requestActions),
+          query: request.query, includeRequestScope: operation === 'requests' && Boolean(messaging?.requestActions),
           projectPreview: operation === 'friends' ? projectDirectoryPreview : undefined,
         });
       } else if (operation === 'list') {
@@ -2971,7 +2974,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           cursor, profileId, peerId: conversation ? payload.peerId : request.peerId,
           operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs, unread: projection.unread,
           searchKey: request.searchKey,
-          hiddenOnly: request.hiddenOnly,
+          hiddenOnly: request.hiddenOnly, directoryQuery: request.query,
         });
         if (scopedCursors.size > maxCursors) scopedCursors.delete(scopedCursors.keys().next().value);
       }

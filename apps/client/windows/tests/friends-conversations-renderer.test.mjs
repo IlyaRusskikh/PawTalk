@@ -768,6 +768,22 @@ async function run() {
   await until(() => button(rankedAlias) && button(originalAlias), 'Sorted Friends page did not preserve earlier rows');
   check(position(rankedAlias, originalAlias) && !favoriteBadge() && profile().querySelectorAll('.friends-directory-unread').length === 2,
     'Favorite fixture reset backend order, aliases or unread counts');
+  const directorySearch = profile().querySelector('.friends-directory-search');
+  const contactField = directorySearch.querySelector('input');
+  const setContactQuery = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  setContactQuery.call(contactField, 'Ranked');
+  contactField.dispatchEvent(new Event('input', { bubbles:true }));
+  const directoryQuery = contacts.length;
+  directorySearch.requestSubmit();
+  const matchesCursor = 'directory-search-cursor';
+  (await request(contacts, directoryQuery, [null, undefined, 'Ranked']))
+    .resolve({ ...favoritePage([rankedPeer]), nextCursor:matchesCursor });
+  await until(() => button(rankedAlias) && !button(originalAlias), 'Profile search did not replace the unfiltered list');
+  await click(labels.more);
+  (await request(contacts, directoryQuery + 1, [matchesCursor, undefined, 'Ranked'])).resolve(favoritePage([]));
+  await click('Сбросить поиск');
+  (await request(contacts, directoryQuery + 2, [null])).resolve(favoritePage([rankedPeer, target]));
+  await until(() => button(originalAlias) && contactField.value === '', 'Clearing search did not restore the full list');
   await openFavoriteConversation(false);
   await click(addFavorite);
   (await request(favorites, 0, [peerId, true])).resolve({ status:'unavailable' });

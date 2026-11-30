@@ -33,6 +33,11 @@ function normalizeContactAlias(value) {
   return alias;
 }
 
+function normalizeFriendsDirectoryQuery(value) {
+  if (typeof value !== 'string' || value.length > maxAliasInputUnits) return undefined;
+  return normalizeContactAlias(value.toLowerCase()) ?? undefined;
+}
+
 function validDraftText(text) {
   return typeof text === 'string' && text.length <= maxDraftUnits && !/\p{Cs}/u.test(text);
 }
@@ -212,20 +217,24 @@ class FriendsPairStore {
     await tx.putState(draftNamespace, key, record);
   }
 
-  async #readConfirmedRank(tx, peerId, nowMs, hiddenOnly) {
+  async #readConfirmedRank(tx, peerId, nowMs, hiddenOnly, query) {
     const local = this.#localProfileId;
     const snapshot = await this.readPairFromTransaction(tx, local, peerId);
     if (!snapshot) throw invalidPair();
     const { pair } = snapshot;
     if (pair.blocked || pair.friendSinceMs === null || pair.changedAtMs > nowMs) return null;
     if (await this.readHiddenFromTransaction(tx, local, peerId, pair.friendSinceMs) !== hiddenOnly) return null;
+    if (query && !peerId.includes(query)) {
+      const alias = await this.readAliasFromTransaction(tx, local, peerId);
+      if (!alias?.toLowerCase().normalize('NFC').includes(query)) return null;
+    }
     const favorite = await this.readFavoriteFromTransaction(tx, local, peerId);
     const activity = await tx.readConversationActivity({ profileId: local, peerId });
     if (!Number.isSafeInteger(activity) || activity < 0) throw invalidPair();
     return { favorite, activity, peerId };
   }
 
-  async #listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly, projectPreview }) {
+  async #listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly, query, projectPreview }) {
     const local = this.#localProfileId;
     const ranked = [];
     let before = '';
@@ -235,7 +244,7 @@ class FriendsPairStore {
         const peers = await tx.listFriendsPairPeers(local, before, pairBatchSize + 1);
         for (const peerId of peers.slice(0, pairBatchSize)) {
           if (!readAllowed(mayRead)) return null;
-          const rank = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly);
+          const rank = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly, query);
           if (!rank || (cursor && compareRank(rank, cursor) <= 0) ||
               (ranked.length > limit && compareRank(rank, ranked.at(-1)) >= 0)) continue;
           ranked.push(rank);
@@ -258,7 +267,7 @@ class FriendsPairStore {
         for (const rank of selected.slice(offset, offset + pairBatchSize)) {
           if (!readAllowed(mayRead)) break;
           const { peerId } = rank;
-          const current = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly);
+          const current = await this.#readConfirmedRank(tx, peerId, nowMs, hiddenOnly, query);
           if (!current || compareRank(current, rank) !== 0) continue;
           const alias = await this.readAliasFromTransaction(tx, local, peerId);
           const { head, readThrough, unread = head - readThrough } = await tx.readIncomingUnread({ profileId: local, peerId });
@@ -284,42 +293,53 @@ class FriendsPairStore {
   }
 
   async listDirectory({ kind, cursor = null, limit, nowMs, mayRead = () => true, hiddenOnly = false, includeRequestScope = false,
-    projectPreview }) {
+    query = null, projectPreview }) {
     const validCursor = cursor === null || (kind === 'friends' ? validRank(cursor) : isID(cursor));
     if ((kind !== 'friends' && kind !== 'requests' && kind !== 'blocked') || !validCursor ||
         !Number.isInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(nowMs) || nowMs <= 0 ||
+        (query !== null && normalizeFriendsDirectoryQuery(query) !== query) ||
         typeof hiddenOnly !== 'boolean' || (hiddenOnly && kind !== 'friends') ||
         typeof includeRequestScope !== 'boolean' || (includeRequestScope && kind !== 'requests')) {
       throw invalidPair();
     }
-    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly, projectPreview });
+    if (kind === 'friends') return this.#listConfirmed({ cursor, limit, nowMs, mayRead, hiddenOnly, query, projectPreview });
     const local = this.#localProfileId;
-    return this.#storage.transaction(async tx => {
-      if (!readAllowed(mayRead)) return null;
-      const peers = await tx.listFriendsPairPeers(local, cursor ?? '', limit + 1);
-      const rows = [];
-      for (const peerId of peers.slice(0, limit)) {
+    const rows = [];
+    let after = cursor;
+    do {
+      const page = await this.#storage.transaction(async tx => {
         if (!readAllowed(mayRead)) return null;
-        const snapshot = await this.readPairFromTransaction(tx, local, peerId);
-        if (!snapshot) throw invalidPair();
-        const { pair } = snapshot;
-        if (pair.changedAtMs > nowMs) continue;
-        if (kind === 'blocked') {
-          if (pair.blocked) rows.push({ peerId });
-          continue;
+        const peers = await tx.listFriendsPairPeers(local, after ?? '', limit + 1);
+        for (const [index, peerId] of peers.slice(0, limit).entries()) {
+          if (!readAllowed(mayRead)) return null;
+          if (query && !peerId.includes(query)) continue;
+          const snapshot = await this.readPairFromTransaction(tx, local, peerId);
+          if (!snapshot) throw invalidPair();
+          const { pair } = snapshot;
+          if (pair.changedAtMs > nowMs) continue;
+          if (kind === 'blocked') {
+            if (pair.blocked) rows.push({ peerId });
+            if (rows.length === limit) return { after: peers[index + 1] ? peerId : null };
+            continue;
+          }
+          if (pair.blocked) continue;
+          const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
+          if (!request) continue;
+          const direction = request.senderProfileId === local ? 'outgoing' : 'incoming';
+          const row = { peerId, direction, expiresAtMs: request.expiresAtMs };
+          if (includeRequestScope && direction === 'incoming') {
+            row.requestScope = { requestId: request.requestId, requestDigest: request.requestDigest, pairRevision: pair.revision };
+          }
+          rows.push(row);
+          if (rows.length === limit) return { after: peers[index + 1] ? peerId : null };
         }
-        if (pair.blocked) continue;
-        const request = pair.requests.find(row => row.status === 'pending' && row.expiresAtMs > nowMs);
-        if (!request) continue;
-        const direction = request.senderProfileId === local ? 'outgoing' : 'incoming';
-        const row = { peerId, direction, expiresAtMs: request.expiresAtMs };
-        if (includeRequestScope && direction === 'incoming') {
-          row.requestScope = { requestId: request.requestId, requestDigest: request.requestDigest, pairRevision: pair.revision };
-        }
-        rows.push(row);
-      }
-      return readAllowed(mayRead) ? { rows, nextCursor: peers.length > limit ? peers[limit - 1] : null } : null;
-    });
+        return { after: peers.length > limit ? peers[limit - 1] : null };
+      });
+      if (!page || !readAllowed(mayRead)) return null;
+      after = page.after;
+      if (query && after !== null && rows.length < limit) await yieldToEventLoop();
+    } while (query && after !== null && rows.length < limit);
+    return { rows, nextCursor: after };
   }
 
   async readBadgeSnapshot({ mayRead, now = Date.now }) {
@@ -384,4 +404,4 @@ class FriendsPairStore {
   }
 }
 
-module.exports = { FriendsPairStore, normalizeContactAlias, validDraftText };
+module.exports = { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery, validDraftText };

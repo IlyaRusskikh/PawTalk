@@ -392,6 +392,33 @@ test('friends use an opaque globally sorted favorite and activity keyset without
   const requests = await setup.store.listDirectory({ kind: 'requests', nowMs: now, limit: 40 });
   assert.deepEqual(requests.rows, [{ peerId: outgoing.id, direction: 'outgoing', expiresAtMs: now + 100 }]);
 
+  const matching = confirmed.slice(-14);
+  await setup.storage.transaction(async tx => {
+    for (const peer of matching) await setup.store.writeAliasFromTransaction(tx, setup.local.id, peer.id, 'Ёжик Paw');
+  });
+  const result = await service.friends({ query: '  Е\u0308ЖИК ' });
+  assert.equal(result.status, 'ready');
+  assert.equal(result.rows.length, 12);
+  assert.ok(result.rows.every(row => row.alias === 'Ёжик Paw'));
+  assert.ok(result.rows[0].favorite, 'search must retain the favorite order');
+  assert.match(result.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.friends({ cursor: result.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.friends({ cursor: result.nextCursor, query: 'another' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.friends({ cursor: result.nextCursor, query: 'Ёжик', hiddenOnly: true }), { status: 'invalid-request' });
+  const moreMatches = await service.friends({ cursor: result.nextCursor, query: 'ёжик' });
+  assert.equal(moreMatches.nextCursor, null);
+  const hits = [...result.rows, ...moreMatches.rows].map(row => row.peerId);
+  assert.equal(hits.length, matching.length);
+  assert.deepEqual(new Set(hits), new Set(matching.map(peer => peer.id)));
+  for (const [kind, peer] of [['requests', outgoing], ['blocked', blocked]]) {
+    const page = await service[kind]({ cursor: null, query: peer.id.toUpperCase() });
+    assert.equal(page.nextCursor, null);
+    assert.deepEqual(page.rows.map(row => row.peerId), [peer.id]);
+    assert.ok(!Object.hasOwn(page.rows[0], 'alias'));
+  }
+  assert.deepEqual(await service.friends({ query: '\u202e' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.friends({ query: 'x'.repeat(65) }), { status: 'invalid-request' });
+
   const moved = confirmed[12];
   setup.setActivity(moved, 130);
   const fresh = await service.friends({});

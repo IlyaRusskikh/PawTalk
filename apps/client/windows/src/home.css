@@ -79,6 +79,8 @@
   border-radius: calc(var(--ui-radius) * 0.6667);
 }
 .friends-profile-details textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.friends-directory-search { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.friends-directory-search input { flex: 1 1 12rem; min-width: 0; }
 .friends-directory-rows { display: grid; gap: 8px; padding: 0; list-style: none; }
 .friends-hidden-toggle { margin-block-end: 12px; }
 .friends-hidden-toggle[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }

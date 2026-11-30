@@ -6,7 +6,7 @@ import { t, useLanguage } from './i18n';
 import { Button } from './ui/Button';
 
 export type FriendsDirectoryAccess = {
-  list(cursor: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;
+  list(cursor: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
   onClear(callback: () => void): () => void;
   onChanged?(callback: () => void): () => void;
 };
@@ -45,6 +45,9 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const [resolving, setResolving] = useState(false);
   const [notice, setNotice] = useState<'queued' | 'failed' | 'stale' | null>(null);
   const [now, setNow] = useState(Date.now);
+  const [searchText, setSearchText] = useState('');
+  const activeSearch = useRef('');
+  const searchInput = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const pending = useRef(false);
   const resolvingRequest = useRef(false);
@@ -63,7 +66,8 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     if (previous || refresh) setLoadingMore(true);
     else setView({ status: 'loading' });
     try {
-      const result = await list(previous?.nextCursor ?? null);
+      const cursor = previous?.nextCursor ?? null;
+      const result = await (activeSearch.current ? list(cursor, undefined, activeSearch.current) : list(cursor));
       if (generation.current !== current || !foreground() || refreshQueued.current && !refreshBlocked.current) return;
       if (result.status !== 'ready') {
         const status = result.status === 'locked' || result.status === 'storage-uninitialized' ? result.status : 'unavailable';
@@ -97,6 +101,8 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       setLoadingMore(false);
       setResolving(false);
       setNotice(null);
+      activeSearch.current = '';
+      setSearchText('');
       setView({ status: 'locked' });
     }
     function focus() {
@@ -201,6 +207,13 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     return () => clearTimeout(timer);
   }, [deadline]);
 
+  function applySearch(query: string) {
+    if (!foreground() || pending.current || resolvingRequest.current || refreshBlocked.current) return;
+    activeSearch.current = query;
+    setSearchText(query);
+    void load();
+  }
+
   return <div className="friends-directory">
     {notice === 'queued' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Ответ на запрос добавлен в очередь.')}</p>}
     {notice === 'stale' && <p role="status">{t('Запрос больше недоступен.')}</p>}
@@ -215,6 +228,18 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       <p role="status">{t('Защищённое хранилище для этого профиля ещё не создано.')}</p>
       <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>
     </>}
+    {(view.status === 'ready' || view.status === 'loading' || activeSearch.current && view.status === 'unavailable') &&
+      <form className="friends-directory-search" role="search" aria-label={t('Поиск по профилям')} onSubmit={event => {
+        event.preventDefault();
+        applySearch(searchText.trim());
+      }}>
+        <input ref={searchInput} type="search" value={searchText} maxLength={64} aria-label={t('Поиск по профилям')}
+          placeholder={t(kind === 'friends' ? 'Псевдоним или ID профиля' : 'ID профиля')}
+          autoComplete="off" spellCheck={false} onChange={event => setSearchText(event.target.value)}/>
+        <Button type="submit" disabled={view.status === 'loading' || loadingMore || resolving || refreshPaused}>{t('Найти')}</Button>
+        {(searchText || activeSearch.current) && <Button type="button" disabled={view.status === 'loading' || loadingMore || resolving || refreshPaused}
+          onClick={() => { applySearch(''); searchInput.current?.focus(); }}>{t('Сбросить поиск')}</Button>}
+      </form>}
     {view.status === 'ready' && <>
       {onUnreadOnlyChange && <Button type="button" aria-pressed={unreadOnly ?? false}
         onClick={() => onUnreadOnlyChange(!unreadOnly)}>{t('Только непрочитанные')}</Button>}
@@ -284,7 +309,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         {t(view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
       </p>}
       {!rows.length && !unreadOnly && view.nextCursor === null && <p role="status">
-        {t(kind === 'blocked' ? 'Нет заблокированных контактов.' : kind === 'requests' ? 'Активных запросов пока нет.' :
+        {t(activeSearch.current ? 'Подходящих профилей нет.' : kind === 'blocked' ? 'Нет заблокированных контактов.' : kind === 'requests' ? 'Активных запросов пока нет.' :
           hiddenOnly ? 'Скрытых диалогов пока нет.' : 'Подтверждённых друзей пока нет.')}
       </p>}
       {view.nextCursor !== null && <Button type="button" disabled={loadingMore} onClick={() => void load(view)}>
