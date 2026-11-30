@@ -10,7 +10,7 @@ const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, queueAttachment, attachmentToken,
-  createInteractive, reply, onCancelReply, onClear, onUnavailable }: {
+  createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -20,6 +20,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   attachmentToken?: string;
   createInteractive?(kind: 'poll' | 'checklist'): void;
+  openAlternateDevices?(trigger: HTMLButtonElement): void;
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
   onClear(callback: () => void): () => void;
@@ -232,9 +233,16 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
     {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}
     {sendStatus === 'retry-ready' && <p role="status">{t('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.')}</p>}
-    {sendStatus === 'signal-recovery-required' && <p className="text-error" role="alert">
-      {t('Клиент не получил квитанцию первого защищённого сообщения. Для отправки нужно заново подтвердить защищённое соединение. Текст остался в редакторе.')}
-    </p>}
+    {sendStatus === 'signal-recovery-required' && <>
+      <p className="text-error" role="alert">
+        {t('Клиент не получил квитанцию первого защищённого сообщения. Для отправки нужно заново подтвердить защищённое соединение. Текст остался в редакторе.')}
+      </p>
+      {openAlternateDevices && <div>
+        <Button type="button" aria-haspopup="dialog" onClick={event => openAlternateDevices(event.currentTarget)}>
+          {t('Подключить другое устройство')}
+        </Button>
+      </div>}
+    </>}
     {sendStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить сообщение в очередь.')}</p>}
     {attachmentStatus === 'queued' && <p role="status">{t('Файл добавлен в очередь.')}</p>}
     {attachmentStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить файл в очередь.')}</p>}

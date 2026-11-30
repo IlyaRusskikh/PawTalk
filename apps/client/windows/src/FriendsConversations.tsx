@@ -5,6 +5,7 @@ import { ContextMenu, type MenuItem } from './ContextMenu';
 import { ChecklistDialog } from './Checklist';
 import { Icon } from './Controls';
 import { FriendsAttachmentThumbnail, useFriendsAttachmentThumbnails } from './FriendsAttachmentThumbnails';
+import { FriendsAlternateDevicesDialog, type FriendsAlternateDeviceAccess } from './FriendsAlternateDevicesDialog';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
@@ -30,6 +31,7 @@ export type FriendsHistoryAccess = {
   setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
+  alternateDevices?: FriendsAlternateDeviceAccess;
   actOnInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['actOnFriendsInteractiveMessage']>;
   createInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['createFriendsInteractiveMessage']>;
   readDelivery?: NonNullable<NonNullable<Window['desktop']>['readFriendsDeliveryStatuses']>;
@@ -182,7 +184,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   };
 }
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, readDelivery,
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, readDelivery,
   readUpdates, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
   notifications, relationship, initialize, onClear, contacts,
@@ -216,6 +218,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const interactivePending = useRef<string | undefined>(undefined);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [alternatePicker, setAlternatePicker] = useState<{ peerId: string; sendToken: string; epoch: number; trigger: HTMLButtonElement }>();
+  const restoreAlternateFocus = useRef<HTMLButtonElement | null>(null);
   const [deliveryId, setDeliveryId] = useState<string | null>(null);
   const [relationshipAction, setRelationshipAction] = useState<RelationshipAction | null>(null);
   const [bookmarkError, setBookmarkError] = useState(false);
@@ -392,6 +396,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       restoreRetryFocus.current = null;
       setBookmarksOpen(false);
       setNotificationsOpen(false);
+      setAlternatePicker(undefined);
+      restoreAlternateFocus.current = null;
       setDeliveryId(null);
       setRelationshipAction(null);
       setBookmarkError(false);
@@ -623,6 +629,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreRetryFocus.current = null;
     setBookmarksOpen(false);
     setNotificationsOpen(false);
+    setAlternatePicker(undefined);
+    restoreAlternateFocus.current = null;
     deliveryTrigger.current = null;
     setDeliveryId(null);
     setRelationshipAction(null);
@@ -1353,6 +1361,32 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
+  const isAlternatePickerCurrent = useCallback(() => {
+    const latest = liveView.current;
+    return !!alternatePicker && mounted.current && request.current === alternatePicker.epoch &&
+      !document.hidden && document.hasFocus() && latest?.kind === 'conversation' && latest.status === 'ready' &&
+      latest.peerId === alternatePicker.peerId && latest.sendToken === alternatePicker.sendToken;
+  }, [alternatePicker]);
+
+  function openAlternateDevices(trigger: HTMLButtonElement) {
+    if (!alternateDevices || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        !view.sendToken || pending.current || writeInFlight.current || searchInFlight.current ||
+        document.hidden || !document.hasFocus()) return;
+    setAlternatePicker({ peerId: view.peerId, sendToken: view.sendToken, epoch: request.current, trigger });
+  }
+
+  const showAlternatePicker = alternateDevices && alternatePicker && view?.kind === 'conversation' &&
+    view.status === 'ready' && view.peerId === alternatePicker.peerId && view.sendToken === alternatePicker.sendToken &&
+    alternatePicker.epoch === request.current;
+
+  useEffect(() => {
+    if (alternatePicker && !showAlternatePicker) setAlternatePicker(undefined);
+    if (!alternatePicker) {
+      restoreAlternateFocus.current?.focus();
+      restoreAlternateFocus.current = null;
+    }
+  }, [alternatePicker, showAlternatePicker]);
+
   function openRelationship(action: RelationshipAction, trigger: HTMLButtonElement) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     relationshipTrigger.current = trigger;
@@ -1518,6 +1552,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             <Button type="button" className="friends-bookmarks-open" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openBookmarks(event.currentTarget)}>{t('Закладки сообщений')}</Button>}
+          {view.kind === 'conversation' && view.status === 'ready' && view.sendToken && alternateDevices &&
+            <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openAlternateDevices(event.currentTarget)}>{t('Другое устройство')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && notifications &&
             <Button type="button" className="friends-peer-notifications" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined} onClick={event => {
@@ -1751,6 +1788,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
               ...(replyItem.attachment && { attachment: true }) } : undefined}
             onCancelReply={() => setReplyDraft(null)}
+            openAlternateDevices={alternateDevices && view.sendToken ? openAlternateDevices : undefined}
             onClear={onClear} onUnavailable={close}/>}
         {editor?.kind === 'poll' && <PollDialog key={editor.token} friends={{ commit: commitInteractiveCreation }}
           onPosted={async () => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
@@ -1804,6 +1842,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           setRelationshipAction(null);
         }}
         onSuccess={close}/>}
+      {showAlternatePicker && <FriendsAlternateDevicesDialog
+        peerId={alternatePicker.peerId} sendToken={alternatePicker.sendToken} {...alternateDevices}
+        isCurrent={isAlternatePickerCurrent} onLocked={close} onClose={() => {
+          if (isAlternatePickerCurrent()) restoreAlternateFocus.current = alternatePicker.trigger;
+          setAlternatePicker(undefined);
+        }}/>}
       {notificationsOpen && notifications && view?.kind === 'conversation' && <FriendsNotificationDialog peerId={view.peerId}
         get={peerId => runHistoryOperation(() => notifications.get(peerId))}
         set={(...args) => runHistoryOperation(() => notifications.set(...args))}

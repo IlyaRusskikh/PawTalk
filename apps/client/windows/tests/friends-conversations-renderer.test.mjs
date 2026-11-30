@@ -1634,8 +1634,12 @@ async function run() {
   await until(() => !relationshipDialog() && shown('Нет заблокированных контактов.'), 'Unblock did not refresh the blocked list');
 
   const conversationSends = [];
+  const alternateLists = [];
+  const alternateRequests = [];
   const deliveryReads = [];
   window.desktop.sendFriendsConversation = (...args) => deferred(conversationSends, args);
+  window.desktop.listFriendsAlternateDevices = (...args) => deferred(alternateLists, args);
+  window.desktop.requestFriendsAlternateDevice = (...args) => deferred(alternateRequests, args);
   window.desktop.readFriendsDeliveryStatuses = (...args) => deferred(deliveryReads, args);
   const originalTimeout = window.setTimeout;
   window.setTimeout = (callback, ms, ...args) => originalTimeout(callback, ms === 3000 ? 35 : ms, ...args);
@@ -1751,6 +1755,62 @@ async function run() {
     ?.textContent.includes(recoveryNotice), 'Expired initial packet did not announce recovery or preserve the composer text');
   check(conversationSends.length === 2 && draftSaves.length === draftCountBeforeSend && !shown(queuedNotice),
     'Required Signal recovery retried automatically, changed the stored draft, or reported a queued send');
+
+  const alternateTitle = 'Подключить другое устройство';
+  const alternateDialog = () => document.querySelector('dialog[open][aria-label="' + alternateTitle + '"]');
+  const alternateButton = label => [...(alternateDialog()?.querySelectorAll('button') ?? [])]
+    .find(element => element.textContent.trim() === label && !element.disabled);
+  const devices = [{ token:'private-alternate-one', label:'Устройство 1' },
+    { token:'private-alternate-two', label:'Устройство 2 <img src=x>' }];
+  check(alternateLists.length === 0 && alternateRequests.length === 0, 'Recovery implicitly looked up or requested a different device');
+  const inlineAlternate = draftEditor().closest('form').querySelector('button[aria-haspopup="dialog"]');
+  check(inlineAlternate?.textContent.trim() === alternateTitle, 'Recovery did not offer alternate device from composer');
+  inlineAlternate.focus();
+  inlineAlternate.click();
+  (await request(alternateLists, 0, [peerId, c2SendToken])).resolve({ status:'ready', devices });
+  await until(() => alternateDialog()?.querySelectorAll('select option').length === 3, 'Alternate device labels failed to render');
+  check(!alternateDialog().outerHTML.includes(devices[0].token) && !alternateDialog().outerHTML.includes(devices[1].token) &&
+    !alternateDialog().querySelector('img') && alternateDialog().textContent.includes(devices[1].label),
+    'Choice leaked candidate capabilities or interpreted a device label');
+  check(!alternateButton('Запросить подключение'), 'A device was selected by default');
+  const alternateActions = [...alternateDialog().querySelectorAll('.modal-actions button')].map(node => node.getBoundingClientRect());
+  check(alternateActions.length === 2 && alternateActions.every(rect => rect.height >= 42) &&
+    Math.abs(alternateActions[0].top + alternateActions[0].height / 2 -
+      alternateActions[1].top - alternateActions[1].height / 2) < 1, 'Alternate dialog action geometry diverged');
+  (await until(() => alternateButton('Подождать'), 'Missing wait choice')).click();
+  await until(() => !alternateDialog() && document.activeElement === inlineAlternate, 'Wait did not restore inline focus');
+  check(exactDraft(c2Original) && draftSaves.length === draftCountBeforeSend && alternateRequests.length === 0,
+    'Wait requested a device or changed the draft');
+
+  await click('Другое устройство');
+  (await request(alternateLists, 1, [peerId, c2SendToken])).resolve({ status:'ready', devices });
+  const alternateSelect = await until(() => alternateDialog()?.querySelector('select'), 'Conversation action did not expose choices');
+  alternateSelect.value = '1';
+  alternateSelect.dispatchEvent(new Event('change', { bubbles:true }));
+  check(alternateRequests.length === 0, 'Selecting a device requested a connection before confirmation');
+  (await until(() => alternateButton('Запросить подключение'), 'Missing explicit alternate request action')).click();
+  (await request(alternateRequests, 0, [peerId, devices[1].token])).resolve({ status:'requested' });
+  await until(() => alternateDialog()?.textContent.includes('Запрос добавлен. Нужно подтверждение собеседника.'),
+    'Explicit request did not display pending confirmation');
+  check(conversationSends.length === 2 && draftSaves.length === draftCountBeforeSend && exactDraft(c2Original),
+    'Alternate request retried or rewrote the original message');
+  alternateDialog().querySelector('button[aria-label="Закрыть"]').click();
+  await until(() => !alternateDialog(), 'Requested state could not be dismissed');
+
+  await click('Другое устройство');
+  (await request(alternateLists, 2, [peerId, c2SendToken])).resolve({ status:'ready', devices:[] });
+  await until(() => alternateDialog()?.textContent.includes('Сейчас нет доступных устройств для подключения.'),
+    'Empty alternate list exposed a connection request');
+  check(!alternateButton('Запросить подключение'), 'Empty list enabled a request');
+  (await until(() => alternateButton('Подождать'), 'Empty alternate dialog could not be dismissed')).click();
+  await until(() => !alternateDialog(), 'Empty alternate dialog stayed open');
+
+  await click('Другое устройство');
+  const lateChoices = await request(alternateLists, 3, [peerId, c2SendToken]);
+  (await until(() => alternateButton('Подождать'), 'Pending alternate lookup could not be closed')).click();
+  lateChoices.resolve({ status:'ready', devices:[{ token:'private-late-option', label:'Late device choice' }] });
+  await delay(45);
+  check(!alternateDialog() && !shown('Late device choice') && alternateRequests.length === 1, 'Closed dialog exposed a late choice');
 
   await click('Отправить');
   const firstQueued = await request(conversationSends, 2, [peerId, c2Original, c2SendToken]);

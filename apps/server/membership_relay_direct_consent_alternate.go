@@ -16,15 +16,38 @@ func (mailbox relayDeviceMailbox) verifyAlternateConsentAnchor(ctx context.Conte
 	anchorDigest string, retained relayDirectRoutePairParticipant, targetDeviceID string,
 ) (relayDirectRoutePairParticipant, time.Time, error) {
 	denied := relayDirectRoutePairParticipant{}
+	if !validHexID(targetDeviceID, 64) {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	state, err := mailbox.readAlternateConsentAnchor(ctx, tx, now, anchorDigest, retained)
+	if err != nil || state.peer.Device.DeviceID == targetDeviceID ||
+		relayRosterDeviceKey(state.roster.proof.Record, targetDeviceID) == "" {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	return state.peer, state.deadline, nil
+}
+
+type relayAlternateConsentAnchor struct {
+	peer     relayDirectRoutePairParticipant
+	roster   storedRelayRoster
+	deadline time.Time
+}
+
+// The roster read may defer choosing an exact target. Invitation and
+// confirmation must still go through verifyAlternateConsentAnchor.
+func (mailbox relayDeviceMailbox) readAlternateConsentAnchor(ctx context.Context, tx *sql.Tx, now time.Time,
+	anchorDigest string, retained relayDirectRoutePairParticipant,
+) (relayAlternateConsentAnchor, error) {
+	denied := relayAlternateConsentAnchor{}
 	scope := mailbox.gate.authority.scope
 	anchor, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, anchorDigest)
-	if err != nil || !validHexID(targetDeviceID, 64) {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+	if err != nil {
+		return denied, errRelayDirectRouteDenied
 	}
 	terms := anchor.Terms
 	canonical, err := terms.digest(mailbox.directConsent.limits.policy)
 	if err != nil || canonical != anchorDigest || terms.route.ExpiresAtMS <= now.UnixMilli() {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 	participants := [2]relayDirectRoutePairParticipant{terms.route.First, terms.route.Second}
 	localIndex := 0
@@ -32,35 +55,35 @@ func (mailbox relayDeviceMailbox) verifyAlternateConsentAnchor(ctx context.Conte
 		localIndex = 1
 	}
 	local, oldPeer := participants[localIndex], participants[1-localIndex]
-	if local.Device != retained.Device || local.GrantID != retained.GrantID || oldPeer.Device.DeviceID == targetDeviceID {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+	if local.Device != retained.Device || local.GrantID != retained.GrantID {
+		return denied, errRelayDirectRouteDenied
 	}
 
 	pair := terms.pair()
 	record, err := loadRelayDirectConsent(ctx, tx, pair)
 	if err != nil || record.confirmations != 3 || record.digest != anchorDigest || record.fence != terms.fence ||
 		record.challenge != terms.challenge || record.challengeEnds != terms.challengeExpires {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 	if err := verifyRelayRetainedDevice(ctx, tx, scope, now, local.Device, local.RosterHead, retained.RosterHead); err != nil {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 	localRoster, err := loadRelayRoster(ctx, tx, scope, local.Device.ProfileID)
 	if err != nil {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 	peerRoster, err := loadRelayRoster(ctx, tx, scope, oldPeer.Device.ProfileID)
-	if err != nil || relayRosterDeviceKey(peerRoster.proof.Record, targetDeviceID) == "" {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+	if err != nil {
+		return denied, errRelayDirectRouteDenied
 	}
 	removed := relayRosterDeviceKey(peerRoster.proof.Record, oldPeer.Device.DeviceID) == ""
 	if err := verifyRelayDeviceRosterHistory(ctx, tx, scope, now, oldPeer.Device, oldPeer.RosterHead, peerRoster.head, removed); err != nil {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 
 	permissions, err := loadDirectRoutePair(ctx, tx, scope, directRoutePairAddresses(pair.first, pair.second))
 	if err != nil {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 	deadline := min(terms.route.ExpiresAtMS, localRoster.proof.Record.ExpiresMS, peerRoster.proof.Record.ExpiresMS)
 	for i, participant := range participants {
@@ -71,19 +94,19 @@ func (mailbox relayDeviceMailbox) verifyAlternateConsentAnchor(ctx context.Conte
 		permission := permissions[i]
 		if permission.Revision != revision || permission.Revoked != removed || permission.ExpiresAtMS != terms.route.ExpiresAtMS ||
 			permission.SenderGrantID != participant.GrantID || permission.RecipientGrantID != participants[1-i].GrantID {
-			return denied, time.Time{}, errRelayDirectRouteDenied
+			return denied, errRelayDirectRouteDenied
 		}
 		expiry, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), participant.Device.ProfileID, participant.GrantID)
 		if err != nil {
-			return denied, time.Time{}, errRelayDirectRouteDenied
+			return denied, errRelayDirectRouteDenied
 		}
 		deadline = min(deadline, expiry)
 	}
 	if deadline <= now.UnixMilli() {
-		return denied, time.Time{}, errRelayDirectRouteDenied
+		return denied, errRelayDirectRouteDenied
 	}
 	oldPeer.RosterHead = peerRoster.head
-	return oldPeer, time.UnixMilli(deadline), nil
+	return relayAlternateConsentAnchor{peer: oldPeer, roster: peerRoster, deadline: time.UnixMilli(deadline)}, nil
 }
 
 func (mailbox relayDeviceMailbox) verifyAlternateConsentConfirmation(ctx context.Context, tx *sql.Tx,

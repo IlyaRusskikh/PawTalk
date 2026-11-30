@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,9 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 		if got := headers.Get("PawTalk-Alternate-Consent"); got != capability {
 			t.Fatalf("alternate consent capability = %q, want %q", got, capability)
 		}
+		if got := headers.Get("PawTalk-Alternate-Consent-Roster"); got != capability {
+			t.Fatalf("alternate roster capability = %q, want %q", got, capability)
+		}
 		return peer
 	}
 	send := func(peer *relayAttachmentHTTPTestPeer, request map[string]any, code int, result any) {
@@ -85,6 +89,12 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 	confirm(sender, oldConfirm, false)
 	confirm(originalPeer, oldConfirm, true)
 	routeStatus(offer.Digest, sender, true)
+	discover := map[string]any{"op": "getAlternateConsentRoster", "digest": offer.Digest,
+		"knownRevision": 1, "knownHead": original.RosterHead}
+	// The reverse side's roster contains only its original device, so it
+	// supplies no candidate even while both original sessions are live.
+	send(originalPeer, map[string]any{"op": "getAlternateConsentRoster", "digest": offer.Digest,
+		"knownRevision": 1, "knownHead": retained.RosterHead}, http.StatusForbidden, nil)
 
 	oldAttempt := strings.Repeat("3", 64)
 	oldReceipt := []byte{2, 4, 6, 8}
@@ -163,8 +173,50 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 
 	disabled := open(withoutAlternate, retained.Device, "")
 	send(disabled, request, http.StatusForbidden, nil)
+	send(disabled, discover, http.StatusForbidden, nil)
 	publisher.gate.runtime.discardCredential(disabled.credential)
 	targetPeer := open(dial, target, "1")
+	send(targetPeer, discover, http.StatusForbidden, nil)
+	send(sender, map[string]any{"op": "getAlternateConsentRoster", "digest": offer.Digest,
+		"knownRevision": 1, "knownHead": strings.Repeat("f", 64)}, http.StatusForbidden, nil)
+	beforeDiscovery := func() relayHostAuthorityHead {
+		t.Helper()
+		var head relayHostAuthorityHead
+		if err := publisher.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			head, err = publisher.gate.authority.current(ctx, tx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	before := beforeDiscovery()
+	var roster relayDirectConsentRefreshRosterReply
+	send(sender, discover, http.StatusOK, &roster)
+	verified, err := verifyRelayRoster(roster.Roster)
+	if err != nil || verified.head != targetHead || verified.profileID != target.ProfileID || roster.Chain == nil ||
+		!slices.ContainsFunc(roster.Roster.Record.Devices, func(device relayRosterDevice) bool {
+			return device.DeviceID == target.DeviceID
+		}) {
+		t.Fatalf("alternate discovery did not return the exact signed target roster: %+v, %v", roster, err)
+	}
+	if scenario == "signed-removal" {
+		if len(roster.Chain) != 1 || relayRosterDeviceKey(roster.Roster.Record, original.Device.DeviceID) != "" {
+			t.Fatal("signed removal discovery did not exclude the old device and prove its predecessor")
+		}
+		previous, err := verifyRelayRoster(roster.Chain[0])
+		if err != nil || previous.head != original.RosterHead || !relayRosterFollows(previous, verified) {
+			t.Fatal("alternate roster proof was detached from the exact old signed head")
+		}
+		send(sender, map[string]any{"op": "getDirectConsentRefreshRoster", "digest": offer.Digest,
+			"knownRevision": 1, "knownHead": original.RosterHead}, http.StatusForbidden, nil)
+		send(sender, map[string]any{"op": "getAlternateConsentRoster", "digest": offer.Digest,
+			"knownRevision": verified.proof.Record.Revision, "knownHead": verified.head}, http.StatusOK, &roster)
+	}
+	if len(roster.Chain) != 0 || beforeDiscovery() != before {
+		t.Fatal("exact-current discovery included history or changed protected relay authority")
+	}
 	var pending relaySiblingCollectionReply
 	send(sender, request, http.StatusOK, &pending)
 	if pending.State != "pending" || pending.ExpiresAtMS <= fixture.now.UnixMilli() || pending.relayDirectConsentIssueReply != nil {
@@ -250,6 +302,7 @@ func exerciseRelayAlternateConsentTLS(t *testing.T, scenario string) {
 			http.StatusOK, nil)
 		send(targetPeer, confirmAlternate, http.StatusForbidden, nil)
 		send(sender, request, http.StatusForbidden, nil)
+		send(sender, discover, http.StatusForbidden, nil)
 		routeStatus(left.Digest, sender, false)
 		send(sender, packet, http.StatusForbidden, nil)
 		return

@@ -122,6 +122,9 @@ type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
 type FriendsConversationSendResult = { status: 'queued' | 'recovered'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
   | { status: 'retry-ready'; sendToken: string }
   | { status: 'none' | 'signal-recovery-required' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsAlternateDevice = { token: string; label: string };
+type FriendsAlternateDevicesResult = { status: 'ready'; devices: FriendsAlternateDevice[] } | { status: 'unavailable' | 'locked' };
+type FriendsAlternateDeviceRequestResult = { status: 'requested' | 'unavailable' | 'locked' };
 type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
@@ -208,6 +211,8 @@ interface Window {
     setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;
     sendFriendsConversation?(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult>;
+    listFriendsAlternateDevices?(peerId: string, token: string): Promise<FriendsAlternateDevicesResult>;
+    requestFriendsAlternateDevice?(peerId: string, token: string): Promise<FriendsAlternateDeviceRequestResult>;
     readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;

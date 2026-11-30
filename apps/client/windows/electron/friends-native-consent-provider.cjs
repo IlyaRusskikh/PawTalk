@@ -127,7 +127,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return withTextRoster(input, ({ requireCurrent, verifyPair, ...roster }) => Object.freeze(roster));
   }
 
-  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }, previousAuthority, discover = false) {
+  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }, previousAuthority, discover = false, alternate = false) {
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
     if (!isRevision(selectionRevision) || localProfileId === peerProfileId || typeof localOnly !== 'boolean' ||
         (localOnly && expectedAuthority === undefined)) return null;
@@ -164,7 +164,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     const peerInput = { localProfileId, pinnedRoot: peer.peerRoot, deviceId: peerDeviceId, ...(discover && { allowExpired: true }) };
     const proofs = await Promise.all([localInput, peerInput].map(input => rosters.readStoredProof({ ...input, nowMs: at })));
     if (proofs.some(proof => !proof) || !live()) return null;
-    const [localScope, peerScope] = [localInput, peerInput].map((input, index) => ({ ...input, proof: proofs[index] }));
+    // Discovery for an explicitly selected replacement may start from a
+    // checkpoint where the old peer device has already been removed.
+    const reference = alternate ? proofs[1].record.devices[0]?.deviceId : peerDeviceId;
+    const localScope = { ...localInput, proof: proofs[0] };
+    const peerScope = { ...peerInput, deviceId: reference, proof: proofs[1] };
     const [localRoster, peerRoster] = await Promise.all([localScope, peerScope].map(input => rosters.readCurrentDevice({ ...input, nowMs: at })));
     if (!localRoster || !peerRoster || localRoster.deviceKey !== local.deviceKey || !live()) return null;
     const authority = Object.freeze({ grantId: grant.grantId, grantRevision: admission.admission.revision,
@@ -173,7 +177,12 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     if (previousAuthority !== undefined) {
       if (!previousAuthority || previousAuthority.grantId !== authority.grantId || previousAuthority.grantRevision !== authority.grantRevision) return null;
     }
-    if (previousAuthority && !discover) {
+    if (alternate) {
+      const retained = await rosters.readRetainedDevice({ ...localInput,
+        previousHead: previousAuthority.localRosterHead, currentHead: authority.localRosterHead, nowMs: at });
+      if (retained?.deviceKey !== localRoster.deviceKey || !live()) return null;
+    }
+    if (previousAuthority && !discover && !alternate) {
       if (previousAuthority.localRosterHead === authority.localRosterHead && previousAuthority.peerRosterHead === authority.peerRosterHead) return null;
       const [retainedLocal, retainedPeer] = await Promise.all([
         rosters.readRetainedDevice({ ...localInput, previousHead: previousAuthority.localRosterHead, currentHead: authority.localRosterHead, nowMs: at }),
@@ -222,20 +231,23 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     if (!current()) return null;
     const peerDevice = Object.freeze({ peerProfileId, deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey,
       rosterHead: peerRoster.rosterHead, expiresAtMs: peerRoster.expiresAtMs });
-    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent, peerDevice,
+    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent, ...(!alternate && { peerDevice }),
       ...(previousAuthority && { async verifyPair(tx) {
         return pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId));
       } }),
+      ...(alternate && { alternateDeviceIds: Object.freeze(proofs[1].record.devices
+        .map(device => device.deviceId).filter(deviceId => deviceId !== peerDeviceId)) }),
       ...(discover && { rosterDiscovery: Object.freeze({
         knownRevision: proofs[1].record.revision, knownHead: peerRoster.rosterHead,
         observe(roster, chain, verifyAnchor) {
           return picked.withCurrent(() => withLocalAuthority(async requireLocal => {
             const checkedAt = readTime();
             if (!requireLocal() || !checkedAt || typeof verifyAnchor !== 'function' || roster?.root !== peer.peerRoot) return false;
-            const device = readSignedRosterDevice({ pinnedRoot: peer.peerRoot, proof: roster, deviceId: peerDeviceId, nowMs: checkedAt });
-            if (!device || device.deviceKey !== peerRoster.deviceKey || device.rosterHead === peerRoster.rosterHead) return false;
+            const signedDeviceId = alternate ? roster.record.devices.find(item => item.deviceId !== peerDeviceId)?.deviceId : peerDeviceId;
+            const device = readSignedRosterDevice({ pinnedRoot: peer.peerRoot, proof: roster, deviceId: signedDeviceId, nowMs: checkedAt });
+            if (!device || (!alternate && device.deviceKey !== peerRoster.deviceKey) || device.rosterHead === peerRoster.rosterHead) return false;
             const result = await rosters.observeChain({ localProfileId, pinnedRoot: peer.peerRoot, proof: roster, chain, nowMs: checkedAt,
-              retainedDevice: { deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey },
+              ...(!alternate && { retainedDevice: { deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey } }),
               withCommit: persist => storage.transaction(async tx => {
                 if (!requireLocal() || !pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId)) ||
                     !await verifyAnchor(tx) || !requireLocal()) return false;
@@ -332,6 +344,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return authorize(input, input.previousAuthority, true);
   }
 
+  function authorizeAlternate(input, discover = false) {
+    if (!input.previousAuthority) return null;
+    return authorize(input, input.previousAuthority, discover, true);
+  }
+
   function subscribeChanges({ profileId, signal, requireCurrent, wake }) {
     const unsubscribe = checkpoints.subscribeChanges(profileId, () => {
       if (!signal.aborted && requireCurrent()) {
@@ -342,7 +359,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return unsubscribe;
   }
 
-  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, resolveTextRoster, withTextRoster, subscribeChanges,
+  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, authorizeAlternate, resolveTextRoster, withTextRoster, subscribeChanges,
     refreshRevision: profileId => refreshRevisions.get(profileId), ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 

@@ -16,6 +16,8 @@ const { publishSavedSiblingReceipt } = require('./friends-sibling-receipt-public
 const { recoverSavedSiblingReceipt } = require('./friends-sibling-receipt-recovery.cjs');
 const { discoverFriendsConsentRoster, recoverHistoricalFriendsConsentRefresh, refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
 
+const { createFriendsAlternateDeviceRequests } = require('./friends-alternate-device-requests.cjs');
+
 const maxInboxRoutes = 16;
 const rosterDiscoveryIntervalMs = 60_000;
 const tick = () => Math.floor(performance.now());
@@ -561,7 +563,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock,
       ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
         ? withTextRecipients({ ...input, reconcileMissing: false }, work) : null }) });
-  return Object.freeze({ acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
+  const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({ consent, clock }) : null;
+  return Object.freeze({ ...(alternateDevices && { alternateDevices }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,

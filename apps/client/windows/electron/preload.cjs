@@ -66,6 +66,8 @@ contextBridge.exposeInMainWorld('desktop', {
   saveFriendsDraft: (peerId, text, token) => ipcRenderer.invoke('friends-conversation-draft-save', { peerId, text, token }),
   sendFriendsConversation: (peerId, text, token, replyTo) => ipcRenderer.invoke('friends-conversation-send',
     { peerId, text, token, ...(replyTo === undefined ? {} : { replyTo }) }),
+  listFriendsAlternateDevices: (peerId, token) => ipcRenderer.invoke('friends-alternate-devices', { peerId, token }),
+  requestFriendsAlternateDevice: (peerId, token) => ipcRenderer.invoke('friends-alternate-request', { peerId, token }),
   readFriendsConversationUpdates: (peerId, token, cursor, attachmentMessageIds) =>
     ipcRenderer.invoke('friends-conversation-updates', { peerId, token, cursor,
       ...(attachmentMessageIds === undefined ? {} : { attachmentMessageIds }) }),

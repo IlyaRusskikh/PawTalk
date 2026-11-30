@@ -129,7 +129,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
-  async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending }, scope) {
+  async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, onAlternateAnchor }, scope) {
     const { localDeviceId, rosterHead, requireCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof requireCurrent !== 'function' ||
@@ -201,6 +201,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           peerDeviceId: packet.peerDeviceId, digest, generationId: scope.route.generationId, nowMs: now });
         if (progress === recoveryRequired.status || (packet.bootstrapOriginDigest && progress !== 'confirmed')) {
           commitBefore = packet.expiresAtMs;
+          onAlternateAnchor?.(packet.routeBinding.digest);
           return recoveryRequired;
         }
         if (packet.bootstrapOriginDigest) continue;
@@ -279,7 +280,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     scope => stageRecipientSet({ ...request, pending }, scope));
   }
 
-  async function savePending({ store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, messageId, text }) {
+  async function savePending({ store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, messageId, text, onAlternateAnchor }) {
     return withPendingTextRoster({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent },
       roster => store.transaction(async tx => {
         if (!roster.requireCurrent() || !await roster.verifyPair(tx)) return null;
@@ -291,7 +292,10 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           if (!active.active || active.direct.bootstrapRole !== 'initiator' || !matchesSiblingConsent(scope, active)) continue;
           const progress = await readSiblingBootstrapProgress(tx, { profileId, deviceId: roster.localDeviceId, peerProfileId: peerId,
             peerDeviceId: active.peerDeviceId, digest: active.receiptOriginDigest ?? active.digest, generationId: roster.route.generationId, nowMs });
-          if (progress === recoveryRequired.status || (active.refreshOf && progress !== 'confirmed')) return recoveryRequired;
+          if (progress === recoveryRequired.status || (active.refreshOf && progress !== 'confirmed')) {
+            onAlternateAnchor?.(active.digest);
+            return recoveryRequired;
+          }
         }
         return enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs,
           intent: { ...pendingScope(roster, peerId), messageId, text, createdAtMs: nowMs, expiresAtMs: roster.expiresAtMs } });
@@ -333,12 +337,12 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function stage({ store, profileId, peerId, friendSinceMs, expectedPairRevision, messageId, text, replyTo, signal,
-    requireCurrent } = {}) {
+    requireCurrent, onAlternateAnchor } = {}) {
     if (![profileId, peerId, messageId].every(isId) || profileId === peerId || !isTime(expectedPairRevision) ||
         !isTime(friendSinceMs) || typeof text !== 'string' || !text.length || replyTo !== undefined || typeof requireCurrent !== 'function' ||
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
     if (requireCompleteTextRoster && withTextRecipients) {
-      const request = { store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, text, signal, requireCurrent };
+      const request = { store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, text, signal, requireCurrent, onAlternateAnchor };
       if (withPendingTextRoster) {
         const saved = await savePending(request);
         if (saved?.status === recoveryRequired.status) return recoveryRequired;

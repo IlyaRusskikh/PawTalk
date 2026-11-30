@@ -518,6 +518,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   const relationshipTokens = new Map();
   const requestTokens = new Map();
   const sendIntents = new Map();
+  const alternateDeviceTokens = new Map();
   let revision = 0;
   let current;
   let active;
@@ -882,6 +883,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   function revokeSend() {
     sendSlot = undefined;
+    alternateDeviceTokens.clear();
     const controller = sending;
     sending = undefined;
     controller?.abort();
@@ -2047,12 +2049,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         sendIntents.set(slot.key, intent);
         if (sendIntents.size > maxSendIntents) sendIntents.delete(sendIntents.keys().next().value);
         let result;
+        let alternateAnchorDigest;
         try {
           result = await messaging.stage({
             store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
             expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
             ...(replyTo && { replyTo, allowReplyV2: true }),
             signal: controller.signal, requireCurrent,
+            onAlternateAnchor(digest) { if (profilePattern.test(digest)) alternateAnchorDigest = digest; },
           });
         } catch (error) {
           if (!sendCurrent() || error instanceof ConversationSendRevoked) throw error;
@@ -2071,6 +2075,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (committed === true) markQueued(intent, true);
           else {
             if (result?.status === 'signal-recovery-required') {
+              if (alternateAnchorDigest) slot.alternateAnchorDigest = alternateAnchorDigest;
               forgetIntent(intent);
               return { status: 'signal-recovery-required' };
             }
@@ -2829,6 +2834,45 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
+  async function alternateDeviceAction(request, documentCurrent, submit = false) {
+    const slot = sendSlot;
+    const lease = current;
+    const epoch = revision;
+    const provider = messaging?.alternateDevices;
+    if (!provider || !slot || !lease || lease.profileId !== slot.profileId || request.peerId !== slot.peerId) return { status: 'unavailable' };
+    const selected = submit ? alternateDeviceTokens.get(request.token) : null;
+    if (submit ? selected?.slot !== slot : request.token !== slot.token) return { status: 'unavailable' };
+    const live = () => current === lease && sendSlot === slot && allowed(epoch) && documentCurrent() &&
+      (!selected || (alternateDeviceTokens.get(request.token) === selected && selected.documentCurrent() && now() < selected.expiresAtMs));
+    if (!live()) return { status: 'locked' };
+    try {
+      return await runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+        const input = { storage: store, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
+          pairRevision: slot.pairRevision, anchorDigest: slot.alternateAnchorDigest, signal, requireCurrent: () => requireCurrent() && live() };
+        if (selected) {
+          const sent = await provider.request(input, selected);
+          if (!input.requireCurrent()) return { status: 'locked' };
+          if (sent) alternateDeviceTokens.delete(request.token);
+          return { status: sent ? 'requested' : 'unavailable' };
+        }
+        const result = await provider.list(input);
+        if (!input.requireCurrent()) return { status: 'locked' };
+        if (!result || result.expiresAtMs <= now() || !Array.isArray(result.deviceIds) || result.deviceIds.length === 0 ||
+          result.deviceIds.length > 10 || !result.deviceIds.every(id => typeof id === 'string' && profilePattern.test(id))) return { status: 'unavailable' };
+        alternateDeviceTokens.clear();
+        const devices = result.deviceIds.map(deviceId => {
+          const token = randomBytes(16).toString('hex');
+          alternateDeviceTokens.set(token, { slot, documentCurrent, anchorDigest: result.anchorDigest, deviceId,
+            authority: result.authority, expiresAtMs: result.expiresAtMs });
+          return { token, label: '••• ' + deviceId.slice(0, 8).toUpperCase() };
+        });
+        return { status: 'ready', devices };
+      }));
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    }
+  }
+
   async function inspectSignalSetup(profileId, inspect) {
     const epoch = revision;
     while (active && allowed(epoch)) await active.task;
@@ -2963,6 +3007,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     resumeOutbox,
     withRelaySelectionAccess,
     inspectSignalSetup,
+    listAlternateDevices: (input, confirm) => alternateDeviceAction(input, confirm),
+    requestAlternateDevice: (input, confirm) => alternateDeviceAction(input, confirm, true),
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -3018,6 +3064,24 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
         return { status: 'locked' };
       }
       return result;
+    });
+  }
+  for (const [channel, method] of [
+    ['friends-alternate-devices', 'listAlternateDevices'],
+    ['friends-alternate-request', 'requestAlternateDevice'],
+  ]) {
+    ipcMain.handle(channel, async (event, ...args) => {
+      authorized(event);
+      const [input] = args;
+      if (args.length !== 1 || !input || Object.keys(input).length !== 2 || typeof input.peerId !== 'string' ||
+          !profilePattern.test(input.peerId) || typeof input.token !== 'string' || !cursorPattern.test(input.token) ||
+          !captureAttachmentDocument || typeof history[method] !== 'function') return { status: 'unavailable' };
+      let scope;
+      try { scope = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+      if (!scope.confirm()) return { status: 'locked' };
+      const result = await history[method]({ peerId: input.peerId, token: input.token }, scope.confirm);
+      authorized(event);
+      return scope.confirm() ? result : { status: 'locked' };
     });
   }
   ipcMain.handle('friends-message-text-copy', (event, ...args) => {

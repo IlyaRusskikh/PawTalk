@@ -268,7 +268,7 @@ function rosterProofHead({ root, approval, record }) {
     .update(Buffer.from(record.signature, 'base64url')).digest('hex');
 }
 
-function refreshRosterFrom(reply, { knownRevision, knownHead }) {
+function consentRosterFrom(reply, { knownRevision, knownHead }) {
   if (!isShape(reply, ['roster', 'chain']) || !Array.isArray(reply.chain)) throw mailboxError('PROTOCOL');
   const roster = friendRoster(reply.roster);
   const missing = roster.record.revision - knownRevision;
@@ -625,6 +625,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsentRefreshCompletion = false;
   let supportsSiblingConsent = false;
   let supportsAlternateConsent = false;
+  let supportsAlternateConsentRoster = false;
   let supportsConsentSignalIdentity = false;
   let supportsConsentPreKey = false;
   let supportsConsentReceiptRecovery = false;
@@ -686,6 +687,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
             const alternateConsent = response.headersDistinct['pawtalk-alternate-consent'];
             supportsAlternateConsent = supportsSiblingConsent && alternateConsent?.length === 1 && alternateConsent[0] === '1';
+            const alternateRoster = response.headersDistinct['pawtalk-alternate-consent-roster'];
+            supportsAlternateConsentRoster = supportsAlternateConsent && alternateRoster?.length === 1 && alternateRoster[0] === '1';
             const consentIdentity = response.headersDistinct['pawtalk-consent-signal-identity'];
             supportsConsentSignalIdentity = supportsDirectConsent && consentIdentity?.length === 1 && consentIdentity[0] === '1';
             const consentPreKey = response.headersDistinct['pawtalk-consent-prekey'];
@@ -941,6 +944,18 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return { committed: reply.committed };
   }
 
+  function consentRosterControl(op, input, guard) {
+    if ((selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+    if (!isShape(input, ['digest', 'knownRevision', 'knownHead'])) throw mailboxError('INVALID');
+    const { digest, knownRevision, knownHead } = input;
+    if (!hex(digest) || !timestamp(knownRevision) || !hex(knownHead)) throw mailboxError('INVALID');
+    const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+    if (!withSend) throw mailboxError('INVALID');
+    const payload = { op, digest, knownRevision, knownHead };
+    return serial(() => payload, reply => consentRosterFrom(reply, payload), maxFriendTargetBytes,
+      beforeSend, operationSignal, withSend);
+  }
+
   function siblingConsentControl(op, input, guard, parse) {
     if (!supportsSiblingConsent || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
     const [beforeSend, operationSignal, withSend] = sendGuard(guard);
@@ -997,6 +1012,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsentRefreshCompletion() { return supportsDirectConsentRefreshCompletion; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsAlternateConsent() { return supportsAlternateConsent; },
+    get supportsAlternateConsentRoster() { return supportsAlternateConsentRoster; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
     get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
@@ -1207,17 +1223,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       });
     },
     async getDirectConsentRefreshRoster(input, guard) {
-      if (!supportsDirectConsentRefreshRoster || (selected.scopes & directConsentScopes) !== directConsentScopes) {
-        throw mailboxError('DENIED');
-      }
-      if (!isShape(input, ['digest', 'knownRevision', 'knownHead'])) throw mailboxError('INVALID');
-      const { digest, knownRevision, knownHead } = input;
-      if (!hex(digest) || !timestamp(knownRevision) || !hex(knownHead)) throw mailboxError('INVALID');
-      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
-      if (!withSend) throw mailboxError('INVALID');
-      const payload = { op: 'getDirectConsentRefreshRoster', digest, knownRevision, knownHead };
-      return serial(() => payload, reply => refreshRosterFrom(reply, payload), maxFriendTargetBytes,
-        beforeSend, operationSignal, withSend);
+      if (!supportsDirectConsentRefreshRoster) throw mailboxError('DENIED');
+      return consentRosterControl('getDirectConsentRefreshRoster', input, guard);
     },
     async getDirectConsentRefreshCompletion(input, guard) {
       if (!supportsDirectConsentRefreshCompletion) throw mailboxError('DENIED');
@@ -1249,6 +1256,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!isShape(input, ['attemptId', 'ticket']) || !hex(input.attemptId) || !hex(input.ticket)) throw mailboxError('INVALID');
       const { attemptId, ticket } = input;
       return siblingConsentControl('acceptSiblingConsent', { attemptId, ticket }, guard, siblingOfferFrom);
+    },
+    async getAlternateConsentRoster(input, guard) {
+      if (!supportsAlternateConsentRoster) throw mailboxError('DENIED');
+      return consentRosterControl('getAlternateConsentRoster', input, guard);
     },
     async requestAlternateConsent(input, guard) {
       if (!supportsAlternateConsent) throw mailboxError('DENIED');

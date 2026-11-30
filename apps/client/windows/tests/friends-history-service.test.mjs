@@ -4146,3 +4146,61 @@ test('foreground loss rolls back a staged mark and leaves the unread boundary in
     setup.setForeground(true);
     assert.deepEqual((await service.friends({})).rows, [{ peerId: contact.id, unread: 1 }]);
   });
+
+test('alternate device actions use the current conversation, exact recovery anchor and originating document', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  const other = setup.peer();
+  const anchorDigest = id('8');
+  const deviceId = id('7');
+  await setup.setFriend(friend, 40);
+  await setup.setFriend(other, 41);
+  let foreground = true;
+  const list = t.mock.fn(async scope => {
+    assert.equal(scope.anchorDigest, anchorDigest);
+    assert.equal(scope.requireCurrent(), true);
+    return { anchorDigest, deviceIds: [deviceId], expiresAtMs: 101000,
+      authority: { localRosterHead: id('1'), peerRosterHead: id('2'), grantId: 'test', grantRevision: 1 } };
+  });
+  const request = t.mock.fn(async (scope, selected) => {
+    assert.equal(scope.requireCurrent(), true);
+    assert.equal(selected.deviceId, deviceId);
+    assert.equal(selected.anchorDigest, anchorDigest);
+    return true;
+  });
+  const service = setup.start({
+    async stage({ onAlternateAnchor }) {
+      onAlternateAnchor(anchorDigest);
+      return { status: 'signal-recovery-required' };
+    },
+    alternateDevices: { list, request },
+  });
+  const peerId = friend.id;
+  const opened = await service.conversation({ peerId });
+  await service.saveConversationDraft({ peerId, token: opened.draftToken, text: 'draft kept' });
+  assert.deepEqual(await service.sendConversation({ peerId, token: opened.sendToken, text: 'draft kept' }),
+    { status: 'signal-recovery-required' });
+  assert.deepEqual(await service.listAlternateDevices({ peerId: other.id, token: opened.sendToken }, () => true),
+    { status: 'unavailable' });
+  const query = { peerId, token: opened.sendToken };
+  const response = await service.listAlternateDevices(query, () => foreground);
+  assert.equal(response.status, 'ready');
+  assert.deepEqual(Object.keys(response.devices[0]).sort(), ['label', 'token']);
+  assert.equal(response.devices[0].label, '••• ' + deviceId.slice(0, 8).toUpperCase());
+  assert.match(response.devices[0].token, /^[a-f0-9]{32}$/);
+  assert.equal(list.mock.callCount(), 1);
+  assert.equal(request.mock.callCount(), 0);
+
+  const selected = { peerId, token: response.devices[0].token };
+  assert.deepEqual(await service.requestAlternateDevice({ ...selected, peerId: other.id }, () => true), { status: 'unavailable' });
+  foreground = false;
+  assert.deepEqual(await service.requestAlternateDevice(selected, () => true), { status: 'locked' });
+  assert.equal(request.mock.callCount(), 0);
+  const renewed = await service.listAlternateDevices(query, () => true);
+  assert.deepEqual(await service.requestAlternateDevice({ peerId, token: renewed.devices[0].token }, () => true),
+    { status: 'requested' });
+  assert.deepEqual(await service.requestAlternateDevice({ peerId, token: renewed.devices[0].token }, () => true),
+    { status: 'unavailable' });
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal((await service.conversation({ peerId })).draft, 'draft kept');
+});
