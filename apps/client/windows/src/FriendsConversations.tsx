@@ -15,6 +15,7 @@ import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDi
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsPeerProfileDialog, type FriendsPeerProfileAccess } from './FriendsPeerProfileDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
+import { FriendsTypingIndicator, useFriendsTyping, type FriendsTypingAccess } from './FriendsTyping';
 import { t } from './i18n';
 import { MessageText } from './MessageText';
 import { Modal } from './Modal';
@@ -60,6 +61,7 @@ export type FriendsHistoryAccess = {
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
+  typing?: FriendsTypingAccess;
   peerProfile?: FriendsPeerProfileAccess;
   relationship?: FriendsRelationshipAccess;
   initialize?(): Promise<FriendsStorageInitialization>;
@@ -226,7 +228,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText, mutateText,
   setBookmark, listBookmarks,
-  notifications, peerProfile, relationship, initialize, onClear, contacts,
+  notifications, typing, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
@@ -237,6 +239,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
   const [view, setView] = useState<View | null>(null);
+  const typingScope = view?.kind === 'conversation' && view.status === 'ready' && !view.deliveryRouteMissing ? view : undefined;
+  const composerTyping = useFriendsTyping(typing, typingScope?.peerId, typingScope?.deliveryToken, onClear);
   const [checkingResume, setCheckingResume] = useState(Boolean(open && (resume || acceptedPeer)));
   const openingAcceptedPeer = useRef(acceptedPeer);
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -2217,9 +2221,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {view.status !== 'error' && view.cursor !== null &&
           <Button type="button" aria-disabled={view.status === 'loading' || writingConversation || searching || undefined}
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
+        {composerTyping.active && <FriendsTypingIndicator/>}
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
           <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
+            onTypingInput={typingScope?.sendToken ? composerTyping.input : undefined}
             deliveryRouteMissing={view.deliveryRouteMissing === true}
             deliveryDiagnostics={readRelayDiagnostics && view.status === 'ready' && view.deliveryRouteMissing === true
               ? { open: openRelayDiagnostics, disabled: writingConversation || searching } : undefined}

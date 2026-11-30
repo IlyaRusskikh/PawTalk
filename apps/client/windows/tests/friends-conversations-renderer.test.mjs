@@ -4553,8 +4553,119 @@ async function runAuthenticatedTextMutationActions() {
   }
 }
 
+async function runFriendsTypingLifecycle() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const opens = [], subscriptions = [], publications = [];
+  const clears = new Set();
+  const token = '7'.repeat(32);
+  const access = getFriendsProfileAccess();
+  const historyAccess = {
+    list: () => { throw new Error('Typing opened an unrelated list'); },
+    read: () => { throw new Error('Typing opened unscoped history'); },
+    open: (...args) => deferred(opens, args),
+    saveDraft: async () => ({ status:'saved' }),
+    send: () => { throw new Error('Typing submitted a durable message'); },
+    onClear(callback) { clears.add(callback); return () => clears.delete(callback); },
+  };
+  const subscribe = (scope, signal, observe) => subscriptions.push({ scope, signal, observe });
+  const enabled = { subscribe };
+  const disabled = { subscribe, enabled:false };
+  const indicator = () => host.querySelector('.chat-composer-activity');
+  function render(typing, target) {
+    renderer.render(createElement(FriendsProfile, { ...access, history: { ...historyAccess, typing }, page:'friends',
+      notificationTarget:target, onNotificationHandled() {}, onCreated() {} }));
+  }
+  async function switchTo(peer, index, typing) {
+    render(typing, { peerId:peer, messageId:String(index + 6).repeat(64) });
+    const opening = await request(opens, index, [peer, null]);
+    render(typing);
+    opening.resolve({ status:'ready', peerId:peer, deliveryToken:token,
+      draft:'Saved draft', draftToken:'draft-grant', sendToken:'send-grant', items:[], nextCursor:null });
+    return until(() => host.querySelector('.friends-draft-editor textarea'), 'Typing composer did not open');
+  }
+  function input(field, value) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles:true }));
+  }
+  function connect(subscription) {
+    const session = { publish(signal) { publications.push(signal); } };
+    subscription.observe({ type:'connected', session });
+    return session;
+  }
+  const pulse = (subscription, session, lifetime) => subscription.observe({ type:'typing', session, expiresAtMs:Date.now() + lifetime });
+  try {
+    const field = await switchTo(peerId, 0, enabled);
+    const first = await until(() => subscriptions[0], 'Default-on qualified typing did not subscribe');
+    check(first.scope.peerId === peerId && first.scope.token === token && publications.length === 0,
+      'Typing used a different conversation or disclosed a restored draft');
+    const initial = connect(first);
+    input(field, 'S'); input(field, 'Syn'); input(field, 'Synthetic typing fixture');
+    check(publications.length === 0, 'Typing published without debounce');
+    await until(() => publications.length === 1, 'Typing did not coalesce the input into one pulse');
+    check(publications[0] instanceof AbortSignal, 'Typing passed content to the live capability');
+    input(field, 'Next change');
+    input(field, '');
+    pulse(first, initial, 180);
+    await until(indicator, 'Current incoming pulse was not shown');
+    await until(() => !indicator(), 'Typing did not expire');
+    pulse(first, initial, -1);
+    pulse(first, initial, 10000);
+    await delay(50);
+    check(!indicator() && publications.length === 1, 'Invalid expiry or cleared input produced typing');
+
+    input(field, 'Dropped on reconnect');
+    first.observe({ type:'closed', session:initial });
+    const reconnected = connect(first);
+    first.observe({ type:'connected', session:initial });
+    pulse(first, initial, 1000);
+    await delay(270);
+    check(publications.length === 1 && publications[0].aborted && !indicator(), 'Reconnection accepted old activity or replayed pending input');
+    pulse(first, reconnected, 1200);
+    await until(indicator, 'Fresh authenticated scope after reconnect was ignored');
+    render(disabled);
+    await until(() => first.signal.aborted && !indicator(), 'Disabling typing left the lease or indicator active');
+    pulse(first, reconnected, 1000);
+    await delay(40);
+    check(subscriptions.length === 1 && !indicator(), 'Disabled typing reused the old subscription');
+
+    render(enabled);
+    const second = await until(() => subscriptions[1], 'Reenabled typing did not reopen its scope');
+    const secondSession = connect(second);
+    pulse(second, secondSession, 1800);
+    await until(indicator, 'Reenabled typing ignored a fresh incoming event');
+    await switchTo(secondPeer, 1, enabled);
+    const third = await until(() => subscriptions[2], 'Navigation did not rescope typing');
+    check(second.signal.aborted && third.scope.peerId === secondPeer && !indicator(), 'Navigation exposed the previous conversation activity');
+    const thirdSession = connect(third);
+    pulse(third, thirdSession, 1800);
+    await until(indicator, 'New conversation typing remained unavailable');
+    window.dispatchEvent(new Event('blur'));
+    await until(() => third.signal.aborted && !indicator(), 'Loss of foreground retained typing');
+    pulse(third, thirdSession, 1000);
+    window.dispatchEvent(new Event('focus'));
+    await delay(50);
+    check(subscriptions.length === 3 && !indicator(), 'Focus alone reopened an invalidated conversation');
+    await switchTo(secondPeer, 2, enabled);
+    const fourth = await until(() => subscriptions[3], 'Foreground transition did not open a new typing scope');
+    const fourthSession = connect(fourth);
+    check(!indicator(), 'Old typing reappeared after foreground transition');
+    pulse(fourth, fourthSession, 1000);
+    await until(indicator, 'New foreground typing ignored a fresh event');
+    for (const clear of clears) clear();
+    pulse(fourth, fourthSession, 1000);
+    window.dispatchEvent(new Event('focus'));
+    await until(() => fourth.signal.aborted && !indicator(), 'Lock left typing active');
+    check(subscriptions.length === 4, 'Foreground event reopened locked typing');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

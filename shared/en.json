@@ -690,6 +690,7 @@
   "Перейти к новым": "Jump to new messages",
   "вчера, в {0}": "yesterday at {0}",
   "{0} печатает…": "{0} is typing…",
+  "Печатает…": "Typing…",
   "{0} записывает голосовое сообщение…": "{0} is recording a voice message…",
   "Несколько участников записывают голосовые сообщения…": "Several participants are recording voice messages…",
   "Несколько участников печатают…": "Several participants are typing…",

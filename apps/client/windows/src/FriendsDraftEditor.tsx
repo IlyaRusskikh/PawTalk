@@ -11,7 +11,7 @@ const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, attachmentToken,
-  createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend }: {
+  createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -32,6 +32,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   };
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
+  onTypingInput?(nonempty: boolean): void;
   onClear(callback: () => void): () => void;
   onUnavailable(): void;
 }) {
@@ -145,6 +146,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = scope.current;
     const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
+    onTypingInput?.(false);
     sendPending.current = true;
     setSendStatus('sending');
     if (showPreview) previewButton.current?.focus();
@@ -243,8 +245,12 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           autoComplete="off" spellCheck={false} aria-describedby={deliveryHint ? id : undefined}
           readOnly={showPreview} aria-hidden={showPreview || undefined} tabIndex={showPreview ? -1 : undefined}
           onChange={event => {
-            if (!sendPending.current) setSendStatus('idle');
-            void persist(event.target.value);
+            const next = event.target.value;
+            if (!sendPending.current) {
+              setSendStatus('idle');
+              if (active.current && next !== draft.current.text && next.length <= draftLimit) onTypingInput?.(Boolean(next.trim()));
+            }
+            void persist(next);
           }}
           onKeyDown={event => {
             if (showPreview) return;
