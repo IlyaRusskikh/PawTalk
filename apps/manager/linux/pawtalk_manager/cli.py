@@ -1318,6 +1318,7 @@ def arguments(argv):
         sub.add_parser(name)
     recovered = sub.add_parser('run-recovered-community')
     recovered.add_argument('operation')
+    recovered.add_argument('fence_handle')
     stop = sub.add_parser('stop')
     stop.add_argument('--yes',action='store_true')
     settings = sub.add_parser('settings')
@@ -1596,7 +1597,7 @@ def main(argv=None):
                 raise ValueError('Windows service operation')
             from .native import serve, serve_recovered_community
             if args.command == 'run-recovered-community':
-                return serve_recovered_community(args.root, args.operation)
+                return serve_recovered_community(args.root, args.operation, args.fence_handle)
             return serve(args.root)
         if not admin():
             raise ValueError(text('tui_admin_windows',lang) if WINDOWS and args.command == 'tui' else 'Run with sudo/root')

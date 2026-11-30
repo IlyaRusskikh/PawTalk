@@ -66,7 +66,18 @@ func runWindowsServerJobCommandObserved(ctx context.Context, command *exec.Cmd, 
 	if err := attributes.Update(windowsServerJobListAttribute, unsafe.Pointer(&job), unsafe.Sizeof(job)); err != nil {
 		return err
 	}
-	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&nul), unsafe.Sizeof(nul)); err != nil {
+	handles := []windows.Handle{nul}
+	if command.SysProcAttr != nil {
+		for _, inherited := range command.SysProcAttr.AdditionalInheritedHandles {
+			handle := windows.Handle(inherited)
+			if handle == 0 || handle == windows.InvalidHandle {
+				return errWindowsRelayCommunityRecovery
+			}
+			handles = append(handles, handle)
+		}
+	}
+	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]),
+		uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
 		return err
 	}
 	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
@@ -82,7 +93,7 @@ func runWindowsServerJobCommandObserved(ctx context.Context, command *exec.Cmd, 
 	err = windows.CreateProcess(exe, line, nil, nil, true, flags, &environment[0], directory, &startup.StartupInfo, &process)
 	runtime.KeepAlive(environment)
 	runtime.KeepAlive(job)
-	runtime.KeepAlive(nul)
+	runtime.KeepAlive(handles)
 	if err != nil {
 		return err
 	}

@@ -44,9 +44,14 @@ func windowsRelayCommunityRecoveryOperation(root string) (string, error) {
 	return operation, nil
 }
 
-func openWindowsRelayRecoveredCommunityFence(root, expectedOperation string) (func(), error) {
+type windowsRelayRecoveredCommunityLaunch struct {
+	operation string
+	fence     windows.Handle
+}
+
+func openWindowsRelayRecoveredCommunityFence(root, expectedOperation string) (windows.Handle, func(), error) {
 	if !windowsRelayExistingParkRoot(root) {
-		return nil, errWindowsRelayCommunityRecovery
+		return 0, nil, errWindowsRelayCommunityRecovery
 	}
 	local, err := windows.CreateWellKnownSid(windows.WinLocalServiceSid)
 	token := windows.GetCurrentProcessToken()
@@ -54,11 +59,11 @@ func openWindowsRelayRecoveredCommunityFence(root, expectedOperation string) (fu
 	system, service, sidErr := windowsRelayEnrollmentSIDs(root)
 	if err != nil || userErr != nil || sidErr != nil || !user.User.Sid.Equals(local) ||
 		!windowsRelayTokenHasServiceSID(token, service) {
-		return nil, errWindowsRelayCommunityRecovery
+		return 0, nil, errWindowsRelayCommunityRecovery
 	}
 	enrollment, fence, err := openWindowsRelayEnrolledPark(root, system, service)
 	if err != nil {
-		return nil, errors.Join(errWindowsRelayCommunityRecovery, err)
+		return 0, nil, errors.Join(errWindowsRelayCommunityRecovery, err)
 	}
 	closeScope := func() {
 		windows.CloseHandle(fence)
@@ -67,9 +72,21 @@ func openWindowsRelayRecoveredCommunityFence(root, expectedOperation string) (fu
 	operation, err := windowsRelayCommunityRecoveryOperation(root)
 	if err != nil || operation != expectedOperation {
 		closeScope()
-		return nil, errors.Join(errWindowsRelayCommunityRecovery, err)
+		return 0, nil, errors.Join(errWindowsRelayCommunityRecovery, err)
 	}
-	return closeScope, nil
+	return fence, closeScope, nil
+}
+
+func duplicateWindowsRelayRecoveryFence(fence windows.Handle) (windows.Handle, error) {
+	if fence == 0 || fence == windows.InvalidHandle {
+		return 0, errWindowsRelayCommunityRecovery
+	}
+	current := windows.CurrentProcess()
+	var inherited windows.Handle
+	if err := windows.DuplicateHandle(current, fence, current, &inherited, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return 0, errors.Join(errWindowsRelayCommunityRecovery, err)
+	}
+	return inherited, nil
 }
 
 func requestWindowsRelayRecoveredCommunity(service windowsRelayParkSCM, launcher, root, operation string) error {

@@ -193,7 +193,7 @@ func TestWindowsRelayRegistrationWrapperChecksEnrollmentAfterWait(t *testing.T) 
 			func(context.Context, string) (*windowsRelayRegistrationLease, error) {
 				close(attempted)
 				return lockFixtureWindowsRelayRegistration(ctx, root)
-			}, "")
+			}, nil)
 		done <- code
 	}()
 	requireFixtureSCMEvent(t, status, svc.Status{State: svc.StartPending, WaitHint: 30000})
@@ -252,7 +252,7 @@ func TestWindowsRelayRegistrationWrapperStopsWhileControlOwnsLock(t *testing.T) 
 			requests, status, run, rejectFixturePark, &windowsRelayJobSnapshots{},
 			func(context.Context, string) (*windowsRelayRegistrationLease, error) {
 				return lockFixtureWindowsRelayRegistration(ctx, root)
-			}, "")
+			}, nil)
 		done <- code
 	}()
 	requireFixtureSCMEvent(t, status, svc.Status{State: svc.StartPending, WaitHint: 30000})

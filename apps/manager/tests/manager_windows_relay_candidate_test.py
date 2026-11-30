@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import io
 import json
+import os
 import sys
 import tarfile
 import tempfile
@@ -155,6 +156,35 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.enterContext(patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {state['windows']['sha256']: 2}))
         return state, executable
 
+    @contextmanager
+    def recovery_fence(self, path=None, *, inheritable=True):
+        if sys.platform != 'win32':
+            @contextmanager
+            def fixture_fence(control, handle):
+                self.assertEqual(control, self.runtime.control)
+                self.assertEqual(handle, '123')
+                yield 123
+
+            with (patch.object(native, '_inherited_recovery_fence', fixture_fence),
+                  patch.object(native.subprocess, 'STARTUPINFO', Mock, create=True)):
+                yield '123'
+            return
+
+        from _winapi import CloseHandle, CreateFile
+
+        path = path if path is not None else self.runtime.control/'relay-windows-launch.lock'
+        path.touch(exist_ok=True)
+        handle = CreateFile(str(path), 0x80000000, 0, 0, 3, 0x00200000, 0)
+        try:
+            os.set_handle_inheritable(handle, inheritable)
+            yield str(handle)
+        finally:
+            try:
+                CloseHandle(handle)
+            except OSError as error:
+                if error.winerror != 6:  # A qualified launch owns and closes its inherited copy.
+                    raise
+
     def test_recovered_community_starts_exact_pinned_candidate_without_relay_activation(self):
         state, executable = self.prepare_recovered_service()
         candidate_pins = []
@@ -174,6 +204,8 @@ class WindowsRelayCandidateTests(unittest.TestCase):
             self.assertEqual(command, [str(executable), 'serve'])
             self.assertEqual(options['stdin'], native.subprocess.PIPE)
             self.assertEqual(options['stdout'], options['stderr'])
+            self.assertIs(options['close_fds'], True)
+            self.assertEqual(options['startupinfo'].lpAttributeList, {'handle_list': [int(fence)]})
             environment = options['env']
             self.assertFalse(any(key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_')) for key in environment))
             self.assertEqual(environment['PAWTALK_MANAGED_STDIN'], 'true')
@@ -187,9 +219,12 @@ class WindowsRelayCandidateTests(unittest.TestCase):
 
         with (patch.dict(native.os.environ, {'PAWTALK_RELAY_HOST_BINDING': 'stale', 'PAWTALK_RELAY_GENESIS_OPERATION': 'stale',
                                               'pawtalk_relay_future_activation': 'stale', 'PAWTALK_TEST_RELAY_HOST': 'stale'}),
-              patch.object(native, '_pin_candidate_directory', track_pin),
+              self.recovery_fence() as fence, patch.object(native, '_pin_candidate_directory', track_pin),
               patch.object(native.subprocess, 'Popen', side_effect=spawn) as start):
-            self.assertEqual(native.serve_recovered_community(self.root, self.operation), 19)
+            self.assertEqual(native.serve_recovered_community(self.root, self.operation, fence), 19)
+            if sys.platform == 'win32':
+                with self.assertRaises(OSError):
+                    os.get_handle_inheritable(int(fence))
         self.assertEqual(candidate_pins, [])
         start.assert_called_once()
         self.host.assert_not_called()
@@ -216,6 +251,11 @@ class WindowsRelayCandidateTests(unittest.TestCase):
             ('transaction.json', {}, 'transaction or Relay reset is pending'),
             ('relay-reset-operation.json', {}, 'transaction or Relay reset is pending'),
         )
+
+        def launch(operation=self.operation):
+            with self.recovery_fence() as fence:
+                return native.serve_recovered_community(self.root, operation, fence)
+
         with patch.object(native.subprocess, 'Popen') as spawn:
             for name, changed, wanted in variants:
                 with self.subTest(name=name, wanted=wanted):
@@ -227,34 +267,55 @@ class WindowsRelayCandidateTests(unittest.TestCase):
                         file.write_text(json.dumps(changed))
                     try:
                         with self.assertRaisesRegex(ValueError, wanted):
-                            native.serve_recovered_community(self.root, self.operation)
+                            launch()
                     finally:
                         if original is None:
                             file.unlink()
                         else:
                             file.write_bytes(original)
             with self.assertRaisesRegex(ValueError, 'operation does not match the admitted selection'):
-                native.serve_recovered_community(self.root, 'b' * 64)
+                launch('b' * 64)
             with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {state['windows']['sha256']: 0}):
                 with self.assertRaisesRegex(ValueError, 'protocol floor'):
-                    native.serve_recovered_community(self.root, self.operation)
+                    launch()
             marker = json.loads(self.creation.read_text())
             self.creation.write_text(json.dumps({**marker, 'restoreOperation': 'b' * 64}))
             with self.assertRaisesRegex(ValueError, 'does not match the selected volume'):
-                native.serve_recovered_community(self.root, self.operation)
+                launch()
             self.creation.write_text(json.dumps(marker))
             executable.write_bytes(b'changed binary')
             with self.assertRaisesRegex(ValueError, 'executable changed'):
-                native.serve_recovered_community(self.root, self.operation)
+                launch()
         spawn.assert_not_called()
         self.host.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows inherited kernel handles')
+    def test_recovered_community_refuses_invalid_or_substituted_inherited_fence(self):
+        self.prepare_recovered_service()
+        control = self.runtime.control
+        with patch.object(native.subprocess, 'Popen') as spawn:
+            for malformed in ('0', '0123', '+123', '0x83', '9'*20):
+                with self.subTest(handle=malformed), self.assertRaisesRegex(ValueError, 'Invalid .* fence handle'):
+                    native.serve_recovered_community(self.root, self.operation, malformed)
+            with self.recovery_fence(inheritable=False) as fence, self.assertRaisesRegex(ValueError, 'Invalid .* fence handle'):
+                native.serve_recovered_community(self.root, self.operation, fence)
+            foreign_control = self.root/'foreign'
+            foreign_control.mkdir()
+            with (self.recovery_fence(foreign_control/'relay-windows-launch.lock') as fence,
+                  self.assertRaisesRegex(ValueError, 'fence does not match')):
+                native.serve_recovered_community(self.root, self.operation, fence)
+            canonical = control/'relay-windows-launch.lock'
+            os.link(canonical, control/'other-link')
+            with self.recovery_fence() as fence, self.assertRaisesRegex(ValueError, 'fence does not match'):
+                native.serve_recovered_community(self.root, self.operation, fence)
+        spawn.assert_not_called()
 
     def test_cli_dispatches_recovered_bootstrap_without_requesting_admin(self):
         with (patch.object(cli, 'WINDOWS', True),
               patch.object(cli, 'admin', side_effect=AssertionError('SCM bootstrap must run as LocalService')),
               patch.object(native, 'serve_recovered_community', return_value=19) as serve):
-            self.assertEqual(cli.main(['--root', str(self.root), 'run-recovered-community', self.operation]), 19)
-        serve.assert_called_once_with(str(self.root), self.operation)
+            self.assertEqual(cli.main(['--root', str(self.root), 'run-recovered-community', self.operation, '123']), 19)
+        serve.assert_called_once_with(str(self.root), self.operation, '123')
 
     def candidate_write_root(self):
         return Path('\\\\?\\' + str(self.data)) if sys.platform == 'win32' else self.data

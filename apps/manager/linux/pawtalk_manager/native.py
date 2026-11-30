@@ -185,9 +185,8 @@ def _candidate_record_path(control, directory):
     return control / (directory.name + '.relay-restore.json')
 
 
-@contextmanager
-def _pin_candidate_directory(directory):
-    from ctypes import Structure, WinDLL, WinError, byref, get_last_error
+def _windows_file_information(api, handle):
+    from ctypes import Structure, WinError, byref, get_last_error
     from ctypes import wintypes as w
 
     class FileInformation(Structure):
@@ -195,11 +194,22 @@ def _pin_candidate_directory(directory):
                     ('modified', w.FILETIME), ('serial', w.DWORD), ('sizeHigh', w.DWORD),
                     ('sizeLow', w.DWORD), ('links', w.DWORD), ('indexHigh', w.DWORD), ('indexLow', w.DWORD)]
 
+    api.GetFileInformationByHandle.argtypes = (w.HANDLE, w.LPVOID)
+    api.GetFileInformationByHandle.restype = w.BOOL
+    info = FileInformation()
+    if not api.GetFileInformationByHandle(handle, byref(info)):
+        raise WinError(get_last_error())
+    return info
+
+
+@contextmanager
+def _pin_candidate_directory(directory):
+    from ctypes import WinDLL, WinError, get_last_error
+    from ctypes import wintypes as w
+
     api = WinDLL('kernel32', use_last_error=True)
     api.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
     api.CreateFileW.restype = w.HANDLE
-    api.GetFileInformationByHandle.argtypes = (w.HANDLE, w.LPVOID)
-    api.GetFileInformationByHandle.restype = w.BOOL
     api.CloseHandle.argtypes = (w.HANDLE,)
     api.CloseHandle.restype = w.BOOL
 
@@ -210,12 +220,55 @@ def _pin_candidate_directory(directory):
     if handle == w.HANDLE(-1).value:
         raise WinError(get_last_error())
     try:
-        info = FileInformation()
-        if not api.GetFileInformationByHandle(handle, byref(info)):
-            raise WinError(get_last_error())
+        info = _windows_file_information(api, handle)
         if not info.attributes & 0x10 or info.attributes & 0x400 or not (info.indexHigh or info.indexLow):
             raise ValueError('Unsafe Windows Relay restore directory')
         yield {'volumeSerial': f'{info.serial:08x}', 'fileIndex': f'{info.indexHigh:08x}{info.indexLow:08x}'}
+    finally:
+        api.CloseHandle(handle)
+
+
+@contextmanager
+def _inherited_recovery_fence(control, decimal_handle):
+    if not isinstance(decimal_handle, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', decimal_handle):
+        raise ValueError('Invalid Windows recovered Community fence handle')
+    from ctypes import WinDLL, byref, create_unicode_buffer
+    from ctypes import wintypes as w
+
+    handle = int(decimal_handle)
+    if handle >= w.HANDLE(-1).value:
+        raise ValueError('Invalid Windows recovered Community fence handle')
+    api = WinDLL('kernel32', use_last_error=True)
+    api.GetHandleInformation.argtypes = (w.HANDLE, w.LPDWORD)
+    api.GetHandleInformation.restype = w.BOOL
+    api.GetFileType.argtypes = (w.HANDLE,)
+    api.GetFileType.restype = w.DWORD
+    api.GetFinalPathNameByHandleW.argtypes = (w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD)
+    api.GetFinalPathNameByHandleW.restype = w.DWORD
+    api.GetVolumeInformationByHandleW.argtypes = (w.HANDLE, w.LPWSTR, w.DWORD, w.LPDWORD, w.LPDWORD, w.LPDWORD, w.LPWSTR, w.DWORD)
+    api.GetVolumeInformationByHandleW.restype = w.BOOL
+    api.CloseHandle.argtypes = (w.HANDLE,)
+    api.CloseHandle.restype = w.BOOL
+
+    inheritance = w.DWORD()
+    inheritable, disk = 1, 1
+    if not api.GetHandleInformation(handle, byref(inheritance)) or not inheritance.value & inheritable or api.GetFileType(handle) != disk:
+        raise ValueError('Invalid Windows recovered Community fence handle')
+    info = _windows_file_information(api, handle)
+    filesystem = create_unicode_buffer(16)
+    path = create_unicode_buffer(32768)
+    path_length = api.GetFinalPathNameByHandleW(handle, path, len(path), 0)
+    expected = '\\\\?\\' + str(control/'relay-windows-launch.lock')
+    if (info.attributes & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY)
+            or info.links != 1 or not (info.indexHigh or info.indexLow)
+            or not 0 < path_length < len(path) or ntpath.normcase(path.value) != ntpath.normcase(expected)
+            or not api.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, filesystem, len(filesystem))
+            or filesystem.value != 'NTFS'):
+        raise ValueError('Windows recovered Community fence does not match its Manager control file')
+    # The SCM owner already opened this file with exclusive sharing. Retain
+    # exactly that inherited lease without reopening the protected path.
+    try:
+        yield handle
     finally:
         api.CloseHandle(handle)
 
@@ -663,11 +716,11 @@ def serve(root):
     if 'relayRoomRestoreOperation' in state or 'volume' in state and state['volume'] != state.get('project'):
         runtime.check_relay_candidate_selection(state)
     runtime.verify_image(state)
-    return _serve_native(runtime, nullcontext((state, runtime.env(state, config))))
+    return _serve_native(runtime, nullcontext((state, runtime.env(state, config), {})))
 
 
 @contextmanager
-def _qualified_recovered_community(runtime, expected_operation):
+def _qualified_recovered_community(runtime, expected_operation, decimal_fence):
     from .controller import Controller, _relay_authority_head, _relay_observation_matches
 
     control = runtime.control
@@ -707,30 +760,33 @@ def _qualified_recovered_community(runtime, expected_operation):
         raise ValueError('Missing exact completed Windows recovered Community receipt')
     config = validate(selected['config'])
     directory = runtime.data(installed)
-    with _pin_candidate_directory(directory) as identity:
+    with (_inherited_recovery_fence(control, decimal_fence) as fence, _pin_candidate_directory(directory) as identity):
         runtime.relay_launch_files(installed)
         _verify_candidate_creation(control, directory, installed, operation, identity)
         environment = {key: value for key, value in runtime.env(installed, config).items()
                        if not key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_'))}
-        yield installed, environment
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {'handle_list': [fence]}
+        yield installed, environment, {'startupinfo': startup, 'close_fds': True}
 
 
-def serve_recovered_community(root, expected_operation):
+def serve_recovered_community(root, expected_operation, decimal_fence):
     """Windows service child for a selected Community volume with Relay fenced."""
     runtime = NativeRuntime(root)
-    return _serve_native(runtime, _qualified_recovered_community(runtime, expected_operation))
+    return _serve_native(runtime, _qualified_recovered_community(runtime, expected_operation, decimal_fence))
 
 
 def _serve_native(runtime, launch):
     with ExitStack() as outputs:
-        with launch as (state, environment):
+        with launch as (state, environment, process_options):
             logs = Path(runtime.root)/'var/log/pawtalk'
             logs.mkdir(parents=True,exist_ok=True)
             log = logs/'server.log'
             if log.exists() and log.stat().st_size>8*1024*1024:
                 os.replace(log,logs/'server.previous.log')
             output = outputs.enter_context(open(log,'ab',buffering=0))
-            child = subprocess.Popen([str(runtime.binary(state)),'serve'],env=environment,stdin=subprocess.PIPE,stdout=output,stderr=output)
+            child = subprocess.Popen([str(runtime.binary(state)),'serve'],env=environment,stdin=subprocess.PIPE,
+                                     stdout=output,stderr=output,**process_options)
         while child.poll() is None:
             if (logs/'stop-server').exists():
                 child.stdin.close()

@@ -19,6 +19,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -120,9 +122,28 @@ func launch(ctx context.Context, root string, args []string, job windows.Handle,
 }
 
 func launchWithObservedJob(ctx context.Context, root string, args []string, job windows.Handle, stdio bool, onStart func(windows.Handle)) error {
+	return launchWithServerFence(ctx, root, args, job, stdio, onStart, 0)
+}
+
+func launchWithServerFence(ctx context.Context, root string, args []string, job windows.Handle, stdio bool, onStart func(windows.Handle),
+	fence windows.Handle) error {
 	recovery := controllerCommand(args) == "run-recovered-community"
-	if recovery && (stdio || job == 0 || len(args) != 2 || !windowsRelayLaunchHex(args[1], 64)) {
+	if recovery != (fence != 0) || recovery && (stdio || job == 0 || len(args) != 2 || !windowsRelayLaunchHex(args[1], 64)) {
 		return errWindowsRelayCommunityRecovery
+	}
+	var inherited windows.Handle
+	if recovery {
+		var err error
+		inherited, err = duplicateWindowsRelayRecoveryFence(fence)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if inherited != 0 {
+				windows.CloseHandle(inherited)
+			}
+		}()
+		args = append(slices.Clone(args), strconv.FormatUint(uint64(inherited), 10))
 	}
 	var script string
 	var e error
@@ -155,9 +176,20 @@ func launchWithObservedJob(ctx context.Context, root string, args []string, job 
 	}
 	if !stdio {
 		command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if inherited != 0 {
+			command.SysProcAttr.AdditionalInheritedHandles = []syscall.Handle{syscall.Handle(inherited)}
+		}
 	}
 	if !stdio && job != 0 && (recovery || len(args) == 1 && args[0] == "run-server") {
-		return runWindowsServerJobCommandObserved(ctx, command, job, onStart)
+		return runWindowsServerJobCommandObserved(ctx, command, job, func(child windows.Handle) {
+			if inherited != 0 {
+				windows.CloseHandle(inherited)
+				inherited = 0
+			}
+			if onStart != nil {
+				onStart(child)
+			}
+		})
 	}
 	if e = command.Start(); e != nil {
 		return e
@@ -181,31 +213,31 @@ type service struct{ kind, root string }
 
 func (s *service) Execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	var snapshots windowsRelayJobSnapshots
-	var recoveryOperation string
+	var recovery windowsRelayRecoveredCommunityLaunch
 	command := []string{"run-server"}
 	if s.kind == "server" {
 		var err error
-		recoveryOperation, err = windowsRelayRequestedCommunityRecovery(s.root, args)
+		recovery.operation, err = windowsRelayRequestedCommunityRecovery(s.root, args)
 		if err != nil {
 			status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 			return false, 1
 		}
-		if recoveryOperation != "" {
-			command = []string{"run-recovered-community", recoveryOperation}
+		if recovery.operation != "" {
+			command = []string{"run-recovered-community", recovery.operation}
 		}
 	}
 	return s.executeWithJobSnapshots(args, requests, status, func(ctx context.Context, root string, job windows.Handle) error {
-		return launchWithObservedJob(ctx, root, command, job, false, func(child windows.Handle) {
+		return launchWithServerFence(ctx, root, command, job, false, func(child windows.Handle) {
 			snapshots.start(ctx, root, child, job)
-		})
-	}, runWindowsRelayParkWrapper, &snapshots, acquireWindowsRelayRegistration, recoveryOperation)
+		}, recovery.fence)
+	}, runWindowsRelayParkWrapper, &snapshots, acquireWindowsRelayRegistration, &recovery)
 }
 
 func (s *service) execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
 	runServer func(context.Context, string, windows.Handle) error,
 	park func(context.Context, string, string, func()) error,
 ) (specific bool, code uint32) {
-	return s.executeWithJobSnapshots(args, requests, status, runServer, park, &windowsRelayJobSnapshots{}, nil, "")
+	return s.executeWithJobSnapshots(args, requests, status, runServer, park, &windowsRelayJobSnapshots{}, nil, nil)
 }
 
 func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status,
@@ -213,7 +245,7 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 	park func(context.Context, string, string, func()) error,
 	snapshots *windowsRelayJobSnapshots,
 	acquireRegistration func(context.Context, string) (*windowsRelayRegistrationLease, error),
-	recoveryOperation string,
+	recovery *windowsRelayRecoveredCommunityLaunch,
 ) (specific bool, code uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 	var registration *windowsRelayRegistrationLease
@@ -232,11 +264,12 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 			}
 			defer registration.close()
 		}
-		if recoveryOperation != "" {
-			closeScope, err := openWindowsRelayRecoveredCommunityFence(s.root, recoveryOperation)
+		if recovery != nil && recovery.operation != "" {
+			fence, closeScope, err := openWindowsRelayRecoveredCommunityFence(s.root, recovery.operation)
 			if err != nil {
 				return false, 1
 			}
+			recovery.fence = fence
 			defer closeScope()
 		} else {
 			fence, err := openWindowsRelayCommunityFence(s.root)
