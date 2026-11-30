@@ -47,6 +47,7 @@ app.whenReady().then(async()=>{
    assert.equal(await run('window.managerFixture.calls().length'),beforeRelay);
    await run('window.managerFixture.state({busy:null})');
    await until(relayText('relayQuarantined'),'Relay host quarantine');
+   assert.ok(await run(relayText('relayGenerationResetUnavailable')),'Windows quarantine explains that generation reset is unavailable');
    assert.ok(await run(`document.querySelector('.relay-overview dd').textContent===${JSON.stringify(t('states').stopped)}`),'Community has an independent state');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'host evidence does not prove delivery');
    assert.ok(await run(relayText('relayCurrentOutcomeUnconfirmed')),'another operation does not confirm this outcome');

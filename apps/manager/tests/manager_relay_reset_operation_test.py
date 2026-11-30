@@ -243,6 +243,67 @@ class RelayResetOperationTests(unittest.TestCase):
         self.events.append('worker-exit')
         self.worker_exited = True
 
+    def test_proposal_is_read_only_and_confirms_exact_isolated_reset(self):
+        supervisor = lambda: {'state': 'inactive', 'pid': 0, 'epoch': 1}
+        proposal = self.manager.propose_relay_reset(supervisor)
+        self.assertEqual(proposal, self.manager.propose_relay_reset(supervisor))
+        self.assertEqual(proposal['previousGeneration'], self.previous_generation)
+        self.assertEqual(proposal['mode'], 'new')
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.result_path.exists())
+        self.assertEqual(self.read_floor(), self.old_floor)
+        self.new_generation.assert_not_called()
+        self.assertEqual(self.runtime.mock_calls, [])
+        self.assert_no_watchdog_relay_effects()
+
+        self.manager.confirm_relay_reset(proposal['proposal'], supervisor)
+        self.assert_reset_result()
+        self.assertEqual(self.read_floor()['authority']['generation'], self.generation)
+        self.assertFalse(self.journal.exists())
+        self.runtime.healthy.assert_called_once_with(self.installed, self.config, self.installed['identity'])
+
+    def test_confirmation_rechecks_exact_host_supervisor_and_pending_transaction(self):
+        supervisor = {'state': 'inactive', 'pid': 0, 'epoch': 1}
+        witness = lambda: supervisor.copy()
+        proposal = self.manager.propose_relay_reset(witness)['proposal']
+        for change in ('supervisor', 'state', 'authority', 'reset-journal', 'manager-transaction', 'unavailable'):
+            with self.subTest(change=change):
+                if change == 'supervisor':
+                    supervisor['epoch'] = 2
+                elif change == 'state':
+                    save(self.manager.state_file, {**self.installed, 'version': '2.3.4'})
+                elif change == 'authority':
+                    authority = self.old_floor['authority'] | {'pending': {'revision': 2, 'operation': '4' * 64, 'digest': '5' * 64}}
+                    save(self.authority.path, self.old_floor | {'authority': authority})
+                elif change == 'reset-journal':
+                    self.interrupted_reset()
+                elif change == 'manager-transaction':
+                    save(self.manager.journal, {'state': 'synthetic pending restore'})
+                callback = witness if change != 'unavailable' else Mock(side_effect=ValueError('not stopped'))
+                with self.assertRaises(controller.RelayResetProposalChanged):
+                    self.manager.confirm_relay_reset(proposal, callback)
+                self.new_generation.assert_not_called()
+                self.assert_no_watchdog_relay_effects()
+                self.assertFalse(self.result_path.exists())
+                supervisor['epoch'] = 1
+                save(self.manager.state_file, self.installed)
+                save(self.authority.path, self.old_floor)
+                self.journal.unlink(missing_ok=True)
+                self.manager.journal.unlink(missing_ok=True)
+
+    def test_reset_proposal_reuses_only_an_exact_pending_reset(self):
+        operation = self.interrupted_reset()
+        supervisor = lambda: {'state': 'inactive', 'pid': 0}
+        proposal = self.manager.propose_relay_reset(supervisor)
+        self.assertEqual(proposal['mode'], 'resume')
+        self.assertEqual(json.loads(self.journal.read_bytes()), operation)
+        self.new_generation.assert_not_called()
+        self.runtime.recover_relay_reset_worker.assert_not_called()
+        self.journal.unlink()
+        save(self.authority.path, self.old_floor | {'authority': {key: value for key, value in self.old_floor['authority'].items() if key != 'quarantined'}})
+        with self.assertRaisesRegex(ValueError, 'No eligible'):
+            self.manager.propose_relay_reset(supervisor)
+
     def test_success_restarts_only_after_worker_exit_and_confirmed_cleanup(self):
         save(self.result_path, {
             'schema': 1, 'project': self.project, 'relayId': self.previous_relay_id,
@@ -897,6 +958,31 @@ class RelayResetCLITests(unittest.TestCase):
     options = ('--previous-relay-id', 'a' * 64, '--previous-generation', 'b' * 64,
                '--relay-id', 'a' * 64)
     resume_option = ('--generation', 'c' * 64)
+
+    def test_stopped_supervisor_requires_exact_loaded_service_and_empty_processes(self):
+        evidence = dict(LoadState='loaded', ActiveState='inactive', MainPID='0', ControlPID='0',
+                        InvocationID='a' * 32, StateChangeTimestampMonotonic='12345')
+        def encoded(fields):
+            return ''.join(f'{key}={value}\n' for key, value in fields.items()).encode()
+        with patch.object(cli, '_registered_relay_unit', return_value=(Path('/unit'), b'synthetic')), patch.object(cli, 'run') as command:
+            command.return_value = encoded(evidence)
+            self.assertEqual(cli._relay_stopped_supervisor(None)['InvocationID'], 'a' * 32)
+            for change in (dict(MainPID='42'), dict(ControlPID='42'), dict(ActiveState='activating'),
+                           dict(LoadState='not-found'), dict(InvocationID='unknown'), dict(StateChangeTimestampMonotonic='-1')):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    command.return_value = encoded(evidence | change)
+                    cli._relay_stopped_supervisor(None)
+            with self.assertRaises(ValueError):
+                command.return_value = encoded(evidence) + b'MainPID=0\n'
+                cli._relay_stopped_supervisor(None)
+
+    def test_confirmed_reset_command_requires_proposal_and_explicit_confirmation(self):
+        proposal = 'a' * 64
+        prefix = ('relay-authority', 'reset-confirmed')
+        for options in (('--yes',), ('--proposal', proposal)):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.arguments([*prefix, *options])
+        self.assertEqual(cli.arguments([*prefix,'--proposal',proposal,'--yes']).proposal, proposal)
 
     def test_reset_parser_requires_predecessor_relay_and_confirmation(self):
         args = cli.arguments(['relay-authority', 'reset', *self.options, '--yes'])

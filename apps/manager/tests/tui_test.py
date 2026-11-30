@@ -296,6 +296,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                         return 0,json.dumps(next(snapshots))
                     if command == ('relay-authority','archive-status'):
                         return 0,'{"captureRuntime":null,"retryOperation":null}'
+                    if command == ('relay-authority','reset-proposal'):
+                        return 1,''
                     self.assertEqual(command,('status',))
                     return 0,'{"installed":false}'
 
@@ -330,6 +332,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                         return 0,''
                     if command == ('relay-authority','archive-status'):
                         return 0,'{"captureRuntime":null,"retryOperation":null}'
+                    if command == ('relay-authority','reset-proposal'):
+                        return 1,''
                     self.assertEqual(command,('status',))
                     return 0,'{"installed":false}'
 
@@ -342,7 +346,7 @@ raise SystemExit(fullscreen_tui('en',execute))
                     self.assertEqual(cli.tui(lang,execute),0)
 
                 self.assertEqual([c for c in commands if c not in (('status',),('relay-authority','status'),
-                                                                   ('relay-authority','archive-status'))],
+                                                                   ('relay-authority','archive-status'),('relay-authority','reset-proposal'))],
                                  [('relay-authority','register')])
                 screen = output.getvalue()
                 for key in ('tui_relay_register_confirm','tui_relay_action_changed','tui_relay_registration_finished',
@@ -391,6 +395,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                                 snapshot = {'captureRuntime': None, 'retryOperation': None}
                                 snapshot[field] = next(values)
                                 return 0,json.dumps(snapshot)
+                            if command == ('relay-authority','reset-proposal'):
+                                return 1,''
                             self.assertEqual(command,('status',))
                             return 0,'{"installed":false}'
 
@@ -413,6 +419,64 @@ raise SystemExit(fullscreen_tui('en',execute))
                         expected = [('relay-authority',action,flag,initial,'--yes')] if run_expected else []
                         self.assertEqual(mutations, expected)
                         self.assertEqual(displayed, [cli.text('tui_relay_action_changed',lang)] if confirm and not run_expected else [])
+
+    def test_relay_reset_review_requires_confirmation_and_rechecks_exact_proposal(self):
+        proposal, generation = 'a' * 64, 'b' * 64
+        for lang in ('ru', 'en'):
+            for decision in ('approve', 'cancel', 'changed', 'unavailable'):
+                with (self.subTest(lang=lang, decision=decision), patch.object(cli.sys, 'platform', 'linux'),
+                      patch.object(cli, 'WINDOWS', False)):
+                    reads, actions, messages = [], [], []
+                    status = dict(hostState='quarantined', supervisorState='inactive', startAllowed=False,
+                                  registerAllowed=False, mailboxReadiness='unverified')
+
+                    def execute(*command):
+                        if command == ('relay-authority', 'status'):
+                            return 0, json.dumps(status)
+                        if command == ('relay-authority', 'reset-proposal'):
+                            reads.append(command)
+                            if len(reads) > 1 and decision == 'unavailable':
+                                return 1, 'private platform evidence'
+                            latest = 'c' * 64 if len(reads) > 1 and decision == 'changed' else proposal
+                            return 0, json.dumps(dict(proposal=latest, mode='new', previousGeneration=generation))
+                        self.assertEqual(command, ('status',))
+                        return 0, '{"installed":false}'
+
+                    picked = []
+                    def choose(_title, items, **_options):
+                        if picked:
+                            return None
+                        picked.append(items)
+                        return items.index(cli.text('tui_relay_reset-generation', lang))
+
+                    def approve(_label, message):
+                        self.assertEqual(message, cli.text('tui_relay_reset-generation_confirm', lang).format(generation=generation))
+                        return decision != 'cancel'
+
+                    ui = SimpleNamespace(lang=lang, choose=choose, approve=approve, run=lambda _, command: actions.append(command),
+                                         show=lambda _, message: messages.append(message))
+                    cli.tui_relay_overview(execute, ui)
+                    expected = [('relay-authority','reset-confirmed','--proposal',proposal,'--yes')] if decision == 'approve' else []
+                    self.assertEqual(actions, expected)
+                    self.assertEqual(messages, [cli.text('tui_relay_action_changed', lang)] if decision in ('changed', 'unavailable') else [])
+                    if decision == 'cancel':
+                        self.assertEqual(len(reads), 1)
+
+    def test_relay_reset_hidden_on_unsupported_host_or_stale_response(self):
+        valid = dict(proposal='a' * 64, mode='new', previousGeneration='b' * 64)
+        never = lambda *_: self.fail('unexpected reset proposal read')
+        with patch.object(cli.sys, 'platform', 'linux'), patch.object(cli, 'WINDOWS', False):
+            for example in (('quarantined', 'active'), ('quarantined', 'unsupported'), ('unavailable', 'inactive')):
+                self.assertIsNone(cli.tui_relay_reset_action(never, (*example, False, False)))
+            for result in (valid | {'proposal': 'old'}, valid | {'mode': 'active'}, valid | {'unexpected': 'extra'}):
+                self.assertIsNone(cli.tui_relay_reset_action(lambda *_: (0, json.dumps(result)), ('quarantined', 'inactive', False, False)))
+            self.assertIsNone(cli.tui_relay_reset_action(lambda *_: (0, json.dumps(valid)), ('checkpoint', 'failed', False, False)))
+            self.assertEqual(cli.tui_relay_reset_action(lambda *_: (0, json.dumps(valid | {'mode': 'resume'})),
+                                                       ('checkpoint', 'inactive', False, False))[0], 'resume-generation')
+        with patch.object(cli, 'WINDOWS', True):
+            self.assertIsNone(cli.tui_relay_reset_action(never, ('quarantined', 'inactive', False, False)))
+        command = ('relay-authority','reset-confirmed','--proposal','a' * 64,'--yes')
+        self.assertEqual(cli.tui_result('en', 1, '{"status":"conditions-changed"}', command), cli.text('tui_relay_action_changed', 'en'))
 
     def test_relay_archive_result_keeps_operation_and_never_echoes_host_errors(self):
         command = ('relay-authority','checkpoint-room','--runtime-id','a'*32,'--yes')
@@ -454,6 +518,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                                     current['receipt'] = 'c' * 64
                                 return 0,json.dumps(dict(captureRuntime=None, retryOperation='d' * 32 if changed and
                                                          action != 'select-room-candidate' else operation, candidate=current))
+                            if command == ('relay-authority','reset-proposal'):
+                                return 1,''
                             self.assertEqual(command,('status',))
                             return 0,'{"installed":false}'
 

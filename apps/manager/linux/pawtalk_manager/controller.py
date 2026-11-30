@@ -1012,6 +1012,10 @@ class RelayRecoveryAuthority:
             raise PermissionError('Relay recovery authority requires a Manager administrator')
 
 
+class RelayResetProposalChanged(ValueError):
+    pass
+
+
 class Controller:
     def __init__(self, root='/', runtime=None):
         self.root = Path(root).resolve()
@@ -1071,10 +1075,56 @@ class Controller:
                        for value in (previous_relay_id, previous_generation, relay_id))
                 or generation is not None and not _relay_observation_matches(generation, r'[a-f0-9]{64}')):
             raise ValueError('Invalid managed Linux Relay reset scope')
+        self._run_relay_reset(lambda: (previous_relay_id, previous_generation, relay_id, generation))
+
+    def propose_relay_reset(self, stopped_supervisor):
+        """Read the eligible reset scope without preparing a generation or touching the room."""
+        with (self.relay_recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
+              lock(self.relay_recovery.lock_file, timeout=0)):
+            proposal, _ = self._relay_reset_proposal_locked(stopped_supervisor)
+            return proposal
+
+    def confirm_relay_reset(self, expected, stopped_supervisor):
+        if not _relay_observation_matches(expected, r'[a-f0-9]{64}'):
+            raise ValueError('Invalid Relay reset proposal')
+
+        def exact_scope():
+            try:
+                proposal, scope = self._relay_reset_proposal_locked(stopped_supervisor)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, RecursionError):
+                raise RelayResetProposalChanged('Relay reset proposal is no longer available') from None
+            if proposal['proposal'] != expected:
+                raise RelayResetProposalChanged('Relay reset proposal changed. Review the current recovery state before confirming.')
+            return scope
+
+        self._run_relay_reset(exact_scope)
+
+    def _relay_reset_proposal_locked(self, stopped_supervisor):
+        if sys.platform != 'linux':
+            raise ValueError('Relay generation reset requires the local Linux host Manager')
+        host_state, authority = _read_relay_overview_locked(self.directory)
+        operation = self._read_relay_reset_operation()
+        if host_state not in ('quarantined', 'checkpoint') or (host_state == 'checkpoint' and operation is None):
+            raise ValueError('No eligible Relay generation reset')
+        if operation is None:
+            previous = authority['relayId']
+            scope = (previous, authority['generation'], previous, None)
+        else:
+            scope = tuple(operation.get(key) for key in ('previousRelayId', 'previousGeneration', 'relayId', 'generation'))
+        state, _, receipt = self._validate_relay_reset_locked(*scope, operation)
+        evidence = {
+            'installed': state, 'floor': read_relay_recovery_floor(self.directory), 'receipt': receipt,
+            'operation': operation, 'supervisor': stopped_supervisor(),
+        }
+        fingerprint = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        return {'proposal': fingerprint, 'mode': 'resume' if operation is not None else 'new', 'previousGeneration': scope[1]}, scope
+
+    def _run_relay_reset(self, resolve_scope):
         recovery = self.relay_recovery
         with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
               self.runtime.relay_reset_daemon()):
             with lock(recovery.lock_file, timeout=5):
+                previous_relay_id, previous_generation, relay_id, generation = resolve_scope()
                 state, config, operation, running = self._prepare_relay_reset_locked(
                     previous_relay_id, previous_generation, relay_id, generation)
             generation = operation['generation']
@@ -1154,7 +1204,8 @@ class Controller:
     def _validate_relay_reset_locked(self, previous_relay_id, previous_generation, relay_id, generation, operation):
         if (previous_generation == generation
                 or any(not _relay_observation_matches(value, r'[a-f0-9]{64}')
-                       for value in (previous_relay_id, previous_generation, relay_id, generation))):
+                       for value in (previous_relay_id, previous_generation, relay_id))
+                or (generation is not None or operation is not None) and not _relay_observation_matches(generation, r'[a-f0-9]{64}')):
             raise ValueError('Invalid managed Linux Relay reset scope')
         if self.journal.exists():
             raise ValueError('Resolve the pending Manager transaction before resetting Relay')

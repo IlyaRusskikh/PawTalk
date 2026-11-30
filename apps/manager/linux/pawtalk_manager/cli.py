@@ -1,6 +1,7 @@
 """Shared host CLI. Windows checks Manager availability independently of auto-install."""
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from . import bundles, preflight, release
 from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file, valid_checkpoint_id
-from .controller import Controller, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
+from .controller import Controller, RelayResetProposalChanged, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
 from .runtime import run
 from .platforms import WINDOWS, TerminalMaintenance, WindowsConsole, admin, default_root, host, protect
 
@@ -117,6 +118,15 @@ MESSAGES = {
                            'Manager will stop the local Relay service. Community status is checked separately.'),
  'tui_relay_action_changed':('Условия изменились. Проверьте обновлённое состояние перед действием.',
                              'Conditions changed. Review the updated status before acting.'),
+ 'tui_relay_reset-generation':('Создать новое поколение Relay','Start a new Relay generation'),
+ 'tui_relay_resume-generation':('Продолжить сброс поколения Relay','Resume Relay generation reset'),
+ 'tui_relay_reset-generation_confirm':('Заменить поколение Relay {generation}? Старая очередь и вложения будут изолированы. Доступ нужно будет выдать заново. Если Community работает, текущие звонки прервутся.',
+                                       'Replace Relay generation {generation}? The old queue and attachments will be isolated. Access must be granted again. If Community is running, active calls will disconnect.'),
+ 'tui_relay_resume-generation_confirm':('Продолжить ранее подтверждённый сброс поколения Relay {generation}? Старая очередь останется изолированной. Если Community работает, текущие звонки прервутся.',
+                                        'Resume the previously confirmed reset of Relay generation {generation}? The old queue will remain isolated. If Community is running, active calls will disconnect.'),
+ 'tui_relay_reset_finished':('Сброс поколения записан. Для доставки нужен новый допуск.','Generation reset recorded. Delivery requires new authorization.'),
+ 'tui_relay_reset_windows':('В Windows Manager доступен просмотр состояния и журнала восстановления. Сброс поколения через Windows Manager недоступен.',
+                            'Windows Manager can display the host record and recovery history. Generation reset through Windows Manager is unavailable.'),
  'tui_relay_control_finished':('Команда службы выполнена. Состояние доставки проверяется отдельно.',
                                'The service command completed. Delivery status is checked separately.'),
  'tui_relay_registration_finished':('Служба зарегистрирована. Для запуска выберите отдельное действие в обзоре.',
@@ -426,6 +436,11 @@ def tui_result(lang,code,output,command=()):
         return text('tui_available',lang).format(version=checked['version']) if checked['available'] else text('tui_current',lang)
     if not code and command == ('relay-authority','register'):
         return text('tui_relay_registration_finished',lang)
+    if command[:2] == ('relay-authority','reset-confirmed'):
+        if not code:
+            return text('tui_relay_reset_finished',lang)
+        if output.strip() == '{"status":"conditions-changed"}':
+            return text('tui_relay_action_changed',lang)
     if command[:3] == ('relay-authority','room-candidate','--checkpoint') and len(command) > 3:
         action = 'selected' if '--select-community' in command else 'prepared'
         try:
@@ -782,6 +797,25 @@ def tui_relay_archive_actions(execute, snapshot):
     return {}
 
 
+def tui_relay_reset_action(execute, snapshot):
+    state, service, _, _ = snapshot
+    if WINDOWS or sys.platform != 'linux' or state not in ('quarantined', 'checkpoint') or service not in ('inactive', 'failed'):
+        return None
+    code, output = execute('relay-authority', 'reset-proposal')
+    if not code:
+        try:
+            proposal = json.loads(output)
+            if (isinstance(proposal, dict) and proposal.keys() == {'proposal', 'previousGeneration', 'mode'}
+                    and proposal['mode'] in ('new', 'resume') and (state == 'quarantined' or proposal['mode'] == 'resume')
+                    and all(isinstance(proposal[key], str) and re.fullmatch(r'[a-f0-9]{64}', proposal[key])
+                            for key in ('proposal', 'previousGeneration'))):
+                action = 'reset-generation' if proposal['mode'] == 'new' else 'resume-generation'
+                return action, proposal['proposal'], proposal['previousGeneration']
+        except (ValueError, RecursionError):
+            pass
+    return None
+
+
 def tui_relay_reset_progress(lang,execute):
     code, output = execute('tui-relay-reset-progress')
     live = text('tui_relay_live',lang)
@@ -846,11 +880,12 @@ def tui_relay_overview(execute, ui):
             community = text('tui_relay_community',lang).format(status=tui_status(lang,execute))
             actions = tui_relay_supervisor_actions(snapshot)
             archive_actions = tui_relay_archive_actions(execute,snapshot)
+            reset = tui_relay_reset_action(execute,snapshot)
         items = [text('tui_refresh',lang), guide_label]
         if WINDOWS or service != 'unsupported':
             items.append(progress)
         base_items = len(items)
-        available = (*actions, *archive_actions)
+        available = (*actions, *archive_actions, *((reset[0],) if reset is not None else ()))
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
         details = (community, host, supervisor, live)
         if observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000:
@@ -869,7 +904,7 @@ def tui_relay_overview(execute, ui):
                 ui.show(guide_label,text('tui_relay_guide_unsupported',lang))
                 continue
             if service == 'unsupported':
-                guide = text('tui_relay_guide_windows',lang)
+                guide = text('tui_relay_reset_windows' if state == 'quarantined' else 'tui_relay_guide_windows',lang)
             else:
                 guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
             while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
@@ -880,6 +915,17 @@ def tui_relay_overview(execute, ui):
         else:
             action = available[choice-base_items]
             label = items[choice]
+            if reset is not None and action == reset[0]:
+                _, proposal, generation = reset
+                if ui.approve(label,text(f'tui_relay_{action}_confirm',lang).format(generation=generation)):
+                    current = tui_relay_supervisor_snapshot(execute)
+                    if tui_relay_reset_action(execute,current) == reset:
+                        ui.run(label,('relay-authority','reset-confirmed','--proposal',proposal,'--yes'))
+                    else:
+                        ui.show(label,text('tui_relay_action_changed',lang))
+                    selected = 0
+                    refresh = True
+                continue
             message = f'tui_relay_{action}_confirm' if action in ('register','stop',*archive_actions) else 'tui_relay_start_confirm'
             arguments = archive_actions.get(action, ())
             prompt = text(message,lang)
@@ -1350,6 +1396,26 @@ def _relay_supervisor_main_pid():
     return int(value)
 
 
+def _relay_stopped_supervisor(controller):
+    _, unit = _registered_relay_unit(controller)
+    fields = ('LoadState', 'ActiveState', 'MainPID', 'ControlPID', 'InvocationID', 'StateChangeTimestampMonotonic')
+    raw = run(['systemctl', 'show', *(f'--property={key}' for key in fields), _RELAY_SUPERVISOR_SERVICE], timeout=5)
+    if len(raw) > 1024:
+        raise ValueError('Unable to verify the stopped Relay supervisor')
+    state = {}
+    for line in raw.decode('ascii').splitlines():
+        key, separator, value = line.partition('=')
+        if not separator or key in state:
+            raise ValueError('Unable to verify the stopped Relay supervisor')
+        state[key] = value
+    if (state.keys() != set(fields) or state['LoadState'] != 'loaded' or state['ActiveState'] not in ('inactive', 'failed')
+            or state['MainPID'] != '0' or state['ControlPID'] != '0'
+            or not re.fullmatch(r'(?:[a-f0-9]{32})?', state['InvocationID'])
+            or not re.fullmatch(r'(?:0|[1-9][0-9]{0,19})', state['StateChangeTimestampMonotonic'])):
+        raise ValueError('Stop the qualified Relay supervisor before confirming generation reset')
+    return {'unit': hashlib.sha256(unit).hexdigest(), **state}
+
+
 def _ensure_relay_notify_unit(controller, registered):
     # Callers hold the registration lock. Recovery and reset are fenced until
     # the unit is published. Releasing the operation lock before touching
@@ -1444,6 +1510,22 @@ def relay_authority_command(controller, args):
     if args.action == 'reset':
         controller.reset_relay_authority(args.previous_relay_id, args.previous_generation,
                                          args.relay_id, args.generation)
+        return 0
+    if args.action in ('reset-proposal', 'reset-confirmed'):
+        _require_relay_systemd(args)
+        def stopped_supervisor():
+            return _relay_stopped_supervisor(controller)
+        if args.action == 'reset-proposal':
+            print(json.dumps(controller.propose_relay_reset(stopped_supervisor)))
+            return 0
+        if not args.yes:
+            raise ValueError('Relay generation reset requires confirmation')
+        with lock(controller.directory/'relay-registration.lock', timeout=0):
+            try:
+                controller.confirm_relay_reset(args.proposal, stopped_supervisor)
+            except RelayResetProposalChanged:
+                print('{"status":"conditions-changed"}')
+                return 1
         return 0
     if args.action == 'room-candidate':
         from .relay_checkpoint_archive import prepare_relay_recovery_room
@@ -1599,6 +1681,10 @@ def arguments(argv):
         relay_reset.add_argument('--'+name, required=True)
     relay_reset.add_argument('--generation', help='resume only the reset with this recorded generation')
     relay_reset.add_argument('--yes', action='store_true', required=True)
+    relay_action.add_parser('reset-proposal', help='Read a generation reset proposal for the stopped supervisor')
+    reset_confirmed = relay_action.add_parser('reset-confirmed', help='Apply an exact confirmed generation reset proposal')
+    reset_confirmed.add_argument('--proposal', required=True)
+    reset_confirmed.add_argument('--yes', action='store_true', required=True)
     checkpoint = relay_action.add_parser('checkpoint-room', help='Stop the current Server and publish a paired recovery archive')
     checkpoint.add_argument('--yes', action='store_true', required=True, help='confirm stopping Community and Relay')
     checkpoint.add_argument('--runtime-id', help='require this exact observed supervisor runtime')

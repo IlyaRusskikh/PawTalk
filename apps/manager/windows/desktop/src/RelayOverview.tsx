@@ -113,6 +113,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
       <section className="card" aria-labelledby="relay-host-heading">
         <h2 id="relay-host-heading">{t('relayHostRecord')}</h2>
         <p role="status">{t(hostStatus)}</p>
+        {record?.hostState === 'quarantined' && <p>{t('relayGenerationResetUnavailable')}</p>}
         {attemptedAt && <dl className="relay-facts">
           <dt>{t('relayAttemptedAt')}</dt>
           <dd><time dateTime={attemptedAt.toISOString()}>{new Intl.DateTimeFormat(language, {dateStyle: 'medium', timeStyle: 'medium'}).format(attemptedAt)}</time></dd>
