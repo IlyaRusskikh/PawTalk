@@ -495,6 +495,40 @@ class RecoveryFloorTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, 'Terminal Relay checkpoint')):
                 runtime._verify_terminal_relay_epoch(epoch, volume, stopped=True, deadline=time.monotonic()+2)
 
+    def test_retired_room_export_is_local_read_only_and_requires_offline_volume(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        seen = []
+        deadline = time.monotonic()+5
+        process = SimpleNamespace(require_stopped_checkpoint_writer=lambda volume, end: seen.append((volume, end)))
+        stream = BytesIO()
+        info = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
+        with (patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, info, b'', info, b'']) as run,
+              patch.object(runtime, '_write_bounded_volume_export') as export):
+            compose.export_retired_relay_volume(self.state, stream, process=process, deadline=deadline, byte_limit=1024)
+            commands = [call.args[0] for call in run.call_args_list[1:]]
+            self.assertEqual([args[3] for args in commands], ['volume', 'ps', 'volume', 'ps'])
+            self.assertTrue(all(args[:3] == LOCAL_DOCKER for args in commands))
+            self.assertEqual(export.call_args.args[0][:4], [*LOCAL_DOCKER, 'run'])
+            self.assertIn('type=volume,source='+self.state['volume']+',target=/data,readonly', export.call_args.args[0])
+            self.assertIs(export.call_args.args[1], stream)
+            self.assertEqual(export.call_args.kwargs['byte_limit'], 1024)
+        self.assertEqual(seen, [(self.state['volume'], deadline)] * 2)
+        with (patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, info, b'busy\n']) as run,
+              self.assertRaisesRegex(ValueError, 'volume is in use')):
+            compose.export_retired_relay_volume(self.state, stream, process=process, deadline=deadline, byte_limit=1024)
+        self.assertEqual(run.call_count, 3)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux pipe poll required')
+    def test_retired_room_stream_does_not_write_past_the_byte_limit(self):
+        command = [sys.executable, '-B', '-c', 'import sys; sys.stdout.buffer.write(b"x" * 65537)']
+        staged = BytesIO()
+        runtime._write_bounded_volume_export(command, staged, deadline=time.monotonic()+5, byte_limit=65537)
+        self.assertEqual(staged.getvalue(), b'x' * 65537)
+        staged = BytesIO()
+        with self.assertRaisesRegex(ValueError, 'exceeds its byte limit'):
+            runtime._write_bounded_volume_export(command, staged, deadline=time.monotonic()+5, byte_limit=65536)
+        self.assertLessEqual(staged.tell(), 65536)
+
     @requires_linux_root
     def test_relay_start_attaches_one_readonly_stdin_override_and_resolves_owned_server(self):
         config = {'PAWTALK_PUBLIC_IP': '203.0.113.10'}

@@ -67,6 +67,38 @@ def _docker_run(*args, **options):
     return run(_docker_args(*args), **options)
 
 
+def _write_bounded_volume_export(command, stream, *, deadline, byte_limit):
+    with subprocess.Popen(command, env=_docker_cli_env(), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        fd = child.stdout.fileno()
+        os.set_blocking(fd, False)
+        watcher = select.poll()
+        watcher.register(fd, select.POLLIN)
+        remaining_bytes = byte_limit
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                if not watcher.poll(min(1000, max(1, int(remaining * 1000)))):
+                    continue
+                try:
+                    chunk = os.read(fd, min(64 * 1024, remaining_bytes + 1))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    timeout = max(0, deadline - time.monotonic())
+                    if child.wait(timeout=timeout) != 0:
+                        raise RuntimeError('Retired Relay volume export failed')
+                    return
+                if len(chunk) > remaining_bytes:
+                    raise ValueError('Retired Relay room archive exceeds its byte limit')
+                if stream.write(chunk) != len(chunk):
+                    raise OSError('Incomplete retired Relay room archive write')
+                remaining_bytes -= len(chunk)
+            raise ValueError('Retired Relay room export deadline expired')
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def _relay_reset_hex(value):
     return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) is not None
 
@@ -273,6 +305,7 @@ class RelayRuntimeProcess:
         self._peer = (pid, _RELAY_SERVER_ID, _RELAY_SERVER_ID)
         self._checkpoint_staging = None
         self._checkpoint_stop_verifier = None
+        self._checkpoint_stop_volume = None
 
     @property
     def peer(self):
@@ -315,6 +348,17 @@ class RelayRuntimeProcess:
                 return
         raise ValueError('Unable to confirm Relay Server stopped before deadline')
 
+    def require_stopped_checkpoint_writer(self, volume, deadline):
+        verify = self._checkpoint_stop_verifier
+        if verify is None or volume != self._checkpoint_stop_volume:
+            raise ValueError('Relay Server launch is not qualified for terminal checkpoint')
+        descriptor = self.fileno()
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN)
+        if not (dict(poller.poll(0)).get(descriptor, 0) & select.POLLIN):
+            raise ValueError('Relay checkpoint writer is still running')
+        verify(stopped=True, deadline=deadline)
+
     def _bind_checkpoint_staging(self, descriptor, require_pinned):
         if self._checkpoint_staging is not None:
             raise ValueError('Relay Server checkpoint staging is already pinned')
@@ -334,6 +378,7 @@ class RelayRuntimeProcess:
     def close(self):
         self._checkpoint_staging = None
         self._checkpoint_stop_verifier = None
+        self._checkpoint_stop_volume = None
         fd = self._fd
         if fd is not None:
             self._fd = None
@@ -653,16 +698,19 @@ class Runtime:
                 or (requested.get('VolumeOptions') or {}).get('NoCopy') is not True):
             raise ValueError('Unrecognized Relay reset worker volume')
 
-    def _require_relay_reset_volume_offline(self, state, restore_operation, *, require_detached=False):
+    def _require_relay_reset_volume_offline(self, state, restore_operation, *, require_detached=False, deadline=None):
         if restore_operation is None:
-            self.check_volume(state)
+            self.check_volume(state, deadline=deadline)
         else:
             self.verify_restored_volume(state, restore_operation)
         # A fresh import must have no other container configured to use it,
         # including a stopped container that could later be restarted.
         scope = ['--all'] if require_detached else []
+        timeout = _RELAY_RESET_DOCKER_TIMEOUT if deadline is None else min(_RELAY_RESET_DOCKER_TIMEOUT, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError('Relay volume inspection deadline expired')
         if _docker_run('ps', *scope, '--quiet', '--no-trunc', '--filter', 'volume=' + state['volume'],
-                       timeout=_RELAY_RESET_DOCKER_TIMEOUT).strip():
+                       timeout=timeout).strip():
             raise ValueError('Managed Relay data volume is in use')
 
     def run_relay_reset_worker(self, state, bootstrap, drive):
@@ -863,6 +911,7 @@ class Runtime:
                     process._bind_checkpoint_staging(stage_fd, require_stage)
                 if terminal_checkpoint:
                     volume = state['volume']
+                    process._checkpoint_stop_volume = volume
                     process._checkpoint_stop_verifier = lambda **checks: _verify_terminal_relay_epoch(epoch, volume, **checks)
                 process.require_live()
                 yield process
@@ -910,9 +959,12 @@ class Runtime:
                     or labels.get(_RELAY_RESTORE_CREATION_LABEL) != restore_operation):
                 raise ValueError('Restore Docker volume creation could not be verified')
 
-    def check_volume(self,state):
+    def check_volume(self,state, *, deadline=None):
         self.names(state)
-        info = json.loads(_docker_run('volume', 'inspect', state['volume']))[0]
+        options = {} if deadline is None else {'timeout': deadline - time.monotonic()}
+        if options and options['timeout'] <= 0:
+            raise ValueError('Relay volume inspection deadline expired')
+        info = json.loads(_docker_run('volume', 'inspect', state['volume'], **options))[0]
         if (info.get('Labels') or {}).get('io.pawtalk.project') != state['project']:
             raise ValueError('Volume ownership mismatch')
 
@@ -1086,6 +1138,25 @@ class Runtime:
             import os
             stream.flush()
             os.fsync(stream.fileno())
+
+    def export_retired_relay_volume(self, state, stream, *, process, deadline, byte_limit):
+        """Read the managed room volume while the exact terminal owner is stopped."""
+        image = self.pinned_image(state)
+        with self.relay_reset_daemon():
+            def require_offline():
+                process.require_stopped_checkpoint_writer(state['volume'], deadline)
+                self._require_relay_reset_volume_offline(state, None, deadline=deadline)
+
+            require_offline()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError('Retired Relay room export deadline expired')
+            command = _docker_args('run', '--rm', '--pull=never', '--network', 'none', '--read-only', '--user', '65532:65532',
+                                   '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--mount',
+                                   'type=volume,source='+state['volume']+',target=/data,readonly', '--entrypoint', 'tar', image,
+                                   '-C', '/data', '-cf', '-')
+            _write_bounded_volume_export(command, stream, deadline=deadline, byte_limit=byte_limit)
+            require_offline()
 
     def import_backup(self,state,source, *, restore_operation=None):
         scoped = _RELAY_DOCKER_SCOPE.get()

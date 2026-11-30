@@ -448,6 +448,8 @@ For a host-issued Community restore on a Relay installation, Manager verifies th
 
 Manager must send the terminal signal before the authenticated pause expires. It then uses the remaining operation deadline to observe graceful exit and verify Docker state. A Go/Python integration fixture confirms that SIGTERM cancels the Go checkpoint exchange with the final record already saved in Manager. The Go writer and test broker retire without a release acknowledgement. The installed shutdown sequence and production broker need separate verification.
 
+The private paired export verifies the exact retired Relay revision against Host Anchor and snapshots the stopped Community volume through a read-only mount on the local Docker daemon. Manager checks the exact stopped owner and checks for active volume users before and after export. It enforces a room byte limit while streaming and publishes a manifest after syncing the archive. The manifest binds its size and digest to the Relay archive digest and retired revision. A failed Community export leaves the Relay archive available without a completed pair. The Relay SQLite copy precedes the stopped Community export. Restore must verify both archives and reconcile their state. The installed command and import contract remain pending.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

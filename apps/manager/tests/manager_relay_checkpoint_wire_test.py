@@ -26,8 +26,8 @@ from manager_relay_checkpoint_storage_test import stage_checkpoint
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_archive import (
-    RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, _with_current_relay_checkpoint_archive,
-    export_relay_process_checkpoint,
+    RelayCheckpointExportResumeUnknown, RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed,
+    _with_current_relay_checkpoint_archive, export_relay_process_checkpoint, export_relay_process_recovery_pair,
     verify_relay_checkpoint_archive,
 )
 from pawtalk_manager.relay_checkpoint_wire import (
@@ -430,7 +430,7 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
             record = _read_record(database)
             self.assertEqual((record.phase, record.revision), ('retired', 2))
 
-    def terminal_export(self, *, fail_stop=False):
+    def terminal_export(self, *, fail_stop=False, pair_room=None):
         expected = self.request.wire()
         with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained') as (listener, process, child), patch(
                 'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=expected['OperationID']):
@@ -459,13 +459,48 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                 self.assertIn('pause lost during Docker preflight', str(raised.exception.__cause__))
                 self.assertEqual(child.stdout.read(2), b'RE')  # Closed channel, never an authenticated release.
                 return raised.exception.archive_path, deadline
-            path = export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
+            if pair_room is None:
+                path = export_relay_process_checkpoint(self.scope.manager, listener, process, **options)
+            else:
+                options.pop('retire_writer')
+                with patch.object(self.scope.manager.runtime, 'export_retired_relay_volume', side_effect=pair_room):
+                    path = export_relay_process_recovery_pair(self.scope.manager, listener, process, room_byte_limit=1024, **options)
             self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
             self.assertEqual(child.stdout.read(), b'R')
             self.assertEqual([stopped for stopped, _ in states], [False, True])
             self.assertLess(states[0][1], deadline)
             self.assertEqual(states[1][1], deadline)
             return path, deadline
+
+    def test_terminal_pair_binds_stopped_room_to_the_exact_relay_archive(self):
+        room = b'fixture stopped Community archive'
+
+        def export(installed, stream, *, process, deadline, byte_limit):
+            self.assertEqual(installed['project'], self.scope.binding['project'])
+            self.assertEqual(byte_limit, 1024)
+            with self.assertRaisesRegex(ValueError, 'process exited'):
+                process.require_live()
+            self.assertLess(time.monotonic(), deadline)
+            stream.write(room)
+
+        path, _ = self.terminal_export(pair_room=export)
+        record = json.loads(path.read_bytes())
+        self.assertEqual((record['roomBytes'], record['roomSHA256']), (len(room), hashlib.sha256(room).hexdigest()))
+        self.assertEqual(path.with_name('room.tar').read_bytes(), room)
+        archive = path.parent.parent / ('relay-checkpoint-' + record['checkpointOperation'] + '.tar')
+        self.assertEqual(record['relaySHA256'], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual(record['checkpointRevision'], 2)
+
+    def test_failed_room_pair_preserves_only_the_relay_archive(self):
+        def export(_installed, stream, **_options):
+            stream.write(b'incomplete Community bytes')
+            raise OSError('fixture failed to read stopped volume')
+
+        with self.assertRaises(RelayCheckpointRoomExportFailed) as raised:
+            self.terminal_export(pair_room=export)
+        archive = raised.exception.archive_path
+        self.assertTrue(archive.is_file())
+        self.assertEqual(list(archive.parent.glob('relay-room-*')), [])
 
     def test_unconfirmed_terminal_export_preserves_archive_without_marking_retirement(self):
         path, deadline = self.terminal_export(fail_stop=True)
